@@ -55,18 +55,39 @@ fn kept_for_sharing() -> Kept {
     kept
 }
 
-fn sharing_rig(hello_caps: Option<&[&str]>) -> (Rig, AppScope) {
+fn sharing_rig(hello_caps: &[&str]) -> (Rig, AppScope) {
     let mut rig = Rig::new(DeviceKind::Pc);
     let out = rig.start(kept_for_sharing());
     let scope = rig.client.app_session().unwrap().scope;
-    if let Some(caps) = hello_caps {
-        rig.reply(ask_to(&out, proto::HELLO).id, hello_from(scope.backend, caps));
-    }
+    rig.reply(ask_to(&out, proto::HELLO).id, hello_from(scope.backend, hello_caps));
     (rig, scope)
 }
 
 fn capable() -> (Rig, AppScope) {
-    sharing_rig(Some(&[proto::HAS_ACCOUNTS, proto::HAS_LIVE]))
+    sharing_rig(&[proto::HAS_ACCOUNTS, proto::HAS_LIVE])
+}
+
+#[test]
+fn four_slow_feature_calls_leave_room_for_music_login_renewal() {
+    let (mut rig, scope) = capable();
+    let mut flights: Vec<_> = SAMPLES[..3].iter().enumerate()
+        .map(|(i, sample)| sample.ask(&mut rig, scope, (i + 1) as u64))
+        .collect();
+    let stats = account::encode(&events::StatsRequest { head: scope.head(), after: None }).unwrap();
+    let out = feature_post(&mut rig, 4, scope, events::STATS_PATH, &stats);
+    flights.push(only_ask(&out).id);
+
+    let full = SAMPLES[3].post(&mut rig, scope, 5);
+    assert_eq!(app_result(&full, 5), Some(AppResult::Unreachable));
+    assert!(asks(&full).is_empty());
+    let full = feature_post(&mut rig, 6, scope, events::STATS_PATH, &stats);
+    assert_eq!(app_result(&full, 6), Some(AppResult::Unreachable));
+    assert!(asks(&full).is_empty());
+
+    let out = rig.refuse(1);
+    let renewal = ask_to(&out, account::MUSIC_LOGIN);
+    assert!(rig.client.waits_for(renewal.id));
+    assert!(flights.into_iter().all(|ask| rig.client.waits_for(ask)));
 }
 
 #[test]
@@ -172,6 +193,48 @@ fn sharing_terminal_refusals_reach_the_account_machine_before_completion() {
 }
 
 #[test]
+fn dropping_pending_sharing_calls_completes_them_in_the_account_turn() {
+    for transition in ["life", "signout", "ended", "restored", "old", "stranger"] {
+        let (mut rig, scope) = capable();
+        let trigger = SAMPLES[0].ask(&mut rig, scope, 1);
+        let pending = SAMPLES[3].ask(&mut rig, scope, 2);
+        let out = match transition {
+            "life" | "stranger" => {
+                let mut body: Value = serde_json::from_str(SAMPLES[0].reply).unwrap();
+                if transition == "life" {
+                    body["done"]["receipt"]["stamp"]["life"] = json!(scope.life + 1);
+                } else {
+                    body["done"]["receipt"]["stamp"]["backend"] = json!(stranger().to_hex());
+                }
+                rig.reply(trigger, (200, serde_json::to_vec(&body).unwrap()))
+            }
+            "signout" => rig.press(Press::SignOut),
+            "ended" => rig.reply(trigger, session_ended()),
+            "restored" => rig.reply(trigger, refused(Refusal::NotSignedIn(NotSignedIn::DataPutBack))),
+            "old" => rig.reply(trigger, refused(Refusal::NotAllowed(NotAllowed::Incompatible {
+                speaks: Speaks::new(2, 2).unwrap(),
+            }))),
+            _ => unreachable!(),
+        };
+        let completions: Vec<_> = out.iter().filter_map(|effect| match effect {
+            Do::AppResult { request: 2, result } => Some(*result),
+            _ => None,
+        }).collect();
+        assert_eq!(completions, [AppResult::Stopped], "{transition}");
+        let stopped = index_of(&out, |effect| matches!(effect, Do::AppResult { request: 2, .. }));
+        match transition {
+            "life" => assert!(index_of(&out, |effect| matches!(effect, Do::Journal(JournalDo::LifeMoved { .. }))) < stopped),
+            "signout" | "ended" => assert!(index_of(&out, |effect| matches!(effect, Do::Forget(Forget::Saved))) < stopped),
+            "restored" => assert!(index_of(&out, |effect| matches!(effect, Do::Keep(Keep::Saved(saved)) if saved.session.is_none())) < stopped),
+            _ => assert!(!rig.client.app_session().unwrap().verified),
+        }
+        assert!(!rig.client.waits_for(pending));
+        assert!(app_result(&rig.reply(pending, (200, SAMPLES[3].reply.as_bytes().to_vec())), 2).is_none());
+        assert!(app_result(&rig.fail(pending, How::Cut), 2).is_none());
+    }
+}
+
+#[test]
 fn sharing_asks_lose_send_and_reply_authority_on_offline_sign_out_cancel_and_replacement() {
     for sample in SAMPLES {
         for fence in ["offline", "signout", "cancel", "replace"] {
@@ -207,14 +270,36 @@ fn sharing_asks_lose_send_and_reply_authority_on_offline_sign_out_cancel_and_rep
 
 #[test]
 fn sharing_without_the_verified_hello_offer_is_locally_unavailable() {
-    for caps in [None, Some(&[proto::HAS_ACCOUNTS][..])] {
-        let (mut rig, scope) = sharing_rig(caps);
-        for sample in SAMPLES {
-            let out = sample.post(&mut rig, scope, 1);
-            assert!(asks(&out).is_empty());
-            assert_eq!(app_result(&out, 1), Some(AppResult::NotAvailable));
-        }
+    let (mut rig, scope) = sharing_rig(&[proto::HAS_ACCOUNTS]);
+    for sample in SAMPLES {
+        let out = sample.post(&mut rig, scope, 1);
+        assert!(asks(&out).is_empty());
+        assert_eq!(app_result(&out, 1), Some(AppResult::NotAvailable));
     }
+}
+
+#[test]
+fn sharing_reports_hello_pending_until_the_backend_is_verified() {
+    let mut rig = Rig::new(DeviceKind::Phone);
+    let opening = rig.start(kept_for_sharing());
+    let scope = rig.client.app_session().unwrap().scope;
+    for sample in SAMPLES {
+        let out = sample.post(&mut rig, scope, 1);
+        assert!(asks(&out).is_empty());
+        assert_eq!(app_result(&out, 1), Some(AppResult::HelloPending));
+    }
+
+    let sample = &SAMPLES[0];
+    let post = json!({"happened":{"given":{"now_ms":START_MS},"event":{
+        "app_post":{"request":2,"scope":scope,"path":sample.endpoint.path(),"body":sample.request}
+    }}});
+    let out: Value = serde_json::from_slice(&rig.client.call_json(&serde_json::to_vec(&post).unwrap())).unwrap();
+    assert_eq!(out["do"], json!([{"app_result":{"request":2,"result":"hello_pending"}}]));
+
+    let out = rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(scope.backend, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]));
+    assert!(asks(&out).iter().all(|ask| ask.app_request.is_none()));
+    assert!(rig.client.line_supported());
+    sample.ask(&mut rig, scope, 3);
 }
 
 #[test]
