@@ -191,8 +191,7 @@ pub fn offline_is(on: bool) {
     signin::offline_is(on);
 }
 
-/// W13's scoped steering preference, serialized with the sharing preference.
-#[allow(dead_code)]
+/// The scoped steering preference, serialized with the sharing preference.
 pub(crate) fn set_steering(scope: nexus_core::nexus::client::AppScope, steering: bool) {
     signin::line_preference(scope, live::Preference::Steering(steering));
 }

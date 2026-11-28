@@ -323,6 +323,10 @@ impl Controller {
         let available = account.is_some_and(|(_, available)| available);
         global.set_available(available);
         global.set_on(available && self.settings.borrow().link_devices);
+        self.ui.global::<ui::Settings>().set_link_devices(self.settings.borrow().link_devices);
+        if !available {
+            global.set_open(false);
+        }
     }
 
     pub(crate) fn link_devices(self: &Rc<Self>, devices: &[DeviceRow]) {
@@ -333,11 +337,26 @@ impl Controller {
         }
     }
 
+    fn set_link_devices(self: &Rc<Self>, enabled: bool) {
+        let Some((scope, true)) = crate::nexus::link_account() else { return };
+        self.settings.borrow_mut().link_devices = enabled;
+        crate::nexus::set_steering(scope, enabled);
+        if !enabled {
+            self.ui.global::<ui::Linked>().set_open(false);
+            self.link_let_go();
+        }
+        self.link_account();
+        self.save_settings_in_passing();
+    }
+
     pub(crate) fn wire_link(&self) {
         if !enabled() {
             return;
         }
         let linked = self.ui.global::<ui::Linked>();
+        self.ui.global::<ui::Settings>().on_set_link_devices(|enabled| {
+            crate::controller::with(|ctl| ctl.set_link_devices(enabled));
+        });
         linked.on_opened(|| crate::nexus::request_link_devices());
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });
@@ -401,7 +420,17 @@ impl Controller {
         let steering = selection.is_some();
         let before = self.link.steering.replace(steering);
         global.set_steering(device_name.unwrap_or_default().into());
-        global.set_stale(steering && view.as_ref().is_none_or(|view| view.stale));
+        let stale = steering && view.as_ref().is_none_or(|view| view.stale);
+        global.set_stale(stale);
+        global.set_steering_status(if stale {
+            if selected.is_some_and(|peer| authorized(peer, now_ms)) {
+                words::LOOKING_FOR_IT.into()
+            } else {
+                words::NOT_HERE.into()
+            }
+        } else {
+            "".into()
+        });
         global.set_can_set_volume(!steering || view.as_ref().is_some_and(|view| view.can_set_volume));
         global.set_note(self.link.note.borrow().as_str().into());
         if steering {
@@ -629,7 +658,7 @@ impl Controller {
     }
 
     pub(crate) fn link_handed_queue(&self) -> bool {
-        self.link_mark_pending() || self.queue_owner.taken().as_deref() == Some(nexus_core::handover::HANDED)
+        enabled() && (self.link_mark_pending() || self.queue_owner.taken().as_deref() == Some(nexus_core::handover::HANDED))
     }
 
     pub(crate) fn link_queue_replaced(&self) {

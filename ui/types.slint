@@ -426,6 +426,7 @@ export global Linked {
     in-out property <bool> open;
     in property <string> steering;
     in property <bool> stale;
+    in property <string> steering-status;
     in property <bool> can-set-volume: true;
     in property <string> note;
     in property <[LinkedDevice]> devices;
@@ -582,6 +583,8 @@ export global Settings {
     // sentence about the music sign-in when there is one.
     in property <string> nexus-row;
     in property <string> nexus-live;
+    in property <bool> link-devices;
+    callback set-link-devices(on: bool);
     in property <string> nexus-who;
     in property <string> nexus-music;
     // The person's devices, and forcing one out.

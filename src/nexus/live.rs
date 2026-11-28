@@ -121,7 +121,12 @@ impl Driver {
             return None;
         }
         match preference {
-            Preference::Steering(steering) => self.steering = steering,
+            Preference::Steering(steering) => {
+                self.steering = steering;
+                if crate::link::enabled() {
+                    self.default_steering = steering;
+                }
+            }
             Preference::Sharing(sharing) => self.sharing = sharing,
         }
         Some(self.policy(scope))

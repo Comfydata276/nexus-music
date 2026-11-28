@@ -810,7 +810,10 @@ fn perform_line(epoch: u64, effect: LineEffect) {
         }
         LineEffect::Show { words, .. } if super::steering_test().is_some() => {
             on_window(epoch, move || {
-                crate::controller::with(|ctl| ctl.ui.global::<ui::Settings>().set_nexus_live(words.into()));
+                crate::controller::with(|ctl| {
+                    ctl.ui.global::<ui::Settings>().set_nexus_live(words.into());
+                    ctl.link_account();
+                });
             });
         }
         _ => {}

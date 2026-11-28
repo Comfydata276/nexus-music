@@ -1074,7 +1074,7 @@ export component QueuePanel inherits Rectangle {
 
         if App.queue-tab == 0 && Linked.steering != "": Text {
             height: 26px;
-            text: Linked.stale ? "Steering " + Linked.steering + " · Not here just now" : "Steering " + Linked.steering;
+            text: "Steering " + Linked.steering + (Linked.steering-status != "" ? " · " + Linked.steering-status : "");
             color: Linked.stale ? Theme.faint : Theme.accent-bright;
             font-size: 13px;
             font-weight: 600;

@@ -203,6 +203,7 @@ pub struct Settings {
     /// What this device is called in the person's list of devices at the Nexus server; empty
     /// for the computer's name.
     pub device_name: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub link_devices: bool,
     /// Share the queue, pins and so on with the app on other devices.
     pub sync: bool,

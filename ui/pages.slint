@@ -4,7 +4,7 @@ import { ScrollView, ListView, AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Listening } from "listening.slint";
 import { Icons } from "icons.slint";
-import { App, View, Player, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow } from "types.slint";
+import { App, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow } from "types.slint";
 import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb } from "widgets.slint";
 
 // Cover, title and summary at the top of an album, playlist or artist.
@@ -1820,7 +1820,7 @@ component NexusAccount inherits VerticalLayout {
         detail: (Settings.nexus-who != "" ? "Signed in as " + Settings.nexus-who + (App.nexus-address != "" ? " at " + App.nexus-address : "") : App.nexus-address)
             + (Settings.nexus-row != "" ? ". " + Settings.nexus-row : "")
             + (Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "")
-            + (Settings.nexus-live != "" ? "\n" + Settings.nexus-live : "");
+            + (!Linked.available && Settings.nexus-live != "" ? "\n" + Settings.nexus-live : "");
         if !App.nexus-sign-in-wanted: TextButton {
             text: "Sign out";
             clicked => { App.sign-out(); }
@@ -2846,6 +2846,17 @@ export component SettingsPage inherits Rectangle {
                                 text: Settings.device-name;
                                 label: "This PC's name";
                                 accepted => { Settings.set-device-name(self.text); }
+                            }
+                        }
+
+                        if Linked.available: SettingRow {
+                            title: "Link my devices";
+                            detail: "See and control your other devices signed in to this Nexus account."
+                                + (Settings.nexus-live != "" ? "\n" + Settings.nexus-live : "");
+                            Toggle {
+                                on: Settings.link-devices;
+                                label: "Link my devices";
+                                toggled(on) => { Settings.set-link-devices(on); }
                             }
                         }
 
