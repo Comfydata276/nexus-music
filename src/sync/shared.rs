@@ -484,13 +484,22 @@ impl Controller {
     /// A shared click is queued to the disk worker. The released callers draw
     /// on true. For a scoped profile, the worker's acknowledgement draws.
     pub(super) fn choose_shared(&self, change: &nexus_core::step::Change) -> bool {
+        self.choose_shared_then(change, |_| {})
+    }
+
+    pub(crate) fn choose_shared_then(
+        &self,
+        change: &nexus_core::step::Change,
+        applied: impl FnOnce(&Rc<Self>) + Send + 'static,
+    ) -> bool {
         if !self.local_profile() {
             return false;
         }
         let change = change.clone();
-        self.change_profile(move |profile| {
-            profile.choose(change, chrono::Utc::now().timestamp()).map(|()| true).map_err(|error| io::Error::other(format!("{error:?}")))
-        });
+        self.change_profile_then(move |profile| {
+            profile.choose(change, chrono::Utc::now().timestamp()).map(|()| true)
+                .map_err(|error| io::Error::other(format!("{error:?}")))
+        }, applied);
         true
     }
 
@@ -543,6 +552,14 @@ impl Controller {
     }
 
     fn change_profile(&self, change: impl FnOnce(&mut Profile) -> io::Result<bool> + Send + 'static) {
+        self.change_profile_then(change, |_| {});
+    }
+
+    fn change_profile_then(
+        &self,
+        change: impl FnOnce(&mut Profile) -> io::Result<bool> + Send + 'static,
+        applied: impl FnOnce(&Rc<Self>) + Send + 'static,
+    ) {
         let phase = self.sharing.phase.get();
         if phase == Phase::Blocked || phase == Phase::Opening {
             self.toast("This account's choices couldn't be saved.");
@@ -566,6 +583,7 @@ impl Controller {
                 match result {
                     Ok(Some(profile)) => {
                         ctl.draw_shared_profile(&profile);
+                        applied(ctl);
                         ctl.shared_session_changed();
                         ctl.write_shared_record();
                     }

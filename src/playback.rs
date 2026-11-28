@@ -932,6 +932,24 @@ impl Controller {
     }
 
     fn shuffle_saving(self: &Rc<Self>, on: bool, durable: Durable) {
+        if self.shared_enabled().is_some() {
+            let source = self.playback.borrow().source.clone();
+            if !source.is_empty() {
+                let number = self.queue_number.get();
+                let choice = nexus_core::step::Change::Shuffle { key: source.clone(), on };
+                if self.choose_shared_then(&choice, move |ctl| {
+                    if ctl.queue_number.get() == number && ctl.playback.borrow().source == source {
+                        ctl.apply_shuffle(on, durable, false);
+                    }
+                }) {
+                    return;
+                }
+            }
+        }
+        self.apply_shuffle(on, durable, true);
+    }
+
+    fn apply_shuffle(self: &Rc<Self>, on: bool, durable: Durable, remember: bool) {
         self.came_in(Who::Here, What::Playing);
         let source = {
             let mut pb = self.playback.borrow_mut();
@@ -949,7 +967,9 @@ impl Controller {
             pb.source.clone()
         };
         self.settings.borrow_mut().shuffle = on;
-        if source.is_empty() {
+        if !remember {
+            self.save_settings_in_passing();
+        } else if source.is_empty() {
             match durable {
                 Durable::Flushed => self.save_settings(),
                 Durable::InPassing => self.save_settings_in_passing(),
