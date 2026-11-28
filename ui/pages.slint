@@ -1819,7 +1819,8 @@ component NexusAccount inherits VerticalLayout {
         title: "Nexus server";
         detail: (Settings.nexus-who != "" ? "Signed in as " + Settings.nexus-who + (App.nexus-address != "" ? " at " + App.nexus-address : "") : App.nexus-address)
             + (Settings.nexus-row != "" ? ". " + Settings.nexus-row : "")
-            + (Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "");
+            + (Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "")
+            + (Settings.nexus-live != "" ? "\n" + Settings.nexus-live : "");
         if !App.nexus-sign-in-wanted: TextButton {
             text: "Sign out";
             clicked => { App.sign-out(); }

@@ -39,20 +39,20 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Name, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
-    self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalDo, Keep, Kept, ListState, Look, Method, Note,
-    PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
+    self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalDo, Keep, Kept, LineEffect,
+    LineEvent, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
 };
 use nexus_core::nexus::proto::{self, Version};
 use nexus_core::origin::{Address, HandoverSource};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use zeroize::Zeroizing;
 
-use super::{call, note, vault};
+use super::{call, live, note, test_var, vault};
 use crate::config::{self, SignedIn};
 use crate::ui;
 
@@ -95,10 +95,93 @@ struct Machine {
     started_at: Option<Instant>,
     /// How many steps have given a list: each list's number ([`Batch::made`]).
     made: u64,
+    line: Option<live::Driver>,
 }
 
 static MACHINE: LazyLock<Mutex<Machine>> =
-    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0 }));
+    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None }));
+
+static LINE_WAKE: Condvar = Condvar::new();
+
+impl Machine {
+    fn drive_line(&mut self, update: LineUpdate, at_ms: u64, given: &Given) -> LineUpdate {
+        let Some(line) = &mut self.line else { return update };
+        let before = line.wake();
+        let update = line.reduce(&mut self.client, update, at_ms, given);
+        if line.wake() != before {
+            LINE_WAKE.notify_one();
+        }
+        update
+    }
+}
+
+fn line_clock() {
+    let mut machine = machine();
+    while !NOT_KEPT.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) {
+        let wake = machine.line.as_ref().and_then(live::Driver::wake);
+        if let Some((scope, at)) = wake {
+            let now = live::now_ms();
+            if now >= at {
+                line_step(&mut machine, LineEvent::Tick { scope }, now);
+                continue;
+            }
+            // Recheck the boot clock after suspend, even on platforms whose condition
+            // variable timeout counts only awake time.
+            let wait = Duration::from_millis((at - now).min(1000));
+            machine = LINE_WAKE.wait_timeout(machine, wait).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+        } else {
+            machine = LINE_WAKE.wait(machine).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+/// Drive an elapsed core deadline and give the socket worker the next wait time.
+pub(super) fn line_deadline() -> Option<u64> {
+    let mut machine = machine();
+    let (scope, due) = machine.line.as_ref()?.wake()?;
+    let now = live::now_ms();
+    if due <= now {
+        line_step(&mut machine, LineEvent::Tick { scope }, now);
+    }
+    machine.line.as_ref()?.wake().map(|(_, due)| due)
+}
+
+pub(super) fn line_event(event: LineEvent) {
+    let mut machine = machine();
+    if machine.started && machine.line.is_some() && line_io_allowed() {
+        line_step(&mut machine, event, live::now_ms());
+    }
+}
+
+// A preference change while Offline still belongs to core. Its result cannot send.
+pub(super) fn line_configuration(event: LineEvent) {
+    let mut machine = machine();
+    if machine.started && machine.line.is_some() && !QUITTING.load(Ordering::SeqCst) {
+        line_step(&mut machine, event, live::now_ms());
+    }
+}
+
+fn line_step(machine: &mut Machine, event: LineEvent, at_ms: u64) {
+    let given = given();
+    let update = machine.client.line_happened(event, at_ms, &given);
+    let update = machine.drive_line(update, at_ms, &given);
+    queue_batch(machine, update, Cause::Other);
+}
+
+pub(super) fn line_io_allowed() -> bool {
+    !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) && !NOT_KEPT.load(Ordering::SeqCst)
+}
+
+pub(super) fn line_grant(permit: LinePermit) -> Option<LineSend> {
+    let mut machine = machine();
+    if !machine.started || !line_io_allowed() {
+        return None;
+    }
+    let grant = machine.client.waits_for_line(permit, live::now_ms());
+    // W13 forwards these local delivery outcomes at this same boundary.
+    let _ = machine.client.take_line_deliveries();
+    grant
+}
 
 fn machine() -> MutexGuard<'static, Machine> {
     MACHINE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -133,6 +216,7 @@ enum Cause {
 struct Batch {
     epoch: u64,
     dos: Vec<Do>,
+    line: Vec<LineEffect>,
     cause: Cause,
     /// The step's number: the worker is given the lists in this order (read by its test).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -142,7 +226,7 @@ struct Batch {
 #[cfg(test)]
 impl Batch {
     fn of(epoch: u64, dos: Vec<Do>, cause: Cause) -> Batch {
-        Batch { epoch, dos, cause, made: 0 }
+        Batch { epoch, dos, line: Vec::new(), cause, made: 0 }
     }
 }
 
@@ -173,7 +257,7 @@ fn tell_for(event: Happened, app_request: Option<u64>) {
     if let Happened::Offline(on) = event {
         OFFLINE.store(on, Ordering::SeqCst);
     }
-    step(|machine| {
+    step_with_line(|machine| {
         if !machine.started {
             if let Some(request) = app_request {
                 app_calls::finish(request, core::AppResult::Stopped);
@@ -197,22 +281,39 @@ fn tell_for(event: Happened, app_request: Option<u64>) {
             }
             _ => Cause::Other,
         };
-        Some((machine.client.happened(event, &given()), cause))
+        let given = given();
+        let update = if machine.line.is_some() {
+            let now = live::now_ms();
+            let update = machine.client.happened_with_line(event, now, &given);
+            machine.drive_line(update, now, &given)
+        } else {
+            LineUpdate { things: machine.client.happened(event, &given), ..Default::default() }
+        };
+        Some((update, cause))
     });
 }
 
 /// One step of the machine, and **its list given to the worker under the same lock** (the
 /// review's MUST 2, W7c item 1): the lists reach the worker in the order of the steps that
 /// made them, so a `Forget` never overtakes an older `Keep` or `Hand`.
+#[cfg(test)]
 fn step(reduce: impl FnOnce(&mut Machine) -> Option<(Vec<Do>, Cause)>) {
+    step_with_line(|machine| reduce(machine).map(|(things, cause)| (LineUpdate { things, ..Default::default() }, cause)));
+}
+
+fn step_with_line(reduce: impl FnOnce(&mut Machine) -> Option<(LineUpdate, Cause)>) {
     let mut machine = machine();
-    let Some((dos, cause)) = reduce(&mut machine) else { return };
-    if dos.is_empty() {
+    if let Some((update, cause)) = reduce(&mut machine) {
+        queue_batch(&mut machine, update, cause);
+    }
+}
+
+fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
+    if update.things.is_empty() && update.effects.is_empty() {
         return;
     }
     machine.made += 1;
-    let batch = Batch { epoch: machine.epoch, dos, cause, made: machine.made };
-    send_job(Job::Batch(batch));
+    send_job(Job::Batch(Batch { epoch: machine.epoch, dos: update.things, line: update.effects, cause, made: machine.made }));
 }
 
 /// Offline mode switched by the person (before anything else is done for it when it goes on,
@@ -469,6 +570,16 @@ pub fn install(ui: &ui::MainWindow) {
     app_global.set_nexus_email(email.as_str().into());
     OFFLINE.store(offline, Ordering::SeqCst);
     machine().app = Some(app());
+    if let Some(steering) = test_var("NEXUS_TEST_LIVE_LINE").and_then(|value| match value.as_str() {
+        "1" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    }) {
+        machine().line = Some(live::Driver::new(steering));
+        if std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock).is_err() {
+            machine().line = None;
+        }
+    }
     send_job(Job::Legacy(legacy));
     send_job(Job::Start);
     // A tick: the machine keeps its own times. And what the journal has waiting.
@@ -491,9 +602,19 @@ pub fn install(ui: &ui::MainWindow) {
 pub fn stop() {
     QUITTING.store(true, Ordering::SeqCst);
     let mut machine = machine();
-    machine.client.stop();
+    stop_machine(&mut machine);
     machine.started = false;
     machine.epoch += 1;
+}
+
+fn stop_machine(machine: &mut Machine) {
+    if machine.line.is_some() {
+        machine.client.stop_with_line();
+        machine.line = None;
+        LINE_WAKE.notify_one();
+    } else {
+        machine.client.stop();
+    }
 }
 
 fn press_on(_weak: &slint::Weak<ui::MainWindow>, press: Press) {
@@ -568,18 +689,22 @@ fn run(paths: &config::Paths, batch: Batch) {
     }
 }
 
-fn run_current(paths: &config::Paths, batch: Batch) -> Done {
+fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
     let start = matches!(batch.cause, Cause::Start);
     let epoch = batch.epoch;
+    let line = std::mem::take(&mut batch.line);
     match perform(paths, batch) {
         Done::All => {}
         Done::NotKept => {
             not_kept();
             return Done::NotKept;
         }
-        // A write of the journal's or Diagnostics' that did not finish: told to nobody (the
-        // machine asks again), and nothing after it in the list is done.
-        Done::Stopped => return Done::Stopped,
+        // The journal or Diagnostics can ask again. Retire a pending opening immediately
+        // through core, without running effects after the unfinished write.
+        Done::Stopped => {
+            close_unperformed_openings(epoch, line);
+            return Done::Stopped;
+        }
     }
     if start {
         // Who is signed in, for the journal and Diagnostics: what was kept, as the start left
@@ -591,7 +716,46 @@ fn run_current(paths: &config::Paths, batch: Batch) -> Done {
         });
     }
     app_calls::publish();
+    for effect in line {
+        perform_line(epoch, effect);
+    }
     Done::All
+}
+
+fn close_unperformed_openings(epoch: u64, effects: Vec<LineEffect>) {
+    for effect in effects {
+        let LineEffect::Open { permit, .. } = effect else { continue };
+        let mut machine = machine();
+        if machine.epoch != epoch || QUITTING.load(Ordering::SeqCst) {
+            return;
+        }
+        if machine.line.as_mut().is_some_and(|line| line.take_opening(permit.line)) {
+            line_step(&mut machine, LineEvent::Closed { line: permit.line }, live::now_ms());
+        }
+    }
+}
+
+fn perform_line(epoch: u64, effect: LineEffect) {
+    match effect {
+        LineEffect::Open { permit, deadline_ms } => {
+            let nexus = view().record.saved.as_ref()
+                .and_then(|saved| saved.get("nexus")?.as_str().map(str::to_owned));
+            let mut machine = machine();
+            if machine.epoch != epoch || QUITTING.load(Ordering::SeqCst) {
+                return;
+            }
+            let Some(line) = &mut machine.line else { return };
+            if !line.open(permit, deadline_ms, nexus.as_deref()) {
+                line_step(&mut machine, LineEvent::Closed { line: permit.line }, live::now_ms());
+            }
+        }
+        LineEffect::Show { words, .. } => {
+            on_window(epoch, move || {
+                crate::controller::with(|ctl| ctl.ui.global::<ui::Settings>().set_nexus_live(words.into()));
+            });
+        }
+        _ => {}
+    }
 }
 
 /// A keep or a forget did not hold (W7c item 2): the machine stops for the rest of this run,
@@ -601,7 +765,7 @@ fn not_kept() {
     NOT_KEPT.store(true, Ordering::SeqCst);
     {
         let mut machine = machine();
-        machine.client.stop();
+        stop_machine(&mut machine);
         machine.started = false;
         machine.epoch += 1;
     }
@@ -635,6 +799,7 @@ fn not_kept_shown() {
     app.set_login_error(NOT_KEPT_WORDS.into());
     app.set_nexus_notice("".into());
     ui.global::<ui::Settings>().set_nexus_row(NOT_KEPT_WORDS.into());
+    ui.global::<ui::Settings>().set_nexus_live("".into());
     crate::controller::with(|ctl| ctl.toast(NOT_KEPT_WORDS));
 }
 
@@ -653,7 +818,7 @@ fn wait_or_quit(pause: Duration) -> bool {
 /// The machine's start: what is kept, read on this thread; then `start`. What it says is
 /// done as any list is.
 fn start_machine(paths: &config::Paths) -> Option<Batch> {
-    let (kept, mut view) = loop {
+    let (mut kept, mut view) = loop {
         match read_kept(paths) {
             Ok(read) => break read,
             Err(_) => {
@@ -669,7 +834,7 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
     };
     record_decision_kept_before(paths, &kept, &mut view.record);
     *VIEW.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = view;
-    let batch = {
+    let (batch, boot_offline) = {
         let mut machine = machine();
         let app = machine.app.clone()?;
         machine.client.stop();
@@ -677,13 +842,31 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
         machine.started = true;
         machine.started_at = Some(Instant::now());
         machine.asks.clear();
-        let dos = machine.client.start(app, kept, &given());
+        let given = given();
+        let boot_offline = machine.line.is_some().then(|| {
+            kept.offline = OFFLINE.load(Ordering::SeqCst);
+            kept.offline
+        });
+        let update = if machine.line.is_some() {
+            let update = machine.client.start_with_line(app, kept, &given);
+            machine.drive_line(update, live::now_ms(), &given)
+        } else {
+            LineUpdate { things: machine.client.start(app, kept, &given), ..Default::default() }
+        };
         machine.made += 1;
-        Batch { epoch: machine.epoch, dos, cause: Cause::Start, made: machine.made }
+        let batch = Batch { epoch: machine.epoch, dos: update.things, line: update.effects, cause: Cause::Start, made: machine.made };
+        (batch, boot_offline)
     };
     note(format_args!("client started"));
-    // Diagnostics sends through this machine, and tells it of Offline at the switch.
-    on_window(batch.epoch, || crate::diagnostics::attach(tell));
+    // Once attached, future switches arrive through Diagnostics. Reconcile any switch
+    // the person made after the live machine started but before this window turn.
+    on_window(batch.epoch, move || {
+        crate::diagnostics::attach(tell);
+        let offline = OFFLINE.load(Ordering::SeqCst);
+        if boot_offline.is_some_and(|before| before != offline) {
+            tell(Happened::Offline(offline));
+        }
+    });
     Some(batch)
 }
 
