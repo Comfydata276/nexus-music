@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Name, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalDo, Keep, Kept, LineEffect,
-    LineEvent, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
+    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
 };
 use nexus_core::nexus::proto::{self, Version};
 use nexus_core::origin::{Address, HandoverSource};
