@@ -1149,8 +1149,11 @@ impl Controller {
                     move |client| client.create_playlist(&name, &ids).map(|playlist| (playlist, ids)),
                     move |ctl, result| match result {
                         Ok((playlist, ids)) => {
-                            ctl.added.borrow_mut().create(&playlist.id, &ids, chrono::Utc::now().timestamp());
-                            ctl.share_soon();
+                            let at = chrono::Utc::now().timestamp();
+                            ctl.change_added(move |added| {
+                                added.create(&playlist.id, &ids, at);
+                                true
+                            });
                             ctl.toast(format!("Created “{label}”"));
                             ctl.reload_playlists();
                         }
@@ -1193,7 +1196,11 @@ impl Controller {
                             // (Back to the usual choices, on every device.)
                             ctl.choose(nexus_core::step::Change::Usual { key: key.clone() });
                             if let Route::Playlist(id) = &page {
-                                ctl.added.borrow_mut().forget(id);
+                                let id = id.clone();
+                                ctl.change_added(move |added| {
+                                    added.forget(&id);
+                                    false
+                                });
                             }
                             ctl.toast("Playlist deleted");
                             ctl.reload_playlists();
@@ -1220,7 +1227,7 @@ impl Controller {
                 // report whatever is wrong.
                 let Ok(playlist) = result else { return ctl.add_songs_to_playlist(playlist_id, songs) };
                 // Note what's in it now, so the songs about to be added can be told apart.
-                ctl.added.borrow_mut().notice(&playlist_id, &playlist.songs, chrono::Utc::now().timestamp());
+                ctl.notice_added(&playlist_id, &playlist.songs);
                 let present: std::collections::HashSet<&str> = playlist.songs.iter().map(|s| s.id.as_str()).collect();
                 let fresh: Vec<Song> = songs.iter().filter(|s| !present.contains(s.id.as_str())).cloned().collect();
                 let repeats = songs.len() - fresh.len();
@@ -1261,8 +1268,11 @@ impl Controller {
             move |client| client.add_to_playlist(&playlist_id, &ids).map(|()| (playlist_id, ids)),
             move |ctl, result| match result {
                 Ok((playlist_id, ids)) => {
-                    ctl.added.borrow_mut().record(&playlist_id, &ids, chrono::Utc::now().timestamp());
-                    ctl.share_soon();
+                    let at = chrono::Utc::now().timestamp();
+                    ctl.change_added(move |added| {
+                        added.record(&playlist_id, &ids, at);
+                        true
+                    });
                     ctl.invalidate(&key);
                     ctl.toast(format!("Added to “{name}”"));
                     if ctl.current_route() == Some(page) {

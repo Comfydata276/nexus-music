@@ -2,9 +2,8 @@
 //!
 //! Saving the queue means turning thousands of songs into text and putting it on disk. Done
 //! on the window's thread that is a pause in everything on screen, so it is handed to one
-//! thread here instead. When several versions of the same file are waiting, only the newest
-//! is written. Nothing else is written here: every other file is written where it changes,
-//! by the thread that changes it (`docs/FILES.md`).
+//! thread here instead. Queue writes to the same file can coalesce between transactions.
+//! Shared-profile transactions run here too, ordered with the local queue files.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,6 +15,7 @@ type Make = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 enum Job {
     Write(PathBuf, Make),
     Remove(PathBuf),
+    Transaction(Box<dyn FnOnce() + Send>),
     /// Answered once everything asked for before it has been tried: with whether the last
     /// write of every file was done.
     Sync(Sender<bool>),
@@ -42,6 +42,12 @@ impl Saver {
         let _ = self.jobs.send(Job::Remove(path));
     }
 
+    /// Enqueues an ordered, non-coalescing disk transaction. It may post its
+    /// completion to the window, but must never wait for the window or network.
+    pub fn transaction(&self, work: impl FnOnce() + Send + 'static) {
+        let _ = self.jobs.send(Job::Transaction(Box::new(work)));
+    }
+
     /// Waits until everything asked for so far has been tried, and says whether it is on the
     /// disk: false if the last write of any file failed (it is not said to be done), or if
     /// five seconds went by first. For when the app is closing, or a file is about to be read
@@ -63,11 +69,19 @@ fn work(waiting: Receiver<Job>) {
             .iter()
             .map(|job| match job {
                 Job::Write(path, _) | Job::Remove(path) => Some(path.clone()),
-                Job::Sync(_) => None,
+                Job::Sync(_) | Job::Transaction(_) => None,
             })
             .collect();
+        let next_transaction = batch.iter().enumerate().rev().scan(batch.len(), |end, (index, job)| {
+            let limit = *end;
+            if matches!(job, Job::Transaction(_)) {
+                *end = index;
+            }
+            Some(limit)
+        }).collect::<Vec<_>>();
         for (index, job) in batch.into_iter().enumerate() {
-            let superseded = paths[index].is_some() && paths[index + 1..].contains(&paths[index]);
+            let limit = next_transaction[paths.len() - 1 - index];
+            let superseded = paths[index].is_some() && paths[index + 1..limit].contains(&paths[index]);
             match job {
                 _ if superseded => {}
                 Job::Write(path, make) => {
@@ -85,6 +99,7 @@ fn work(waiting: Receiver<Job>) {
                         _ => failed.remove(&path),
                     };
                 }
+                Job::Transaction(work) => work(),
                 Job::Sync(done) => {
                     let _ = done.send(failed.is_empty());
                 }

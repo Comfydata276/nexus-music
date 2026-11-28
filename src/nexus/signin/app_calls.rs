@@ -73,6 +73,7 @@ pub(super) fn publish() {
         changed
     };
     crate::listening::session_changed();
+    crate::controller::post(|ctl| ctl.shared_session_changed());
     if changed {
         crate::requests::refresh();
     }

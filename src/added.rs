@@ -22,7 +22,7 @@ pub use nexus_core::time::parse_time;
 
 #[derive(Default)]
 pub struct Added {
-    path: PathBuf,
+    path: Option<PathBuf>,
     kept: Kept,
 }
 
@@ -30,41 +30,79 @@ fn ids(songs: &[Song]) -> Vec<&str> {
     songs.iter().map(|song| song.id.as_str()).collect()
 }
 
+fn decode(bytes: &[u8]) -> serde_json::Result<Kept> {
+    let checked = serde_json::from_slice::<Kept>(bytes);
+    match checked {
+        Ok(kept) if !kept.lists.is_empty() || !kept.seen.is_empty() => Ok(kept),
+        // Before notes were shared the keys themselves were playlists, each
+        // with undated first observations. Keep their dates for this PC only.
+        empty => {
+            match serde_json::from_slice::<HashMap<String, HashMap<String, Vec<i64>>>>(bytes) {
+                Ok(old) => Ok(Kept {
+                    seen: old.keys().cloned().collect(),
+                    lists: old.into_iter().map(|(playlist, songs)| (
+                        playlist, songs.into_iter().map(|(id, times)| (id, Note { times, at: 0 })).collect()
+                    )).collect(),
+                }),
+                Err(error) => empty.and_then(|kept| {
+                    // Kept allows unknown fields for compatibility with the
+                    // older map. Reject invalid data that only reads as empty.
+                    let json: serde_json::Value = serde_json::from_slice(bytes)?;
+                    if json.as_object().is_some_and(|object| object.keys().all(|key| key == "seen" || key == "lists")) {
+                        Ok(kept)
+                    } else {
+                        Err(error)
+                    }
+                }),
+            }
+        }
+    }
+}
+
 impl Added {
     pub fn load(path: PathBuf) -> Added {
-        let bytes = fs::read(&path).unwrap_or_default();
-        let kept: Kept = match serde_json::from_slice::<Kept>(&bytes) {
-            Ok(kept) if !kept.lists.is_empty() || !kept.seen.is_empty() => kept,
-            // The file as written before notes were shared: just the times, which were when
-            // this PC first saw each song. They are kept for its own display, with no time
-            // on the note: never shared.
-            _ => match serde_json::from_slice::<HashMap<String, HashMap<String, Vec<i64>>>>(&bytes) {
-                Ok(old) => Kept {
-                    seen: old.keys().cloned().collect(),
-                    lists: old
-                        .into_iter()
-                        .map(|(playlist, songs)| (playlist, songs.into_iter().map(|(id, times)| (id, Note { times, at: 0 })).collect()))
-                        .collect(),
-                },
-                Err(_) => Kept::default(),
-            },
-        };
-        Added { path, kept }
+        let kept = fs::read(&path).ok().and_then(|bytes| decode(&bytes).ok()).unwrap_or_default();
+        Added { path: Some(path), kept }
+    }
+
+    pub(crate) fn read_released(path: &std::path::Path) -> std::io::Result<Kept> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(decode(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Kept::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn into_kept(self) -> Kept {
+        self.kept
+    }
+
+    pub(crate) fn kept(&self) -> &Kept {
+        &self.kept
+    }
+
+    pub(crate) fn detached(kept: Kept) -> Self {
+        Self { path: None, kept }
     }
 
     /// In passing, always: it is written on the window's thread when the server has taken an
     /// edit, a look at a playlist or a scan has noted something, or other devices' notes are
     /// taken in; never inside a press (`docs/FILES.md`).
     fn save(&self) {
-        if let Ok(json) = serde_json::to_vec(&self.kept) {
-            let _ = crate::config::write_in_passing(&self.path, &json);
+        if let Some(path) = &self.path
+            && let Ok(json) = serde_json::to_vec(&self.kept) {
+            let _ = crate::config::write_in_passing(path, &json);
         }
     }
 
     /// Notes what a playlist holds, as just read from the server, for this PC's own "Date
     /// added". Nothing it notes is shared.
     pub fn notice(&mut self, playlist: &str, songs: &[Song], now: i64) {
-        if self.kept.notice(playlist, &ids(songs), now) {
+        self.notice_ids(playlist, &ids(songs), now);
+    }
+
+    pub(crate) fn notice_ids(&mut self, playlist: &str, ids: &[&str], now: i64) {
+        if self.kept.notice(playlist, ids, now) {
             self.save();
         }
     }

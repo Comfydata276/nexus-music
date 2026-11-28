@@ -59,7 +59,7 @@ impl Import {
     }
 }
 
-pub(super) struct Profile {
+pub(crate) struct Profile {
     pub(super) stream: Stream,
     pub(super) outbox: Outbox,
     pub(super) replica: Replica,
@@ -235,6 +235,16 @@ impl Profile {
         }
     }
 
+    pub(super) fn inherits(
+        scope: Scope, folder: &str, decision: Option<&crate::config::Legacy>, released: &crate::config::Settings,
+    ) -> bool {
+        let who = crate::config::Legacy::who(&scope.backend.to_hex(), scope.account.get());
+        decision.is_some_and(|legacy| {
+            legacy.carried_to.as_deref() == Some(who.as_str()) && legacy.stem() == folder
+                && legacy.server == released.server && legacy.username == released.username
+        })
+    }
+
     /// R1's kept decision proves ownership of the released files. The tag is
     /// from the settings before handing the player the current music login.
     pub(super) fn adopt(
@@ -244,13 +254,8 @@ impl Profile {
         released: &crate::config::Settings,
         added: notes::Kept,
     ) -> Self {
-        let who = crate::config::Legacy::who(&scope.backend.to_hex(), scope.account.get());
         let tag = released.account();
-        let inherited = decision.is_some_and(|legacy| {
-            legacy.carried_to.as_deref() == Some(who.as_str()) && legacy.stem() == folder
-                && legacy.server == released.server && legacy.username == released.username
-        });
-        if !inherited {
+        if !Self::inherits(scope, folder, decision, released) {
             return Self::new(scope, step::Choices::default(), notes::Kept::default(), released.sync);
         }
         let mut choices = released.choices.clone();
@@ -347,7 +352,7 @@ impl Profile {
             added_owner: Some(owner),
             choices: &self.choices,
             added: &added,
-            legacy_account: self.released_tag.as_deref().map(|tag| record::AdoptedLogin { owner, tag }),
+            legacy_account: Some(record::AdoptedLogin { owner, tag: self.tag() }),
             now,
         };
         let Some(_) = self.outbox.bootstrap(None, self.enabled, Some(source))? else {
@@ -355,6 +360,89 @@ impl Profile {
         };
         self.import.planned = true;
         self.import.left = self.outbox.pending().len();
+        Ok(true)
+    }
+
+    fn tag(&self) -> &str {
+        self.released_tag.as_deref().unwrap_or("local")
+    }
+
+    pub(super) fn shown(&self) -> step::Shown {
+        if !self.import.planned {
+            return self.choices.shown(self.tag());
+        }
+        let items = self.outbox.visible_items(&self.replica);
+        let mut shown = step::Shown {
+            pins: record::pin_order(items.iter().copied()).into_iter().map(str::to_owned).collect(),
+            ..Default::default()
+        };
+        for item in items {
+            match item {
+                record::Item::Theme { name } => shown.theme.clone_from(name),
+                record::Item::List { key, shuffle, sort, descending, sort_chosen } => {
+                    shown.lists.insert(key.clone(), nexus_core::sync::ListPrefs {
+                        shuffle: *shuffle, sort: *sort as usize, descending: *descending, sort_chosen: *sort_chosen,
+                        ..Default::default()
+                    });
+                }
+                _ => {}
+            }
+        }
+        shown
+    }
+
+    pub(super) fn choose(&mut self, change: step::Change, at: i64) -> Result<(), wire::BadMessage> {
+        if !self.import.planned {
+            let tag = self.tag().to_owned();
+            self.choices.change(&tag, change);
+        } else if let Some(edit) = self.outbox.choice(&self.replica, change, at)? {
+            self.outbox.push(edit);
+        }
+        Ok(())
+    }
+
+    pub(super) fn visible_added(&self) -> notes::Kept {
+        if !self.import.planned {
+            return self.added.clone();
+        }
+        let mut added = self.added.clone();
+        for notes in added.lists.values_mut() {
+            notes.retain(|_, note| note.at == 0);
+        }
+        for item in self.outbox.visible_items(&self.replica) {
+            if let record::Item::Dates { playlist, song, dates } = item {
+                let key = item.key();
+                let at = self.outbox.visible_date(&key, self.replica.items.get(&key)).unwrap_or_default();
+                added.seen.insert(playlist.clone());
+                added.lists.entry(playlist.clone()).or_default()
+                    .insert(song.clone(), notes::Note { times: dates.clone(), at });
+            }
+        }
+        added
+    }
+
+    pub(super) fn edit_added(
+        &mut self, change: impl FnOnce(&mut crate::added::Added),
+    ) -> Result<bool, wire::BadMessage> {
+        let before = self.visible_added();
+        let mut added = crate::added::Added::detached(before.clone());
+        change(&mut added);
+        let after = added.into_kept();
+        if before == after {
+            return Ok(false);
+        }
+        if self.import.planned {
+            for (playlist, songs) in &after.lists {
+                for (song, note) in songs {
+                    if note.at > 0 && before.lists.get(playlist).and_then(|list| list.get(song)) != Some(note) {
+                        self.outbox.push(Edit::new(note.at, record::Item::Dates {
+                            playlist: playlist.clone(), song: song.clone(), dates: note.times.clone(),
+                        })?);
+                    }
+                }
+            }
+        }
+        self.added = after;
         Ok(true)
     }
 

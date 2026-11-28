@@ -12,6 +12,7 @@
 // Kept beside the released driver until record and queue can switch together.
 #[allow(dead_code)]
 mod profile;
+pub(crate) mod shared;
 #[allow(dead_code)]
 mod network;
 
@@ -80,13 +81,24 @@ pub fn read(client: &Client) -> ApiResult<Answers> {
 /// request: one answer, two readers, neither waiting for the other. (Not handed over at
 /// all if the answer can't be read that way.)
 pub fn read_both(client: &Client, listed: impl FnOnce(Vec<crate::subsonic::Playlist>)) -> ApiResult<Answers> {
+    read_legacy(client, listed, || true)
+}
+
+fn read_legacy(
+    client: &Client,
+    listed: impl FnOnce(Vec<crate::subsonic::Playlist>),
+    permitted: impl Fn() -> bool,
+) -> ApiResult<Answers> {
+    if !permitted() {
+        return Err(ApiError::NotSubsonic("The shared record exchange was stopped.".into()));
+    }
     let (playlists, stated) = client.playlists_both()?;
     if let Some(playlists) = playlists {
         listed(playlists);
     }
     let listed = stated;
     let (playlist, date, received) = match find(&listed.value, client.username()) {
-        Found::Ours(id) => {
+        Found::Ours(id) if permitted() => {
             let answer = client.playlist_stated(&id)?;
             (Some(answer.value), answer.date, answer.received)
         }
@@ -144,6 +156,10 @@ impl Turn {
         true
     }
 
+    pub fn busy(&self) -> bool {
+        self.out.get()
+    }
+
     /// Another turn is wanted after this one.
     pub fn again(&self) {
         self.again.set(true);
@@ -161,6 +177,50 @@ impl Turn {
     /// for another after it is forgotten; whoever wants one asks again.
     pub fn let_go(&self) {
         self.again.set(false);
+    }
+}
+
+/// A cutover cancels permission for follow-up requests, then waits for the
+/// already admitted exchange, saves and standalone queue reads to return.
+pub(crate) struct LegacySharing {
+    permit: std::cell::RefCell<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    queue_reads: std::cell::Cell<usize>,
+}
+
+impl Default for LegacySharing {
+    fn default() -> Self {
+        Self {
+            permit: std::cell::RefCell::new(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            queue_reads: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl LegacySharing {
+    fn allowed(&self) -> bool {
+        self.permit.borrow().load(Ordering::Acquire)
+    }
+
+    fn permit(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.permit.borrow().clone()
+    }
+
+    fn fence(&self) {
+        self.permit.borrow().store(false, Ordering::Release);
+    }
+
+    fn open(&self) {
+        if !self.allowed() {
+            *self.permit.borrow_mut() = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        }
+    }
+
+    fn queue_read_started(&self) {
+        self.queue_reads.set(self.queue_reads.get() + 1);
+    }
+
+    fn queue_read_finished(&self) {
+        self.queue_reads.set(self.queue_reads.get() - 1);
     }
 }
 
@@ -418,7 +478,7 @@ pub fn looked(id: &str, answer: ApiResult<Song>) -> Looked {
 
 impl Controller {
     fn sync_on(&self) -> bool {
-        self.settings.borrow().sync && self.client().is_some() && !self.is_offline()
+        self.legacy_sharing.allowed() && self.settings.borrow().sync && self.client().is_some() && !self.is_offline()
     }
 
     /// The name this device gives when it saves the queue, so it can tell its own from others'.
@@ -442,6 +502,9 @@ impl Controller {
 
     /// Starts keeping in step: now, and every so often from here on.
     pub fn start_sync(self: &Rc<Self>) {
+        if self.manage_shared_start() {
+            return;
+        }
         self.let_go();
         self.queue_owner.looks_forgotten();
         // (What is shown is the choices as this sign-in has them.)
@@ -464,6 +527,7 @@ impl Controller {
     }
 
     pub fn stop_sync(&self) {
+        self.end_shared_profile();
         self.sync_look_timer.stop();
         self.sync_timer.stop();
         self.queue_timer.stop();
@@ -533,7 +597,7 @@ impl Controller {
 
     /// Something that's shared changed here: pass it on once things have settled.
     pub fn share_soon(&self) {
-        if self.settings.borrow().sync {
+        if self.legacy_sharing.allowed() && self.settings.borrow().sync {
             self.sync_timer.start(slint::TimerMode::SingleShot, SETTLE, || {
                 with(|ctl| {
                     ctl.share_now(false);
@@ -554,6 +618,9 @@ impl Controller {
     /// `choose`, written as `durable` says: in passing for a choice that came from afar (a
     /// jam's guest turning shuffle on). Still kept before it is shown as made.
     pub fn choose_saving(&self, change: Change, durable: crate::config::Durable) -> bool {
+        if self.choose_shared(&change) {
+            return false;
+        }
         let before = self.settings.borrow().choices.clone();
         {
             let mut settings = self.settings.borrow_mut();
@@ -629,8 +696,9 @@ impl Controller {
         if look {
             self.queue_owner.look_sent();
         }
+        let permit = self.legacy_sharing.permit();
         self.api_pool.spawn(move || {
-            let answers = read_both(&client, |playlists| {
+            let answers = read_legacy(&client, |playlists| {
                 // The list of playlists, as the sidebar and the pages show it: what a look
                 // used to ask for a second time. Drawn now, not when the exchange is done.
                 if look {
@@ -640,7 +708,7 @@ impl Controller {
                         }
                     });
                 }
-            });
+            }, || permit.load(Ordering::Acquire));
             post(move |ctl| {
                 if look {
                     ctl.queue_owner.look_back();
@@ -704,10 +772,11 @@ impl Controller {
             // Step 4.
             Outcome::Stop(Stop::Disagree) if !again => {
                 // (Still this exchange: nothing else begins until it is back.)
+                let permit = self.legacy_sharing.permit();
                 self.api_pool.spawn(move || {
                     // (The sidebar was drawn from the first asking; this one is the
                     // exchange's alone.)
-                    let answers = read(&client);
+                    let answers = read_legacy(&client, |_| {}, || permit.load(Ordering::Acquire));
                     post(move |ctl| ctl.answered(session, client, answers, true));
                 });
                 return;
@@ -871,7 +940,7 @@ impl Controller {
 
     /// Saves the queue on the server once things have settled.
     fn save_queue_soon(&self) {
-        if self.settings.borrow().sync {
+        if self.legacy_sharing.allowed() && self.settings.borrow().sync {
             self.queue_timer.start(slint::TimerMode::SingleShot, SETTLE, || {
                 with(|ctl| ctl.upload_queue());
             });
@@ -918,9 +987,11 @@ impl Controller {
         }
         let (session, live) = (self.session.load(Ordering::SeqCst), self.session.clone());
         let prepared = self.queue_owner.prepared();
+        let permit = self.legacy_sharing.permit();
         self.api_pool.spawn(move || {
             // Steps 1 and 2.
             let (go, clock) = match handover::first(&here) {
+                _ if !permit.load(Ordering::Acquire) => (false, None),
                 First::Save => (true, None),
                 First::Read => match client.play_queue_timed() {
                     Ok(theirs) => {
@@ -959,9 +1030,12 @@ impl Controller {
         let session = self.session.load(Ordering::SeqCst);
         let number = self.queue_owner.look_began();
         self.queue_owner.look_sent();
+        self.legacy_sharing.queue_read_started();
+        let permit = self.legacy_sharing.permit();
         self.api_pool.spawn(move || {
-            let theirs = client.play_queue_timed();
+            let theirs = permit.load(Ordering::Acquire).then(|| client.play_queue_timed());
             post(move |ctl| {
+                ctl.legacy_sharing.queue_read_finished();
                 ctl.queue_owner.look_back();
                 // (An answer that comes after a later look's has nothing to say: that one
                 // has decided already, from what the server held more lately.)
@@ -969,10 +1043,11 @@ impl Controller {
                     return;
                 }
                 match theirs {
-                    Ok(theirs) => ctl.looked_at_queue(theirs),
+                    Some(Ok(theirs)) => ctl.looked_at_queue(theirs),
                     // The server couldn't be asked: an offer made from an earlier answer
                     // is no longer known to stand, and is not left there to be pressed.
-                    Err(_) => ctl.withdraw_offer(),
+                    Some(Err(_)) => ctl.withdraw_offer(),
+                    None => {}
                 }
             });
         });

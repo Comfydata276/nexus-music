@@ -75,6 +75,12 @@ pub enum LineStatus {
     Reopening,
 }
 
+impl LineStatus {
+    pub fn words(self) -> &'static str {
+        words::line(self)
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineEffect {

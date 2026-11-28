@@ -1026,7 +1026,8 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
             Do::AppResult { .. } => true,
             Do::Hand(hand) => {
                 let cause = cause.clone();
-                on_window(epoch, move || hand_over(hand, &cause));
+                let sharing = matches!(&hand, Hand::Login { .. }).then(|| shared_entry(paths)).flatten();
+                on_window(epoch, move || hand_over(hand, &cause, sharing));
                 true
             }
             Do::Show(shown) => {
@@ -1355,7 +1356,19 @@ fn request_hello(url: &str, status: u16, body: &[u8]) -> Option<proto::Hello> {
 /// with. **The music server's address is checked as one the backend handed over** (design
 /// 7.1), by the request that actually handed it (at a start, the one recorded with it): one
 /// under the Nexus server's own paths is never used, here or at any later start.
-fn hand_over(hand: Hand, cause: &Cause) {
+fn shared_entry(paths: &config::Paths) -> Option<crate::sync::shared::Entry> {
+    use nexus_core::nexus::{proto::BackendId, write::Scope};
+    let saved = read_saved(view().record.saved.as_ref()?)?;
+    let scope = Scope {
+        backend: BackendId::from_hex(&saved.backend_id)?,
+        account: saved.account,
+        device: account::DeviceId::new(saved.device)?,
+        restore: saved.restore,
+    };
+    crate::sync::shared::Entry::inspect(&paths.settings, scope, legacy_now().clone())
+}
+
+fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Entry>) {
     match hand {
         Hand::Login { login, generation } => {
             let record = view().record.clone();
@@ -1387,7 +1400,7 @@ fn hand_over(hand: Hand, cause: &Cause) {
                 if ctl.client().is_some() && ctl.account() == folder {
                     ctl.music_login_renewed(&music, (music.count, generation));
                 } else {
-                    ctl.signed_in_with(&music, (music.count, generation), &folder, legacy, &nexus, &email);
+                    ctl.hand_profile(sharing, music, (music.count, generation), folder, legacy, nexus, email);
                 }
             });
         }

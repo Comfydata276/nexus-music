@@ -299,10 +299,70 @@ impl Outbox {
         Ok(disposition)
     }
 
+    /// The visible record, with local intentions layered on the checked replica.
+    pub fn visible_items<'a>(&'a self, replica: &'a Replica) -> Vec<&'a Item> {
+        let keys: BTreeSet<_> = replica.items.keys().cloned()
+            .chain(self.pending.iter().map(|edit| edit.item.key()))
+            .collect();
+        keys.iter().filter_map(|key| self.visible(key, replica.items.get(key))).collect()
+    }
+
+    /// Convert one app choice using the visible list fields and pin order at
+    /// the press. The other fields of a list travel with the chosen field.
+    pub fn choice(&self, replica: &Replica, change: LegacyChange, at: i64) -> Result<Option<Edit>, BadMessage> {
+        let list = |key: &str| {
+            let key = Key::List(key.to_owned());
+            match self.visible(&key, replica.items.get(&key)) {
+                Some(Item::List { shuffle, sort, descending, sort_chosen, .. }) => (*shuffle, *sort, *descending, *sort_chosen),
+                _ => (false, 0, false, false),
+            }
+        };
+        let item = match change {
+            LegacyChange::Pin(key) => {
+                let current = Key::Pin(key.clone());
+                if matches!(self.visible(&current, replica.items.get(&current)), Some(Item::Pin { rank: Some(_), .. })) {
+                    return Ok(None);
+                }
+                let rank = self.visible_items(replica).into_iter().filter_map(|item| match item {
+                    Item::Pin { rank, .. } => *rank,
+                    _ => None,
+                }).max().map_or(Some(0), |rank| rank.checked_add(1)).ok_or(BadMessage::Form)?;
+                Item::Pin { key, rank: Some(rank) }
+            }
+            LegacyChange::Unpin(key) => Item::Pin { key, rank: None },
+            LegacyChange::Theme(name) => Item::Theme { name },
+            LegacyChange::Shuffle { key, on } => {
+                let (_, sort, descending, sort_chosen) = list(&key);
+                Item::List { key, shuffle: on, sort, descending, sort_chosen }
+            }
+            LegacyChange::Sort { key, sort, descending } => {
+                let (shuffle, _, _, _) = list(&key);
+                Item::List { key, shuffle, sort: sort.try_into().map_err(|_| BadMessage::Form)?, descending, sort_chosen: true }
+            }
+            LegacyChange::Usual { key } => Item::List { key, shuffle: false, sort: 0, descending: false, sort_chosen: false },
+        };
+        let key = item.key();
+        let prior = self.visible_edit(&key, replica.items.get(&key));
+        if prior.is_some_and(|edit| edit.item == item) {
+            return Ok(None);
+        }
+        // A later press on this PC wins its same-second tie by sequence.
+        let at = prior.map_or(at, |p| at.max(p.changed_at));
+        Edit::new(at, item).map(Some)
+    }
+
+    pub fn visible_date(&self, key: &Key, confirmed: Option<&Version>) -> Option<i64> {
+        self.visible_edit(key, confirmed).map(|edit| edit.changed_at)
+    }
+
     /// Overlay only actual pending edits. For a same-device/same-second tie the remaining
     /// local intents are later in issue order. A strictly newer confirmed winner remains
     /// visible; its arrival alone never acknowledges or removes an edit.
     pub fn visible<'a>(&'a self, key: &Key, confirmed: Option<&'a Version>) -> Option<&'a Item> {
+        self.visible_edit(key, confirmed).map(|edit| &edit.item)
+    }
+
+    fn visible_edit<'a>(&'a self, key: &Key, confirmed: Option<&'a Version>) -> Option<&'a Edit> {
         let pending = self
             .pending
             .iter()
@@ -315,8 +375,8 @@ impl Outbox {
                     && !edit.overtaken_retry(self.scope, seen)
             })
         {
-            return Some(&edit.item);
+            return Some(edit);
         }
-        confirmed.map(|seen| &seen.edit.item)
+        confirmed.map(|seen| &seen.edit)
     }
 }
