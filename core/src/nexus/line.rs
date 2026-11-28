@@ -35,6 +35,8 @@ pub const SEND_WITHIN_MS: u64 = 15_000;
 pub const OPEN_WITHIN_MS: u64 = super::client::CALL_WITHIN_MS;
 pub const REOPEN_FIRST_MS: u64 = 1_000;
 pub const REOPEN_MAX_MS: u64 = 60_000;
+/// Ready must hold this long before a later drop restarts the backoff.
+pub const REOPEN_STABLE_MS: u64 = 60_000;
 
 pub fn head_headers(head: &RequestHead) -> [(&'static str, String); 2] {
     [

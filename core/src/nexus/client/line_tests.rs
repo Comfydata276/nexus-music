@@ -616,3 +616,25 @@ fn sharing_only_refreshes_at_start_foreground_write_and_timer() {
     assert_eq!(reads.len(), 3);
     assert!(reads.iter().all(|(_, _, cursor)| *cursor == Some(4)));
 }
+
+#[test]
+fn short_ready_lines_keep_backing_off_and_a_minute_ready_resets_it() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let mut permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    let mut now = 1;
+    for delay in [1_000, 2_000, 4_000] {
+        ready(&mut client, permit, now);
+        let drop = drive(&mut client, now + 20, LineEvent::Closed { line: permit.line });
+        assert!(cancelled(&drop, permit.line));
+        assert_eq!(drop.next_ms, Some(now + 20 + delay));
+        now = drop.next_ms.unwrap();
+        permit = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
+    }
+
+    ready(&mut client, permit, now);
+    text(&mut client, permit.line, now + line::HEARTBEAT_MS, HEARTBEAT);
+    let stable_drop = now + line::REOPEN_STABLE_MS;
+    let drop = drive(&mut client, stable_drop, LineEvent::Closed { line: permit.line });
+    assert_eq!(drop.next_ms, Some(stable_drop + line::REOPEN_FIRST_MS));
+}

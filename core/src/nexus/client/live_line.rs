@@ -133,7 +133,7 @@ impl Policy {
 
 enum ConnState {
     Opening { deadline: u64, permit: Option<LinePermit>, upgraded: bool },
-    Ready { place: PlaceId, device: DeviceId, places: PlaceList, heard: u64, sent: u64 },
+    Ready { place: PlaceId, device: DeviceId, places: PlaceList, ready_since: u64, heard: u64, sent: u64 },
 }
 
 struct Conn {
@@ -281,10 +281,14 @@ impl LiveLine {
     }
 
     fn lost(&mut self, given: &Given, retryable: bool) {
-        let established = self.connection.as_ref().is_some_and(|conn| matches!(conn.state, ConnState::Ready { .. }));
-        let series = self.retry_delay;
+        let ready_since = match self.connection.as_ref().map(|conn| &conn.state) {
+            Some(ConnState::Ready { ready_since, .. }) => Some(*ready_since),
+            _ => None,
+        };
+        let stable = ready_since.is_some_and(|since| self.at_ms.saturating_sub(since) >= line::REOPEN_STABLE_MS);
+        let series = self.retry_delay.filter(|_| !stable);
         self.cancel();
-        if retryable && (established || series.is_some()) {
+        if retryable && (ready_since.is_some() || series.is_some()) {
             self.retry_delay = series;
             self.retry(given);
         }
@@ -594,8 +598,7 @@ impl Client {
                 self.line.lost(given, true);
                 return;
             };
-            conn.state = ConnState::Ready { place: ready.place, device, places: ready.places.clone(), heard: at, sent: at };
-            self.line.retry_delay = None;
+            conn.state = ConnState::Ready { place: ready.place, device, places: ready.places.clone(), ready_since: at, heard: at, sent: at };
             self.line.reopen_at = None;
             if self.line.policy.as_ref().is_some_and(|p| p.sharing) {
                 for kind in Kind::ALL {
