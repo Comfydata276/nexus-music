@@ -313,15 +313,13 @@ async fn record_notice_waits_for_commit_and_a_rollback_or_replay_is_silent() {
     let intercept = armed.clone();
     let (resume, released) = std::sync::mpsc::channel();
     let released = std::sync::Mutex::new(released);
-    assert!(nexus_music_server::store::crash::set(Box::new(move |point| {
-        if point == "data: before commit" && std::thread::current().id() == desk
-            && intercept.swap(false, Ordering::Relaxed)
-        {
+    let _probe = CommitProbe::register(desk, Box::new(move |point| {
+        if point == "data: before commit" && intercept.swap(false, Ordering::Relaxed) {
             paused.notify_one();
             return released.lock().unwrap().recv_timeout(WAIT).unwrap_or(true);
         }
         false
-    })));
+    }));
 
     let request = write(scope(&rig, 0), 1, SECOND, pin("after-commit", Some(0)));
     let bytes = account::encode(&request).unwrap();

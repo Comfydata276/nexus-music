@@ -2,7 +2,8 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Once};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use nexus_core::nexus::account::{
@@ -25,6 +26,7 @@ use nexus_music_server::live::{Config, Registry};
 use nexus_music_server::music::MusicClient;
 use nexus_music_server::serve::{self, Shell};
 use nexus_music_server::settings::DATA_BUDGET_DEFAULT;
+use nexus_music_server::store::crash;
 use nexus_music_server::store::{data, keeper::{First, Keeper}, sharing::{self, Sharing}};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -42,6 +44,32 @@ const NOW: u64 = 1_800_000_000_000;
 const WAIT: Duration = Duration::from_secs(5);
 const NO_FRAME: Duration = Duration::from_millis(35);
 const ORIGIN: &str = "https://fixture.invalid:8443";
+
+static COMMIT_PROBES: Mutex<Vec<(ThreadId, Arc<crash::Hook>)>> = Mutex::new(Vec::new());
+static INSTALL_COMMIT_PROBES: Once = Once::new();
+
+struct CommitProbe(ThreadId);
+
+impl CommitProbe {
+    fn register(writer: ThreadId, hook: crash::Hook) -> Self {
+        INSTALL_COMMIT_PROBES.call_once(|| {
+            assert!(crash::set(Box::new(|point| {
+                let probe = COMMIT_PROBES.lock().unwrap().iter()
+                    .find(|(writer, _)| *writer == std::thread::current().id())
+                    .map(|(_, hook)| hook.clone());
+                probe.is_some_and(|hook| hook(point))
+            })));
+        });
+        COMMIT_PROBES.lock().unwrap().push((writer, Arc::new(hook)));
+        Self(writer)
+    }
+}
+
+impl Drop for CommitProbe {
+    fn drop(&mut self) {
+        COMMIT_PROBES.lock().unwrap().retain(|(writer, _)| *writer != self.0);
+    }
+}
 
 fn secret(tag: u8, id: u64) -> [u8; 32] {
     let mut bytes = [tag; 32];

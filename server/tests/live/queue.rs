@@ -1,14 +1,13 @@
 //! Queue sharing over the real HTTP and WebSocket listener, against real SQLite.
 
 use super::*;
-use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nexus_core::nexus::{
     account::Receipt,
     queue::{Outcome, ReadAnswer, ReadRequest, SaveAnswer, Sound, TimeRange, View},
     write::Scope,
 };
-use nexus_music_server::store::crash;
 use serde_json::{Value, json};
 
 const READ: &str = line::SharingPost::Read(Kind::Queue).path();
@@ -366,14 +365,12 @@ async fn notices_only_follow_commits_including_when_the_commit_loses_its_answer(
     let (reached, mut waiting) = tokio::sync::mpsc::unbounded_channel();
     let (release, resumed) = std::sync::mpsc::channel();
     let resumed = Mutex::new(resumed);
-    assert!(crash::set(Box::new(move |point| {
-        if std::thread::current().id() == writer && matches!(point, "data: before commit" | "data: committed")
-            && reached.send(point).is_ok()
-        {
+    let _probe = CommitProbe::register(writer, Box::new(move |point| {
+        if matches!(point, "data: before commit" | "data: committed") && reached.send(point).is_ok() {
             return resumed.lock().unwrap().recv_timeout(WAIT).unwrap();
         }
         false
-    })));
+    }));
 
     let request = Save::new(&rig, 0, 1, 0, 0);
     let body = request.bytes();
