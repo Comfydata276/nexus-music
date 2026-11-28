@@ -663,3 +663,28 @@ fn membership_fences_a_departed_sender_before_the_player_consumes_places() {
     assert!(!client.line_has_peer(permit.line, place, device, 1_004));
     assert!(client.line_has_peer(replacement.line, place, device, 1_004));
 }
+
+#[test]
+fn recent_reads_and_accepts_replacements_at_lower_watermarks() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let initial = configure(&mut client, scope, true, u64::MAX);
+    for (_, fetch, _) in fetches(&initial) {
+        assert!(fetches(&fetched(&mut client, scope, 1, fetch, 12)).is_empty());
+    }
+
+    // All three Ready values are lower. Only Recent treats them as a change.
+    let open = opening(&initial);
+    let next = ready(&mut client, open, 2);
+    let [(Kind::Recent, fetch, Some(12))] = fetches(&next)[..] else { panic!("Recent catch-up") };
+    assert!(fetches(&fetched(&mut client, scope, 3, fetch, 8)).is_empty());
+
+    let same = br#"{"notice":{"kind":"recent","revision":8}}"#;
+    assert!(fetches(&text(&mut client, open.line, 4, same)).is_empty());
+    let lower = br#"{"notice":{"kind":"recent","revision":6}}"#;
+    let next = text(&mut client, open.line, 5, lower);
+    let [(Kind::Recent, fetch, Some(8))] = fetches(&next)[..] else { panic!("Recent notice catch-up") };
+    assert!(fetches(&text(&mut client, open.line, 6, lower)).is_empty());
+    assert!(fetches(&fetched(&mut client, scope, 7, fetch, 6)).is_empty());
+    assert!(fetches(&text(&mut client, open.line, 8, lower)).is_empty());
+}
