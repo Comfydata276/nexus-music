@@ -511,3 +511,26 @@ fn every_unsent_peer_has_one_local_outcome_at_expiry_or_refusal() {
     assert_eq!(stale.effects.len(), 1);
     assert!(reports_drop(&stale.effects[0]));
 }
+
+#[test]
+fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let baseline = client.shown.clone().unwrap();
+    assert!(matches!(client.live.as_ref().unwrap().reach, Reach::Up));
+    let mut request = opening(&configure(&mut client, scope, false, u64::MAX));
+    let proxy = (200, b"ordinary HTTP response".to_vec());
+    let refusals = [Refusal::Malformed, Refusal::NotDealtWith].map(|refusal| {
+        (refusal.status(), serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap())
+    });
+    for (status, body) in [proxy].into_iter().chain(refusals) {
+        assert!(matches!(client.waits_for_line(request, 1), Some(LineSend::Upgrade(_))));
+        let result = drive(&mut client, 2, LineEvent::Rejected { line: request.line, status, body: AnswerBody::new(body) });
+        assert!(cancelled(&result, request.line));
+        assert!(result.things.is_empty());
+        assert!(result.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unavailable, .. })));
+        assert!(matches!(client.live.as_ref().unwrap().reach, Reach::Up));
+        assert_eq!(client.shown.as_ref(), Some(&baseline));
+        request = opening(&drive(&mut client, 3, LineEvent::Reconnect { scope }));
+    }
+}

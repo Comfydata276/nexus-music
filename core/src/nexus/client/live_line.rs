@@ -511,7 +511,7 @@ impl Client {
         // Unsuccessful upgrades do not establish a line. A network failure can
         // continue an existing series; an HTTP response always ends that series.
         self.line.cancel();
-        if matches!(answer, Outcome::Refused(..)) {
+        if matches!(answer, Outcome::Refused(Why::SessionEnded | Why::DataPutBack | Why::Incompatible { .. }, _)) {
             self.apply_line_outcome(answer, given, things);
         }
     }
