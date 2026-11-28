@@ -262,14 +262,15 @@ fn compares_claims_on_the_backend_clock_and_keeps_overlapping_claims_tied() {
 }
 
 #[test]
-fn no_live_socket_allows_saving_and_an_offer_but_never_sounding_priority() {
+fn sounding_http_and_placed_devices_compare_claims_and_can_share_offers() {
     let mut world = World::default();
     world.open(A);
     world.submit(&save_for(A, 1, 0, 2, 3, true), 3, clock(0, 0, 0));
-    let offline_line = Capture::new(queue("birch", 555), 1, START + 4, START + 4, true, None).unwrap();
+    let offline_line = Capture::new(queue("birch", 555), 1, START + 1, START + 4, true, None).unwrap();
     let answer = world.submit(&request(B, 1, offline_line), 4, clock(0, 0, 0));
     assert_eq!(winning(&answer).device, scope(A).device);
-    assert_eq!(world.saves[&scope(B).device].sounding_place, None);
+    assert_eq!(world.saves[&scope(B).device].sound_evidence, SoundEvidence::Http);
+    assert_eq!(world.saves[&scope(B).device].sound(None, START + 4), Sound::Now);
     world.close(A);
     let answer = world.submit(&save_for(B, 2, 1, 4, 5, false), 5, clock(0, 0, 0));
     assert_eq!(winning(&answer).device, scope(B).device);
@@ -288,7 +289,11 @@ fn old_place_capture_cannot_lend_sound_to_a_replacement() {
     world.places.insert(scope(B).device, place(12));
     let result = world.submit(&save_for(B, 1, 1, 2, 3, true), 3, clock(0, 0, 0));
     assert_eq!(winning(&result).device, scope(A).device);
-    assert_eq!(world.saves[&scope(B).device].sounding_place, None);
+    assert_eq!(world.saves[&scope(B).device].sound_evidence, SoundEvidence::Unknown);
+    let without_place = Capture::new(queue("birch", 555), 1, START + 3, START + 4, true, None).unwrap();
+    let result = world.submit(&request(B, 2, without_place), 4, clock(0, 0, 0));
+    assert_eq!(winning(&result).device, scope(A).device);
+    assert_eq!(world.saves[&scope(B).device].sound_evidence, SoundEvidence::Unknown);
 }
 
 #[test]
@@ -628,4 +633,33 @@ fn a_late_offline_choice_keeps_the_revision_seen_at_the_press() {
     let continued = phone.capture(queue("ash", 500), START + 401, false, None).unwrap().unwrap();
     assert_eq!(continued.observed_revision(), 5);
     assert_eq!(winning(&world.submit(&request(B, 3, continued), 401, sample)).device, scope(B).device);
+}
+
+#[test]
+fn http_only_sound_protects_the_playing_pc_and_duplicates_do_not_refresh_it() {
+    let mut world = World::default();
+    let sample = clock(0, 0, 0);
+    let sounding = |number, captured| request(A, number,
+        Capture::new(queue("ash", 120), 0, START + 100, START + captured, true, None).unwrap());
+    world.submit(&sounding(1, 100), 100, sample);
+    let quiet = world.submit(&save_for(B, 1, 0, 105, 105, false), 105, sample);
+    assert_eq!(winning(&quiet).device, scope(A).device);
+    let view = world.view(105);
+    let tablet = SharingHere { device: scope(C).device, ownership: Ownership::Empty,
+        sounding: false, queue: None, dismissed_through: 0 };
+    assert!(matches!(sharing_look(&view, &tablet, sample, START + 105),
+        SharingLook::TakeUp(Offered { authority, sound: Sound::Now, .. }) if authority.device == scope(A).device));
+
+    let refresh = sounding(2, 160);
+    let saved = world.submit(&refresh, 160, sample);
+    let receipt = StoredReceipt { identity: saved.identity, committed_at: (START + 160) as u64, outcome: saved };
+    assert_eq!(world.view(249).sound, Sound::Now);
+    let turn = SaveTurn { state: world.state(), candidates: &[],
+        current_place: &|_| panic!("duplicate looked for live sound"),
+        received_at: START + 249, now: START + 249 };
+    assert_eq!(save(&refresh, scope(A), 2, Some(&receipt), turn).unwrap(), SaveDecision::Previous(&receipt.outcome));
+    assert_eq!(world.view(250).sound, Sound::WasSounding);
+    assert_eq!(world.view(250).authority.unwrap().device, scope(A).device);
+    let new_quiet = world.submit(&save_for(B, 2, 0, 105, 250, false), 250, sample);
+    assert_eq!(winning(&new_quiet).device, scope(B).device);
 }

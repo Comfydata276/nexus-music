@@ -313,21 +313,57 @@ pub enum Sound {
     WasSounding,
 }
 
-/// Durable latest save for one device. A place is kept only when it proved sound
-/// at acceptance; its continued presence is always tested against the registry.
+/// Sound observed in a new, timely save. A placed observation loses its proof
+/// when that exact place goes. HTTP-only observations expire on the same clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundEvidence {
+    Unknown,
+    Http,
+    Place(PlaceId),
+}
+
+impl SoundEvidence {
+    fn reported(capture: &Capture, current_place: Option<PlaceId>) -> Self {
+        match (capture.sounding, capture.place, current_place) {
+            (true, None, None) => Self::Http,
+            (true, Some(claimed), Some(current)) if claimed == current => Self::Place(current),
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl Value for SoundEvidence {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        if raw.get().starts_with('"') {
+            return wire::read_text(raw, |word| match word {
+                "unknown" => Some(Self::Unknown),
+                "http" => Some(Self::Http),
+                _ => None,
+            });
+        }
+        Ok(Self::Place(exact(raw, 1)?.get("place")?))
+    }
+}
+
+/// Durable latest save for one device. The row's receipt time bounds its sound.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DeviceSave {
     pub entry: Authority,
-    pub sounding_place: Option<PlaceId>,
+    pub sound_evidence: SoundEvidence,
 }
 
 impl DeviceSave {
     pub fn sound(&self, current_place: Option<PlaceId>, now: i64) -> Sound {
-        match self.sounding_place {
-            None => Sound::Unknown,
-            Some(place) if current_place == Some(place)
-                && (0..SOUND_FOR).contains(&now.saturating_sub(self.entry.saved_at)) => Sound::Now,
-            Some(_) => Sound::WasSounding,
+        let matches = match self.sound_evidence {
+            SoundEvidence::Unknown => return Sound::Unknown,
+            SoundEvidence::Http => current_place.is_none(),
+            SoundEvidence::Place(place) => current_place == Some(place),
+        };
+        if matches && (0..SOUND_FOR).contains(&now.saturating_sub(self.entry.saved_at)) {
+            Sound::Now
+        } else {
+            Sound::WasSounding
         }
     }
 }
@@ -335,7 +371,7 @@ impl DeviceSave {
 impl Value for DeviceSave {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         let f = exact(raw, 2)?;
-        Ok(Self { entry: f.get("entry")?, sounding_place: f.get("sounding_place")? })
+        Ok(Self { entry: f.get("entry")?, sound_evidence: f.get("sound_evidence")? })
     }
 }
 impl wire::Message for DeviceSave {
@@ -628,7 +664,7 @@ pub fn save<'a>(
 
     let mine = DeviceSave {
         entry: Authority { device: scope.device, claimed_at, saved_at: turn.received_at, queue: capture.queue.clone() },
-        sounding_place: capture.place.filter(|place| Some(*place) == (turn.current_place)(scope.device)),
+        sound_evidence: SoundEvidence::reported(capture, (turn.current_place)(scope.device)),
     };
     let winner = turn.winner(&mine, capture.observed_revision);
     let authority_changed = winner.entry.device == scope.device
