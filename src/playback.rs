@@ -1,6 +1,8 @@
 //! The play queue and transport: what plays next, shuffle and repeat, seeking, play counts
 //! and lyrics. All on the UI thread; the audio itself is the engine's business.
 
+use nexus_core::link::view::Press as LinkPress;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -360,6 +362,14 @@ impl Controller {
             Some(from) => (from.key, vec![None; songs.len()], Vec::new()),
             None => (String::new(), vec![None; songs.len()], Vec::new()),
         };
+        let selected = if any_start && self.link_steering() && self.ui.global::<ui::Player>().get_shuffle() && !songs.is_empty() {
+            fastrand::usize(..songs.len())
+        } else {
+            start
+        };
+        if self.link_play(&songs, selected, context) {
+            return;
+        }
         // Offline, only what's downloaded can play: skip the rest.
         let (songs, origins, start) = if self.is_offline() {
             let downloads = self.downloads.borrow();
@@ -711,7 +721,9 @@ impl Controller {
     // ---- transport -----------------------------------------------------------------------------
 
     pub fn toggle_play(self: &Rc<Self>) {
-        self.toggle_play_here();
+        if !self.link_press(LinkPress::Toggle) {
+            self.toggle_play_here();
+        }
     }
 
     /// Play or pause on this PC's own player, whatever else this PC is steering. Each of the
@@ -763,7 +775,7 @@ impl Controller {
     /// Likes or unlikes the song that's playing. Used by the taskbar's like button.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn toggle_current_star(self: &Rc<Self>) {
-        let song = self.playback.borrow().current().cloned();
+        let song = if self.link_steering() { self.link_song(-1) } else { self.playback.borrow().current().cloned() };
         if let Some(song) = song {
             self.toggle_song_star(&song);
         }
@@ -771,7 +783,9 @@ impl Controller {
 
     /// Used by the media keys and the sleep timer.
     pub fn set_playing(self: &Rc<Self>, playing: bool) {
-        self.set_playing_here(playing);
+        if !self.link_press(LinkPress::Play(playing)) {
+            self.set_playing_here(playing);
+        }
     }
 
     pub fn set_playing_here(self: &Rc<Self>, playing: bool) {
@@ -781,7 +795,9 @@ impl Controller {
     }
 
     pub fn next_track(self: &Rc<Self>) {
-        self.next_track_here();
+        if !self.link_press(LinkPress::Next) {
+            self.next_track_here();
+        }
     }
 
     pub fn next_track_here(self: &Rc<Self>) {
@@ -811,7 +827,9 @@ impl Controller {
     }
 
     pub fn previous_track(self: &Rc<Self>) {
-        self.previous_track_here();
+        if !self.link_press(LinkPress::Previous) {
+            self.previous_track_here();
+        }
     }
 
     pub fn previous_track_here(self: &Rc<Self>) {
@@ -840,7 +858,9 @@ impl Controller {
     }
 
     pub fn seek(self: &Rc<Self>, seconds: f64) {
-        self.seek_here(seconds);
+        if !self.link_press(LinkPress::Seek(seconds)) {
+            self.seek_here(seconds);
+        }
     }
 
     pub fn seek_here(self: &Rc<Self>, seconds: f64) {
@@ -860,7 +880,9 @@ impl Controller {
             (pb.current_token != 0, pb.current_token, duration)
         };
         let seconds = seconds.clamp(0.0, (duration - 1.0).max(0.0));
-        self.ui.global::<ui::Player>().set_position(seconds as f32);
+        if !self.link_steering() {
+            self.ui.global::<ui::Player>().set_position(seconds as f32);
+        }
         if !loaded {
             return;
         }
@@ -904,7 +926,9 @@ impl Controller {
     }
 
     pub fn set_volume(self: &Rc<Self>, volume: f32) {
-        self.set_volume_here(volume);
+        if !self.link_press(LinkPress::Volume(f64::from(volume))) {
+            self.set_volume_here(volume);
+        }
     }
 
     pub fn set_volume_here(self: &Rc<Self>, volume: f32) {
@@ -921,6 +945,9 @@ impl Controller {
     }
 
     pub fn toggle_shuffle(self: &Rc<Self>) {
+        if self.link_press(LinkPress::Shuffle) {
+            return;
+        }
         let on = !self.playback.borrow().shuffle;
         self.set_shuffle(on);
     }
@@ -1009,6 +1036,9 @@ impl Controller {
     }
 
     fn cycle_repeat(self: &Rc<Self>) {
+        if self.link_press(LinkPress::Repeat) {
+            return;
+        }
         let mode = (self.playback.borrow().repeat + 1) % 3;
         self.set_repeat(mode);
     }
@@ -1040,6 +1070,9 @@ impl Controller {
     /// with `play_next`, otherwise at the bottom. A song that's already further down the
     /// list is queued all the same, and plays again when its turn in the list comes.
     pub fn enqueue(self: &Rc<Self>, songs: Vec<Song>, play_next: bool) {
+        if self.link_add(&songs, play_next) {
+            return;
+        }
         if songs.is_empty() {
             return;
         }
@@ -1081,7 +1114,9 @@ impl Controller {
 
     /// Removes the entry `offset` places after the current track.
     pub fn remove_upcoming(self: &Rc<Self>, offset: usize) {
-        self.remove_upcoming_here(offset);
+        if !self.link_press(LinkPress::Remove(offset)) {
+            self.remove_upcoming_here(offset);
+        }
     }
 
     pub fn remove_upcoming_here(self: &Rc<Self>, offset: usize) {
@@ -1100,7 +1135,9 @@ impl Controller {
     /// Moves the entry `from` places after the current track to `to` places after it.
     /// `queued` says which part of the queue it lands in: "Next in queue" or the list.
     pub fn move_upcoming(self: &Rc<Self>, from: usize, to: usize, queued: bool) {
-        self.move_upcoming_here(from, to, queued);
+        if !self.link_press(LinkPress::Move(from, to, queued)) {
+            self.move_upcoming_here(from, to, queued);
+        }
     }
 
     pub fn move_upcoming_here(self: &Rc<Self>, from: usize, to: usize, queued: bool) {
@@ -1117,7 +1154,9 @@ impl Controller {
     /// Empties part of what's to come: with `queued`, the songs queued by hand; otherwise
     /// the rest of the list behind them.
     pub fn clear_upcoming(self: &Rc<Self>, queued: bool) {
-        self.clear_upcoming_here(queued);
+        if !self.link_press(LinkPress::Clear(queued)) {
+            self.clear_upcoming_here(queued);
+        }
     }
 
     pub fn clear_upcoming_here(self: &Rc<Self>, queued: bool) {
@@ -1131,7 +1170,9 @@ impl Controller {
 
     /// Plays the entry `offset` places after the current track now.
     pub fn jump_to_upcoming(self: &Rc<Self>, offset: usize) {
-        self.jump_to_upcoming_here(offset);
+        if !self.link_press(LinkPress::Jump(offset)) {
+            self.jump_to_upcoming_here(offset);
+        }
     }
 
     pub fn jump_to_upcoming_here(self: &Rc<Self>, offset: usize) {
@@ -1483,7 +1524,6 @@ impl Controller {
     /// next track and follows the lyrics.
     pub fn tick(self: &Rc<Self>) {
         self.check_sleep();
-        self.link_tick();
         self.tick_downloads();
         // Every few seconds while there's a queue, see that the next songs are on hand.
         let keep_ticks = self.keep_ticks.get() + 1;
@@ -1510,6 +1550,7 @@ impl Controller {
         crate::frame::set_scale(self.ui.window().scale_factor());
         let position = self.engine.position();
         self.notice_stall(position);
+        self.link_tick();
         let Some((token, seconds)) = position else { return };
         let lookahead;
         let (arm, submit, checkpoint) = {
@@ -1567,7 +1608,9 @@ impl Controller {
             journal::sample(pb.position, pb.listened);
             pb.position
         };
-        self.ui.global::<ui::Player>().set_position(position as f32);
+        if !self.link_steering() {
+            self.ui.global::<ui::Player>().set_position(position as f32);
+        }
         if arm {
             self.arm_next();
         }
@@ -1882,6 +1925,17 @@ impl Controller {
                 }
             }
         }
+        self.show_local_player();
+        self.sync_history();
+        self.sync_playing();
+        self.save_queue();
+    }
+
+    pub(crate) fn show_local_player(self: &Rc<Self>) {
+        if self.link_steering() {
+            self.sync_transport();
+            return;
+        }
         let player = self.ui.global::<ui::Player>();
         let current = self.playback.borrow().current().cloned();
         match &current {
@@ -1903,9 +1957,6 @@ impl Controller {
         player.set_context(self.playback.borrow().context.as_str().into());
         self.sync_transport();
         self.sync_queue();
-        self.sync_history();
-        self.sync_playing();
-        self.save_queue();
         if matches!(self.current_route(), Some(Route::Lyrics | Route::NowPlaying)) {
             self.load_lyrics();
         }
@@ -1917,23 +1968,30 @@ impl Controller {
     pub fn sync_transport(self: &Rc<Self>) {
         let pb = self.playback.borrow();
         let player = self.ui.global::<ui::Player>();
-        player.set_playing(pb.playing);
-        player.set_volume(pb.volume);
-        player.set_muted(pb.muted);
-        player.set_shuffle(pb.shuffle);
-        player.set_repeat(pb.repeat as i32);
+        if !self.link_steering() {
+            player.set_playing(pb.playing);
+            player.set_volume(pb.volume);
+            player.set_muted(pb.muted);
+            player.set_shuffle(pb.shuffle);
+            player.set_repeat(pb.repeat as i32);
+        }
         // Slider travel is squared so the quiet end of the range has usable resolution.
         self.engine.set_volume(if pb.muted { 0.0 } else { pb.volume * pb.volume });
         let (playing, position) = (pb.playing, pb.position);
         drop(pb);
         self.sync_tray();
         #[cfg(windows)]
-        self.media_playing(playing, position);
+        if !self.link_steering() {
+            self.media_playing(playing, position);
+        }
         #[cfg(not(windows))]
         let _ = (playing, position);
     }
 
     pub fn sync_queue(self: &Rc<Self>) {
+        if self.link_steering() {
+            return;
+        }
         let pb = self.playback.borrow();
         let ahead = pb.queued_ahead();
         let rows: Vec<ui::Track> = pb
@@ -2502,8 +2560,8 @@ impl Controller {
         player.on_seek_by(|seconds| {
             with(|ctl| {
                 let (position, duration) = {
-                    let pb = ctl.playback.borrow();
-                    (pb.position, pb.current().map_or(0.0, |song| song.duration as f64))
+                    let player = ctl.ui.global::<ui::Player>();
+                    (f64::from(player.get_position()), f64::from(player.get_duration()))
                 };
                 // A radio station has no length to move about in.
                 if duration > 0.0 {
@@ -2520,6 +2578,9 @@ impl Controller {
         });
         player.on_toggle_mute(|| {
             with(|ctl| {
+                if ctl.link_mute() {
+                    return;
+                }
                 {
                     let mut pb = ctl.playback.borrow_mut();
                     ctl.came_in(Who::Here, What::Manner);
@@ -2539,12 +2600,7 @@ impl Controller {
             with(|ctl| ctl.open_mini());
         });
         player.on_toggle_star(|| {
-            with(|ctl| {
-                let song = ctl.playback.borrow().current().cloned();
-                if let Some(song) = song {
-                    ctl.toggle_song_star(&song);
-                }
-            });
+            with(|ctl| ctl.toggle_current_star());
         });
         player.on_queue_activated(|index| {
             with(|ctl| {
@@ -2572,6 +2628,9 @@ impl Controller {
         player.on_save_queue(|| {
             with(|ctl| {
                 // What's playing and everything after it, in the order it will play.
+                if ctl.link_steering() {
+                    return;
+                }
                 let songs: Vec<Song> = {
                     let pb = ctl.playback.borrow();
                     pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).filter(|s| s.radio_url.is_empty() && !s.id.is_empty()).cloned().collect()

@@ -8,14 +8,14 @@ import "fonts/BricolageGrotesque-ExtraBold.ttf";
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { Drag, App, View, Player, Menu, Prompt, Toast, Lyrics, Settings, Covers, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine } from "types.slint";
+import { Drag, App, View, Player, Linked, LinkedDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine } from "types.slint";
 import { PageStatus, IconButton } from "widgets.slint";
-import { Sidebar, TopBar, QueuePanel, PlayerBar, SearchOverlay } from "chrome.slint";
+import { Sidebar, TopBar, QueuePanel, ConnectPanel, PlayerBar, SearchOverlay } from "chrome.slint";
 import { StackPage, TrackListPage, GridPage, LyricsPage, NowPlayingPage, SettingsPage, LoginPage, NoMusicPage } from "pages.slint";
 import { MenuOverlay, PromptOverlay, ToastOverlay, NoticeOverlay } from "overlays.slint";
 import { Listening, ListeningOverlay, RecentListen } from "listening.slint";
 
-export { Theme, App, View, Player, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, Listening, RecentListen }
+export { Theme, App, View, Player, Linked, LinkedDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, Listening, RecentListen }
 
 // The icon in the notification area, shown while closing the window keeps the app running.
 export component Tray inherits SystemTrayIcon {
@@ -75,6 +75,7 @@ export component Tray inherits SystemTrayIcon {
 export component MiniPlayer inherits Window {
     in property <string> song;
     in property <string> artist;
+    in property <string> steering;
     in property <image> picture;
     in property <bool> has-track;
     in property <bool> playing;
@@ -163,7 +164,7 @@ export component MiniPlayer inherits Window {
                 }
 
                 Text {
-                    text: root.artist;
+                    text: root.steering != "" ? "Steering " + root.steering : root.artist;
                     color: Theme.muted;
                     font-size: 13px;
                     overflow: elide;
@@ -288,7 +289,7 @@ export component MainWindow inherits Window {
             App.queue-over = false;
         }
     }
-    property <bool> queue-usable: (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
+    property <bool> queue-usable: !Linked.open && !Linked.stale && (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
     // The account in use, as one value: a change to it is called out after the Rust side has
     // finished publishing it.
     // (Only for the Nexus server's component, and only once it is switched on: until then
@@ -303,6 +304,17 @@ export component MainWindow inherits Window {
         key-pressed(event) => {
             if Listening.page != "" || App.nexus-notice != "" || Prompt.open || !App.signed-in || App.show-sign-in {
                 return reject;
+            }
+            if Linked.open && event.text == Key.Escape {
+                Linked.open = false;
+                return accept;
+            }
+            if Linked.on && event.modifiers.control && event.modifiers.shift && (event.text == "D" || event.text == "d") {
+                Linked.open = !Linked.open;
+                if Linked.open {
+                    Linked.opened();
+                }
+                return accept;
             }
             // A menu that's open takes the arrow keys and Enter.
             if Menu.open && event.text == Key.DownArrow {
@@ -491,9 +503,10 @@ export component MainWindow inherits Window {
             property <length> side: clamp(root.width * 0.22, 220px, 300px);
             // The panel at the side holds the queue. In a window too narrow to leave the page room beside it, the panel lies over
             // the page's right-hand side instead of squeezing it, and only when asked for.
-            property <bool> queue-shown: (root.wide ? App.queue-open : App.queue-over);
-            property <length> queue: self.queue-shown ? clamp(root.width * 0.26, 280px, 360px) : 0px;
-            property <bool> queue-beside: self.queue-shown && root.wide;
+            property <bool> connect-shown: Linked.on && Linked.open;
+            property <bool> queue-shown: !self.connect-shown && (root.wide ? App.queue-open : App.queue-over);
+            property <length> queue: self.queue-shown || self.connect-shown ? clamp(root.width * 0.26, 280px, 360px) : 0px;
+            property <bool> queue-beside: (self.queue-shown || self.connect-shown) && root.wide;
             property <length> body: root.height - self.bar - self.top;
 
             Sidebar {
@@ -554,6 +567,14 @@ export component MainWindow inherits Window {
             }
 
             if self.queue-shown: QueuePanel {
+                x: root.width - parent.queue - parent.gap;
+                y: parent.top;
+                width: parent.queue;
+                height: parent.body;
+                over: !parent.queue-beside;
+            }
+
+            if self.connect-shown: ConnectPanel {
                 x: root.width - parent.queue - parent.gap;
                 y: parent.top;
                 width: parent.queue;

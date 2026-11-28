@@ -410,6 +410,32 @@ export global Drag {
     in-out property <string> target;
 }
 
+export struct LinkedDevice {
+    place: string,
+    name: string,
+    about: string,
+    update: string,
+    ready: bool,
+    playing: bool,
+    selected: bool,
+}
+
+export global Linked {
+    in property <bool> available;
+    in property <bool> on;
+    in-out property <bool> open;
+    in property <string> steering;
+    in property <bool> stale;
+    in property <bool> can-set-volume: true;
+    in property <string> note;
+    in property <[LinkedDevice]> devices;
+    callback opened();
+    callback choose(place: string);
+    callback pause(place: string);
+    callback play-here();
+    callback stop-steering();
+}
+
 export global Player {
     in property <bool> has-track;
     in property <Track> track;

@@ -295,7 +295,9 @@ impl Controller {
 
     /// `index` is the row in the queue panel, or -1 for the track that's playing.
     pub fn open_queue_menu(self: &Rc<Self>, index: i32, x: f32, y: f32) {
-        let song = {
+        let song = if self.link_steering() {
+            self.link_song(index)
+        } else {
             let pb = self.playback.borrow();
             let at = (pb.cursor as i64 + 1 + index as i64) as usize;
             pb.order.get(at).and_then(|&i| pb.queue.get(i)).cloned()

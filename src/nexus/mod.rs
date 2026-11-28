@@ -205,6 +205,14 @@ pub(crate) fn send_link(event: nexus_core::nexus::client::LineEvent) {
     signin::line_event(event);
 }
 
+pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, bool)> {
+    signin::link_account()
+}
+
+pub(crate) fn request_link_devices() {
+    signin::tell(nexus_core::nexus::client::Happened::Pressed(nexus_core::nexus::client::Press::OpenDevices));
+}
+
 pub(crate) fn link_now_ms() -> u64 {
     live::now_ms()
 }

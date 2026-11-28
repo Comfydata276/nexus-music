@@ -11,6 +11,7 @@ use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, M
 use crate::controller::{Controller, post};
 use crate::diagnostics::{self, Line, Note};
 use crate::subsonic::Song;
+use nexus_core::link::view::Press;
 
 pub struct MediaKeys {
     controls: MediaControls,
@@ -42,12 +43,12 @@ impl Controller {
                 MediaControlEvent::Previous => ctl.previous_track(),
                 MediaControlEvent::SetPosition(MediaPosition(at)) => ctl.seek(at.as_secs_f64()),
                 MediaControlEvent::Seek(direction) => {
-                    let now = ctl.playback.borrow().position;
+                    let now = ctl.media_position();
                     let step = if direction == SeekDirection::Forward { 10.0 } else { -10.0 };
                     ctl.seek(now + step);
                 }
                 MediaControlEvent::SeekBy(direction, amount) => {
-                    let now = ctl.playback.borrow().position;
+                    let now = ctl.media_position();
                     let step = amount.as_secs_f64();
                     ctl.seek(if direction == SeekDirection::Forward { now + step } else { now - step });
                 }
@@ -61,7 +62,17 @@ impl Controller {
         true
     }
 
+    fn media_position(&self) -> f64 {
+        if self.link_steering() {
+            return f64::from(self.ui.global::<crate::ui::Player>().get_position());
+        }
+        self.playback.borrow().position
+    }
+
     fn media_play(self: &Rc<Self>, toggle: bool) {
+        if self.link_press(if toggle { Press::Toggle } else { Press::Play(true) }) {
+            return;
+        }
         let was_playing = {
             let playback = self.playback.borrow();
             if playback.current().is_none() {

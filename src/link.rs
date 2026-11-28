@@ -5,16 +5,20 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
+use slint::{Model, ModelRc, VecModel};
+
 use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
     device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
     message::{Entry, Full, Handed, LiveAsk},
     moving::{MarkResult, MarkRequest},
+    view::{Press, RemoteView},
     words::{self, Here},
 };
 use nexus_core::nexus::{
-    client::{LineEffect, LineEvent},
+    account::DeviceKind,
+    client::{DeviceRow, LineEffect, LineEvent},
     line::Nonce,
 };
 use nexus_core::requests::{AlbumRef, Library, SongRef};
@@ -22,6 +26,7 @@ use nexus_core::ways::{Owed, Who};
 
 use crate::controller::{Controller, post};
 use crate::subsonic::Song;
+use crate::ui;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -37,6 +42,13 @@ fn nonce() -> Option<Nonce> {
 pub(crate) struct Link {
     device: Option<RefCell<LiveDevice>>,
     pub(crate) caught: Cell<u64>,
+    shown: RefCell<Option<RemoteView>>,
+    steering: Cell<bool>,
+    note: RefCell<String>,
+    devices: RefCell<Vec<DeviceRow>>,
+    rows: RefCell<Vec<(String, LivePeer)>>,
+    volume_before_mute: Cell<Option<f64>>,
+    account: Cell<Option<u64>>,
 }
 
 impl Link {
@@ -44,6 +56,13 @@ impl Link {
         Self {
             device: enabled().then(|| RefCell::new(LiveDevice::new(Here::Pc))),
             caught: Cell::new(0),
+            shown: RefCell::default(),
+            steering: Cell::new(false),
+            note: RefCell::default(),
+            devices: RefCell::default(),
+            rows: RefCell::default(),
+            volume_before_mute: Cell::new(None),
+            account: Cell::new(None),
         }
     }
 
@@ -119,10 +138,15 @@ impl Controller {
     fn link_turn(self: &Rc<Self>, event: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> Vec<LiveEffect>) {
         if let Some(effects) = self.link_with(&Songs::default(), event) {
             self.link_effects(effects);
+            self.show_link();
         }
     }
 
     pub(crate) fn link_tick(self: &Rc<Self>) {
+        if !enabled() || !self.settings.borrow().link_devices {
+            return;
+        }
+        self.link_account();
         self.link_turn(|device, turn| {
             let mut effects = device.poll(nonce(), turn);
             for (peer, want) in device.looks_due(turn.now_ms) {
@@ -144,7 +168,10 @@ impl Controller {
                 LiveEffect::LoadPull { id, queue } => self.link_find(id, queue.songs, Find::Pull),
                 LiveEffect::WriteMark(request) => self.link_mark_unavailable(request),
                 LiveEffect::PauseMarked(_) | LiveEffect::UndoMark(_) => {}
-                LiveEffect::Say(words) => self.toast(words),
+                LiveEffect::Say(words) => {
+                    *self.link.note.borrow_mut() = words.clone();
+                    self.toast(words);
+                }
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
             }
         }
@@ -161,6 +188,7 @@ impl Controller {
         });
         if let Some(effects) = effects {
             self.link_effects(effects);
+            self.show_link();
         }
     }
 
@@ -188,6 +216,255 @@ impl Controller {
             }
             post(move |ctl| ctl.link_finish(id, purpose, Songs(found)));
         });
+    }
+}
+
+impl Controller {
+    pub(crate) fn link_steering(&self) -> bool {
+        self.link.steering.get()
+    }
+
+    pub(crate) fn link_song(&self, row: i32) -> Option<Song> {
+        let view = self.link.shown.borrow();
+        let queue = &view.as_ref()?.player.full;
+        let entry = if row < 0 { queue.now.as_ref()? } else { queue.queue.get(row as usize)? };
+        Some(song_of(entry))
+    }
+
+    pub(crate) fn link_press(self: &Rc<Self>, press: Press) -> bool {
+        // Programmatic local actions run with an explicit outer Ways origin.
+        if !self.link_steering() || self.ways.whose().is_some() {
+            return false;
+        }
+        let view = self.link.shown.borrow().clone();
+        self.link_turn(|device, turn| nonce().map_or_else(
+            || vec![LiveEffect::Say(words::no_random(Here::Pc))],
+            |nonce| device.press(view.as_ref(), press, nonce, turn),
+        ));
+        true
+    }
+
+    pub(crate) fn link_mute(self: &Rc<Self>) -> bool {
+        if !self.link_steering() {
+            return false;
+        }
+        let volume = self.link.shown.borrow().as_ref().map_or(0.0, |view| view.player.full.volume);
+        let new = if volume > 0.0 {
+            self.link.volume_before_mute.set(Some(volume));
+            0.0
+        } else {
+            self.link.volume_before_mute.take().unwrap_or(0.5)
+        };
+        self.link_press(Press::Volume(new))
+    }
+
+    pub(crate) fn link_add(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
+        if !self.link_steering() || self.ways.whose().is_some() {
+            return false;
+        }
+        let ids: Vec<_> = songs.iter().filter(|song| song.radio_url.is_empty()).map(|song| song.id.clone()).collect();
+        self.link_turn(|device, turn| nonce().map_or_else(
+            || vec![LiveEffect::Say(words::no_random(Here::Pc))],
+            |nonce| device.add(&ids, next, nonce, turn).unwrap_or_default(),
+        ));
+        true
+    }
+
+    pub(crate) fn link_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str) -> bool {
+        if !self.link_steering() || self.ways.whose().is_some() {
+            return false;
+        }
+        let ids: Vec<_> = songs.iter().map(|song| {
+            if song.radio_url.is_empty() { song.id.clone() } else { String::new() }
+        }).collect();
+        self.link_turn(|device, turn| nonce().map_or_else(
+            || vec![LiveEffect::Say(words::no_random(Here::Pc))],
+            |nonce| device.play(&ids, start, context, nonce, turn).unwrap_or_default(),
+        ));
+        true
+    }
+
+    fn link_choose(self: &Rc<Self>, key: &str, pause: bool) {
+        let peer = self.link.rows.borrow().iter().find(|(place, _)| key == place).map(|(_, peer)| *peer);
+        let Some(peer) = peer else { return };
+        self.link_turn(|device, turn| {
+            let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
+            if pause {
+                device.pause_row(peer, nonce, turn)
+            } else {
+                device.choose(peer, false, nonce, turn)
+            }
+        });
+    }
+
+    pub(crate) fn link_let_go(self: &Rc<Self>) {
+        if let Some(device) = &self.link.device {
+            device.borrow_mut().let_go();
+            self.show_link();
+        }
+    }
+
+    pub(crate) fn link_account(self: &Rc<Self>) {
+        if !enabled() {
+            return;
+        }
+        let account = crate::nexus::link_account();
+        let generation = account.map(|(scope, _)| scope.generation);
+        if self.link.account.replace(generation) != generation {
+            self.link.devices.borrow_mut().clear();
+            self.link.note.borrow_mut().clear();
+            self.link_let_go();
+        }
+        let global = self.ui.global::<ui::Linked>();
+        let available = account.is_some_and(|(_, available)| available);
+        global.set_available(available);
+        global.set_on(available && self.settings.borrow().link_devices);
+    }
+
+    pub(crate) fn link_devices(self: &Rc<Self>, devices: &[DeviceRow]) {
+        if enabled() {
+            self.link_account();
+            *self.link.devices.borrow_mut() = devices.to_vec();
+            self.show_link();
+        }
+    }
+
+    pub(crate) fn wire_link(&self) {
+        if !enabled() {
+            return;
+        }
+        let linked = self.ui.global::<ui::Linked>();
+        linked.on_opened(|| crate::nexus::request_link_devices());
+        linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
+        linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });
+        linked.on_stop_steering(|| { crate::controller::with(Controller::link_let_go); });
+    }
+
+    fn show_link(self: &Rc<Self>) {
+        let Some(device) = &self.link.device else { return };
+        let global = self.ui.global::<ui::Linked>();
+        let now_ms = crate::nexus::link_now_ms();
+        let (rows, selection, selected, view) = {
+            let device = device.borrow();
+            (
+                device.rows(now_ms, &authorized), device.steering().map(str::to_owned),
+                device.selected_peer(), device.view(now_ms, &authorized),
+            )
+        };
+        let roster = self.link.devices.borrow();
+        let name = |id, name: &str| {
+            let duplicates = roster.iter().filter(|row| row.name == name).count() > 1
+                || rows.iter().filter(|row| row.name == name).count() > 1;
+            let kind = roster.iter().find(|row| row.id == id).map(|row| row.kind);
+            if duplicates {
+                let kind = if kind == Some(DeviceKind::Phone) { "Phone" } else { "PC" };
+                format!("{name} ({kind} {id})")
+            } else {
+                name.to_owned()
+            }
+        };
+        let device_name = selection.as_ref().map(|selection| {
+            selected.or_else(|| view.as_ref().map(|view| view.peer))
+                .map_or_else(|| selection.clone(), |peer| name(peer.device.get(), selection))
+        });
+        let mut list = Vec::with_capacity(rows.len() + roster.len());
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let key = row.peer.place.to_hex();
+            keys.push((key.clone(), row.peer));
+            list.push(ui::LinkedDevice {
+                place: key.into(), name: name(row.peer.device.get(), &row.name).into(),
+                about: row.about.as_str().into(), ready: row.ready, playing: row.playing,
+                update: row.update.as_str().into(), selected: selected == Some(row.peer),
+            });
+        }
+        list.extend(roster.iter().filter(|row| !row.this_one && !rows.iter().any(|live| live.peer.device.get() == row.id))
+            .map(|row| ui::LinkedDevice {
+                name: name(row.id, &row.name).into(), about: words::NOT_HERE.into(), ..Default::default()
+            }));
+        drop(roster);
+        *self.link.rows.borrow_mut() = keys;
+        if !global.get_devices().iter().eq(list.iter().cloned()) {
+            global.set_devices(ModelRc::new(VecModel::from(list)));
+        }
+        let steering = selection.is_some();
+        let before = self.link.steering.replace(steering);
+        global.set_steering(device_name.unwrap_or_default().into());
+        global.set_stale(steering && view.as_ref().is_none_or(|view| view.stale));
+        global.set_can_set_volume(!steering || view.as_ref().is_some_and(|view| view.can_set_volume));
+        global.set_note(self.link.note.borrow().as_str().into());
+        if steering {
+            self.show_link_player(view, now_ms, before);
+        } else if before {
+            self.link.shown.borrow_mut().take();
+            self.link.volume_before_mute.set(None);
+            self.ui.global::<ui::Player>().set_queue_cursor(-1);
+            self.show_local_player();
+        }
+    }
+
+    fn show_link_player(self: &Rc<Self>, view: Option<RemoteView>, now_ms: u64, was_steering: bool) {
+        let changed = {
+            let mut shown = self.link.shown.borrow_mut();
+            let previous = shown.as_ref().map(|view| (view.peer, view.against.queue_number));
+            let next = view.as_ref().map(|view| (view.peer, view.against.queue_number));
+            if !was_steering || previous != next {
+                self.ui.global::<ui::Player>().set_queue_cursor(-1);
+                self.link.volume_before_mute.set(None);
+            }
+            let changed = !was_steering || shown.as_ref().map(|view| &view.player.full) != view.as_ref().map(|view| &view.player.full);
+            *shown = view;
+            changed
+        };
+        let shown = self.link.shown.borrow();
+        let view = shown.as_ref().map(|view| &view.player);
+        let player = self.ui.global::<ui::Player>();
+        let playing = view.is_some_and(|view| view.playing);
+        let position = view.map_or(0.0, |view| view.position(now_ms));
+        let full = view.map(|view| &view.full);
+        player.set_playing(playing);
+        player.set_position(position as f32);
+        player.set_buffering(false);
+        player.set_reconnecting(false);
+        player.set_stalled(false);
+        player.set_format("".into());
+        player.set_shuffle(full.is_some_and(|full| full.shuffle));
+        player.set_repeat(full.map_or(0, |full| i32::from(full.repeat)));
+        player.set_volume(full.map_or(0.0, |full| full.volume as f32));
+        player.set_muted(false);
+        if changed {
+            let song = full.and_then(|full| full.now.as_ref()).map(song_of);
+            player.set_has_track(song.is_some());
+            player.set_track_id(song.as_ref().map_or("", |song| song.id.as_str()).into());
+            player.set_track(song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)));
+            player.set_context(full.map_or("", |full| full.context.as_str()).into());
+            player.set_duration(song.as_ref().map_or(0.0, |song| song.duration as f32));
+            let (rows, queued) = full.map_or_else(|| (Vec::new(), 0), |full| (
+                full.queue.iter().map(|entry| self.link_track(&song_of(entry))).collect(),
+                full.queue.iter().take_while(|entry| entry.queued).count(),
+            ));
+            self.show_queue(rows, queued);
+            drop(shown);
+            self.sync_playing();
+            #[cfg(windows)]
+            self.media_track(song.as_ref());
+        }
+        #[cfg(windows)]
+        self.media_playing(playing, position);
+    }
+
+    fn link_track(&self, song: &Song) -> ui::Track {
+        let mut track = self.track_row(song);
+        track.unavailable = false;
+        track
+    }
+}
+
+fn song_of(entry: &Entry) -> Song {
+    Song {
+        id: entry.id.clone(), title: entry.title.clone(), artist: entry.artist.clone(),
+        album: entry.album.clone(), duration: entry.duration, queued: entry.queued,
+        cover_art: entry.id.clone(), ..Default::default()
     }
 }
 

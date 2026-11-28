@@ -206,6 +206,12 @@ pub(super) fn line_io_allowed() -> bool {
     !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) && !NOT_KEPT.load(Ordering::SeqCst)
 }
 
+pub(super) fn link_account() -> Option<(core::AppScope, bool)> {
+    let machine = machine();
+    let session = machine.client.app_session()?;
+    Some((session.scope, session.verified && machine.client.line_supported()))
+}
+
 pub(super) fn link_has_peer(peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
     if !line_io_allowed() {
         return false;
@@ -1540,6 +1546,9 @@ fn show(shown: Shown) {
     settings.set_devices(ModelRc::new(VecModel::from(rows)));
     settings.set_devices_busy(shown.devices.state == ListState::Working || shown.devices.rows.iter().any(|row| row.working));
     settings.set_devices_note(shown.devices.words.as_str().into());
+    if crate::link::enabled() {
+        crate::controller::with(|ctl| ctl.link_devices(&shown.devices.rows));
+    }
     settings.set_password_busy(shown.password.state == PasswordState::Working);
     settings.set_password_changed(shown.password.state == PasswordState::Changed);
     settings.set_password_note(shown.password.words.as_str().into());
