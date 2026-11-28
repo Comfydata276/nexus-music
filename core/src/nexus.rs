@@ -19,6 +19,7 @@ pub mod kept;
 pub mod line;
 pub mod music;
 pub mod proto;
+pub mod queue;
 pub mod record;
 pub mod requests;
 pub mod wire;
