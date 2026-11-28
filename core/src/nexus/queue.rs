@@ -153,12 +153,16 @@ pub struct SaveRequest {
     pub head: RequestHead,
     pub write: Numbered<Capture>,
     pub sent_at: i64,
+    pub clock: Option<ClockReport>,
 }
 
 impl Value for SaveRequest {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let f = exact(raw, 3)?;
-        Ok(Self { head: f.get("head")?, write: f.get("write")?, sent_at: signed(&f, "sent_at")? })
+        let f = exact(raw, 4)?;
+        Ok(Self {
+            head: f.get("head")?, write: f.get("write")?, sent_at: signed(&f, "sent_at")?,
+            clock: f.get("clock")?,
+        })
     }
 
     fn check(&self) -> Result<(), BadMessage> {
@@ -175,10 +179,12 @@ impl wire::Message for SaveRequest {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct ReadRequest {
     pub head: RequestHead,
+    pub clock: Option<ClockReport>,
 }
 impl Value for ReadRequest {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        Ok(Self { head: exact(raw, 1)?.get("head")? })
+        let f = exact(raw, 2)?;
+        Ok(Self { head: f.get("head")?, clock: f.get("clock")? })
     }
 }
 impl wire::Message for ReadRequest {
@@ -258,6 +264,42 @@ impl ClockReading {
         Some(TimeRange {
             earliest: server_time.earliest.checked_sub(offset.latest)?,
             latest: server_time.latest.checked_sub(offset.earliest)?,
+        })
+    }
+}
+
+/// The device's last verified HTTP Date interval, with monotonic elapsed age.
+/// It travels with the request and can change without changing the write identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ClockReport {
+    pub min_offset: i64,
+    pub max_offset: i64,
+    pub age_seconds: u64,
+}
+
+impl From<ClockReading> for ClockReport {
+    fn from(reading: ClockReading) -> Self {
+        let ClockSample(offset) = reading.sample;
+        Self { min_offset: offset.earliest, max_offset: offset.latest, age_seconds: reading.age_seconds }
+    }
+}
+
+impl ClockReport {
+    fn fresh(self) -> Option<ClockSample> {
+        ClockReading {
+            sample: ClockSample::new(self.min_offset, self.max_offset)?,
+            age_seconds: self.age_seconds,
+        }.fresh()
+    }
+}
+
+impl Value for ClockReport {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let f = exact(raw, 3)?;
+        Ok(Self {
+            min_offset: signed(&f, "min_offset")?,
+            max_offset: signed(&f, "max_offset")?,
+            age_seconds: f.get("age_seconds")?,
         })
     }
 }
@@ -355,29 +397,20 @@ impl View {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReadAnswer {
-    Current(View),
-    Clock,
+pub struct ReadAnswer {
+    pub current: View,
 }
 
 impl Value for ReadAnswer {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        if raw.get().starts_with('"') {
-            return wire::read_text(raw, |word| (word == "clock").then_some(Self::Clock));
-        }
-        let (_, raw) = exact(raw, 1)?.select(&["current"])?;
-        Ok(Self::Current(View::read(raw)?))
+        Ok(Self { current: exact(raw, 1)?.get("current")? })
     }
 }
 impl account::ReplyResult for ReadAnswer {
     const MAX_DONE_BYTES: usize = wire::BODY_MAX_BYTES;
 
     fn agrees(&self, _: &account::Receipt) -> bool {
-        match self {
-            Self::Current(view) => view.valid(),
-            Self::Clock => true,
-        }
+        self.current.valid()
     }
 }
 
@@ -473,7 +506,6 @@ pub struct SaveTurn<'a> {
     /// considered separately, whether or not it is included here.
     pub candidates: &'a [&'a DeviceSave],
     pub current_place: &'a dyn Fn(DeviceId) -> Option<PlaceId>,
-    pub clock: Option<ClockReading>,
     /// Backend time when the complete request arrived.
     pub received_at: i64,
     /// Backend time in the serialized write turn.
@@ -495,8 +527,10 @@ pub enum SaveDecision<'a> {
 }
 
 impl SaveTurn<'_> {
-    fn claim(&self, capture: &Capture, sent_at: i64) -> Result<TimeRange, Refused> {
-        let clock = self.clock.and_then(ClockReading::fresh).ok_or(Refused::Clock)?;
+    fn claim(&self, request: &SaveRequest) -> Result<TimeRange, Refused> {
+        let clock = request.clock.and_then(ClockReport::fresh).ok_or(Refused::Clock)?;
+        let capture = &request.write.payload;
+        let sent_at = request.sent_at;
         if self.received_at <= 0 || self.received_at > self.now || capture.captured_at > sent_at {
             return Err(Refused::Clock);
         }
@@ -584,7 +618,7 @@ pub fn save<'a>(
         authority_changed: false,
     });
     let capture = &request.write.payload;
-    let claimed_at = match turn.claim(capture, request.sent_at) {
+    let claimed_at = match turn.claim(request) {
         Ok(claim) => claim,
         Err(reason) => return refused(reason),
     };
@@ -615,16 +649,13 @@ pub fn save<'a>(
     })
 }
 
-/// Reads fresh sound from the exact current place. This is a complete snapshot,
-/// even at an unchanged revision. Clock refusals carry no offered queue.
+/// Read a full snapshot even at an unchanged revision. The authenticated
+/// response also lets a device measure the clock before it makes an offer.
 pub fn read(
-    state: State<'_>, clock: Option<ClockReading>, now: i64, current_place: impl FnOnce(DeviceId) -> Option<PlaceId>,
+    state: State<'_>, now: i64, current_place: impl FnOnce(DeviceId) -> Option<PlaceId>,
 ) -> ReadAnswer {
-    if clock.and_then(ClockReading::fresh).is_none() {
-        return ReadAnswer::Clock;
-    }
     let sound = state.authority.map_or(Sound::Unknown, |save| save.sound(current_place(save.entry.device), now));
-    ReadAnswer::Current(View { revision: state.revision, authority: state.authority.map(|save| save.entry.clone()), sound })
+    ReadAnswer { current: View { revision: state.revision, authority: state.authority.map(|save| save.entry.clone()), sound } }
 }
 
 #[cfg(test)]

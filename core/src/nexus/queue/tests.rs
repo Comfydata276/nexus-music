@@ -40,6 +40,7 @@ fn request(device: u64, number: u64, payload: Capture) -> SaveRequest {
     SaveRequest {
         head: RequestHead { speaks: Speaks::new(1, 1).unwrap(), restore: scope.restore },
         sent_at: payload.captured_at(),
+        clock: None,
         write: Numbered { scope, number: NonZeroU64::new(number).unwrap(), payload },
     }
 }
@@ -72,9 +73,19 @@ impl World {
     }
 
     fn submit(&mut self, request: &SaveRequest, at: i64, clock: Option<ClockReading>) -> SaveAnswer {
+        let request = SaveRequest {
+            head: RequestHead { speaks: request.head.speaks, restore: request.head.restore },
+            write: request.write.clone(),
+            sent_at: request.sent_at,
+            clock: clock.map(ClockReport::from),
+        };
+        self.submit_request(&request, at)
+    }
+
+    fn submit_request(&mut self, request: &SaveRequest, at: i64) -> SaveAnswer {
         let candidates: Vec<_> = self.saves.values().collect();
         let decision = save(request, request.write.scope, 0, None, SaveTurn {
-            state: self.state(), candidates: &candidates, current_place: &|device| self.places.get(&device).copied(), clock,
+            state: self.state(), candidates: &candidates, current_place: &|device| self.places.get(&device).copied(),
             received_at: START + at, now: START + at,
         }).unwrap();
         let SaveDecision::New { answer, store, authority_changed } = decision else {
@@ -91,10 +102,7 @@ impl World {
     }
 
     fn view(&self, at: i64) -> View {
-        let ReadAnswer::Current(view) = read(self.state(), clock(0, 0, 0), START + at, |d| self.places.get(&d).copied()) else {
-            panic!("expected a current snapshot");
-        };
-        view
+        read(self.state(), START + at, |d| self.places.get(&d).copied()).current
     }
 }
 
@@ -229,7 +237,6 @@ fn skew_and_stale_or_uncertain_samples_refuse_saves_and_offers() {
         clock(-301, -299, 0), clock(0, 0, 301), None] {
         let refusal = world.submit(&save_request, 3, bad);
         assert_eq!((refusal.revision, refusal.outcome), (1, Outcome::Refused(Refused::Clock)));
-        assert_eq!(read(world.state(), bad, START + 3, |_| None), ReadAnswer::Clock);
         let here = SharingHere { device: scope(C).device, ownership: Ownership::Empty,
             sounding: false, queue: None, dismissed_through: 0 };
         assert_eq!(sharing_look(&world.view(3), &here, bad, START + 3), SharingLook::Nothing);
@@ -237,7 +244,7 @@ fn skew_and_stale_or_uncertain_samples_refuse_saves_and_offers() {
     assert_eq!(world.saves.len(), 1);
     assert_eq!(ClockSample::measured(START + 300, START, START + 300), ClockSample::new(-300, -300));
     assert_eq!(ClockSample::measured(START - 300, START, START - 300), ClockSample::new(300, 300));
-    assert!(matches!(read(world.state(), clock(0, 0, 300), START + 3, |_| None), ReadAnswer::Current(_)));
+    assert!(read(world.state(), START + 3, |_| None).current.authority.is_some());
 }
 
 #[test]
@@ -304,7 +311,7 @@ fn property_duplicate_replay_and_passive_restore_never_take_the_say() {
                 let before = world.view(2 + later);
                 let turn = || SaveTurn {
                     state: world.state(), candidates: &[], current_place: &|_| panic!("replay consulted the registry"),
-                    clock: None, received_at: START + 2 + later, now: START + 2 + later,
+                    received_at: START + 2 + later, now: START + 2 + later,
                 };
                 let replay = save(&request, request.write.scope, 2, Some(&receipt), turn()).unwrap();
                 if later >= write::RECEIPT_SECONDS as i64 {
@@ -482,17 +489,19 @@ fn an_explicit_clock_refusal_keeps_its_answer_after_a_fresh_sample() {
     claim.chose(ways.touch(Who::Here, What::Playing), START);
     let capture = claim.capture(queue("ash", 5), 0, START + 1, false, None).unwrap().unwrap();
     let pending = stream.reserve(capture).unwrap();
-    let request = request(A, pending.number.get(), pending.payload);
-    let turn = |clock| SaveTurn {
-        state: State::default(), candidates: &[], current_place: &|_| None, clock,
+    let mut request = request(A, pending.number.get(), pending.payload);
+    let turn = || SaveTurn {
+        state: State::default(), candidates: &[], current_place: &|_| None,
         received_at: START + 2, now: START + 2,
     };
     let SaveDecision::New { answer, store: None, authority_changed: false } =
-        save(&request, scope(A), 0, None, turn(None)).unwrap() else { panic!("clock refusal") };
+        save(&request, scope(A), 0, None, turn()).unwrap() else { panic!("clock refusal") };
     assert_eq!(answer.outcome, Outcome::Refused(Refused::Clock));
     let receipt = StoredReceipt { identity: answer.identity, committed_at: (START + 2) as u64, outcome: answer };
     assert_eq!(receipt.outcome.floor, 1);
-    assert_eq!(save(&request, scope(A), 3, Some(&receipt), turn(clock(0, 0, 0))).unwrap(),
+    request.clock = clock(0, 0, 0).map(Into::into);
+    assert_eq!(request.write.identity().unwrap(), receipt.identity);
+    assert_eq!(save(&request, scope(A), 3, Some(&receipt), turn()).unwrap(),
         SaveDecision::Previous(&receipt.outcome));
     assert!(receipt.outcome.finish_reservation(&mut stream));
     let capture = claim.capture(queue("ash", 9), 0, START + 2, false, None).unwrap().unwrap();
@@ -510,7 +519,7 @@ fn mismatched_authenticated_scope_and_reuse_cannot_reach_the_sound_rule() {
     let receipt = StoredReceipt { identity: answer.identity, committed_at: (START + 2) as u64, outcome: answer };
     let turn = || SaveTurn {
         state: world.state(), candidates: &[], current_place: &|_| panic!("consulted the registry"),
-        clock: None, received_at: START + 3, now: START + 3,
+        received_at: START + 3, now: START + 3,
     };
     assert_eq!(save(&original, scope(B), 1, Some(&receipt), turn()), Err(BadMessage::Form));
     let changed = save_for(A, 1, 0, 1, 3, true);
@@ -553,7 +562,7 @@ fn a_matching_number_refusal_repairs_the_shared_stream_before_recapture() {
     let request = request(A, waiting.number.get(), waiting.payload);
     let turn = SaveTurn {
         state: State::default(), candidates: &[], current_place: &|_| panic!("consulted the registry"),
-        clock: None, received_at: START + 2, now: START + 2,
+        received_at: START + 2, now: START + 2,
     };
     let SaveDecision::Rejected(answer) = save(&request, scope(A), 7, None, turn).unwrap() else {
         panic!("expected an expired numbered save");
@@ -569,4 +578,23 @@ fn a_matching_number_refusal_repairs_the_shared_stream_before_recapture() {
     let fresh = stream.reserve(fresh).unwrap();
     assert_eq!((fresh.number.get(), fresh.payload.queue().position_ms()), (8, 15));
     assert!(!answer.finish_reservation(&mut stream));
+}
+
+#[test]
+fn link_off_devices_share_using_the_clock_in_the_http_request() {
+    let mut world = World::default();
+    let request = save_for(A, 1, 0, 100, 101, false);
+    let clock = ClockSample::measured(START + 98, START + 9, START + 99).unwrap();
+    let mut body = serde_json::to_value(request).unwrap();
+    body["clock"] = serde_json::json!({"min_offset":-90,"max_offset":-89,"age_seconds":3});
+    let request = wire::read::<SaveRequest>(&serde_json::to_vec(&body).unwrap()).unwrap();
+    let answer = world.submit_request(&request, 12);
+    assert_eq!(winning(&answer).device, scope(A).device);
+    let read_request = ReadRequest { head: request.head, clock: None };
+    assert_eq!(wire::read::<ReadRequest>(wire::encode(&read_request).unwrap().bytes()).unwrap(), read_request);
+    let view = world.view(12);
+    let here = SharingHere { device: scope(B).device, ownership: Ownership::Empty,
+        sounding: false, queue: None, dismissed_through: 0 };
+    assert!(matches!(sharing_look(&view, &here, Some(ClockReading { sample: clock, age_seconds: 3 }),
+        START + 102), SharingLook::TakeUp(_)));
 }
