@@ -938,7 +938,13 @@ fn a_request_works_after_upgrading_the_deployed_form() {
     keeper.close();
 
     let db = Connection::open(root.join("data/nexus.db")).unwrap();
-    db.execute_batch("ALTER TABLE meta DROP COLUMN lidarr_checked_seal;
+    db.execute_batch("DROP TABLE queue_state;
+        DROP TABLE device_queues;
+        DROP TABLE record_items;
+        DROP TABLE record_state;
+        DROP TABLE sharing_receipts;
+        DROP TABLE sharing_floors;
+        ALTER TABLE meta DROP COLUMN lidarr_checked_seal;
         DROP INDEX listening_by_time;
         DROP TRIGGER requests_owners_placed_stays;
         ALTER TABLE requests_owners DROP COLUMN placed;
