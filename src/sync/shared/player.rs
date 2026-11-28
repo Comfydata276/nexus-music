@@ -412,6 +412,10 @@ impl Controller {
         if self.shared_enabled().is_none() {
             return false;
         }
+        if !self.sharing.network.borrow().as_ref().is_some_and(Session::active) {
+            self.clear_shared_offer();
+            return true;
+        }
         let offer = self.sharing.player.offer.borrow_mut().take();
         if let Some(offer) = offer {
             self.ui.global::<crate::ui::Player>().set_elsewhere("".into());
