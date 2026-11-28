@@ -410,7 +410,7 @@ impl Keeper {
         let names = self.names().map_err(|error| Failed(data_failed(&error)))?;
         let meta = self.data.meta().map_err(|error| Failed(data_failed(&error)))?;
         let mut next = self.store.clone();
-        let mut installs: Vec<(u64, Rows)> = Vec::new();
+        let mut installs: Vec<(u64, Rows, Apart)> = Vec::new();
         let mut erase = Vec::new();
         for (&number, account) in &self.store.accounts {
             let rows = self.data.rows(&meta, number).map_err(|error| Failed(data_failed(&error)))?;
@@ -429,24 +429,25 @@ impl Keeper {
             };
             let Some(record) = self.store.apart(number, names.get(&number)) else { continue };
             let loaded = Decided::load(&record, Some(&rows));
+            let apart = loaded.apart();
             if let Some(entry) = next.accounts.get_mut(&number) {
-                entry.apart = loaded.apart();
+                entry.apart = apart.clone();
             }
             let up = loaded.rows();
             if up != rows {
-                installs.push((number, up));
+                installs.push((number, up, apart));
             }
         }
         next.high_water = next.high_water.max(now);
         self.write_store(next)?;
         let at = self.store.high_water;
         let mut changes: Vec<Change<'_>> = erase.iter().map(|&account| Change::Erase { account }).collect();
-        for (number, rows) in &installs {
-            changes.push(Change::Install { number: *number, rows, at });
+        for (number, rows, apart) in &installs {
+            changes.push(Change::Install { number: *number, rows, apart, at });
             Self::tidied(*number, &rows.account, &mut changes);
         }
         if !changes.is_empty() {
-            self.changes = self.data.apply(&changes, at).map_err(|error| Failed(data_failed(&error)))?;
+            self.apply_changes(&changes, at).map_err(|error| Failed(data_failed(&error)))?;
         }
         let mut next = self.store.clone();
         next.pending = None;
@@ -486,7 +487,7 @@ impl Keeper {
         }
         // Then the data, in one step, at the time the store has.
         let at = self.store.high_water;
-        let mut installs: Vec<(u64, Rows)> = Vec::new();
+        let mut installs: Vec<(u64, Rows, Apart)> = Vec::new();
         let mut erase = Vec::new();
         for (&number, account) in &self.store.accounts {
             let rows = self.data.rows(&meta, number).map_err(|error| unreadable(&error))?;
@@ -496,20 +497,21 @@ impl Keeper {
                 continue;
             }
             let Some(record) = self.store.apart(number, names.get(&number)) else { continue };
-            installs.push((number, Decided::load(&record, Some(&rows)).rows()));
+            let loaded = Decided::load(&record, Some(&rows));
+            installs.push((number, loaded.rows(), loaded.apart()));
         }
         let mut changes = vec![Change::Restore { restore: new, at, from: (meta.restore != new).then_some(meta.written_at) }];
         changes.extend(erase.iter().map(|&account| Change::Erase { account }));
-        for (number, rows) in &installs {
-            changes.push(Change::Install { number: *number, rows, at });
+        for (number, rows, apart) in &installs {
+            changes.push(Change::Install { number: *number, rows, apart, at });
             Self::tidied(*number, &rows.account, &mut changes);
         }
-        self.changes = self.data.apply(&changes, at).map_err(|error| Refused(data_failed(&error)))?;
-        let held = installs.iter().filter(|(_, rows)| rows.account.history_held).count();
+        self.apply_changes(&changes, at).map_err(|error| Refused(data_failed(&error)))?;
+        let held = installs.iter().filter(|(_, rows, _)| rows.account.history_held).count();
         // Then the store as C3r loads the two now: they agree from here (what loading takes
         // away is only ever taken away).
         let mut next = self.store.clone();
-        for (number, rows) in &installs {
+        for (number, rows, _) in &installs {
             let name = Some(&rows.account.email);
             if let (Some(record), Some(entry)) = (self.store.apart(*number, name), next.accounts.get_mut(number)) {
                 entry.apart = Decided::load(&record, Some(rows)).apart();
@@ -685,9 +687,8 @@ impl Keeper {
             First::Code(code, until) => changes.push(Change::Code { account: number, number: 0, code, made_at: at, until }),
             First::Password(password) => changes.push(Change::Password { account: number, password: Some(password) }),
         }
-        match self.data.apply(&changes, at) {
-            Ok(changes) => self.changes = changes,
-            Err(error) => return self.broke(Failed(data_failed(&error))),
+        if let Err(error) = self.apply_changes(&changes, at) {
+            return self.broke(Failed(data_failed(&error)));
         }
         let mut next = self.store.clone();
         next.pending = None;
@@ -877,7 +878,7 @@ impl Keeper {
                 changes.push(Change::Erase { account: number });
                 continue;
             }
-            changes.push(Change::Install { number, rows: &update.data, at });
+            changes.push(Change::Install { number, rows: &update.data, apart: &update.apart_last, at });
             // Every effect has its arm: one the keeper does not know fails to compile (M3).
             match &update.change {
                 DataChange::Keep | DataChange::DeleteAccount => {}
@@ -921,9 +922,8 @@ impl Keeper {
             changes.push(Change::Codes { account: number, keep: live(update.data.account.code) });
         }
         changes.extend(added);
-        match self.data.apply(&changes, at) {
-            Ok(changes) => self.changes = changes,
-            Err(error) => return self.broke(Failed(data_failed(&error))),
+        if let Err(error) = self.apply_changes(&changes, at) {
+            return self.broke(Failed(data_failed(&error)));
         }
         let mut next = self.store.clone();
         for (update, &number) in effects.updates.iter().zip(&numbers) {
@@ -945,6 +945,19 @@ impl Keeper {
         Ok(())
     }
 
+    fn apply_changes(&mut self, changes: &[Change<'_>], at: u64) -> rusqlite::Result<()> {
+        let (count, notices) = self.data.apply(changes, at)?;
+        self.changes = count;
+        if let Some(registry) = self.live_registry.get() {
+            for (account, written) in notices {
+                if let Some(notice) = written.notice {
+                    registry.notice(account, notice.kind, notice.revision);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A change the data alone keeps (a device last heard from), in one step; the store
     /// hears how far the data has got at most once a minute (12.3). It is no decision and
     /// moves no clock: the step is written at the time the store already has (finding 7),
@@ -952,10 +965,8 @@ impl Keeper {
     pub fn heard(&mut self, device: u64, now: u64) -> Result<(), Failed> {
         self.heal()?;
         self.flush_clock()?;
-        match self.data.apply(&[Change::Heard { device, at: now }], self.store.high_water) {
-            Ok(changes) => self.changes = changes,
-            Err(error) => return Err(Failed(data_failed(&error))),
-        }
+        self.apply_changes(&[Change::Heard { device, at: now }], self.store.high_water)
+            .map_err(|error| Failed(data_failed(&error)))?;
         let effects = Effects { high_water: self.store.high_water, updates: Vec::new() };
         self.persist(&effects, &[], now)
     }

@@ -1352,13 +1352,15 @@ fn a_changes_debug_holds_no_code_name_or_email() {
     let root = Root::new("debug");
     world(&root);
     let mut keeper = opened(&root, T0 + MINUTE);
-    let rows = keeper.load(ALICE).unwrap().rows();
+    let account = keeper.load(ALICE).unwrap();
+    let rows = account.rows();
+    let apart = account.apart();
     let state = rows.account.clone();
     let code = [0xab; 32];
     let pass = password(0xcd);
     let changes = [
         Change::Account { number: ALICE, shown: "Alice Made-Up", state: &state },
-        Change::Install { number: ALICE, rows: &rows, at: T0 },
+        Change::Install { number: ALICE, rows: &rows, apart: &apart, at: T0 },
         Change::Describe { device: 7, name: "Alice's made-up phone", kind: "phone", version: "9.9" },
         Change::Code { account: ALICE, number: 0, code: &code, made_at: T0, until: T0 + 1 },
         Change::Password { account: ALICE, password: Some(&pass) },

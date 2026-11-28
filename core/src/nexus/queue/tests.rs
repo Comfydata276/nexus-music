@@ -111,7 +111,7 @@ fn winning(answer: &SaveAnswer) -> DeviceId {
 }
 
 #[test]
-fn all_five_rows_store_mine_and_return_the_authoritative_offer() {
+fn all_five_rows_store_mine_and_report_authority() {
     struct Row {
         name: &'static str,
         incumbent_sounds: bool,
@@ -154,6 +154,7 @@ fn all_five_rows_store_mine_and_return_the_authoritative_offer() {
 #[test]
 fn a_lost_save_requests_one_fresh_queue_read() {
     let mut world = World::default();
+    world.open(A);
     let sample = clock(0, 0, 0);
     world.submit(&save_for(A, 1, 0, 1, 2, true), 2, sample);
     let mut stream = Stream::new(scope(B));

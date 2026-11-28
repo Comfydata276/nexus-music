@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use nexus_core::nexus::compare::DataView;
 use nexus_core::nexus::account::{AccountId, DeviceId, Email, SECRET_BYTES, SessionId};
 use nexus_core::nexus::music::MusicInstallation;
-use nexus_core::nexus::kept::{SessionKind, AccountState, DeviceRow, Fingerprint, Leave, LiveCode, MusicRecovery, Rows, Session, Status};
+use nexus_core::nexus::kept::{SessionKind, AccountState, Apart, DeviceRow, Fingerprint, Leave, LiveCode, MusicRecovery, Rows, Session, Status};
 use nexus_core::nexus::proto::BackendId;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -582,20 +582,18 @@ impl Data {
             .optional()
     }
 
-    /// Does `changes` as one step: all of them, or (if any fails, or the program stops
-    /// part-way) none; and counts the step (12.3's mark). The points it passes: `data: before
-    /// commit`, `data: committed`. How far the data's changes have got, after it.
-    pub fn apply(&mut self, changes: &[Change<'_>], written_at: u64) -> rusqlite::Result<u64> {
-        let step = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for change in changes {
-            change.apply(&step)?;
-        }
-        step.execute("UPDATE meta SET written_at = max(written_at, ?1), changes = changes + 1 WHERE one = 1", [number(written_at)?])?;
-        let changes: i64 = step.query_row("SELECT changes FROM meta WHERE one = 1", [], |row| row.get(0))?;
-        crash::point("data: before commit").map_err(io_error)?;
-        step.commit()?;
-        crash::point("data: committed").map_err(io_error)?;
-        unsigned(changes)
+    /// Applies account changes and returns the committed count and any queue notices.
+    pub(super) fn apply(&mut self, changes: &[Change<'_>], written_at: u64) -> rusqlite::Result<(u64, Vec<super::sharing::AccountNotice>)> {
+        let (notices, count) = self.apply_with(written_at, |tx| {
+            let mut notices = Vec::new();
+            for change in changes {
+                if let Some(notice) = change.apply(tx)? {
+                    notices.push(notice);
+                }
+            }
+            Ok((notices, true))
+        })?;
+        Ok((count.ok_or(rusqlite::Error::InvalidQuery)?, notices))
     }
 
     /// Does `step` as one step of its own (another slice's rows: events, Diagnostics). If it
@@ -821,7 +819,7 @@ pub enum Change<'a> {
     /// An account's rows as C3r decided them: its state, each device's number and session.
     /// A device the rows do not have is removed; one the data does not have is added, to be
     /// described by [`Change::Describe`].
-    Install { number: u64, rows: &'a Rows, at: u64 },
+    Install { number: u64, rows: &'a Rows, apart: &'a Apart, at: u64 },
     /// A device's name, kind and app's version, as it signed in.
     Describe { device: u64, name: &'a str, kind: &'a str, version: &'a str },
     /// When a device was last heard from: kept in the data alone (12.3's mark shows it).
@@ -854,7 +852,7 @@ impl std::fmt::Debug for Change<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Change::Account { number, .. } => f.debug_struct("Account").field("number", number).finish_non_exhaustive(),
-            Change::Install { number, rows, at } => {
+            Change::Install { number, rows, at, .. } => {
                 f.debug_struct("Install").field("number", number).field("devices", &rows.devices.keys().collect::<Vec<_>>()).field("at", at).finish_non_exhaustive()
             }
             Change::Describe { device, .. } => f.debug_struct("Describe").field("device", device).finish_non_exhaustive(),
@@ -928,7 +926,8 @@ fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountStat
 }
 
 impl Change<'_> {
-    fn apply(&self, step: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    fn apply(&self, step: &rusqlite::Transaction<'_>) -> rusqlite::Result<Option<super::sharing::AccountNotice>> {
+        let mut notice = None;
         match *self {
             Change::Account { number: account, shown, state } => {
                 step.execute(
@@ -937,7 +936,9 @@ impl Change<'_> {
                 )?;
                 set_state(step, account, state)?;
             }
-            Change::Install { number: account, rows, at } => {
+            Change::Install { number: account, rows, apart, at } => {
+                let id = AccountId::new(account).ok_or(rusqlite::Error::InvalidQuery)?;
+                notice = super::sharing::retire_devices(step, id, rows, apart)?.map(|written| (id, written));
                 if set_state(step, account, &rows.account)? != 1 {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
@@ -1042,7 +1043,7 @@ impl Change<'_> {
                 )?;
             }
         }
-        Ok(())
+        Ok(notice)
     }
 }
 

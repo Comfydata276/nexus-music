@@ -6,6 +6,8 @@ mod queues;
 mod receipts;
 mod record;
 
+pub(super) use queues::retire_devices;
+
 use nexus_core::nexus::{
     account::{AccountId, DeviceId, NotSignedIn, Receipt, Refusal, RequestHead},
     kept::{Access, AccountState, Fingerprint, SessionKind},
@@ -33,6 +35,8 @@ pub struct Written<T> {
     /// Replays and terminal refusals have no notice.
     pub notice: Option<line::Notice>,
 }
+
+pub(super) type AccountNotice = (AccountId, Written<()>);
 
 impl<T> Written<T> {
     fn new(answer: T, change: Option<(line::Kind, u64)>) -> Self {
@@ -100,7 +104,7 @@ impl<'a> Sharing<'a> {
             .map_err(events::unavailable)
     }
 
-    /// Purge one bounded batch and return its committed record notice, if any.
+    /// Purge the account's due daily cohort and return its committed notice.
     pub fn purge_record(&mut self) -> Result<Option<line::Notice>, Refusal> {
         let account = self.scope.account;
         let now = sql(self.kept_at).map_err(events::unavailable)?;

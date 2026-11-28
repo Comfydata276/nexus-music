@@ -1,5 +1,6 @@
 use nexus_core::nexus::{
     account::{AccountId, DeviceId, encode, read as decode},
+    kept::{Apart, Rows},
     line::{self, PlaceId},
     queue::{self, DeviceSave, Outcome, ReadAnswer, Refused, SaveAnswer, SaveDecision, SaveRequest, SaveTurn, SoundEvidence, State, TimeRange},
     write::{Decision, Scope},
@@ -53,6 +54,33 @@ pub fn state(tx: &Transaction<'_>, account: AccountId) -> Result<(u64, Option<i6
         [sql(account.get())?],
         |row| Ok((unsigned(row, 0)?, row.get(1)?)),
     ).optional().map(Option::unwrap_or_default)
+}
+
+/// Retire saved queues for devices the account dropped or no longer knows.
+pub(in crate::store) fn retire_devices(
+    tx: &Transaction<'_>, account: AccountId, rows: &Rows, apart: &Apart,
+) -> Result<Option<Written<()>>> {
+    let (_, authority) = state(tx, account)?;
+    let account_number = sql(account.get())?;
+    let mut query = tx.prepare("SELECT device FROM device_queues WHERE account = ?1")?;
+    let saved = query.query_map([account_number], |row| unsigned(row, 0))?.collect::<Result<Vec<_>>>()?;
+    let mut lost_authority = false;
+    for device in saved {
+        let id = DeviceId::new(device).ok_or(rusqlite::Error::InvalidQuery)?;
+        if rows.devices.contains_key(&id) && apart.devices.get(&id).is_some_and(|device| device.known) {
+            continue;
+        }
+        let device = sql(device)?;
+        tx.execute("DELETE FROM device_queues WHERE account = ?1 AND device = ?2", params![account_number, device])?;
+        lost_authority |= authority == Some(device);
+    }
+    if lost_authority {
+        // The FK action clears the device and the trigger advances the watermark.
+        let (revision, _) = state(tx, account)?;
+        Ok(Some(Written::new((), Some((line::Kind::Queue, revision)))))
+    } else {
+        Ok(None)
+    }
 }
 
 fn device_save(row: &Row<'_>, restore: u64) -> Result<DeviceSave> {
