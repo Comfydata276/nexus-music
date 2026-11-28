@@ -19,6 +19,9 @@ use nexus_core::{notes, step};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+mod storage;
+pub(super) use storage::{Store, Writer};
+
 pub(super) fn path(settings: &Path, scope: Scope) -> PathBuf {
     let person = crate::config::person_folder(&scope.backend.to_hex(), scope.account.get());
     settings.with_file_name(format!("sharing-{person}.json"))
@@ -49,19 +52,23 @@ pub(super) struct Import {
     planned: bool,
     left: usize,
     refused: bool,
-    // Kept alongside the applied outcomes, including when the last answer
-    // completes the import. A crash before the replace replays that number.
-    receipts: Vec<Box<RawValue>>,
+    // Old development checkpoints included the whole stamped receipt.
+    #[serde(default, rename = "receipts", skip_serializing)]
+    _receipts: Option<serde::de::IgnoredAny>,
 }
 
 impl Import {
     pub(super) fn complete(&self) -> bool {
         self.planned && self.left == 0 && !self.refused
     }
+
+    pub(super) fn seeding(&self) -> bool {
+        self.left != 0
+    }
 }
 
 pub(super) struct Profile {
-    pub(super) stream: Stream,
+    pub(super) writer: QueueWriter,
     pub(super) outbox: Outbox,
     pub(super) replica: Replica,
     pub(super) choices: step::Choices,
@@ -71,7 +78,6 @@ pub(super) struct Profile {
     pub(super) source_revision: Option<u64>,
     pub(super) import: Import,
     pub(super) holds: Vec<Held>,
-    queue: QueueState,
 }
 
 pub(crate) struct Projection {
@@ -89,16 +95,22 @@ pub(super) struct Choice {
     pub(super) claim: PendingClaim,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 struct Prepared {
     generation: u64,
     capture: Capture,
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 struct QueueState {
     choice: Option<Choice>,
     prepared: Option<Prepared>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub(super) struct QueueWriter {
+    pub(super) stream: Stream,
+    queue: QueueState,
 }
 
 #[derive(Default, Deserialize)]
@@ -159,7 +171,7 @@ impl Clone for Profile {
         replica.observed = self.replica.observed;
         replica.items = self.replica.items.clone();
         Self {
-            stream: self.stream,
+            writer: self.writer.clone(),
             outbox: self.outbox.clone(),
             replica,
             choices: self.choices.clone(),
@@ -169,7 +181,6 @@ impl Clone for Profile {
             source_revision: self.source_revision,
             import: self.import.clone(),
             holds: self.holds.clone(),
-            queue: self.queue.clone(),
         }
     }
 }
@@ -178,6 +189,7 @@ impl Clone for Profile {
 struct Saved<'a> {
     stream: Stream,
     pending: &'a VecDeque<Edit>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     confirmed: Vec<&'a Version>,
     revision: Option<u64>,
     observed: u64,
@@ -198,6 +210,7 @@ struct Saved<'a> {
 struct Read {
     stream: Box<RawValue>,
     pending: VecDeque<Box<RawValue>>,
+    #[serde(default)]
     confirmed: Vec<DiskVersion>,
     revision: Option<u64>,
     observed: u64,
@@ -236,7 +249,7 @@ fn invalid(data: impl std::fmt::Debug) -> io::Error {
 impl Profile {
     fn new(scope: Scope, choices: step::Choices, added: notes::Kept, enabled: bool) -> Self {
         Self {
-            stream: Stream::new(scope),
+            writer: QueueWriter { stream: Stream::new(scope), queue: QueueState::default() },
             outbox: Outbox::new(scope),
             replica: Replica::new(scope),
             choices,
@@ -246,7 +259,6 @@ impl Profile {
             source_revision: None,
             import: Import::default(),
             holds: Vec::new(),
-            queue: QueueState::default(),
         }
     }
 
@@ -295,20 +307,8 @@ impl Profile {
                 return Err(invalid("the reservation does not name the pending edit"));
             }
         }
-        let mut items = BTreeMap::new();
-        for found in disk.confirmed {
-            let edit: Edit = wire::read(found.edit.get().as_bytes()).map_err(invalid)?;
-            let key = edit.item().key();
-            let device = DeviceId::new(found.device).ok_or_else(|| invalid("zero device"))?;
-            if found.restore > scope.restore
-                || items.insert(key, Version { edit, device, restore: found.restore, number: found.number }).is_some()
-            {
-                return Err(invalid("a confirmed row has an inconsistent identity"));
-            }
-        }
-        if items.len() > record::MAX_ITEMS || disk.import.left > outbox.pending().len()
-            || disk.complete != disk.import.complete()
-        {
+        let items = Self::rows(disk.confirmed, scope)?;
+        if disk.import.left > outbox.pending().len() || disk.complete != disk.import.complete() {
             return Err(invalid("record or import count"));
         }
         let mut replica = Replica::new(scope);
@@ -320,15 +320,37 @@ impl Profile {
             Ok(Held { edit, reason: held.reason })
         }).collect::<io::Result<Vec<_>>>()?;
         let queue = disk.queue.restore(stream)?;
-        Ok(Self { stream, outbox, replica, choices: disk.choices, added: disk.added,
-            enabled: disk.enabled, released_tag: disk.released_tag, source_revision: disk.source_revision, import: disk.import, holds, queue })
+        Ok(Self { writer: QueueWriter { stream, queue }, outbox, replica, choices: disk.choices, added: disk.added,
+            enabled: disk.enabled, released_tag: disk.released_tag, source_revision: disk.source_revision, import: disk.import, holds })
+    }
+
+    fn rows(confirmed: Vec<DiskVersion>, scope: Scope) -> io::Result<BTreeMap<record::Key, Version>> {
+        if confirmed.len() > record::MAX_ITEMS {
+            return Err(invalid("record row count"));
+        }
+        let mut items = BTreeMap::new();
+        for found in confirmed {
+            let edit: Edit = wire::read(found.edit.get().as_bytes()).map_err(invalid)?;
+            let key = edit.item().key();
+            let device = DeviceId::new(found.device).ok_or_else(|| invalid("zero device"))?;
+            if found.restore > scope.restore
+                || items.insert(key, Version { edit, device, restore: found.restore, number: found.number }).is_some()
+            {
+                return Err(invalid("a confirmed row has an inconsistent identity"));
+            }
+        }
+        Ok(items)
     }
 
     pub(super) fn keep(&self, path: &Path) -> io::Result<()> {
-        let data = Saved {
-            stream: self.stream,
+        storage::replace(path, &self.saved(self.replica.items.values().collect()))
+    }
+
+    fn saved<'a>(&'a self, confirmed: Vec<&'a Version>) -> Saved<'a> {
+        Saved {
+            stream: self.writer.stream,
             pending: self.outbox.pending(),
-            confirmed: self.replica.items.values().collect(),
+            confirmed,
             revision: self.replica.revision,
             observed: self.replica.observed,
             choices: &self.choices,
@@ -339,18 +361,17 @@ impl Profile {
             import: &self.import,
             complete: self.import.complete(),
             holds: &self.holds,
-            queue: &self.queue,
-        };
-        crate::config::write_surely(path, &serde_json::to_vec(&data)?)
+            queue: &self.writer.queue,
+        }
     }
 
     /// An already adopted profile can follow its own backend into a newer restore.
     pub(super) fn carry(&mut self, scope: Scope) -> Result<(), wire::BadMessage> {
-        if scope != self.stream.scope() {
+        if scope != self.writer.stream.scope() {
             self.outbox.carry(scope)?;
             self.replica.reset(scope);
-            self.stream = Stream::new(scope);
-            self.queue = QueueState::default();
+            self.writer.stream = Stream::new(scope);
+            self.writer.queue = QueueState::default();
         }
         Ok(())
     }
@@ -361,7 +382,7 @@ impl Profile {
         if self.import.planned || !self.enabled {
             return Ok(false);
         }
-        let owner = self.stream.scope().into();
+        let owner = self.writer.stream.scope().into();
         let added = self.added.shared(None);
         let source = record::LocalSeed {
             agreed_owner: Some(owner),
@@ -376,6 +397,8 @@ impl Profile {
         };
         self.import.planned = true;
         self.import.left = self.outbox.pending().len();
+        self.choices = step::Choices::default();
+        self.drop_duplicated_dates();
         Ok(true)
     }
 
@@ -388,13 +411,13 @@ impl Profile {
             Cow::Borrowed(&self.outbox)
         } else {
             let edits = self.holds.iter().map(|held| &held.edit).chain(self.outbox.pending()).cloned().collect();
-            Cow::Owned(Outbox::restore(self.stream.scope(), edits))
+            Cow::Owned(Outbox::restore(self.writer.stream.scope(), edits))
         }
     }
 
     pub(super) fn projection(&self) -> Projection {
         Projection {
-            scope: self.stream.scope(),
+            scope: self.writer.stream.scope(),
             revision: self.replica.revision,
             choices: self.shown(),
             added: self.visible_added(),
@@ -482,24 +505,34 @@ impl Profile {
             }
         }
         self.added = after;
+        if self.import.planned {
+            self.drop_duplicated_dates();
+        }
         Ok(true)
     }
 
-    pub(super) fn reserve_record(&mut self) -> Result<Option<Numbered<Edit>>, IssueError> {
-        self.outbox.prepare(&mut self.stream)
+    fn drop_duplicated_dates(&mut self) {
+        // Dated notes already live in the outbox, holds or replica. Keep the
+        // undated observations as well, since they preserve local occurrences.
+        for list in self.added.lists.values_mut() {
+            list.retain(|_, note| note.at == 0);
+        }
     }
 
-    /// Run on a draft with the checked HTTP envelope. Keep the draft before the
-    /// driver refreshes or prepares the next write.
+    pub(super) fn reserve_record(&mut self) -> Result<Option<Numbered<Edit>>, IssueError> {
+        self.outbox.prepare(&mut self.writer.stream)
+    }
+
+    /// Apply the checked result through core. The storage turn commits the
+    /// result, outbox advancement and stream before another write can use them.
     pub(super) fn finish_record(
-        &mut self, answer: record::WriteAnswer, receipt: Box<RawValue>,
+        &mut self, answer: record::WriteAnswer,
     ) -> Result<record::Disposition, wire::BadMessage> {
         use record::Disposition::{Confirmed, Hold};
-        let result = self.outbox.finish(&mut self.stream, &mut self.replica, answer)?;
+        let result = self.outbox.finish(&mut self.writer.stream, &mut self.replica, answer)?;
         if self.import.left != 0 && matches!(result, Confirmed | Hold { .. }) {
             self.import.left -= 1;
             self.import.refused |= matches!(result, Hold { .. });
-            self.import.receipts.push(receipt);
         }
         if let Hold { ref edit, reason } = result {
             self.holds.push(Held { edit: edit.clone(), reason });
@@ -507,6 +540,9 @@ impl Profile {
         Ok(result)
     }
 
+}
+
+impl QueueWriter {
     /// Pair the restart marker with the local queue file's shape. The caller
     /// durably keeps this turn before a save can use the claim.
     pub(super) fn choose_queue(&mut self, choice: Choice) {

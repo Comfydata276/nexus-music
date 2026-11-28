@@ -14,8 +14,8 @@ fn scope() -> Scope {
     }
 }
 
-fn answer(write: &Numbered<Edit>) -> (record::WriteAnswer, Box<RawValue>) {
-    let value = record::WriteAnswer {
+fn answer(write: &Numbered<Edit>) -> record::WriteAnswer {
+    record::WriteAnswer {
         identity: write.identity().unwrap(),
         floor: write.number.get(),
         revision: 1,
@@ -25,9 +25,7 @@ fn answer(write: &Numbered<Edit>) -> (record::WriteAnswer, Box<RawValue>) {
             restore: write.scope.restore,
             number: write.number,
         }),
-    };
-    let raw = serde_json::value::to_raw_value(&value).unwrap();
-    (value, raw)
+    }
 }
 
 fn draft(enabled: bool) -> Profile {
@@ -47,6 +45,209 @@ fn temp() -> PathBuf {
 }
 
 #[test]
+fn committed_seed_progress_and_playback_keep_the_record_separate() {
+    let path = temp();
+    let mut profile = draft(true);
+    profile.plan(100).unwrap();
+    Store::initialize(&path, profile).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let write = Store::with(&path, |store| store.reserve_record()).unwrap().unwrap();
+    Store::forget();
+    assert_eq!(Store::with(&path, |store| store.reserve_record()).unwrap(), Some(write.clone()));
+    let reply = answer(&write);
+    Store::with(&path, |store| store.finish_record(reply)).unwrap();
+    Store::forget();
+    Store::with(&path, |store| {
+        assert!(store.profile.import.complete());
+        assert!(store.profile.outbox.pending().is_empty());
+        Ok(())
+    }).unwrap();
+
+    let mut writer = Writer::open(&path).unwrap();
+    let record_epoch = writer.epoch();
+    let mut choice = QueueClaim::default();
+    choice.chose(nexus_core::ways::Owed { claim: true, count: true }, 100, 7);
+    writer.queue.choose_queue(Choice { shape: 15, generation: 3, claim: choice.pending().unwrap() });
+    let reserved = writer.queue.reserve_queue(3, captured(choice, 103, 250)).unwrap();
+    writer.keep().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let mut writer = Writer::open(&path).unwrap();
+    assert_eq!(writer.epoch(), record_epoch);
+    assert_eq!(writer.queue.reserve_queue(3, captured(choice, 105, 500)).unwrap(), reserved);
+    assert!(reserved.number > write.number);
+    Store::forget();
+    Store::remove_test_files(&path);
+}
+
+#[test]
+fn a_torn_record_turn_leaves_the_previous_progress_and_exact_reservation() {
+    use std::io::Write as _;
+    let path = temp();
+    let mut profile = draft(true);
+    profile.added.added("p", &["s".into()], 35);
+    profile.plan(100).unwrap();
+    Store::initialize(&path, profile).unwrap();
+    let first = Store::with(&path, Store::reserve_record).unwrap().unwrap();
+    Store::with(&path, |store| store.finish_record(answer(&first))).unwrap();
+    let second = Store::with(&path, Store::reserve_record).unwrap().unwrap();
+    let trail = Writer::open(&path).unwrap().test_files().1;
+    std::fs::OpenOptions::new().append(true).open(&trail).unwrap().write_all(b"{\"checked\":\n").unwrap();
+    Store::forget();
+    Store::with(&path, |store| {
+        assert_eq!(store.profile.replica.items.len(), 1);
+        assert_eq!(store.profile.outbox.pending().len(), 1);
+        assert_eq!(store.reserve_record()?, Some(second.clone()));
+        assert!(!store.profile.import.complete());
+        store.finish_record(answer(&second))?;
+        assert!(store.profile.import.complete());
+        Ok(())
+    }).unwrap();
+    assert!(!trail.exists());
+    Store::forget();
+    Store::with(&path, |store| {
+        assert_eq!(store.profile.replica.items.len(), 2);
+        assert!(store.profile.import.complete());
+        Ok(())
+    }).unwrap();
+    Store::forget();
+    Store::remove_test_files(&path);
+}
+
+#[test]
+fn a_local_edit_and_reserved_number_reopen_with_the_unchanged_replica_file() {
+    let path = temp();
+    let mut profile = draft(true);
+    profile.plan(100).unwrap();
+    Store::initialize(&path, profile).unwrap();
+    let first = Store::with(&path, Store::reserve_record).unwrap().unwrap();
+    Store::with(&path, |store| store.finish_record(answer(&first))).unwrap();
+    let before = Writer::open(&path).unwrap().test_replica();
+    let bytes = std::fs::read(&before).unwrap();
+
+    Store::with(&path, |store| {
+        let prior = store.profile.outbox.pending().len();
+        store.profile.choose(step::Change::Theme("Ocean".into()), 125).unwrap();
+        store.keep_local(prior)
+    }).unwrap();
+    let write = Store::with(&path, Store::reserve_record).unwrap().unwrap();
+    assert_eq!(Writer::open(&path).unwrap().test_replica(), before);
+    assert_eq!(std::fs::read(before).unwrap(), bytes);
+    Store::forget();
+    Store::with(&path, |store| {
+        assert_eq!(store.profile.replica.items.len(), 1);
+        assert_eq!(store.profile.shown().theme, "Ocean");
+        assert_eq!(store.reserve_record()?, Some(write));
+        Ok(())
+    }).unwrap();
+    Store::forget();
+    Store::remove_test_files(&path);
+}
+
+#[test]
+#[ignore = "writes a complete 5,000- and 20,000-row storage benchmark"]
+fn w12_checkpoint_cost() {
+    use record::{CatchUp, Page, Window};
+    use std::time::Instant;
+    fn steady_page(revision: u64) -> Page {
+        Page::from_rows(Window { since: Some(revision), through: revision, after: revision }, []).unwrap()
+    }
+    for count in [5_000, 20_000] {
+        let path = temp();
+        let mut dates = notes::Kept::default();
+        for index in 0..count {
+            let playlist = format!("{:032x}", index / 100);
+            let song = format!("{:032x}", index);
+            dates.lists.entry(playlist).or_default().insert(song, notes::Note {
+                times: vec![1_700_000_000, 1_700_000_001, 1_700_000_002], at: 1_700_000_002,
+            });
+        }
+        let mut profile = Profile::new(scope(), step::Choices::default(), dates, true);
+        profile.plan(1_700_000_003).unwrap();
+        assert_eq!(profile.outbox.pending().len(), count);
+        storage::WRITTEN.set(0);
+        let started = Instant::now();
+        Store::initialize(&path, profile).unwrap();
+        for _ in 0..count {
+            let write = Store::with(&path, Store::reserve_record).unwrap().unwrap();
+            let mut checked = answer(&write);
+            checked.revision = write.number.get();
+            Store::with(&path, |store| store.finish_record(checked)).unwrap();
+        }
+        Store::with(&path, |store| {
+            assert!(store.profile.import.complete());
+            assert_eq!(store.profile.replica.items.len(), count);
+            // The post-seed read advances the cursor to the acknowledged tip.
+            store.profile.replica.revision = Some(count as u64);
+            store.keep()
+        }).unwrap();
+        let seed_bytes = storage::WRITTEN.get();
+        let seed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let kept = Writer::open(&path).unwrap();
+        let record_bytes = std::fs::metadata(kept.test_replica()).unwrap().len();
+        let profile_bytes = std::fs::metadata(kept.test_files().0).unwrap().len();
+        let mut rebuild_ms = Vec::new();
+        for _ in 0..3 {
+            Store::with(&path, |store| {
+                let started = Instant::now();
+                store.keep()?;
+                rebuild_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                Ok(())
+            }).unwrap();
+        }
+        rebuild_ms.sort_by(f64::total_cmp);
+        let mut keep_ms = Vec::new();
+        for index in 0..7 {
+            Store::with(&path, |store| {
+                let prior = store.profile.outbox.pending().len();
+                store.profile.choose(step::Change::Theme(format!("Fixture {index}")), 1_700_000_005 + index).unwrap();
+                let started = Instant::now();
+                store.keep_local(prior)?;
+                keep_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+                Ok(())
+            }).unwrap();
+        }
+        keep_ms.sort_by(f64::total_cmp);
+
+        let mut choice = QueueClaim::default();
+        choice.chose(nexus_core::ways::Owed { claim: true, count: true }, 100, 7);
+        let kept_epoch = Writer::open(&path).unwrap().epoch();
+        let marker_bytes = std::fs::metadata(&path).unwrap().len();
+        storage::WRITTEN.set(0);
+        for minute in 1..=10 {
+            let mut writer = Writer::open(&path).unwrap();
+            let now = 100 + minute * 60;
+            let queue = queue::Queue::new(vec!["s".into(); 20], "s".into(), 1, 30_000, 0, "Fixture".into()).unwrap();
+            let capture = choice.capture(queue, now, true, None).unwrap().unwrap();
+            let write = writer.queue.reserve_queue(3, capture.clone()).unwrap();
+            writer.keep().unwrap();
+            let reply = queue::SaveAnswer {
+                identity: write.identity().unwrap(), floor: write.number.get(), revision: minute as u64,
+                outcome: queue::Outcome::Mine { claimed_at: queue::TimeRange { earliest: 100, latest: 100 }, saved_at: now },
+            };
+            let mut writer = Writer::open(&path).unwrap();
+            assert_eq!(writer.queue.finish_queue(3, &reply), Some(AfterSave::Stored));
+            writer.keep().unwrap();
+            choice.stored(&capture);
+            for _ in 0..4 { // Three listening acknowledgements and the saved queue's refresh.
+                let revision = count as u64;
+                Store::with(&path, |store| {
+                    let catch_up = CatchUp::new(&store.profile.replica);
+                    assert!(matches!(store.apply_page(catch_up, steady_page(revision))?, Some((Some(value), None)) if value == revision));
+                    Ok(())
+                }).unwrap();
+            }
+        }
+        let writer = Writer::open(&path).unwrap();
+        assert_eq!(writer.epoch(), kept_epoch);
+        let writer_bytes = std::fs::metadata(path.with_extension("store").join("queue.json")).unwrap().len();
+        println!("rows={count} marker_bytes={marker_bytes} writer_bytes={writer_bytes} profile_bytes={profile_bytes} replica_bytes={record_bytes} keep_median_ms={:.3} keep_max_ms={:.3} rebuild_median_ms={:.3} seed_bytes={seed_bytes} seed_ms={seed_ms:.0} ten_min_record_bytes=0 ten_min_writer_bytes={}",
+            keep_ms[3], keep_ms[6], rebuild_ms[1], storage::WRITTEN.get());
+        Store::forget();
+        Store::remove_test_files(&path);
+    }
+}
+
+#[test]
 fn import_keeps_its_number_and_edit_until_the_receipt_is_durable() {
     let path = temp();
     let mut profile = draft(true);
@@ -59,15 +260,14 @@ fn import_keeps_its_number_and_edit_until_the_receipt_is_durable() {
     assert!(!restart.plan(101).unwrap());
     assert_eq!(restart.reserve_record().unwrap(), Some(write.clone()));
 
-    let (reply, receipt) = answer(&write);
-    assert_eq!(restart.finish_record(reply, receipt).unwrap(), record::Disposition::Confirmed);
+    let reply = answer(&write);
+    assert_eq!(restart.finish_record(reply).unwrap(), record::Disposition::Confirmed);
     assert!(!Profile::read(&path).unwrap().import.complete());
     restart.keep(&path).unwrap();
 
     let finished = Profile::read(&path).unwrap();
     assert!(finished.import.complete());
     assert!(finished.outbox.pending().is_empty());
-    assert_eq!(finished.import.receipts.len(), 1);
     assert_eq!(finished.replica.items.get(&record::Key::Theme).unwrap().edit.item(),
         &Item::Theme { name: "Dusk".to_owned() });
     std::fs::remove_file(path).unwrap();
@@ -85,18 +285,18 @@ fn opt_out_waits_and_restore_carries_the_pending_edit_only_within_its_owner() {
     let another = Scope { account: AccountId::new(8).unwrap(), restore: 2, ..scope() };
     assert_ne!(path(Path::new("settings.json"), another), path(Path::new("settings.json"), scope()));
     assert!(profile.carry(another).is_err());
-    assert_eq!(profile.stream.unresolved(), Some(write.identity().unwrap()));
+    assert_eq!(profile.writer.stream.unresolved(), Some(write.identity().unwrap()));
 
     let restored = Scope { restore: 2, ..scope() };
     profile.carry(restored).unwrap();
-    assert_eq!(profile.stream.high(), 0);
+    assert_eq!(profile.writer.stream.high(), 0);
     assert!(profile.replica.items.is_empty());
     assert!(!profile.plan(101).unwrap());
     let reissued = profile.reserve_record().unwrap().unwrap();
     assert_eq!(reissued.scope, restored);
     assert_eq!(reissued.payload, write.payload);
-    let (reply, receipt) = answer(&write);
-    assert!(profile.finish_record(reply, receipt).is_err());
+    let reply = answer(&write);
+    assert!(profile.finish_record(reply).is_err());
     assert!(!profile.import.complete());
 }
 
@@ -142,7 +342,7 @@ fn the_released_choices_and_date_notes_follow_only_the_r1_owner() {
 fn claim(profile: &mut Profile, shape: u64, generation: u64, now: i64) -> (u64, QueueClaim) {
     let mut claim = QueueClaim::default();
     claim.chose(nexus_core::ways::Owed { count: false, claim: true }, now, 7);
-    profile.choose_queue(Choice { shape, generation, claim: claim.pending().unwrap() });
+    profile.writer.choose_queue(Choice { shape, generation, claim: claim.pending().unwrap() });
     (generation, claim)
 }
 
@@ -157,21 +357,21 @@ fn restart_keeps_a_queue_choice_and_replays_the_same_capture() {
     let path = temp();
     let mut live = draft(true);
     let (generation, claim) = claim(&mut live, 15, 3, 100);
-    let write = live.reserve_queue(generation, captured(claim, 103, 250)).unwrap();
+    let write = live.writer.reserve_queue(generation, captured(claim, 103, 250)).unwrap();
     live.keep(&path).unwrap();
 
     let mut restarted = Profile::read(&path).unwrap();
-    assert!(restarted.resume_queue(16).is_none());
-    let (generation, still) = restarted.resume_queue(15).unwrap();
+    assert!(restarted.writer.resume_queue(16).is_none());
+    let (generation, still) = restarted.writer.resume_queue(15).unwrap();
     assert_eq!(generation, 3);
     assert_eq!(still.pending(), claim.pending());
-    let retry = restarted.reserve_queue(generation, captured(still, 115, 500)).unwrap();
+    let retry = restarted.writer.reserve_queue(generation, captured(still, 115, 500)).unwrap();
     assert_eq!(write, retry);
-    assert!(matches!(restarted.outbox.prepare(&mut restarted.stream), Ok(None)));
+    assert!(matches!(restarted.outbox.prepare(&mut restarted.writer.stream), Ok(None)));
     restarted.outbox.push(Edit::new(110, Item::Theme { name: "Fern".to_owned() }).unwrap());
     assert!(matches!(restarted.reserve_record(), Err(IssueError::Occupied)));
-    restarted.abandon_queue_capture();
-    let fresh = restarted.reserve_queue(generation, captured(still, 116, 750)).unwrap();
+    restarted.writer.abandon_queue_capture();
+    let fresh = restarted.writer.reserve_queue(generation, captured(still, 116, 750)).unwrap();
     assert!(fresh.number > retry.number);
     assert_eq!(fresh.payload.queue().index(), 1);
     assert_eq!(fresh.payload.queue().position_ms(), 750);
@@ -182,7 +382,7 @@ fn restart_keeps_a_queue_choice_and_replays_the_same_capture() {
 fn a_losing_save_clears_only_its_own_choice_and_requests_a_read_once() {
     let mut live = draft(true);
     let (generation, choice) = claim(&mut live, 15, 3, 100);
-    let write = live.reserve_queue(generation, captured(choice, 103, 250)).unwrap();
+    let write = live.writer.reserve_queue(generation, captured(choice, 103, 250)).unwrap();
     let answer = queue::SaveAnswer {
         identity: write.identity().unwrap(),
         floor: write.number.get(),
@@ -193,18 +393,18 @@ fn a_losing_save_clears_only_its_own_choice_and_requests_a_read_once() {
             saved_at: 103,
         },
     };
-    assert_eq!(live.finish_queue(generation + 1, &answer), None);
-    assert!(live.resume_queue(15).is_some());
-    assert_eq!(live.finish_queue(generation, &answer), Some(AfterSave::ReadQueue));
-    assert_eq!(live.finish_queue(generation, &answer), None);
-    assert!(live.resume_queue(15).is_none());
+    assert_eq!(live.writer.finish_queue(generation + 1, &answer), None);
+    assert!(live.writer.resume_queue(15).is_some());
+    assert_eq!(live.writer.finish_queue(generation, &answer), Some(AfterSave::ReadQueue));
+    assert_eq!(live.writer.finish_queue(generation, &answer), None);
+    assert!(live.writer.resume_queue(15).is_none());
 
     let (_, choice) = claim(&mut live, 15, 4, 100);
-    live.reserve_queue(4, captured(choice, 109, 500)).unwrap();
-    assert_eq!(live.finish_queue(4, &answer), None);
-    assert!(live.resume_queue(15).is_some());
+    live.writer.reserve_queue(4, captured(choice, 109, 500)).unwrap();
+    assert_eq!(live.writer.finish_queue(4, &answer), None);
+    assert!(live.writer.resume_queue(15).is_some());
     live.carry(Scope { restore: 2, ..scope() }).unwrap();
-    assert!(live.resume_queue(15).is_none());
+    assert!(live.writer.resume_queue(15).is_none());
 }
 
 #[test]

@@ -152,9 +152,16 @@ impl Controller {
                     return None;
                 }
                 let path = entry.local_path();
-                let mut profile = Profile::read(&path).ok()?;
-                profile.choose_queue(Choice { shape, generation, claim });
-                profile.keep(&path).ok()
+                let choice = Choice { shape, generation, claim };
+                if path == entry.path {
+                    let mut writer = Writer::open(&path).ok()?;
+                    writer.queue.choose_queue(choice);
+                    writer.keep().ok()
+                } else {
+                    let mut profile = Profile::read(&path).ok()?;
+                    profile.writer.choose_queue(choice);
+                    profile.keep(&path).ok()
+                }
             })().is_some();
             if !durable {
                 post(move |ctl| {
@@ -181,7 +188,7 @@ impl Controller {
         let serial = self.sharing.network_serial.get();
         let Some(path) = self.sharing.entry.borrow().as_ref().map(|entry| entry.path.clone()) else { return };
         self.saver.transaction(move || {
-            let resumed = Profile::read(&path).ok().and_then(|profile| profile.resume_queue(shape));
+            let resumed = Writer::open(&path).ok().and_then(|writer| writer.queue.resume_queue(shape));
             post(move |ctl| {
                 let player = &ctl.sharing.player;
                 if ctl.sharing.network_serial.get() != serial || player.generation.get() != Some(generation) {
@@ -232,20 +239,23 @@ impl Controller {
                 if !network.active() || !permit.load(Ordering::Acquire) {
                     return None;
                 }
-                let mut profile = Profile::read(&path).ok()?;
-                if !profile.enabled || claim.pending().is_some() && !profile.resume_queue(shape).is_some_and(|(kept, _)| kept == generation) {
+                let mut writer = Writer::open(&path).ok()?;
+                if !writer.enabled || claim.pending().is_some() && !writer.queue.resume_queue(shape).is_some_and(|(kept, _)| kept == generation) {
                     return None;
                 }
-                if let Some(old) = profile.prepared_queue(generation) {
+                let before = writer.queue.clone();
+                if let Some(old) = writer.queue.prepared_queue(generation) {
                     if old.queue().ids() != capture.queue().ids() || old.queue().index() != capture.queue().index()
                         || old.queue().queued() != capture.queue().queued() || old.queue().context() != capture.queue().context()
                         || old.sounding() != capture.sounding() || old.place() != capture.place()
                     {
-                        profile.abandon_queue_capture();
+                        writer.queue.abandon_queue_capture();
                     }
                 }
-                let write = profile.reserve_queue(generation, capture).ok()?;
-                profile.keep(&path).ok()?;
+                let write = writer.queue.reserve_queue(generation, capture).ok()?;
+                if writer.queue != before {
+                    writer.keep().ok()?;
+                }
                 Some(write)
             })();
             let Some(write) = reserved else { return queue_idle(serial, permit) };
@@ -267,9 +277,9 @@ impl Controller {
                             if !network.active() || !permit.load(Ordering::Acquire) {
                                 return None;
                             }
-                            let mut profile = Profile::read(&path).ok()?;
-                            let outcome = profile.finish_queue(generation, &answer)?;
-                            profile.keep(&path).ok()?;
+                            let mut writer = Writer::open(&path).ok()?;
+                            let outcome = writer.queue.finish_queue(generation, &answer)?;
+                            writer.keep().ok()?;
                             Some(outcome)
                         })();
                         post(move |ctl| {

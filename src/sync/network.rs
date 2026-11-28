@@ -15,7 +15,6 @@ use nexus_core::nexus::{
     wire,
     write::Numbered,
 };
-use serde_json::value::RawValue;
 
 use crate::app_nexus_calls::{self, Context, TimedReply};
 use crate::nexus::clock::Observation;
@@ -72,12 +71,10 @@ impl Session {
         checked(self.context.scope(), account::read_reply(reply.status, &reply.body).ok()?)
     }
 
-    pub(super) fn write_record(&self, write: Numbered<record::Edit>) -> Option<(record::WriteAnswer, Box<RawValue>)> {
+    pub(super) fn write_record(&self, write: Numbered<record::Edit>) -> Option<record::WriteAnswer> {
         let body = account::encode(&record::WriteRequest { head: self.context.head(), write, sent_at: now() }).ok()?;
         let TimedReply { reply, .. } = self.post(SharingPost::RecordWrite, &body).ok()?;
-        let answer = checked(self.context.scope(), account::read_reply(reply.status, &reply.body).ok()?)?;
-        let receipt = serde_json::from_slice(&reply.body).ok()?;
-        Some((answer, receipt))
+        checked(self.context.scope(), account::read_reply(reply.status, &reply.body).ok()?)
     }
 
     pub(super) fn queue_page(&self, clock: Option<queue::ClockReport>) -> Option<(queue::View, Option<Observation>)> {

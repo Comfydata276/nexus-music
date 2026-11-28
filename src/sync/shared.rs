@@ -24,7 +24,7 @@ use crate::config::{self, Legacy, MusicLogin};
 use crate::controller::{Controller, post, with};
 
 use super::network::Session;
-use super::profile::{self, Mode, Profile, Projection};
+use super::profile::{self, Mode, Profile, Projection, Store, Writer};
 
 struct SharingWorkers {
     reads: crate::pool::Pool,
@@ -159,7 +159,7 @@ impl Entry {
 
     fn commit_cutover(&self, now: i64) -> io::Result<Cutover> {
         let mut profile = Profile::read(&self.draft())?;
-        if profile.stream.scope() != self.scope {
+        if profile.writer.stream.scope() != self.scope {
             profile.carry(self.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
         }
         let planning = if profile.enabled {
@@ -177,9 +177,10 @@ impl Entry {
             let _ = config::write_surely(&self.refusal_path(), &serde_json::to_vec(&refusal)?);
             return Ok(Cutover::Refused(words));
         }
-        profile.keep(&self.path)?;
+        let projection = profile.projection();
+        Store::initialize(&self.path, profile)?;
         let _ = std::fs::remove_file(self.refusal_path());
-        Ok(Cutover::Kept(profile.projection()))
+        Ok(Cutover::Kept(projection))
     }
 
     fn local_path(&self) -> PathBuf {
@@ -290,20 +291,21 @@ impl Controller {
             let refusal = if entry.kept { None } else { entry.read_refusal() };
             let mut same_refusal = false;
             let opened = if entry.kept {
-                Profile::read(&entry.path)
+                Store::with(&entry.path, |store| Ok(store.profile.projection()))
             } else {
                 entry.adopted(&next_folder, &released, &old_added, false)
-                    .inspect(|profile| {
+                    .map(|profile| {
                         same_refusal = refusal.as_ref().is_some_and(|refusal| refusal.source == profile.source_revision);
+                        profile.projection()
                     })
-            }.and_then(|profile| {
-                let held = profile.stream.scope();
+            }.and_then(|projection| {
+                let held = projection.scope;
                 if (held.backend, held.account, held.device) != (entry.scope.backend, entry.scope.account, entry.scope.device)
                     || held.restore > entry.scope.restore
                 {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Shared profile identity changed"));
                 }
-                Ok(profile.projection())
+                Ok(projection)
             });
             let refusal = refusal.map(|refusal| (refusal.words, same_refusal));
             post(move |ctl| {
@@ -565,10 +567,10 @@ impl Controller {
         let serial = self.sharing.serial.get();
         entry.scope.restore = scope.restore;
         self.saver.transaction(move || {
-            let result = Profile::read(&entry.path).and_then(|mut profile| {
-                profile.carry(entry.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
-                profile.keep(&entry.path)?;
-                Ok(profile.projection())
+            let result = Store::with(&entry.path, |store| {
+                store.profile.carry(entry.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
+                store.keep()?;
+                Ok(store.profile.projection())
             });
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
@@ -702,13 +704,24 @@ impl Controller {
         let serial = self.sharing.serial.get();
         self.saver.transaction(move || {
             let path = entry.local_path();
-            let result = Profile::read(&path).and_then(|mut profile| {
-                if !change(&mut profile)? {
-                    return Ok(None);
-                }
-                profile.keep(&path)?;
-                Ok(Some(profile.projection()))
-            });
+            let result = if path == entry.path {
+                Store::with(&path, |store| {
+                    let prior = store.profile.outbox.pending().len();
+                    if !change(&mut store.profile)? {
+                        return Ok(None);
+                    }
+                    store.keep_local(prior)?;
+                    Ok(Some(store.profile.projection()))
+                })
+            } else {
+                Profile::read(&path).and_then(|mut profile| {
+                    if !change(&mut profile)? {
+                        return Ok(None);
+                    }
+                    profile.keep(&path)?;
+                    Ok(Some(profile.projection()))
+                })
+            };
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
                     return;
@@ -783,9 +796,14 @@ impl Controller {
     fn fetch_record(self: &Rc<Self>, network: Session, fetch: Fetch, path: PathBuf) {
         let serial = self.sharing.network_serial.get();
         self.saver.transaction(move || {
-            let Ok(initial) = Profile::read(&path) else { return fetch.done(None) };
-            let mut catch_up = CatchUp::new(&initial.replica);
-            let mut scratch = initial.replica;
+            let start = Store::with(&path, |store| {
+                let initial = &store.profile.replica;
+                let mut scratch = nexus_core::nexus::record::Replica::new(initial.scope());
+                scratch.revision = initial.revision;
+                scratch.observed = initial.observed;
+                Ok((CatchUp::new(initial), scratch))
+            });
+            let Ok((mut catch_up, mut scratch)) = start else { return fetch.done(None) };
             HTTP.reads.spawn(move || {
                 let last = loop {
                     let Some(page) = network.record_page(catch_up.cursor()) else { return fetch.done(None) };
@@ -801,18 +819,18 @@ impl Controller {
                         return fetch.done(None);
                     }
                     ctl.saver.transaction(move || {
-                        let applied = Profile::read(&path).ok().and_then(|mut profile| {
-                            if !network.active() || !matches!(catch_up.take(last, &mut profile.replica), Ok(true)) {
-                                return None;
+                        let applied = Store::with(&path, |store| {
+                            if !network.active() {
+                                return Ok(None);
                             }
-                            profile.keep(&path).ok()?;
-                            Some(profile.projection())
-                        });
+                            store.apply_page(catch_up, last)
+                        }).ok().flatten();
                         post(move |ctl| {
                             let current = ctl.sharing.network_serial.get() == serial && network.active();
-                            let cursor = if let Some(profile) = applied.filter(|_| current) {
-                                let revision = profile.revision;
-                                ctl.draw_shared_profile(profile);
+                            let cursor = if let Some((revision, projection)) = applied.filter(|_| current) {
+                                if let Some(profile) = projection {
+                                    ctl.draw_shared_profile(profile);
+                                }
                                 ctl.write_shared_record();
                                 revision
                             } else {
@@ -838,17 +856,11 @@ impl Controller {
                 if !network.active() {
                     return None;
                 }
-                let mut profile = Profile::read(&path).ok()?;
-                if !profile.enabled {
-                    return None;
-                }
-                let write = profile.reserve_record().ok()??;
-                profile.keep(&path).ok()?;
-                Some(write)
+                Store::with(&path, Store::reserve_record).ok().flatten()
             })();
             let Some(write) = reserved else { return record_idle(serial) };
             HTTP.writes.spawn(move || {
-                let Some((answer, receipt)) = network.write_record(write) else { return record_idle(serial) };
+                let Some(answer) = network.write_record(write) else { return record_idle(serial) };
                 post(move |ctl| {
                     if ctl.sharing.network_serial.get() != serial || !network.active() {
                         return record_idle(serial);
@@ -858,25 +870,31 @@ impl Controller {
                             if !network.active() {
                                 return None;
                             }
-                            let mut profile = Profile::read(&path).ok()?;
-                            let result = profile.finish_record(answer, receipt).ok()?;
-                            profile.keep(&path).ok()?;
-                            Some((profile.projection(), result))
+                            Store::with(&path, |store| {
+                                let seeding = store.profile.import.seeding();
+                                let result = store.finish_record(answer)?;
+                                let still_seeding = store.profile.import.seeding();
+                                let projection = (!still_seeding).then(|| store.profile.projection());
+                                Ok((projection, result, !store.profile.outbox.pending().is_empty(), seeding && !still_seeding))
+                            }).ok()
                         })();
                         post(move |ctl| {
                             if ctl.sharing.network_serial.get() != serial {
                                 return;
                             }
                             ctl.sharing.record_writing.set(false);
-                            let Some((profile, result)) = result.filter(|_| network.active()) else { return };
-                            ctl.draw_shared_profile(profile);
+                            let Some((profile, result, more, seed_finished)) = result.filter(|_| network.active()) else { return };
+                            if let Some(profile) = profile {
+                                ctl.draw_shared_profile(profile);
+                            }
                             match result {
+                                Disposition::Confirmed if more && !seed_finished => ctl.write_shared_record(),
                                 Disposition::Confirmed => ctl.refresh_shared(),
                                 Disposition::ReserveAgain => ctl.write_shared_record(),
                                 Disposition::WaitForClock => ctl.sync_says("Sharing will resume when the clocks agree."),
                                 Disposition::Hold { .. } => {
                                     ctl.sync_says("A choice couldn't be shared and was kept on this PC.");
-                                    ctl.write_shared_record();
+                                    if more && !seed_finished { ctl.write_shared_record(); } else { ctl.refresh_shared(); }
                                 }
                             }
                         });
