@@ -24,12 +24,12 @@ use crate::config::{self, Legacy, MusicLogin};
 use crate::controller::{Controller, post, with};
 
 use super::network::Session;
-use super::profile::{self, Mode, Profile};
+use super::profile::{self, Mode, Profile, Projection};
 
 static HTTP: std::sync::LazyLock<crate::pool::Pool> =
     std::sync::LazyLock::new(|| crate::pool::Pool::new("nexus-share", 4, false));
 
-pub(crate) type Opened = Option<(Entry, io::Result<Profile>)>;
+pub(crate) type Opened = Option<(Entry, io::Result<Projection>)>;
 
 /// Snapshot of the released files, kept before any opted-in handover can
 /// replace their login fields. Only the account owning the carried folder can
@@ -204,7 +204,7 @@ impl Controller {
                 {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "Shared profile identity changed"));
                 }
-                Ok(profile)
+                Ok(profile.projection())
             });
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
@@ -264,9 +264,9 @@ impl Controller {
         });
         if let Ok(profile) = opened {
             if entry.kept {
-                entry.scope = profile.stream.scope();
+                entry.scope = profile.scope;
             }
-            self.draw_shared_profile(&profile);
+            self.draw_shared_profile(profile);
         }
         *self.sharing.entry.borrow_mut() = Some(entry);
     }
@@ -403,7 +403,7 @@ impl Controller {
                 let planning = profile.plan(chrono::Utc::now().timestamp());
                 let refused = planning.is_err();
                 profile.keep(&entry.path)?;
-                Ok((profile, refused))
+                Ok((profile.projection(), refused))
             });
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
@@ -418,7 +418,7 @@ impl Controller {
                 kept.kept = true;
                 *ctl.sharing.entry.borrow_mut() = Some(kept);
                 ctl.sharing.phase.set(Phase::Kept);
-                ctl.draw_shared_profile(&profile);
+                ctl.draw_shared_profile(profile);
                 ctl.shared_session_changed();
                 if refused {
                     ctl.sync_says("This PC has choices that exceed what the shared record can keep.");
@@ -439,7 +439,7 @@ impl Controller {
             let result = Profile::read(&entry.path).and_then(|mut profile| {
                 profile.carry(entry.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
                 profile.keep(&entry.path)?;
-                Ok(profile)
+                Ok(profile.projection())
             });
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
@@ -449,7 +449,7 @@ impl Controller {
                 match result {
                     Ok(profile) => {
                         *ctl.sharing.entry.borrow_mut() = Some(entry);
-                        ctl.draw_shared_profile(&profile);
+                        ctl.draw_shared_profile(profile);
                         ctl.shared_session_changed();
                     }
                     Err(_) => {
@@ -574,7 +574,7 @@ impl Controller {
                     return Ok(None);
                 }
                 profile.keep(&path)?;
-                Ok(Some(profile))
+                Ok(Some(profile.projection()))
             });
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
@@ -582,7 +582,7 @@ impl Controller {
                 }
                 match result {
                     Ok(Some(profile)) => {
-                        ctl.draw_shared_profile(&profile);
+                        ctl.draw_shared_profile(profile);
                         applied(ctl);
                         ctl.shared_session_changed();
                         ctl.write_shared_record();
@@ -671,14 +671,15 @@ impl Controller {
                                 return None;
                             }
                             profile.keep(&path).ok()?;
-                            Some(profile)
+                            Some(profile.projection())
                         });
                         post(move |ctl| {
                             let current = ctl.sharing.network_serial.get() == serial && network.active();
                             let cursor = if let Some(profile) = applied.filter(|_| current) {
-                                ctl.draw_shared_profile(&profile);
+                                let revision = profile.revision;
+                                ctl.draw_shared_profile(profile);
                                 ctl.write_shared_record();
-                                profile.replica.revision
+                                revision
                             } else {
                                 None
                             };
@@ -725,7 +726,7 @@ impl Controller {
                             let mut profile = Profile::read(&path).ok()?;
                             let result = profile.finish_record(answer, receipt).ok()?;
                             profile.keep(&path).ok()?;
-                            Some((profile, result))
+                            Some((profile.projection(), result))
                         })();
                         post(move |ctl| {
                             if ctl.sharing.network_serial.get() != serial {
@@ -733,7 +734,7 @@ impl Controller {
                             }
                             ctl.sharing.record_writing.set(false);
                             let Some((profile, result)) = result.filter(|_| network.active()) else { return };
-                            ctl.draw_shared_profile(&profile);
+                            ctl.draw_shared_profile(profile);
                             match result {
                                 Disposition::Confirmed => ctl.refresh_shared(),
                                 Disposition::ReserveAgain => ctl.write_shared_record(),
@@ -750,9 +751,9 @@ impl Controller {
         });
     }
 
-    fn draw_shared_profile(&self, profile: &Profile) {
+    fn draw_shared_profile(&self, profile: Projection) {
         let before = super::shown(&self.settings.borrow());
-        let shown = profile.shown();
+        let shown = profile.choices;
         {
             let mut settings = self.settings.borrow_mut();
             settings.pinned_playlists = shown.pins;
@@ -764,7 +765,7 @@ impl Controller {
             settings.lists = shown.lists;
             self.sharing.enabled.set(profile.enabled);
         }
-        let added = profile.visible_added();
+        let added = profile.added;
         let dates = self.added.borrow().kept() != &added;
         *self.added.borrow_mut() = crate::added::Added::detached(added);
         let after = super::shown(&self.settings.borrow());

@@ -60,7 +60,7 @@ impl Import {
     }
 }
 
-pub(crate) struct Profile {
+pub(super) struct Profile {
     pub(super) stream: Stream,
     pub(super) outbox: Outbox,
     pub(super) replica: Replica,
@@ -71,6 +71,14 @@ pub(crate) struct Profile {
     pub(super) import: Import,
     pub(super) holds: Vec<Held>,
     queue: QueueState,
+}
+
+pub(crate) struct Projection {
+    pub(super) scope: Scope,
+    pub(super) revision: Option<u64>,
+    pub(super) choices: step::Shown,
+    pub(super) added: notes::Kept,
+    pub(super) enabled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -377,18 +385,28 @@ impl Profile {
         }
     }
 
+    pub(super) fn projection(&self) -> Projection {
+        Projection {
+            scope: self.stream.scope(),
+            revision: self.replica.revision,
+            choices: self.shown(),
+            added: self.visible_added(),
+            enabled: self.enabled,
+        }
+    }
+
     pub(super) fn shown(&self) -> step::Shown {
         if !self.import.planned {
             return self.choices.shown(self.tag());
         }
         let outbox = self.visible_outbox();
-        let items = outbox.visible_items(&self.replica);
+        let items = outbox.visible_edits(&self.replica);
         let mut shown = step::Shown {
-            pins: record::pin_order(items.iter().copied()).into_iter().map(str::to_owned).collect(),
+            pins: record::pin_order(items.iter().map(|edit| edit.item())).into_iter().map(str::to_owned).collect(),
             ..Default::default()
         };
-        for item in items {
-            match item {
+        for edit in items {
+            match edit.item() {
                 record::Item::Theme { name } => shown.theme.clone_from(name),
                 record::Item::List { key, shuffle, sort, descending, sort_chosen } => {
                     shown.lists.insert(key.clone(), nexus_core::sync::ListPrefs {
@@ -424,10 +442,9 @@ impl Profile {
             notes.retain(|_, note| note.at == 0);
         }
         let outbox = self.visible_outbox();
-        for item in outbox.visible_items(&self.replica) {
-            if let record::Item::Dates { playlist, song, dates } = item {
-                let key = item.key();
-                let at = outbox.visible_date(&key, self.replica.items.get(&key)).unwrap_or_default();
+        for edit in outbox.visible_edits(&self.replica) {
+            if let record::Item::Dates { playlist, song, dates } = edit.item() {
+                let at = edit.changed_at();
                 added.seen.insert(playlist.clone());
                 added.lists.entry(playlist.clone()).or_default()
                     .insert(song.clone(), notes::Note { times: dates.clone(), at });

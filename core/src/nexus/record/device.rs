@@ -300,11 +300,21 @@ impl Outbox {
     }
 
     /// The visible record, with local intentions layered on the checked replica.
-    pub fn visible_items<'a>(&'a self, replica: &'a Replica) -> Vec<&'a Item> {
-        let keys: BTreeSet<_> = replica.items.keys().cloned()
-            .chain(self.pending.iter().map(|edit| edit.item.key()))
-            .collect();
-        keys.iter().filter_map(|key| self.visible(key, replica.items.get(key))).collect()
+    pub fn visible_edits<'a>(&'a self, replica: &'a Replica) -> Vec<&'a Edit> {
+        let mut pending = BTreeMap::<Key, &Edit>::new();
+        for edit in &self.pending {
+            let key = edit.item.key();
+            if pending.get(&key).is_none_or(|prior| prior.changed_at <= edit.changed_at) {
+                pending.insert(key, edit);
+            }
+        }
+        let mut resolved: BTreeMap<_, _> = replica.items.iter().map(|(key, value)| (key.clone(), &value.edit)).collect();
+        for (key, edit) in pending {
+            if self.overlays(edit, replica.items.get(&key)) {
+                resolved.insert(key, edit);
+            }
+        }
+        resolved.into_values().collect()
     }
 
     /// Convert one app choice using the visible list fields and pin order at
@@ -323,7 +333,7 @@ impl Outbox {
                 if matches!(self.visible(&current, replica.items.get(&current)), Some(Item::Pin { rank: Some(_), .. })) {
                     return Ok(None);
                 }
-                let rank = self.visible_items(replica).into_iter().filter_map(|item| match item {
+                let rank = self.visible_edits(replica).into_iter().filter_map(|edit| match edit.item() {
                     Item::Pin { rank, .. } => *rank,
                     _ => None,
                 }).max().map_or(Some(0), |rank| rank.checked_add(1)).ok_or(BadMessage::Form)?;
@@ -351,10 +361,6 @@ impl Outbox {
         Edit::new(at, item).map(Some)
     }
 
-    pub fn visible_date(&self, key: &Key, confirmed: Option<&Version>) -> Option<i64> {
-        self.visible_edit(key, confirmed).map(|edit| edit.changed_at)
-    }
-
     /// Overlay only actual pending edits. For a same-device/same-second tie the remaining
     /// local intents are later in issue order. A strictly newer confirmed winner remains
     /// visible; its arrival alone never acknowledges or removes an edit.
@@ -368,15 +374,17 @@ impl Outbox {
             .iter()
             .filter(|e| &e.item.key() == key)
             .max_by_key(|e| e.changed_at);
-        if let Some(edit) = pending
-            && confirmed.is_none_or(|seen| {
-                (edit.changed_at, self.scope.device, self.scope.restore)
-                    >= (seen.edit.changed_at, seen.device, seen.restore)
-                    && !edit.overtaken_retry(self.scope, seen)
-            })
-        {
+        if let Some(edit) = pending.filter(|edit| self.overlays(edit, confirmed)) {
             return Some(edit);
         }
         confirmed.map(|seen| &seen.edit)
+    }
+
+    fn overlays(&self, edit: &Edit, confirmed: Option<&Version>) -> bool {
+        confirmed.is_none_or(|seen| {
+            (edit.changed_at, self.scope.device, self.scope.restore)
+                >= (seen.edit.changed_at, seen.device, seen.restore)
+                && !edit.overtaken_retry(self.scope, seen)
+        })
     }
 }
