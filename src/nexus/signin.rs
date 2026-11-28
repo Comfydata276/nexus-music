@@ -699,9 +699,12 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
             not_kept();
             return Done::NotKept;
         }
-        // A write of the journal's or Diagnostics' that did not finish: told to nobody (the
-        // machine asks again), and nothing after it in the list is done.
-        Done::Stopped => return Done::Stopped,
+        // The journal or Diagnostics can ask again. Retire a pending opening immediately
+        // through core, without running effects after the unfinished write.
+        Done::Stopped => {
+            close_unperformed_openings(epoch, line);
+            return Done::Stopped;
+        }
     }
     if start {
         // Who is signed in, for the journal and Diagnostics: what was kept, as the start left
@@ -717,6 +720,19 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
         perform_line(epoch, effect);
     }
     Done::All
+}
+
+fn close_unperformed_openings(epoch: u64, effects: Vec<LineEffect>) {
+    for effect in effects {
+        let LineEffect::Open { permit, .. } = effect else { continue };
+        let mut machine = machine();
+        if machine.epoch != epoch || QUITTING.load(Ordering::SeqCst) {
+            return;
+        }
+        if machine.line.as_mut().is_some_and(|line| line.take_opening(permit.line)) {
+            line_step(&mut machine, LineEvent::Closed { line: permit.line }, live::now_ms());
+        }
+    }
 }
 
 fn perform_line(epoch: u64, effect: LineEffect) {

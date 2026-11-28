@@ -126,13 +126,20 @@ impl Driver {
         failed
     }
 
+    pub(super) fn take_opening(&mut self, line: LineId) -> bool {
+        if self.opening != Some(line) {
+            return false;
+        }
+        self.opening = None;
+        true
+    }
+
     /// Apply the Open only after the ordinary effects, using the origin of the now-kept
     /// session. The grant at the wire independently confirms it is the verified origin.
     pub(super) fn open(&mut self, permit: LinePermit, deadline_ms: u64, nexus: Option<&str>) -> bool {
-        if self.opening != Some(permit.line) {
+        if !self.take_opening(permit.line) {
             return true;
         }
-        self.opening = None;
         let worker = nexus.filter(|_| now_ms() < deadline_ms)
             .and_then(|nexus| Worker::start(permit, deadline_ms, nexus));
         if let Some(worker) = worker {
@@ -648,6 +655,21 @@ mod tests {
         let first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (second, _) = listener.accept().unwrap();
         (first, second)
+    }
+
+    #[test]
+    fn an_abandoned_open_is_retired_only_for_its_own_line() {
+        let line = LineId { account_generation: 2, line_generation: 3 };
+        let old = LineId { account_generation: 2, line_generation: 2 };
+        let mut driver = Driver::new(true);
+        let mut update = LineUpdate {
+            effects: vec![LineEffect::Open { permit: LinePermit { line, serial: 1 }, deadline_ms: 15_000 }],
+            ..Default::default()
+        };
+        driver.effects(&mut update);
+        assert!(!driver.take_opening(old));
+        assert!(driver.take_opening(line));
+        assert!(!driver.take_opening(line));
     }
 
     #[test]
