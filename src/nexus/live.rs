@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use super::{own_program, signin, test_var};
 
 mod wait;
-use wait::{Interest, Ready, Wait};
+use wait::{Interest, Wait};
 
 pub(super) const RESOLVE_ARG: &str = "--nexus-live-resolve";
 const POLL: Duration = Duration::from_millis(20);
@@ -156,14 +156,18 @@ fn merge(update: &mut LineUpdate, next: LineUpdate) {
     update.next_ms = next.next_ms;
 }
 
-#[derive(Default)]
 struct Cancel {
     stopped: AtomicBool,
     socket: Mutex<Option<TcpStream>>,
     wake: Mutex<Option<TcpStream>>,
+    network_allowed: fn() -> bool,
 }
 
 impl Cancel {
+    fn new(network_allowed: fn() -> bool) -> Self {
+        Self { stopped: AtomicBool::new(false), socket: Mutex::new(None), wake: Mutex::new(None), network_allowed }
+    }
+
     fn check(&self) -> io::Result<()> {
         if self.stopped.load(Ordering::Acquire) {
             return Err(io::ErrorKind::ConnectionAborted.into());
@@ -224,7 +228,7 @@ impl Worker {
         let url = format!("wss://{}", https.strip_prefix("https://")?);
         let host = origin.host().trim_matches(['[', ']']).to_owned();
         let port = origin.port();
-        let cancel = Arc::new(Cancel::default());
+        let cancel = Arc::new(Cancel::new(signin::line_io_allowed));
         let stopping = cancel.clone();
         let (inbox, incoming) = mpsc::sync_channel(line::MAX_WAITING_MESSAGES);
         std::thread::Builder::new().name("nexus-live".into()).spawn(move || {
@@ -277,9 +281,17 @@ pub(super) fn resolve_in_process(mut args: impl Iterator<Item = std::ffi::OsStri
 }
 
 fn within(cancel: &Cancel, deadline: u64) -> io::Result<()> {
-    cancel.check()?;
+    check_network(cancel, (cancel.network_allowed)())?;
     if now_ms() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn check_network(cancel: &Cancel, allowed: bool) -> io::Result<()> {
+    cancel.check()?;
+    if !allowed {
+        return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(())
 }
@@ -296,6 +308,7 @@ fn resolve(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, as with ordinary asks.
     }
+    within(cancel, deadline)?;
     let mut child = command.spawn()?;
     let status = finish_lookup(&mut child, cancel, deadline)?;
     if !status.success() {
@@ -324,6 +337,7 @@ fn finish_lookup(child: &mut Child, cancel: &Cancel, deadline: u64) -> io::Resul
 fn connect(address: SocketAddr, wait: &Wait<'_>, deadline: u64) -> io::Result<TcpStream> {
     let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
     socket.set_nonblocking(true)?;
+    within(wait.cancel, deadline)?;
     let pending = match socket.connect(&address.into()) {
         Ok(()) => false,
         Err(error) if connecting(&error) => true,
@@ -386,6 +400,7 @@ fn transport<'a>(host: &str, port: u16, wait: &'a Wait<'a>, deadline: u64) -> io
         return Ok(Transport::Plain(tcp));
     }
     let tls = native_tls::TlsConnector::new().map_err(|_| io::ErrorKind::ConnectionAborted)?;
+    within(cancel, deadline)?;
     tls.connect(host, tcp).map(Transport::Tls).map_err(|_| io::ErrorKind::ConnectionAborted.into())
 }
 
@@ -416,7 +431,7 @@ impl SocketIo<'_> {
             if let Some(deadline) = self.deadline {
                 within(self.wait.cancel, deadline)?;
             } else {
-                self.wait.cancel.check()?;
+                check_network(self.wait.cancel, (self.wait.cancel.network_allowed)())?;
             }
             match operation(&self.tcp) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock && self.deadline.is_some() => {
@@ -649,12 +664,22 @@ fn refusal(answer: Response<Option<Vec<u8>>>, wire: &mut Wire<'_>) -> AnswerBody
 mod tests {
     use super::*;
     use std::time::Instant;
+    use wait::Ready;
 
     fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (second, _) = listener.accept().unwrap();
         (first, second)
+    }
+
+    #[test]
+    fn a_network_phase_cannot_start_without_offline_authority() {
+        let cancel = Cancel::new(|| true);
+        assert_eq!(check_network(&cancel, false).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(check_network(&cancel, true).is_ok());
+        cancel.stop();
+        assert_eq!(check_network(&cancel, true).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
     }
 
     #[test]
@@ -703,7 +728,7 @@ mod tests {
     #[test]
     fn cancellation_kills_and_reaps_an_unfinished_lookup() {
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
-        let cancel = Cancel::default();
+        let cancel = Cancel::new(|| true);
         cancel.stop();
         let started = Instant::now();
         assert_eq!(finish_lookup(&mut child, &cancel, now_ms() + 5_000).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
@@ -719,7 +744,7 @@ mod tests {
         let refused_address = refused.local_addr().unwrap().as_socket().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let accepted_address = listener.local_addr().unwrap();
-        let cancel = Cancel::default();
+        let cancel = Cancel::new(|| true);
         let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
         let before = Instant::now();
         let tcp = connect_any([refused_address, accepted_address], &wait, now_ms() + 5_000).unwrap();
@@ -730,7 +755,7 @@ mod tests {
     #[test]
     fn a_mailbox_wake_interrupts_the_idle_socket_wait() {
         let (client, _peer) = pair();
-        let cancel = Cancel::default();
+        let cancel = Cancel::new(|| true);
         let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
         std::thread::scope(|scope| {
             let (entered, waiting) = mpsc::channel();
@@ -754,7 +779,7 @@ mod tests {
         let (client, mut peer) = pair();
         client.set_nonblocking(true).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-        let cancel = Cancel::default();
+        let cancel = Cancel::new(|| true);
         cancel.attach(&client).unwrap();
         let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
         std::thread::scope(|scope| {
@@ -779,7 +804,7 @@ mod tests {
         let (client, _peer) = pair();
         socket2::SockRef::from(&client).set_send_buffer_size(4096).unwrap();
         client.set_nonblocking(true).unwrap();
-        let cancel = Cancel::default();
+        let cancel = Cancel::new(|| true);
         cancel.attach(&client).unwrap();
         let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
         std::thread::scope(|scope| {
@@ -812,7 +837,7 @@ mod tests {
     fn no_pong_or_close_can_be_written_by_the_reader() {
         use tungstenite::{WebSocket, protocol::Role};
         let (client, mut peer) = pair();
-        let cancel = Cancel::default();
+        let cancel = Cancel::new(|| true);
         let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
         let stream = Transport::Plain(SocketIo { tcp: client, wait: &wait, deadline: None, interest: Interest::Read });
         let wire = Wire { stream, cancel: &cancel, opening: None, deadline: None, frame: false };
@@ -847,7 +872,7 @@ mod tests {
     #[test]
     fn refusal_requires_a_complete_bounded_body_and_ignores_redirect_payloads() {
         let (client, mut peer) = pair();
-        let cancel = Cancel::default();
+        let cancel = Cancel::new(|| true);
         let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
         let stream = Transport::Plain(SocketIo { tcp: client, wait: &wait, deadline: None, interest: Interest::Read });
         let mut wire = Wire { stream, cancel: &cancel, opening: None, deadline: None, frame: false };

@@ -818,7 +818,7 @@ fn wait_or_quit(pause: Duration) -> bool {
 /// The machine's start: what is kept, read on this thread; then `start`. What it says is
 /// done as any list is.
 fn start_machine(paths: &config::Paths) -> Option<Batch> {
-    let (kept, mut view) = loop {
+    let (mut kept, mut view) = loop {
         match read_kept(paths) {
             Ok(read) => break read,
             Err(_) => {
@@ -834,7 +834,7 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
     };
     record_decision_kept_before(paths, &kept, &mut view.record);
     *VIEW.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = view;
-    let batch = {
+    let (batch, boot_offline) = {
         let mut machine = machine();
         let app = machine.app.clone()?;
         machine.client.stop();
@@ -843,6 +843,10 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
         machine.started_at = Some(Instant::now());
         machine.asks.clear();
         let given = given();
+        let boot_offline = machine.line.is_some().then(|| {
+            kept.offline = OFFLINE.load(Ordering::SeqCst);
+            kept.offline
+        });
         let update = if machine.line.is_some() {
             let update = machine.client.start_with_line(app, kept, &given);
             machine.drive_line(update, live::now_ms(), &given)
@@ -850,11 +854,19 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
             LineUpdate { things: machine.client.start(app, kept, &given), ..Default::default() }
         };
         machine.made += 1;
-        Batch { epoch: machine.epoch, dos: update.things, line: update.effects, cause: Cause::Start, made: machine.made }
+        let batch = Batch { epoch: machine.epoch, dos: update.things, line: update.effects, cause: Cause::Start, made: machine.made };
+        (batch, boot_offline)
     };
     note(format_args!("client started"));
-    // Diagnostics sends through this machine, and tells it of Offline at the switch.
-    on_window(batch.epoch, || crate::diagnostics::attach(tell));
+    // Once attached, future switches arrive through Diagnostics. Reconcile any switch
+    // the person made after the live machine started but before this window turn.
+    on_window(batch.epoch, move || {
+        crate::diagnostics::attach(tell);
+        let offline = OFFLINE.load(Ordering::SeqCst);
+        if boot_offline.is_some_and(|before| before != offline) {
+            tell(Happened::Offline(offline));
+        }
+    });
     Some(batch)
 }
 
