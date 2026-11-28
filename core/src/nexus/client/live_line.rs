@@ -347,6 +347,58 @@ impl Client {
         }
     }
 
+    /// Start the account machine and return any line effects from replacing it.
+    /// Configure the new scope separately when it is available.
+    pub fn start_with_line(&mut self, app: App, kept: Kept, given: &Given) -> LineUpdate {
+        let configured = self.line.policy.is_some();
+        let things = self.start(app, kept, given);
+        self.finish_account_line_update(things, configured)
+    }
+
+    /// Stop the account machine and retire its exact line and next wake.
+    pub fn stop_with_line(&mut self) -> LineUpdate {
+        let configured = self.line.policy.is_some();
+        self.stop();
+        self.finish_account_line_update(Vec::new(), configured)
+    }
+
+    /// Drive an ordinary account event and the configured line together.
+    /// Pass the same monotonic clock used for line events and send checks.
+    pub fn happened_with_line(&mut self, event: Happened, at_ms: u64, given: &Given) -> LineUpdate {
+        let configured = self.line.policy.is_some();
+        let was_usable = configured && self.line_online() && self.line_supported();
+        let things = self.happened(event, given);
+        if self.line.policy.is_none() {
+            return self.finish_account_line_update(things, configured);
+        }
+        self.line.at_ms = self.line.at_ms.max(at_ms);
+        self.check_line_deadlines(given);
+        if !was_usable && self.line_online() && self.line_supported() {
+            self.line.attempt = true;
+        }
+        let mut effects = Vec::new();
+        self.drive_line(&mut effects);
+        self.drain_line_effects(&mut effects);
+        LineUpdate { effects, things, next_ms: self.next_line_ms() }
+    }
+
+    fn finish_account_line_update(&mut self, things: Vec<Do>, configured: bool) -> LineUpdate {
+        let mut effects = Vec::new();
+        if configured && self.line.policy.is_none() {
+            let status = LineStatus::Disabled;
+            effects.push(LineEffect::Show { status, words: words::line(status) });
+        }
+        self.drain_line_effects(&mut effects);
+        LineUpdate { effects, things, next_ms: self.next_line_ms() }
+    }
+
+    fn drain_line_effects(&mut self, effects: &mut Vec<LineEffect>) {
+        effects.extend(self.take_line_deliveries());
+        if let Some(line) = self.take_line_cancellation() {
+            effects.insert(0, LineEffect::Cancel { line });
+        }
+    }
+
     /// The verified account's backend advertises the devices-together feature.
     /// The app's rollout switch and the person's choices are separate.
     pub fn line_supported(&self) -> bool {
@@ -484,10 +536,7 @@ impl Client {
         } else if let LineEvent::Peer { line, peer } = event {
             update.effects.push(not_delivered(line, peer.to, peer.nonce));
         }
-        update.effects.extend(self.take_line_deliveries());
-        if let Some(line) = self.take_line_cancellation() {
-            update.effects.insert(0, LineEffect::Cancel { line });
-        }
+        self.drain_line_effects(&mut update.effects);
         update.next_ms = self.next_line_ms();
         update
     }

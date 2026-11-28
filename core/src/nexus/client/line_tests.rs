@@ -17,7 +17,7 @@ fn given() -> Given {
     Given { now_ms: 1_800_000_000_000, local_offset_minutes: 0, random: None }
 }
 
-fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
+fn start_saved(client: &mut Client, account: u64) -> Vec<Do> {
     let backend = BackendId::from_bytes([8; 16]);
     let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Phone, device_name: Name::new("Fixture phone").unwrap() };
     let kept = Kept {
@@ -38,13 +38,17 @@ fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
         }),
         ..Kept::default()
     };
-    let effects = client.start(app, kept, &given());
+    client.start(app, kept, &given())
+}
+
+fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
+    let effects = start_saved(client, account);
     if let Some(ask) = effects.iter().find_map(|effect| match effect {
         Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
         _ => None,
     }) {
         let has = if supports_live { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
-        let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), backend, SPEAKS, has).unwrap();
+        let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), client.app_session().unwrap().scope.backend, SPEAKS, has).unwrap();
         client.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, &given());
     }
     let session = client.app_session().unwrap();
@@ -392,7 +396,8 @@ fn json_authorizes_the_upgrade_only_at_the_wire_and_cancels_it_in_stop() {
     assert_eq!(sent["line_send"], sample["grant"]);
     assert_eq!(call(&mut client, &sample["check"])["waits"], false);
     let stopped = call(&mut client, &json!({"stop":{}}));
-    assert_eq!(stopped["line"]["effects"], json!([sample["cancel_effect"]]));
+    assert_eq!(stopped["line"]["effects"][0], sample["cancel_effect"]);
+    assert_eq!(stopped["line"]["effects"][1]["show"]["status"], "disabled");
     assert_eq!(stopped["line"]["next_ms"], Value::Null);
 }
 
@@ -533,4 +538,46 @@ fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
         assert_eq!(client.shown.as_ref(), Some(&baseline));
         request = opening(&drive(&mut client, 3, LineEvent::Reconnect { scope }));
     }
+}
+
+#[test]
+fn ordinary_hello_offline_and_network_calls_drive_status_and_the_next_wake() {
+    let mut client = Client::default();
+    let start = start_saved(&mut client, 10);
+    let scope = client.app_session().unwrap().scope;
+    let ask = start.iter().find_map(|effect| match effect {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        _ => None,
+    }).unwrap();
+    assert!(!opens(&configure(&mut client, scope, true, u64::MAX)));
+
+    let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), scope.backend, SPEAKS, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]).unwrap();
+    let verified = client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, 20, &given());
+    let first = opening(&verified);
+    assert_eq!(verified.next_ms, Some(20 + line::OPEN_WITHIN_MS));
+    assert_eq!(fetches(&verified).len(), 3);
+    ready(&mut client, first, 21);
+
+    let ordinary = |client: &mut Client, event: Value, at_ms: u64| -> Value {
+        let call = json!({"happened":{"event":event,"at_ms":at_ms,"given":{"now_ms":0}}});
+        serde_json::from_slice(&client.call_json(&serde_json::to_vec(&call).unwrap())).unwrap()
+    };
+    let offline = ordinary(&mut client, json!({"offline":true}), 30);
+    assert_eq!(offline["line"]["effects"][0]["cancel"]["line"], json!(first.line));
+    assert_eq!(offline["line"]["effects"][1]["show"]["status"], "offline");
+    assert!(offline["line"]["next_ms"].is_null());
+    assert!(!client.line_is_live(first.line, 30));
+
+    let online = ordinary(&mut client, json!({"offline":false}), 40);
+    let second: LinePermit = serde_json::from_value(online["line"]["effects"][0]["open"]["permit"].clone()).unwrap();
+    assert_ne!(first.line, second.line);
+    assert_eq!(online["line"]["next_ms"], 40 + line::OPEN_WITHIN_MS);
+    assert_eq!(online["line"]["effects"].as_array().unwrap().iter().filter(|effect| effect.get("fetch").is_some()).count(), 3);
+
+    let down = client.happened_with_line(Happened::Network { up: false }, 50, &given());
+    assert!(cancelled(&down, second.line));
+    assert_eq!(down.next_ms, None);
+    let up = client.happened_with_line(Happened::Network { up: true }, 60, &given());
+    assert_ne!(opening(&up).line, second.line);
+    assert_eq!(up.next_ms, Some(60 + line::OPEN_WITHIN_MS));
 }
