@@ -564,16 +564,22 @@ fn stats_page(
     Ok(events::StatsPage { starts, recent, next, account_revision: Some(revision) })
 }
 
+// Leave room for long runs of one song before the 100-stretch display limit.
+const RECENT_SCAN_ROWS: u32 = 10_000;
+
 /// Life changes erase these rows in the same store commit. The caller has checked
 /// ReadHistory, so rows held after an interrupted deletion cannot be projected.
 pub(crate) fn recent_page(db: &Connection, account: u64, revision: u64) -> rusqlite::Result<RecentPage> {
     let mut query = db.prepare(
         "SELECT json_extract(line, '$.event.song_id') AS song, at_ms
-         FROM listening_events
-         WHERE account = ?1 AND is_start = 1
+         FROM (
+             SELECT line, at_ms FROM listening_events
+             WHERE account = ?1 AND is_start = 1
+             ORDER BY at_ms DESC, row_id DESC LIMIT ?2
+         )
          ORDER BY at_ms DESC, song COLLATE BINARY ASC",
     )?;
-    let rows = query.query_map([sql(account)?], |row| {
+    let rows = query.query_map(params![sql(account)?, RECENT_SCAN_ROWS], |row| {
         let at_ms: i64 = row.get(1)?;
         Ok(Start {
             song: row.get(0)?,

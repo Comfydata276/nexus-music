@@ -579,3 +579,35 @@ async fn a_full_data_budget_blocks_fresh_numbers_and_preserves_saved_answers() {
     assert!(matches!(written.outcome, Outcome::Winner(_)));
     assert_eq!((written.floor, written.revision), (2, 2));
 }
+
+#[tokio::test]
+async fn recent_limits_the_rows_before_collapsing_a_large_repeat_run() {
+    let (rig, _) = rig("recent-scan-bound", &[1]).await;
+    let owner = scope(&rig, 0);
+    let repeats = 10_100;
+    rig.accounts.desk.ask(move |keeper| {
+        keeper.write_data(NOW, |tx| {
+            let mut insert = tx.prepare(
+                "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            )?;
+            for id in 1..=repeats + 1 {
+                let (song, time) = if id == 1 { ("older", NOW - 1) } else { ("repeat", NOW) };
+                let event = start(id, song, time);
+                insert.execute(rusqlite::params![
+                    owner.account.get() as i64, owner.device.get() as i64,
+                    event.record().id().to_hex(), time as i64,
+                    String::from_utf8(event.line().unwrap()).unwrap(),
+                ])?;
+            }
+            Ok(((), true))
+        }).unwrap();
+    }).await.unwrap();
+    assert_eq!(recent(&rig, 0, None).await.0.starts, [Start { song: "repeat".into(), at_ms: NOW }]);
+
+    send_events(&rig, 0, 0, &[start(repeats + 2, "newest", NOW + 1)]).await;
+    assert_eq!(recent(&rig, 0, None).await.0.starts, [
+        Start { song: "newest".into(), at_ms: NOW + 1 },
+        Start { song: "repeat".into(), at_ms: NOW },
+    ]);
+}

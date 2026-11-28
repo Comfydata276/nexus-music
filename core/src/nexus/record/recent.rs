@@ -68,9 +68,8 @@ fn keep_start(starts: &mut Vec<Start>, song: &str, at_ms: u64) -> bool {
     starts.len() == HISTORY_LENGTH
 }
 
-/// For S17's current-life query ordered by at_ms DESC, song ASC (binary). Stream as far
-/// as needed for 100 stretches, including arbitrarily long runs of one song. The response
-/// and this accumulator are bounded independently of the size of the listening history.
+/// For S17's bounded current-life query ordered by at_ms DESC, song ASC (binary).
+/// Take up to 100 stretches from the rows supplied by the server.
 pub fn recent_ordered(rows: impl IntoIterator<Item = Start>) -> Result<Vec<Start>, BadMessage> {
     let mut starts = Vec::new();
     let mut previous: Option<Start> = None;
