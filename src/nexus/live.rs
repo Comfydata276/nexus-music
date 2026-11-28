@@ -193,7 +193,6 @@ impl Worker {
         let stopping = cancel.clone();
         let (inbox, incoming) = mpsc::sync_channel(line::MAX_WAITING_MESSAGES);
         std::thread::Builder::new().name("nexus-live".into()).spawn(move || {
-            let line = permit.line;
             let result = open(&host, port, &url, permit, deadline_ms, &stopping, &incoming);
             if stopping.check().is_ok() {
                 signin::line_event(result);
