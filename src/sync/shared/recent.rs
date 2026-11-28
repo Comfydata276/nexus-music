@@ -1,6 +1,6 @@
 //! Recently played is a whole projection of starts in one listening life.
 
-use nexus_core::nexus::record::Start;
+use nexus_core::nexus::{client::JournalAccount, record::Start};
 
 use crate::config::Played;
 use crate::subsonic::Song;
@@ -23,6 +23,13 @@ impl Recent {
 }
 
 impl Controller {
+    pub(crate) fn shared_journal_taken(self: &Rc<Self>, account: JournalAccount, life: u64) {
+        let scope = self.sharing.network.borrow().as_ref().map(Session::scope);
+        if scope.is_some_and(|scope| scope.backend == account.backend_id && scope.account == account.account && scope.life == life) {
+            self.refresh_shared();
+        }
+    }
+
     pub(crate) fn with_recent<T>(&self, use_plays: impl FnOnce(&[Played]) -> T) -> T {
         if self.shared_enabled().is_none() {
             return use_plays(&self.history.borrow());

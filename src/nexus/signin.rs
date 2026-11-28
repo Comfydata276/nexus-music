@@ -1080,6 +1080,10 @@ fn window_now(job: impl FnOnce() + Send + 'static) {
 /// change not made within the wait, or whose writer went, is not done, and nothing after it
 /// is (W7c item 11). A read is answered by the journal's reader itself.
 fn do_journal(epoch: u64, journal: JournalDo) -> Done {
+    let taken = match &journal {
+        JournalDo::Taken { account, life, .. } => Some((*account, *life)),
+        _ => None,
+    };
     let (handed, receipt) = mpsc::channel();
     let ran = on_window(epoch, move || {
         let answered = crate::journal::handle_client(journal, tell);
@@ -1100,7 +1104,16 @@ fn do_journal(epoch: u64, journal: JournalDo) -> Done {
         // A read: nothing to wait for here.
         Ok(None) => Done::All,
         // The writer says `()` only once the change is on its disk.
-        Ok(Some(Some(change))) if settled(&change, SETTLE_WAIT, |()| true) => Done::All,
+        Ok(Some(Some(change))) if settled(&change, SETTLE_WAIT, |()| true) => {
+            if let Some((account, life)) = taken {
+                crate::controller::post(move |ctl| {
+                    if epoch == epoch_now() && !QUITTING.load(Ordering::SeqCst) {
+                        ctl.shared_journal_taken(account, life);
+                    }
+                });
+            }
+            Done::All
+        }
         _ => Done::Stopped,
     }
 }
