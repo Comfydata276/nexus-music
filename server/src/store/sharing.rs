@@ -115,7 +115,7 @@ impl<'a> Sharing<'a> {
     }
 
     /// The clock and current-place lookup are used only for a new save.
-    /// `received_at_ms` is when the complete request arrived.
+    /// `received_at_ms` is the sharing clock when the complete request arrived.
     pub fn save_queue(
         &mut self, request: &queue::SaveRequest, received_at_ms: u64,
         current_place: impl Fn(DeviceId) -> Option<line::PlaceId>,

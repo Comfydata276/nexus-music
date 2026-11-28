@@ -640,7 +640,7 @@ fn finish(response: &mut Response<Body>) {
 /// Stamp just before handing the reply head to Hyper to write.
 fn stamp_time(response: &mut Response<Body>, admit: Option<&Admission>) {
     if let Some(admit) = admit {
-        response.headers_mut().insert("x-nexus-time", HeaderValue::from(admit.now()));
+        response.headers_mut().insert("x-nexus-time", HeaderValue::from(admit.sharing_now()));
     }
 }
 
@@ -707,7 +707,7 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
         Ok(Ok(bytes)) => Bytes::from(bytes),
     };
     if parts.uri.path() == crate::queue::SAVE_PATH && let Some(admit) = &shell.admit {
-        parts.extensions.insert(crate::queue::ReceivedAt(admit.now()));
+        parts.extensions.insert(crate::queue::ReceivedAt(admit.sharing_now()));
     }
     // Requests may wait longer for an upstream search. Bound those answers
     // independently so a slow Lidarr cannot fill the listener's sign-in reserve.

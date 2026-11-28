@@ -31,7 +31,7 @@ pub(crate) const ROUTES: [Route; 2] = [
     Route::new(SAVE_PATH, "POST", SAVE_BYTES),
 ];
 
-/// Wall time at complete HTTP body ingress, before waiting on the writer.
+/// Sharing time at complete HTTP body ingress, before waiting on the writer.
 #[derive(Clone, Copy)]
 pub(crate) struct ReceivedAt(pub u64);
 

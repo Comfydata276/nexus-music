@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 use nexus_core::nexus::account::{AccountId, DeviceId, Email, SECRET_BYTES, SessionId};
 use nexus_core::nexus::diag;
@@ -129,11 +130,27 @@ pub struct Keeper {
     /// 13:59): written to the store with every step that changes a row, and otherwise once it
     /// is a minute ahead of what the store has (`Effects::clock_mark_due`).
     high_water: u64,
+    pub(crate) sharing_clock: SharingClock,
     /// The clock as loaded (`kept::Clock::after_load`): the store's time plus the minute it
     /// may lag by, a floor kept in this process alone and never written back (core-fu's M1).
     loaded: Clock,
     broken: bool,
     pub(crate) live_registry: crate::live::RegistrySlot,
+}
+
+/// One time domain for sharing ingress, serialized decisions and wire samples.
+/// It follows the store's observed time without the authorization restart allowance.
+#[derive(Clone)]
+pub(crate) struct SharingClock(Arc<AtomicU64>);
+
+impl SharingClock {
+    fn new(observed: u64) -> Self {
+        Self(Arc::new(AtomicU64::new(observed)))
+    }
+
+    pub(crate) fn observe(&self, now: u64) -> u64 {
+        self.0.fetch_max(now, Ordering::Relaxed).max(now)
+    }
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
@@ -284,7 +301,8 @@ impl Keeper {
     fn with(state: &Path, folder: &Path, held: lock::Held, store: Store, data: Data) -> Result<Keeper, Refused> {
         let changes = data.meta().map_err(|error| unreadable(&error))?.changes;
         let (high_water, loaded) = (store.high_water, Clock::after_load(store.high_water, store.high_water));
-        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, loaded, broken: false, live_registry: Default::default() })
+        let sharing_clock = SharingClock::new(high_water);
+        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, sharing_clock, loaded, broken: false, live_registry: Default::default() })
     }
 
     /// Opens both stores in `state` and `folder` (`NEXUS_STATE`, `NEXUS_DATA`) at `now`, and
@@ -532,7 +550,7 @@ impl Keeper {
         match apart::write_within(&self.state, &next, limit) {
             Ok(()) => {
                 self.store = next;
-                self.high_water = self.high_water.max(self.store.high_water);
+                self.observe_store_time(self.store.high_water);
                 Ok(())
             }
             Err(error) => {
@@ -602,7 +620,12 @@ impl Keeper {
     /// Retain sharing history against actual observed time, without the extra
     /// restart allowance used to expire authorization.
     pub(super) fn sharing_time(&self, now: u64) -> u64 {
-        self.high_water.max(now)
+        self.sharing_clock.observe(now)
+    }
+
+    fn observe_store_time(&mut self, now: u64) {
+        self.high_water = self.high_water.max(now);
+        self.sharing_clock.observe(self.high_water);
     }
 
     /// Whether the backend has been set up (8.4).
@@ -778,7 +801,7 @@ impl Keeper {
     /// given and the account is loaded again before it is used.
     pub fn persist(&mut self, effects: &Effects, extra: &[Change<'_>], now: u64) -> Result<(), Failed> {
         self.heal()?;
-        self.high_water = self.high_water.max(effects.high_water);
+        self.observe_store_time(effects.high_water);
         let high_water = self.high_water;
         if effects.updates.is_empty() {
             // No row changes: the clock goes to the store once it is a minute ahead of it,

@@ -177,6 +177,30 @@ async fn http_only_sound_expires_at_ninety_seconds_and_a_replay_does_not_refresh
 }
 
 #[tokio::test]
+async fn a_backward_wall_clock_step_does_not_drop_fresh_sound() {
+    let (time, read_clock) = clock();
+    let rig = Rig::with_clock("queue-clock-back", Some(2), &[3], false, read_clock).await;
+    advance(&time, 120);
+    assert_eq!(current(&rig, 2).await.revision, 0);
+
+    advance(&time, 0);
+    let (head, _) = rig.post(READ, Some(&rig.devices[0].bearer), read_body().bytes()).await;
+    assert_eq!(response_time(&head), Some(NOW + 120_000));
+    let report = json!({"min_offset": 120, "max_offset": 120, "age_seconds": 0});
+    let mut sounding = Save::new(&rig, 0, 1, 0, 0).sounded(None);
+    sounding.body["clock"] = report.clone();
+    let saved = sounding.run().await;
+    say(&rig, &saved, 0, 1);
+    let view = current(&rig, 2).await;
+    assert_eq!(view.sound, Sound::Now);
+    assert_eq!(view.authority.unwrap().saved_at, AT + 120);
+
+    let mut quiet = Save::new(&rig, 1, 1, 1, 0);
+    quiet.body["clock"] = report;
+    say(&rig, &quiet.run().await, 0, 1);
+}
+
+#[tokio::test]
 async fn placed_sound_needs_the_current_place_and_ends_on_close_or_replacement() {
     let rig = Rig::new("queue-places", 2, &[2], false).await;
     say(&rig, &Save::new(&rig, 0, 1, 0, 0).sounded(None).run().await, 0, 1);
