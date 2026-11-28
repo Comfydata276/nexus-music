@@ -20,6 +20,7 @@ pub mod music;
 pub mod probe;
 pub mod proxy;
 mod queue;
+pub mod record;
 pub mod requests;
 pub mod serve;
 pub mod settings;

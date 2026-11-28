@@ -88,12 +88,12 @@ impl<'a> Sharing<'a> {
         Ok(())
     }
 
-    pub fn write_record(&mut self, request: &WriteRequest) -> Result<Written<WriteAnswer>, Refusal> {
+    pub fn write_record(&mut self, request: &WriteRequest, budget: u64) -> Result<Written<WriteAnswer>, Refusal> {
         self.check_scope(request.write.scope, request.head.restore)?;
         let scope = self.scope;
         let now = seconds(self.now_ms)?;
         let kept_at = self.kept_at;
-        self.keeper.write_data(self.now_ms, |tx| record::write(tx, scope, request, now, kept_at))
+        self.keeper.write_data(self.now_ms, |tx| record::write(tx, scope, request, now, kept_at, budget))
             .map_err(events::unavailable)
     }
 
@@ -151,6 +151,16 @@ pub(super) fn expire(tx: &Transaction<'_>, now: u64) -> SqlResult<bool> {
     let receipts = receipts::expire(tx, now)?;
     let tombstones = record::expire(tx, now)?;
     Ok(receipts || tombstones)
+}
+
+/// Check inside the write transaction after deciding the number is new.
+pub(super) fn check_write_budget(db: &Connection, budget: u64) -> SqlResult<()> {
+    if events::data_bytes(db)? >= budget {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None,
+        ));
+    }
+    Ok(())
 }
 
 fn snapshot<T>(db: &Connection, read: impl FnOnce(&Transaction<'_>) -> SqlResult<T>) -> SqlResult<T> {

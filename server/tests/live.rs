@@ -33,6 +33,8 @@ use tokio::time::{Instant, timeout};
 
 #[path = "live/queue.rs"]
 mod queue_routes;
+#[path = "live/record.rs"]
+mod record;
 
 const OPEN: &str = include_str!("../../core/tests/fixtures/line/open.http");
 const EXAMPLE_BEARER: &str = "0707070707070707070707070707070707070707070707070707070707070707";
@@ -80,6 +82,14 @@ impl Rig {
     }
 
     async fn with_clock(name: &str, cap: Option<usize>, groups: &[usize], with_code: bool, clock: Clock) -> Self {
+        let live = cap.map(|cap| (cap, revisions as nexus_music_server::live::ReadRevisions));
+        Self::configured(name, groups, with_code, clock, live, DATA_BUDGET_DEFAULT).await
+    }
+
+    async fn configured(
+        name: &str, groups: &[usize], with_code: bool, clock: Clock,
+        live: Option<(usize, nexus_music_server::live::ReadRevisions)>, budget: u64,
+    ) -> Self {
         let root = std::env::temp_dir().join(format!("nexus-live-{}-{name}", std::process::id()));
         std::fs::create_dir_all(root.join("state")).unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
@@ -92,7 +102,11 @@ impl Rig {
                 &format!("group-{group}@example.org"), "A fixture account", true, First::Password(&stored), NOW,
             ).unwrap();
             for index in 0..*count {
-                let page = name == "opening-auth" && index == 1 || name == "queue-auth" && group == 0 && index == 3;
+                let page = match name {
+                    "opening-auth" | "record-auth" => index == 1,
+                    "queue-auth" => group == 0 && index == 3,
+                    _ => false,
+                };
                 let kind = if page {
                     SessionKind::AdminPage
                 } else {
@@ -121,15 +135,14 @@ impl Rig {
         });
         let listener = serve::listen(([127, 0, 0, 1], 0).into()).unwrap();
         let at = listener.local_addr().unwrap();
-        let hello = Hello::new(
-            nexus_music_server::version(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, line::HAS_LIVE],
-        ).unwrap();
-        let shell = if let Some(cap) = cap {
-            Shell::backend_with_live(
-                at.ip(), &hello, accounts.clone(), Some(ORIGIN), DATA_BUDGET_DEFAULT, Config::new(cap, revisions),
-            )
+        let shell = if let Some((cap, revisions)) = live {
+            let hello = Hello::new(
+                nexus_music_server::version(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, line::HAS_LIVE],
+            ).unwrap();
+            Shell::backend_with_live(at.ip(), &hello, accounts.clone(), Some(ORIGIN), budget, Config::new(cap, revisions))
         } else {
-            Shell::backend(at.ip(), &hello, accounts.clone(), Some(ORIGIN), DATA_BUDGET_DEFAULT)
+            let hello = nexus_music_server::hello(backend);
+            Shell::backend(at.ip(), &hello, accounts.clone(), Some(ORIGIN), budget)
         };
         let listener = tokio::spawn(serve::serve(listener, shell.clone(), false));
         Self { at, shell, accounts, listener, devices, code, root }

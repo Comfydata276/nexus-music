@@ -168,15 +168,28 @@ struct Read {
 }
 
 impl Read {
-    fn notice(&mut self, revision: u64) {
+    fn notice(&mut self, kind: Kind, revision: u64) {
+        if kind == Kind::Recent {
+            // Recent replaces the whole list. Its watermark can change in either direction.
+            self.target = revision;
+            self.dirty = self.flight.map_or(self.cursor != Some(revision), |(_, asked)| asked != revision);
+            return;
+        }
         self.target = self.target.max(revision);
         // An equivalent notice during an outstanding read adds no work.
         self.dirty |= self.cursor.is_none_or(|cursor| cursor < revision)
             && self.flight.is_none_or(|(_, asked)| asked < revision);
     }
 
-    fn finish(&mut self, page: Option<LinePage>) {
+    fn finish(&mut self, kind: Kind, page: Option<LinePage>) {
         if self.flight.take().is_none() {
+            return;
+        }
+        if kind == Kind::Recent {
+            if let Some(page) = page.filter(|page| !page.more) {
+                self.cursor = Some(page.cursor);
+                self.dirty &= page.cursor != self.target;
+            }
             return;
         }
         if let Some(page) = page
@@ -524,8 +537,12 @@ impl Client {
                 LineEvent::Tick { .. } => {}
                 LineEvent::Refresh { .. } => self.line.fetch_all(),
                 LineEvent::Fetched { fetch, page, .. } => {
-                    if let Some(read) = self.line.reads.iter_mut().find(|read| read.flight.is_some_and(|(id, _)| id == fetch)) {
-                        read.finish(page);
+                    for kind in Kind::ALL {
+                        let read = self.line.read(kind);
+                        if read.flight.is_some_and(|(id, _)| id == fetch) {
+                            read.finish(kind, page);
+                            break;
+                        }
                     }
                 }
                 LineEvent::Upgraded { line } if self.line.accepts(line) && self.line.opening_sent() => {
@@ -612,7 +629,7 @@ impl Client {
             self.line.reopen_at = None;
             if self.line.policy.as_ref().is_some_and(|p| p.sharing) {
                 for kind in Kind::ALL {
-                    self.line.read(kind).notice(ready.revisions.get(kind));
+                    self.line.read(kind).notice(kind, ready.revisions.get(kind));
                 }
             }
             update.effects.push(LineEffect::Ready { line: id, ready });
@@ -635,7 +652,7 @@ impl Client {
             }
             ServerFrame::Notice(notice) => {
                 if self.line.policy.as_ref().is_some_and(|p| p.sharing) {
-                    self.line.read(notice.kind).notice(notice.revision);
+                    self.line.read(notice.kind).notice(notice.kind, notice.revision);
                 }
             }
             ServerFrame::FetchAll {} => {
