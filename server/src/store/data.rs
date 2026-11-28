@@ -262,8 +262,9 @@ END;
 ";
 
 /// Form 5 (S15): one numbered stream for record edits and queue saves. Numbers are
-/// unsigned eight-byte big-endian blobs. A restore retires the old streams; ending a
-/// session alone does not. The backend id is implicit in the file's own meta row.
+/// unsigned eight-byte big-endian blobs. The restore number fences the old streams.
+/// Keeping their floors avoids deleting a month's receipts in the restore transaction.
+/// The backend id is implicit in the file's own meta row.
 const FORM_5: &str = "
 CREATE TABLE sharing_floors (
     account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
@@ -286,10 +287,6 @@ CREATE TABLE sharing_receipts (
     FOREIGN KEY (account, device, restore) REFERENCES sharing_floors ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX sharing_receipts_by_age ON sharing_receipts (committed_at);
-CREATE TRIGGER sharing_retire_streams AFTER UPDATE OF restore ON meta
-WHEN NEW.restore > OLD.restore BEGIN
-    DELETE FROM sharing_floors WHERE restore < NEW.restore;
-END;
 CREATE TABLE record_state (
     account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
     revision INTEGER NOT NULL CHECK (revision >= 0),

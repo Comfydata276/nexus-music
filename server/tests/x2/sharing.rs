@@ -9,7 +9,7 @@ use nexus_core::nexus::{
 };
 use nexus_music_server::accounts::desk::Desk;
 use nexus_music_server::store::sharing::{Sharing, Written, revisions};
-use rusqlite::{Connection, params, types::Value};
+use rusqlite::{Connection, types::Value};
 use std::num::NonZeroU64;
 use std::sync::{Arc, Barrier};
 
@@ -296,6 +296,9 @@ fn sharing_deleted_account_loses_every_row_and_a_previously_live_bearer_cannot_r
     let ids = world(&root);
     let mut keeper = opened(&root, FROM);
     let bob = scope(&keeper, BOB, ids.b1);
+    let admission = nexus_music_server::accounts::admit::Admission::open(&mut keeper, Arc::new(|| FROM)).unwrap();
+    assert_eq!(admission.live(bob.restore, &fp(5)), nexus_music_server::accounts::admit::Live::Yes);
+    drop(admission);
     assert_eq!(from_device(&mut keeper, 5, FROM).scope(), bob);
     edit(&mut keeper, 5, FROM, &pin(bob, 1, FROM, "fern", None)).unwrap();
     save(&mut keeper, 5, FROM, &queue_save(bob, 2, FROM, FROM, 0, &tracks("fern"), true));
@@ -340,8 +343,10 @@ fn sharing_restore_fences_old_numbers_and_retains_item_versions_and_queue_withou
     let mut keeper = opened(&root, at);
     assert_eq!(keeper.restore(), old.restore + 1);
     assert!(matches!(edit(&mut keeper, 1, at, &item), Err(Refusal::NotSignedIn(NotSignedIn::DataPutBack))));
-    assert_eq!(row_count(&keeper, "sharing_floors"), 0);
-    assert_eq!(row_count(&keeper, "sharing_receipts"), 0);
+    // The backup held both outcomes. The restore fences them immediately even
+    // while the old rows await ordinary retention cleanup.
+    assert_eq!(row_count(&keeper, "sharing_floors"), 1);
+    assert_eq!(row_count(&keeper, "sharing_receipts"), 2);
     let device = sign_in(&mut keeper, ALICE, 11, 12, 17, at).unwrap();
     assert_eq!(device, ids.a1);
     let fresh = scope(&keeper, ALICE, device);
@@ -359,6 +364,7 @@ fn sharing_restore_fences_old_numbers_and_retains_item_versions_and_queue_withou
     let record::Outcome::Winner(version) = new.answer.outcome else { panic!("new scope has no winner"); };
     assert!(version.edit.item().gone());
     assert_eq!(version.restore, fresh.restore);
+    assert_eq!(row_count(&keeper, "sharing_floors"), 2);
     keeper.close();
 }
 
@@ -369,7 +375,9 @@ fn form_four(root: &Root) -> Ids {
     let path = data::place(&root.data());
     let db = Connection::open(path).unwrap();
     db.execute_batch(DEPLOYED_SQL).unwrap();
+    let backend: String = db.query_row("SELECT lower(hex(backend)) FROM meta", [], |row| row.get(0)).unwrap();
     db.close().unwrap();
+    fs::write(root.state().join(identity::FILE), backend).unwrap();
     fs::write(apart::place(&root.state()), DEPLOYED_APART).unwrap();
     fs::write(root.path.join("ids"), "1 2 3 4").unwrap();
     Ids::of(root)
