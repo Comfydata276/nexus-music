@@ -3,9 +3,11 @@
 use super::*;
 use crate::{
     nexus::write::{IssueError, Stream},
+    notes::Notes,
+    step::{Change as LegacyChange, Choices, onto},
     sync::Shared,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Belongs to the adopted account/device profile across sessions and restore numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -52,6 +54,15 @@ pub enum Disposition {
     },
 }
 
+/// The released apps keep a dated agreement and ordered, account-tagged local intentions.
+pub struct LocalSeed<'a> {
+    pub choices: &'a Choices,
+    pub added: &'a Notes,
+    /// Exact released address/user key of the adopted music login.
+    pub legacy_account: &'a str,
+    pub now: i64,
+}
+
 impl Outbox {
     pub fn new(scope: Scope) -> Self {
         Self::restore(scope, VecDeque::new())
@@ -73,7 +84,7 @@ impl Outbox {
         &mut self,
         mark: Option<SeedMark>,
         enabled: bool,
-        local: Option<&Shared>,
+        local: Option<LocalSeed<'_>>,
     ) -> Result<Option<SeedMark>, SeedError> {
         let owner = SeedMark::from(self.scope);
         if let Some(mark) = mark {
@@ -97,26 +108,61 @@ impl Outbox {
             }
             Ok(())
         };
-        if local.pins_at > 0 {
-            for (rank, key) in local.pins.iter().enumerate() {
+        let a = &local.choices.agreed;
+        let waiting: Vec<_> = local
+            .choices
+            .waiting
+            .iter()
+            .filter(|w| w.account == local.legacy_account)
+            .collect();
+        let base = Shared {
+            pins: a.pins.clone(),
+            pins_at: a.pins_at,
+            theme: a.theme.clone(),
+            theme_at: a.theme_at,
+            lists: a.lists.clone(),
+            ..Shared::default()
+        };
+        let choices = onto(&base, &waiting, local.now);
+
+        // Keep an untouched pin's old date AND rank, even if an earlier pin was removed.
+        // New/re-pinned items go after those ranks; consecutive ranks are unnecessary.
+        let mut pins = BTreeMap::new();
+        let mut next = 0u32;
+        for key in &base.pins {
+            if pins.insert(key.as_str(), (Some(next), base.pins_at)).is_some() {
+                return Err(SeedError::DuplicateKey);
+            }
+            next = next.checked_add(1).ok_or(SeedError::TooMany)?;
+        }
+        let at = local.now.max(base.pins_at.saturating_add(1));
+        for w in waiting {
+            match &w.change {
+                LegacyChange::Pin(key) if !pins.get(key.as_str()).is_some_and(|(rank, _)| rank.is_some()) => {
+                    pins.insert(key, (Some(next), at));
+                    next = next.checked_add(1).ok_or(SeedError::TooMany)?;
+                }
+                LegacyChange::Unpin(key) => {
+                    pins.insert(key, (None, at));
+                }
+                _ => {}
+            }
+        }
+        for (key, (rank, at)) in pins {
+            if at > 0 {
                 add(
-                    local.pins_at,
+                    at,
                     Item::Pin {
-                        key: key.clone(),
-                        rank: Some(rank.try_into().map_err(|_| SeedError::TooMany)?),
+                        key: key.to_owned(),
+                        rank,
                     },
                 )?;
             }
         }
-        if local.theme_at > 0 {
-            add(
-                local.theme_at,
-                Item::Theme {
-                    name: local.theme.clone(),
-                },
-            )?;
+        if choices.theme_at > 0 {
+            add(choices.theme_at, Item::Theme { name: choices.theme })?;
         }
-        for (key, p) in local.lists.iter().filter(|(_, p)| p.at > 0) {
+        for (key, p) in choices.lists.iter().filter(|(_, p)| p.at > 0) {
             add(
                 p.at,
                 Item::List {
@@ -128,7 +174,7 @@ impl Outbox {
                 },
             )?;
         }
-        for (playlist, notes) in &local.added {
+        for (playlist, notes) in local.added {
             for (song, note) in notes.iter().filter(|(_, n)| n.at > 0) {
                 if note.times.len() > MAX_ITEM_BYTES / 2 {
                     return Err(SeedError::Invalid(BadMessage::TooLarge));

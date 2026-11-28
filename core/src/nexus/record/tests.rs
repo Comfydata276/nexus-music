@@ -246,7 +246,7 @@ fn one_absent_copy_of_a_duplicated_playlist_song_only_removes_its_date() {
         ..Shared::default()
     };
     let mut box_ = Outbox::new(scope(3));
-    box_.bootstrap(None, true, Some(&local)).unwrap();
+    box_.seed_shared(None, true, Some(&local)).unwrap();
     assert_eq!(
         box_.pending()[0].item(),
         &Item::Dates {
@@ -361,7 +361,7 @@ fn seed_never_invents_an_absence_for_any_subset_of_local_choices() {
             ..Shared::default()
         };
         let mut b = Outbox::new(scope(1));
-        b.bootstrap(None, true, Some(&local)).unwrap();
+        b.seed_shared(None, true, Some(&local)).unwrap();
         assert_eq!(b.pending().len(), pins.len());
         assert!(b.pending().iter().all(|e| !e.item().gone() && e.changed_at() == 42));
         assert_eq!(pin_order(b.pending().iter().map(Edit::item)), pins);
@@ -391,11 +391,11 @@ fn bootstrap_waits_for_opt_in_and_profile_and_is_once_across_restores() {
         ("observed".into(), Note { times: vec![30], at: 0 }),
     ]);
     let mut b = Outbox::new(scope(1));
-    assert_eq!(b.bootstrap(None, false, Some(&local)), Ok(None));
-    assert_eq!(b.bootstrap(None, true, None), Ok(None));
+    assert_eq!(b.seed_shared(None, false, Some(&local)), Ok(None));
+    assert_eq!(b.seed_shared(None, true, None), Ok(None));
     assert!(b.pending().is_empty());
     b.push(theme("Dusk", 75)); // already recorded by the person
-    let mark = b.bootstrap(None, true, Some(&local)).unwrap().unwrap();
+    let mark = b.seed_shared(None, true, Some(&local)).unwrap().unwrap();
     assert_eq!(b.pending().len(), 3);
     assert_eq!(b.pending()[0], theme("Dusk", 75));
     assert!(b.pending().iter().any(|e| e.changed_at == 30 && e.item.gone()));
@@ -410,9 +410,9 @@ fn bootstrap_waits_for_opt_in_and_profile_and_is_once_across_restores() {
         }
     )));
     let mut restored = Outbox::new(Scope { restore: 3, ..scope(1) });
-    assert_eq!(restored.bootstrap(Some(mark), true, Some(&local)), Ok(None));
+    assert_eq!(restored.seed_shared(Some(mark), true, Some(&local)), Ok(None));
     assert_eq!(
-        Outbox::new(scope(2)).bootstrap(Some(mark), true, Some(&local)),
+        Outbox::new(scope(2)).seed_shared(Some(mark), true, Some(&local)),
         Err(SeedError::WrongScope)
     );
 }
@@ -435,7 +435,7 @@ fn oversize_seed_is_reported_atomically_and_never_truncates_duplicate_dates() {
     b.push(theme("Dusk", 15));
     let before = b.clone();
     assert_eq!(
-        b.bootstrap(None, true, Some(&local)),
+        b.seed_shared(None, true, Some(&local)),
         Err(SeedError::Invalid(BadMessage::TooLarge))
     );
     assert_eq!(before, b);
@@ -445,7 +445,7 @@ fn oversize_seed_is_reported_atomically_and_never_truncates_duplicate_dates() {
         pins_at: 10,
         ..Shared::default()
     };
-    assert_eq!(b.bootstrap(None, true, Some(&over)), Err(SeedError::TooMany));
+    assert_eq!(b.seed_shared(None, true, Some(&over)), Err(SeedError::TooMany));
     assert_eq!(before, b);
 }
 
@@ -889,6 +889,96 @@ fn canonical_edits_preserve_unicode_nulls_and_occurrence_order_after_clock_reset
         added: notes.shared(None),
         ..Default::default()
     };
-    b.bootstrap(None, true, Some(&local)).unwrap();
+    b.seed_shared(None, true, Some(&local)).unwrap();
     assert!(matches!(b.pending()[0].item(), Item::Dates {dates,..} if dates == &[30,20]));
+}
+
+fn upgrade(choices: &crate::step::Choices, legacy_account: &str, now: i64, device: u64) -> Outbox {
+    let mut b = Outbox::new(scope(device));
+    b.bootstrap(
+        None,
+        true,
+        Some(LocalSeed {
+            choices,
+            added: &Default::default(),
+            legacy_account,
+            now,
+        }),
+    )
+    .unwrap();
+    b
+}
+
+#[test]
+fn upgrade_offline_unpin_stays_gone_and_waiting_pin_beats_an_older_tombstone() {
+    use crate::step::{Agreed, Change as Legacy, Choices};
+    let mut laptop = Choices {
+        agreed: Agreed {
+            pins: vec!["ash".into(), "fern".into()],
+            pins_at: 10,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let phone = laptop.clone();
+    assert!(laptop.change("grove", Legacy::Unpin("ash".into())));
+    assert!(laptop.change("grove", Legacy::Pin("birch".into())));
+    let mut versions = vec![version(pin("birch", None, 20), 2, 10)];
+    for (who, choices) in [(1, &laptop), (2, &phone)] {
+        let b = upgrade(choices, "grove", 30, who);
+        versions.extend(
+            b.pending()
+                .iter()
+                .enumerate()
+                .map(|(i, e)| version(e.clone(), who, i as u64 + 1)),
+        );
+    }
+    for _ in 0..2 {
+        let winners = picks(&versions);
+        assert_eq!(order(&winners), ["fern", "birch"]);
+        assert!(winners[&Key::Pin("ash".into())].edit.item().gone());
+        assert_eq!(winners[&Key::Pin("fern".into())].edit.changed_at(), 10);
+        versions.reverse();
+    }
+}
+
+trait SeedShared {
+    fn seed_shared(
+        &mut self,
+        mark: Option<SeedMark>,
+        enabled: bool,
+        shared: Option<&Shared>,
+    ) -> Result<Option<SeedMark>, SeedError>;
+}
+impl SeedShared for Outbox {
+    fn seed_shared(
+        &mut self,
+        mark: Option<SeedMark>,
+        enabled: bool,
+        shared: Option<&Shared>,
+    ) -> Result<Option<SeedMark>, SeedError> {
+        let Some(s) = shared else {
+            return self.bootstrap(mark, enabled, None);
+        };
+        let choices = crate::step::Choices {
+            agreed: crate::step::Agreed {
+                pins: s.pins.clone(),
+                pins_at: s.pins_at,
+                theme: s.theme.clone(),
+                theme_at: s.theme_at,
+                lists: s.lists.clone(),
+            },
+            ..Default::default()
+        };
+        self.bootstrap(
+            mark,
+            enabled,
+            Some(LocalSeed {
+                choices: &choices,
+                added: &s.added,
+                legacy_account: "grove",
+                now: 100,
+            }),
+        )
+    }
 }
