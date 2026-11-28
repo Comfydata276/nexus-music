@@ -299,7 +299,7 @@ CREATE TABLE record_items (
     revision INTEGER NOT NULL CHECK (revision > 0),
     version BLOB NOT NULL CHECK (length(version) BETWEEN 1 AND 1152),
     changed_at INTEGER NOT NULL CHECK (changed_at > 0),
-    tombstone_at INTEGER CHECK (tombstone_at > 0),
+    tombstone_at INTEGER CHECK (tombstone_at >= 0),
     PRIMARY KEY (account, key),
     UNIQUE (account, revision)
 ) STRICT, WITHOUT ROWID;

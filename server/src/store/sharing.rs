@@ -15,7 +15,7 @@ use nexus_core::nexus::{
 };
 use rusqlite::{Connection, Result as SqlResult, Row, Transaction};
 
-use crate::events;
+use crate::events::{self, sql};
 use crate::store::keeper::Keeper;
 
 pub struct Sharing<'a> {
@@ -152,10 +152,6 @@ fn snapshot<T>(db: &Connection, read: impl FnOnce(&Transaction<'_>) -> SqlResult
 
 fn seconds(ms: u64) -> Result<i64, Refusal> {
     sql(ms / 1000).map_err(events::unavailable)
-}
-
-fn sql(number: u64) -> SqlResult<i64> {
-    events::sql(number)
 }
 
 fn unsigned(row: &Row<'_>, column: usize) -> SqlResult<u64> {

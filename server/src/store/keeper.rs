@@ -40,7 +40,7 @@ use crate::store::private;
 /// data alone has (12.3).
 pub const MARK_EVERY_MS: u64 = 60_000;
 
-/// How many Diagnostics reports past their age one idle call removes, at most.
+/// Maximum number of expired rows per cleanup batch.
 pub const EXPIRED_PER_IDLE: i64 = 500;
 
 /// What a new account starts with ([`Keeper::make_account`]).
