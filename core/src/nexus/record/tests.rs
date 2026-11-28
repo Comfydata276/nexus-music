@@ -198,6 +198,7 @@ fn explicit_clock_refusal_is_final_and_gets_a_new_number_before_the_next_edit() 
             &mut stream,
             &mut Replica::new(scope(2)),
             WriteAnswer {
+                floor: 20,
                 identity: first.identity().unwrap(),
                 revision: 0,
                 outcome: c.outcome
@@ -221,6 +222,7 @@ fn explicit_clock_refusal_is_final_and_gets_a_new_number_before_the_next_edit() 
             &mut stream,
             &mut Replica::new(scope(2)),
             WriteAnswer {
+                floor: 20,
                 identity: corrected_with_new_number.identity().unwrap(),
                 revision: 1,
                 outcome: result.outcome
@@ -336,6 +338,7 @@ fn repeat_after_a_lost_receipt_or_crash_recovers_the_exact_write() {
             &mut reopened,
             &mut Replica::new(scope(1)),
             WriteAnswer {
+                floor: 20,
                 identity: saved.identity,
                 revision: 1,
                 outcome: saved.outcome
@@ -483,6 +486,7 @@ fn exact_item_and_account_limits_keep_overflow_as_a_visible_local_choice() {
             &mut s,
             &mut Replica::new(scope(1)),
             WriteAnswer {
+                floor: 20,
                 identity: req.write.identity().unwrap(),
                 revision: 1,
                 outcome: full.outcome
@@ -619,6 +623,7 @@ fn pending_edit_is_visible_only_over_an_older_winner_and_receipts_match_the_head
                 &mut s,
                 &mut Replica::new(scope(3)),
                 WriteAnswer {
+                    floor: 20,
                     identity: ask(scope(3), number, edit.clone(), 30).write.identity().unwrap(),
                     revision: 1,
                     outcome: Outcome::Winner(actual)
@@ -784,6 +789,7 @@ fn a_replayed_receipt_cannot_resurrect_a_pin_absent_from_a_newer_snapshot() {
         ..Replica::new(scope(2))
     };
     let answer = WriteAnswer {
+        floor: 20,
         identity: write.identity().unwrap(),
         revision: 2,
         outcome: Outcome::Winner(version(write.payload, 2, 1)),
@@ -802,6 +808,7 @@ fn an_in_flight_read_older_than_an_acknowledged_edit_must_restart() {
     b.push(theme("Birch", 10));
     let write = b.prepare(&mut stream).unwrap().unwrap();
     let answer = WriteAnswer {
+        floor: 20,
         identity: write.identity().unwrap(),
         revision: 2,
         outcome: Outcome::Winner(version(write.payload, 2, 1)),
@@ -831,6 +838,7 @@ fn receipt_for_another_payload_or_stream_never_retires_the_pending_head() {
                 &mut stream,
                 &mut Replica::new(scope(1)),
                 WriteAnswer {
+                    floor: 20,
                     identity: different,
                     revision: 0,
                     outcome: Outcome::Refused(Refused::Clock)
@@ -1163,6 +1171,7 @@ fn restore_restarts_the_replica_and_carries_pending_edits_into_the_new_history_o
             &mut stream,
             &mut replica,
             WriteAnswer {
+                floor: 20,
                 identity: id,
                 revision: 801,
                 outcome: saved.outcome
@@ -1189,4 +1198,131 @@ fn restore_restarts_the_replica_and_carries_pending_edits_into_the_new_history_o
     );
     assert_eq!(replica.revision, Some(802));
     assert_eq!(replica.items[&Key::Theme].edit, theme("New", 32));
+}
+
+fn recover_number(
+    initial: u64,
+    floor: u64,
+    edit: Edit,
+    before: Option<&Version>,
+    expired: bool,
+) -> (Version, u64, bool) {
+    let s = scope(1);
+    let mut replica = Replica::new(s);
+    let mut stream = Stream::restore(s, initial, None).unwrap();
+    let mut out = Outbox::new(s);
+    out.push(edit.clone());
+    let original = out.prepare(&mut stream).unwrap().unwrap();
+    let id = original.identity().unwrap();
+    // Either different content already occupied the number, or the committed receipt was lost to retention.
+    let mut stored_id = id;
+    if !expired {
+        stored_id.digest[0] ^= 1;
+    }
+    let receipt = StoredReceipt {
+        identity: stored_id,
+        committed_at: 10,
+        outcome: (),
+    };
+    let reason = match decide(
+        &id,
+        s,
+        floor,
+        Some(&receipt),
+        if expired { 10 + RECEIPT_SECONDS + 1 } else { 20 },
+    ) {
+        Decision::ConflictingReuse => Refused::ConflictingReuse,
+        Decision::TooOld => Refused::TooOld,
+        _ => panic!(),
+    };
+    let disposition = out
+        .finish(
+            &mut stream,
+            &mut replica,
+            WriteAnswer {
+                identity: id,
+                floor,
+                revision: 22,
+                outcome: Outcome::Refused(reason),
+            },
+        )
+        .unwrap();
+    assert_eq!(disposition, Disposition::ReserveAgain);
+    assert_eq!(out.pending().len(), 1);
+    let retry = out.prepare(&mut stream).unwrap().unwrap();
+    assert_eq!(retry.number.get(), floor + 1);
+    let req = WriteRequest {
+        head: ask(s, 1, edit, 100).head,
+        write: retry,
+        sent_at: 100,
+    };
+    let c = change(&req, 100, before, usize::from(before.is_some()), Horizon::default()).unwrap();
+    let Outcome::Winner(v) = c.outcome else { panic!() };
+    let id = req.write.identity().unwrap();
+    out.finish(
+        &mut stream,
+        &mut replica,
+        WriteAnswer {
+            identity: id,
+            floor: floor + 1,
+            revision: 23,
+            outcome: Outcome::Winner(v.clone()),
+        },
+    )
+    .unwrap();
+    assert!(out.pending().is_empty());
+    (v, stream.high(), c.store_winner)
+}
+
+#[test]
+fn number_recovery_after_a_device_profile_rollback_skips_all_ten_occupied_numbers() {
+    let (v, high, stored) = recover_number(10, 20, theme("Birch", 40), None, false);
+    assert!(stored);
+    assert_eq!((v.edit, high), (theme("Birch", 40), 21));
+}
+
+#[test]
+fn number_recovery_after_a_lost_reply_and_thirty_days_away_reconciles_the_confirmed_edit() {
+    let prior = version(pin("fern", Some(1), 40), 1, 11);
+    let (v, high, stored) = recover_number(10, 11, prior.edit.clone(), Some(&prior), true);
+    assert_eq!((v, high, stored), (prior, 12, false));
+}
+
+#[test]
+fn number_recovery_of_a_same_second_pin_cannot_undo_a_later_confirmed_removal() {
+    let unpin = version(pin("fern", None, 40), 1, 19);
+    for expired in [false, true] {
+        let (v, high, stored) = recover_number(10, 20, pin("fern", Some(1), 40), Some(&unpin), expired);
+        assert_eq!((v, high, stored), (unpin.clone(), 21, false));
+    }
+}
+
+#[test]
+fn a_recovery_guard_is_durable_bound_to_the_identity_and_fits_a_full_size_item() {
+    let sample = include_bytes!("../../../tests/fixtures/record/pin.retry.semantic.json");
+    let retried: Edit = wire::read(sample).unwrap();
+    assert_eq!(retried.canonical().unwrap(), sample);
+    let plain = pin("mix:lantern", Some(0), 1700000000);
+    assert_ne!(
+        ask(scope(1), 21, plain, 1).write.identity().unwrap(),
+        ask(scope(1), 21, retried.clone(), 1).write.identity().unwrap()
+    );
+    assert!(wire::encode(&ask(scope(1), 11, retried, 1)).is_err());
+
+    let base = theme("x", 1).canonical().unwrap().len() - 1;
+    let mut full = theme(&"x".repeat(MAX_ITEM_BYTES - base), 1);
+    full.retry_of = Some(n(u64::MAX - 1));
+    let bytes = wire::encode(&full).unwrap();
+    assert_eq!(bytes.bytes().len(), MAX_ITEM_BYTES + 32);
+    assert_eq!(wire::read::<Edit>(bytes.bytes()).unwrap(), full);
+
+    let mut open = Stream::restore(scope(1), 10, None).unwrap();
+    let id = open.reserve(theme("Birch", 1)).unwrap().identity().unwrap();
+    assert_eq!(open.skip_past(20), Err(IssueError::Occupied));
+    assert!(open.retire(id));
+    open.skip_past(20).unwrap();
+    open.skip_past(7).unwrap();
+    assert_eq!(open.high(), 20);
+    open.skip_past(u64::MAX).unwrap();
+    assert_eq!(open.reserve(theme("Dusk", 1)), Err(IssueError::Exhausted));
 }

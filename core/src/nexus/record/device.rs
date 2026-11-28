@@ -46,6 +46,8 @@ pub enum Disposition {
     Confirmed,
     /// The edit is still first. Wait for a corrected clock before reserving again.
     WaitForClock,
+    /// The matched refusal burned the old number. Keep this same FIFO head until resolved.
+    ReserveAgain,
     /// Persist this local choice separately, display the reason and reconcile. Never
     /// auto-reissue a burned number or turn an old seed into a new user edit.
     Hold {
@@ -87,7 +89,12 @@ impl Outbox {
         if SeedMark::from(self.scope) != SeedMark::from(new_scope) || new_scope.restore < self.scope.restore {
             return Err(BadMessage::Form);
         }
-        self.scope = new_scope;
+        if new_scope != self.scope {
+            for edit in &mut self.pending {
+                edit.retry_of = None;
+            }
+            self.scope = new_scope;
+        }
         Ok(())
     }
     pub fn pending(&self) -> &VecDeque<Edit> {
@@ -248,39 +255,46 @@ impl Outbox {
         replica: &mut Replica,
         answer: WriteAnswer,
     ) -> Result<Disposition, BadMessage> {
-        let head = self.pending.front().ok_or(BadMessage::Form)?;
+        let head = self.pending.front_mut().ok_or(BadMessage::Form)?;
         let reserved = Numbered {
             scope: self.scope,
             number: answer.identity.number,
             payload: head.clone(),
         };
         let identity = reserved.identity()?;
-        if replica.scope() != self.scope || answer.identity != identity || stream.unresolved() != Some(identity) {
+        if answer.floor < identity.number.get()
+            || replica.scope() != self.scope
+            || answer.identity != identity
+            || stream.unresolved() != Some(identity)
+        {
             return Err(BadMessage::Form);
         }
         let disposition = match answer.outcome {
             Outcome::Winner(actual) => {
-                let issued = Version {
-                    edit: head.clone(),
-                    device: self.scope.device,
-                    restore: self.scope.restore,
-                    number: answer.identity.number,
-                };
-                if answer.revision == 0 || winner(&issued, &actual)? != &actual {
+                let issued = head.version(self.scope, answer.identity.number);
+                if answer.revision == 0 || !head.settled_by(self.scope, &issued, &actual)? {
                     return Err(BadMessage::Form);
                 }
                 replica.acknowledge(answer.revision, actual);
                 Disposition::Confirmed
             }
             Outcome::Refused(Refused::Clock) => Disposition::WaitForClock,
+            Outcome::Refused(Refused::TooOld | Refused::ConflictingReuse) => Disposition::ReserveAgain,
             Outcome::Refused(reason) => Disposition::Hold {
                 edit: head.clone(),
                 reason,
             },
         };
         stream.retire(identity);
-        if disposition != Disposition::WaitForClock {
-            self.pending.pop_front();
+        match disposition {
+            Disposition::ReserveAgain => {
+                stream.skip_past(answer.floor).map_err(|_| BadMessage::Form)?;
+                head.retry_of.get_or_insert(identity.number);
+            }
+            Disposition::WaitForClock => {}
+            _ => {
+                self.pending.pop_front();
+            }
         }
         Ok(disposition)
     }
@@ -295,7 +309,11 @@ impl Outbox {
             .filter(|e| &e.item.key() == key)
             .max_by_key(|e| e.changed_at);
         if let Some(edit) = pending
-            && confirmed.is_none_or(|seen| (edit.changed_at, self.scope.device) >= (seen.edit.changed_at, seen.device))
+            && confirmed.is_none_or(|seen| {
+                (edit.changed_at, self.scope.device, self.scope.restore)
+                    >= (seen.edit.changed_at, seen.device, seen.restore)
+                    && !edit.overtaken_retry(self.scope, seen)
+            })
         {
             return Some(&edit.item);
         }
