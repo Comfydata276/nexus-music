@@ -71,10 +71,12 @@ fn poll(socket: &TcpStream, interest: Interest, wake: &TcpStream, timeout: i32) 
 #[cfg(windows)]
 fn poll(socket: &TcpStream, interest: Interest, wake: &TcpStream, timeout: i32) -> io::Result<(bool, bool)> {
     use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, POLLWRNORM, WSAPOLLFD, WSAGetLastError, WSAPoll};
-    let interest = match interest { Interest::Read => POLLRDNORM, Interest::Write => POLLWRNORM };
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAGetLastError, WSAPoll};
+    if matches!(interest, Interest::Write) {
+        return poll_writable(socket.as_raw_socket() as _, wake.as_raw_socket() as _, timeout);
+    }
     let mut sockets = [
-        WSAPOLLFD { fd: socket.as_raw_socket() as _, events: interest, revents: 0 },
+        WSAPOLLFD { fd: socket.as_raw_socket() as _, events: POLLRDNORM, revents: 0 },
         WSAPOLLFD { fd: wake.as_raw_socket() as _, events: POLLRDNORM, revents: 0 },
     ];
     // Winsock was initialized by std when the sockets were opened. Both remain live.
@@ -82,4 +84,28 @@ fn poll(socket: &TcpStream, interest: Interest, wake: &TcpStream, timeout: i32) 
         return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
     }
     Ok((sockets[0].revents != 0, sockets[1].revents != 0))
+}
+
+#[cfg(windows)]
+fn poll_writable(socket: usize, wake: usize, timeout: i32) -> io::Result<(bool, bool)> {
+    use windows_sys::Win32::Networking::WinSock::{FD_SET, TIMEVAL, WSAGetLastError, select};
+
+    fn one_socket(socket: usize) -> FD_SET {
+        let mut set = FD_SET { fd_count: 1, fd_array: [0; 64] };
+        set.fd_array[0] = socket;
+        set
+    }
+
+    let mut read = one_socket(wake);
+    let mut write = one_socket(socket);
+    let mut error = one_socket(socket);
+    let interval = TIMEVAL { tv_sec: timeout.max(0) / 1_000, tv_usec: (timeout.max(0) % 1_000) * 1_000 };
+    let timeout = if timeout < 0 { std::ptr::null() } else { &interval };
+
+    // Winsock reports failed connects in select's exception set even on versions
+    // predating WSAPoll's refused-connect notifications. Both sockets stay open.
+    if unsafe { select(0, &mut read, &mut write, &mut error, timeout) } < 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok((write.fd_count != 0 || error.fd_count != 0, read.fd_count != 0))
 }

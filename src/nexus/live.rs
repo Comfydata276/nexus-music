@@ -314,27 +314,37 @@ fn resolve(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<
     Ok(text.lines().take(MAX_ADDRESSES).filter_map(|line| line.parse().ok()).collect())
 }
 
-fn connect(address: SocketAddr, cancel: &Cancel, deadline: u64) -> io::Result<TcpStream> {
+fn connect(address: SocketAddr, wait: &Wait<'_>, deadline: u64) -> io::Result<TcpStream> {
     let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
     socket.set_nonblocking(true)?;
-    match socket.connect(&address.into()) {
-        Ok(()) => {}
-        Err(error) if connecting(&error) => loop {
-            within(cancel, deadline)?;
-            if let Some(error) = socket.take_error()? {
-                return Err(error);
-            }
-            if socket.peer_addr().is_ok() {
-                break;
-            }
-            std::thread::sleep(POLL);
-        },
+    let pending = match socket.connect(&address.into()) {
+        Ok(()) => false,
+        Err(error) if connecting(&error) => true,
         Err(error) => return Err(error),
-    }
+    };
     let socket: TcpStream = socket.into();
+    if pending {
+        wait.socket(&socket, Interest::Write, deadline)?;
+        if let Some(error) = socket.take_error()? {
+            return Err(error);
+        }
+        // Readiness on an error or hang-up also wakes the wait. Require a connected peer.
+        socket.peer_addr()?;
+    }
     socket.set_nodelay(true)?;
-    cancel.attach(&socket)?;
+    wait.cancel.attach(&socket)?;
     Ok(socket)
+}
+
+fn connect_any(addresses: impl IntoIterator<Item = SocketAddr>, wait: &Wait<'_>, deadline: u64) -> io::Result<TcpStream> {
+    for address in addresses {
+        within(wait.cancel, deadline)?;
+        let attempt = deadline.min(now_ms().saturating_add(4_000));
+        if let Ok(tcp) = connect(address, wait, attempt) {
+            return Ok(tcp);
+        }
+    }
+    Err(io::ErrorKind::NotConnected.into())
 }
 
 fn connecting(error: &io::Error) -> bool {
@@ -362,18 +372,13 @@ fn transport<'a>(host: &str, port: u16, wait: &'a Wait<'a>, deadline: u64) -> io
     let plain = test_var("NEXUS_TEST_LIVE_LOOPBACK_PORT").and_then(|port| port.parse::<u16>().ok())
         .filter(|_| host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()));
     let addresses = resolve(host, plain.unwrap_or(port), cancel, deadline)?;
-    for address in addresses {
-        within(cancel, deadline)?;
-        let attempt = deadline.min(now_ms().saturating_add(4_000));
-        let Ok(tcp) = connect(address, cancel, attempt) else { continue };
-        let tcp = SocketIo { tcp, wait, deadline: Some(deadline), interest: Interest::Read };
-        if plain.is_some() {
-            return Ok(Transport::Plain(tcp));
-        }
-        let tls = native_tls::TlsConnector::new().map_err(|_| io::ErrorKind::ConnectionAborted)?;
-        return tls.connect(host, tcp).map(Transport::Tls).map_err(|_| io::ErrorKind::ConnectionAborted.into());
+    let tcp = connect_any(addresses, wait, deadline)?;
+    let tcp = SocketIo { tcp, wait, deadline: Some(deadline), interest: Interest::Read };
+    if plain.is_some() {
+        return Ok(Transport::Plain(tcp));
     }
-    Err(io::ErrorKind::NotConnected.into())
+    let tls = native_tls::TlsConnector::new().map_err(|_| io::ErrorKind::ConnectionAborted)?;
+    tls.connect(host, tcp).map(Transport::Tls).map_err(|_| io::ErrorKind::ConnectionAborted.into())
 }
 
 /// A TLS handshake or an in-progress write may wait for the exact I/O it needs.
@@ -624,6 +629,22 @@ mod tests {
         let first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (second, _) = listener.accept().unwrap();
         (first, second)
+    }
+
+    #[test]
+    fn connection_refusal_fails_over_without_waiting_for_the_attempt_deadline() {
+        // Reserve the first port without listening, so it cannot acquire another test's listener.
+        let refused = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+        refused.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into()).unwrap();
+        let refused_address = refused.local_addr().unwrap().as_socket().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let accepted_address = listener.local_addr().unwrap();
+        let cancel = Cancel::default();
+        let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
+        let before = Instant::now();
+        let tcp = connect_any([refused_address, accepted_address], &wait, now_ms() + 5_000).unwrap();
+        assert_eq!(tcp.peer_addr().unwrap(), accepted_address);
+        assert!(before.elapsed() < Duration::from_secs(2), "refused address consumed an attempt deadline");
     }
 
     #[test]
