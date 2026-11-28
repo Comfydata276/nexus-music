@@ -202,6 +202,9 @@ impl Shell {
         let admit = accounts.admission.clone();
         let requests = crate::requests::Requests::new(accounts.clone(), public_origin.clone());
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
+        // S18 queue calls are available whether or not the live listener is enabled.
+        routes.extend(crate::queue::ROUTES);
+        let router = crate::queue::router(router, accounts.clone(), public_origin.clone());
         let router = crate::events::router(router, accounts, public_origin, data_budget);
         let router = requests.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
@@ -558,6 +561,7 @@ async fn connection(
 
 fn http1() -> http1::Builder {
     let mut http = http1::Builder::new();
+    // Apps measure against HTTP Date on ordinary replies and the 101 that opens Ready.
     http.timer(TokioTimer::new())
         .keep_alive(false)
         .header_read_timeout(HEAD_DEADLINE)
@@ -688,6 +692,9 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
         }
         Ok(Ok(bytes)) => Bytes::from(bytes),
     };
+    if parts.uri.path() == crate::queue::SAVE_PATH && let Some(admit) = &shell.admit {
+        parts.extensions.insert(crate::queue::ReceivedAt(admit.now()));
+    }
     // Requests may wait longer for an upstream search. Bound those answers
     // independently so a slow Lidarr cannot fill the listener's sign-in reserve.
     let requests = shell.requests.is_some() && matches!(parts.uri.path(),

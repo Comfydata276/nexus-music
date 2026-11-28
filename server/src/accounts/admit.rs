@@ -283,10 +283,14 @@ impl Admission {
     /// Whether `code` is a one-time code the data has, and not past its time.
     fn code_live(&self, code: &OneTimeCode) -> bool {
         let print = self.codes.print(code);
-        let now = (self.clock)();
+        let now = self.now();
         self.read(|data| data.query_row("SELECT until FROM codes WHERE code = ?1", [print.as_slice()], |row| row.get::<_, i64>(0)).optional())
             .flatten()
             .is_some_and(|until| u64::try_from(until).is_ok_and(|until| now < until))
+    }
+
+    pub(crate) fn now(&self) -> u64 {
+        (self.clock)()
     }
 
     /// Whether `note`'s secret is the one that can end the session it names. Only such a note

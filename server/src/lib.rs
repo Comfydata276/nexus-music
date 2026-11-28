@@ -19,6 +19,7 @@ pub mod live;
 pub mod music;
 pub mod probe;
 pub mod proxy;
+mod queue;
 pub mod requests;
 pub mod serve;
 pub mod settings;

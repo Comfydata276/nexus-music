@@ -31,6 +31,9 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
+#[path = "live/queue.rs"]
+mod queue_routes;
+
 const OPEN: &str = include_str!("../../core/tests/fixtures/line/open.http");
 const EXAMPLE_BEARER: &str = "0707070707070707070707070707070707070707070707070707070707070707";
 const NOW: u64 = 1_800_000_000_000;
@@ -73,6 +76,10 @@ struct Rig {
 
 impl Rig {
     async fn new(name: &str, cap: usize, groups: &[usize], with_code: bool) -> Self {
+        Self::with_clock(name, Some(cap), groups, with_code, Arc::new(|| NOW)).await
+    }
+
+    async fn with_clock(name: &str, cap: Option<usize>, groups: &[usize], with_code: bool, clock: Clock) -> Self {
         let root = std::env::temp_dir().join(format!("nexus-live-{}-{name}", std::process::id()));
         std::fs::create_dir_all(root.join("state")).unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
@@ -85,7 +92,8 @@ impl Rig {
                 &format!("group-{group}@example.org"), "A fixture account", true, First::Password(&stored), NOW,
             ).unwrap();
             for index in 0..*count {
-                let kind = if name == "opening-auth" && index == 1 {
+                let page = name == "opening-auth" && index == 1 || name == "queue-auth" && group == 0 && index == 3;
+                let kind = if page {
                     SessionKind::AdminPage
                 } else {
                     SessionKind::App
@@ -101,7 +109,6 @@ impl Rig {
             code
         });
         let backend = keeper.backend();
-        let clock: Clock = Arc::new(|| NOW);
         let accounts = Arc::new(Accounts {
             workers: PasswordWorkers::new(dummy_salt_key(&keeper)).unwrap(),
             set_up_code: SetUpCode::at_start(true, NOW).0,
@@ -117,9 +124,13 @@ impl Rig {
         let hello = Hello::new(
             nexus_music_server::version(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, line::HAS_LIVE],
         ).unwrap();
-        let shell = Shell::backend_with_live(
-            at.ip(), &hello, accounts.clone(), Some(ORIGIN), DATA_BUDGET_DEFAULT, Config::new(cap, revisions),
-        );
+        let shell = if let Some(cap) = cap {
+            Shell::backend_with_live(
+                at.ip(), &hello, accounts.clone(), Some(ORIGIN), DATA_BUDGET_DEFAULT, Config::new(cap, revisions),
+            )
+        } else {
+            Shell::backend(at.ip(), &hello, accounts.clone(), Some(ORIGIN), DATA_BUDGET_DEFAULT)
+        };
         let listener = tokio::spawn(serve::serve(listener, shell.clone(), false));
         Self { at, shell, accounts, listener, devices, code, root }
     }
