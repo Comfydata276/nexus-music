@@ -40,6 +40,8 @@ pub enum LineEvent {
         cursors: LineCursors,
     },
     Reconnect { scope: AppScope },
+    /// A fresh HTTP read opportunity, on foreground entry or after an accepted write.
+    Refresh { scope: AppScope },
     Tick { scope: AppScope },
     Upgraded { line: LineId },
     Rejected { line: LineId, status: u16, body: AnswerBody },
@@ -487,7 +489,7 @@ impl Client {
         self.fence_line();
         let current = match &event {
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
-            | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
+            | LineEvent::Refresh { scope } | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
             LineEvent::Upgraded { line } | LineEvent::Rejected { line, .. } | LineEvent::Closed { line }
             | LineEvent::Text { line, .. } | LineEvent::Malformed { line } | LineEvent::Peer { line, .. } => self.line.accepts(*line),
         };
@@ -506,6 +508,7 @@ impl Client {
                     }
                 }
                 LineEvent::Tick { .. } => {}
+                LineEvent::Refresh { .. } => self.line.fetch_all(),
                 LineEvent::Fetched { fetch, page, .. } => {
                     if let Some(read) = self.line.reads.iter_mut().find(|read| read.flight.is_some_and(|(id, _)| id == fetch)) {
                         read.finish(page);

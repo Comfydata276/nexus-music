@@ -581,3 +581,38 @@ fn ordinary_hello_offline_and_network_calls_drive_status_and_the_next_wake() {
     assert_ne!(opening(&up).line, second.line);
     assert_eq!(up.next_ms, Some(60 + line::OPEN_WITHIN_MS));
 }
+
+#[test]
+fn sharing_only_refreshes_at_start_foreground_write_and_timer() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let initial = drive(&mut client, 0, LineEvent::Configure {
+        scope, steering: false, sharing: true, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+    });
+    assert!(!opens(&initial));
+    assert_eq!(fetches(&initial).len(), 3);
+    for (_, fetch, _) in fetches(&initial) {
+        fetched(&mut client, scope, 1, fetch, 2);
+    }
+
+    let foreground = drive(&mut client, 10, LineEvent::Refresh { scope });
+    assert!(!opens(&foreground));
+    let pages = fetches(&foreground);
+    assert_eq!(pages.len(), 3);
+    assert!(pages.iter().all(|(_, _, cursor)| *cursor == Some(2)));
+    let own_write = drive(&mut client, 11, LineEvent::Refresh { scope });
+    assert!(!opens(&own_write));
+    assert!(fetches(&own_write).is_empty(), "each kind already has a read");
+    for (kind, fetch, _) in pages {
+        let next = fetches(&fetched(&mut client, scope, 12, fetch, 3));
+        assert_eq!(next.len(), 1);
+        assert_eq!((next[0].0, next[0].2), (kind, Some(3)));
+        fetched(&mut client, scope, 13, next[0].1, 4);
+    }
+
+    let timer = drive(&mut client, line::RECONCILE_MS, LineEvent::Tick { scope });
+    assert!(!opens(&timer));
+    let reads = fetches(&timer);
+    assert_eq!(reads.len(), 3);
+    assert!(reads.iter().all(|(_, _, cursor)| *cursor == Some(4)));
+}

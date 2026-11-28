@@ -153,6 +153,7 @@ enum LineIn {
         cursors: LineCursors,
     },
     Reconnect { scope: AppScopeIn },
+    Refresh { scope: AppScopeIn },
     Tick { scope: AppScopeIn },
     Upgraded { line: LineId },
     Rejected { line: LineId, status: u16, body: BodyText },
@@ -173,6 +174,7 @@ impl LineIn {
             Self::Configure { scope, steering, sharing, eligible_until_ms, cursors } =>
                 LineEvent::Configure { scope: scope.checked()?, steering, sharing, eligible_until_ms, cursors },
             Self::Reconnect { scope } => LineEvent::Reconnect { scope: scope.checked()? },
+            Self::Refresh { scope } => LineEvent::Refresh { scope: scope.checked()? },
             Self::Tick { scope } => LineEvent::Tick { scope: scope.checked()? },
             Self::Upgraded { line } => LineEvent::Upgraded { line },
             Self::Rejected { line, status, body: text } => LineEvent::Rejected { line, status, body: body(text) },
