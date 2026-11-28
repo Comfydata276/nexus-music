@@ -50,8 +50,10 @@ pub enum AppResult {
     Invalid,
     Stopped,
     Unreachable,
-    /// The verified hello has not offered this feature.
+    /// The verified hello does not offer this feature.
     NotAvailable,
+    /// This run has yet to verify the hello for the session's backend.
+    HelloPending,
 }
 
 #[derive(Clone, Copy)]
@@ -222,10 +224,15 @@ impl Client {
         if !now.scope.same_session(scope) || (endpoint.life_bound() && now.scope.life != scope.life) {
             return AppResult::Stopped;
         }
-        if endpoint.sharing() && !self.line_supported() {
-            return AppResult::NotAvailable;
-        }
         let Some(saved) = self.live.as_ref().and_then(|live| live.saved.as_ref()) else { return AppResult::Stopped };
+        if endpoint.sharing() {
+            if !now.verified {
+                return if self.seen(&saved.nexus).is_none() { AppResult::HelloPending } else { AppResult::Stopped };
+            }
+            if !self.line_supported() {
+                return AppResult::NotAvailable;
+            }
+        }
         let Ok(write) = endpoint.read(scope, saved.device, body.expose().as_bytes()) else { return AppResult::Invalid };
         let secret = self.session();
         let what = Purpose::App { request, endpoint, scope, write };

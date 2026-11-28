@@ -55,18 +55,16 @@ fn kept_for_sharing() -> Kept {
     kept
 }
 
-fn sharing_rig(hello_caps: Option<&[&str]>) -> (Rig, AppScope) {
+fn sharing_rig(hello_caps: &[&str]) -> (Rig, AppScope) {
     let mut rig = Rig::new(DeviceKind::Pc);
     let out = rig.start(kept_for_sharing());
     let scope = rig.client.app_session().unwrap().scope;
-    if let Some(caps) = hello_caps {
-        rig.reply(ask_to(&out, proto::HELLO).id, hello_from(scope.backend, caps));
-    }
+    rig.reply(ask_to(&out, proto::HELLO).id, hello_from(scope.backend, hello_caps));
     (rig, scope)
 }
 
 fn capable() -> (Rig, AppScope) {
-    sharing_rig(Some(&[proto::HAS_ACCOUNTS, proto::HAS_LIVE]))
+    sharing_rig(&[proto::HAS_ACCOUNTS, proto::HAS_LIVE])
 }
 
 #[test]
@@ -272,14 +270,36 @@ fn sharing_asks_lose_send_and_reply_authority_on_offline_sign_out_cancel_and_rep
 
 #[test]
 fn sharing_without_the_verified_hello_offer_is_locally_unavailable() {
-    for caps in [None, Some(&[proto::HAS_ACCOUNTS][..])] {
-        let (mut rig, scope) = sharing_rig(caps);
-        for sample in SAMPLES {
-            let out = sample.post(&mut rig, scope, 1);
-            assert!(asks(&out).is_empty());
-            assert_eq!(app_result(&out, 1), Some(AppResult::NotAvailable));
-        }
+    let (mut rig, scope) = sharing_rig(&[proto::HAS_ACCOUNTS]);
+    for sample in SAMPLES {
+        let out = sample.post(&mut rig, scope, 1);
+        assert!(asks(&out).is_empty());
+        assert_eq!(app_result(&out, 1), Some(AppResult::NotAvailable));
     }
+}
+
+#[test]
+fn sharing_reports_hello_pending_until_the_backend_is_verified() {
+    let mut rig = Rig::new(DeviceKind::Phone);
+    let opening = rig.start(kept_for_sharing());
+    let scope = rig.client.app_session().unwrap().scope;
+    for sample in SAMPLES {
+        let out = sample.post(&mut rig, scope, 1);
+        assert!(asks(&out).is_empty());
+        assert_eq!(app_result(&out, 1), Some(AppResult::HelloPending));
+    }
+
+    let sample = &SAMPLES[0];
+    let post = json!({"happened":{"given":{"now_ms":START_MS},"event":{
+        "app_post":{"request":2,"scope":scope,"path":sample.endpoint.path(),"body":sample.request}
+    }}});
+    let out: Value = serde_json::from_slice(&rig.client.call_json(&serde_json::to_vec(&post).unwrap())).unwrap();
+    assert_eq!(out["do"], json!([{"app_result":{"request":2,"result":"hello_pending"}}]));
+
+    let out = rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(scope.backend, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]));
+    assert!(asks(&out).iter().all(|ask| ask.app_request.is_none()));
+    assert!(rig.client.line_supported());
+    sample.ask(&mut rig, scope, 3);
 }
 
 #[test]
