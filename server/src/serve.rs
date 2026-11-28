@@ -513,8 +513,9 @@ async fn connection(
                 let released = Arc::new(Notify::new());
                 let service = {
                     let released = released.clone();
+                    let admit = shell.admit.clone();
                     hyper::service::service_fn(move |request| {
-                        let (live, hash, released) = (live.clone(), hash.clone(), released.clone());
+                        let (live, hash, released, admit) = (live.clone(), hash.clone(), released.clone(), admit.clone());
                         let opening = account::RequestHead { speaks: opening.speaks, restore: opening.restore };
                         async move {
                             let mut response = match hash {
@@ -524,6 +525,9 @@ async fn connection(
                                 )),
                             };
                             finish(&mut response);
+                            if matches!(shown, Shown::Caller(_)) || response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                                stamp_time(&mut response, admit.as_deref());
+                            }
                             Ok::<_, Infallible>(response)
                         }
                     })
@@ -537,14 +541,18 @@ async fn connection(
             let service = {
                 let shell = shell.clone();
                 let admin_path = head.target.starts_with(crate::admin::PAGE);
+                let sign_in = head.target == account::SIGN_IN;
                 hyper::service::service_fn(move |request| {
                     let shell = shell.clone();
                     async move {
-                        let mut response = answer(request, length, admitted, check, shell).await?;
+                        let mut response = answer(request, length, admitted, check, shell.clone()).await?;
                         if admin_path {
                             for (name, value) in crate::admin::PAGE_HEADERS {
                                 response.headers_mut().insert(name, HeaderValue::from_static(value));
                             }
+                        }
+                        if matches!(shown, Some(Shown::Caller(_))) || sign_in && response.status().is_success() {
+                            stamp_time(&mut response, shell.admit.as_deref());
                         }
                         Ok::<_, Infallible>(response)
                     }
@@ -561,7 +569,6 @@ async fn connection(
 
 fn http1() -> http1::Builder {
     let mut http = http1::Builder::new();
-    // Apps measure against HTTP Date on ordinary replies and the 101 that opens Ready.
     http.timer(TokioTimer::new())
         .keep_alive(false)
         .header_read_timeout(HEAD_DEADLINE)
@@ -628,6 +635,13 @@ fn finish(response: &mut Response<Body>) {
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.remove(SET_COOKIE);
+}
+
+/// Stamp just before handing the reply head to Hyper to write.
+fn stamp_time(response: &mut Response<Body>, admit: Option<&Admission>) {
+    if let Some(admit) = admit {
+        response.headers_mut().insert("x-nexus-time", HeaderValue::from(admit.now()));
+    }
 }
 
 pub(crate) fn refusal(status: StatusCode) -> Response<Body> {

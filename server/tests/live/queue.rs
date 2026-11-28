@@ -2,11 +2,10 @@
 
 use super::*;
 use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use nexus_core::nexus::{
     account::Receipt,
-    queue::{ClockSample, Outcome, ReadAnswer, ReadRequest, SaveAnswer, Sound, TimeRange, View},
+    queue::{Outcome, ReadAnswer, ReadRequest, SaveAnswer, Sound, TimeRange, View},
     write::Scope,
 };
 use nexus_music_server::store::crash;
@@ -384,29 +383,48 @@ async fn removing_the_authority_notifies_and_http_read_sees_the_committed_empty_
     assert_eq!((after.revision, after.authority, after.sound), (2, None, Sound::Unknown));
 }
 
+fn response_time(head: &HttpHead) -> Option<u64> {
+    let mut values = head.text.lines().filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("x-nexus-time"))
+        .map(|(_, value)| value.trim());
+    let value = values.next()?;
+    assert!(values.next().is_none());
+    let millis: u64 = value.parse().expect("unsigned decimal Unix milliseconds");
+    assert_eq!(value, millis.to_string());
+    Some(millis)
+}
+
 #[tokio::test]
-async fn bounds_strict_reading_stamps_and_http_date_on_the_reply_and_ready_opening() {
+async fn authenticated_replies_and_ready_opening_carry_the_server_clock_in_milliseconds() {
+    let (now, clock) = clock();
+    let rig = Rig::with_clock("queue-server-time", Some(2), &[2], false, clock).await;
+    now.store(NOW + 123, Ordering::SeqCst);
+    let mut socket = Wire::connect(rig.at, None).await;
+    let head = socket.request(&opening(&rig.devices[1].bearer)).await;
+    assert_eq!(head.status, 101);
+    assert_eq!(response_time(&head), Some(NOW + 123));
+    assert!(matches!(socket.frame().await, Some(ServerFrame::Ready(_))));
+
+    now.store(NOW + 789, Ordering::SeqCst);
+    let (head, _) = rig.post(READ, Some(&rig.devices[0].bearer), read_body().bytes()).await;
+    assert_eq!(head.status, 200);
+    assert_eq!(response_time(&head), Some(NOW + 789));
+
+    let body = account::encode(&ListDevices { head: request_head(), after: None }).unwrap();
+    let (head, _) = rig.post(account::LIST_DEVICES, Some(&rig.devices[0].bearer), body.bytes()).await;
+    assert_eq!(head.status, 200);
+    assert_eq!(response_time(&head), Some(NOW + 789));
+
+    let (head, _) = rig.post(READ, None, read_body().bytes()).await;
+    assert_eq!(head.status, 401);
+    assert_eq!(response_time(&head), None);
+}
+
+#[tokio::test]
+async fn bounds_strict_reading_and_stamps() {
     let rig = Rig::new("queue-wire", 2, &[2], false).await;
     let stamp_key = rig.accounts.desk.ask(|keeper| keeper.stamp_key()).await.unwrap();
-    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-    let measured = |head: &HttpHead, before, after| {
-        let (name, date) = head.text.lines().filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("date")).expect("Date header");
-        assert!(name.eq_ignore_ascii_case("date"));
-        let at = nexus_core::time::http_date(date).expect("HTTP-date in Unix seconds");
-        assert!((before..=after).contains(&at));
-        assert!(ClockSample::measured(before, at, after).is_some());
-    };
-    let before = now();
-    let mut wire = Wire::connect(rig.at, None).await;
-    let response = wire.request(&opening(&rig.devices[1].bearer)).await;
-    assert_eq!(response.status, 101);
-    assert!(matches!(wire.frame().await, Some(ServerFrame::Ready(_))));
-    measured(&response, before, now());
-
-    let before = now();
     let (head, bytes) = rig.post(READ, Some(&rig.devices[0].bearer), read_body().bytes()).await;
-    measured(&head, before, now());
     let Reply::Done { result, receipt } = account::read_reply::<ReadAnswer>(head.status, &bytes).unwrap()
         else { panic!("null clock can bootstrap a read") };
     assert_eq!(result.current.revision, 0);

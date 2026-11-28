@@ -191,6 +191,8 @@ In Nginx Proxy Manager: **Hosts, Proxy Hosts, Add Proxy Host**.
 4. **Save.** Then check that `https://nexus.example.org/nexus/api/hello` answers (the
    backend's id), and that the music server's own name does not.
 
+This proxy recipe passes the server's `x-nexus-time` response header through unchanged by default, including on the WebSocket upgrade.
+
 What the lines do: `127.0.0.11` is Docker's own name service, so the proxy and the backend
 must share a network Docker made (not the default bridge); `proxy_pass` has no path, so the
 backend sees the address exactly as the caller wrote it and can refuse it (anything not
