@@ -197,6 +197,18 @@ pub(crate) fn set_steering(scope: nexus_core::nexus::client::AppScope, steering:
     signin::line_preference(scope, live::Preference::Steering(steering));
 }
 
+pub(crate) fn link_has_peer(peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
+    signin::link_has_peer(peer, now_ms)
+}
+
+pub(crate) fn send_link(event: nexus_core::nexus::client::LineEvent) {
+    signin::line_event(event);
+}
+
+pub(crate) fn link_now_ms() -> u64 {
+    live::now_ms()
+}
+
 pub(crate) fn steering_test() -> Option<bool> {
     match test_var("NEXUS_TEST_LIVE_LINE").as_deref() {
         Some("1") => Some(true),

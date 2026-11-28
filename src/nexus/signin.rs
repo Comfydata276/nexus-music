@@ -206,14 +206,24 @@ pub(super) fn line_io_allowed() -> bool {
     !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) && !NOT_KEPT.load(Ordering::SeqCst)
 }
 
+pub(super) fn link_has_peer(peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
+    if !line_io_allowed() {
+        return false;
+    }
+    machine().client.line_has_peer(peer.line, peer.place, peer.device, now_ms)
+}
+
 pub(super) fn line_grant(permit: LinePermit) -> Option<LineSend> {
     let mut machine = machine();
     if !machine.started || !line_io_allowed() {
         return None;
     }
     let grant = machine.client.waits_for_line(permit, live::now_ms());
-    // W13 forwards these local delivery outcomes at this same boundary.
-    let _ = machine.client.take_line_deliveries();
+    for effect in machine.client.take_line_deliveries() {
+        if crate::link::enabled() {
+            crate::link::ingress(effect);
+        }
+    }
     grant
 }
 
@@ -606,7 +616,12 @@ pub fn install(ui: &ui::MainWindow) {
     machine().app = Some(app());
     let steering = super::steering_test();
     if steering.is_some() || super::shared_state_test() {
-        machine().line = Some(live::Driver::new(steering.unwrap_or(false)));
+        let steering = if crate::link::enabled() {
+            crate::controller::with(|ctl| ctl.settings.borrow().link_devices).unwrap_or_default()
+        } else {
+            steering.unwrap_or(false)
+        };
+        machine().line = Some(live::Driver::new(steering));
         if std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock).is_err() {
             machine().line = None;
         }

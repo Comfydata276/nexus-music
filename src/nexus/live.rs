@@ -145,33 +145,38 @@ impl Driver {
     /// behind a durable keep. Send routes only permits and never waits for the writer.
     fn effects(&mut self, update: &mut LineUpdate) -> Option<LineId> {
         let mut failed = None;
-        update.effects.retain(|effect| match effect {
-            LineEffect::Cancel { line } => {
-                if self.opening == Some(*line) {
-                    self.opening = None;
+        for effect in std::mem::take(&mut update.effects) {
+            match effect {
+                LineEffect::Cancel { line } => {
+                    if self.opening == Some(line) {
+                        self.opening = None;
+                    }
+                    if self.worker.as_ref().is_some_and(|(id, _)| *id == line) {
+                        self.worker = None;
+                        self.clock = None;
+                    }
+                    if crate::link::enabled() {
+                        crate::link::ingress(effect);
+                    }
                 }
-                if self.worker.as_ref().is_some_and(|(id, _)| id == line) {
-                    self.worker = None;
-                    self.clock = None;
+                LineEffect::Open { permit, .. } => {
+                    self.opening = Some(permit.line);
+                    update.effects.push(effect);
                 }
-                false
-            }
-            LineEffect::Open { permit, .. } => {
-                self.opening = Some(permit.line);
-                true
-            }
-            LineEffect::Send { permit } => {
-                if !self.worker.as_ref().is_some_and(|(id, worker)| *id == permit.line && worker.send(*permit)) {
-                    failed = Some(permit.line);
+                LineEffect::Send { permit } => {
+                    if !self.worker.as_ref().is_some_and(|(id, worker)| *id == permit.line && worker.send(permit)) {
+                        failed = Some(permit.line);
+                    }
                 }
-                false
+                LineEffect::Ready { .. } | LineEffect::Places { .. }
+                    | LineEffect::Dispatch { .. } | LineEffect::Delivery { .. } => {
+                    if crate::link::enabled() {
+                        crate::link::ingress(effect);
+                    }
+                }
+                LineEffect::Show { .. } | LineEffect::Fetch { .. } => update.effects.push(effect),
             }
-            // W13 marks Dispatch at ingress and forwards steering effects to
-            // the serialized player.
-            LineEffect::Ready { .. } | LineEffect::Places { .. }
-                | LineEffect::Dispatch { .. } | LineEffect::Delivery { .. } => false,
-            LineEffect::Show { .. } | LineEffect::Fetch { .. } => true,
-        });
+        }
         self.next_ms = update.next_ms;
         failed
     }

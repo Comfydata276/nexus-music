@@ -203,6 +203,7 @@ pub struct Settings {
     /// What this device is called in the person's list of devices at the Nexus server; empty
     /// for the computer's name.
     pub device_name: String,
+    pub link_devices: bool,
     /// Share the queue, pins and so on with the app on other devices.
     pub sync: bool,
     /// A made-up name for this device, so it can tell its own saved queue from others'.
@@ -292,6 +293,7 @@ impl Default for Settings {
             lidarr_signed_in: String::new(),
             lidarr_token_spent: false,
             device_name: String::new(),
+            link_devices: false,
             sync: true,
             device_id: String::new(),
             sync_playlist: String::new(),

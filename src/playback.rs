@@ -1153,6 +1153,10 @@ impl Controller {
     pub fn on_engine_event(self: &Rc<Self>, event: Event) {
         match event {
             Event::Started(token) => {
+                if token != 0 && self.link.caught.get() == token {
+                    self.link.caught.set(0);
+                    return;
+                }
                 let advanced = {
                     let mut pb = self.playback.borrow_mut();
                     pb.failures = 0;
@@ -1479,6 +1483,7 @@ impl Controller {
     /// next track and follows the lyrics.
     pub fn tick(self: &Rc<Self>) {
         self.check_sleep();
+        self.link_tick();
         self.tick_downloads();
         // Every few seconds while there's a queue, see that the next songs are on hand.
         let keep_ticks = self.keep_ticks.get() + 1;
@@ -2221,6 +2226,54 @@ impl Controller {
         self.queue_quiet.set(true);
         self.track_changed();
         self.queue_quiet.set(false);
+    }
+
+    pub(crate) fn link_facts(&self) -> nexus_core::link::device::LiveFacts {
+        let pb = self.playback.borrow();
+        let queue_number = self.queue_number.get();
+        let sounding = pb.playing && pb.stuck_ticks < 6 && self.engine.sounding().is_some_and(|(token, _)|
+            token != 0 && (token == pb.current_token || token == pb.next_token));
+        nexus_core::link::device::LiveFacts {
+            queue_number,
+            playing: pb.playing,
+            sounding_queue: sounding.then_some(queue_number),
+            can_set_volume: true,
+            accepts_control: self.client().is_some(),
+        }
+    }
+
+    pub(crate) fn link_catch_up(self: &Rc<Self>) -> bool {
+        let Some((token, position)) = self.engine.sounding() else { return false };
+        let advanced = token != 0 && self.playback.borrow().next_token == token;
+        if advanced {
+            let _choice = self.begin_player_action(Who::Nobody, true);
+            self.on_engine_event(Event::Started(token));
+            self.link.caught.set(token);
+        }
+        let mut pb = self.playback.borrow_mut();
+        if pb.playing && pb.current_token == token {
+            pb.position = nexus_core::queue::place_in_song(position, pb.current().map_or(0, |song| song.duration));
+        }
+        advanced
+    }
+
+    pub(crate) fn link_shuffle(self: &Rc<Self>, on: bool) {
+        self.apply_shuffle(on, Durable::InPassing, false);
+    }
+
+    pub(crate) fn link_repeat(self: &Rc<Self>, mode: u8) {
+        self.repeat_saving(mode, Durable::InPassing);
+    }
+
+    pub(crate) fn link_adopt(
+        self: &Rc<Self>, songs: Vec<Song>, start: usize, queued: usize, position: f64, context: &str,
+    ) {
+        if songs.is_empty() || self.client().is_none() {
+            return;
+        }
+        let _choice = self.way_in(Who::Here, What::Playing);
+        self.replace_queue_at(songs, start, position, queued, context);
+        self.set_playing_here(true);
     }
 
     pub(crate) fn shared_sounding(&self) -> bool {

@@ -299,6 +299,7 @@ pub struct Controller {
     /// The choices under way in the player: who chose what is being done to it now, from
     /// which both that order and whose the queue is are worked out (see `ways`).
     pub ways: crate::ways::Choices,
+    pub(crate) link: crate::link::Link,
     pub downloads: RefCell<crate::downloads::Downloads>,
     pub covers: Covers,
     pub engine: Engine,
@@ -545,6 +546,7 @@ impl Controller {
             undo: RefCell::default(),
             quick_pool: Pool::new("quick", 1, true),
             ways: Default::default(),
+            link: crate::link::Link::new(),
             download_pool: Pool::new("download", 2, false),
             // Nobody is signed in yet: whose downloads to show is known in `enter`.
             downloads: RefCell::new(crate::downloads::Downloads::load(
