@@ -16,7 +16,7 @@ nexus-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The runtime the listener, its deadlines and each request's own task run on.
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"] }
 # The HTTP/1 connection itself, served one connection at a time with its bounds set by hand:
 # the deadline for a request's head, the size of a head, the number of its headers.
 hyper = { version = "1", default-features = false, features = ["server", "client", "http1"] }
@@ -26,7 +26,9 @@ httparse = "1"
 # hyper's link to tokio: its sockets and its timer.
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 # Routing a request, once it has passed the bounds, to what answers it.
-axum = { version = "0.8", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["ws"] }
+# Validate the client's 16-byte WebSocket key before passing the head to hyper.
+base64 = "0.22"
 # Calling the router as a service (axum depends on it already, with this same feature).
 tower = { version = "0.5", default-features = false, features = ["util"] }
 # Reading a body no larger than its bound (axum depends on it already).

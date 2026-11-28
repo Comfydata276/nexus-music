@@ -1,5 +1,6 @@
 //! The listener, and everything a request meets before it is answered (design 6.2, 13.5;
-//! slice S1). Each connection carries **one request**, and then it is closed. In order:
+//! slice S1). Each connection carries **one request**. A successful live opening hands
+//! its upgraded stream to a separately bounded line. For every request, in order:
 //!
 //! 1. **Who opened the connection.** Anyone but the proxy (`NEXUS_PROXY`) is closed as soon as
 //!    it is accepted, without a byte read or written; except that this machine's own loopback
@@ -63,10 +64,13 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use nexus_core::nexus::account;
+use nexus_core::nexus::kept::Fingerprint;
+use nexus_core::nexus::line;
 use nexus_core::nexus::proto::{self, Hello};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Sleep;
 use tower::ServiceExt;
 
@@ -74,6 +78,7 @@ use crate::accounts::admit::{Admission, Shown};
 use crate::accounts::desk::{ADMITTED, Admitted};
 use crate::bounds::*;
 use crate::head::{self, Callers, NoHead, Route, Verdict};
+use crate::live::{Config as LiveConfig, socket::Live};
 use crate::proxy::Proxy;
 
 /// Who opened a connection.
@@ -154,6 +159,7 @@ pub struct Shell {
     /// Who may take a reserved slot (the backend's own; none in a shell without accounts).
     admit: Option<Arc<Admission>>,
     requests: Option<Arc<crate::requests::Requests>>,
+    live: Option<Arc<Live>>,
     request_answers: Semaphore,
     open: AtomicUsize,
     serving: AtomicUsize,
@@ -177,6 +183,20 @@ impl Shell {
     /// session does (S8), at [`head::ROUTES`]. The page's calls with no session are taken
     /// only from `public_origin` (`NEXUS_PUBLIC_ORIGIN`). The validated data budget caps event intake.
     pub fn backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64) -> Arc<Self> {
+        Self::make_backend(proxy, hello, accounts, public_origin, data_budget, None)
+    }
+
+    pub fn backend_with_live(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, live: LiveConfig) -> Arc<Self> {
+        Self::make_backend(proxy, hello, accounts, public_origin, data_budget, Some(live))
+    }
+
+    fn make_backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, live: Option<LiveConfig>) -> Arc<Self> {
+        let mut routes = head::ROUTES.to_vec();
+        let live = live.map(|config| {
+            assert!(accounts.admission.live_registry.set(config.registry.clone()).is_ok(), "one live registry per backend");
+            routes.push(head::LIVE_ROUTE);
+            Arc::new(Live { accounts: accounts.clone(), config })
+        });
         let public_origin = public_origin.map(Arc::<str>::from);
         let router = crate::accounts::routes::router(base_router(hello, accounts.desk.diagnostics.clone()), accounts.clone(), public_origin.clone());
         let admit = accounts.admission.clone();
@@ -184,8 +204,8 @@ impl Shell {
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
         let router = crate::events::router(router, accounts, public_origin, data_budget);
         let router = requests.router(router);
-        let shell = Self::with_proxy(proxy, router, head::ROUTES.to_vec());
-        Arc::new(Shell { admit: Some(admit), requests: Some(requests), ..Arc::into_inner(shell).expect("made just now") })
+        let shell = Self::with_proxy(proxy, router, routes);
+        Arc::new(Shell { admit: Some(admit), requests: Some(requests), live, ..Arc::into_inner(shell).expect("made just now") })
     }
 
     /// With other routes (the tests add some): `routes` names each path `router` answers, and
@@ -196,7 +216,7 @@ impl Shell {
 
     /// As [`Shell::with_routes`], with the proxy at an address or by a name ([`Proxy`]).
     pub fn with_proxy(proxy: impl Into<Proxy>, router: Router, routes: Vec<Route>) -> Arc<Self> {
-        Arc::new(Shell { proxy: proxy.into(), router, routes, admit: None, requests: None, request_answers: Semaphore::new(8), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
+        Arc::new(Shell { proxy: proxy.into(), router, routes, admit: None, requests: None, live: None, request_answers: Semaphore::new(8), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
     }
 
     #[cfg(test)]
@@ -204,7 +224,7 @@ impl Shell {
         self.request_answers.available_permits()
     }
 
-    /// How many connections are open now, turned-away ones included.
+    /// How many HTTP connections are open now, turned-away ones included.
     pub fn open(&self) -> usize {
         self.open.load(Ordering::SeqCst)
     }
@@ -371,7 +391,6 @@ pub async fn serve(listener: TcpListener, shell: Arc<Shell>, log: bool) {
         }
         let (shell, slots) = (shell.clone(), slots.clone());
         tokio::spawn(async move {
-            let _room = roomed;
             let peer = match known {
                 Some(peer) => peer,
                 None => peer_is(from.ip(), shell.proxy.is(from.ip()).await),
@@ -381,8 +400,8 @@ pub async fn serve(listener: TcpListener, shell: Arc<Shell>, log: bool) {
                 return;
             }
             let _ = stream.set_nodelay(true);
-            let _open = Open::new(&shell);
-            connection(Guarded::new(stream, shell.clone()), peer, deadline, shell, slots).await;
+            let open = Open::new(&shell);
+            connection(Guarded::new(stream, shell.clone()), peer, deadline, shell, slots, (roomed, open)).await;
         });
     }
 }
@@ -401,7 +420,14 @@ impl Slots {
 }
 
 /// One connection: its head read and judged, then refused or served.
-async fn connection(mut stream: Guarded, peer: Peer, deadline: tokio::time::Instant, shell: Arc<Shell>, slots: Slots) {
+async fn connection(
+    mut stream: Guarded,
+    peer: Peer,
+    deadline: tokio::time::Instant,
+    shell: Arc<Shell>,
+    slots: Slots,
+    room: (OwnedSemaphorePermit, Open),
+) {
     let refused = |kind| {
         shell.count(kind);
         peer == Peer::Proxy
@@ -428,6 +454,16 @@ async fn connection(mut stream: Guarded, peer: Peer, deadline: tokio::time::Inst
             answer_bare(stream, status, head.target.starts_with(crate::admin::PAGE)).await;
         }
         Verdict::Serve(length) => {
+            let opening = if let Some(live) = &shell.live && head.target == line::LIVE {
+                let Some(opening) = head::live_head(&head) else {
+                    shell.count(Refusal::BadHead);
+                    answer_bare(stream, StatusCode::BAD_REQUEST, false).await;
+                    return;
+                };
+                Some((live.clone(), opening))
+            } else {
+                None
+            };
             // C1: who it is, before a work slot. A sign-in's body is read first, by the head's
             // deadline (the proxy sends it with the head), as only it can say whether this is
             // a known device or a live code.
@@ -452,14 +488,49 @@ async fn connection(mut stream: Guarded, peer: Peer, deadline: tokio::time::Inst
             };
             // Whose session the route takes, for the check before its body ([`answer`]).
             let check = shown.and_then(|shown| shell.routes.iter().find(|route| route.path == head.target).map(|route| (route.callers, shown)));
-            let Some(_slot) = slots.take(admitted) else {
+            let Some(slot) = slots.take(admitted) else {
                 // The proxy is told so, by the gate's one answer; no one else is told anything.
                 if refused(Refusal::Full) {
                     answer_bare(stream, GATE, false).await;
                 }
                 return;
             };
-            let _serving = Holding::new(&shell);
+            let serving = Holding::new(&shell);
+            if let Some((live, opening)) = opening {
+                let hash = {
+                    let mut authorization = head.all("authorization");
+                    match (authorization.next(), authorization.next()) {
+                        (Some(value), None) => std::str::from_utf8(value).ok()
+                            .and_then(account::Session::from_authorization)
+                            .map(|bearer| Fingerprint::of(bearer.expose_bytes())),
+                        _ => None,
+                    }
+                };
+                let shown = check.map_or(Shown::NoOne, |(_, shown)| shown);
+                let released = Arc::new(Notify::new());
+                let service = {
+                    let released = released.clone();
+                    hyper::service::service_fn(move |request| {
+                        let (live, hash, released) = (live.clone(), hash.clone(), released.clone());
+                        let opening = account::RequestHead { speaks: opening.speaks, restore: opening.restore };
+                        async move {
+                            let mut response = match hash {
+                                Some(hash) => ADMITTED.scope(admitted, live.upgrade(request, opening, hash, shown, released)).await,
+                                None => session_response(crate::accounts::session::refused(
+                                    account::Refusal::NotSignedIn(account::NotSignedIn::SessionEnded),
+                                )),
+                            };
+                            finish(&mut response);
+                            Ok::<_, Infallible>(response)
+                        }
+                    })
+                };
+                let replay = Replay { ahead: head.read, at: 0, stream };
+                let _ = http1().serve_connection(TokioIo::new(replay), service).with_upgrades().await;
+                drop((serving, slot, room));
+                released.notify_one();
+                return;
+            }
             let service = {
                 let shell = shell.clone();
                 let admin_path = head.target.starts_with(crate::admin::PAGE);
@@ -476,20 +547,24 @@ async fn connection(mut stream: Guarded, peer: Peer, deadline: tokio::time::Inst
                     }
                 })
             };
-            let mut http = http1::Builder::new();
-            http.timer(TokioTimer::new())
-                .keep_alive(false)
-                .header_read_timeout(HEAD_DEADLINE)
-                .max_buf_size(HEAD_MAX_BYTES)
-                .max_header_size(HEAD_MAX_BYTES)
-                .max_headers(HEAD_MAX_HEADERS);
             // hyper reads the same head again, from what was read already: a head that passed
             // every check above, so that hyper has nothing of its own to answer. However the
             // connection ends, nothing of it is written out.
             let replay = Replay { ahead: head.read, at: 0, stream };
-            let _ = http.serve_connection(TokioIo::new(replay), service).await;
+            let _ = http1().serve_connection(TokioIo::new(replay), service).await;
         }
     }
+}
+
+fn http1() -> http1::Builder {
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .keep_alive(false)
+        .header_read_timeout(HEAD_DEADLINE)
+        .max_buf_size(HEAD_MAX_BYTES)
+        .max_header_size(HEAD_MAX_BYTES)
+        .max_headers(HEAD_MAX_HEADERS);
+    http
 }
 
 /// Writes a bare answer, and then discards whatever more comes, for a moment and up to a
@@ -551,9 +626,17 @@ fn finish(response: &mut Response<Body>) {
     headers.remove(SET_COOKIE);
 }
 
-fn refusal(status: StatusCode) -> Response<Body> {
+pub(crate) fn refusal(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
+    finish(&mut response);
+    response
+}
+
+pub(crate) fn session_response(answer: crate::accounts::session::Answer) -> Response<Body> {
+    let mut response = Response::new(Body::from(answer.body.bytes().to_vec()));
+    *response.status_mut() = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     finish(&mut response);
     response
 }
@@ -591,13 +674,7 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
                 parts.extensions.insert(caller);
             }
             Ok(None) => {}
-            Err(refused) => {
-                let mut response = Response::new(Body::from(refused.body.bytes().to_vec()));
-                *response.status_mut() = StatusCode::from_u16(refused.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-                response.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                finish(&mut response);
-                return Ok(response);
-            }
+            Err(refused) => return Ok(session_response(refused)),
         }
     }
     let bytes = match tokio::time::timeout(BODY_DEADLINE, take_body(body, length)).await {
