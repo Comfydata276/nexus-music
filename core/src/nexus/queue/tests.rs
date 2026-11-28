@@ -300,8 +300,8 @@ fn property_duplicate_replay_and_passive_restore_never_take_the_say() {
                 if connected { world.open(device); }
                 let mut ways = Ways::default();
                 let mut claim = QueueClaim::default();
-                claim.chose(ways.touch(Who::Here, What::Playing), START + 1);
-                let captured = claim.capture(queue("grove", 12), 0, START + 1, connected,
+                claim.chose(ways.touch(Who::Here, What::Playing), START + 1, 0);
+                let captured = claim.capture(queue("grove", 12), START + 1, connected,
                     connected.then(|| place(device))).unwrap().unwrap();
                 let request = request(device, 2, captured);
                 let answer = world.submit(&request, 1, clock(0, 0, 0));
@@ -332,8 +332,8 @@ fn property_duplicate_replay_and_passive_restore_never_take_the_say() {
                 // The file still restores protection of the person's own queue.
                 // It cannot restore the runtime claim, even when it restores sound.
                 let mut restored = QueueClaim::default();
-                restored.chose(ways.touch(Who::Nobody, What::Playing), START + 2 + later);
-                assert_eq!(restored.capture(queue("grove", 12), world.revision, START + 2 + later,
+                restored.chose(ways.touch(Who::Nobody, What::Playing), START + 2 + later, 0);
+                assert_eq!(restored.capture(queue("grove", 12), START + 2 + later,
                     connected, connected.then(|| place(device))), Ok(None));
             }
         }
@@ -345,17 +345,17 @@ fn a_new_opportunity_captures_current_position_with_a_fresh_number() {
     let mut stream = Stream::new(scope(A));
     let mut ways = Ways::default();
     let mut claim = QueueClaim::default();
-    claim.chose(ways.touch(Who::Here, What::Playing), START);
-    let first = claim.capture(queue("ash", 5), 0, START + 1, false, None).unwrap().unwrap();
+    claim.chose(ways.touch(Who::Here, What::Playing), START, 0);
+    let first = claim.capture(queue("ash", 5), START + 1, false, None).unwrap().unwrap();
     let first = stream.reserve(first).unwrap();
     let first_id = first.identity().unwrap();
-    let second = claim.capture(queue("ash", 13_000), 1, START + 5, false, None).unwrap().unwrap();
+    let second = claim.capture(queue("ash", 13_000), START + 5, false, None).unwrap().unwrap();
     assert_eq!(stream.reserve(second.clone()), Err(write::IssueError::Occupied));
     assert!(stream.retire(first_id));
     let second = stream.reserve(second).unwrap();
     assert_eq!((second.number.get(), second.payload.captured_at(), second.payload.queue().position_ms()), (2, START + 5, 13_000));
     claim.clear();
-    assert_eq!(claim.capture(queue("ash", 13_000), 1, START + 5, false, None), Ok(None));
+    assert_eq!(claim.capture(queue("ash", 13_000), START + 5, false, None), Ok(None));
 }
 
 #[test]
@@ -486,8 +486,8 @@ fn an_explicit_clock_refusal_keeps_its_answer_after_a_fresh_sample() {
     let mut stream = Stream::new(scope(A));
     let mut claim = QueueClaim::default();
     let mut ways = Ways::default();
-    claim.chose(ways.touch(Who::Here, What::Playing), START);
-    let capture = claim.capture(queue("ash", 5), 0, START + 1, false, None).unwrap().unwrap();
+    claim.chose(ways.touch(Who::Here, What::Playing), START, 0);
+    let capture = claim.capture(queue("ash", 5), START + 1, false, None).unwrap().unwrap();
     let pending = stream.reserve(capture).unwrap();
     let mut request = request(A, pending.number.get(), pending.payload);
     let turn = || SaveTurn {
@@ -504,7 +504,7 @@ fn an_explicit_clock_refusal_keeps_its_answer_after_a_fresh_sample() {
     assert_eq!(save(&request, scope(A), 3, Some(&receipt), turn()).unwrap(),
         SaveDecision::Previous(&receipt.outcome));
     assert!(receipt.outcome.finish_reservation(&mut stream));
-    let capture = claim.capture(queue("ash", 9), 0, START + 2, false, None).unwrap().unwrap();
+    let capture = claim.capture(queue("ash", 9), START + 2, false, None).unwrap().unwrap();
     let fresh = stream.reserve(capture).unwrap();
     assert_eq!(fresh.number.get(), 2);
     assert_eq!(fresh.payload.queue().position_ms(), 9);
@@ -556,8 +556,8 @@ fn a_matching_number_refusal_repairs_the_shared_stream_before_recapture() {
     let mut stream = Stream::new(scope(A));
     let mut claim = QueueClaim::default();
     let mut ways = Ways::default();
-    claim.chose(ways.touch(Who::Here, What::Playing), START);
-    let capture = claim.capture(queue("ash", 5), 0, START + 1, false, None).unwrap().unwrap();
+    claim.chose(ways.touch(Who::Here, What::Playing), START, 0);
+    let capture = claim.capture(queue("ash", 5), START + 1, false, None).unwrap().unwrap();
     let waiting = stream.reserve(capture).unwrap();
     let request = request(A, waiting.number.get(), waiting.payload);
     let turn = SaveTurn {
@@ -574,7 +574,7 @@ fn a_matching_number_refusal_repairs_the_shared_stream_before_recapture() {
 
     assert!(answer.finish_reservation(&mut stream));
     assert_eq!(stream.high(), 7);
-    let fresh = claim.capture(queue("ash", 15), 0, START + 2, false, None).unwrap().unwrap();
+    let fresh = claim.capture(queue("ash", 15), START + 2, false, None).unwrap().unwrap();
     let fresh = stream.reserve(fresh).unwrap();
     assert_eq!((fresh.number.get(), fresh.payload.queue().position_ms()), (8, 15));
     assert!(!answer.finish_reservation(&mut stream));
@@ -597,4 +597,35 @@ fn link_off_devices_share_using_the_clock_in_the_http_request() {
         sounding: false, queue: None, dismissed_through: 0 };
     assert!(matches!(sharing_look(&view, &here, Some(ClockReading { sample: clock, age_seconds: 3 }),
         START + 102), SharingLook::TakeUp(_)));
+}
+
+#[test]
+fn a_late_offline_choice_keeps_the_revision_seen_at_the_press() {
+    let mut world = World { revision: 3, ..World::default() };
+    let sample = clock(0, 0, 0);
+    world.submit(&save_for(A, 1, 3, 80, 80, false), 80, sample);
+    assert_eq!(world.revision, 4);
+    let mut phone = QueueClaim::default();
+    let mut ways = Ways::default();
+    phone.chose(ways.touch(Who::Here, What::Playing), START + 100, world.revision);
+    let held = phone.capture(queue("birch", 0), START + 100, false, None).unwrap().unwrap();
+    world.submit(&save_for(A, 2, 4, 200, 200, false), 200, sample);
+    let view = world.view(400);
+    assert_eq!(view.revision, 5);
+    let here = SharingHere { device: scope(B).device, ownership: Ownership::Own { claimed_at: START + 100 },
+        sounding: false, queue: None, dismissed_through: 0 };
+    assert!(matches!(sharing_look(&view, &here, sample, START + 400), SharingLook::Continue(_)));
+    let refusal = world.submit(&request(B, 1, held), 400, sample);
+    assert_eq!(refusal.outcome, Outcome::Refused(Refused::Late));
+    let fresh = phone.capture(queue("birch", 0), START + 400, false, None).unwrap().unwrap();
+    assert_eq!(fresh.observed_revision(), 4);
+    let answer = world.submit(&request(B, 2, fresh), 400, sample);
+    assert_eq!(winning(&answer).device, scope(A).device);
+    assert_eq!(world.view(400).authority.unwrap().queue.ids().last().unwrap(), "ash");
+
+    // An explicit Continue is a new press against the offered revision.
+    phone.chose(ways.touch(Who::Here, What::Playing), START + 401, view.revision);
+    let continued = phone.capture(queue("ash", 500), START + 401, false, None).unwrap().unwrap();
+    assert_eq!(continued.observed_revision(), 5);
+    assert_eq!(winning(&world.submit(&request(B, 3, continued), 401, sample)).device, scope(B).device);
 }

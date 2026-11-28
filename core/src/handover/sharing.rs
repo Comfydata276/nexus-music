@@ -41,14 +41,21 @@ pub fn saved_window(
 /// startup, account change, passive replacement and handing on. The local
 /// queue can still be owned and protected from automatic take-up.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct QueueClaim(Option<i64>);
+pub struct QueueClaim(Option<Choice>);
+
+#[derive(Clone, Copy, Debug)]
+struct Choice {
+    claimed_at: i64,
+    observed_revision: u64,
+}
 
 impl QueueClaim {
     /// Feed the result of the one Ways statement for this choice. Automatic
-    /// playback progress can update a capture under an existing claim.
-    pub fn chose(&mut self, owed: Owed, at: i64) {
+    /// playback progress can update a capture under an existing claim. Use the
+    /// authority revision seen at the press, or the offered revision for Continue.
+    pub fn chose(&mut self, owed: Owed, at: i64, observed_revision: u64) {
         if owed.claim {
-            self.0 = (at > 0).then_some(at);
+            self.0 = (at > 0).then_some(Choice { claimed_at: at, observed_revision });
         }
     }
 
@@ -59,10 +66,10 @@ impl QueueClaim {
     /// Take a fresh player snapshot for each opportunity. The caller fences
     /// its account and player generation at send and uses the shared Stream.
     pub fn capture(
-        self, queue: Queue, observed_revision: u64, captured_at: i64, sounding: bool, place: Option<PlaceId>,
+        self, queue: Queue, captured_at: i64, sounding: bool, place: Option<PlaceId>,
     ) -> Result<Option<Capture>, BadMessage> {
-        self.0.map(|claimed_at| {
-            Capture::new(queue, observed_revision, claimed_at, captured_at, sounding, place)
+        self.0.map(|choice| {
+            Capture::new(queue, choice.observed_revision, choice.claimed_at, captured_at, sounding, place)
         }).transpose()
     }
 }
