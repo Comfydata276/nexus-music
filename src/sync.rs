@@ -9,6 +9,10 @@
 //!   live as text in the comment of one playlist the app keeps for the purpose and doesn't
 //!   list. Each item carries the time it last changed, and the newer one wins.
 
+// Kept beside the released driver until record and queue can switch together.
+#[allow(dead_code)]
+mod profile;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;

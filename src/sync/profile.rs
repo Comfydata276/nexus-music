@@ -1,0 +1,292 @@
+//! The checkpoint for one adopted Nexus profile. A reservation and its edit
+//! survive together. The caller publishes a draft only after keeping it.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::{self, BufReader};
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+
+use nexus_core::nexus::{
+    account::DeviceId,
+    record::{self, Edit, Outbox, Replica, Version},
+    wire,
+    write::{Numbered, Operation, Scope, Stream},
+};
+use nexus_core::{notes, step};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+pub(super) fn path(settings: &Path, scope: Scope) -> PathBuf {
+    let person = crate::config::person_folder(&scope.backend.to_hex(), scope.account.get());
+    settings.with_file_name(format!("sharing-{person}.json"))
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Import {
+    planned: bool,
+    left: usize,
+    refused: bool,
+    // Kept alongside the applied outcomes, including when the last answer
+    // completes the import. A crash before the replace replays that number.
+    receipts: Vec<Box<RawValue>>,
+}
+
+impl Import {
+    pub(super) fn complete(&self) -> bool {
+        self.planned && self.left == 0 && !self.refused
+    }
+}
+
+pub(super) struct Profile {
+    pub(super) stream: Stream,
+    pub(super) outbox: Outbox,
+    pub(super) replica: Replica,
+    pub(super) choices: step::Choices,
+    pub(super) added: notes::Kept,
+    pub(super) enabled: bool,
+    released_tag: Option<String>,
+    pub(super) import: Import,
+    pub(super) holds: Vec<Held>,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct Held {
+    edit: Edit,
+    reason: record::Refused,
+}
+
+impl Clone for Profile {
+    fn clone(&self) -> Self {
+        let mut replica = Replica::new(self.replica.scope());
+        replica.revision = self.replica.revision;
+        replica.observed = self.replica.observed;
+        replica.items = self.replica.items.clone();
+        Self {
+            stream: self.stream,
+            outbox: self.outbox.clone(),
+            replica,
+            choices: self.choices.clone(),
+            added: self.added.clone(),
+            enabled: self.enabled,
+            released_tag: self.released_tag.clone(),
+            import: self.import.clone(),
+            holds: self.holds.clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Saved<'a> {
+    stream: Stream,
+    pending: &'a VecDeque<Edit>,
+    confirmed: Vec<&'a Version>,
+    revision: Option<u64>,
+    observed: u64,
+    choices: &'a step::Choices,
+    added: &'a notes::Kept,
+    enabled: bool,
+    released_tag: Option<&'a str>,
+    import: &'a Import,
+    complete: bool,
+    holds: &'a [Held],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Read {
+    stream: Box<RawValue>,
+    pending: VecDeque<Box<RawValue>>,
+    confirmed: Vec<DiskVersion>,
+    revision: Option<u64>,
+    observed: u64,
+    choices: step::Choices,
+    added: notes::Kept,
+    enabled: bool,
+    released_tag: Option<String>,
+    import: Import,
+    complete: bool,
+    holds: Vec<DiskHeld>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiskVersion {
+    edit: Box<RawValue>,
+    device: u64,
+    restore: u64,
+    number: NonZeroU64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiskHeld {
+    edit: Box<RawValue>,
+    reason: record::Refused,
+}
+
+fn invalid(data: impl std::fmt::Debug) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, format!("Invalid shared profile: {data:?}"))
+}
+
+impl Profile {
+    fn new(scope: Scope, choices: step::Choices, added: notes::Kept, enabled: bool) -> Self {
+        Self {
+            stream: Stream::new(scope),
+            outbox: Outbox::new(scope),
+            replica: Replica::new(scope),
+            choices,
+            added,
+            enabled,
+            released_tag: None,
+            import: Import::default(),
+            holds: Vec::new(),
+        }
+    }
+
+    /// R1's kept decision proves ownership of the released files. The tag is
+    /// from the settings before handing the player the current music login.
+    pub(super) fn adopt(
+        scope: Scope,
+        folder: &str,
+        decision: Option<&crate::config::Legacy>,
+        released: &crate::config::Settings,
+        added: notes::Kept,
+    ) -> Self {
+        let who = crate::config::Legacy::who(&scope.backend.to_hex(), scope.account.get());
+        let tag = released.account();
+        let inherited = decision.is_some_and(|legacy| {
+            legacy.carried_to.as_deref() == Some(who.as_str()) && legacy.stem() == folder
+                && legacy.server == released.server && legacy.username == released.username
+        });
+        if !inherited {
+            return Self::new(scope, step::Choices::default(), notes::Kept::default(), released.sync);
+        }
+        let mut choices = released.choices.clone();
+        choices.waiting.retain(|edit| edit.account == tag);
+        let mut profile = Self::new(scope, choices, added, released.sync);
+        profile.released_tag = Some(tag);
+        profile
+    }
+
+    pub(super) fn read(path: &Path) -> io::Result<Self> {
+        let disk: Read = serde_json::from_reader(BufReader::new(File::open(path)?))?;
+        let stream: Stream = wire::read(disk.stream.get().as_bytes()).map_err(invalid)?;
+        let scope = stream.scope();
+        let pending = disk.pending.into_iter().map(|edit| wire::read(edit.get().as_bytes()))
+            .collect::<Result<VecDeque<_>, _>>().map_err(invalid)?;
+        let outbox = Outbox::restore(scope, pending);
+        if let Some(id) = stream.unresolved().filter(|id| id.operation == Operation::Record) {
+            let mut checked = stream;
+            let same = outbox.prepare(&mut checked).ok().flatten()
+                .and_then(|write| write.identity().ok()) == Some(id);
+            if !same {
+                return Err(invalid("the reservation does not name the pending edit"));
+            }
+        }
+        let mut items = BTreeMap::new();
+        for found in disk.confirmed {
+            let edit: Edit = wire::read(found.edit.get().as_bytes()).map_err(invalid)?;
+            let key = edit.item().key();
+            let device = DeviceId::new(found.device).ok_or_else(|| invalid("zero device"))?;
+            if found.restore > scope.restore
+                || items.insert(key, Version { edit, device, restore: found.restore, number: found.number }).is_some()
+            {
+                return Err(invalid("a confirmed row has an inconsistent identity"));
+            }
+        }
+        if items.len() > record::MAX_ITEMS || disk.import.left > outbox.pending().len()
+            || disk.complete != disk.import.complete()
+        {
+            return Err(invalid("record or import count"));
+        }
+        let mut replica = Replica::new(scope);
+        replica.revision = disk.revision;
+        replica.observed = disk.observed;
+        replica.items = items;
+        let holds = disk.holds.into_iter().map(|held| {
+            let edit = wire::read(held.edit.get().as_bytes()).map_err(invalid)?;
+            Ok(Held { edit, reason: held.reason })
+        }).collect::<io::Result<Vec<_>>>()?;
+        Ok(Self { stream, outbox, replica, choices: disk.choices, added: disk.added,
+            enabled: disk.enabled, released_tag: disk.released_tag, import: disk.import, holds })
+    }
+
+    pub(super) fn keep(&self, path: &Path) -> io::Result<()> {
+        let data = Saved {
+            stream: self.stream,
+            pending: self.outbox.pending(),
+            confirmed: self.replica.items.values().collect(),
+            revision: self.replica.revision,
+            observed: self.replica.observed,
+            choices: &self.choices,
+            added: &self.added,
+            enabled: self.enabled,
+            released_tag: self.released_tag.as_deref(),
+            import: &self.import,
+            complete: self.import.complete(),
+            holds: &self.holds,
+        };
+        crate::config::write_surely(path, &serde_json::to_vec(&data)?)
+    }
+
+    /// An already adopted profile can follow its own backend into a newer restore.
+    pub(super) fn carry(&mut self, scope: Scope) -> Result<(), wire::BadMessage> {
+        if scope != self.stream.scope() {
+            self.outbox.carry(scope)?;
+            self.replica.reset(scope);
+            self.stream = Stream::new(scope);
+        }
+        Ok(())
+    }
+
+    /// Plan the import once, separately from completion. The local sources are
+    /// supplied only after adoption. Record their actual dates and pending edits.
+    pub(super) fn plan(&mut self, now: i64) -> Result<bool, record::SeedError> {
+        if self.import.planned || !self.enabled {
+            return Ok(false);
+        }
+        let owner = self.stream.scope().into();
+        let added = self.added.shared(None);
+        let source = record::LocalSeed {
+            agreed_owner: Some(owner),
+            added_owner: Some(owner),
+            choices: &self.choices,
+            added: &added,
+            legacy_account: self.released_tag.as_deref().map(|tag| record::AdoptedLogin { owner, tag }),
+            now,
+        };
+        let Some(_) = self.outbox.bootstrap(None, self.enabled, Some(source))? else {
+            return Ok(false);
+        };
+        self.import.planned = true;
+        self.import.left = self.outbox.pending().len();
+        Ok(true)
+    }
+
+    pub(super) fn reserve_record(&mut self) -> Result<Option<Numbered<Edit>>, nexus_core::nexus::write::IssueError> {
+        self.outbox.prepare(&mut self.stream)
+    }
+
+    /// Run on a draft with the checked HTTP envelope. Keep the draft before the
+    /// driver refreshes or prepares the next write.
+    pub(super) fn finish_record(
+        &mut self, answer: record::WriteAnswer, receipt: Box<RawValue>,
+    ) -> Result<record::Disposition, wire::BadMessage> {
+        use record::Disposition::{Confirmed, Hold};
+        let result = self.outbox.finish(&mut self.stream, &mut self.replica, answer)?;
+        if self.import.left != 0 && matches!(result, Confirmed | Hold { .. }) {
+            self.import.left -= 1;
+            self.import.refused |= matches!(result, Hold { .. });
+            self.import.receipts.push(receipt);
+        }
+        if let Hold { ref edit, reason } = result {
+            self.holds.push(Held { edit: edit.clone(), reason });
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests;
