@@ -135,6 +135,17 @@ fn line_clock() {
     }
 }
 
+/// Drive an elapsed core deadline and give the socket worker the next wait time.
+pub(super) fn line_deadline() -> Option<u64> {
+    let mut machine = machine();
+    let (scope, due) = machine.line.as_ref()?.wake()?;
+    let now = live::now_ms();
+    if due <= now {
+        line_step(&mut machine, LineEvent::Tick { scope }, now);
+    }
+    machine.line.as_ref()?.wake().map(|(_, due)| due)
+}
+
 pub(super) fn line_event(event: LineEvent) {
     let mut machine = machine();
     if machine.started && machine.line.is_some() && line_io_allowed() {

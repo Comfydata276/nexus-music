@@ -1,6 +1,6 @@
 //! One worker per core-issued opening. It owns the only WebSocket and has no retry loop.
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -21,10 +21,12 @@ use zeroize::Zeroizing;
 
 use super::{own_program, signin, test_var};
 
+mod wait;
+use wait::{Interest, Ready, Wait};
+
 pub(super) const RESOLVE_ARG: &str = "--nexus-live-resolve";
 const POLL: Duration = Duration::from_millis(20);
-const READ_WAIT: Duration = Duration::from_millis(100);
-const WRITE_WAIT: Duration = Duration::from_secs(2);
+const WRITE_WAIT_MS: u64 = 2_000;
 const MAX_ADDRESSES: usize = 16;
 const REFUSAL_BYTES: usize = 4096;
 
@@ -151,6 +153,7 @@ fn merge(update: &mut LineUpdate, next: LineUpdate) {
 struct Cancel {
     stopped: AtomicBool,
     socket: Mutex<Option<TcpStream>>,
+    wake: Mutex<Option<TcpStream>>,
 }
 
 impl Cancel {
@@ -168,11 +171,36 @@ impl Cancel {
         Ok(())
     }
 
+    fn wake_pair(&self) -> io::Result<TcpStream> {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+        let sender = TcpStream::connect(listener.local_addr()?)?;
+        let (receiver, peer) = listener.accept()?;
+        if peer != sender.local_addr()? {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        sender.set_nonblocking(true)?;
+        sender.set_nodelay(true)?;
+        receiver.set_nonblocking(true)?;
+        let mut wake = self.wake.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.check()?;
+        *wake = Some(sender);
+        Ok(receiver)
+    }
+
+    fn notify(&self) {
+        let wake = self.wake.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(mut sender) = wake.as_ref() {
+            // A full socket is already readable. No window turn waits for it.
+            let _ = sender.write(&[0]);
+        }
+    }
+
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         if let Some(socket) = self.socket.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
+        self.notify();
     }
 }
 
@@ -193,7 +221,12 @@ impl Worker {
         let stopping = cancel.clone();
         let (inbox, incoming) = mpsc::sync_channel(line::MAX_WAITING_MESSAGES);
         std::thread::Builder::new().name("nexus-live".into()).spawn(move || {
-            let result = open(&host, port, &url, permit, deadline_ms, &stopping, &incoming);
+            let result = if let Ok(wake) = stopping.wake_pair() {
+                let wait = Wait { cancel: &stopping, wake };
+                open(&host, port, &url, permit, deadline_ms, &wait, &incoming)
+            } else {
+                LineEvent::Closed { line: permit.line }
+            };
             if stopping.check().is_ok() {
                 signin::line_event(result);
             }
@@ -203,7 +236,11 @@ impl Worker {
     }
 
     fn send(&self, permit: LinePermit) -> bool {
-        self.inbox.try_send(permit).is_ok()
+        if self.inbox.try_send(permit).is_err() {
+            return false;
+        }
+        self.cancel.notify();
+        true
     }
 }
 
@@ -294,7 +331,6 @@ fn connect(address: SocketAddr, cancel: &Cancel, deadline: u64) -> io::Result<Tc
         },
         Err(error) => return Err(error),
     }
-    socket.set_nonblocking(false)?;
     let socket: TcpStream = socket.into();
     socket.set_nodelay(true)?;
     cancel.attach(&socket)?;
@@ -310,15 +346,16 @@ fn connecting(error: &io::Error) -> bool {
 }
 
 fn open(
-    host: &str, port: u16, url: &str, permit: LinePermit, deadline: u64, cancel: &Cancel, inbox: &Receiver<LinePermit>,
+    host: &str, port: u16, url: &str, permit: LinePermit, deadline: u64, wait: &Wait<'_>, inbox: &Receiver<LinePermit>,
 ) -> LineEvent {
     let closed = LineEvent::Closed { line: permit.line };
-    let Ok(stream) = transport(host, port, cancel, deadline) else { return closed };
-    let mut stream = Wire { stream, cancel, opening: Some((permit, url)), deadline: Some(deadline), frame: false };
+    let Ok(stream) = transport(host, port, wait, deadline) else { return closed };
+    let mut stream = Wire { stream, cancel: wait.cancel, opening: Some((permit, url)), deadline: Some(deadline), frame: false };
     drive(&mut stream, url, permit.line, inbox)
 }
 
-fn transport(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<Transport> {
+fn transport<'a>(host: &str, port: u16, wait: &'a Wait<'a>, deadline: u64) -> io::Result<Transport<'a>> {
+    let cancel = wait.cancel;
     within(cancel, deadline)?;
     // The Wine lab terminates HTTPS for ordinary calls separately. The only plaintext
     // endpoint is a loopback test peer, selected in a development build.
@@ -329,9 +366,7 @@ fn transport(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Resul
         within(cancel, deadline)?;
         let attempt = deadline.min(now_ms().saturating_add(4_000));
         let Ok(tcp) = connect(address, cancel, attempt) else { continue };
-        let remaining = Duration::from_millis(deadline.saturating_sub(now_ms()).max(1));
-        tcp.set_read_timeout(Some(remaining))?;
-        tcp.set_write_timeout(Some(remaining))?;
+        let tcp = SocketIo { tcp, wait, deadline: Some(deadline), interest: Interest::Read };
         if plain.is_some() {
             return Ok(Transport::Plain(tcp));
         }
@@ -341,21 +376,65 @@ fn transport(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Resul
     Err(io::ErrorKind::NotConnected.into())
 }
 
-enum Transport {
-    Tls(native_tls::TlsStream<TcpStream>),
-    Plain(TcpStream),
+/// A TLS handshake or an in-progress write may wait for the exact I/O it needs.
+/// In steady state reads return WouldBlock so that the driver can also drain its inbox.
+struct SocketIo<'a> {
+    tcp: TcpStream,
+    wait: &'a Wait<'a>,
+    deadline: Option<u64>,
+    interest: Interest,
 }
 
-impl Transport {
-    fn tcp(&self) -> &TcpStream {
+impl SocketIo<'_> {
+    fn io(&mut self, interest: Interest, mut operation: impl FnMut(&TcpStream) -> io::Result<usize>) -> io::Result<usize> {
+        self.interest = interest;
+        loop {
+            if let Some(deadline) = self.deadline {
+                within(self.wait.cancel, deadline)?;
+            } else {
+                self.wait.cancel.check()?;
+            }
+            match operation(&self.tcp) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && self.deadline.is_some() => {
+                    self.wait.socket(&self.tcp, interest, self.deadline.unwrap())?;
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+impl Read for SocketIo<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.io(Interest::Read, |mut tcp| tcp.read(bytes))
+    }
+}
+
+impl Write for SocketIo<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.io(Interest::Write, |mut tcp| tcp.write(bytes))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.wait.cancel.check()
+    }
+}
+
+enum Transport<'a> {
+    Tls(native_tls::TlsStream<SocketIo<'a>>),
+    Plain(SocketIo<'a>),
+}
+
+impl<'a> Transport<'a> {
+    fn raw(&mut self) -> &mut SocketIo<'a> {
         match self {
-            Self::Tls(stream) => stream.get_ref(),
+            Self::Tls(stream) => stream.get_mut(),
             Self::Plain(stream) => stream,
         }
     }
 }
 
-impl Read for Transport {
+impl Read for Transport<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Tls(stream) => stream.read(bytes),
@@ -364,7 +443,7 @@ impl Read for Transport {
     }
 }
 
-impl Write for Transport {
+impl Write for Transport<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match self {
             Self::Tls(stream) => stream.write(bytes),
@@ -383,7 +462,7 @@ impl Write for Transport {
 /// Tungstenite formats the upgrade without secrets. Inject the core's checked grant at
 /// the first transport write, outside the library's HTTP request trace.
 struct Wire<'a> {
-    stream: Transport,
+    stream: Transport<'a>,
     cancel: &'a Cancel,
     opening: Option<(LinePermit, &'a str)>,
     deadline: Option<u64>,
@@ -474,9 +553,7 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
         return malformed;
     }
     let wire = ws.get_mut();
-    if wire.stream.tcp().set_read_timeout(Some(READ_WAIT)).is_err() || wire.stream.tcp().set_write_timeout(Some(WRITE_WAIT)).is_err() {
-        return closed;
-    }
+    wire.stream.raw().deadline = None;
     wire.deadline = None; // Core retains the opening-to-Ready deadline.
     signin::line_event(LineEvent::Upgraded { line });
     loop {
@@ -488,7 +565,9 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
             Ok(permit) => {
                 if let Some(LineSend::Text(text)) = signin::line_grant(permit) {
                     ws.get_mut().frame = true;
+                    ws.get_mut().stream.raw().deadline = Some(now_ms().saturating_add(WRITE_WAIT_MS));
                     let sent = ws.send(Message::Text(text.expose().into()));
+                    ws.get_mut().stream.raw().deadline = None;
                     ws.get_mut().frame = false;
                     if sent.is_err() {
                         return closed; // Never flush or retry a partially written frame.
@@ -498,17 +577,19 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
             Err(TryRecvError::Disconnected) => return closed,
             Err(TryRecvError::Empty) => {}
         }
-        let receive_until = now_ms().saturating_add(READ_WAIT.as_millis() as u64);
-        ws.get_mut().deadline = Some(receive_until);
-        let received = ws.read();
-        ws.get_mut().deadline = None;
-        match received {
+        match ws.read() {
             Ok(Message::Text(text)) => signin::line_event(LineEvent::Text { line, body: AnswerBody::new(text.as_str().as_bytes().to_vec()) }),
             Ok(Message::Close(_)) => return closed,
             // The Nexus heartbeat is application text. Stock tungstenite would enqueue
             // automatic replies to Ping and Close; the unarmed writer cannot emit them.
             Ok(_) | Err(Error::Capacity(_) | Error::Protocol(_) | Error::Utf8(_)) => return malformed,
-            Err(Error::Io(error)) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                let raw = ws.get_mut().stream.raw();
+                let deadline = signin::line_deadline();
+                if raw.wait.ready(&raw.tcp, raw.interest, deadline).is_err() {
+                    return closed;
+                }
+            }
             Err(_) => return closed,
         }
     }
@@ -536,7 +617,6 @@ fn refusal(answer: Response<Option<Vec<u8>>>, wire: &mut Wire<'_>) -> AnswerBody
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
     use std::time::Instant;
 
     fn pair() -> (TcpStream, TcpStream) {
@@ -547,52 +627,84 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_interrupts_a_waiting_reader_and_closes_the_peer() {
-        let (mut client, mut peer) = pair();
-        client.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    fn a_mailbox_wake_interrupts_the_idle_socket_wait() {
+        let (client, _peer) = pair();
         let cancel = Cancel::default();
-        cancel.attach(&client).unwrap();
-        let (enter, began) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            enter.send(()).unwrap();
-            assert!(!matches!(client.read(&mut [0]), Ok(1)));
+        let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
+        std::thread::scope(|scope| {
+            let (entered, waiting) = mpsc::channel();
+            let waiter = scope.spawn({
+                let wait = &wait;
+                let client = &client;
+                move || {
+                entered.send(()).unwrap();
+                wait.ready(client, Interest::Read, Some(now_ms() + 2_000)).unwrap()
+                }
+            });
+            waiting.recv().unwrap();
+            cancel.notify();
+            assert_eq!(waiter.join().unwrap(), Ready::Wake);
         });
-        began.recv().unwrap();
-        std::thread::sleep(POLL);
-        let began = Instant::now();
-        cancel.stop();
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
-        reader.join().unwrap();
-        eprintln!("cancel to closed and reader joined: {:?}", began.elapsed());
-        assert!(began.elapsed() < Duration::from_secs(1));
+        assert_eq!(wait.ready(&client, Interest::Read, Some(now_ms() + 25)).unwrap(), Ready::Deadline);
     }
 
     #[test]
-    fn shutdown_interrupts_a_writer_when_the_peer_is_not_reading() {
-        let (mut client, _peer) = pair();
-        socket2::SockRef::from(&client).set_send_buffer_size(4096).unwrap();
-        client.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+    fn shutdown_interrupts_a_waiting_reader_and_closes_the_peer() {
+        let (client, mut peer) = pair();
+        client.set_nonblocking(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
         let cancel = Cancel::default();
         cancel.attach(&client).unwrap();
-        let (enter, began) = mpsc::channel();
-        let writer = std::thread::spawn(move || {
-            let bytes = vec![0; line::MAX_TEXT_BYTES];
-            enter.send(()).unwrap();
-            // Fill even the OS socket buffers. The peer never consumes any bytes.
-            loop {
-                if client.write_all(&bytes).is_err() {
-                    return;
-                }
-            }
+        let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
+        std::thread::scope(|scope| {
+            let (enter, entered) = mpsc::channel();
+            let reader = scope.spawn(move || {
+                enter.send(()).unwrap();
+                assert_eq!(wait.ready(&client, Interest::Read, None).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+            });
+            entered.recv().unwrap();
+            std::thread::sleep(POLL);
+            let began = Instant::now();
+            cancel.stop();
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+            reader.join().unwrap();
+            eprintln!("cancel to peer EOF and reader joined: {:?}", began.elapsed());
+            assert!(began.elapsed() < Duration::from_secs(1));
         });
-        began.recv().unwrap();
-        std::thread::sleep(POLL);
-        let began = Instant::now();
-        cancel.stop();
-        writer.join().unwrap();
-        eprintln!("cancel to blocked writer joined: {:?}", began.elapsed());
-        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn shutdown_interrupts_a_writer_waiting_on_writability() {
+        let (client, _peer) = pair();
+        socket2::SockRef::from(&client).set_send_buffer_size(4096).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let cancel = Cancel::default();
+        cancel.attach(&client).unwrap();
+        let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
+        std::thread::scope(|scope| {
+            let (enter, entered) = mpsc::channel();
+            let writer = scope.spawn(move || {
+                let bytes = vec![0; line::MAX_TEXT_BYTES];
+                // Fill the OS socket buffers while the peer consumes no bytes.
+                let mut writer = &client;
+                while writer.write(&bytes).is_ok() {}
+                enter.send(()).unwrap();
+                let deadline = now_ms() + 2_000;
+                loop {
+                    if let Err(error) = wait.socket(&client, Interest::Write, deadline) {
+                        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+                        return;
+                    }
+                    while writer.write(&bytes).is_ok() {}
+                }
+            });
+            entered.recv().unwrap();
+            let began = Instant::now();
+            cancel.stop();
+            writer.join().unwrap();
+            eprintln!("cancel to waiting writer joined: {:?}", began.elapsed());
+            assert!(began.elapsed() < Duration::from_secs(1));
+        });
     }
 
     #[test]
@@ -600,13 +712,15 @@ mod tests {
         use tungstenite::{WebSocket, protocol::Role};
         let (client, mut peer) = pair();
         let cancel = Cancel::default();
-        let wire = Wire { stream: Transport::Plain(client), cancel: &cancel, opening: None, deadline: None, frame: false };
+        let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
+        let stream = Transport::Plain(SocketIo { tcp: client, wait: &wait, deadline: None, interest: Interest::Read });
+        let wire = Wire { stream, cancel: &cancel, opening: None, deadline: None, frame: false };
         let mut socket = WebSocket::from_raw_socket(wire, Role::Client, Some(config()));
         peer.write_all(&[0x89, 0, 0x88, 0]).unwrap();
         assert!(matches!(socket.read(), Ok(Message::Ping(_))));
         assert!(matches!(socket.flush(), Err(Error::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied));
         drop(socket);
-        peer.set_read_timeout(Some(READ_WAIT)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
         assert!(!matches!(peer.read(&mut [0]), Ok(1)));
     }
 
@@ -633,7 +747,9 @@ mod tests {
     fn refusal_requires_a_complete_bounded_body_and_ignores_redirect_payloads() {
         let (client, mut peer) = pair();
         let cancel = Cancel::default();
-        let mut wire = Wire { stream: Transport::Plain(client), cancel: &cancel, opening: None, deadline: None, frame: false };
+        let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
+        let stream = Transport::Plain(SocketIo { tcp: client, wait: &wait, deadline: None, interest: Interest::Read });
+        let mut wire = Wire { stream, cancel: &cancel, opening: None, deadline: None, frame: false };
         peer.write_all(b"dy").unwrap();
         let reply = |status, len| Response::builder().status(status).header(header::CONTENT_LENGTH, len).body(Some(b"bo".to_vec())).unwrap();
         // AnswerBody's deliberately opaque Debug describes only the number of bytes.
