@@ -637,7 +637,7 @@ fn pending_edit_is_visible_only_over_an_older_winner_and_receipts_match_the_head
 }
 
 #[test]
-fn pages_stage_a_single_watermark_and_restart_when_the_store_moves() {
+fn pages_publish_only_a_complete_watermark_and_restart_after_a_purge() {
     let mut replica = Replica::new(scope(1));
     let mut catch = CatchUp::new(&replica);
     let first = window(catch.cursor(), 501, Horizon::default()).unwrap();
@@ -646,8 +646,16 @@ fn pages_stage_a_single_watermark_and_restart_when_the_store_moves() {
     assert!(page.more);
     assert!(!catch.take(page, &mut replica).unwrap());
     assert_eq!(replica, Replica::new(scope(1)));
-    // More writes landed between HTTP reads. Restart and drop all staged rows.
-    let restart = window(catch.cursor(), 502, Horizon::default()).unwrap();
+    // A purge removed rows between HTTP reads. Restart and drop all staged rows.
+    let restart = window(
+        catch.cursor(),
+        502,
+        Horizon {
+            revision: 502,
+            changed_at: 10,
+        },
+    )
+    .unwrap();
     assert_eq!(restart.after, 0);
     let current = row(502, version(theme("Birch", 20), 2, 502));
     assert!(
@@ -1325,4 +1333,52 @@ fn a_recovery_guard_is_durable_bound_to_the_identity_and_fits_a_full_size_item()
     assert_eq!(open.high(), 20);
     open.skip_past(u64::MAX).unwrap();
     assert_eq!(open.reserve(theme("Dusk", 1)), Err(IssueError::Exhausted));
+}
+
+#[test]
+fn snapshot_makes_progress_during_a_seed_and_revisits_a_key_only_after_it_changed() {
+    for since in [None, Some(0)] {
+        let mut replica = Replica::new(scope(1));
+        replica.revision = since;
+        let mut catch = CatchUp::new(&replica);
+        let first = window(catch.cursor(), 3, Horizon::default()).unwrap();
+        let ash = row(1, version(pin("ash", Some(0), 10), 1, 1));
+        assert!(
+            !catch
+                .take(
+                    Page {
+                        window: first,
+                        rows: vec![ash],
+                        more: true
+                    },
+                    &mut replica
+                )
+                .unwrap()
+        );
+        // The writer updates the first key while the reader works through the remaining keys.
+        let next = window(catch.cursor(), 4, Horizon::default()).unwrap();
+        assert_eq!(next.after, 1);
+        let fern = row(2, version(pin("fern", Some(1), 11), 1, 2));
+        assert!(
+            !catch
+                .take(
+                    Page {
+                        window: next,
+                        rows: vec![fern],
+                        more: true
+                    },
+                    &mut replica
+                )
+                .unwrap()
+        );
+        let last = window(catch.cursor(), 5, Horizon::default()).unwrap();
+        let rows = [
+            row(3, version(theme("Birch", 12), 1, 3)),
+            row(4, version(pin("ash", None, 13), 1, 4)),
+            row(5, version(pin("birch", Some(2), 14), 1, 5)),
+        ];
+        assert!(catch.take(Page::from_rows(last, rows).unwrap(), &mut replica).unwrap());
+        assert_eq!(order(&replica.items), ["fern", "birch"]);
+        assert_eq!(replica.revision, Some(5));
+    }
 }
