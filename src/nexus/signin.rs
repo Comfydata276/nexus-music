@@ -1275,14 +1275,14 @@ fn dispatch(ask: Ask) {
         let answer = call::send(&request, deadline, &waited);
         drop(ask);
         match answer {
-            Ok((status, body)) => {
+            Ok(call::Reply { status, body, server_ms }) => {
                 if !waited() {
                     note(format_args!("ask {id} answer dropped"));
                     stopped();
                     return;
                 }
                 if let Some(request) = app_request {
-                    app_calls::stage(request, status, &body);
+                    app_calls::stage(request, status, &body, server_ms);
                 }
                 let hello = request_hello(&url, status, &body);
                 tell_for(Happened::Answered { ask: id, status, body: AnswerBody::new(body.to_vec()) }, app_request);

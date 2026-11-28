@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::client::How;
-use nexus_core::nexus::{account, proto};
+use nexus_core::nexus::{account, line, proto};
 use nexus_core::origin::Address;
 use zeroize::Zeroizing;
 
@@ -80,7 +80,13 @@ pub enum Unsent {
 }
 
 /// What an ask came back with: the status and whole body, or why not.
-pub type Answer = Result<(u16, Zeroizing<Vec<u8>>), Unsent>;
+pub struct Reply {
+    pub status: u16,
+    pub body: Zeroizing<Vec<u8>>,
+    pub server_ms: Option<u64>,
+}
+
+pub type Answer = Result<Reply, Unsent>;
 
 /// One request, as the core asked it.
 pub struct Request<'a> {
@@ -101,7 +107,10 @@ pub fn allowed(get: bool, url: &str, authorization: Option<&str>) -> bool {
     // The account calls, and what the sending half sends (design 13.3, 14.4).
     let sending = [nexus_core::nexus::events::SEND_PATH, nexus_core::nexus::diag::SEND_PATH];
     let feature = [nexus_core::nexus::events::STATS_PATH, account::GRANT, account::DELETE_LISTENING_DATA,
-        nexus_core::nexus::requests::REQUESTS].contains(&path);
+        nexus_core::nexus::requests::REQUESTS].contains(&path)
+        || [line::SharingPost::Read(line::Kind::Record), line::SharingPost::RecordWrite,
+            line::SharingPost::Read(line::Kind::Queue), line::SharingPost::QueueSave,
+            line::SharingPost::Read(line::Kind::Recent)].iter().any(|post| post.path() == path);
     let known = if get {
         path == proto::HELLO
     } else if feature {
@@ -247,7 +256,7 @@ pub fn send(request: &Request<'_>, deadline: Duration, grant: &dyn Fn() -> bool)
             return failed(How::Cut);
         }
     };
-    let read = read_answer(&bytes, request.max_body);
+    let read = read_reply(&bytes, request.max_body);
     if read.is_none() {
         note(format_args!("ask {number} answer of {} bytes not an answer", bytes.len()));
     }
@@ -272,7 +281,24 @@ pub fn shutdown() {
     }
 }
 
-/// What the ask's process wrote: its status on the first line, then the whole body.
+/// The child writes a time line (empty if unavailable), followed by the status and body.
+fn read_reply(bytes: &[u8], max_body: usize) -> Option<Reply> {
+    let at = bytes.iter().position(|&byte| byte == b'\n')?;
+    let server_ms = server_millis(&bytes[..at]);
+    let (status, body) = read_answer(&bytes[at + 1..], max_body)?;
+    Some(Reply { status, body, server_ms })
+}
+
+pub(super) const TIME_HEADER: &str = "x-nexus-time";
+
+pub(super) fn server_millis(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 20 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+/// The status followed by the whole body.
 fn read_answer(bytes: &[u8], max_body: usize) -> Option<(u16, Zeroizing<Vec<u8>>)> {
     let at = bytes.iter().position(|&byte| byte == b'\n')?;
     let status: u16 = std::str::from_utf8(&bytes[..at]).ok()?.parse().ok()?;
@@ -347,9 +373,10 @@ pub fn in_process(mut args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
     }
     let within = Duration::from_millis(within as u64);
     match fetch(get, url, authorization, &body, max_body, within) {
-        Ok((status, answer)) => {
+        Ok(Reply { status, body, server_ms }) => {
             let mut out = std::io::stdout().lock();
-            if write!(out, "{status}\n").is_err() || out.write_all(&answer).is_err() || out.flush().is_err() {
+            let time = server_ms.map(|ms| ms.to_string()).unwrap_or_default();
+            if write!(out, "{time}\n{status}\n").is_err() || out.write_all(&body).is_err() || out.flush().is_err() {
                 return FAILED_CUT;
             }
             ANSWERED
@@ -432,7 +459,7 @@ mod grant {
 
 /// One request, with no redirect followed and the body read whole within its limit, all
 /// within `within` (the connection within at most eight seconds of it).
-fn fetch(get: bool, url: &str, authorization: Option<&str>, body: &[u8], max_body: usize, within: Duration) -> Result<(u16, Zeroizing<Vec<u8>>), i32> {
+fn fetch(get: bool, url: &str, authorization: Option<&str>, body: &[u8], max_body: usize, within: Duration) -> Result<Reply, i32> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     use ureq::unversioned::transport::{Connector, DefaultConnector};
     let tls = TlsConfig::builder().provider(TlsProvider::NativeTls).root_certs(RootCerts::PlatformVerifier).build();
@@ -472,13 +499,21 @@ fn fetch(get: bool, url: &str, authorization: Option<&str>, body: &[u8], max_bod
     // whole as any answer is. A redirect's body is never read: it is not followed, and it
     // is not the backend's.
     if (get && status != 200) || (300..400).contains(&status) {
-        return Ok((status, Zeroizing::new(Vec::new())));
+        return Ok(Reply { status, body: Zeroizing::new(Vec::new()), server_ms: None });
     }
+    let server_ms = authorization.and_then(|_| {
+        let mut values = response.headers().get_all(TIME_HEADER).iter();
+        let value = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        server_millis(value.as_bytes())
+    });
     let bytes = response.body_mut().with_config().limit(max_body as u64).read_to_vec().map_err(|error| match failed(&error) {
         FAILED_TIMEOUT => FAILED_TIMEOUT,
         _ => FAILED_CUT,
     })?;
-    Ok((status, Zeroizing::new(bytes)))
+    Ok(Reply { status, body: Zeroizing::new(bytes), server_ms })
 }
 
 /// How far a request got, from ureq's error.
@@ -525,6 +560,31 @@ mod tests {
         assert!(!allowed(false, &at(account::SIGN_IN), Some(&session)));
         assert!(!allowed(true, &at(proto::HELLO), Some(&session)));
         assert!(!allowed(false, &at(account::LIST_DEVICES), Some("Basic abc")));
+    }
+
+    #[test]
+    fn sharing_paths_require_an_app_bearer_and_an_exact_post() {
+        let session = account::Session::from_bytes([7; account::SECRET_BYTES]).authorization();
+        for post in [line::SharingPost::Read(line::Kind::Record), line::SharingPost::RecordWrite,
+            line::SharingPost::Read(line::Kind::Queue), line::SharingPost::QueueSave,
+            line::SharingPost::Read(line::Kind::Recent)] {
+            let url = format!("https://nexus.example.org{}", post.path());
+            assert!(allowed(false, &url, Some(&session)));
+            assert!(!allowed(false, &url, None));
+            assert!(!allowed(true, &url, Some(&session)));
+            assert!(!allowed(false, &format!("{url}?id=1"), Some(&session)));
+        }
+    }
+
+    #[test]
+    fn the_child_carries_only_unsigned_decimal_server_milliseconds() {
+        let reply = read_reply(b"1800000000123\n200\n{}", 2).unwrap();
+        assert_eq!((reply.server_ms, reply.status, reply.body.as_slice()), (Some(1800000000123), 200, b"{}".as_slice()));
+        for invalid in ["", "+1", "-1", " 1", "1,2", "18446744073709551616"] {
+            let reply = read_reply(format!("{invalid}\n200\n{{}}").as_bytes(), 2).unwrap();
+            assert_eq!(reply.server_ms, None, "{invalid:?}");
+        }
+        assert!(read_reply(b"1800000000123\n200\n{}", 1).is_none());
     }
 
     #[test]

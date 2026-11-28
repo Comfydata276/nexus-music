@@ -44,9 +44,14 @@ impl From<AppSession> for Context {
     }
 }
 
+pub(crate) struct TimedReply {
+    pub reply: TransportReply,
+    pub server_ms: Option<u64>,
+}
+
 pub(crate) struct Driver {
     pub context: fn() -> Option<Context>,
-    pub post: fn(Context, &str, &[u8]) -> Result<TransportReply, TransportError>,
+    pub post: fn(Context, &str, &[u8]) -> Result<TimedReply, TransportError>,
 }
 
 static DRIVER: OnceLock<Driver> = OnceLock::new();
@@ -68,6 +73,10 @@ pub(crate) fn post(
     path: &str,
     body: &[u8],
 ) -> Result<TransportReply, TransportError> {
+    post_timed(context, path, body).map(|answer| answer.reply)
+}
+
+pub(crate) fn post_timed(context: Context, path: &str, body: &[u8]) -> Result<TimedReply, TransportError> {
     let driver = DRIVER.get().ok_or(TransportError::Stopped)?;
     if !active(context) {
         return Err(TransportError::Stopped);

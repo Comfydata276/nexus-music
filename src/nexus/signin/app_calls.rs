@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 
 use super::{NOT_KEPT, OFFLINE, QUITTING, machine, tell, view};
 
-use crate::app_nexus_calls::{self, Context, Driver};
+use crate::app_nexus_calls::{self, Context, Driver, TimedReply};
 
 static PUBLISHED: Mutex<Option<AppSession>> = Mutex::new(None);
 static PENDING: LazyLock<Mutex<HashMap<u64, Pending>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -18,8 +18,8 @@ static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 struct Pending {
     context: Context,
-    done: Sender<Result<(u16, Zeroizing<Vec<u8>>), TransportError>>,
-    answer: Option<(u16, Zeroizing<Vec<u8>>)>,
+    done: Sender<Result<super::call::Reply, TransportError>>,
+    answer: Option<super::call::Reply>,
 }
 
 pub(super) fn attach() {
@@ -78,9 +78,9 @@ pub(super) fn waiting(request: u64) -> bool {
     pending().contains_key(&request)
 }
 
-pub(super) fn stage(request: u64, status: u16, body: &[u8]) {
+pub(super) fn stage(request: u64, status: u16, body: &[u8], server_ms: Option<u64>) {
     if let Some(pending) = pending().get_mut(&request) {
-        pending.answer = Some((status, Zeroizing::new(body.to_vec())));
+        pending.answer = Some(super::call::Reply { status, body: Zeroizing::new(body.to_vec()), server_ms });
     }
 }
 
@@ -99,7 +99,7 @@ pub(super) fn finish(request: u64, result: AppResult) {
     let _ = done.send(result);
 }
 
-fn post(context: Context, path: &str, body: &[u8]) -> Result<TransportReply, TransportError> {
+fn post(context: Context, path: &str, body: &[u8]) -> Result<TimedReply, TransportError> {
     let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let text = std::str::from_utf8(body).map_err(|_| TransportError::Unreachable)?;
     let (done, result) = mpsc::channel();
@@ -108,7 +108,10 @@ fn post(context: Context, path: &str, body: &[u8]) -> Result<TransportReply, Tra
     // Includes the effect queue, W7's initial delay, the child process deadline and the
     // writer's confirmation of a life move. This worker never retries an expired ask.
     match result.recv_timeout(Duration::from_secs(57)) {
-        Ok(answer) => answer.map(|(status, mut body)| TransportReply { status, body: std::mem::take(&mut *body) }),
+        Ok(answer) => answer.map(|super::call::Reply { status, mut body, server_ms }| TimedReply {
+            reply: TransportReply { status, body: std::mem::take(&mut *body) },
+            server_ms,
+        }),
         Err(_) => {
             pending().remove(&request);
             tell(Happened::AppCancelled { request });
