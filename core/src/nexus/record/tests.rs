@@ -1,0 +1,894 @@
+use super::*;
+use crate::{
+    nexus::{
+        account::AccountId,
+        events,
+        proto::{BackendId, Speaks},
+        write::*,
+    },
+    notes::{Kept, Note},
+    playlists::{Edit as PlaylistEdit, spot},
+    sync::{ListPrefs, Shared},
+};
+use std::collections::{BTreeMap, VecDeque};
+
+fn scope(device: u64) -> Scope {
+    Scope {
+        backend: BackendId::from_bytes([17; 16]),
+        account: AccountId::new(7).unwrap(),
+        device: DeviceId::new(device).unwrap(),
+        restore: 2,
+    }
+}
+fn n(number: u64) -> NonZeroU64 {
+    NonZeroU64::new(number).unwrap()
+}
+fn pin(key: &str, rank: Option<u32>, at: i64) -> Edit {
+    Edit::new(at, Item::Pin { key: key.into(), rank }).unwrap()
+}
+fn theme(name: &str, at: i64) -> Edit {
+    Edit::new(at, Item::Theme { name: name.into() }).unwrap()
+}
+fn version(edit: Edit, device: u64, number: u64) -> Version {
+    Version {
+        edit,
+        device: scope(device).device,
+        number: n(number),
+    }
+}
+fn ask(s: Scope, number: u64, edit: Edit, sent_at: i64) -> WriteRequest {
+    WriteRequest {
+        head: RequestHead {
+            speaks: Speaks::new(1, 1).unwrap(),
+            restore: s.restore,
+        },
+        write: Numbered {
+            scope: s,
+            number: n(number),
+            payload: edit,
+        },
+        sent_at,
+    }
+}
+fn row(revision: u64, version: Version) -> Row {
+    Row {
+        revision: n(revision),
+        version,
+    }
+}
+fn picks(ops: &[Version]) -> BTreeMap<Key, Version> {
+    let mut seen = BTreeMap::new();
+    for op in ops {
+        let key = op.edit.item.key();
+        let new = match seen.get(&key) {
+            Some(old) => winner(old, op).unwrap(),
+            None => op,
+        };
+        seen.insert(key, new.clone());
+    }
+    seen
+}
+fn order(items: &BTreeMap<Key, Version>) -> Vec<&str> {
+    pin_order(items.values().map(|v| v.edit.item()))
+}
+
+#[test]
+fn two_devices_pin_different_things_offline() {
+    let a = version(pin("fern", Some(0), 10), 2, 1);
+    let b = version(pin("ash", Some(0), 10), 3, 1);
+    assert_eq!(order(&picks(&[a.clone(), b.clone()])), ["ash", "fern"]);
+    assert_eq!(order(&picks(&[b, a])), ["ash", "fern"]);
+}
+
+#[test]
+fn concurrent_pin_reorders_converge_with_stable_key_on_rank_ties() {
+    let a = version(pin("fern", Some(2), 12), 2, 2);
+    let b = version(pin("fern", Some(0), 12), 3, 1);
+    let c = version(pin("ash", Some(0), 12), 2, 3);
+    let d = version(pin("moss", Some(1), 11), 3, 2);
+    let mut ops = vec![a, b, c, d];
+    let expected = picks(&ops);
+    assert_eq!(order(&expected), ["ash", "fern", "moss"]);
+    ops.reverse();
+    assert_eq!(picks(&ops), expected);
+}
+
+#[test]
+fn same_second_on_one_device_uses_its_ordered_number() {
+    let a = version(theme("Birch", 20), 4, 9);
+    let b = version(theme("Dusk", 20), 4, 10);
+    assert_eq!(winner(&b, &a), Ok(&b));
+}
+
+#[test]
+fn same_second_on_two_devices_uses_device_before_number() {
+    let a = version(theme("Birch", 20), 4, 900);
+    let b = version(theme("Dusk", 20), 12, 1);
+    assert_eq!(winner(&a, &b), Ok(&b));
+}
+
+#[test]
+fn delayed_earlier_theme_returns_the_actual_winner_without_a_revision() {
+    let already = version(theme("Dusk", 60), 2, 1);
+    let earlier = ask(scope(3), 4, theme("Birch", 40), 1000);
+    assert_eq!(
+        change(&earlier, 1000, Some(&already), MAX_ITEMS, Horizon::default()).unwrap(),
+        Change {
+            outcome: Outcome::Winner(already),
+            store_winner: false
+        }
+    );
+}
+
+#[test]
+fn merge_is_commutative_associative_and_idempotent_for_valid_histories() {
+    // Exhaust the product of timestamps, device order and sequence, including removals.
+    let mut all = Vec::new();
+    for device in 1..=3 {
+        for number in 1..=4 {
+            all.push(version(
+                pin(
+                    "fern",
+                    (number % 3 != 0).then_some(number as u32),
+                    10 + (number % 2) as i64,
+                ),
+                device,
+                number,
+            ));
+        }
+    }
+    let join = |a, b| winner(a, b).unwrap();
+    for a in &all {
+        assert_eq!(join(a, a), a);
+        for b in &all {
+            assert_eq!(join(a, b), join(b, a));
+            for c in &all {
+                assert_eq!(join(join(a, b), c), join(a, join(b, c)));
+            }
+        }
+    }
+}
+
+#[test]
+fn older_add_never_undoes_a_removal_even_after_replay() {
+    for device in 1..=3 {
+        for at in 1..20 {
+            let add = version(pin("fern", Some(0), at), device, 9);
+            let gone = version(pin("fern", None, 20), 1, 1);
+            assert!(order(&picks(&[add.clone(), gone, add])).is_empty());
+        }
+    }
+}
+
+#[test]
+fn both_five_minute_boundaries_are_inclusive() {
+    for (offset, allowed) in [(-301, false), (-300, true), (300, true), (301, false)] {
+        let req = ask(scope(3), 1, theme("Birch", 10), 2000 + offset);
+        let c = change(&req, 2000, None, 0, Horizon::default()).unwrap();
+        assert_eq!(c.store_winner, allowed);
+        if !allowed {
+            assert_eq!(c.outcome, Outcome::Refused(Refused::Clock));
+        }
+    }
+}
+
+#[test]
+fn explicit_clock_refusal_is_final_and_gets_a_new_number_before_the_next_edit() {
+    let mut device = Outbox::new(scope(2));
+    let mut stream = Stream::new(scope(2));
+    device.push(theme("Birch", 20));
+    device.push(theme("Dusk", 20));
+    let first = device.prepare(&mut stream).unwrap().unwrap();
+    let now = 500;
+    let req = ask(scope(2), first.number.get(), first.payload.clone(), 900);
+    let c = change(&req, now, None, 0, Horizon::default()).unwrap();
+    let saved = StoredReceipt {
+        identity: first.identity().unwrap(),
+        committed_at: 500,
+        outcome: c.outcome.clone(),
+    };
+    let corrected = ask(scope(2), first.number.get(), first.payload.clone(), now);
+    assert_eq!(
+        decide(&corrected.write.identity().unwrap(), scope(2), 1, Some(&saved), 501),
+        Decision::Previous(&Outcome::Refused(Refused::Clock))
+    );
+    assert_eq!(
+        device.finish(
+            &mut stream,
+            &mut Replica::default(),
+            WriteAnswer {
+                identity: first.identity().unwrap(),
+                revision: 0,
+                outcome: c.outcome
+            }
+        ),
+        Ok(Disposition::WaitForClock)
+    );
+    let again = device.prepare(&mut stream).unwrap().unwrap();
+    let corrected_with_new_number = again.clone();
+    assert_eq!((again.number, again.payload), (n(2), first.payload.clone()));
+    let result = change(
+        &ask(scope(2), 2, first.payload.clone(), now),
+        now,
+        None,
+        0,
+        Horizon::default(),
+    )
+    .unwrap();
+    assert!(matches!(
+        device.finish(
+            &mut stream,
+            &mut Replica::default(),
+            WriteAnswer {
+                identity: corrected_with_new_number.identity().unwrap(),
+                revision: 1,
+                outcome: result.outcome
+            }
+        ),
+        Ok(Disposition::Confirmed)
+    ));
+    assert_eq!(device.prepare(&mut stream).unwrap().unwrap().number, n(3));
+}
+
+#[test]
+fn one_absent_copy_of_a_duplicated_playlist_song_only_removes_its_date() {
+    let mut notes = Kept::default();
+    notes.added_at("grove", &[("fern".into(), 100), ("fern".into(), 200)], true, 220);
+    let list = ["fern".into(), "fern".into()];
+    notes.edited(
+        "grove",
+        &list,
+        &PlaylistEdit::Remove(vec![spot(&list, 0).unwrap()]),
+        240,
+    );
+    let local = Shared {
+        added: notes.shared(None),
+        ..Shared::default()
+    };
+    let mut box_ = Outbox::new(scope(3));
+    box_.bootstrap(None, true, Some(&local)).unwrap();
+    assert_eq!(
+        box_.pending()[0].item(),
+        &Item::Dates {
+            playlist: "grove".into(),
+            song: "fern".into(),
+            dates: vec![200]
+        }
+    );
+    assert!(!box_.pending()[0].item().gone());
+}
+
+#[test]
+fn ninety_day_tombstone_and_expired_cursor_force_a_replacing_snapshot() {
+    let old = version(pin("fern", Some(0), 70), 1, 1);
+    let gone = row(4, version(pin("fern", None, 90), 2, 2));
+    assert!(!expires(&gone.version, 100, 100 + KEEP_REMOVED - 1));
+    assert!(expires(&gone.version, 100, 100 + KEEP_REMOVED));
+    let mut horizon = Horizon::default();
+    horizon.purged(&gone, 5).unwrap();
+    let req = ask(scope(1), 4, old.edit.clone(), 100 + KEEP_REMOVED);
+    assert_eq!(
+        change(&req, req.sent_at, None, 0, horizon).unwrap().outcome,
+        Outcome::Refused(Refused::BeforeHorizon)
+    );
+    for base in [2, 4] {
+        let mut replica = Replica {
+            observed: 0,
+            revision: Some(base),
+            items: picks(std::slice::from_ref(&old)),
+        };
+        let mut box_ = Outbox::new(scope(1));
+        let new = pin("fern", Some(1), req.sent_at);
+        box_.push(new.clone());
+        let mut catch = CatchUp::new(&replica);
+        let w = window(catch.cursor(), 5, horizon).unwrap();
+        assert_eq!(w.since, None);
+        assert!(catch.take(Page::from_rows(w, []).unwrap(), &mut replica).unwrap());
+        assert!(replica.items.is_empty());
+        assert_eq!(box_.visible(&new.item.key(), None), Some(new.item()));
+        assert_eq!(replica.revision, Some(5));
+    }
+}
+
+#[test]
+fn repeat_after_a_lost_receipt_or_crash_recovers_the_exact_write() {
+    let mut box_ = Outbox::new(scope(1));
+    box_.push(theme("Birch", 20));
+    let mut stream = Stream::new(scope(1));
+    let write = box_.prepare(&mut stream).unwrap().unwrap();
+    let id = write.identity().unwrap();
+    assert_eq!(decide::<Outcome>(&id, scope(1), 0, None, 100), Decision::New);
+    let bytes = wire::encode(&stream).unwrap();
+    let mut reopened: Stream = wire::read(bytes.bytes()).unwrap();
+    let edits = box_
+        .pending()
+        .iter()
+        .map(|e| wire::read(wire::encode(e).unwrap().bytes()).unwrap())
+        .collect::<VecDeque<_>>();
+    let mut recovered = Outbox::restore(scope(1), edits);
+    let retry = recovered.prepare(&mut reopened).unwrap().unwrap();
+    assert_eq!(retry, write);
+    let accepted = version(write.payload.clone(), 1, 1);
+    let saved = StoredReceipt {
+        identity: id,
+        committed_at: 100,
+        outcome: Outcome::Winner(accepted.clone()),
+    };
+    assert_eq!(
+        decide(
+            &retry.identity().unwrap(),
+            scope(1),
+            1,
+            Some(&saved),
+            100 + RECEIPT_SECONDS - 1
+        ),
+        Decision::Previous(&saved.outcome)
+    );
+    assert_eq!(
+        decide(&id, scope(1), 1, Some(&saved), 100 + RECEIPT_SECONDS),
+        Decision::TooOld
+    );
+    assert_eq!(decide::<Outcome>(&id, scope(1), 1, None, 200), Decision::TooOld);
+    assert_eq!(
+        recovered.finish(
+            &mut reopened,
+            &mut Replica::default(),
+            WriteAnswer {
+                identity: saved.identity,
+                revision: 1,
+                outcome: saved.outcome
+            }
+        ),
+        Ok(Disposition::Confirmed)
+    );
+    assert_eq!(recovered.prepare(&mut reopened).unwrap(), None);
+}
+
+#[test]
+fn seed_never_invents_an_absence_for_any_subset_of_local_choices() {
+    for mask in 0..16 {
+        let keys = ["ash", "birch", "fern", "moss"];
+        let pins: Vec<_> = keys
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| mask & (1 << i) != 0)
+            .map(|(_, k)| k.to_owned())
+            .collect();
+        let local = Shared {
+            pins: pins.clone(),
+            pins_at: 42,
+            theme: "Default".into(),
+            ..Shared::default()
+        };
+        let mut b = Outbox::new(scope(1));
+        b.bootstrap(None, true, Some(&local)).unwrap();
+        assert_eq!(b.pending().len(), pins.len());
+        assert!(b.pending().iter().all(|e| !e.item().gone() && e.changed_at() == 42));
+        assert_eq!(pin_order(b.pending().iter().map(Edit::item)), pins);
+    }
+}
+
+#[test]
+fn bootstrap_waits_for_opt_in_and_profile_and_is_once_across_restores() {
+    let mut local = Shared {
+        theme: "Birch".into(),
+        theme_at: 75,
+        ..Shared::default()
+    };
+    local.lists.insert(
+        "grove".into(),
+        ListPrefs {
+            shuffle: true,
+            sort: 3,
+            descending: true,
+            sort_chosen: true,
+            at: 50,
+        },
+    );
+    local.lists.insert("undated".into(), ListPrefs::default());
+    local.added.entry("grove".into()).or_default().extend([
+        ("gone".into(), Note { times: vec![], at: 30 }),
+        ("observed".into(), Note { times: vec![30], at: 0 }),
+    ]);
+    let mut b = Outbox::new(scope(1));
+    assert_eq!(b.bootstrap(None, false, Some(&local)), Ok(None));
+    assert_eq!(b.bootstrap(None, true, None), Ok(None));
+    assert!(b.pending().is_empty());
+    b.push(theme("Dusk", 75)); // already recorded by the person
+    let mark = b.bootstrap(None, true, Some(&local)).unwrap().unwrap();
+    assert_eq!(b.pending().len(), 3);
+    assert_eq!(b.pending()[0], theme("Dusk", 75));
+    assert!(b.pending().iter().any(|e| e.changed_at == 30 && e.item.gone()));
+    assert!(b.pending().iter().any(|e| matches!(
+        &e.item,
+        Item::List {
+            sort: 3,
+            descending: true,
+            sort_chosen: true,
+            shuffle: true,
+            ..
+        }
+    )));
+    let mut restored = Outbox::new(Scope { restore: 3, ..scope(1) });
+    assert_eq!(restored.bootstrap(Some(mark), true, Some(&local)), Ok(None));
+    assert_eq!(
+        Outbox::new(scope(2)).bootstrap(Some(mark), true, Some(&local)),
+        Err(SeedError::WrongScope)
+    );
+}
+
+#[test]
+fn oversize_seed_is_reported_atomically_and_never_truncates_duplicate_dates() {
+    let mut local = Shared {
+        pins: vec!["fern".into()],
+        pins_at: 7,
+        ..Shared::default()
+    };
+    local.added.entry("grove".into()).or_default().insert(
+        "fern".into(),
+        Note {
+            times: vec![1234567890; 150],
+            at: 30,
+        },
+    );
+    let mut b = Outbox::new(scope(1));
+    b.push(theme("Dusk", 15));
+    let before = b.clone();
+    assert_eq!(
+        b.bootstrap(None, true, Some(&local)),
+        Err(SeedError::Invalid(BadMessage::TooLarge))
+    );
+    assert_eq!(before, b);
+    assert_eq!(local.added["grove"]["fern"].times.len(), 150);
+    let over = Shared {
+        pins: (0..=MAX_ITEMS).map(|i| format!("sprig-{i}")).collect(),
+        pins_at: 10,
+        ..Shared::default()
+    };
+    assert_eq!(b.bootstrap(None, true, Some(&over)), Err(SeedError::TooMany));
+    assert_eq!(before, b);
+}
+
+#[test]
+fn exact_item_and_account_limits_keep_overflow_as_a_visible_local_choice() {
+    let base = theme("x", 1).canonical().unwrap().len() - 1;
+    let max = "x".repeat(MAX_ITEM_BYTES - base);
+    assert_eq!(theme(&max, 1).canonical().unwrap().len(), MAX_ITEM_BYTES);
+    assert_eq!(
+        Edit::new(
+            1,
+            Item::Theme {
+                name: format!("{max}x")
+            }
+        ),
+        Err(BadMessage::TooLarge)
+    );
+    let item = pin("fern", Some(2), 100);
+    let req = ask(scope(1), 1, item.clone(), 100);
+    assert!(
+        change(&req, 100, None, MAX_ITEMS - 1, Horizon::default())
+            .unwrap()
+            .store_winner
+    );
+    let full = change(&req, 100, None, MAX_ITEMS, Horizon::default()).unwrap();
+    assert_eq!(full.outcome, Outcome::Refused(Refused::AccountFull));
+    let mut b = Outbox::new(scope(1));
+    let mut s = Stream::new(scope(1));
+    b.push(item.clone());
+    b.prepare(&mut s).unwrap();
+    assert_eq!(
+        b.finish(
+            &mut s,
+            &mut Replica::default(),
+            WriteAnswer {
+                identity: req.write.identity().unwrap(),
+                revision: 1,
+                outcome: full.outcome
+            }
+        ),
+        Ok(Disposition::Hold {
+            edit: item,
+            reason: Refused::AccountFull
+        })
+    );
+    let old = version(pin("fern", None, 50), 2, 1);
+    assert!(
+        change(&req, 100, Some(&old), MAX_ITEMS, Horizon::default())
+            .unwrap()
+            .store_winner
+    );
+}
+
+#[test]
+fn canonical_fixture_decodes_and_every_semantic_change_conflicts() {
+    const ASK: &[u8] = include_bytes!("../../../tests/fixtures/record/record-write.json");
+    const BYTES: &[u8] = include_bytes!("../../../tests/fixtures/record/pin.semantic.json");
+    const HASH: &str = include_str!("../../../tests/fixtures/record/pin.sha256");
+    let req: WriteRequest = wire::read(ASK).unwrap();
+    assert_eq!(wire::encode(&req).unwrap().bytes(), ASK);
+    assert_eq!(req.write.payload.canonical().unwrap(), BYTES);
+    let id = req.write.identity().unwrap();
+    assert_eq!(id.digest.iter().map(|b| format!("{b:02x}")).collect::<String>(), HASH);
+    let saved = StoredReceipt {
+        identity: id,
+        committed_at: 42,
+        outcome: 1,
+    };
+    let alternate = r#"{"item":{"rank":0,"key":"mix:\u006cantern","kind":"pin"},"changed_at":1700000000}"#;
+    let equiv = ask(id.scope, 9, wire::read(alternate.as_bytes()).unwrap(), 100);
+    assert_eq!(equiv.write.identity().unwrap(), id);
+    for e in [
+        pin("mix:lantern", Some(2), 1700000000),
+        pin("mix:lantern", None, 1700000000),
+        pin("mix:lantern", Some(0), 1700000001),
+        pin("mix:other", Some(0), 1700000000),
+    ] {
+        let changed = ask(id.scope, 9, e, req.sent_at);
+        assert_eq!(
+            decide(&changed.write.identity().unwrap(), id.scope, 9, Some(&saved), 43),
+            Decision::ConflictingReuse
+        );
+    }
+    struct Queue;
+    impl Semantic for Queue {
+        const OPERATION: Operation = Operation::Queue;
+        fn canonical(&self) -> Result<Vec<u8>, BadMessage> {
+            Ok(BYTES.to_vec())
+        }
+    }
+    let q = Numbered {
+        scope: id.scope,
+        number: id.number,
+        payload: Queue,
+    }
+    .identity()
+    .unwrap();
+    assert_eq!(decide(&q, id.scope, 9, Some(&saved), 43), Decision::ConflictingReuse);
+    for other in [
+        scope(2),
+        Scope {
+            backend: BackendId::from_bytes([99; 16]),
+            ..id.scope
+        },
+        Scope {
+            account: AccountId::new(6).unwrap(),
+            ..id.scope
+        },
+        Scope { restore: 3, ..id.scope },
+    ] {
+        assert_eq!(decide(&id, other, 0, Some(&saved), 43), Decision::ConflictingReuse);
+    }
+}
+
+#[test]
+fn stamped_fixtures_roundtrip_and_malformed_deletions_fail_closed() {
+    macro_rules! reply {
+        ($ty:ty,$file:literal) => {{
+            let data = include_bytes!(concat!("../../../tests/fixtures/record/", $file));
+            let r = account::read_reply::<$ty>(200, data).unwrap();
+            assert_eq!(wire::encode(&r).unwrap().bytes(), data);
+            assert!(account::read_reply::<$ty>(403, data).is_err());
+        }};
+    }
+    reply!(Page, "record-read.reply.json");
+    reply!(WriteAnswer, "record-write.reply.json");
+    reply!(RecentPage, "recent-starts.reply.json");
+    wire::read::<ReadRequest>(include_bytes!("../../../tests/fixtures/record/record-read.json")).unwrap();
+    wire::read::<RecentRequest>(include_bytes!("../../../tests/fixtures/record/recent-starts.json")).unwrap();
+    for payload in [
+        r#"{"kind":"pin","key":"ash"}"#,
+        r#"{"kind":"pin","key":"ash","rank":null,"rank":0}"#,
+        r#"{"kind":"dates","playlist":"grove","song":"ash"}"#,
+        r#"{"kind":"dates","playlist":"grove","song":"ash","dates":[10,-1]}"#,
+        r#"{"kind":"theme","name":" "}"#,
+    ] {
+        assert!(wire::read::<Edit>(format!(r#"{{"changed_at":100,"item":{payload}}}"#).as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn pending_edit_is_visible_only_over_an_older_winner_and_receipts_match_the_head() {
+    let mut b = Outbox::new(scope(3));
+    let mut s = Stream::new(scope(3));
+    let edit = theme("Birch", 30);
+    b.push(edit.clone());
+    b.prepare(&mut s).unwrap();
+    for (device, at, mine) in [
+        (4, 29, true),
+        (1, 30, true),
+        (3, 30, true),
+        (4, 30, false),
+        (2, 31, false),
+    ] {
+        let confirmed = version(theme("Dusk", at), device, 1);
+        assert_eq!(
+            b.visible(&Key::Theme, Some(&confirmed)),
+            Some(if mine { edit.item() } else { confirmed.edit.item() })
+        );
+    }
+    let before = b.clone();
+    for (number, actual) in [
+        (2, version(edit.clone(), 3, 1)),
+        (1, version(pin("other", Some(0), 60), 3, 4)),
+        (1, version(theme("Gone", 10), 4, 5)),
+    ] {
+        assert!(
+            b.finish(
+                &mut s,
+                &mut Replica::default(),
+                WriteAnswer {
+                    identity: ask(scope(3), number, edit.clone(), 30).write.identity().unwrap(),
+                    revision: 1,
+                    outcome: Outcome::Winner(actual)
+                }
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(before, b);
+    assert!(s.unresolved().is_some());
+}
+
+#[test]
+fn pages_stage_a_single_watermark_and_restart_when_the_store_moves() {
+    let mut replica = Replica::default();
+    let mut catch = CatchUp::new(&replica);
+    let first = window(catch.cursor(), 501, Horizon::default()).unwrap();
+    let rows = (1..=501).map(|i| row(i, version(pin(&format!("sprig-{i}"), Some(i as u32), 10), 2, i)));
+    let page = Page::from_rows(first, rows).unwrap();
+    assert!(page.more);
+    assert!(!catch.take(page, &mut replica).unwrap());
+    assert_eq!(replica, Replica::default());
+    // More writes landed between HTTP reads. Restart and drop all staged rows.
+    let restart = window(catch.cursor(), 502, Horizon::default()).unwrap();
+    assert_eq!(restart.after, 0);
+    let current = row(502, version(theme("Birch", 20), 2, 502));
+    assert!(
+        catch
+            .take(Page::from_rows(restart, [current]).unwrap(), &mut replica)
+            .unwrap()
+    );
+    assert_eq!(replica.items.len(), 1);
+    assert_eq!(replica.revision, Some(502));
+
+    let mut catch = CatchUp::new(&replica);
+    let delta = window(catch.cursor(), 504, Horizon::default()).unwrap();
+    let last = row(504, version(pin("ash", Some(0), 30), 2, 504));
+    assert!(
+        !catch
+            .take(
+                Page {
+                    window: delta,
+                    rows: vec![row(503, version(pin("fern", Some(1), 30), 3, 1))],
+                    more: true
+                },
+                &mut replica
+            )
+            .unwrap()
+    );
+    let continuation = window(catch.cursor(), 504, Horizon::default()).unwrap();
+    assert_eq!(continuation.after, 503);
+    assert!(
+        catch
+            .take(Page::from_rows(continuation, [last]).unwrap(), &mut replica)
+            .unwrap()
+    );
+    assert_eq!(order(&replica.items), ["ash", "fern"]);
+    assert!(replica.items.contains_key(&Key::Theme));
+}
+
+#[test]
+fn corrupt_or_overlapping_continuations_never_publish_partial_settings() {
+    let mut replica = Replica::default();
+    let mut catch = CatchUp::new(&replica);
+    let first = window(catch.cursor(), 5, Horizon::default()).unwrap();
+    let op = version(theme("Birch", 20), 2, 1);
+    catch
+        .take(
+            Page {
+                window: first,
+                rows: vec![row(2, op.clone())],
+                more: true,
+            },
+            &mut replica,
+        )
+        .unwrap();
+    let w = window(catch.cursor(), 5, Horizon::default()).unwrap();
+    assert!(
+        catch
+            .take(
+                Page {
+                    window: w,
+                    rows: vec![row(4, op)],
+                    more: false
+                },
+                &mut replica
+            )
+            .is_err()
+    );
+    assert_eq!(replica, Replica::default());
+}
+
+#[test]
+fn ordered_writes_share_one_stream_and_never_wrap_or_retire_a_stale_receipt() {
+    let mut s = Stream::new(scope(2));
+    let a = s.reserve(theme("Birch", 5)).unwrap().identity().unwrap();
+    assert_eq!(s.reserve(theme("Dusk", 5)), Err(IssueError::Occupied));
+    assert!(s.retire(a));
+    s.reserve(theme("Dusk", 5)).unwrap();
+    assert!(!s.retire(a));
+    assert!(Stream::restore(scope(1), 5, Some(a)).is_none());
+    assert_eq!(
+        Stream::restore(scope(1), u64::MAX, None)
+            .unwrap()
+            .reserve(theme("Birch", 4)),
+        Err(IssueError::Exhausted)
+    );
+}
+
+#[test]
+fn recent_starts_fold_adjacent_repeats_only_and_bound_the_display() {
+    fn start(song: &str, t: u64) -> events::Record {
+        events::Record::new(
+            events::EventId::from_bytes([t as u8; 16]),
+            t,
+            events::Kind::Start {
+                song_id: song.into(),
+                title: "Fern".into(),
+                artist: "Mica".into(),
+                album: "Clearing".into(),
+                from: events::PlayedFrom::Queue,
+                began: events::Began::PressedHere,
+                sound: events::Sound::Streamed,
+                position_ms: 0,
+            },
+        )
+        .unwrap()
+    }
+    let events = [
+        start("ash", 3),
+        start("ash", 4),
+        start("fern", 2),
+        start("ash", 1),
+        events::Record::new(
+            events::EventId::from_bytes([5; 16]),
+            5,
+            events::Kind::Pause {
+                start: events::EventId::from_bytes([4; 16]),
+                position_ms: 100,
+            },
+        )
+        .unwrap(),
+    ];
+    let recent = recent_starts(&events);
+    assert_eq!(
+        recent.iter().map(|s| (s.song.as_str(), s.at_ms)).collect::<Vec<_>>(),
+        [("ash", 4), ("fern", 2), ("ash", 1)]
+    );
+    assert_eq!(
+        recent_starts(&(1..=120).map(|i| start(&format!("fern-{i}"), i)).collect::<Vec<_>>()).len(),
+        100
+    );
+}
+
+#[test]
+fn a_replayed_receipt_cannot_resurrect_a_pin_absent_from_a_newer_snapshot() {
+    let mut b = Outbox::new(scope(2));
+    b.push(pin("fern", Some(0), 8));
+    let mut stream = Stream::new(scope(2));
+    let write = b.prepare(&mut stream).unwrap().unwrap();
+    let mut replica = Replica {
+        revision: Some(12),
+        ..Replica::default()
+    };
+    let answer = WriteAnswer {
+        identity: write.identity().unwrap(),
+        revision: 2,
+        outcome: Outcome::Winner(version(write.payload, 2, 1)),
+    };
+    assert_eq!(b.finish(&mut stream, &mut replica, answer), Ok(Disposition::Confirmed));
+    assert!(replica.items.is_empty());
+}
+
+#[test]
+fn an_in_flight_read_older_than_an_acknowledged_edit_must_restart() {
+    let mut replica = Replica::default();
+    let mut catch = CatchUp::new(&replica);
+    let older = window(catch.cursor(), 1, Horizon::default()).unwrap();
+    let mut b = Outbox::new(scope(2));
+    let mut stream = Stream::new(scope(2));
+    b.push(theme("Birch", 10));
+    let write = b.prepare(&mut stream).unwrap().unwrap();
+    let answer = WriteAnswer {
+        identity: write.identity().unwrap(),
+        revision: 2,
+        outcome: Outcome::Winner(version(write.payload, 2, 1)),
+    };
+    assert_eq!(b.finish(&mut stream, &mut replica, answer), Ok(Disposition::Confirmed));
+    assert!(catch.take(Page::from_rows(older, []).unwrap(), &mut replica).is_err());
+    assert_eq!(replica.revision, None);
+    assert_eq!(replica.items[&Key::Theme].edit, theme("Birch", 10));
+}
+
+#[test]
+fn receipt_for_another_payload_or_stream_never_retires_the_pending_head() {
+    let mut b = Outbox::new(scope(1));
+    let mut stream = Stream::new(scope(1));
+    b.push(theme("Birch", 20));
+    let id = b.prepare(&mut stream).unwrap().unwrap().identity().unwrap();
+    for different in [
+        Identity { digest: [0; 32], ..id },
+        Identity { scope: scope(2), ..id },
+        Identity {
+            operation: Operation::Queue,
+            ..id
+        },
+    ] {
+        assert!(
+            b.finish(
+                &mut stream,
+                &mut Replica::default(),
+                WriteAnswer {
+                    identity: different,
+                    revision: 0,
+                    outcome: Outcome::Refused(Refused::Clock)
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(stream.unresolved(), Some(id));
+        assert_eq!(b.pending().len(), 1);
+    }
+}
+
+#[test]
+fn history_from_a_bad_old_clock_cannot_freeze_the_theme_in_the_future() {
+    let req = ask(scope(1), 1, theme("Birch", 100000), 100);
+    assert_eq!(
+        change(&req, 100, None, 0, Horizon::default()).unwrap().outcome,
+        Outcome::Refused(Refused::FutureEdit)
+    );
+}
+
+#[test]
+fn server_projection_reads_past_a_long_run_and_stops_at_the_display_bound() {
+    let rows = (0..1000).map(|i| Start {
+        song: if i < 500 { "fern".into() } else { format!("seed-{i}") },
+        at_ms: 1000 - i,
+    });
+    let mut met = 0;
+    let projected = recent_ordered(rows.inspect(|_| met += 1)).unwrap();
+    assert_eq!((projected.len(), met), (100, 599));
+    let a = Start {
+        song: "fern".into(),
+        at_ms: 20,
+    };
+    let b = Start {
+        song: "ash".into(),
+        at_ms: 20,
+    };
+    assert_eq!(recent_ordered([a.clone(), b.clone()]), Err(BadMessage::Form));
+    assert_eq!(recent_ordered([b.clone(), a.clone()]).unwrap(), [b, a]);
+}
+
+#[test]
+fn canonical_edits_preserve_unicode_nulls_and_occurrence_order_after_clock_reset() {
+    for bytes in [
+        include_bytes!("../../../tests/fixtures/record/dates.semantic.json").as_slice(),
+        include_bytes!("../../../tests/fixtures/record/list.semantic.json").as_slice(),
+        include_bytes!("../../../tests/fixtures/record/unpin.semantic.json").as_slice(),
+    ] {
+        let edit: Edit = wire::read(bytes).unwrap();
+        assert_eq!(edit.canonical().unwrap(), bytes);
+    }
+    let mut notes = Kept::default();
+    notes.added("grove", &["fern".into()], 30);
+    notes.added("grove", &["fern".into()], 20);
+    let mut b = Outbox::new(scope(1));
+    let local = Shared {
+        added: notes.shared(None),
+        ..Default::default()
+    };
+    b.bootstrap(None, true, Some(&local)).unwrap();
+    assert!(matches!(b.pending()[0].item(), Item::Dates {dates,..} if dates == &[30,20]));
+}
