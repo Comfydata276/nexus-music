@@ -191,17 +191,10 @@ pub fn offline_is(on: bool) {
     signin::offline_is(on);
 }
 
-/// Change linking or sharing for the current account under the sign-in machine lock.
-/// The caller supplies the eligible-until time from `live::now_ms()` and its applied cursors.
-#[allow(dead_code)] // W12/W13 connect their settings and applied cursors here.
-pub(crate) fn configure_line(
-    scope: nexus_core::nexus::client::AppScope,
-    steering: bool,
-    sharing: bool,
-    eligible_until_ms: Option<u64>,
-    cursors: nexus_core::nexus::client::LineCursors,
-) {
-    signin::line_configuration(nexus_core::nexus::client::LineEvent::Configure { scope, steering, sharing, eligible_until_ms, cursors });
+/// W13's scoped steering preference, serialized with the sharing preference.
+#[allow(dead_code)]
+pub(crate) fn set_steering(scope: nexus_core::nexus::client::AppScope, steering: bool) {
+    signin::line_preference(scope, live::Preference::Steering(steering));
 }
 
 pub(crate) fn steering_test() -> Option<bool> {
@@ -212,12 +205,16 @@ pub(crate) fn steering_test() -> Option<bool> {
     }
 }
 
-pub(crate) fn configure_sharing(scope: nexus_core::nexus::client::AppScope, sharing: bool) {
-    configure_line(scope, steering_test().unwrap_or(false), sharing, Some(u64::MAX), Default::default());
+pub(crate) fn set_sharing(scope: nexus_core::nexus::client::AppScope, sharing: bool) {
+    signin::line_preference(scope, live::Preference::Sharing(sharing));
 }
 
-pub(crate) fn sharing_line_event(event: nexus_core::nexus::client::LineEvent) {
-    signin::line_configuration(event);
+pub(crate) fn refresh_sharing(scope: nexus_core::nexus::client::AppScope) {
+    signin::line_configuration(nexus_core::nexus::client::LineEvent::Refresh { scope });
+}
+
+pub(crate) fn sharing_fetched(scope: nexus_core::nexus::client::AppScope, fetch: u64, page: Option<nexus_core::nexus::client::LinePage>) {
+    signin::line_configuration(nexus_core::nexus::client::LineEvent::Fetched { scope, fetch, page });
 }
 
 pub(crate) fn music_hand_is_current(handed: (u64, u64)) -> bool {

@@ -37,6 +37,20 @@ pub use nexus_core::ways::{What, Who};
 
 use crate::controller::Controller;
 
+/// The kind of change at its actual entry point and the origin of the outer
+/// choice. An inner local player function can be applying a remote command.
+#[derive(Clone, Copy)]
+pub(crate) struct PlayerPress {
+    pub(crate) origin: Who,
+    pub(crate) kind: What,
+}
+
+impl PlayerPress {
+    pub(crate) fn claims_shared_queue(self) -> bool {
+        self.kind == What::Playing && matches!(self.origin, Who::Here | Who::Guest)
+    }
+}
+
 /// The choices under way in this PC's player. A choice is under way from when it is begun
 /// or its first way in is taken until what that gave back is dropped, however the function
 /// that holds it ends.
@@ -56,6 +70,11 @@ impl Drop for WayIn<'_> {
 }
 
 impl Choices {
+    pub(crate) fn begin(&self, origin: Who, counted: bool) -> WayIn<'_> {
+        self.0.borrow_mut().begin(origin, counted);
+        WayIn { ways: &self.0 }
+    }
+
     /// A way in is taken: what is owed for it, and whose choice it is part of.
     pub fn enter(&self, who: Who, what: What) -> (WayIn<'_>, Owed, Option<Who>) {
         let mut ways = self.0.borrow_mut();
@@ -69,13 +88,20 @@ impl Choices {
 }
 
 impl Controller {
+    /// W13 brackets an inbound command with Elsewhere, or a handoff's
+    /// internal apply with Nobody, before entering ordinary player functions.
+    #[allow(dead_code)]
+    pub(crate) fn begin_player_action(&self, origin: Who, counted: bool) -> WayIn<'_> {
+        self.ways.begin(origin, counted)
+    }
+
     /// What is in the player, or how it sounds, is about to change. Called only once it is
     /// known that something will: a press that changes nothing (Next with nothing to go
     /// to) takes no place and claims nothing. `who` chose it unless a choice is already
     /// under way, whose it then is.
     pub fn way_in(&self, who: Who, what: What) -> WayIn<'_> {
         let (way, owed, whose) = self.ways.enter(who, what);
-        self.owe(owed, whose);
+        self.owe(owed, PlayerPress { origin: whose.unwrap_or(who), kind: what });
         way
     }
 
@@ -85,11 +111,9 @@ impl Controller {
         let _way = self.way_in(who, what);
     }
 
-    fn owe(&self, owed: Owed, whose: Option<Who>) {
-        // (The count of choices was the relay linking's, taken out with it.)
-        let _ = (owed.count, whose);
+    fn owe(&self, owed: Owed, press: PlayerPress) {
         if owed.claim {
-            self.claim_queue();
+            self.claim_queue(press);
         }
     }
 }
@@ -102,6 +126,22 @@ mod tests {
     const COUNT: Owed = Owed { count: true, claim: false };
     const CLAIM: Owed = Owed { count: false, claim: true };
     const NOTHING: Owed = Owed { count: false, claim: false };
+
+    #[test]
+    fn a_remote_apply_and_transfer_cannot_turn_inner_play_into_a_local_press() {
+        let choices = Choices::default();
+        let play = |origin| PlayerPress { origin, kind: What::Playing };
+        let apply = choices.begin(Who::Elsewhere, true);
+        assert_eq!(enter(&choices, Who::Here, What::Playing), (CLAIM, Some(Who::Elsewhere)));
+        assert!(!play(Who::Elsewhere).claims_shared_queue());
+        drop(apply);
+        let transfer = choices.begin(Who::Nobody, true);
+        assert_eq!(enter(&choices, Who::Here, What::Playing), (NOTHING, Some(Who::Nobody)));
+        assert!(!play(Who::Nobody).claims_shared_queue());
+        drop(transfer);
+        assert!(play(Who::Here).claims_shared_queue());
+        assert!(!PlayerPress { origin: Who::Here, kind: What::Manner }.claims_shared_queue());
+    }
 
     /// What a way in owes and whose it is, without the guard that keeps it under way.
     fn enter(choices: &Choices, who: Who, what: What) -> (Owed, Option<Who>) {

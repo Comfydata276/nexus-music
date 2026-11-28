@@ -14,7 +14,7 @@ mod player;
 mod recent;
 
 use nexus_core::nexus::{
-    client::{AppScope, LineEvent, LinePage},
+    client::{AppScope, LinePage},
     line::Kind,
     record::{CatchUp, Disposition},
     write::Scope,
@@ -735,7 +735,7 @@ impl Controller {
     fn suspend_shared_network(&self) {
         if let Some(network) = self.sharing.network.borrow_mut().take() {
             network.stop();
-            crate::nexus::configure_sharing(network.scope(), false);
+            crate::nexus::set_sharing(network.scope(), false);
             self.sharing.network_serial.set(self.sharing.network_serial.get().wrapping_add(1));
             self.clear_shared_queue_network();
             self.clear_shared_recent_network();
@@ -753,7 +753,7 @@ impl Controller {
         self.sync_says("");
         // The live driver may have configured steering already. Record catch-up
         // starts from the saved replica, and returns the final revision to core.
-        crate::nexus::configure_sharing(scope, true);
+        crate::nexus::set_sharing(scope, true);
         self.write_shared_record();
         self.resume_shared_queue();
     }
@@ -761,7 +761,7 @@ impl Controller {
     pub(crate) fn refresh_shared(self: &Rc<Self>) {
         let scope = self.sharing.network.borrow().as_ref().map(Session::scope);
         if let Some(scope) = scope {
-            crate::nexus::sharing_line_event(LineEvent::Refresh { scope });
+            crate::nexus::refresh_sharing(scope);
             self.write_shared_record();
         }
     }
@@ -927,7 +927,7 @@ struct Fetch {
 impl Fetch {
     fn done(self, cursor: Option<u64>) {
         let page = cursor.map(|cursor| LinePage { cursor, more: false });
-        crate::nexus::sharing_line_event(LineEvent::Fetched { scope: self.scope, fetch: self.fetch, page });
+        crate::nexus::sharing_fetched(self.scope, self.fetch, page);
     }
 }
 

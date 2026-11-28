@@ -31,7 +31,7 @@ pub use nexus_core::sync::{HISTORY_LENGTH, PLAYLIST_NAME};
 use crate::config::{Played, Settings};
 use crate::controller::{Controller, Route, post, with};
 use crate::subsonic::{ApiError, ApiResult, Client, PlayQueue, Song, Timed};
-use crate::ways::{What, Who};
+use crate::ways::{PlayerPress, What, Who};
 
 /// How long after a change before it's passed on, so a burst of changes goes as one.
 const SETTLE: Duration = Duration::from_secs(3);
@@ -920,7 +920,10 @@ impl Controller {
     /// queue cleared or jumped in, Play, Pause, Next, Previous, a seek, shuffle; from the
     /// window, the tray, the taskbar, the mini player, the media keys, a guest in a jam,
     /// or another of the person's devices. What the app does by itself claims nothing.
-    pub fn claim_queue(&self) {
+    pub(crate) fn claim_queue(&self, press: PlayerPress) {
+        if self.shared_enabled().is_some() && !press.claims_shared_queue() {
+            return;
+        }
         self.queue_stamp.set(chrono::Utc::now().timestamp());
         self.queue_owner.claimed();
         self.shared_queue_press(self.queue_stamp.get());
@@ -1114,7 +1117,7 @@ impl Controller {
         // Taken by the person's own choice, it is this PC's own queue from the first
         // moment: not one "taken up and left alone", which the other device's next save
         // would replace.
-        self.claim_queue();
+        self.claim_queue(PlayerPress { origin: Who::Here, kind: What::Playing });
     }
 }
 

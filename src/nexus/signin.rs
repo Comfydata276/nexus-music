@@ -186,6 +186,15 @@ pub(super) fn line_configuration(event: LineEvent) {
     }
 }
 
+pub(super) fn line_preference(scope: core::AppScope, preference: live::Preference) {
+    let mut machine = machine();
+    if machine.started && !QUITTING.load(Ordering::SeqCst)
+        && let Some(event) = machine.line.as_mut().and_then(|driver| driver.preference(scope, preference))
+    {
+        line_step(&mut machine, event, live::now_ms());
+    }
+}
+
 fn line_step(machine: &mut Machine, event: LineEvent, at_ms: u64) {
     let given = given();
     let update = machine.client.line_happened(event, at_ms, &given);
