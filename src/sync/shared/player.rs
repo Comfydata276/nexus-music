@@ -254,6 +254,10 @@ impl Controller {
                 let Some((answer, clock)) = network.save_queue(write, Some(clock.into()), permit.clone()) else {
                     return queue_idle(serial, permit);
                 };
+                let fresh_opportunity = matches!(
+                    answer.outcome,
+                    queue::Outcome::Refused(queue::Refused::Late | queue::Refused::TooOld | queue::Refused::ConflictingReuse)
+                );
                 post(move |ctl| {
                     if ctl.sharing.network_serial.get() != serial || !permit.load(Ordering::Acquire) || !network.active() {
                         return queue_idle(serial, permit);
@@ -283,6 +287,9 @@ impl Controller {
                                 // The same scoped refresh supplies the losing save's queue read.
                                 ctl.refresh_shared();
                             } else {
+                                if outcome == Some(AfterSave::Refused) && fresh_opportunity {
+                                    ctl.settle_shared_queue();
+                                }
                                 ctl.write_shared_record();
                             }
                         });
