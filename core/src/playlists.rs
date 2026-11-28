@@ -14,6 +14,93 @@
 
 use crate::model::Playlist;
 
+/// The playlist the secret is kept in. A name the app keeps for itself, where linking is on.
+pub const PLAYLIST_NAME: &str = "Nexus Music link";
+
+/// Whether a playlist of the person's own may have this name: not this one, **where
+/// linking is in use**. An app in which it is not has no business with the name.
+pub fn reserved(name: &str) -> bool {
+    name.trim() == PLAYLIST_NAME
+}
+
+/// What the app says when a playlist of the person's own is given the name.
+pub const RESERVED: &str = "Nexus Music keeps that name for itself, for linking your devices. Choose another.";
+pub(crate) const LINK_MARK: &str = "nexus_music_link";
+pub(crate) const LINK_LAYOUT: u64 = 1;
+
+/// Why a playlist of the person's own may not have this name, if it may not. Each feature
+/// keeps a name to itself with its own words, and linking only where it is on (`linking`):
+/// with it off, nothing of it exists, and a playlist of its name is the person's own.
+pub fn kept_name(name: &str, linking: bool) -> Option<&'static str> {
+    if crate::step::reserved(name) {
+        Some(crate::step::RESERVED)
+    } else if linking && reserved(name) {
+        Some(RESERVED)
+    } else {
+        None
+    }
+}
+
+/// Whether a playlist of this name is left out of every ordinary listing of playlists:
+/// the one devices are kept in step through, always; and, where linking is on, the one
+/// that holds the secret. What is not listed is not opened, and a page that is not opened
+/// is not written to an app's cache of pages.
+pub fn unlisted(name: &str, linking: bool) -> bool {
+    name == crate::sync::PLAYLIST_NAME || (linking && name == PLAYLIST_NAME)
+}
+
+/// Whether a playlist's page may be written to an app's cache of pages on disk: never the
+/// one devices are kept in step through, whose comment is not a description; and never one
+/// whose comment is a linking record, **whatever the playlist is called**, and whether or
+/// not linking is on in this copy (it may be on in another, and what that one keeps there
+/// is a secret). A playlist renamed somewhere else (on the music server's own page, in
+/// another app) is an ordinary playlist to every listing, and its comment is still the
+/// record: a page that holds one is not written, and one found on disk is thrown away
+/// unread.
+///
+/// **By what it holds, and by nothing else.** A playlist that only has linking's name,
+/// with songs of the person's own or a description of their own, is theirs: its page is
+/// kept as any other is. So is one whose description merely looks like a record.
+pub fn page_may_be_kept(playlist: &str, comment: &str) -> bool {
+    playlist != crate::sync::PLAYLIST_NAME && !is_record(comment)
+}
+
+/// Whether a comment is a linking record: whether it **reads as one**. That is the mark
+/// with a layout this version knows and a well-formed secret; or the mark with a later
+/// layout, whose secret this version cannot know the form of and will not put on a disk.
+/// A description that only has the mark's name in it (with nothing behind it, with no
+/// secret, with a secret that is not one) is a description.
+pub fn is_record(comment: &str) -> bool {
+    matches!(link_comment(comment), LinkComment::Current(_) | LinkComment::Later(_))
+}
+
+/// Recognize the retired linking comment even if the playlist has been renamed.
+pub(crate) enum LinkComment {
+    Empty,
+    Broken,
+    Later(u64),
+    Current(zeroize::Zeroizing<[u8; 32]>),
+}
+
+pub(crate) fn link_comment(comment: &str) -> LinkComment {
+    if comment.is_empty() {
+        return LinkComment::Empty;
+    }
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(comment) else {
+        return LinkComment::Broken;
+    };
+    match fields.get(LINK_MARK).and_then(serde_json::Value::as_u64) {
+        None | Some(0) => LinkComment::Broken,
+        Some(layout) if layout > LINK_LAYOUT => LinkComment::Later(layout),
+        Some(_) => {
+            let bytes = fields.get("secret").and_then(serde_json::Value::as_str)
+                .and_then(crate::link::text::from_base64)
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+            bytes.map_or(LinkComment::Broken, |bytes| LinkComment::Current(zeroize::Zeroizing::new(bytes)))
+        }
+    }
+}
+
 /// Whether the server holds songs in this playlist that its answer leaves out. Navidrome keeps
 /// an entry whose song has gone missing from the library (its file gone, or a disk offline
 /// during a scan) and still counts it when told to remove the song at a position, but leaves
@@ -121,6 +208,67 @@ pub fn restoring(before: &[String], places: &[usize]) -> Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COMMENT: &str = r#"{"nexus_music_link":1,"secret":"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"}"#;
+
+    #[test]
+    fn the_names_the_app_keeps_for_itself() {
+        // Not listed: the sync record's always; linking's where linking is on. With it
+        // off, a playlist of that name is the person's own and is listed like any other.
+        assert!(unlisted("Nexus Music sync", false) && unlisted("Nexus Music sync", true));
+        assert!(unlisted("Nexus Music link", true) && !unlisted("Nexus Music link", false));
+        assert!(!unlisted("Morning mix", true));
+        // Not to be given to a playlist of the person's own, each with its own words.
+        assert_eq!(kept_name("Nexus Music link", false), None);
+        assert_eq!(kept_name("Nexus Music link", true), Some(RESERVED));
+        assert_eq!(kept_name("Nexus Music sync", false), Some(crate::step::RESERVED));
+        assert_eq!(kept_name("Nexus Music sync", true), Some(crate::step::RESERVED));
+        assert_eq!(kept_name("Morning mix", true), None);
+        // Never on disk, by what it holds, whether linking is on here or not.
+        assert!(page_may_be_kept("Morning mix", "For the walk to work"));
+        for (name, comment) in [("Nexus Music link", COMMENT), ("Nexus Music sync", ""), ("Renamed elsewhere", COMMENT), ("A later layout", r#"{"nexus_music_link":2,"key":"…"}"#)] {
+            assert!(!page_may_be_kept(name, comment), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_comment_is_a_record_only_if_it_reads_as_one() {
+        // The mark and a well-formed secret; or a later layout, whose secret this version
+        // cannot know the form of and so will not put on a disk.
+        let spaced = format!(" {COMMENT} ");
+        for record in [COMMENT, spaced.as_str(), r#"{"nexus_music_link":2,"key":"later"}"#, r#"{"nexus_music_link":9}"#] {
+            assert!(is_record(record), "{record}");
+        }
+        // A description that only looks like one is somebody's description: a key of that
+        // name with nothing behind it, a layout that is no layout, a secret that is not one.
+        let others = [
+            "",
+            "For the walk to work",
+            r#"{"nexus_music_sync":1}"#,
+            r#"["nexus_music_link"]"#,
+            r#""nexus_music_link""#,
+            "{nexus_music_link",
+            r#"{"nexus_music_link":null,"secret":7}"#,
+            r#"{"nexus_music_link":null}"#,
+            r#"{"nexus_music_link":0,"secret":"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"}"#,
+            r#"{"nexus_music_link":"1","secret":"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"}"#,
+            r#"{"nexus_music_link":1}"#,
+            r#"{"nexus_music_link":1,"secret":"x"}"#,
+            r#"{"nexus_music_link":1,"secret":"ICEiIyQl"}"#,
+            r#"{"nexus_music_link":1,"secret":7}"#,
+        ];
+        for other in others {
+            assert!(!is_record(other), "{other}");
+        }
+        // And a page is kept or not by that alone, for every playlist but the one devices
+        // are kept in step through: an ordinary playlist that has the name, and one whose
+        // description looks like a record and is not, are the person's own, cached as any.
+        assert!(!page_may_be_kept("Road trip", COMMENT) && !page_may_be_kept(PLAYLIST_NAME, COMMENT));
+        assert!(page_may_be_kept(PLAYLIST_NAME, "") && page_may_be_kept(PLAYLIST_NAME, "Songs for linking arms to"));
+        assert!(page_may_be_kept("Road trip", r#"{"nexus_music_link":null}"#) && page_may_be_kept("Road trip", ""));
+        assert!(!page_may_be_kept(crate::sync::PLAYLIST_NAME, ""));
+    }
+
 
     fn list(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
