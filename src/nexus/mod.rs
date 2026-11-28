@@ -75,6 +75,7 @@ use slint::ComponentHandle;
 use crate::ui;
 
 mod call;
+mod live;
 mod signin;
 pub mod vault;
 
@@ -464,6 +465,10 @@ pub fn probe_mode() -> Option<i32> {
         args.next();
         OWN.get_or_init(own_file);
         return Some(call::in_process(args));
+    }
+    if std::env::args_os().nth(1).is_some_and(|first| first == live::RESOLVE_ARG) {
+        args.next();
+        return Some(live::resolve_in_process(args));
     }
     probe_mode_with(args, true)
 }

@@ -1,0 +1,647 @@
+//! One worker per core-issued opening. It owns the only WebSocket and has no retry loop.
+use std::io::{self, Read, Write};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nexus_core::nexus::account::{self, NexusOrigin};
+use nexus_core::nexus::client::{
+    AnswerBody, AppScope, Client, Given, LineCursors, LineEffect, LineEvent, LineId, LinePermit, LineSend, LineUpdate,
+};
+use nexus_core::nexus::line;
+use socket2::{Domain, Socket, Type};
+use tungstenite::client::IntoClientRequest;
+use tungstenite::http::{Response, header};
+use tungstenite::protocol::{Message, WebSocketConfig};
+use tungstenite::{Error, HandshakeError};
+use zeroize::Zeroizing;
+
+use super::{own_program, signin, test_var};
+
+pub(super) const RESOLVE_ARG: &str = "--nexus-live-resolve";
+const POLL: Duration = Duration::from_millis(20);
+const READ_WAIT: Duration = Duration::from_millis(100);
+const WRITE_WAIT: Duration = Duration::from_secs(2);
+const MAX_ADDRESSES: usize = 16;
+const REFUSAL_BYTES: usize = 4096;
+
+/// One clock for core's permits, callbacks and wakeups. It includes suspended time.
+pub(super) fn now_ms() -> u64 {
+    #[cfg(windows)]
+    return unsafe {
+        // No arguments or pointers. The result is elapsed milliseconds since boot.
+        windows::Win32::System::SystemInformation::GetTickCount64()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // CLOCK_BOOTTIME is monotonic and includes sleep; time is a valid output buffer.
+        if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } == 0 {
+            return time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed().as_millis() as u64
+    }
+}
+
+/// Transport state held under the account machine's lock. Only the worker owns I/O.
+pub(super) struct Driver {
+    steering: bool,
+    scope: Option<AppScope>,
+    next_ms: Option<u64>,
+    opening: Option<LineId>,
+    worker: Option<(LineId, Worker)>,
+}
+
+impl Driver {
+    pub(super) fn new(steering: bool) -> Self {
+        Self { steering, scope: None, next_ms: None, opening: None, worker: None }
+    }
+
+    pub(super) fn wake(&self) -> Option<(AppScope, u64)> {
+        Some((self.scope?, self.next_ms?))
+    }
+
+    pub(super) fn reduce(&mut self, client: &mut Client, mut update: LineUpdate, at_ms: u64, given: &Given) -> LineUpdate {
+        let scope = client.app_session().map(|session| session.scope);
+        let fresh = scope.is_some_and(|scope| self.scope.is_none_or(|before| !before.same_session(scope)));
+        self.scope = scope;
+        if let Some(scope) = scope.filter(|_| fresh) {
+            let event = LineEvent::Configure {
+                scope,
+                steering: self.steering,
+                sharing: false,
+                eligible_until_ms: Some(u64::MAX),
+                cursors: LineCursors::default(),
+            };
+            merge(&mut update, client.line_happened(event, at_ms, given));
+        }
+        if let Some(line) = self.effects(&mut update) {
+            let mut closed = client.line_happened(LineEvent::Closed { line }, at_ms, given);
+            self.effects(&mut closed);
+            merge(&mut update, closed);
+        }
+        update
+    }
+
+    /// Cancellation takes effect in the same core turn, including for an Open waiting
+    /// behind a durable keep. Send routes only permits and never waits for the writer.
+    fn effects(&mut self, update: &mut LineUpdate) -> Option<LineId> {
+        let mut failed = None;
+        update.effects.retain(|effect| match effect {
+            LineEffect::Cancel { line } => {
+                if self.opening == Some(*line) {
+                    self.opening = None;
+                }
+                if self.worker.as_ref().is_some_and(|(id, _)| id == line) {
+                    self.worker = None;
+                }
+                false
+            }
+            LineEffect::Open { permit, .. } => {
+                self.opening = Some(permit.line);
+                true
+            }
+            LineEffect::Send { permit } => {
+                if !self.worker.as_ref().is_some_and(|(id, worker)| *id == permit.line && worker.send(*permit)) {
+                    failed = Some(permit.line);
+                }
+                false
+            }
+            // W12 drives Fetch when it configures sharing. W13 marks Dispatch at
+            // ingress and forwards steering effects to the serialized player.
+            LineEffect::Fetch { .. } | LineEffect::Ready { .. } | LineEffect::Places { .. }
+                | LineEffect::Dispatch { .. } | LineEffect::Delivery { .. } => false,
+            LineEffect::Show { .. } => true,
+        });
+        self.next_ms = update.next_ms;
+        failed
+    }
+
+    /// Apply the Open only after the ordinary effects, using the origin of the now-kept
+    /// session. The grant at the wire independently confirms it is the verified origin.
+    pub(super) fn open(&mut self, permit: LinePermit, deadline_ms: u64, nexus: Option<&str>) -> bool {
+        if self.opening != Some(permit.line) {
+            return true;
+        }
+        self.opening = None;
+        let worker = nexus.filter(|_| now_ms() < deadline_ms)
+            .and_then(|nexus| Worker::start(permit, deadline_ms, nexus));
+        if let Some(worker) = worker {
+            self.worker = Some((permit.line, worker));
+            return true;
+        }
+        false
+    }
+}
+
+fn merge(update: &mut LineUpdate, next: LineUpdate) {
+    update.things.extend(next.things);
+    update.effects.extend(next.effects);
+    update.next_ms = next.next_ms;
+}
+
+#[derive(Default)]
+struct Cancel {
+    stopped: AtomicBool,
+    socket: Mutex<Option<TcpStream>>,
+}
+
+impl Cancel {
+    fn check(&self) -> io::Result<()> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Ok(())
+    }
+
+    fn attach(&self, socket: &TcpStream) -> io::Result<()> {
+        let mut slot = self.socket.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.check()?;
+        *slot = Some(socket.try_clone()?);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Some(socket) = self.socket.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct Worker {
+    cancel: Arc<Cancel>,
+    inbox: SyncSender<LinePermit>,
+}
+
+impl Worker {
+    fn start(permit: LinePermit, deadline_ms: u64, nexus: &str) -> Option<Self> {
+        let address = NexusOrigin::typed(nexus).ok()?.call(line::LIVE).ok()?;
+        let origin = address.origin();
+        let https = address.wire();
+        let url = format!("wss://{}", https.strip_prefix("https://")?);
+        let host = origin.host().trim_matches(['[', ']']).to_owned();
+        let port = origin.port();
+        let cancel = Arc::new(Cancel::default());
+        let stopping = cancel.clone();
+        let (inbox, incoming) = mpsc::sync_channel(line::MAX_WAITING_MESSAGES);
+        std::thread::Builder::new().name("nexus-live".into()).spawn(move || {
+            let line = permit.line;
+            let result = open(&host, port, &url, permit, deadline_ms, &stopping, &incoming);
+            if stopping.check().is_ok() {
+                signin::line_event(result);
+            }
+            stopping.stop();
+        }).ok()?;
+        Some(Self { cancel, inbox })
+    }
+
+    fn send(&self, permit: LinePermit) -> bool {
+        self.inbox.try_send(permit).is_ok()
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Interrupt TLS/WS I/O through the underlying socket. Never join on the window.
+        self.cancel.stop();
+    }
+}
+
+/// Name lookup can block within the OS. Keep it in a killable child, with no bearer or
+/// account data. Small enough to fit in the pipe before waiting for the child to exit.
+pub(super) fn resolve_in_process(mut args: impl Iterator<Item = std::ffi::OsString>) -> i32 {
+    let Some(host) = args.next().and_then(|host| host.into_string().ok()) else { return 2 };
+    let Some(port) = args.next().and_then(|port| port.to_str()?.parse::<u16>().ok()) else { return 2 };
+    if args.next().is_some() {
+        return 2;
+    }
+    let Ok(addresses) = (host.as_str(), port).to_socket_addrs() else { return 2 };
+    let mut stdout = io::stdout().lock();
+    for address in addresses.take(MAX_ADDRESSES) {
+        if writeln!(stdout, "{address}").is_err() {
+            return 2;
+        }
+    }
+    0
+}
+
+fn within(cancel: &Cancel, deadline: u64) -> io::Result<()> {
+    cancel.check()?;
+    if now_ms() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn resolve(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let program = own_program().ok_or(io::ErrorKind::NotFound)?;
+    let mut command = Command::new(program);
+    command.args([RESOLVE_ARG, host, &port.to_string()]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, as with ordinary asks.
+    }
+    let mut child = command.spawn()?;
+    let status = loop {
+        if let Err(error) = within(cancel, deadline) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::sleep(POLL),
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+    };
+    if !status.success() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut text = String::new();
+    child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?.take(1024).read_to_string(&mut text)?;
+    Ok(text.lines().take(MAX_ADDRESSES).filter_map(|line| line.parse().ok()).collect())
+}
+
+fn connect(address: SocketAddr, cancel: &Cancel, deadline: u64) -> io::Result<TcpStream> {
+    let socket = Socket::new(Domain::for_address(address), Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    match socket.connect(&address.into()) {
+        Ok(()) => {}
+        Err(error) if connecting(&error) => loop {
+            within(cancel, deadline)?;
+            if let Some(error) = socket.take_error()? {
+                return Err(error);
+            }
+            if socket.peer_addr().is_ok() {
+                break;
+            }
+            std::thread::sleep(POLL);
+        },
+        Err(error) => return Err(error),
+    }
+    socket.set_nonblocking(false)?;
+    let socket: TcpStream = socket.into();
+    socket.set_nodelay(true)?;
+    cancel.attach(&socket)?;
+    Ok(socket)
+}
+
+fn connecting(error: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::EINPROGRESS) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::WouldBlock
+}
+
+fn open(
+    host: &str, port: u16, url: &str, permit: LinePermit, deadline: u64, cancel: &Cancel, inbox: &Receiver<LinePermit>,
+) -> LineEvent {
+    let closed = LineEvent::Closed { line: permit.line };
+    let Ok(stream) = transport(host, port, cancel, deadline) else { return closed };
+    let mut stream = Wire { stream, cancel, opening: Some((permit, url)), deadline: Some(deadline), frame: false };
+    drive(&mut stream, url, permit.line, inbox)
+}
+
+fn transport(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<Transport> {
+    within(cancel, deadline)?;
+    // The Wine lab terminates HTTPS for ordinary calls separately. The only plaintext
+    // endpoint is a loopback test peer, selected in a development build.
+    let plain = test_var("NEXUS_TEST_LIVE_LOOPBACK_PORT").and_then(|port| port.parse::<u16>().ok())
+        .filter(|_| host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()));
+    let addresses = resolve(host, plain.unwrap_or(port), cancel, deadline)?;
+    for address in addresses {
+        within(cancel, deadline)?;
+        let attempt = deadline.min(now_ms().saturating_add(4_000));
+        let Ok(tcp) = connect(address, cancel, attempt) else { continue };
+        let remaining = Duration::from_millis(deadline.saturating_sub(now_ms()).max(1));
+        tcp.set_read_timeout(Some(remaining))?;
+        tcp.set_write_timeout(Some(remaining))?;
+        if plain.is_some() {
+            return Ok(Transport::Plain(tcp));
+        }
+        let tls = native_tls::TlsConnector::new().map_err(|_| io::ErrorKind::ConnectionAborted)?;
+        return tls.connect(host, tcp).map(Transport::Tls).map_err(|_| io::ErrorKind::ConnectionAborted.into());
+    }
+    Err(io::ErrorKind::NotConnected.into())
+}
+
+enum Transport {
+    Tls(native_tls::TlsStream<TcpStream>),
+    Plain(TcpStream),
+}
+
+impl Transport {
+    fn tcp(&self) -> &TcpStream {
+        match self {
+            Self::Tls(stream) => stream.get_ref(),
+            Self::Plain(stream) => stream,
+        }
+    }
+}
+
+impl Read for Transport {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(stream) => stream.read(bytes),
+            Self::Plain(stream) => stream.read(bytes),
+        }
+    }
+}
+
+impl Write for Transport {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tls(stream) => stream.write(bytes),
+            Self::Plain(stream) => stream.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tls(stream) => stream.flush(),
+            Self::Plain(stream) => stream.flush(),
+        }
+    }
+}
+
+/// Tungstenite formats the upgrade without secrets. Inject the core's checked grant at
+/// the first transport write, outside the library's HTTP request trace.
+struct Wire<'a> {
+    stream: Transport,
+    cancel: &'a Cancel,
+    opening: Option<(LinePermit, &'a str)>,
+    deadline: Option<u64>,
+    frame: bool,
+}
+
+impl Wire<'_> {
+    fn check(&self) -> io::Result<()> {
+        match self.deadline {
+            Some(deadline) => within(self.cancel, deadline),
+            None => self.cancel.check(),
+        }
+    }
+
+    fn write_opening(&mut self, permit: LinePermit, url: &str, bytes: &[u8]) -> io::Result<usize> {
+        let Some(head) = bytes.strip_suffix(b"\r\n\r\n") else { return Err(io::ErrorKind::InvalidData.into()) };
+        let Some(LineSend::Upgrade(opening)) = signin::line_grant(permit) else { return Err(io::ErrorKind::PermissionDenied.into()) };
+        if opening.url != url || opening.method != line::METHOD || now_ms() >= opening.deadline_ms
+            || account::Session::from_authorization(opening.authorization.expose()).is_none()
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut request = Zeroizing::new(head.to_vec());
+        write!(request, "\r\n{}: {}", line::AUTHORIZATION_HEADER, opening.authorization.expose())?;
+        for (name, value) in opening.headers {
+            write!(request, "\r\n{name}: {value}")?;
+        }
+        request.extend_from_slice(b"\r\n\r\n");
+        self.check()?;
+        if !signin::line_io_allowed() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.stream.write_all(&request)?;
+        Ok(bytes.len())
+    }
+}
+
+impl Read for Wire<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        self.stream.read(bytes)
+    }
+}
+
+impl Write for Wire<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        if !signin::line_io_allowed() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if let Some((permit, url)) = self.opening.take() {
+            return self.write_opening(permit, url, bytes);
+        }
+        if !self.frame {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.stream.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.check()?;
+        self.stream.flush()
+    }
+}
+
+fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(16 * 1024)
+        .write_buffer_size(0)
+        .max_write_buffer_size(line::MAX_TEXT_BYTES + 32)
+        .max_frame_size(Some(line::MAX_TEXT_BYTES))
+        .max_message_size(Some(line::MAX_TEXT_BYTES))
+}
+
+fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePermit>) -> LineEvent {
+    let closed = LineEvent::Closed { line };
+    let malformed = LineEvent::Malformed { line };
+    let Ok(request) = url.into_client_request() else { return closed };
+    let (mut ws, answer) = match tungstenite::client::client_with_config(request, &mut *wire, Some(config())) {
+        Ok(upgraded) => upgraded,
+        Err(HandshakeError::Failure(Error::Http(answer))) => {
+            return LineEvent::Rejected { line, status: answer.status().as_u16(), body: refusal(*answer, wire) };
+        }
+        Err(HandshakeError::Failure(Error::Capacity(_) | Error::Protocol(_) | Error::Utf8(_))) => return malformed,
+        Err(_) => return closed,
+    };
+    if answer.headers().contains_key(header::SEC_WEBSOCKET_EXTENSIONS) || answer.headers().contains_key(header::SEC_WEBSOCKET_PROTOCOL) {
+        return malformed;
+    }
+    let wire = ws.get_mut();
+    if wire.stream.tcp().set_read_timeout(Some(READ_WAIT)).is_err() || wire.stream.tcp().set_write_timeout(Some(WRITE_WAIT)).is_err() {
+        return closed;
+    }
+    wire.deadline = None; // Core retains the opening-to-Ready deadline.
+    signin::line_event(LineEvent::Upgraded { line });
+    loop {
+        if ws.get_mut().cancel.check().is_err() {
+            return closed;
+        }
+        // Alternate ingress and egress even with a full inbox or a continuously busy reader.
+        match inbox.try_recv() {
+            Ok(permit) => {
+                if let Some(LineSend::Text(text)) = signin::line_grant(permit) {
+                    ws.get_mut().frame = true;
+                    let sent = ws.send(Message::Text(text.expose().into()));
+                    ws.get_mut().frame = false;
+                    if sent.is_err() {
+                        return closed; // Never flush or retry a partially written frame.
+                    }
+                }
+            }
+            Err(TryRecvError::Disconnected) => return closed,
+            Err(TryRecvError::Empty) => {}
+        }
+        let receive_until = now_ms().saturating_add(READ_WAIT.as_millis() as u64);
+        ws.get_mut().deadline = Some(receive_until);
+        let received = ws.read();
+        ws.get_mut().deadline = None;
+        match received {
+            Ok(Message::Text(text)) => signin::line_event(LineEvent::Text { line, body: AnswerBody::new(text.as_str().as_bytes().to_vec()) }),
+            Ok(Message::Close(_)) => return closed,
+            // The Nexus heartbeat is application text. Stock tungstenite would enqueue
+            // automatic replies to Ping and Close; the unarmed writer cannot emit them.
+            Ok(_) | Err(Error::Capacity(_) | Error::Protocol(_) | Error::Utf8(_)) => return malformed,
+            Err(Error::Io(error)) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+            Err(_) => return closed,
+        }
+    }
+}
+
+fn refusal(answer: Response<Option<Vec<u8>>>, wire: &mut Wire<'_>) -> AnswerBody {
+    let (head, tail) = answer.into_parts();
+    let mut body = tail.unwrap_or_default();
+    let mut lengths = head.headers.get_all(header::CONTENT_LENGTH).iter();
+    let length = lengths.next().and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<usize>().ok());
+    if let Some(length) = length
+        && length <= REFUSAL_BYTES && body.len() <= length
+        && lengths.next().is_none() && !head.headers.contains_key(header::TRANSFER_ENCODING)
+        && !head.status.is_redirection()
+    {
+        let buffered = body.len();
+        body.resize(length, 0);
+        if wire.read_exact(&mut body[buffered..]).is_ok() {
+            return AnswerBody::new(body);
+        }
+    }
+    AnswerBody::new(Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (second, _) = listener.accept().unwrap();
+        (first, second)
+    }
+
+    #[test]
+    fn shutdown_interrupts_a_waiting_reader_and_closes_the_peer() {
+        let (mut client, mut peer) = pair();
+        client.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let cancel = Cancel::default();
+        cancel.attach(&client).unwrap();
+        let (enter, began) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            enter.send(()).unwrap();
+            assert!(!matches!(client.read(&mut [0]), Ok(1)));
+        });
+        began.recv().unwrap();
+        std::thread::sleep(POLL);
+        let began = Instant::now();
+        cancel.stop();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        reader.join().unwrap();
+        eprintln!("cancel to closed and reader joined: {:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn shutdown_interrupts_a_writer_when_the_peer_is_not_reading() {
+        let (mut client, _peer) = pair();
+        socket2::SockRef::from(&client).set_send_buffer_size(4096).unwrap();
+        client.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+        let cancel = Cancel::default();
+        cancel.attach(&client).unwrap();
+        let (enter, began) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let bytes = vec![0; line::MAX_TEXT_BYTES];
+            enter.send(()).unwrap();
+            // Fill even the OS socket buffers. The peer never consumes any bytes.
+            loop {
+                if client.write_all(&bytes).is_err() {
+                    return;
+                }
+            }
+        });
+        began.recv().unwrap();
+        std::thread::sleep(POLL);
+        let began = Instant::now();
+        cancel.stop();
+        writer.join().unwrap();
+        eprintln!("cancel to blocked writer joined: {:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn no_pong_or_close_can_be_written_by_the_reader() {
+        use tungstenite::{WebSocket, protocol::Role};
+        let (client, mut peer) = pair();
+        let cancel = Cancel::default();
+        let wire = Wire { stream: Transport::Plain(client), cancel: &cancel, opening: None, deadline: None, frame: false };
+        let mut socket = WebSocket::from_raw_socket(wire, Role::Client, Some(config()));
+        peer.write_all(&[0x89, 0, 0x88, 0]).unwrap();
+        assert!(matches!(socket.read(), Ok(Message::Ping(_))));
+        assert!(matches!(socket.flush(), Err(Error::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied));
+        drop(socket);
+        peer.set_read_timeout(Some(READ_WAIT)).unwrap();
+        assert!(!matches!(peer.read(&mut [0]), Ok(1)));
+    }
+
+    #[test]
+    fn frame_and_assembled_message_limits_are_both_the_core_cap() {
+        use tungstenite::{WebSocket, protocol::Role};
+        use tungstenite::protocol::frame::{Frame, coding::{Data, OpCode}};
+        let more = vec![b'a'; line::MAX_TEXT_BYTES];
+        let frames = [
+            vec![Frame::message([more.as_slice(), b"a"].concat(), OpCode::Data(Data::Text), true)],
+            vec![Frame::message(more, OpCode::Data(Data::Text), false), Frame::message(vec![b'a'], OpCode::Data(Data::Continue), true)],
+        ];
+        for frames in frames {
+            let mut bytes = Vec::new();
+            for frame in frames {
+                frame.format(&mut bytes).unwrap();
+            }
+            let mut socket = WebSocket::from_raw_socket(io::Cursor::new(bytes), Role::Client, Some(config()));
+            assert!(matches!(socket.read(), Err(Error::Capacity(_))));
+        }
+    }
+
+    #[test]
+    fn refusal_requires_a_complete_bounded_body_and_ignores_redirect_payloads() {
+        let (client, mut peer) = pair();
+        let cancel = Cancel::default();
+        let mut wire = Wire { stream: Transport::Plain(client), cancel: &cancel, opening: None, deadline: None, frame: false };
+        peer.write_all(b"dy").unwrap();
+        let reply = |status, len| Response::builder().status(status).header(header::CONTENT_LENGTH, len).body(Some(b"bo".to_vec())).unwrap();
+        // AnswerBody's deliberately opaque Debug describes only the number of bytes.
+        assert_eq!(format!("{:?}", refusal(reply(401, 4), &mut wire)), "AnswerBody(4 bytes)");
+        assert_eq!(format!("{:?}", refusal(reply(302, 4), &mut wire)), "AnswerBody(0 bytes)");
+        assert_eq!(format!("{:?}", refusal(reply(401, REFUSAL_BYTES + 1), &mut wire)), "AnswerBody(0 bytes)");
+        drop(peer);
+        assert_eq!(format!("{:?}", refusal(reply(401, 4), &mut wire)), "AnswerBody(0 bytes)");
+    }
+}
