@@ -2203,3 +2203,43 @@ mod tests {
         eprintln!("{:<58} {:>7.1} microseconds", "a library of fifty thousand songs put in place", began.elapsed().as_secs_f64() * 1e6 / 20.0);
     }
 }
+
+/// A Nexus peer frame taken off the line. Build this from the Dispatch effect
+/// at ingress before posting to the player. Decoding happens here so large
+/// state and queue payloads arrive at the player as data.
+pub struct MarkedPeer {
+    pub(super) line: crate::nexus::client::LineId,
+    pub(super) frame: crate::nexus::line::FromPeer,
+    pub(super) decoded: PeerPayload,
+}
+
+pub(super) enum PeerPayload {
+    Ask(Option<(super::message::LiveAsk, u64)>),
+    Answer(Option<super::message::LiveAnswer>, Option<super::message::LiveState>),
+    State(Option<super::message::LiveState>),
+}
+
+impl MarkedPeer {
+    pub fn at_ingress(line: crate::nexus::client::LineId, frame: crate::nexus::line::FromPeer) -> Self {
+        use crate::nexus::line::PeerKind;
+        use super::message::{LiveAnswer, LiveAsk, LiveState};
+
+        let decoded = match frame.kind {
+            PeerKind::Ask => PeerPayload::Ask(LiveAsk::read(&frame.payload)),
+            PeerKind::Answer => {
+                match LiveAnswer::read_with_state(&frame.payload) {
+                    Some((result, state)) => PeerPayload::Answer(Some(result), state),
+                    None => PeerPayload::Answer(None, LiveState::read(&frame.payload)),
+                }
+            }
+            PeerKind::State => PeerPayload::State(LiveState::read(&frame.payload)),
+        };
+        Self { line, frame, decoded }
+    }
+}
+
+impl std::fmt::Debug for MarkedPeer {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("MarkedPeer").field("line", &self.line).field("frame", &self.frame).finish()
+    }
+}
