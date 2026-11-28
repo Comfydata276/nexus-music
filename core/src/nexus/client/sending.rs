@@ -360,11 +360,11 @@ impl Client {
     /// earlier life is retired at once, so that nothing of it is posted (its batch fails
     /// `waits_for`, its answers and reads are dropped) and the new life's events go at the
     /// next thing that changes.
-    pub(super) fn retire_life(&mut self, life: u64) {
+    pub(super) fn retire_life(&mut self, life: u64, out: &mut Vec<Do>) {
         let Some(live) = self.live.as_mut() else { return };
-        live.flight.retain(|flight| match &flight.what {
+        live.retain_flights(out, |what| match what {
             Purpose::Events { batch, .. } => batch.life() >= life,
-            Purpose::App { endpoint, life: asked, .. } if endpoint.life_bound() => *asked >= life,
+            Purpose::App { endpoint, scope, .. } if endpoint.life_bound() => scope.life >= life,
             _ => true,
         });
         live.sending.reset();

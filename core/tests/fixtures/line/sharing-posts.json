@@ -1,0 +1,11 @@
+{
+  "scope": {"generation":1,"backend":"11111111111111111111111111111111","account":7,"session":70,"restore":2,"life":1},
+  "device": 3,
+  "calls": [
+    {"path":"/nexus/api/record-read","request":"../record/record-read.json","reply":"../record/record-read.reply.json","max_body":1048576},
+    {"path":"/nexus/api/record-write","request":"../record/record-write.json","reply":"../record/record-write.reply.json","max_body":4096},
+    {"path":"/nexus/api/queue-read","request":"../queue/queue-read.json","reply":"../queue/queue-read-done.json","max_body":1048576},
+    {"path":"/nexus/api/queue-save","request":"../queue/queue-save.json","reply":"../queue/queue-save-done.json","max_body":4096},
+    {"path":"/nexus/api/recent-starts","request":"../record/recent-starts.json","reply":"../record/recent-starts.reply.json","max_body":1048576}
+  ]
+}

@@ -188,9 +188,10 @@ pub const TYPED_MAX_BYTES: usize = 1024;
 pub const TICK_MS: u64 = 60 * 1000;
 /// The most a `hello` answer may be (proto's own bound).
 pub const HELLO_MAX_BYTES: usize = proto::HELLO_MAX_BYTES;
-/// The most asks waited for at once. Each kind of ask is one at a time, so this is never
-/// reached; it is the bound that makes that certain.
+/// The most asks waited for at once.
 const FLIGHT_MAX: usize = 8;
+/// Feature asks may use only half the slots so account work can proceed.
+const APP_FLIGHT_MAX: usize = 4;
 /// The most pages of the devices list read, one after another.
 // the design does not say. account allows 256 devices to a page.
 const DEVICE_PAGES_MAX: usize = 4;
@@ -1029,7 +1030,7 @@ enum Purpose {
     Events { account: JournalAccount, batch: events::Batch },
     /// The Diagnostics report (14.4).
     Diagnostics,
-    App { request: u64, endpoint: app_calls::Endpoint, life: u64 },
+    App { request: u64, endpoint: app_calls::Endpoint, scope: AppScope, write: Option<super::write::Identity> },
 }
 
 impl Purpose {
@@ -1301,6 +1302,7 @@ impl Client {
         let Some(flight) = self.live.as_ref().and_then(|live| live.flight.iter().find(|flight| flight.id == ask)) else { return false };
         match &flight.what {
             Purpose::Tell { backend, origin, .. } => self.seen(origin) == Some(*backend),
+            Purpose::App { endpoint, scope, .. } if endpoint.sharing() => self.sharing_current(*scope),
             _ => true,
         }
     }
