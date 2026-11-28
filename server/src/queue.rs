@@ -1,6 +1,7 @@
 //! The app's bounded queue save and fetch. The keeper owns the durable turn.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::{
     Extension, Router,
@@ -10,7 +11,7 @@ use axum::{
     routing::post,
 };
 use nexus_core::nexus::{
-    account::{self, NotSignedIn, Refusal, Reply, RequestHead},
+    account::{self, NotSignedIn, Refusal, Reply, RequestHead, SessionId},
     kept::Fingerprint,
     line::{Kind, SharingPost},
     queue::{READ_BYTES, ReadRequest, SAVE_BYTES, SaveRequest},
@@ -34,6 +35,32 @@ pub(crate) const ROUTES: [Route; 2] = [
 /// Sharing time at complete HTTP body ingress, before waiting on the writer.
 #[derive(Clone, Copy)]
 pub(crate) struct ReceivedAt(pub u64);
+
+#[derive(Default)]
+pub(crate) struct SaveSlots(Arc<Mutex<HashSet<SessionId>>>);
+
+impl SaveSlots {
+    pub(crate) fn take(&self, session: SessionId) -> Result<SaveSlot, Refusal> {
+        if !self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(session) {
+            return Err(events::busy());
+        }
+        Ok(Arc::new(SaveLease { slots: self.0.clone(), session }))
+    }
+}
+
+/// The listener holds one while reading. The writer keeps a copy until its turn ends.
+pub(crate) type SaveSlot = Arc<SaveLease>;
+
+pub(crate) struct SaveLease {
+    slots: Arc<Mutex<HashSet<SessionId>>>,
+    session: SessionId,
+}
+
+impl Drop for SaveLease {
+    fn drop(&mut self) {
+        self.slots.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.session);
+    }
+}
 
 #[derive(Clone)]
 struct Calls {
@@ -62,6 +89,7 @@ async fn read(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Re
 async fn save(
     State(calls): State<Calls>,
     Extension(ReceivedAt(received_at)): Extension<ReceivedAt>,
+    slot: Option<Extension<SaveSlot>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
@@ -70,6 +98,7 @@ async fn save(
     };
     let head = RequestHead { speaks: request.head.speaks, restore: request.head.restore };
     let reply = calls.turn(&headers, head, move |sharing, registry| {
+        let _slot = slot;
         let account = sharing.scope().account;
         let written = match sharing.save_queue(&request, received_at, |device| {
             registry.and_then(|lines| lines.current_place(account, device))

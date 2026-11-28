@@ -230,21 +230,36 @@ async fn placed_sound_needs_the_current_place_and_ends_on_close_or_replacement()
 }
 
 #[tokio::test]
-async fn concurrent_retries_write_once_and_cannot_reuse_the_number_for_another_queue() {
-    let rig = Rig::new("queue-concurrent", 2, &[2], false).await;
+async fn one_queue_save_per_session_allows_other_sessions_and_later_receipt_replay() {
+    let rig = Rig::new("queue-concurrent", 2, &[2, 1], false).await;
     let (mut observer, _) = rig.open(1).await;
     let original = Save::new(&rig, 0, 1, 0, 0);
-    let (a, b) = tokio::join!(original.run(), original.run());
-    assert_eq!(a, b);
-    say(&rig, &a, 0, 1);
+    let body = original.bytes();
+    let mut first = admitted_body(&rig, 0, body.len()).await;
+    // Refuse the competing save before it sends a body, even on the same number.
+    let mut second = Wire::connect(rig.at, None).await;
+    let head = second.request(&post_head(SAVE, &rig.devices[0].bearer, body.len())).await;
+    let refused = second.body(&head).await;
+    assert_eq!(account::read_reply::<SaveAnswer>(head.status, &refused).unwrap(),
+        Reply::Refused(Refusal::Busy { retry_after_seconds: None }));
+    say(&rig, &Save::new(&rig, 2, 1, 0, 0).run().await, 2, 1);
+
+    first.send(&body).await.unwrap();
+    let head = first.head().await;
+    let (accepted, _) = saved(&head, &first.body(&head).await);
+    assert_eq!(original.run().await, accepted);
+    say(&rig, &accepted, 0, 1);
     assert!(matches!(observer.frame().await, Some(ServerFrame::Notice(n)) if n.kind == Kind::Queue && n.revision == 1));
     let mut different = Save::new(&rig, 0, 1, 0, 0);
     different.body["write"]["payload"]["queue"]["position_ms"] = json!(123);
     assert_eq!(different.run().await.outcome, Outcome::Refused(queue::Refused::ConflictingReuse));
     assert!(observer.frame_within(NO_FRAME).await.is_err());
     assert_eq!(current(&rig, 1).await.authority.unwrap().queue.position_ms(), 0);
-    rig.accounts.desk.ask(|keeper| {
-        let row_count: i64 = keeper.data().connection().query_row("SELECT count(*) FROM sharing_receipts", [], |row| row.get(0)).unwrap();
+    let account = i64::try_from(rig.devices[0].account.get()).unwrap();
+    rig.accounts.desk.ask(move |keeper| {
+        let row_count: i64 = keeper.data().connection().query_row(
+            "SELECT count(*) FROM sharing_receipts WHERE account = ?1", [account], |row| row.get(0),
+        ).unwrap();
         assert_eq!(row_count, 1);
     }).await.unwrap();
 }

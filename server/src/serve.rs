@@ -161,6 +161,7 @@ pub struct Shell {
     requests: Option<Arc<crate::requests::Requests>>,
     live: Option<Arc<Live>>,
     request_answers: Semaphore,
+    queue_saves: crate::queue::SaveSlots,
     open: AtomicUsize,
     serving: AtomicUsize,
     refused: [AtomicU64; REFUSALS.len()],
@@ -219,7 +220,7 @@ impl Shell {
 
     /// As [`Shell::with_routes`], with the proxy at an address or by a name ([`Proxy`]).
     pub fn with_proxy(proxy: impl Into<Proxy>, router: Router, routes: Vec<Route>) -> Arc<Self> {
-        Arc::new(Shell { proxy: proxy.into(), router, routes, admit: None, requests: None, live: None, request_answers: Semaphore::new(8), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
+        Arc::new(Shell { proxy: proxy.into(), router, routes, admit: None, requests: None, live: None, request_answers: Semaphore::new(8), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
     }
 
     #[cfg(test)]
@@ -686,9 +687,20 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
     // The session, before a byte of the body is read (one check for every route, the
     // backend's): a route that needs one is refused at once without it, or with one of the
     // other kind; one that has it is handed who is calling.
+    let queue_save = parts.uri.path() == crate::queue::SAVE_PATH;
+    let mut save_slot = None;
     if let Some((callers, shown)) = check {
         match crate::accounts::admit::before_body(callers, shown) {
             Ok(Some(caller)) => {
+                if queue_save {
+                    match shell.queue_saves.take(caller.session) {
+                        Ok(slot) => {
+                            parts.extensions.insert(slot.clone());
+                            save_slot = Some(slot);
+                        }
+                        Err(reason) => return Ok(session_response(crate::accounts::session::refused(reason))),
+                    }
+                }
                 parts.extensions.insert(caller);
             }
             Ok(None) => {}
@@ -706,7 +718,7 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
         }
         Ok(Ok(bytes)) => Bytes::from(bytes),
     };
-    if parts.uri.path() == crate::queue::SAVE_PATH && let Some(admit) = &shell.admit {
+    if queue_save && let Some(admit) = &shell.admit {
         parts.extensions.insert(crate::queue::ReceivedAt(admit.sharing_now()));
     }
     // Requests may wait longer for an upstream search. Bound those answers
@@ -742,6 +754,7 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
         Ok(Ok(Err(never))) => match never {},
     };
     finish(&mut response);
+    drop(save_slot);
     Ok(response)
 }
 
