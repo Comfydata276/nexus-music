@@ -725,6 +725,8 @@ fn remote_takeover_route_for_every_design_15_10_cell() {
         (Untrusted, Control(Previous), true, Ignore),
         (Untrusted, Start, false, Ignore),
         (LocalMayPlay, Start, true, TakeOverAndCountFallback),
+        (LocalMayPlay, Control(Toggle), false, TakeOverAndCountFallback),
+        (LocalMayPlay, Control(Toggle), true, TakeOverAndCountFallback),
         (LocalMayPlay, Control(Play(true)), false, TakeOverAndCountFallback),
         (LocalMayPlay, Control(Play(false)), true, Ignore),
         (LocalMayPlay, ResumeProbe, false, Ignore),

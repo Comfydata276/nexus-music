@@ -117,7 +117,7 @@ impl PhoneRouting {
             (Untrusted, _) | (_, ResumeProbe) => Ignore,
             (ColdReceiver, _) => Existing,
             (OwnDevice | HostedJamGuest, _) => Ignore,
-            (LocalMayPlay, Start | Control(Press::Play(true))) => TakeOverAndCountFallback,
+            (LocalMayPlay, Start | Control(Press::Play(true) | Press::Toggle)) => TakeOverAndCountFallback,
             (LocalMayPlay, _) => Ignore,
             (App, Control(press)) => Remote(press),
             (App, Start) => RemoteStart,
