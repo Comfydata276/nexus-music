@@ -54,12 +54,20 @@ pub enum Disposition {
     },
 }
 
+/// Proven adoption of a released music login by a Nexus profile. Omit when ambiguous.
+pub struct AdoptedLogin<'a> {
+    pub owner: SeedMark,
+    pub tag: &'a str,
+}
+
 /// The released apps keep a dated agreement and ordered, account-tagged local intentions.
 pub struct LocalSeed<'a> {
+    pub agreed_owner: Option<SeedMark>,
+    pub added_owner: Option<SeedMark>,
     pub choices: &'a Choices,
     pub added: &'a Notes,
     /// Exact released address/user key of the adopted music login.
-    pub legacy_account: &'a str,
+    pub legacy_account: Option<AdoptedLogin<'a>>,
     pub now: i64,
 }
 
@@ -69,6 +77,9 @@ impl Outbox {
     }
     pub fn restore(scope: Scope, pending: VecDeque<Edit>) -> Self {
         Self { scope, pending }
+    }
+    pub fn scope(&self) -> Scope {
+        self.scope
     }
     pub fn pending(&self) -> &VecDeque<Edit> {
         &self.pending
@@ -108,20 +119,30 @@ impl Outbox {
             }
             Ok(())
         };
-        let a = &local.choices.agreed;
+        let login = local
+            .legacy_account
+            .filter(|login| login.owner == owner && !login.tag.is_empty());
         let waiting: Vec<_> = local
             .choices
             .waiting
             .iter()
-            .filter(|w| w.account == local.legacy_account)
+            .filter(|w| login.as_ref().is_some_and(|login| w.account == login.tag))
             .collect();
-        let base = Shared {
-            pins: a.pins.clone(),
-            pins_at: a.pins_at,
-            theme: a.theme.clone(),
-            theme_at: a.theme_at,
-            lists: a.lists.clone(),
-            ..Shared::default()
+        if local.agreed_owner != Some(owner) && local.added_owner != Some(owner) && waiting.is_empty() {
+            return Ok(None);
+        }
+        let base = if local.agreed_owner == Some(owner) {
+            let a = &local.choices.agreed;
+            Shared {
+                pins: a.pins.clone(),
+                pins_at: a.pins_at,
+                theme: a.theme.clone(),
+                theme_at: a.theme_at,
+                lists: a.lists.clone(),
+                ..Shared::default()
+            }
+        } else {
+            Shared::default()
         };
         let choices = onto(&base, &waiting, local.now);
 
@@ -174,19 +195,21 @@ impl Outbox {
                 },
             )?;
         }
-        for (playlist, notes) in local.added {
-            for (song, note) in notes.iter().filter(|(_, n)| n.at > 0) {
-                if note.times.len() > MAX_ITEM_BYTES / 2 {
-                    return Err(SeedError::Invalid(BadMessage::TooLarge));
+        if local.added_owner == Some(owner) {
+            for (playlist, notes) in local.added {
+                for (song, note) in notes.iter().filter(|(_, n)| n.at > 0) {
+                    if note.times.len() > MAX_ITEM_BYTES / 2 {
+                        return Err(SeedError::Invalid(BadMessage::TooLarge));
+                    }
+                    add(
+                        note.at,
+                        Item::Dates {
+                            playlist: playlist.clone(),
+                            song: song.clone(),
+                            dates: note.times.clone(),
+                        },
+                    )?;
                 }
-                add(
-                    note.at,
-                    Item::Dates {
-                        playlist: playlist.clone(),
-                        song: song.clone(),
-                        dates: note.times.clone(),
-                    },
-                )?;
             }
         }
         let already_pending: BTreeSet<_> = self.pending.iter().map(|e| e.item.key()).collect();

@@ -899,9 +899,14 @@ fn upgrade(choices: &crate::step::Choices, legacy_account: &str, now: i64, devic
         None,
         true,
         Some(LocalSeed {
+            agreed_owner: Some(scope(device).into()),
+            added_owner: Some(scope(device).into()),
             choices,
             added: &Default::default(),
-            legacy_account,
+            legacy_account: Some(AdoptedLogin {
+                owner: scope(device).into(),
+                tag: legacy_account,
+            }),
             now,
         }),
     )
@@ -974,11 +979,105 @@ impl SeedShared for Outbox {
             mark,
             enabled,
             Some(LocalSeed {
+                agreed_owner: Some(self.scope().into()),
+                added_owner: Some(self.scope().into()),
                 choices: &choices,
                 added: &s.added,
-                legacy_account: "grove",
+                legacy_account: Some(AdoptedLogin {
+                    owner: self.scope().into(),
+                    tag: "grove",
+                }),
                 now: 100,
             }),
         )
     }
+}
+
+#[test]
+fn switching_accounts_only_seeds_the_verified_profiles_agreement_and_own_waiting_edits() {
+    use crate::step::{Agreed, Change as Legacy, Choices};
+    let a = scope(1);
+    let b = Scope {
+        account: AccountId::new(99).unwrap(),
+        ..a
+    };
+    let mut choices = Choices {
+        agreed: Agreed {
+            pins: vec!["a-pin".into()],
+            pins_at: 5,
+            theme: "A theme".into(),
+            theme_at: 5,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    choices.change("login-a", Legacy::Pin("a-waiting".into()));
+    choices.change("login-b", Legacy::Pin("b-waiting".into()));
+    let added = crate::notes::Notes::from([(
+        "a-list".into(),
+        [("a-song".into(), Note { times: vec![1], at: 1 })].into(),
+    )]);
+    for owner in [Some(SeedMark::from(a)), None] {
+        let mut out = Outbox::new(b);
+        out.bootstrap(
+            None,
+            true,
+            Some(LocalSeed {
+                choices: &choices,
+                added: &added,
+                agreed_owner: owner,
+                added_owner: owner,
+                legacy_account: Some(AdoptedLogin {
+                    owner: b.into(),
+                    tag: "login-b",
+                }),
+                now: 20,
+            }),
+        )
+        .unwrap();
+        assert_eq!(out.pending(), &VecDeque::from([pin("b-waiting", Some(0), 20)]));
+    }
+    let mut unknown = Outbox::new(b);
+    let mark = unknown
+        .bootstrap(
+            None,
+            true,
+            Some(LocalSeed {
+                choices: &choices,
+                added: &added,
+                agreed_owner: None,
+                added_owner: None,
+                legacy_account: Some(AdoptedLogin {
+                    owner: a.into(),
+                    tag: "login-a",
+                }),
+                now: 20,
+            }),
+        )
+        .unwrap();
+    assert_eq!(mark, None);
+    assert!(unknown.pending().is_empty());
+    let mut own = Outbox::new(a);
+    own.bootstrap(
+        None,
+        true,
+        Some(LocalSeed {
+            choices: &choices,
+            added: &added,
+            agreed_owner: Some(a.into()),
+            added_owner: Some(a.into()),
+            legacy_account: Some(AdoptedLogin {
+                owner: a.into(),
+                tag: "login-a",
+            }),
+            now: 20,
+        }),
+    )
+    .unwrap();
+    assert_eq!(own.pending().len(), 4);
+    assert!(
+        !own.pending()
+            .iter()
+            .any(|e| e.item().key() == Key::Pin("b-waiting".into()))
+    );
 }
