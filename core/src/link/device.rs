@@ -1968,4 +1968,4 @@ impl Device {
 mod tests;
 
 mod live;
-pub use live::{AskId, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn};
+pub use live::{AskId, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, nexus_peer_authority};

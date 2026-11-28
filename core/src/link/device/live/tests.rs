@@ -168,6 +168,22 @@ impl Node {
         })
     }
 
+    fn authority(&self, peer: LivePeer, _: u64) -> bool {
+        self.connected && peer.line == self.line && Some(peer.place) != self.revoked
+    }
+
+    fn view(&self, now_ms: u64) -> Option<RemoteView> {
+        self.device.view(now_ms, &|peer, now| self.authority(peer, now))
+    }
+
+    fn rows(&self, now_ms: u64) -> Vec<LiveRow> {
+        self.device.rows(now_ms, &|peer, now| self.authority(peer, now))
+    }
+
+    fn routing(&self, now_ms: u64) -> PhoneRouting {
+        self.device.routing(now_ms, false, &|peer, now| self.authority(peer, now))
+    }
+
     fn against(&self) -> Against {
         Against {
             at: At { generation: self.device.rule().generation(), minute: minute(NOW) },
@@ -373,18 +389,18 @@ fn same_name_at_different_places_keeps_distinct_windows_and_view() {
     a.player.sound();
     node.hear(&mut a, Want::Full);
     node.hear(&mut b, Want::Full);
-    let rows = node.device.rows(NOW);
+    let rows = node.rows(NOW);
     assert_eq!((&rows[0].name, &rows[1].name), (&"Pocket".to_string(), &"Pocket".to_string()));
     assert_eq!((rows[0].playing, rows[1].playing), (true, false));
     let row_pause = node.turn(NOW, |device, turn| device.pause_row(peer(LINE, &left), nonce(9), turn)).unwrap();
     assert_eq!(sent(row_pause).1.to, left.place);
     assert!(node.turn(NOW, |device, turn| device.steer(peer(LINE, &right), turn)));
-    let view = node.device.view().unwrap().clone();
+    let view = node.view(NOW).unwrap().clone();
     assert!(!view.player.playing);
     assert_eq!(view.peer.place, right.place);
     let next = node.turn(NOW, |device, turn| device.press(&view, Press::Next, nonce(10), turn)).unwrap();
     assert_eq!(sent(next).1.to, right.place);
-    assert!(!node.device.rows(NOW)[1].playing);
+    assert!(!node.rows(NOW)[1].playing);
 
     node.device.let_go();
     let a_first = work(&node.do_from(&left, 1, 1, Command::Next, node.against()));
@@ -400,7 +416,7 @@ fn old_queue_with_same_first_song_is_refused_even_at_same_generation() {
     let remote = peer(viewer.line, &target.own);
     viewer.hear(&mut target, Want::Full);
     viewer.turn(NOW, |device, turn| assert!(device.steer(remote, turn)));
-    let old = viewer.device.view().unwrap().clone();
+    let old = viewer.view(NOW).unwrap().clone();
     let queued = viewer.turn(NOW, |device, turn| device.press(&old, Press::Remove(0), nonce(2), turn)).unwrap();
 
     target.player.facts.queue_number += 1; // same current and next id, new list
@@ -408,7 +424,7 @@ fn old_queue_with_same_first_song_is_refused_even_at_same_generation() {
     assert_eq!(received_answer(&mut target.receive(&source, queued, NOW)), LiveAnswer::Refused(Why::Changed));
     assert!(target.player.applies.is_empty());
     viewer.hear(&mut target, Want::Full);
-    assert_ne!(viewer.device.view().unwrap().against.queue_number, old.against.queue_number);
+    assert_ne!(viewer.view(NOW).unwrap().against.queue_number, old.against.queue_number);
     assert!(viewer.turn(NOW, |device, turn| device.press(&old, Press::Remove(0), nonce(3), turn)).is_none());
 }
 
@@ -428,7 +444,7 @@ fn a_live_senders_window_survives_other_places_churning_at_the_account_bound() {
         places.extend(group.map(|id| place(id, "Shelf")));
         assert!(node.device.places(LINE, PlaceList::new(places).unwrap(), NOW).is_empty());
     }
-    assert_eq!(node.device.rows(NOW).len() + 1, line::MAX_PLACES);
+    assert_eq!(node.rows(NOW).len() + 1, line::MAX_PLACES);
     assert_eq!(received_answer(&mut node.do_from(&from, 1, 3, Command::Play, original)), LiveAnswer::Changed);
     assert_eq!(node.player.applies.len(), 1);
 }
@@ -445,8 +461,8 @@ fn volume_permission_is_rechecked_at_apply_and_fixed_volume_view_has_no_command(
     viewer.hear(&mut node, Want::Full);
     let exact = peer(LINE, &node.own);
     viewer.turn(NOW, |device, turn| assert!(device.steer(exact, turn)));
-    assert!(!viewer.device.view().unwrap().can_set_volume);
-    assert!(viewer.device.view().unwrap().ask(Press::Volume(0.5)).is_none());
+    assert!(!viewer.view(NOW).unwrap().can_set_volume);
+    assert!(viewer.view(NOW).unwrap().ask(Press::Volume(0.5)).is_none());
 }
 
 fn start_give(giver: &mut Node, taker: &mut Node) -> AskId {
@@ -710,13 +726,13 @@ fn remote_takeover_route_for_every_design_15_10_cell() {
         (LocalMayPlay, ResumeProbe, false, Ignore),
     ];
     for (origin, press, displayed_playing, expected) in rows {
-        let snapshot = PhoneRouting { steering: true, friend_jam: false, displayed_playing };
+        let snapshot = PhoneRouting::new(true, false, displayed_playing);
         let decision = snapshot.decide(origin, press);
         assert_eq!((decision.origin(), decision.action()), (origin, expected), "{origin:?} / {press:?} / playing {displayed_playing}");
     }
-    let in_jam = PhoneRouting { steering: true, friend_jam: true, displayed_playing: true };
+    let in_jam = PhoneRouting::new(true, true, true);
     assert_eq!(in_jam.decide(Headset, Control(Play(true))).action(), Existing);
-    let cold = PhoneRouting { steering: false, friend_jam: false, displayed_playing: false };
+    let cold = PhoneRouting::new(false, false, false);
     assert_eq!(cold.decide(ColdReceiver, Control(Play(true))).action(), Existing);
 }
 
@@ -729,7 +745,7 @@ fn external_play_detaches_with_line_up_down_or_swallowing_and_counts_only_fallba
         if cancel_delivered {
             node.device.close(LINE, NOW);
         }
-        let snapshot = PhoneRouting { steering: true, friend_jam: false, displayed_playing: false };
+        let snapshot = PhoneRouting::new(true, false, false);
         let fallback = snapshot.decide(PhoneOrigin::LocalMayPlay, PhoneInput::Start);
         let primary = snapshot.decide(PhoneOrigin::Headset, PhoneInput::Control(Press::Play(true)));
         let consumed = node.device.phone_takeover(if cancel_delivered { fallback } else { primary }).unwrap();
@@ -764,11 +780,11 @@ fn stale_view_restores_only_after_same_device_gets_new_place_and_fresh_state() {
     let mut original = Node::new(&from, vec![node.own.clone()]);
     node.hear(&mut original, Want::Full);
     assert!(node.turn(NOW, |device, turn| device.steer(peer(LINE, &from), turn)));
-    let old = node.device.view().unwrap().clone();
-    assert!(node.device.view_is_fresh(NOW));
+    let old = node.view(NOW).unwrap().clone();
+    assert!(!node.view(NOW).unwrap().stale);
     node.device.close(LINE, NOW + 1);
-    assert!(!node.device.view_is_fresh(NOW + 1));
-    assert_eq!(node.device.view().unwrap().peer, old.peer);
+    assert!(node.view(NOW + 1).unwrap().stale);
+    assert_eq!(node.view(NOW).unwrap().peer, old.peer);
     assert!(node.turn(NOW + 1, |device, turn| device.press(&old, Press::Next, nonce(22), turn)).is_none());
 
     let new_remote = line::Place { place: PlaceId::from_bytes([44; 16]), ..from.clone() };
@@ -779,9 +795,9 @@ fn stale_view_restores_only_after_same_device_gets_new_place_and_fresh_state() {
     let mut replacement = Node::new(&new_remote, vec![node.own.clone()]);
     replacement.player.facts.queue_number = 100;
     node.hear_at(&mut replacement, Want::Full, NOW + 3);
-    assert!(node.device.view_is_fresh(NOW + 3));
-    assert_eq!(node.device.view().unwrap().peer.place, new_remote.place);
-    assert_eq!(node.device.view().unwrap().against.queue_number, 100);
+    assert!(!node.view(NOW + 3).unwrap().stale);
+    assert_eq!(node.view(NOW).unwrap().peer.place, new_remote.place);
+    assert_eq!(node.view(NOW).unwrap().against.queue_number, 100);
     assert!(node.turn(NOW + 3, |device, turn| device.press(&old, Press::Next, nonce(22), turn)).is_none());
 }
 
@@ -849,4 +865,42 @@ fn receiver_rate_limit_keeps_the_sequence_floor_without_a_second_effect() {
     assert_eq!(received_answer(&mut receive(&mut node, 2)), LiveAnswer::Refused(Why::Invalid));
     assert_eq!(received_answer(&mut receive(&mut node, 3)), LiveAnswer::Refused(Why::Busy));
     assert_eq!(node.player.applies, [(Command::Play, Who::Elsewhere)]);
+}
+
+#[test]
+fn car_toggle_takes_over_when_the_steered_players_sound_is_no_longer_known() {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Full);
+    let target = peer(phone.line, &pc.own);
+    phone.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    assert!(phone.routing(NOW).displayed_playing());
+    assert_eq!(phone.device.presentation_deadline_ms(NOW), Some(NOW + FRESH_MS));
+    assert!(!phone.routing(NOW + FRESH_MS).displayed_playing());
+    assert!(!phone.rows(NOW + FRESH_MS)[0].about.starts_with("Playing"));
+    phone.connected = false; // C12's Cancel has yet to reach the player.
+    assert!(!phone.routing(NOW + 1).displayed_playing());
+    phone.device.close(phone.line, NOW + 1);
+    let view = phone.view(NOW + 2).unwrap();
+    assert!(view.stale && !view.player.playing);
+    assert_eq!(view.player.position(NOW + 2), view.player.position(NOW + 4_000));
+    let route = phone.routing(NOW + 2);
+    assert!(route.steering() && !route.displayed_playing());
+    let decision = route.decide(PhoneOrigin::AuthorizedController, PhoneInput::Control(Press::Toggle));
+    assert_eq!(decision.action(), PhoneAction::TakeOver);
+    assert!(phone.device.phone_takeover(decision).is_some());
+    phone.player.carry_out(&Command::Play, &Ready::Nothing, Who::Here);
+    assert!(phone.player.facts.playing && pc.player.facts.playing);
+}
+
+
+#[test]
+fn a_brief_state_for_a_new_queue_clears_the_old_full_view() {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Full);
+    let target = peer(phone.line, &pc.own);
+    phone.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    assert!(phone.view(NOW).is_some());
+    pc.player.facts.queue_number += 1;
+    phone.hear_at(&mut pc, Want::Brief, NOW + 1);
+    assert!(phone.view(NOW + 1).is_none());
 }

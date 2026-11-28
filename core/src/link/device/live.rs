@@ -13,7 +13,7 @@ use crate::{
         moving::{Adopted, Adopting, Gave, Giving, MOVE_MS, MarkKey, MarkRequest, MarkResult, PlayerVersion, START_MS, Taking, Took},
         rule::{AskWindow, OPEN_MS, Reservation, Rule, SeenAsk, Waiting},
         steer::{Outcome, Wait},
-        view::{PhoneAction, PhoneDecision, RemoteView, View},
+        view::{PhoneAction, PhoneDecision, PhoneRouting, RemoteView, View},
         words::{self, Here},
     },
     nexus::{
@@ -30,6 +30,11 @@ pub struct LivePeer {
     pub line: LineId,
     pub place: PlaceId,
     pub device: DeviceId,
+}
+
+/// Bind player and presentation checks to C12's current ingress roster.
+pub fn nexus_peer_authority(client: &crate::nexus::client::Client) -> impl Fn(LivePeer, u64) -> bool + '_ {
+    move |peer, now_ms| client.line_has_peer(peer.line, peer.place, peer.device, now_ms)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -403,32 +408,62 @@ impl LiveDevice {
         self.selection.as_ref().map(|selection| selection.name.as_str())
     }
 
-    /// Last full view, including while a disconnected selection is waiting
-    /// for a new place. Its old place or queue never authorizes a new ask.
-    pub fn view(&self) -> Option<&RemoteView> {
-        self.selection.as_ref()?.last_view.as_ref()
+    /// Show the last full view greyed out while current evidence is missing.
+    /// Use the same current-roster check as the player turn.
+    pub fn view(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<RemoteView> {
+        let mut view = self.selection.as_ref()?.last_view.clone()?;
+        view.stale = self.fresh_selected(now_ms, authorized).is_none_or(|heard|
+            heard.view.as_ref().is_none_or(|fresh| fresh.peer != view.peer || fresh.against != view.against)
+        );
+        if view.stale {
+            view.player.playing = false;
+            view.can_set_volume = false;
+        }
+        Some(view)
     }
 
-    pub fn view_is_fresh(&self, now_ms: u64) -> bool {
-        self.selected_peer().and_then(|id| self.peer(id))
-            .and_then(|peer| peer.state.as_ref())
-            .is_some_and(|heard| heard.fresh(now_ms) && heard.view.is_some())
+    /// During the stale-view grace period, a car toggle shows Play and takes
+    /// over locally. The underlying selection still handles remote-only presses.
+    pub fn routing(&self, now_ms: u64, friend_jam: bool, authorized: &dyn Fn(LivePeer, u64) -> bool) -> PhoneRouting {
+        let playing = self.fresh_selected(now_ms, authorized).is_some_and(|heard| heard.state.playing);
+        PhoneRouting::new(self.selection.is_some(), friend_jam, playing)
     }
 
-    pub fn rows(&self, now_ms: u64) -> Vec<LiveRow> {
+    fn fresh_selected(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<&Heard> {
+        let peer = self.selected_peer()?;
+        let heard = self.peer(peer)?.state.as_ref()?;
+        (authorized(peer, now_ms) && heard.fresh(now_ms) && heard.state.speaks == SPEAKS).then_some(heard)
+    }
+
+    /// Rebuild the presentation and routing snapshot when the evidence ages out.
+    pub fn presentation_deadline_ms(&self, now_ms: u64) -> Option<u64> {
+        self.session.iter().flat_map(|session| session.peers.values())
+            .filter_map(|peer| peer.state.as_ref())
+            .map(|heard| heard.since_ms.saturating_add(FRESH_MS))
+            .filter(|deadline| *deadline > now_ms)
+            .min()
+    }
+
+    pub fn rows(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Vec<LiveRow> {
         let Some(session) = &self.session else { return Vec::new() };
         session.peers.iter().map(|(place, peer)| {
             let id = LivePeer { line: session.line, place: *place, device: peer.device };
+            let live = authorized(id, now_ms);
             let heard = peer.state.as_ref();
-            let update = heard.filter(|heard| heard.state.speaks != SPEAKS)
+            let fresh = heard.filter(|heard| live && heard.fresh(now_ms));
+            let update = fresh.filter(|heard| heard.state.speaks != SPEAKS)
                 .map_or_else(String::new, |heard| words::update_to_control(&peer.name, heard.state.speaks, self.here, false));
             LiveRow {
                 peer: id,
                 name: peer.name.clone(),
-                about: heard.map_or_else(|| words::LOOKING_FOR_IT.into(), |heard|
-                    words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000)),
-                ready: heard.is_some_and(|heard| heard.fresh(now_ms) && heard.state.speaks == SPEAKS),
-                playing: heard.is_some_and(|heard| heard.fresh(now_ms) && heard.state.playing),
+                about: if live {
+                    fresh.map_or_else(|| words::LOOKING_FOR_IT.into(), |heard|
+                        words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000))
+                } else {
+                    words::NOT_HERE.into()
+                },
+                ready: fresh.is_some_and(|heard| heard.state.speaks == SPEAKS),
+                playing: fresh.is_some_and(|heard| heard.state.playing),
                 update,
             }
         }).collect()
@@ -1028,7 +1063,7 @@ impl LiveDevice {
             return;
         }
         let view = state.full.clone().map(|full| RemoteView {
-            peer: id, against: state.against, can_set_volume: state.can_set_volume,
+            peer: id, against: state.against, can_set_volume: state.can_set_volume, stale: false,
             player: View { full, playing: state.playing, heard_ms },
         }).or_else(|| {
             let mut view = peer.state.take()?.view?;
@@ -1043,11 +1078,12 @@ impl LiveDevice {
             Some(view)
         });
         let new_view = selecting.then(|| view.clone()).flatten();
+        let queue = state.against.queue_number;
         peer.state = Some(Heard { state, since_ms, view });
-        if let Some(view) = new_view
-            && let Some(selection) = self.selection.as_mut()
-        {
-            selection.last_view = Some(view);
+        if selecting && let Some(selection) = self.selection.as_mut() {
+            if new_view.is_some() || selection.last_view.as_ref().is_some_and(|old| old.against.queue_number != queue) {
+                selection.last_view = new_view;
+            }
         }
     }
 

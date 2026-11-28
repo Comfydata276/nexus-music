@@ -8,6 +8,7 @@ pub struct RemoteView {
     pub peer: LivePeer,
     pub against: Against,
     pub can_set_volume: bool,
+    pub stale: bool,
     pub player: View,
 }
 
@@ -15,7 +16,7 @@ impl RemoteView {
     /// A row press continues to quote this view's queue number even if the
     /// app obtains a newer view before it handles the press.
     pub fn ask(&self, press: Press) -> Option<LiveAsk> {
-        if matches!(press, Press::Volume(_)) && !self.can_set_volume {
+        if self.stale || matches!(press, Press::Volume(_)) && !self.can_set_volume {
             return None;
         }
         Some(LiveAsk::Do { command: press.command(&self.player)?, against: self.against })
@@ -24,7 +25,7 @@ impl RemoteView {
     /// Project ordinary control changes while a reply is outstanding. Play
     /// and Pause use confirmed state for the indicator and external toggles.
     pub fn project(&mut self, command: &Command, now_ms: u64) {
-        if !matches!(command, Command::Play | Command::Pause) {
+        if !self.stale && !matches!(command, Command::Play | Command::Pause) {
             self.player.at_once(command, now_ms);
         }
     }
@@ -84,16 +85,28 @@ impl PhoneDecision {
     }
 }
 
-/// Snapshot of what the person could see at the press. Link availability is
-/// deliberately absent. A remote press produces no local action on failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The player's presentation snapshot for system callbacks. A remote press
+/// remains remote even if delivery fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct PhoneRouting {
-    pub steering: bool,
-    pub friend_jam: bool,
-    pub displayed_playing: bool,
+    steering: bool,
+    friend_jam: bool,
+    displayed_playing: bool,
 }
 
 impl PhoneRouting {
+    pub(in crate::link) fn new(steering: bool, friend_jam: bool, displayed_playing: bool) -> Self {
+        Self { steering, friend_jam, displayed_playing }
+    }
+
+    pub fn steering(self) -> bool {
+        self.steering
+    }
+
+    pub fn displayed_playing(self) -> bool {
+        self.displayed_playing
+    }
+
     pub fn decide(self, origin: PhoneOrigin, input: PhoneInput) -> PhoneDecision {
         use PhoneAction::*;
         use PhoneInput::*;
