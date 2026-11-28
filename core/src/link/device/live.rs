@@ -7,7 +7,7 @@ use super::{Brief, Carried, LOST_MS, MOST_TO_COME, Ready, entry, known};
 use crate::{
     link::{
         Asks, FRESH_MS, LOOK_EVERY_MS, LOOK_IDLE_MS, WAIT_MS, minute,
-        bind::MarkedPeer,
+        bind::{MarkedPeer, PeerPayload},
         command::{Adopt, Command, MOST_ADDED, id_ok},
         message::{Against, At, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, Want, Why},
         moving::{Adopted, Adopting, Gave, Giving, MOVE_MS, MarkKey, MarkRequest, MarkResult, PlayerVersion, START_MS, Taking, Took},
@@ -500,16 +500,17 @@ impl LiveDevice {
     }
 
     pub fn receive(&mut self, marked: MarkedPeer, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
-        let MarkedPeer { line, frame } = marked;
+        let MarkedPeer { line, frame, decoded } = marked;
         let peer = LivePeer { line, place: frame.from, device: frame.device };
         if !self.authorized(peer, turn) {
             return Vec::new();
         }
-        match (frame.kind, frame.number) {
-            (PeerKind::Ask, Some(number)) => self.receive_ask(AskId { peer, number, nonce: frame.nonce }, frame, turn),
-            (PeerKind::Answer, Some(number)) => self.receive_answer(AskId { peer, number, nonce: frame.nonce }, &frame.payload, turn),
-            (PeerKind::State, None) => {
-                if let Some(state) = LiveState::read(&frame.payload).filter(|state| state.queue.is_none()) {
+        let id = |number| AskId { peer, number, nonce: frame.nonce };
+        match (decoded, frame.number) {
+            (PeerPayload::Ask(ask), Some(number)) => self.receive_ask(id(number), frame, ask, turn),
+            (PeerPayload::Answer(answer, state), Some(number)) => self.receive_answer(id(number), answer, state, turn),
+            (PeerPayload::State(state), None) => {
+                if let Some(state) = state.filter(|state| state.queue.is_none()) {
                     self.hear_state(peer, state, turn.now_ms, turn.now_ms);
                 }
                 Vec::new()
@@ -518,16 +519,16 @@ impl LiveDevice {
         }
     }
 
-    fn receive_ask(&mut self, id: AskId, frame: FromPeer, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+    fn receive_ask(&mut self, id: AskId, frame: FromPeer, ask: Option<(LiveAsk, u64)>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         let can_judge = session.asks.allow(turn.now_ms);
         let Some(peer) = self.peer_mut(id.peer) else { return Vec::new() };
-        match peer.incoming.see(id.number, &frame) {
-            SeenAsk::Pending => return Vec::new(),
-            SeenAsk::Answer(answer) => return vec![answer_to(id, answer)],
-            SeenAsk::OldOrDifferent => {
+        match peer.incoming.see(id.number, frame) {
+            SeenAsk::Answer(answer) if can_judge => return vec![answer_to(id, answer)],
+            SeenAsk::OldOrDifferent if can_judge => {
                 return LiveAnswer::Refused(Why::Invalid).payload().map(|answer| answer_to(id, answer)).into_iter().collect();
             }
+            SeenAsk::Pending | SeenAsk::Answer(_) | SeenAsk::OldOrDifferent => return Vec::new(),
             SeenAsk::New => {}
         }
         let mut out = Vec::new();
@@ -538,10 +539,16 @@ impl LiveDevice {
             self.abort_mark(mark, Why::Changed, Some(turn), &mut out);
         }
         if !can_judge {
-            self.reply(id, LiveAnswer::Refused(Why::Busy), &mut out);
+            // Keep the high-water mark under load. A duplicate can read this
+            // answer later, without issuing more replies in this second.
+            if let Some(peer) = self.peer_mut(id.peer)
+                && let Some(payload) = LiveAnswer::Refused(Why::Busy).payload()
+            {
+                peer.incoming.answer(id.number, id.nonce, payload);
+            }
             return out;
         }
-        let Some((ask, speaks)) = LiveAsk::read(&frame.payload) else {
+        let Some((ask, speaks)) = ask else {
             self.reply(id, LiveAnswer::Refused(Why::Invalid), &mut out);
             return out;
         };
@@ -922,13 +929,12 @@ impl LiveDevice {
         }
     }
 
-    fn receive_answer(&mut self, id: AskId, payload: &Payload, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+    fn receive_answer(&mut self, id: AskId, answer: Option<LiveAnswer>, state: Option<LiveState>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(sent) = self.peer(id.peer).and_then(|peer| peer.outgoing.as_ref()).filter(|sent| sent.id == id) else {
             return Vec::new();
         };
-        let answer = LiveAnswer::read(payload);
         let look = matches!(&sent.purpose, Purpose::Look(_) | Purpose::Pull { .. });
-        let state = if look { LiveState::read(payload) } else { None };
+        let state = if look { state } else { None };
         if matches!(answer, Some(LiveAnswer::Added(_))) && !matches!(&sent.purpose, Purpose::Add(_)) {
             return Vec::new();
         }

@@ -21,7 +21,7 @@ pub(in crate::link) enum SeenAsk {
 }
 
 impl AskWindow {
-    pub fn see(&mut self, number: RequestId, frame: &FromPeer) -> SeenAsk {
+    pub fn see(&mut self, number: RequestId, frame: FromPeer) -> SeenAsk {
         if let Some(old) = self.0.as_ref() {
             if number.get() < old.number.get() {
                 return SeenAsk::OldOrDifferent;
@@ -33,7 +33,7 @@ impl AskWindow {
                 return old.answer.clone().map_or(SeenAsk::Pending, SeenAsk::Answer);
             }
         }
-        self.0 = Some(Ask { number, nonce: frame.nonce, asked: frame.payload.clone(), answer: None });
+        self.0 = Some(Ask { number, nonce: frame.nonce, asked: frame.payload, answer: None });
         SeenAsk::New
     }
 

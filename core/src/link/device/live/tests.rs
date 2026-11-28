@@ -825,3 +825,28 @@ fn late_confirmed_give_reports_sound_without_mark_or_pause() {
     assert!(matches!(&effects[..], [LiveEffect::Answered { answer: Some(LiveAnswer::Changed), .. }, LiveEffect::Say(note)] if note.contains("too late")));
     assert!(giver.player.facts.playing && giver.player.applies.is_empty());
 }
+
+#[test]
+fn receiver_rate_limit_keeps_the_sequence_floor_without_a_second_effect() {
+    let (mut node, from) = talk();
+    node.player.sound();
+    let against = node.against();
+    let first = work(&node.do_from(&from, 1, 1, Command::Play, against));
+    assert_eq!(received_answer(&mut node.finish(first, NOW)), LiveAnswer::AlreadySo);
+    for _ in 1..crate::link::ASKS_A_SECOND {
+        assert_eq!(received_answer(&mut node.do_from(&from, 1, 1, Command::Play, against)), LiveAnswer::AlreadySo);
+    }
+    assert!(node.do_from(&from, 3, 3, Command::Next, against).is_empty());
+
+    let receive = |node: &mut Node, number: u8| {
+        let payload = LiveAsk::Do { command: Command::Next, against }.payload().unwrap();
+        let frame = FromPeer {
+            from: from.place, device: from.device, nonce: nonce(number), kind: PeerKind::Ask,
+            number: Some(request(u64::from(number))), payload,
+        };
+        node.receive_marked(MarkedPeer::at_ingress(LINE, frame), NOW + 1_000)
+    };
+    assert_eq!(received_answer(&mut receive(&mut node, 2)), LiveAnswer::Refused(Why::Invalid));
+    assert_eq!(received_answer(&mut receive(&mut node, 3)), LiveAnswer::Refused(Why::Busy));
+    assert_eq!(node.player.applies, [(Command::Play, Who::Elsewhere)]);
+}
