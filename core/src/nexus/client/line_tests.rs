@@ -1,0 +1,665 @@
+use super::*;
+use crate::nexus::{
+    kept::{Position, StampKey},
+    line::{self, ClientFrame, Kind, ServerFrame, SharingPost},
+};
+use serde_json::{Value, json};
+
+macro_rules! fixture {
+    ($name:literal) => { include_bytes!(concat!("../../../tests/fixtures/line/", $name)) };
+}
+
+const READY: &[u8] = fixture!("ready.json");
+const HEARTBEAT: &[u8] = fixture!("heartbeat.json");
+const END: &[u8] = fixture!("end.json");
+
+fn given() -> Given {
+    Given { now_ms: 1_800_000_000_000, local_offset_minutes: 0, random: None }
+}
+
+fn start_saved(client: &mut Client, account: u64) -> Vec<Do> {
+    let backend = BackendId::from_bytes([8; 16]);
+    let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Phone, device_name: Name::new("Fixture phone").unwrap() };
+    let kept = Kept {
+        saved: Some(Saved {
+            nexus: "https://fixture.invalid:8443".to_owned(),
+            backend_id: backend.to_hex(),
+            account: AccountId::new(account).unwrap(),
+            email: "fiction@example.invalid".to_owned(),
+            name: "Fixture".to_owned(),
+            device: 3,
+            restore: 41,
+            life: 1,
+            change: 1,
+            notice: None,
+            session: Some(Session::from_bytes([if account == 10 { 7 } else { 9 }; 32])),
+            sign_out: Some(SignOutNote { session: SessionId::new(account + 20).unwrap(), secret: account::SignOutSecret::from_bytes([8; 32]) }),
+            music: None,
+        }),
+        ..Kept::default()
+    };
+    client.start(app, kept, &given())
+}
+
+fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
+    let effects = start_saved(client, account);
+    if let Some(ask) = effects.iter().find_map(|effect| match effect {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        _ => None,
+    }) {
+        let has = if supports_live { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
+        let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), client.app_session().unwrap().scope.backend, SPEAKS, has).unwrap();
+        client.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, &given());
+    }
+    let session = client.app_session().unwrap();
+    assert!(session.verified);
+    session.scope
+}
+
+fn drive(client: &mut Client, at_ms: u64, event: LineEvent) -> LineUpdate {
+    client.line_happened(event, at_ms, &given())
+}
+
+fn configure(client: &mut Client, scope: AppScope, sharing: bool, until: u64) -> LineUpdate {
+    drive(client, 0, LineEvent::Configure {
+        scope, steering: true, sharing, eligible_until_ms: Some(until),
+        cursors: LineCursors { record: Some(1), queue: Some(0), recent: None },
+    })
+}
+
+fn opening(update: &LineUpdate) -> LinePermit {
+    update.effects.iter().find_map(|effect| match effect {
+        LineEffect::Open { permit, .. } => Some(*permit),
+        _ => None,
+    }).expect("opening")
+}
+
+fn opens(update: &LineUpdate) -> bool {
+    update.effects.iter().any(|effect| matches!(effect, LineEffect::Open { .. }))
+}
+
+fn text(client: &mut Client, line: LineId, at_ms: u64, bytes: &[u8]) -> LineUpdate {
+    drive(client, at_ms, LineEvent::Text { line, body: AnswerBody::new(bytes.to_vec()) })
+}
+
+fn upgrade(client: &mut Client, permit: LinePermit, at_ms: u64) {
+    assert!(matches!(client.waits_for_line(permit, at_ms), Some(LineSend::Upgrade(_))));
+    drive(client, at_ms, LineEvent::Upgraded { line: permit.line });
+}
+
+fn ready(client: &mut Client, permit: LinePermit, at_ms: u64) -> LineUpdate {
+    upgrade(client, permit, at_ms);
+    let place = line::PlaceId::from_bytes([3 + permit.line.line_generation.min(250) as u8; 16]);
+    let mut ready = std::str::from_utf8(READY).unwrap().to_owned();
+    if permit.line.line_generation != 1 {
+        ready = ready.replace("01010101010101010101010101010101", &place.to_hex());
+    }
+    let update = text(client, permit.line, at_ms, ready.as_bytes());
+    assert!(update.effects.iter().any(|effect| matches!(effect, LineEffect::Ready { line, .. } if *line == permit.line)));
+    assert!(client.line_is_live(permit.line, at_ms));
+    update
+}
+
+fn fetches(update: &LineUpdate) -> Vec<(Kind, u64, Option<u64>)> {
+    update.effects.iter().filter_map(|effect| match effect {
+        LineEffect::Fetch { kind, fetch, cursor, .. } => Some((*kind, *fetch, *cursor)),
+        _ => None,
+    }).collect()
+}
+
+fn fetched(client: &mut Client, scope: AppScope, at_ms: u64, fetch: u64, cursor: u64) -> LineUpdate {
+    drive(client, at_ms, LineEvent::Fetched { scope, fetch, page: Some(LinePage { cursor, more: false }) })
+}
+
+fn cancelled(update: &LineUpdate, expected: LineId) -> bool {
+    matches!(update.effects.first(), Some(LineEffect::Cancel { line }) if *line == expected)
+}
+
+#[test]
+fn opening_is_exact_and_the_bearer_is_released_once() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let out = configure(&mut client, scope, false, u64::MAX);
+    let permit = opening(&out);
+    assert!(!format!("{out:?}").contains("Bearer"));
+    let Some(LineSend::Upgrade(open)) = client.waits_for_line(permit, 1) else { panic!("opening grant") };
+    assert_eq!(open.url, "wss://fixture.invalid:8443/nexus/api/live");
+    assert_eq!(open.deadline_ms, line::OPEN_WITHIN_MS);
+    let head = std::str::from_utf8(fixture!("open.http")).unwrap();
+    assert!(head.starts_with(&format!("{} {} HTTP/1.1\n", open.method, line::LIVE)));
+    assert!(head.contains(&format!("Authorization: {}\n", open.authorization.expose())));
+    assert!(head.ends_with("\n\n"));
+    for (key, val) in open.headers {
+        assert!(head.contains(&format!("{key}: {val}\n")));
+    }
+    assert_eq!(line::read_head("1,1", "41"), Some(scope.head()));
+    assert!(client.waits_for_line(permit, 1).is_none());
+    assert!(text(&mut client, permit.line, 2, READY).effects.is_empty(), "101 comes first");
+    for (speaks, restore) in [("1, 1", "41"), ("01,1", "41"), ("1,0", "41"), ("1,1", "+41"), ("1,1", "041")] {
+        assert!(line::read_head(speaks, restore).is_none());
+    }
+}
+
+#[test]
+fn ready_and_a_later_notice_extend_the_target_while_pages_are_in_flight() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let out = configure(&mut client, scope, true, u64::MAX);
+    let permit = opening(&out);
+    let initially = fetches(&out);
+    assert_eq!(initially.iter().map(|(kind, _, cursor)| (*kind, *cursor)).collect::<Vec<_>>(),
+        [(Kind::Record, Some(1)), (Kind::Queue, Some(0)), (Kind::Recent, None)]);
+    assert!(fetches(&ready(&mut client, permit, 1)).is_empty());
+
+    // The ready watermark arrived before the first record page came back.
+    let following = fetched(&mut client, scope, 2, initially[0].1, 2);
+    let [(Kind::Record, second, Some(2))] = fetches(&following)[..] else { panic!("ready catch-up") };
+    assert!(fetches(&text(&mut client, permit.line, 3, fixture!("notice.json"))).is_empty());
+    let following = fetched(&mut client, scope, 4, second, 4);
+    let [(Kind::Record, third, Some(4))] = fetches(&following)[..] else { panic!("notice catch-up") };
+    assert!(fetches(&fetched(&mut client, scope, 5, third, 6)).is_empty());
+    assert!(fetches(&text(&mut client, permit.line, 6, fixture!("notice.json"))).is_empty());
+}
+
+#[test]
+fn overflow_resweeps_every_kind_even_if_its_page_was_already_in_flight() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let out = configure(&mut client, scope, true, u64::MAX);
+    let permit = opening(&out);
+    let initial = fetches(&out);
+    ready(&mut client, permit, 1);
+    assert!(fetches(&text(&mut client, permit.line, 2, fixture!("fetch-all.json"))).is_empty());
+    assert!(fetches(&text(&mut client, permit.line, 3, fixture!("fetch-all.json"))).is_empty());
+    for ((kind, old, _), cursor) in initial.into_iter().zip([4, 2, 8]) {
+        let again = fetches(&fetched(&mut client, scope, 4, old, cursor));
+        assert_eq!(again.len(), 1);
+        assert_eq!((again[0].0, again[0].2), (kind, Some(cursor)));
+        assert!(fetches(&fetched(&mut client, scope, 5, old, cursor + 1)).is_empty(), "stale page");
+        assert!(fetches(&fetched(&mut client, scope, 6, again[0].1, cursor)).is_empty());
+    }
+}
+
+#[test]
+fn five_minute_reads_heal_a_missed_notice_over_a_quiet_line() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let out = configure(&mut client, scope, true, u64::MAX);
+    let permit = opening(&out);
+    ready(&mut client, permit, 1);
+    for ((_, fetch, _), cursor) in fetches(&out).into_iter().zip([4, 2, 8]) {
+        assert!(fetches(&fetched(&mut client, scope, 2, fetch, cursor)).is_empty());
+    }
+    for at in (30_000..300_000).step_by(30_000) {
+        let update = text(&mut client, permit.line, at, HEARTBEAT);
+        assert!(fetches(&update).is_empty());
+        for effect in update.effects {
+            if let LineEffect::Send { permit } = effect {
+                assert!(matches!(client.waits_for_line(permit, at), Some(LineSend::Text(text)) if text.expose() == "{\"heartbeat\":{}}"));
+            }
+        }
+    }
+    let update = drive(&mut client, line::RECONCILE_MS, LineEvent::Tick { scope });
+    let reads = fetches(&update);
+    assert_eq!(reads.iter().map(|(kind, _, cursor)| (*kind, *cursor)).collect::<Vec<_>>(),
+        [(Kind::Record, Some(4)), (Kind::Queue, Some(2)), (Kind::Recent, Some(8))]);
+    assert!(fetches(&fetched(&mut client, scope, 300_010, reads[0].1, 11)).is_empty());
+    assert!(client.line_is_live(permit.line, 300_010));
+}
+
+#[test]
+fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, first, 1);
+    let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let staged = drive(&mut client, 2, LineEvent::Peer { line: first.line, peer });
+    let [LineEffect::Send { permit: frame }] = staged.effects[..] else { panic!("peer permit") };
+    let drop = text(&mut client, first.line, 3, fixture!("malformed.json"));
+    assert!(cancelled(&drop, first.line));
+    assert!(client.waits_for_line(frame, 3).is_none());
+    assert_eq!(drop.next_ms, Some(1_003));
+    assert!(!opens(&drive(&mut client, 1_002, LineEvent::Tick { scope })));
+
+    let second = opening(&drive(&mut client, 1_003, LineEvent::Tick { scope }));
+    assert_ne!(first.line, second.line);
+    upgrade(&mut client, second, 1_003);
+    let failed = drive(&mut client, 1_004, LineEvent::Closed { line: second.line });
+    assert_eq!(failed.next_ms, Some(3_004));
+    let third = opening(&drive(&mut client, 3_004, LineEvent::Tick { scope }));
+    assert!(matches!(client.waits_for_line(third, 3_004), Some(LineSend::Upgrade(_))));
+    let busy = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::Busy { retry_after_seconds: account::Wait::new(9) })).unwrap();
+    assert!(cancelled(&drive(&mut client, 3_005, LineEvent::Rejected { line: third.line, status: 429, body: AnswerBody::new(busy) }), third.line));
+    assert!(!opens(&drive(&mut client, 90_000, LineEvent::Tick { scope })));
+}
+
+#[test]
+fn stale_ready_close_and_force_out_cannot_cross_account_or_line_generations() {
+    let mut client = Client::default();
+    let a = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, a, false, u64::MAX));
+    ready(&mut client, first, 1);
+    let marked = text(&mut client, first.line, 2, fixture!("peer-in.json"));
+    assert!(matches!(marked.effects.as_slice(), [LineEffect::Dispatch { line, peer }] if *line == first.line && peer.device.get() == 4));
+    drive(&mut client, 3, LineEvent::Closed { line: first.line });
+    let second = opening(&drive(&mut client, 1_003, LineEvent::Tick { scope: a }));
+    ready(&mut client, second, 1_004);
+    assert!(text(&mut client, first.line, u64::MAX, READY).effects.is_empty());
+    assert!(drive(&mut client, 1_005, LineEvent::Closed { line: first.line }).effects.is_empty());
+    assert!(!client.line_is_live(first.line, 1_005));
+    assert!(client.line_is_live(second.line, 1_005));
+
+    let b = start(&mut client, 11, true);
+    assert_eq!(client.take_line_cancellation(), Some(second.line));
+    let third = opening(&configure(&mut client, b, false, u64::MAX));
+    assert_ne!(second.line.account_generation, third.line.account_generation);
+    ready(&mut client, third, 1_006);
+    let old_end = text(&mut client, second.line, 1_007, END);
+    assert!(old_end.things.is_empty() && old_end.effects.is_empty());
+    assert_eq!(client.app_session().unwrap().scope, b);
+    let current_end = text(&mut client, third.line, 1_008, END);
+    assert!(cancelled(&current_end, third.line));
+    assert!(current_end.things.iter().any(|effect| matches!(effect, Do::Forget(Forget::Saved))));
+    assert!(client.app_session().is_none());
+}
+
+#[test]
+fn expires_and_offline_stop_revoke_an_open_and_even_an_unsent_heartbeat() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, scope, false, 100));
+    assert!(client.waits_for_line(first, 100).is_none());
+    let expired = drive(&mut client, 100, LineEvent::Tick { scope });
+    assert!(cancelled(&expired, first.line));
+    let second = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, second, 101);
+    let due = drive(&mut client, 30_101, LineEvent::Tick { scope });
+    let [LineEffect::Send { permit: pulse }] = due.effects[..] else { panic!("heartbeat") };
+    client.happened(Happened::Offline(true), &given());
+    assert!(!client.line_is_live(second.line, 30_101));
+    assert!(client.waits_for_line(pulse, 30_101).is_none());
+    assert_eq!(client.take_line_cancellation(), Some(second.line));
+    client.happened(Happened::Offline(false), &given());
+    let third = opening(&drive(&mut client, 30_101, LineEvent::Reconnect { scope }));
+    client.stop();
+    assert!(client.waits_for_line(third, 30_101).is_none());
+    assert_eq!(client.take_line_cancellation(), Some(third.line));
+}
+
+#[test]
+fn departed_peer_loses_its_staged_send_and_server_delivery_does_not_mean_execution() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let staged = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    let [LineEffect::Send { permit }] = staged.effects[..] else { panic!("peer permit") };
+    let Some(LineSend::Text(text_body)) = client.waits_for_line(permit, 2) else { panic!("peer text") };
+    assert_eq!(text_body.expose().as_bytes(), fixture!("peer-out.json").trim_ascii_end());
+    assert!(client.waits_for_line(permit, 2).is_none());
+    let reply = text(&mut client, open.line, 3, fixture!("reply.json"));
+    assert!(matches!(reply.effects.as_slice(), [LineEffect::Delivery { reply, .. }] if reply.delivery == line::Delivery::NotDelivered));
+    let staged = drive(&mut client, 4, LineEvent::Peer { line: open.line, peer });
+    let [LineEffect::Send { permit }] = staged.effects[..] else { panic!("another peer permit") };
+    assert!(matches!(text(&mut client, open.line, 5, fixture!("places.json")).effects.as_slice(),
+        [LineEffect::Places { .. }, LineEffect::Delivery { reply, .. }] if reply.delivery == line::Delivery::NotDelivered));
+    assert!(client.waits_for_line(permit, 5).is_none());
+    assert!(text(&mut client, open.line, 5, fixture!("peer-in.json")).effects.is_empty());
+}
+
+#[test]
+fn unsupported_backends_issue_nothing_and_an_unestablished_line_never_retries() {
+    let mut unsupported = Client::default();
+    let scope = start(&mut unsupported, 10, false);
+    let out = configure(&mut unsupported, scope, true, u64::MAX);
+    assert!(matches!(out.effects.as_slice(), [LineEffect::Show { status: LineStatus::Unsupported, .. }]));
+    assert_eq!(out.next_ms, None);
+
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, scope, true, u64::MAX));
+    assert!(matches!(client.waits_for_line(first, 0), Some(LineSend::Upgrade(_))));
+    let out = drive(&mut client, 1, LineEvent::Closed { line: first.line });
+    assert!(cancelled(&out, first.line));
+    assert_eq!(out.next_ms, Some(line::RECONCILE_MS));
+    assert!(!opens(&drive(&mut client, 61_000, LineEvent::Tick { scope })));
+    assert!(opens(&drive(&mut client, 61_001, LineEvent::Reconnect { scope })));
+}
+
+#[test]
+fn wire_messages_are_closed_bounded_and_directional() {
+    for bytes in [READY, HEARTBEAT, END, fixture!("notice.json"), fixture!("peer-in.json"), fixture!("places.json"), fixture!("reply.json"), fixture!("fetch-all.json")] {
+        let reencoded = ServerFrame::read(bytes).unwrap().encode().unwrap();
+        assert_eq!(reencoded.bytes(), bytes.trim_ascii_end());
+    }
+    assert!(ServerFrame::read(fixture!("peer-out.json")).is_err());
+    assert!(ClientFrame::read(fixture!("peer-in.json")).is_err());
+    for bytes in [
+        fixture!("malformed.json").as_slice(),
+        br#"{"heartbeat":{},"notice":{"kind":"record","revision":0}}"#,
+        br#"{"notice":{"kind":"record","revision":0,"extra":true}}"#,
+        br#"{"notice":{"kind":"other","revision":0}}"#,
+        br#"{"end":"replaced"}"#,
+        br#"{"fetch_all":{"other":0}}"#,
+        br#"{"peer":{"from":"02020202020202020202020202020202","device":4,"nonce":"03030303030303030303030303030303","kind":"answer","number":0,"payload":{}}}"#,
+        b"{\"end\":\"\xff\"}",
+    ] {
+        assert!(ServerFrame::read(bytes).is_err());
+    }
+    let over = [b' '; line::MAX_TEXT_BYTES + 1];
+    assert!(matches!(ServerFrame::read(&over), Err(account::BadMessage::TooLarge)));
+    let deep = format!(r#"{{"tree":{}null{}}}"#, "[".repeat(line::MAX_DEPTH - 1), "]".repeat(line::MAX_DEPTH - 1));
+    let mut frame = match ClientFrame::read(fixture!("peer-out.json")).unwrap() { ClientFrame::Peer(peer) => peer, _ => unreachable!() };
+    frame.payload = line::Payload::read(deep.as_bytes()).unwrap();
+    assert!(ClientFrame::Peer(frame).encode().is_err(), "the depth includes the envelope");
+}
+
+#[test]
+fn scope_and_signature_validation_bind_reserved_post_receipts() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let key = StampKey::new([2; 32]);
+    let position = Position { backend: scope.backend, restore: scope.restore, account: scope.account, life: scope.life, change: 11 };
+    let mut receipt = Receipt {
+        stamp: account::Stamp { backend: position.backend, restore: position.restore, account: position.account, life: position.life, change: position.change, tag: key.stamp(&position) },
+        music_login_count: 0,
+    };
+    assert!(scope.accepts_receipt(&receipt));
+    assert!(line::authentic_receipt(&key, &receipt));
+    assert!(!line::authentic_receipt(&StampKey::new([1; 32]), &receipt));
+    receipt.stamp.life += 1;
+    assert!(!scope.accepts_receipt(&receipt));
+    assert!(!line::authentic_receipt(&key, &receipt));
+    for slot in [SharingPost::Read(Kind::Record), SharingPost::Read(Kind::Queue), SharingPost::Read(Kind::Recent), SharingPost::RecordWrite, SharingPost::QueueSave] {
+        assert!(proto::plain(slot.path()).is_ok());
+        let request = Happened::AppPost { request: 1, scope, path: slot.path().to_owned(), body: Typed::new("{}") };
+        assert!(matches!(client.happened(request, &given()).first(), Some(Do::AppResult { result: AppResult::Invalid, .. })));
+    }
+}
+
+#[test]
+fn json_authorizes_the_upgrade_only_at_the_wire_and_cancels_it_in_stop() {
+    let mut client = Client::default();
+    start(&mut client, 10, true);
+    let sample: Value = serde_json::from_slice(fixture!("open-driver.json")).unwrap();
+    let call = |client: &mut Client, value: &Value| -> Value {
+        serde_json::from_slice(&client.call_json(&serde_json::to_vec(value).unwrap())).unwrap()
+    };
+    let out = call(&mut client, &sample["configure"]);
+    assert_eq!(out["line"]["effects"][0], sample["opening_effect"]);
+    assert_eq!(out["live_supported"], true);
+    assert!(!out.to_string().contains("authorization"));
+    let sent = call(&mut client, &sample["check"]);
+    assert_eq!(sent["waits"], true);
+    assert_eq!(sent["line_send"], sample["grant"]);
+    assert_eq!(call(&mut client, &sample["check"])["waits"], false);
+    let stopped = call(&mut client, &json!({"stop":{}}));
+    assert_eq!(stopped["line"]["effects"][0], sample["cancel_effect"]);
+    assert_eq!(stopped["line"]["effects"][1]["show"]["status"], "disabled");
+    assert_eq!(stopped["line"]["next_ms"], Value::Null);
+}
+
+#[test]
+fn retry_is_jittered_capped_and_cancelled_at_grace() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, 200_000));
+    ready(&mut client, open, 1);
+    let with_random = Given { random: Some(Random::new([0xff; 32])), ..given() };
+    let mut time = 2;
+    let mut current = open.line;
+    for nominal in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+        let lost = client.line_happened(LineEvent::Closed { line: current }, time, &with_random);
+        let due = lost.next_ms.unwrap();
+        assert!((nominal * 3 / 4..nominal).contains(&(due - time)));
+        assert!(!opens(&drive(&mut client, due - 1, LineEvent::Tick { scope })));
+        let retry = opening(&drive(&mut client, due, LineEvent::Tick { scope }));
+        assert!(matches!(client.waits_for_line(retry, due), Some(LineSend::Upgrade(_))));
+        current = retry.line;
+        time = due + 1;
+    }
+    let end = drive(&mut client, 200_000, LineEvent::Tick { scope });
+    assert!(cancelled(&end, current));
+    assert_eq!(end.next_ms, None);
+}
+
+#[test]
+fn upgrade_refusals_follow_the_account_machine_and_end_a_reopen_series() {
+    for refusal in [
+        Refusal::NotSignedIn(NotSignedIn::SessionEnded),
+        Refusal::NotAllowed(NotAllowed::Incompatible { speaks: Speaks::new(3, 4).unwrap() }),
+    ] {
+        let mut client = Client::default();
+        let scope = start(&mut client, 10, true);
+        let open = opening(&configure(&mut client, scope, false, u64::MAX));
+        ready(&mut client, open, 1);
+        drive(&mut client, 2, LineEvent::Closed { line: open.line });
+        let retry = opening(&drive(&mut client, 1_002, LineEvent::Tick { scope }));
+        assert!(matches!(client.waits_for_line(retry, 1_002), Some(LineSend::Upgrade(_))));
+        let status = refusal.status();
+        let body = AnswerBody::new(serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap());
+        let update = drive(&mut client, 1_003, LineEvent::Rejected { line: retry.line, status, body });
+        assert!(cancelled(&update, retry.line));
+        assert_eq!(update.next_ms, None);
+        if status == 401 {
+            assert!(update.things.iter().any(|effect| matches!(effect, Do::Forget(Forget::Saved))));
+            assert!(client.app_session().is_none());
+        } else {
+            assert!(!client.app_session().unwrap().verified);
+        }
+        assert!(!opens(&drive(&mut client, 90_000, LineEvent::Tick { scope })));
+    }
+}
+
+#[test]
+fn sharing_without_steering_uses_http_and_no_live_place() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let update = drive(&mut client, 0, LineEvent::Configure {
+        scope, steering: false, sharing: true, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+    });
+    assert!(!opens(&update));
+    assert_eq!(fetches(&update).len(), 3);
+    assert_eq!(update.next_ms, Some(line::RECONCILE_MS));
+    assert!(!opens(&drive(&mut client, 1, LineEvent::Reconnect { scope })));
+}
+
+#[test]
+fn quiet_line_dies_on_the_boundary_before_its_pending_heartbeat_can_send() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, first, 1);
+    let update = drive(&mut client, line::SILENCE_MS - 1, LineEvent::Tick { scope });
+    let [LineEffect::Send { permit }] = update.effects[..] else { panic!("heartbeat") };
+    assert!(client.line_is_live(first.line, line::SILENCE_MS));
+    assert!(!client.line_is_live(first.line, 1 + line::SILENCE_MS));
+    assert!(client.waits_for_line(permit, 1 + line::SILENCE_MS).is_none());
+    let expired = text(&mut client, first.line, 1 + line::SILENCE_MS, HEARTBEAT);
+    assert!(cancelled(&expired, first.line));
+    assert_eq!(expired.next_ms, Some(1 + line::SILENCE_MS + line::REOPEN_FIRST_MS));
+}
+
+#[test]
+fn every_unsent_peer_has_one_local_outcome_at_expiry_or_refusal() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let reports_drop = |effect: &LineEffect| matches!(effect, LineEffect::Delivery { line, reply }
+        if *line == open.line && reply.to == peer.to && reply.nonce == peer.nonce && reply.delivery == line::Delivery::NotDelivered);
+
+    let first = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    let [LineEffect::Send { permit }] = first.effects[..] else { panic!("peer permit") };
+    let due = 2 + line::SEND_WITHIN_MS;
+    assert_eq!(first.next_ms, Some(due));
+    assert!(drive(&mut client, due - 1, LineEvent::Tick { scope }).effects.is_empty());
+    let expired = drive(&mut client, due, LineEvent::Tick { scope });
+    assert!(expired.effects.iter().any(reports_drop));
+    assert!(client.waits_for_line(permit, due).is_none());
+    assert!(client.take_line_deliveries().is_empty());
+
+    let second = drive(&mut client, due + 1, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    let [LineEffect::Send { permit: refused }] = second.effects[..] else { panic!("peer permit") };
+    let rejected_at = due + 1 + line::SEND_WITHIN_MS;
+    assert!(client.waits_for_line(refused, rejected_at).is_none());
+    assert!(client.waits_for_line(refused, rejected_at).is_none());
+    let rejected = client.take_line_deliveries();
+    assert_eq!(rejected.len(), 1);
+    assert!(reports_drop(&rejected[0]));
+
+    drive(&mut client, rejected_at, LineEvent::Closed { line: open.line });
+    let stale = drive(&mut client, rejected_at, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    assert_eq!(stale.effects.len(), 1);
+    assert!(reports_drop(&stale.effects[0]));
+}
+
+#[test]
+fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let baseline = client.shown.clone().unwrap();
+    assert!(matches!(client.live.as_ref().unwrap().reach, Reach::Up));
+    let mut request = opening(&configure(&mut client, scope, false, u64::MAX));
+    let proxy = (200, b"ordinary HTTP response".to_vec());
+    let refusals = [Refusal::Malformed, Refusal::NotDealtWith].map(|refusal| {
+        (refusal.status(), serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap())
+    });
+    for (status, body) in [proxy].into_iter().chain(refusals) {
+        assert!(matches!(client.waits_for_line(request, 1), Some(LineSend::Upgrade(_))));
+        let result = drive(&mut client, 2, LineEvent::Rejected { line: request.line, status, body: AnswerBody::new(body) });
+        assert!(cancelled(&result, request.line));
+        assert!(result.things.is_empty());
+        assert!(result.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unavailable, .. })));
+        assert!(matches!(client.live.as_ref().unwrap().reach, Reach::Up));
+        assert_eq!(client.shown.as_ref(), Some(&baseline));
+        request = opening(&drive(&mut client, 3, LineEvent::Reconnect { scope }));
+    }
+}
+
+#[test]
+fn ordinary_hello_offline_and_network_calls_drive_status_and_the_next_wake() {
+    let mut client = Client::default();
+    let start = start_saved(&mut client, 10);
+    let scope = client.app_session().unwrap().scope;
+    let ask = start.iter().find_map(|effect| match effect {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        _ => None,
+    }).unwrap();
+    assert!(!opens(&configure(&mut client, scope, true, u64::MAX)));
+
+    let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), scope.backend, SPEAKS, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]).unwrap();
+    let verified = client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, 20, &given());
+    let first = opening(&verified);
+    assert_eq!(verified.next_ms, Some(20 + line::OPEN_WITHIN_MS));
+    assert_eq!(fetches(&verified).len(), 3);
+    ready(&mut client, first, 21);
+
+    let ordinary = |client: &mut Client, event: Value, at_ms: u64| -> Value {
+        let call = json!({"happened":{"event":event,"at_ms":at_ms,"given":{"now_ms":0}}});
+        serde_json::from_slice(&client.call_json(&serde_json::to_vec(&call).unwrap())).unwrap()
+    };
+    let offline = ordinary(&mut client, json!({"offline":true}), 30);
+    assert_eq!(offline["line"]["effects"][0]["cancel"]["line"], json!(first.line));
+    assert_eq!(offline["line"]["effects"][1]["show"]["status"], "offline");
+    assert!(offline["line"]["next_ms"].is_null());
+    assert!(!client.line_is_live(first.line, 30));
+
+    let online = ordinary(&mut client, json!({"offline":false}), 40);
+    let second: LinePermit = serde_json::from_value(online["line"]["effects"][0]["open"]["permit"].clone()).unwrap();
+    assert_ne!(first.line, second.line);
+    assert_eq!(online["line"]["next_ms"], 40 + line::OPEN_WITHIN_MS);
+    assert_eq!(online["line"]["effects"].as_array().unwrap().iter().filter(|effect| effect.get("fetch").is_some()).count(), 3);
+
+    let down = client.happened_with_line(Happened::Network { up: false }, 50, &given());
+    assert!(cancelled(&down, second.line));
+    assert_eq!(down.next_ms, None);
+    let up = client.happened_with_line(Happened::Network { up: true }, 60, &given());
+    assert_ne!(opening(&up).line, second.line);
+    assert_eq!(up.next_ms, Some(60 + line::OPEN_WITHIN_MS));
+}
+
+#[test]
+fn sharing_only_refreshes_at_start_foreground_write_and_timer() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let initial = drive(&mut client, 0, LineEvent::Configure {
+        scope, steering: false, sharing: true, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+    });
+    assert!(!opens(&initial));
+    assert_eq!(fetches(&initial).len(), 3);
+    for (_, fetch, _) in fetches(&initial) {
+        fetched(&mut client, scope, 1, fetch, 2);
+    }
+
+    let foreground = drive(&mut client, 10, LineEvent::Refresh { scope });
+    assert!(!opens(&foreground));
+    let pages = fetches(&foreground);
+    assert_eq!(pages.len(), 3);
+    assert!(pages.iter().all(|(_, _, cursor)| *cursor == Some(2)));
+    let own_write = drive(&mut client, 11, LineEvent::Refresh { scope });
+    assert!(!opens(&own_write));
+    assert!(fetches(&own_write).is_empty(), "each kind already has a read");
+    for (kind, fetch, _) in pages {
+        let next = fetches(&fetched(&mut client, scope, 12, fetch, 3));
+        assert_eq!(next.len(), 1);
+        assert_eq!((next[0].0, next[0].2), (kind, Some(3)));
+        fetched(&mut client, scope, 13, next[0].1, 4);
+    }
+
+    let timer = drive(&mut client, line::RECONCILE_MS, LineEvent::Tick { scope });
+    assert!(!opens(&timer));
+    let reads = fetches(&timer);
+    assert_eq!(reads.len(), 3);
+    assert!(reads.iter().all(|(_, _, cursor)| *cursor == Some(4)));
+}
+
+#[test]
+fn short_ready_lines_keep_backing_off_and_a_minute_ready_resets_it() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let mut permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    let mut now = 1;
+    for delay in [1_000, 2_000, 4_000] {
+        ready(&mut client, permit, now);
+        let drop = drive(&mut client, now + 20, LineEvent::Closed { line: permit.line });
+        assert!(cancelled(&drop, permit.line));
+        assert_eq!(drop.next_ms, Some(now + 20 + delay));
+        now = drop.next_ms.unwrap();
+        permit = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
+    }
+
+    ready(&mut client, permit, now);
+    text(&mut client, permit.line, now + line::HEARTBEAT_MS, HEARTBEAT);
+    let stable_drop = now + line::REOPEN_STABLE_MS;
+    let drop = drive(&mut client, stable_drop, LineEvent::Closed { line: permit.line });
+    assert_eq!(drop.next_ms, Some(stable_drop + line::REOPEN_FIRST_MS));
+}
+
+#[test]
+fn membership_fences_a_departed_sender_before_the_player_consumes_places() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, permit, 1);
+    let place = line::PlaceId::from_bytes([2; 16]);
+    let device = DeviceId::new(4).unwrap();
+    assert!(client.line_has_peer(permit.line, place, device, 1));
+    assert!(!client.line_has_peer(permit.line, place, DeviceId::new(3).unwrap(), 1));
+    assert!(!client.line_has_peer(permit.line, line::PlaceId::from_bytes([1; 16]), DeviceId::new(3).unwrap(), 1));
+
+    // The player has not consumed this output. Its pending turn can still ask core.
+    let pending_places = text(&mut client, permit.line, 2, fixture!("places.json"));
+    assert!(matches!(pending_places.effects.as_slice(), [LineEffect::Places { .. }]));
+    assert!(client.line_is_live(permit.line, 2));
+    assert!(!client.line_has_peer(permit.line, place, device, 2));
+
+    drive(&mut client, 3, LineEvent::Closed { line: permit.line });
+    let replacement = opening(&drive(&mut client, 1_003, LineEvent::Tick { scope }));
+    ready(&mut client, replacement, 1_004);
+    assert!(!client.line_has_peer(permit.line, place, device, 1_004));
+    assert!(client.line_has_peer(replacement.line, place, device, 1_004));
+}

@@ -43,14 +43,18 @@ pub const ROOT: &str = "/nexus/";
 pub const API: &str = "/nexus/api/";
 /// `GET`: what the backend is and what it does. Answers anyone and needs nothing.
 pub const HELLO: &str = "/nexus/api/hello";
+/// The authenticated, opt-in WebSocket upgrade.
+pub const LIVE: &str = "/nexus/api/live";
 
 /// Every path the backend has, so that a test can hold each to the rules above.
-pub const PATHS: &[&str] = &[HELLO];
+pub const PATHS: &[&str] = &[HELLO, LIVE];
 
 /// What a backend that accepts account sign-in says in [`Hello::has`].
 pub const HAS_ACCOUNTS: &str = "accounts";
 /// What a backend that keeps plays says in [`Hello::has`].
 pub const HAS_PLAYS: &str = "plays";
+/// The backend supports the devices-together line and sharing endpoints.
+pub const HAS_LIVE: &str = "live";
 
 /// The most of an answer to `hello` that is read. A real `hello` is a tenth of this; a larger
 /// answer is not the backend's.

@@ -198,3 +198,16 @@ pub(super) fn devices(devices: Devices) -> String {
         Devices::Gone => "That device was already gone.".to_owned(),
     }
 }
+
+pub(super) fn line(status: super::LineStatus) -> &'static str {
+    use super::LineStatus::*;
+    match status {
+        Disabled => "Link my devices is off.",
+        Unsupported => "This Nexus server does not offer device linking.",
+        Offline => "Device linking is paused while Offline is on.",
+        Away => "Device linking is paused while this device is away.",
+        Opening => "Connecting to your devices…",
+        Ready => "Connected to your devices.",
+        Unavailable | Reopening => "Device linking is unavailable. Your shared settings and saved queue can still sync when your Nexus server is reachable.",
+    }
+}

@@ -15,6 +15,13 @@
 //! {"happened":{"event":EVENT,"given":{…}}}
 //! {"stop":{}}
 //! {"waits_for":{"ask":7}}          gives {"generation":N,"do":[],"waits":true|false}
+//! {"line":{"event":LINE_EVENT,"at_ms":TIME,"given":{…}}}
+//! {"waits_for":{"permit":PERMIT,"at_ms":TIME}} consumes a line permit and returns
+//! "waits" plus "line_send" if allowed. TIME is monotonic milliseconds.
+//! Line events give "line":{"effects":[…],"next_ms":TIME|null} beside the usual "do".
+//! With a configured line, process those effects and replace the wake after every
+//! ordinary reply that includes "line". Pass "at_ms" beside "event" and "given"
+//! in ordinary "happened" calls. The legacy form uses the last line clock sample.
 //!
 //! EVENT: {"pressed":PRESS}
 //!        {"app_post":{"request":9,"scope":SCOPE,"path":"…","body":"<the typed request as text>"}}
@@ -120,11 +127,68 @@ enum Call<'a> {
     Happened {
         event: EventIn,
         given: GivenIn,
+        at_ms: Option<u64>,
     },
     Stop {},
-    WaitsFor {
-        ask: u64,
+    Line { event: LineIn, at_ms: u64, given: GivenIn },
+    WaitsFor(WaitIn),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum WaitIn {
+    Ask { ask: u64 },
+    Line { permit: LinePermit, at_ms: u64 },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum LineIn {
+    Configure {
+        scope: AppScopeIn,
+        steering: bool,
+        sharing: bool,
+        eligible_until_ms: Option<u64>,
+        #[serde(default)]
+        cursors: LineCursors,
     },
+    Reconnect { scope: AppScopeIn },
+    Refresh { scope: AppScopeIn },
+    Tick { scope: AppScopeIn },
+    Upgraded { line: LineId },
+    Rejected { line: LineId, status: u16, body: BodyText },
+    Closed { line: LineId },
+    Text { line: LineId, body: BodyText },
+    Malformed { line: LineId },
+    Peer { line: LineId, frame: BodyText },
+    Fetched { scope: AppScopeIn, fetch: u64, page: Option<LinePage> },
+}
+
+impl LineIn {
+    fn checked(self) -> Option<LineEvent> {
+        fn body(mut text: BodyText) -> AnswerBody {
+            AnswerBody(Zeroizing::new(std::mem::take(&mut *text.0).into_bytes()))
+        }
+
+        Some(match self {
+            Self::Configure { scope, steering, sharing, eligible_until_ms, cursors } =>
+                LineEvent::Configure { scope: scope.checked()?, steering, sharing, eligible_until_ms, cursors },
+            Self::Reconnect { scope } => LineEvent::Reconnect { scope: scope.checked()? },
+            Self::Refresh { scope } => LineEvent::Refresh { scope: scope.checked()? },
+            Self::Tick { scope } => LineEvent::Tick { scope: scope.checked()? },
+            Self::Upgraded { line } => LineEvent::Upgraded { line },
+            Self::Rejected { line, status, body: text } => LineEvent::Rejected { line, status, body: body(text) },
+            Self::Closed { line } => LineEvent::Closed { line },
+            Self::Text { line, body: text } => LineEvent::Text { line, body: body(text) },
+            Self::Malformed { line } => LineEvent::Malformed { line },
+            Self::Peer { line, frame } => {
+                let crate::nexus::line::ClientFrame::Peer(peer) =
+                    crate::nexus::line::ClientFrame::read(frame.0.as_bytes()).ok()? else { return None };
+                LineEvent::Peer { line, peer }
+            }
+            Self::Fetched { scope, fetch, page } => LineEvent::Fetched { scope: scope.checked()?, fetch, page },
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -539,6 +603,18 @@ struct Out<'a> {
     waits: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     app_session: Option<AppSession>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line: Option<LineOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_send: Option<LineSend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_supported: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct LineOut {
+    effects: Vec<LineEffect>,
+    next_ms: Option<u64>,
 }
 
 fn error() -> Vec<u8> {
@@ -554,12 +630,13 @@ impl Client {
         }
         let Ok(text) = std::str::from_utf8(input) else { return error() };
         let Ok(call) = serde_json::from_str::<Call<'_>>(text) else { return error() };
-        let things = match call {
+        let explicit_line = matches!(call, Call::Line { .. });
+        let update = match call {
             Call::Start { app: app_in, kept: kept_in, given: given_in } => {
                 let (Ok(app), Ok(given)) = (app(app_in), given(given_in)) else { return error() };
-                self.start(app, kept(kept_in), &given)
+                self.start_with_line(app, kept(kept_in), &given)
             }
-            Call::Happened { event: event_in, given: given_in } => {
+            Call::Happened { event: event_in, given: given_in, at_ms } => {
                 let (Ok(event), Ok(given)) = (event(event_in), given(given_in)) else { return error() };
                 // An answer larger than its ask allows is refused before the ask is touched,
                 // so that the right one can still be handed in for it.
@@ -568,17 +645,36 @@ impl Client {
                 {
                     return error();
                 }
-                self.happened(event, &given)
+                self.happened_with_line(event, at_ms.unwrap_or_default(), &given)
             }
-            Call::Stop {} => {
-                self.stop();
-                Vec::new()
+            Call::Stop {} => self.stop_with_line(),
+            Call::Line { event, at_ms, given: given_in } => {
+                let (Some(event), Ok(given)) = (event.checked(), given(given_in)) else { return error() };
+                self.line_happened(event, at_ms, &given)
             }
-            Call::WaitsFor { ask } => {
-                let waits = Some(self.waits_for(ask));
-                return serde_json::to_vec(&Out { generation: self.generation, things: &[], waits, app_session: None }).unwrap_or_else(|_| error());
+            Call::WaitsFor(check) => {
+                let mut line = None;
+                let (waits, line_send) = match check {
+                    WaitIn::Ask { ask } => (self.waits_for(ask), None),
+                    WaitIn::Line { permit, at_ms } => {
+                        let send = self.waits_for_line(permit, at_ms);
+                        let effects = self.take_line_deliveries();
+                        if !effects.is_empty() {
+                            line = Some(LineOut { effects, next_ms: self.next_line_ms() });
+                        }
+                        (send.is_some(), send)
+                    }
+                };
+                return serde_json::to_vec(&Out {
+                    generation: self.generation, things: &[], waits: Some(waits), app_session: None, line, line_send, live_supported: None,
+                }).unwrap_or_else(|_| error());
             }
         };
-        serde_json::to_vec(&Out { generation: self.generation, things: &things, waits: None, app_session: self.app_session() }).unwrap_or_else(|_| error())
+        let LineUpdate { effects, things, next_ms } = update;
+        let line = (explicit_line || !effects.is_empty() || next_ms.is_some()).then_some(LineOut { effects, next_ms });
+        serde_json::to_vec(&Out {
+            generation: self.generation, things: &things, waits: None, app_session: self.app_session(), line, line_send: None,
+            live_supported: self.line_supported().then_some(true),
+        }).unwrap_or_else(|_| error())
     }
 }

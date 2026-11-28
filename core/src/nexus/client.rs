@@ -145,12 +145,16 @@ use zeroize::Zeroizing;
 mod json;
 mod app_calls;
 pub use app_calls::{AppResult, AppScope, AppSession};
+mod live_line;
+pub use live_line::{LineCursors, LineEffect, LineEvent, LineId, LineOpening, LinePage, LinePermit, LineSend, LineStatus, LineUpdate};
 mod machine;
 mod sending;
 mod words;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod line_tests;
 
 // ---------------------------------------------------------------------------------------
 // Numbers
@@ -933,6 +937,9 @@ pub struct Client {
     defaults_at: Vec<(String, Option<bool>)>,
     /// The number of the last read asked of the journal or the Diagnostics record.
     next_read: u64,
+    line: live_line::LiveLine,
+    line_network_down: bool,
+    line_hello: Vec<(String, BackendId)>,
 }
 
 /// A sign-out told across the fence, with where it goes and for which backend.
@@ -1425,6 +1432,7 @@ impl Client {
     /// (but a sign-out being told, to the backend it is for), and nothing more is done until
     /// the next `start`.
     pub fn stop(&mut self) {
+        self.stop_line();
         if let Some(live) = self.live.take() {
             self.generation = self.generation.wrapping_add(1);
             for flight in live.flight {
@@ -1472,6 +1480,7 @@ impl Client {
             Happened::Answered { ask, status, body } => self.answered(ask, status, &body, given, &mut out),
             Happened::Failed { ask, failure } => self.failed(ask, failure, given, &mut out),
             Happened::Network { up } => {
+                self.line_network_down = !up;
                 if up {
                     self.after_reach(given, &mut out, Reached::Network);
                 }
@@ -1494,6 +1503,7 @@ impl Client {
             Happened::DiagnosticsFault { at_ms } => self.diagnostics_fault(at_ms, &mut out),
             Happened::InUse(on) => self.in_use(on),
         }
+        self.fence_line();
         self.show(given, &mut out);
         out
     }
