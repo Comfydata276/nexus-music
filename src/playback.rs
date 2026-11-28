@@ -2022,13 +2022,15 @@ impl Controller {
     /// Notes that the current track has started playing.
     fn record_played(self: &Rc<Self>) {
         let Some(song) = self.playback.borrow().current().cloned() else { return };
+        let at = chrono::Utc::now().timestamp();
+        self.note_shared_recent(&song, at);
         {
             let mut history = self.history.borrow_mut();
             // Reloads of the same track (a seek, a quality change) aren't new plays.
             if history.first().is_some_and(|last| last.song.id == song.id) {
                 return;
             }
-            history.insert(0, crate::config::Played { song, at: chrono::Utc::now().timestamp() });
+            history.insert(0, crate::config::Played { song, at });
             history.truncate(HISTORY_LENGTH);
             if let Some((_, _, path)) = self.queue_files() {
                 crate::config::save_history(&path, &history);
@@ -2041,9 +2043,8 @@ impl Controller {
 
     /// How many entries at the top of the history the panel leaves out: the song playing now
     /// is already shown in the player bar.
-    fn history_hidden(&self) -> usize {
+    fn history_hidden(&self, history: &[crate::config::Played]) -> usize {
         let pb = self.playback.borrow();
-        let history = self.history.borrow();
         match (pb.current(), history.first()) {
             (Some(current), Some(last)) if current.id == last.song.id => 1,
             _ => 0,
@@ -2052,19 +2053,15 @@ impl Controller {
 
     pub fn sync_history(self: &Rc<Self>) {
         // The mixes on Home are built from this too.
-        crate::mixes::set_plays(self.history.borrow().iter().map(|played| (played.song.id.clone(), played.at)).collect());
-        let rows: Vec<ui::Track> = self
-            .history
-            .borrow()
-            .iter()
-            .skip(self.history_hidden())
-            .map(|played| self.track_row(&played.song))
-            .collect();
+        let rows: Vec<ui::Track> = self.with_recent(|history| {
+            crate::mixes::set_plays(history.iter().map(|played| (played.song.id.clone(), played.at)).collect());
+            history.iter().skip(self.history_hidden(history)).map(|played| self.track_row(&played.song)).collect()
+        });
         self.history_model.set_vec(rows);
     }
 
     fn history_song(&self, row: usize) -> Option<Song> {
-        self.history.borrow().get(row + self.history_hidden()).map(|played| played.song.clone())
+        self.with_recent(|history| history.get(row + self.history_hidden(history)).map(|played| played.song.clone()))
     }
 
     /// Plays one song from the history by itself, as if it had been picked on its own: what
@@ -2081,7 +2078,7 @@ impl Controller {
         let pb = self.playback.borrow();
         // Note when the queue last really changed, and pass the change on to other devices.
         let fingerprint = queue_fingerprint(&pb);
-        if self.queue_sig.replace(fingerprint) != fingerprint && !self.queue_quiet.get() {
+        if self.queue_sig.replace(fingerprint) != fingerprint && !self.queue_quiet.get() && self.shared_enabled().is_none() {
             // The queue looks different from when it was last noted. Whose it is was said
             // at the press that made it so, if a press did (`way_in`): here it is only a
             // change to save, if the queue is this PC's own. (Timed by this PC's own clock,
@@ -2107,8 +2104,10 @@ impl Controller {
         // apart: the queue is written only when it's different, and both away from this
         // thread.
         let shape = crate::config::queue_shape(&pb.queue, &pb.order, &pb.context, &pb.source, &pb.origins, &pb.source_list);
+        self.shared_queue_progress(shape, pb.cursor);
         let stamp = self.queue_stamp.get();
-        if self.queue_saved.replace(shape) != shape {
+        let durable = self.shared_queue_needs_keep();
+        if self.queue_saved.replace(shape) != shape || durable {
             let saved = SavedQueue {
                 songs: pb.queue.clone(),
                 order: pb.order.clone(),
@@ -2119,11 +2118,26 @@ impl Controller {
                 origins: pb.origins.clone(),
                 stamp,
                 source_list: pb.source_list.clone(),
+                sharing_generation: self.shared_queue_place(),
             };
-            self.saver.write(queue_file, move || serde_json::to_vec(&saved).ok());
+            let write = move || serde_json::to_vec(&saved).ok();
+            if durable {
+                self.saver.write_durable(queue_file.clone(), write);
+            } else {
+                self.saver.write(queue_file.clone(), write);
+            }
         }
-        let place = crate::config::QueuePlace { shape, cursor: pb.cursor, position: pb.position, stamp, taken: self.queue_owner.taken() };
-        self.saver.write(place_file, move || serde_json::to_vec(&place).ok());
+        let place = crate::config::QueuePlace {
+            shape, cursor: pb.cursor, position: pb.position, stamp, taken: self.queue_owner.taken(),
+            sharing_generation: self.shared_queue_place(),
+        };
+        let write = move || serde_json::to_vec(&place).ok();
+        if durable {
+            self.saver.write_durable(place_file.clone(), write);
+            self.shared_queue_kept(queue_file, place_file, shape);
+        } else {
+            self.saver.write(place_file, write);
+        }
     }
 
     /// Brings back the queue from the last run, paused where it stopped.
@@ -2136,14 +2150,18 @@ impl Controller {
             crate::config::queue_shape(&saved.songs, &saved.order, &saved.context, &saved.source, &saved.origins, &saved.source_list);
         // Where playback had got to, if that was noted for this same queue.
         let place = crate::config::QueuePlace::load(&place_file);
-        if let Some(place) = place.filter(|place| place.shape == shape && place.cursor < saved.order.len()) {
+        let kept_place = place.filter(|place| {
+            place.shape == shape && place.cursor < saved.order.len() && place.sharing_generation == saved.sharing_generation
+        });
+        self.shared_queue_restored(kept_place.as_ref().and_then(|place| place.sharing_generation));
+        if let Some(place) = kept_place {
             saved.cursor = place.cursor;
             saved.position = place.position;
             saved.stamp = saved.stamp.max(place.stamp);
             // A queue taken up from another device is still that device's after a restart.
             // (One marked as handed on by a run in which linking existed is this PC's own
             // in a run in which it does not: `nexus_core::handover::restored`.)
-            self.queue_owner.restored(nexus_core::handover::restored(place.taken, false));
+            self.queue_owner.restored(nexus_core::handover::restored(place.taken, self.shared_enabled().is_some()));
         }
         self.queue_saved.set(shape);
         {
@@ -2185,9 +2203,18 @@ impl Controller {
         self.queue_quiet.set(false);
     }
 
+    pub(crate) fn shared_sounding(&self) -> bool {
+        let player = self.playback.borrow();
+        player.playing && self.engine.position().is_some_and(|(token, _)| token == player.current_token)
+    }
+
     /// Puts a queue from another device in place of this one, paused at `position` seconds
     /// into the song at `cursor`.
     pub fn replace_queue(self: &Rc<Self>, songs: Vec<Song>, cursor: usize, position: f64) {
+        self.replace_queue_at(songs, cursor, position, 0, "");
+    }
+
+    pub(crate) fn replace_queue_at(self: &Rc<Self>, mut songs: Vec<Song>, cursor: usize, position: f64, queued: usize, context: &str) {
         if songs.is_empty() {
             return;
         }
@@ -2205,8 +2232,12 @@ impl Controller {
             // Where in the song: a number that came from another device, or from the
             // server's saved queue, and is made safe here, where every such queue comes in.
             let position = nexus_core::queue::place_in_song(position, songs[pb.cursor].duration);
+            let manual = (pb.cursor + 1)..=(pb.cursor + queued);
+            for (index, song) in songs.iter_mut().enumerate() {
+                song.queued = manual.contains(&index);
+            }
             pb.queue = songs;
-            pb.context.clear();
+            pb.context = context.to_owned();
             pb.position = position;
             pb.resume_at = position;
             pb.playing = false;

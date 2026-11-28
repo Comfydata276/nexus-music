@@ -77,6 +77,10 @@ impl Added {
         self.kept
     }
 
+    pub(crate) fn is_detached(&self) -> bool {
+        self.path.is_none()
+    }
+
     pub(crate) fn kept(&self) -> &Kept {
         &self.kept
     }

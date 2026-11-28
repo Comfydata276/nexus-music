@@ -7,21 +7,58 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-use nexus_core::nexus::{client::AppScope, write::Scope};
+use slint::ComponentHandle as _;
+
+mod player;
+mod recent;
+
+use nexus_core::nexus::{
+    client::{AppScope, LineEvent, LinePage},
+    line::Kind,
+    record::{CatchUp, Disposition},
+    write::Scope,
+};
 
 use crate::config::{self, Legacy, MusicLogin};
 use crate::controller::{Controller, post, with};
 
+use super::network::Session;
 use super::profile::{self, Mode, Profile};
 
-// The final wire-up enables first cutover once both schedules are in place.
-const CUTOVER_READY: bool = false;
+static HTTP: std::sync::LazyLock<crate::pool::Pool> =
+    std::sync::LazyLock::new(|| crate::pool::Pool::new("nexus-share", 4, false));
 
 pub(crate) type Opened = Option<(Entry, io::Result<Profile>)>;
+
+/// Snapshot of the released files, kept before any opted-in handover can
+/// replace their login fields. Only the account owning the carried folder can
+/// import these bytes.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Released {
+    server: String,
+    username: String,
+    choices: nexus_core::step::Choices,
+    enabled: bool,
+    added: nexus_core::notes::Kept,
+}
+
+impl Released {
+    fn take(settings: &config::Settings, added: &Path) -> io::Result<Self> {
+        Ok(Self {
+            server: settings.server.clone(), username: settings.username.clone(),
+            choices: settings.choices.clone(), enabled: settings.sync, added: crate::added::Added::read_released(added)?,
+        })
+    }
+
+    fn matches(&self, legacy: &Legacy) -> bool {
+        (self.server.as_str(), self.username.as_str()) == (legacy.server.as_str(), legacy.username.as_str())
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Entry {
     scope: Scope,
+    life: u64,
     path: PathBuf,
     legacy: Option<Legacy>,
     kept: bool,
@@ -30,23 +67,56 @@ pub(crate) struct Entry {
 impl Entry {
     /// Probe on the sign-in worker, including when the development switch is
     /// off. An inaccessible checkpoint is treated like an existing one.
-    pub(crate) fn inspect(settings: &Path, scope: Scope, legacy: Option<Legacy>) -> Option<Self> {
+    pub(crate) fn inspect(settings: &Path, scope: Scope, life: u64, legacy: Option<Legacy>) -> Option<Self> {
         let path = profile::path(settings, scope);
         let kept = !matches!(std::fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound);
-        (kept || CUTOVER_READY && crate::nexus::shared_state_test()).then_some(Self { scope, path, legacy, kept })
+        (kept || crate::nexus::shared_state_test()).then_some(Self { scope, life, path, legacy, kept })
     }
 
-    fn adopt(&self, folder: &str, released: &config::Settings, added: &Path) -> io::Result<Profile> {
-        let dates = if Profile::inherits(self.scope, folder, self.legacy.as_ref(), released) {
-            crate::added::Added::read_released(added)?
-        } else {
-            Default::default()
+    fn adopted(
+        &self, folder: &str, settings: &config::Settings, notes: &Path, latest: bool,
+    ) -> io::Result<Profile> {
+        let Some(legacy) = self.legacy.as_ref() else {
+            return Ok(Profile::adopt(self.scope, folder, None, settings, Default::default()));
         };
-        Ok(Profile::adopt(self.scope, folder, self.legacy.as_ref(), released, dates))
+        let archive = self.path.with_file_name("sharing-released-source.json");
+        let exact = (legacy.server.as_str(), legacy.username.as_str()) == (settings.server.as_str(), settings.username.as_str());
+        let snapshot = match std::fs::read(&archive) {
+            Ok(bytes) => Some(serde_json::from_slice::<Released>(&bytes)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && exact => {
+                let snapshot = Released::take(settings, notes)?;
+                config::write_surely(&archive, &serde_json::to_vec(&snapshot)?)?;
+                Some(snapshot)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let owns_released = legacy.carried_to.as_deref() == Some(
+            config::Legacy::who(&self.scope.backend.to_hex(), self.scope.account.get()).as_str(),
+        ) && legacy.stem() == folder;
+        if owns_released {
+            let snapshot = if latest && exact { Some(Released::take(settings, notes)?) } else { snapshot };
+            if let Some(snapshot) = snapshot.filter(|source| source.matches(legacy)) {
+                let released = config::Settings {
+                    server: snapshot.server, username: snapshot.username, choices: snapshot.choices,
+                    sync: snapshot.enabled, ..Default::default()
+                };
+                return Ok(Profile::adopt(self.scope, folder, Some(legacy), &released, snapshot.added));
+            }
+        }
+        Ok(Profile::adopt(self.scope, folder, None, settings, Default::default()))
     }
 
     fn draft(&self) -> PathBuf {
         self.path.with_extension("local.json")
+    }
+
+    fn local_path(&self) -> PathBuf {
+        if self.kept || !matches!(std::fs::symlink_metadata(&self.path), Err(error) if error.kind() == io::ErrorKind::NotFound) {
+            self.path.clone()
+        } else {
+            self.draft()
+        }
     }
 
     fn matches(&self, scope: AppScope) -> bool {
@@ -62,6 +132,14 @@ pub(crate) struct Sharing {
     enabled: Cell<bool>,
     settle: slint::Timer,
     released_active: Cell<bool>,
+    network: RefCell<Option<Session>>,
+    network_serial: Cell<u64>,
+    record_writing: Cell<bool>,
+    wanted_off: Cell<bool>,
+    released_theme: RefCell<Option<String>>,
+    carrying: Cell<bool>,
+    player: player::PlayerSharing,
+    recent: recent::Recent,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -101,6 +179,7 @@ impl Controller {
         // Capture this before signed_in_with replaces either field. Reading the
         // original dates here would be a second disk operation on the window.
         let released = self.settings.borrow().clone();
+        *self.sharing.released_theme.borrow_mut() = Some(released.theme.clone());
         let old_added = self.paths.added.clone();
         let next_folder = folder.clone();
         self.saver.transaction(move || {
@@ -110,7 +189,7 @@ impl Controller {
                 let draft = entry.draft();
                 match Profile::read(&draft) {
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        entry.adopt(&next_folder, &released, &old_added)
+                        entry.adopted(&next_folder, &released, &old_added, false)
                             .and_then(|profile| profile.keep(&draft).map(|()| profile))
                     }
                     result => result,
@@ -130,7 +209,9 @@ impl Controller {
                 }
                 // signed_in_with may leave the previous player and clears its
                 // schedules. Publish the new projection in enter, before it draws.
-                ctl.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, Some((entry, opened)));
+                if crate::nexus::music_hand_is_current(handed) {
+                    ctl.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, Some((entry, opened)));
+                }
             });
         });
     }
@@ -146,7 +227,17 @@ impl Controller {
 
     pub(crate) fn end_shared_profile(&self) {
         self.sharing.serial.set(self.sharing.serial.get().wrapping_add(1));
+        self.suspend_shared_network();
         self.sharing.settle.stop();
+        self.end_shared_queue();
+        self.sharing.recent.clear();
+        self.sharing.wanted_off.set(false);
+        self.sharing.carrying.set(false);
+        if let Some(theme) = self.sharing.released_theme.borrow_mut().take() {
+            self.settings.borrow_mut().theme = theme;
+            self.settings.borrow_mut().show();
+            self.apply_theme();
+        }
         self.sharing.released_active.set(false);
         self.sharing.phase.set(Phase::Released);
         self.sharing.entry.borrow_mut().take();
@@ -154,16 +245,27 @@ impl Controller {
     }
 
     pub(crate) fn install_shared_profile(&self, profile: Opened) {
-        let Some((entry, opened)) = profile else { return };
+        let Some((mut entry, opened)) = profile else {
+            if self.added.borrow().is_detached() {
+                *self.added.borrow_mut() = crate::added::Added::load(self.paths.added.clone());
+            }
+            return;
+        };
+        if self.sharing.released_theme.borrow().is_none() {
+            *self.sharing.released_theme.borrow_mut() = Some(self.settings.borrow().theme.clone());
+        }
         self.sharing.phase.set(match &opened {
             Ok(_) if entry.kept => Phase::Kept,
             Ok(_) => Phase::Local,
             Err(_) => Phase::Blocked,
         });
-        *self.sharing.entry.borrow_mut() = Some(entry);
         if let Ok(profile) = opened {
+            if entry.kept {
+                entry.scope = profile.stream.scope();
+            }
             self.draw_shared_profile(&profile);
         }
+        *self.sharing.entry.borrow_mut() = Some(entry);
     }
 
     pub(super) fn manage_shared_start(self: &Rc<Self>) -> bool {
@@ -176,7 +278,16 @@ impl Controller {
 
     pub(crate) fn shared_session_changed(self: &Rc<Self>) {
         let Some(entry) = self.sharing.entry.borrow().clone() else { return };
-        let current = crate::app_nexus_calls::current().filter(|now| entry.matches(now.scope()));
+        let current = crate::app_nexus_calls::current().filter(|now| {
+            now.backend == entry.scope.backend && now.account == entry.scope.account
+        });
+        if let Some(context) = current
+            && context.verified && context.restore > entry.scope.restore && entry.kept
+        {
+            return self.carry_shared_profile(entry, context.scope());
+        }
+        let current = current.filter(|now| entry.matches(now.scope()));
+        self.shared_recent_life(&entry, current.map(|now| now.life).unwrap_or(entry.life));
         let cap = current.filter(|now| now.verified).map(|now| crate::nexus::sharing_supported(now.scope()));
         let phase = self.sharing.phase.get();
         let mode = profile::mode(entry.kept, crate::nexus::shared_state_test(), cap);
@@ -186,6 +297,7 @@ impl Controller {
             Phase::Opening | Phase::Cutting => {}
             _ => match mode {
                 Mode::Released => {
+                    self.suspend_shared_network();
                     if phase != Phase::Released {
                         self.sharing.phase.set(Phase::Released);
                         self.sharing.released_active.set(true);
@@ -200,6 +312,7 @@ impl Controller {
                     self.sync_says("Waiting to check what your Nexus server offers.");
                 }
                 Mode::Paused => {
+                    self.suspend_shared_network();
                     self.fence_legacy_sharing();
                     use nexus_core::nexus::client::LineStatus;
                     self.sync_says(match cap {
@@ -209,7 +322,13 @@ impl Controller {
                     });
                 }
                 Mode::Shared if phase != Phase::Kept => self.begin_shared_cutover(entry),
-                Mode::Shared => self.sync_says(""),
+                Mode::Shared => {
+                    if let Some(context) = current.filter(|context| !context.offline && self.sharing.enabled.get() && !self.sharing.wanted_off.get()) {
+                        self.start_shared_network(context.scope());
+                    } else {
+                        self.suspend_shared_network();
+                    }
+                }
             }
         }
     }
@@ -225,24 +344,43 @@ impl Controller {
             return;
         }
         self.sharing.phase.set(Phase::Cutting);
+        let Some(scope) = crate::app_nexus_calls::current().map(|context| context.scope()) else {
+            self.sharing.phase.set(Phase::Local);
+            return;
+        };
         let serial = self.sharing.serial.get();
         let latest_released = self.sharing.released_active.replace(false).then(|| self.settings.borrow().clone());
         let released_added = self.paths.added.clone();
         let folder = self.account();
         self.saver.transaction(move || {
+            let verified = crate::app_nexus_calls::current().is_some_and(|context| context.scope() == scope && context.verified)
+                && crate::nexus::sharing_supported(scope);
+            if !verified {
+                post(move |ctl| {
+                    if ctl.sharing.serial.get() == serial {
+                        ctl.sharing.phase.set(Phase::Local);
+                        ctl.shared_session_changed();
+                    }
+                });
+                return;
+            }
             let committed = Profile::read(&entry.draft()).and_then(|mut profile| {
                 if let Some(released) = latest_released {
-                    profile = entry.adopt(&folder, &released, &released_added)?;
+                    profile = entry.adopted(&folder, &released, &released_added, true)?;
                 }
-                let _ = profile.plan(chrono::Utc::now().timestamp());
+                if profile.stream.scope() != entry.scope {
+                    profile.carry(entry.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
+                }
+                let planning = profile.plan(chrono::Utc::now().timestamp());
+                let refused = planning.is_err();
                 profile.keep(&entry.path)?;
-                Ok(profile)
+                Ok((profile, refused))
             });
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
                     return;
                 }
-                let Ok(profile) = committed else {
+                let Ok((profile, refused)) = committed else {
                     ctl.sharing.phase.set(Phase::Blocked);
                     ctl.sync_says("This account's shared choices couldn't be kept on this PC.");
                     return;
@@ -253,12 +391,61 @@ impl Controller {
                 ctl.sharing.phase.set(Phase::Kept);
                 ctl.draw_shared_profile(&profile);
                 ctl.shared_session_changed();
+                if refused {
+                    ctl.sync_says("This PC has choices that exceed what the shared record can keep.");
+                }
+            });
+        });
+    }
+
+    fn carry_shared_profile(self: &Rc<Self>, mut entry: Entry, scope: AppScope) {
+        self.suspend_shared_network();
+        if self.sharing.carrying.replace(true) {
+            return;
+        }
+        self.end_shared_queue();
+        let serial = self.sharing.serial.get();
+        entry.scope.restore = scope.restore;
+        self.saver.transaction(move || {
+            let result = Profile::read(&entry.path).and_then(|mut profile| {
+                profile.carry(entry.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
+                profile.keep(&entry.path)?;
+                Ok(profile)
+            });
+            post(move |ctl| {
+                if ctl.sharing.serial.get() != serial {
+                    return;
+                }
+                ctl.sharing.carrying.set(false);
+                match result {
+                    Ok(profile) => {
+                        *ctl.sharing.entry.borrow_mut() = Some(entry);
+                        ctl.draw_shared_profile(&profile);
+                        ctl.shared_session_changed();
+                    }
+                    Err(_) => {
+                        ctl.sharing.phase.set(Phase::Blocked);
+                        ctl.sync_says("This account's shared choices couldn't be kept on this PC.");
+                    }
+                }
             });
         });
     }
 
     pub(crate) fn shared_enabled(&self) -> Option<bool> {
         self.local_profile().then(|| self.sharing.enabled.get())
+    }
+
+    pub(crate) fn with_released_settings(&self, save: impl FnOnce(&config::Settings)) {
+        let current = self.settings.borrow();
+        if let Some(theme) = self.sharing.released_theme.borrow().as_ref().filter(|_| self.local_profile()) {
+            let mut released = current.clone();
+            released.theme.clone_from(theme);
+            released.show();
+            save(&released);
+        } else {
+            save(&current);
+        }
     }
 
     fn local_profile(&self) -> bool {
@@ -273,7 +460,7 @@ impl Controller {
         }
         let change = change.clone();
         self.change_profile(move |profile| {
-            profile.choose(change, chrono::Utc::now().timestamp()).map(|()| true).map_err(io::Error::other)
+            profile.choose(change, chrono::Utc::now().timestamp()).map(|()| true).map_err(|error| io::Error::other(format!("{error:?}")))
         });
         true
     }
@@ -283,6 +470,10 @@ impl Controller {
             return false;
         }
         self.ui.global::<crate::ui::Settings>().set_sync(self.sharing.enabled.get());
+        self.sharing.wanted_off.set(!on);
+        if !on {
+            self.suspend_shared_network();
+        }
         self.change_profile(move |profile| {
             profile.enabled = on;
             if on && let Err(error) = profile.plan(chrono::Utc::now().timestamp()) {
@@ -314,7 +505,7 @@ impl Controller {
         change: impl FnOnce(&mut crate::added::Added) -> bool + Send + 'static,
     ) {
         if self.local_profile() {
-            self.change_profile(move |profile| profile.edit_added(|added| { change(added); }).map_err(io::Error::other));
+            self.change_profile(move |profile| profile.edit_added(|added| { change(added); }).map_err(|error| io::Error::other(format!("{error:?}"))));
         } else {
             if change(&mut self.added.borrow_mut()) {
                 self.share_soon();
@@ -331,7 +522,7 @@ impl Controller {
         let Some(entry) = self.sharing.entry.borrow().clone() else { return };
         let serial = self.sharing.serial.get();
         self.saver.transaction(move || {
-            let path = if entry.kept || entry.path.exists() { entry.path } else { entry.draft() };
+            let path = entry.local_path();
             let result = Profile::read(&path).and_then(|mut profile| {
                 if !change(&mut profile)? {
                     return Ok(None);
@@ -347,10 +538,167 @@ impl Controller {
                     Ok(Some(profile)) => {
                         ctl.draw_shared_profile(&profile);
                         ctl.shared_session_changed();
+                        ctl.write_shared_record();
                     }
                     Ok(None) => {}
-                    Err(_) => ctl.toast("This account's choices couldn't be saved."),
+                    Err(_) => {
+                        ctl.shared_session_changed();
+                        ctl.toast("This account's choices couldn't be saved.");
+                    }
                 }
+            });
+        });
+    }
+
+    fn suspend_shared_network(&self) {
+        if let Some(network) = self.sharing.network.borrow_mut().take() {
+            network.stop();
+            crate::nexus::configure_sharing(network.scope(), false);
+            self.sharing.network_serial.set(self.sharing.network_serial.get().wrapping_add(1));
+            self.clear_shared_queue_network();
+            self.clear_shared_recent_network();
+        }
+        self.sharing.record_writing.set(false);
+    }
+
+    fn start_shared_network(self: &Rc<Self>, scope: AppScope) {
+        if self.sharing.network.borrow().as_ref().is_some_and(|session| session.scope() == scope) {
+            return;
+        }
+        self.suspend_shared_network();
+        let Some(session) = Session::new(scope) else { return };
+        *self.sharing.network.borrow_mut() = Some(session);
+        self.sync_says("");
+        // The live driver may have configured steering already. Record catch-up
+        // starts from the saved replica, and returns the final revision to core.
+        crate::nexus::configure_sharing(scope, true);
+        self.write_shared_record();
+        self.resume_shared_queue();
+    }
+
+    pub(crate) fn refresh_shared(self: &Rc<Self>) {
+        let scope = self.sharing.network.borrow().as_ref().map(Session::scope);
+        if let Some(scope) = scope {
+            crate::nexus::sharing_line_event(LineEvent::Refresh { scope });
+            self.write_shared_record();
+        }
+    }
+
+    pub(crate) fn fetch_shared(self: &Rc<Self>, scope: AppScope, fetch: u64, kind: Kind, cursor: Option<u64>) {
+        let request = Fetch { scope, fetch };
+        let network = self.sharing.network.borrow().as_ref().filter(|session| session.scope() == scope).cloned();
+        let path = self.sharing.entry.borrow().as_ref().map(|entry| entry.path.clone());
+        let (Some(network), Some(path)) = (network, path) else {
+            return request.done(None);
+        };
+        match kind {
+            Kind::Record => self.fetch_record(network, request, path),
+            Kind::Queue => self.fetch_queue(network, request),
+            Kind::Recent => self.fetch_recent(network, request, cursor),
+        }
+    }
+
+    fn fetch_record(self: &Rc<Self>, network: Session, fetch: Fetch, path: PathBuf) {
+        let serial = self.sharing.network_serial.get();
+        self.saver.transaction(move || {
+            let Ok(initial) = Profile::read(&path) else { return fetch.done(None) };
+            let mut catch_up = CatchUp::new(&initial.replica);
+            let mut scratch = initial.replica;
+            HTTP.spawn(move || {
+                let last = loop {
+                    let Some(page) = network.record_page(catch_up.cursor()) else { return fetch.done(None) };
+                    if !page.more {
+                        break page;
+                    }
+                    if !matches!(catch_up.take(page, &mut scratch), Ok(false)) {
+                        return fetch.done(None);
+                    }
+                };
+                post(move |ctl| {
+                    if ctl.sharing.network_serial.get() != serial || !network.active() {
+                        return fetch.done(None);
+                    }
+                    ctl.saver.transaction(move || {
+                        let applied = Profile::read(&path).ok().and_then(|mut profile| {
+                            if !network.active() || !matches!(catch_up.take(last, &mut profile.replica), Ok(true)) {
+                                return None;
+                            }
+                            profile.keep(&path).ok()?;
+                            Some(profile)
+                        });
+                        post(move |ctl| {
+                            let current = ctl.sharing.network_serial.get() == serial && network.active();
+                            let cursor = if let Some(profile) = applied.filter(|_| current) {
+                                ctl.draw_shared_profile(&profile);
+                                ctl.write_shared_record();
+                                profile.replica.revision
+                            } else {
+                                None
+                            };
+                            fetch.done(cursor);
+                        });
+                    });
+                });
+            });
+        });
+    }
+
+    fn write_shared_record(self: &Rc<Self>) {
+        let Some(network) = self.sharing.network.borrow().clone() else { return };
+        let Some(path) = self.sharing.entry.borrow().as_ref().map(|entry| entry.path.clone()) else { return };
+        if self.sharing.record_writing.replace(true) {
+            return;
+        }
+        let serial = self.sharing.network_serial.get();
+        self.saver.transaction(move || {
+            let reserved = (|| {
+                if !network.active() {
+                    return None;
+                }
+                let mut profile = Profile::read(&path).ok()?;
+                if !profile.enabled {
+                    return None;
+                }
+                let write = profile.reserve_record().ok()??;
+                profile.keep(&path).ok()?;
+                Some(write)
+            })();
+            let Some(write) = reserved else { return record_idle(serial) };
+            HTTP.spawn(move || {
+                let Some((answer, receipt)) = network.write_record(write) else { return record_idle(serial) };
+                post(move |ctl| {
+                    if ctl.sharing.network_serial.get() != serial || !network.active() {
+                        return record_idle(serial);
+                    }
+                    ctl.saver.transaction(move || {
+                        let result = (|| {
+                            if !network.active() {
+                                return None;
+                            }
+                            let mut profile = Profile::read(&path).ok()?;
+                            let result = profile.finish_record(answer, receipt).ok()?;
+                            profile.keep(&path).ok()?;
+                            Some((profile, result))
+                        })();
+                        post(move |ctl| {
+                            if ctl.sharing.network_serial.get() != serial {
+                                return;
+                            }
+                            ctl.sharing.record_writing.set(false);
+                            let Some((profile, result)) = result.filter(|_| network.active()) else { return };
+                            ctl.draw_shared_profile(&profile);
+                            match result {
+                                Disposition::Confirmed => ctl.refresh_shared(),
+                                Disposition::ReserveAgain => ctl.write_shared_record(),
+                                Disposition::WaitForClock => ctl.sync_says("Sharing will resume when the clocks agree."),
+                                Disposition::Hold { .. } => {
+                                    ctl.sync_says("A choice couldn't be shared and was kept on this PC.");
+                                    ctl.write_shared_record();
+                                }
+                            }
+                        });
+                    });
+                });
             });
         });
     }
@@ -383,5 +731,65 @@ impl Controller {
             self.rebuild_tracks();
         }
         self.ui.global::<crate::ui::Settings>().set_sync(profile.enabled);
+    }
+}
+
+
+#[derive(Clone, Copy)]
+struct Fetch {
+    scope: AppScope,
+    fetch: u64,
+}
+
+impl Fetch {
+    fn done(self, cursor: Option<u64>) {
+        let page = cursor.map(|cursor| LinePage { cursor, more: false });
+        crate::nexus::sharing_line_event(LineEvent::Fetched { scope: self.scope, fetch: self.fetch, page });
+    }
+}
+
+fn record_idle(serial: u64) {
+    post(move |ctl| {
+        if ctl.sharing.network_serial.get() == serial {
+            ctl.sharing.record_writing.set(false);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
+
+    #[test]
+    fn the_released_sources_survive_an_unrelated_first_handover() {
+        let root = std::env::temp_dir().join(format!("w12-released-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let added = root.join("playlist-added.json");
+        std::fs::write(&added, br#"{"lists":{"p":{"s":{"at":30,"times":[10,20]}}},"seen":["p"]}"#).unwrap();
+        let owner = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
+            device: DeviceId::new(1).unwrap(), restore: 0 };
+        let other = Scope { account: AccountId::new(2).unwrap(), ..owner };
+        let mut settings = config::Settings {
+            server: "https://music.example.org".into(), username: "wren".into(), sync: false,
+            ..Default::default()
+        };
+        settings.choices.agreed.pins = vec!["p".into()];
+        settings.choices.agreed.pins_at = 20;
+        let mut legacy = Legacy::of(&settings);
+        let first = Entry { scope: other, life: 0, path: root.join("other"), legacy: Some(legacy.clone()), kept: false };
+        let other_profile = first.adopted("other", &settings, &added, false).unwrap();
+        assert!(other_profile.shown().pins.is_empty());
+        assert!(other_profile.added.lists.is_empty());
+        settings.username = "gannet".into();
+        settings.choices.agreed.pins = vec!["unrelated".into()];
+        legacy.carried_to = Some(Legacy::who(&owner.backend.to_hex(), owner.account.get()));
+        let folder = legacy.stem();
+        let first = Entry { scope: owner, life: 0, path: root.join("owner"), legacy: Some(legacy), kept: false };
+        let owner_profile = first.adopted(&folder, &settings, &added, false).unwrap();
+        assert_eq!(owner_profile.shown().pins, ["p"]);
+        assert_eq!(owner_profile.added.lists["p"]["s"].times, [10, 20]);
+        assert!(!owner_profile.enabled);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

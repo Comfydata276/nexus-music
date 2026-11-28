@@ -52,7 +52,7 @@ use nexus_core::origin::{Address, HandoverSource};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use zeroize::Zeroizing;
 
-use super::{call, live, note, test_var, vault};
+use super::{call, live, note, vault};
 use crate::config::{self, SignedIn};
 use crate::ui;
 
@@ -166,6 +166,10 @@ pub(super) fn line_clock_sample(scope: core::AppScope) -> Option<super::clock::O
     let driver = machine.line.as_ref()?;
     let (line, observation) = driver.clock_sample(scope)?;
     machine.client.line_is_live(line, live::now_ms()).then_some(observation)
+}
+
+pub(super) fn sharing_line_place(scope: core::AppScope) -> Option<nexus_core::nexus::line::PlaceId> {
+    machine().client.line_place(scope, live::now_ms())
 }
 
 pub(super) fn sharing_supported(scope: core::AppScope) -> bool {
@@ -591,12 +595,9 @@ pub fn install(ui: &ui::MainWindow) {
     app_global.set_nexus_email(email.as_str().into());
     OFFLINE.store(offline, Ordering::SeqCst);
     machine().app = Some(app());
-    if let Some(steering) = test_var("NEXUS_TEST_LIVE_LINE").and_then(|value| match value.as_str() {
-        "1" => Some(true),
-        "off" => Some(false),
-        _ => None,
-    }) {
-        machine().line = Some(live::Driver::new(steering));
+    let steering = super::steering_test();
+    if steering.is_some() || super::shared_state_test() {
+        machine().line = Some(live::Driver::new(steering.unwrap_or(false)));
         if std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock).is_err() {
             machine().line = None;
         }
@@ -770,7 +771,10 @@ fn perform_line(epoch: u64, effect: LineEffect) {
                 line_step(&mut machine, LineEvent::Closed { line: permit.line }, live::now_ms());
             }
         }
-        LineEffect::Show { words, .. } => {
+        LineEffect::Fetch { scope, fetch, kind, cursor } => {
+            crate::controller::post(move |ctl| ctl.fetch_shared(scope, fetch, kind, cursor));
+        }
+        LineEffect::Show { words, .. } if super::steering_test().is_some() => {
             on_window(epoch, move || {
                 crate::controller::with(|ctl| ctl.ui.global::<ui::Settings>().set_nexus_live(words.into()));
             });
@@ -1365,7 +1369,11 @@ fn shared_entry(paths: &config::Paths) -> Option<crate::sync::shared::Entry> {
         device: account::DeviceId::new(saved.device)?,
         restore: saved.restore,
     };
-    crate::sync::shared::Entry::inspect(&paths.settings, scope, legacy_now().clone())
+    crate::sync::shared::Entry::inspect(&paths.settings, scope, saved.life, legacy_now().clone())
+}
+
+pub(super) fn music_hand_is_current(handed: (u64, u64)) -> bool {
+    *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) == Some(handed)
 }
 
 fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Entry>) {
@@ -1393,6 +1401,7 @@ fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Ent
             }
             *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((login.count, generation));
             let music = kept_music(&login);
+            let handed = (music.count, generation);
             let folder = record.folder.clone();
             let legacy = uses_released_folder(&folder);
             note(format_args!("music login handed, number {}", music.count));
@@ -1400,7 +1409,7 @@ fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Ent
                 if ctl.client().is_some() && ctl.account() == folder {
                     ctl.music_login_renewed(&music, (music.count, generation));
                 } else {
-                    ctl.hand_profile(sharing, music, (music.count, generation), folder, legacy, nexus, email);
+                    ctl.hand_profile(sharing, music, handed, folder, legacy, nexus, email);
                 }
             });
         }

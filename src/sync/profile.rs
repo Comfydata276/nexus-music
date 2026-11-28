@@ -352,7 +352,7 @@ impl Profile {
             added_owner: Some(owner),
             choices: &self.choices,
             added: &added,
-            legacy_account: Some(record::AdoptedLogin { owner, tag: self.tag() }),
+            legacy_account: Some(record::AdoptedLogin { owner, tag: self.released_tag.as_deref().unwrap_or("local") }),
             now,
         };
         let Some(_) = self.outbox.bootstrap(None, self.enabled, Some(source))? else {
@@ -492,6 +492,10 @@ impl Profile {
             self.stream.retire(id);
         }
         self.queue.prepared = None;
+    }
+
+    pub(super) fn prepared_queue(&self, generation: u64) -> Option<Capture> {
+        self.queue.prepared.as_ref().filter(|held| held.generation == generation).map(|held| held.capture.clone())
     }
 
     /// A retry uses the immutable capture and number already kept. After a

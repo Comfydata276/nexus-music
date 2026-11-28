@@ -595,6 +595,8 @@ pub struct SavedQueue {
     pub stamp: i64,
     /// The ids of every song in the list the queue was started from, as last seen.
     pub source_list: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharing_generation: Option<u64>,
 }
 
 impl SavedQueue {
@@ -627,6 +629,8 @@ pub struct QueuePlace {
     /// since: when that device saved it, as the server said (see `nexus_core::handover`).
     /// Kept so that a restart doesn't make the queue this PC's own.
     pub taken: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sharing_generation: Option<u64>,
 }
 
 impl QueuePlace {

@@ -565,6 +565,7 @@ impl Controller {
 
     /// Picks up whatever other devices have changed.
     pub fn look_elsewhere(self: &Rc<Self>) {
+        self.refresh_shared();
         if !self.sync_on() {
             return;
         }
@@ -919,6 +920,7 @@ impl Controller {
     pub fn claim_queue(&self) {
         self.queue_stamp.set(chrono::Utc::now().timestamp());
         self.queue_owner.claimed();
+        self.shared_queue_press(self.queue_stamp.get());
         // What another device was playing was offered as the newer of the two, which it
         // has just stopped being: the person has acted past that offer, and it is not made
         // again.
@@ -1097,6 +1099,9 @@ impl Controller {
 
     /// Takes up what another device was playing, from where it had got to, and plays it.
     pub fn continue_here(self: &Rc<Self>) {
+        if self.continue_shared_queue() {
+            return;
+        }
         let Some((theirs, clock)) = self.elsewhere.borrow_mut().take() else { return };
         self.ui.global::<crate::ui::Player>().set_elsewhere("".into());
         // (Taken: that offer is done with.)
@@ -1272,6 +1277,19 @@ mod tests {
         assert!(answers.is_err());
         assert_eq!(handed.map(|all| all.iter().map(|one| one.name.clone()).collect::<Vec<_>>()), Some(vec!["Morning mix".to_string(), PLAYLIST_NAME.to_string()]));
         assert_eq!(stored.lock().unwrap().asked, ["getPlaylists", "getPlaylist"]);
+    }
+
+    #[test]
+    fn a_cutover_fences_the_record_read_following_the_listing() {
+        let (music, server) = navidrome();
+        server.lock().unwrap().playlists.push(("sync".into(), PLAYLIST_NAME.into(), Some("tester".into()), String::new()));
+        let legacy = LegacySharing::default();
+        let permit = legacy.permit();
+        read_legacy(&music, |_| legacy.fence(), || permit.load(Ordering::Acquire)).unwrap();
+        legacy.open();
+        assert!(!permit.load(Ordering::Acquire));
+        assert!(legacy.allowed());
+        assert_eq!(server.lock().unwrap().asked, ["getPlaylists"]);
     }
 
     #[test]

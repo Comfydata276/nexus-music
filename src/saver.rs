@@ -13,7 +13,7 @@ use std::time::Duration;
 type Make = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
 enum Job {
-    Write(PathBuf, Make),
+    Write(PathBuf, Make, crate::config::Durable),
     Remove(PathBuf),
     Transaction(Box<dyn FnOnce() + Send>),
     /// Answered once everything asked for before it has been tried: with whether the last
@@ -35,7 +35,11 @@ impl Saver {
     /// Replaces the file at `path` with what `make` returns. `make` runs on the saver's
     /// thread, so the work of building the contents is off the caller's hands too.
     pub fn write(&self, path: PathBuf, make: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) {
-        let _ = self.jobs.send(Job::Write(path, Box::new(make)));
+        let _ = self.jobs.send(Job::Write(path, Box::new(make), crate::config::Durable::InPassing));
+    }
+
+    pub fn write_durable(&self, path: PathBuf, make: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) {
+        let _ = self.jobs.send(Job::Write(path, Box::new(make), crate::config::Durable::Flushed));
     }
 
     pub fn remove(&self, path: PathBuf) {
@@ -68,7 +72,7 @@ fn work(waiting: Receiver<Job>) {
         let paths: Vec<Option<PathBuf>> = batch
             .iter()
             .map(|job| match job {
-                Job::Write(path, _) | Job::Remove(path) => Some(path.clone()),
+                Job::Write(path, ..) | Job::Remove(path) => Some(path.clone()),
                 Job::Sync(_) | Job::Transaction(_) => None,
             })
             .collect();
@@ -84,10 +88,14 @@ fn work(waiting: Receiver<Job>) {
             let superseded = paths[index].is_some() && paths[index + 1..limit].contains(&paths[index]);
             match job {
                 _ if superseded => {}
-                Job::Write(path, make) => {
+                Job::Write(path, make, durable) => {
                     if let Some(bytes) = make() {
                         // In passing, as 0.40.10 wrote them (`config::Durable::InPassing`).
-                        match crate::config::write_in_passing(&path, &bytes) {
+                        let written = match durable {
+                            crate::config::Durable::InPassing => crate::config::write_in_passing(&path, &bytes),
+                            crate::config::Durable::Flushed => crate::config::write_surely(&path, &bytes),
+                        };
+                        match written {
                             Ok(()) => failed.remove(&path),
                             Err(_) => failed.insert(path),
                         };

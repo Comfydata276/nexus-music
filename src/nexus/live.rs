@@ -121,11 +121,11 @@ impl Driver {
                 }
                 false
             }
-            // W12 drives Fetch when it configures sharing. W13 marks Dispatch at
-            // ingress and forwards steering effects to the serialized player.
-            LineEffect::Fetch { .. } | LineEffect::Ready { .. } | LineEffect::Places { .. }
+            // W13 marks Dispatch at ingress and forwards steering effects to
+            // the serialized player.
+            LineEffect::Ready { .. } | LineEffect::Places { .. }
                 | LineEffect::Dispatch { .. } | LineEffect::Delivery { .. } => false,
-            LineEffect::Show { .. } => true,
+            LineEffect::Show { .. } | LineEffect::Fetch { .. } => true,
         });
         self.next_ms = update.next_ms;
         failed

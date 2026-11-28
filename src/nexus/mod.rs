@@ -204,6 +204,34 @@ pub(crate) fn configure_line(
     signin::line_configuration(nexus_core::nexus::client::LineEvent::Configure { scope, steering, sharing, eligible_until_ms, cursors });
 }
 
+pub(crate) fn steering_test() -> Option<bool> {
+    match test_var("NEXUS_TEST_LIVE_LINE").as_deref() {
+        Some("1") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn configure_sharing(scope: nexus_core::nexus::client::AppScope, sharing: bool) {
+    configure_line(scope, steering_test().unwrap_or(false), sharing, Some(u64::MAX), Default::default());
+}
+
+pub(crate) fn sharing_line_event(event: nexus_core::nexus::client::LineEvent) {
+    signin::line_configuration(event);
+}
+
+pub(crate) fn music_hand_is_current(handed: (u64, u64)) -> bool {
+    signin::music_hand_is_current(handed)
+}
+
+pub(crate) fn sharing_line_clock(scope: nexus_core::nexus::client::AppScope) -> Option<clock::Observation> {
+    signin::line_clock_sample(scope)
+}
+
+pub(crate) fn sharing_line_place(scope: nexus_core::nexus::client::AppScope) -> Option<nexus_core::nexus::line::PlaceId> {
+    signin::sharing_line_place(scope)
+}
+
 /// Development builds opt into the new record and queue together. The W11
 /// line setting remains independent, including its explicit Off value.
 pub(crate) fn shared_state_test() -> bool {

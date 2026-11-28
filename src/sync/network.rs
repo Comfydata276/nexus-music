@@ -37,16 +37,24 @@ impl Session {
         Some(Self { context, enabled: Arc::new(AtomicBool::new(true)) })
     }
 
+    pub(super) fn scope(&self) -> AppScope {
+        self.context.scope()
+    }
+
     pub(super) fn stop(&self) {
         self.enabled.store(false, Ordering::Release);
     }
 
     fn post(&self, path: SharingPost, bytes: &wire::WireBody) -> Result<TimedReply, TransportError> {
-        if !self.active() {
+        self.post_guarded(path, bytes, self.enabled.clone())
+    }
+
+    fn post_guarded(&self, path: SharingPost, bytes: &wire::WireBody, permit: Arc<AtomicBool>) -> Result<TimedReply, TransportError> {
+        if !self.active() || !permit.load(Ordering::Acquire) {
             return Err(TransportError::Stopped);
         }
-        let reply = app_nexus_calls::post_timed(self.context, path.path(), bytes.bytes(), Some(self.enabled.clone()))?;
-        if !self.active() {
+        let reply = app_nexus_calls::post_timed(self.context, path.path(), bytes.bytes(), Some(permit.clone()))?;
+        if !self.active() || !permit.load(Ordering::Acquire) {
             return Err(TransportError::Stopped);
         }
         Ok(reply)
@@ -80,10 +88,10 @@ impl Session {
     }
 
     pub(super) fn save_queue(
-        &self, write: Numbered<queue::Capture>, clock: Option<queue::ClockReport>,
+        &self, write: Numbered<queue::Capture>, clock: Option<queue::ClockReport>, permit: Arc<AtomicBool>,
     ) -> Option<(queue::SaveAnswer, Option<Observation>)> {
         let body = account::encode(&queue::SaveRequest { head: self.context.head(), write, sent_at: now(), clock }).ok()?;
-        let TimedReply { reply, clock } = self.post(SharingPost::QueueSave, &body).ok()?;
+        let TimedReply { reply, clock } = self.post_guarded(SharingPost::QueueSave, &body, permit).ok()?;
         let answer = checked(self.context.scope(), account::read_reply(reply.status, &reply.body).ok()?)?;
         Some((answer, clock))
     }
