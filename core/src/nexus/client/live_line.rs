@@ -488,6 +488,16 @@ impl Client {
                 && matches!(conn.state, ConnState::Ready { heard, .. } if at_ms < heard.saturating_add(line::SILENCE_MS)))
     }
 
+    /// Recheck the exact peer against the current roster at the player turn.
+    /// A queued Places effect may not have reached the player yet.
+    pub fn line_has_peer(&self, line: LineId, place: PlaceId, device: DeviceId, at_ms: u64) -> bool {
+        self.line_is_live(line, at_ms)
+            && self.line.connection.as_ref().is_some_and(|conn| {
+                matches!(&conn.state, ConnState::Ready { place: own, places, .. }
+                    if *own != place && places.find(place).is_some_and(|peer| peer.device == device))
+            })
+    }
+
     pub fn line_happened(&mut self, event: LineEvent, at_ms: u64, given: &Given) -> LineUpdate {
         let mut update = LineUpdate::default();
         self.fence_line();

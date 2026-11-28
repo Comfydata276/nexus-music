@@ -638,3 +638,28 @@ fn short_ready_lines_keep_backing_off_and_a_minute_ready_resets_it() {
     let drop = drive(&mut client, stable_drop, LineEvent::Closed { line: permit.line });
     assert_eq!(drop.next_ms, Some(stable_drop + line::REOPEN_FIRST_MS));
 }
+
+#[test]
+fn membership_fences_a_departed_sender_before_the_player_consumes_places() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, permit, 1);
+    let place = line::PlaceId::from_bytes([2; 16]);
+    let device = DeviceId::new(4).unwrap();
+    assert!(client.line_has_peer(permit.line, place, device, 1));
+    assert!(!client.line_has_peer(permit.line, place, DeviceId::new(3).unwrap(), 1));
+    assert!(!client.line_has_peer(permit.line, line::PlaceId::from_bytes([1; 16]), DeviceId::new(3).unwrap(), 1));
+
+    // The player has not consumed this output. Its pending turn can still ask core.
+    let pending_places = text(&mut client, permit.line, 2, fixture!("places.json"));
+    assert!(matches!(pending_places.effects.as_slice(), [LineEffect::Places { .. }]));
+    assert!(client.line_is_live(permit.line, 2));
+    assert!(!client.line_has_peer(permit.line, place, device, 2));
+
+    drive(&mut client, 3, LineEvent::Closed { line: permit.line });
+    let replacement = opening(&drive(&mut client, 1_003, LineEvent::Tick { scope }));
+    ready(&mut client, replacement, 1_004);
+    assert!(!client.line_has_peer(permit.line, place, device, 1_004));
+    assert!(client.line_has_peer(replacement.line, place, device, 1_004));
+}
