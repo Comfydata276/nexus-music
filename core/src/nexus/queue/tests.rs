@@ -308,11 +308,14 @@ fn property_duplicate_replay_and_passive_restore_never_take_the_say() {
                 };
                 let replay = save(&request, request.write.scope, 2, Some(&receipt), turn()).unwrap();
                 if later >= write::RECEIPT_SECONDS as i64 {
-                    assert_eq!(replay, SaveDecision::TooOld);
+                    assert!(matches!(replay, SaveDecision::Rejected(SaveAnswer {
+                        floor: 2, outcome: Outcome::Refused(Refused::TooOld), ..
+                    })));
                 } else {
                     assert_eq!(replay, SaveDecision::Previous(&receipt.outcome));
                 }
-                assert_eq!(save(&request, request.write.scope, 2, None, turn()).unwrap(), SaveDecision::TooOld);
+                assert!(matches!(save(&request, request.write.scope, 9, None, turn()).unwrap(),
+                    SaveDecision::Rejected(SaveAnswer { floor: 9, outcome: Outcome::Refused(Refused::TooOld), .. })));
                 assert_eq!(world.view(2 + later), before);
                 if !connected { assert_eq!(before.revision, authority.revision); }
                 if connected && later >= SOUND_FOR {
@@ -488,9 +491,10 @@ fn an_explicit_clock_refusal_keeps_its_answer_after_a_fresh_sample() {
         save(&request, scope(A), 0, None, turn(None)).unwrap() else { panic!("clock refusal") };
     assert_eq!(answer.outcome, Outcome::Refused(Refused::Clock));
     let receipt = StoredReceipt { identity: answer.identity, committed_at: (START + 2) as u64, outcome: answer };
-    assert_eq!(save(&request, scope(A), 1, Some(&receipt), turn(clock(0, 0, 0))).unwrap(),
+    assert_eq!(receipt.outcome.floor, 1);
+    assert_eq!(save(&request, scope(A), 3, Some(&receipt), turn(clock(0, 0, 0))).unwrap(),
         SaveDecision::Previous(&receipt.outcome));
-    assert!(stream.retire(receipt.identity));
+    assert!(receipt.outcome.finish_reservation(&mut stream));
     let capture = claim.capture(queue("ash", 9), 0, START + 2, false, None).unwrap().unwrap();
     let fresh = stream.reserve(capture).unwrap();
     assert_eq!(fresh.number.get(), 2);
@@ -508,9 +512,13 @@ fn mismatched_authenticated_scope_and_reuse_cannot_reach_the_sound_rule() {
         state: world.state(), candidates: &[], current_place: &|_| panic!("consulted the registry"),
         clock: None, received_at: START + 3, now: START + 3,
     };
-    assert_eq!(save(&original, scope(B), 1, Some(&receipt), turn()).unwrap(), SaveDecision::ConflictingReuse);
+    assert_eq!(save(&original, scope(B), 1, Some(&receipt), turn()), Err(BadMessage::Form));
     let changed = save_for(A, 1, 0, 1, 3, true);
-    assert_eq!(save(&changed, scope(A), 1, Some(&receipt), turn()).unwrap(), SaveDecision::ConflictingReuse);
+    let decision = save(&changed, scope(A), 7, Some(&receipt), turn()).unwrap();
+    let SaveDecision::Rejected(answer) = decision else { panic!("expected reuse refusal") };
+    assert_eq!(answer.identity, changed.write.identity().unwrap());
+    assert_eq!((answer.floor, answer.revision), (7, 1));
+    assert_eq!(answer.outcome, Outcome::Refused(Refused::ConflictingReuse));
     assert_eq!(world.view(3).revision, 1);
 }
 
@@ -528,4 +536,37 @@ fn a_checked_write_answer_must_agree_with_the_signed_backend_account_and_restore
         let bytes = serde_json::to_vec(&bad).unwrap();
         assert!(account::read_reply::<SaveAnswer>(200, &bytes).is_err(), "{name}");
     }
+    let mut bad = wire;
+    bad["done"]["result"]["floor"] = serde_json::json!(8);
+    let bytes = serde_json::to_vec(&bad).unwrap();
+    assert!(account::read_reply::<SaveAnswer>(200, &bytes).is_err());
+}
+
+#[test]
+fn a_matching_number_refusal_repairs_the_shared_stream_before_recapture() {
+    let mut stream = Stream::new(scope(A));
+    let mut claim = QueueClaim::default();
+    let mut ways = Ways::default();
+    claim.chose(ways.touch(Who::Here, What::Playing), START);
+    let capture = claim.capture(queue("ash", 5), 0, START + 1, false, None).unwrap().unwrap();
+    let waiting = stream.reserve(capture).unwrap();
+    let request = request(A, waiting.number.get(), waiting.payload);
+    let turn = SaveTurn {
+        state: State::default(), candidates: &[], current_place: &|_| panic!("consulted the registry"),
+        clock: None, received_at: START + 2, now: START + 2,
+    };
+    let SaveDecision::Rejected(answer) = save(&request, scope(A), 7, None, turn).unwrap() else {
+        panic!("expected an expired numbered save");
+    };
+    let mut wrong = answer.clone();
+    wrong.identity.scope = scope(B);
+    assert!(!wrong.finish_reservation(&mut stream));
+    assert_eq!(stream.high(), 1);
+
+    assert!(answer.finish_reservation(&mut stream));
+    assert_eq!(stream.high(), 7);
+    let fresh = claim.capture(queue("ash", 15), 0, START + 2, false, None).unwrap().unwrap();
+    let fresh = stream.reserve(fresh).unwrap();
+    assert_eq!((fresh.number.get(), fresh.payload.queue().position_ms()), (8, 15));
+    assert!(!answer.finish_reservation(&mut stream));
 }

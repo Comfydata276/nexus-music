@@ -388,6 +388,8 @@ pub enum Refused {
     Late,
     FutureRevision,
     RevisionExhausted,
+    ConflictingReuse,
+    TooOld,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -411,14 +413,38 @@ impl Value for Outcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SaveAnswer {
     pub identity: Identity,
+    /// The authenticated stream's high-water mark in the original decision.
+    pub floor: u64,
     pub revision: u64,
     pub outcome: Outcome,
 }
 
+impl SaveAnswer {
+    fn valid(&self) -> bool {
+        self.identity.operation == Operation::Queue
+            && self.floor >= self.identity.number.get()
+            && (self.revision > 0 || matches!(self.outcome, Outcome::Refused(_)))
+    }
+
+    /// Apply only after the enclosing receipt and current app generation were
+    /// checked. Persist the stream and the local disposition together.
+    pub fn finish_reservation(&self, stream: &mut write::Stream) -> bool {
+        if !self.valid() || !stream.retire(self.identity) {
+            return false;
+        }
+        stream.skip_past(self.floor).is_ok()
+    }
+}
+
 impl Value for SaveAnswer {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let f = exact(raw, 3)?;
-        Ok(Self { identity: f.get("identity")?, revision: f.get("revision")?, outcome: f.get("outcome")? })
+        let f = exact(raw, 4)?;
+        Ok(Self {
+            identity: f.get("identity")?,
+            floor: f.get("floor")?,
+            revision: f.get("revision")?,
+            outcome: f.get("outcome")?,
+        })
     }
 }
 impl account::ReplyResult for SaveAnswer {
@@ -426,11 +452,10 @@ impl account::ReplyResult for SaveAnswer {
 
     fn agrees(&self, receipt: &account::Receipt) -> bool {
         let scope = self.identity.scope;
-        self.identity.operation == Operation::Queue
+        self.valid()
             && scope.backend == receipt.stamp.backend
             && scope.account == receipt.stamp.account
             && scope.restore == receipt.stamp.restore
-            && (self.revision > 0 || matches!(self.outcome, Outcome::Refused(_)))
     }
 }
 
@@ -465,8 +490,8 @@ pub enum SaveDecision<'a> {
         authority_changed: bool,
     },
     Previous(&'a SaveAnswer),
-    ConflictingReuse,
-    TooOld,
+    /// Send the refusal and current floor. Leave durable receipts intact.
+    Rejected(SaveAnswer),
 }
 
 impl SaveTurn<'_> {
@@ -534,18 +559,27 @@ pub fn save<'a>(
     turn: SaveTurn<'_>,
 ) -> Result<SaveDecision<'a>, BadMessage> {
     request.check()?;
+    // Bind the envelope before exposing a floor. An unrelated identity cannot
+    // be echoed in a reply stamped for this authenticated scope.
+    if request.write.scope != scope {
+        return Err(BadMessage::Form);
+    }
     let identity = request.write.identity()?;
     let now = turn.now.try_into().map_err(|_| BadMessage::Form)?;
+    let revision = turn.state.revision;
+    let floor_at_decision = floor.max(identity.number.get());
+    let refusal = |reason| SaveAnswer {
+        identity, floor: floor_at_decision, revision, outcome: Outcome::Refused(reason),
+    };
     match write::decide(&identity, scope, floor, receipt, now) {
         write::Decision::New => {}
         write::Decision::Previous(answer) => return Ok(SaveDecision::Previous(answer)),
-        write::Decision::ConflictingReuse => return Ok(SaveDecision::ConflictingReuse),
-        write::Decision::TooOld => return Ok(SaveDecision::TooOld),
+        write::Decision::ConflictingReuse => return Ok(SaveDecision::Rejected(refusal(Refused::ConflictingReuse))),
+        write::Decision::TooOld => return Ok(SaveDecision::Rejected(refusal(Refused::TooOld))),
     }
 
-    let revision = turn.state.revision;
     let refused = |reason| Ok(SaveDecision::New {
-        answer: SaveAnswer { identity, revision, outcome: Outcome::Refused(reason) },
+        answer: refusal(reason),
         store: None,
         authority_changed: false,
     });
@@ -573,7 +607,9 @@ pub fn save<'a>(
     };
 
     Ok(SaveDecision::New {
-        answer: SaveAnswer { identity, revision, outcome: Outcome::Stored(winner.entry.clone()) },
+        answer: SaveAnswer {
+            identity, floor: floor_at_decision, revision, outcome: Outcome::Stored(winner.entry.clone()),
+        },
         store: Some(mine),
         authority_changed,
     })
