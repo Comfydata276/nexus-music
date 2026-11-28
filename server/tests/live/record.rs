@@ -22,8 +22,8 @@ const DAY_MS: u64 = 86_400_000;
 async fn rig(name: &str, groups: &[usize]) -> (Rig, Arc<AtomicU64>) {
     let clock = Arc::new(AtomicU64::new(NOW));
     let time = clock.clone();
-    let rig = Rig::with_clock(name, 8, groups, false, Arc::new(move || time.load(Ordering::Relaxed)),
-        nexus_music_server::record::revisions).await;
+    let rig = Rig::configured(name, groups, false, Arc::new(move || time.load(Ordering::Relaxed)),
+        Some((8, nexus_music_server::record::revisions)), DATA_BUDGET_DEFAULT).await;
     (rig, clock)
 }
 
@@ -498,4 +498,36 @@ async fn recent_is_current_life_only_and_projects_committed_starts_across_device
     let (status, body) = post(&rig, 0, RECENT, req.bytes()).await;
     assert!(matches!(account::read_reply::<RecentPage>(status, &body).unwrap(), Reply::Refused(_)));
     assert!(starts() > 0);
+}
+
+#[tokio::test]
+async fn sharing_routes_and_capability_follow_the_live_switch() {
+    for (name, config) in [
+        ("sharing-off", None),
+        ("sharing-on", Some((8, nexus_music_server::record::revisions as nexus_music_server::live::ReadRevisions))),
+    ] {
+        let rig = Rig::configured(name, &[1], false, Arc::new(|| NOW), config, DATA_BUDGET_DEFAULT).await;
+        let mut socket = Wire::connect(rig.at, None).await;
+        let head = socket.request("GET /nexus/api/hello HTTP/1.1\r\nHost: fixture.invalid\r\nX-Nexus-Scheme: https\r\nConnection: close\r\n\r\n").await;
+        assert_eq!(head.status, 200);
+        let body: Value = serde_json::from_slice(&socket.body(&head).await).unwrap();
+        assert_eq!(body["has"].as_array().unwrap().iter().any(|has| has == line::HAS_LIVE), config.is_some());
+
+        if config.is_some() {
+            let (_line, _) = rig.open(0).await;
+            let answer = submit(&rig, 0, &write(scope(&rig, 0), 1, SECOND, pin("after-cut", Some(0)))).await;
+            assert!(matches!(answer.outcome, Outcome::Winner(_)));
+            assert_eq!(read(&rig, 0, Cursor::Start(None)).await.rows.len(), 1);
+            assert!(recent(&rig, 0, None).await.0.starts.is_empty());
+        } else {
+            let (unknown, unknown_body) = rig.post("/nexus/api/missing", Some(&rig.devices[0].bearer), b"{}").await;
+            assert_eq!(unknown.status, 405);
+            for path in [READ, WRITE, RECENT] {
+                let (answer, body) = rig.post(path, Some(&rig.devices[0].bearer), b"{}").await;
+                assert_eq!((answer.status, body), (unknown.status, unknown_body.clone()));
+            }
+            let mut socket = Wire::connect(rig.at, None).await;
+            assert_eq!(socket.request(&opening(&rig.devices[0].bearer)).await.status, 404);
+        }
+    }
 }

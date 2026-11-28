@@ -38,7 +38,9 @@ pub(crate) struct Calls {
     budget: u64,
 }
 
-pub(crate) fn router(base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<str>>, budget: u64) -> Router {
+pub(crate) fn router(
+    base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<str>>, budget: u64, sharing: bool,
+) -> Router {
     let calls = Calls {
         accounts,
         public_origin,
@@ -55,7 +57,8 @@ pub(crate) fn router(base: Router, accounts: Arc<Accounts>, public_origin: Optio
         .route(crate::diag::SEND_PATH, post(crate::diag::send))
         .route(crate::diag::LIST_PATH, post(crate::diag::list))
         .route(crate::diag::ADMIN_PATH, post(crate::diag::admin));
-    base.merge(crate::record::routes(routes).with_state(calls))
+    let routes = if sharing { crate::record::routes(routes) } else { routes };
+    base.merge(routes.with_state(calls))
 }
 
 pub(crate) fn respond(answer: Answer) -> Response<Body> {

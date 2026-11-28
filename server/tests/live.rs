@@ -76,12 +76,12 @@ struct Rig {
 
 impl Rig {
     async fn new(name: &str, cap: usize, groups: &[usize], with_code: bool) -> Self {
-        Self::with_clock(name, cap, groups, with_code, Arc::new(|| NOW), revisions).await
+        Self::configured(name, groups, with_code, Arc::new(|| NOW), Some((cap, revisions)), DATA_BUDGET_DEFAULT).await
     }
 
-    async fn with_clock(
-        name: &str, cap: usize, groups: &[usize], with_code: bool, clock: Clock,
-        revisions: nexus_music_server::live::ReadRevisions,
+    async fn configured(
+        name: &str, groups: &[usize], with_code: bool, clock: Clock,
+        live: Option<(usize, nexus_music_server::live::ReadRevisions)>, budget: u64,
     ) -> Self {
         let root = std::env::temp_dir().join(format!("nexus-live-{}-{name}", std::process::id()));
         std::fs::create_dir_all(root.join("state")).unwrap();
@@ -123,12 +123,15 @@ impl Rig {
         });
         let listener = serve::listen(([127, 0, 0, 1], 0).into()).unwrap();
         let at = listener.local_addr().unwrap();
-        let hello = Hello::new(
-            nexus_music_server::version(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, line::HAS_LIVE],
-        ).unwrap();
-        let shell = Shell::backend_with_live(
-            at.ip(), &hello, accounts.clone(), Some(ORIGIN), DATA_BUDGET_DEFAULT, Config::new(cap, revisions),
-        );
+        let shell = if let Some((cap, revisions)) = live {
+            let hello = Hello::new(
+                nexus_music_server::version(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, line::HAS_LIVE],
+            ).unwrap();
+            Shell::backend_with_live(at.ip(), &hello, accounts.clone(), Some(ORIGIN), budget, Config::new(cap, revisions))
+        } else {
+            let hello = nexus_music_server::hello(backend);
+            Shell::backend(at.ip(), &hello, accounts.clone(), Some(ORIGIN), budget)
+        };
         let listener = tokio::spawn(serve::serve(listener, shell.clone(), false));
         Self { at, shell, accounts, listener, devices, code, root }
     }

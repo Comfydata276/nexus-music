@@ -192,11 +192,10 @@ impl Shell {
 
     fn make_backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, live: Option<LiveConfig>) -> Arc<Self> {
         let mut routes = head::ROUTES.to_vec();
-        // S17: record and Recently played use ordinary app admission.
-        routes.extend(crate::record::ROUTES);
         let live = live.map(|config| {
             assert!(accounts.admission.live_registry.set(config.registry.clone()).is_ok(), "one live registry per backend");
             routes.push(head::LIVE_ROUTE);
+            routes.extend(crate::record::ROUTES);
             Arc::new(Live { accounts: accounts.clone(), config })
         });
         let public_origin = public_origin.map(Arc::<str>::from);
@@ -204,7 +203,7 @@ impl Shell {
         let admit = accounts.admission.clone();
         let requests = crate::requests::Requests::new(accounts.clone(), public_origin.clone());
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
-        let router = crate::events::router(router, accounts, public_origin, data_budget);
+        let router = crate::events::router(router, accounts, public_origin, data_budget, live.is_some());
         let router = requests.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
         Arc::new(Shell { admit: Some(admit), requests: Some(requests), live, ..Arc::into_inner(shell).expect("made just now") })
