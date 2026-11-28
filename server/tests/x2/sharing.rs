@@ -8,6 +8,7 @@ use nexus_core::nexus::{
     write::{Numbered, RECEIPT_SECONDS, Scope},
 };
 use nexus_music_server::accounts::desk::Desk;
+use nexus_music_server::settings::DATA_BUDGET_DEFAULT;
 use nexus_music_server::store::sharing::{Sharing, Written, revisions};
 use rusqlite::{Connection, types::Value};
 use std::num::NonZeroU64;
@@ -54,7 +55,7 @@ fn tracks(name: &str) -> queue::Queue {
 }
 
 fn edit(keeper: &mut Keeper, session: u8, at: u64, request: &WriteRequest) -> Result<Written<record::WriteAnswer>, Refusal> {
-    Sharing::open(keeper, &request.head, &fp(session), at)?.write_record(request)
+    Sharing::open(keeper, &request.head, &fp(session), at)?.write_record(request, DATA_BUDGET_DEFAULT)
 }
 
 fn save(keeper: &mut Keeper, session: u8, at: u64, request: &queue::SaveRequest) -> Written<queue::SaveAnswer> {
@@ -73,7 +74,7 @@ pub(super) fn fault_write(keeper: &mut Keeper, ids: &Ids, scenario: &str, now: u
     let owner = scope(keeper, ALICE, ids.a1);
     let mut turn = Sharing::open(keeper, &request_head(owner.restore), &fp(1), now).unwrap();
     if scenario == "a record edit" {
-        turn.write_record(&pin(owner, 7, now, "heron", Some(0))).map(|_| ())
+        turn.write_record(&pin(owner, 7, now, "heron", Some(0)), DATA_BUDGET_DEFAULT).map(|_| ())
     } else {
         let request = queue_save(owner, 7, now, now, 0, &tracks("heron"), true);
         turn.save_queue(&request, now, |_| None).map(|_| ())
@@ -256,7 +257,7 @@ fn sharing_record_pages_survive_interleaving_and_purge_forces_full_snapshot() {
     assert!(old.rows.iter().all(|row| !row.version.edit.item().gone()));
     let mut stale = pin(owner, last + 1, FROM, "removed", Some(1));
     stale.sent_at = (expired / 1000) as i64;
-    let refused = due.write_record(&stale).unwrap();
+    let refused = due.write_record(&stale, DATA_BUDGET_DEFAULT).unwrap();
     assert_eq!(refused.answer.outcome, record::Outcome::Refused(record::Refused::BeforeHorizon));
     assert!(refused.notice.is_none());
     keeper.close();
@@ -398,7 +399,7 @@ fn sharing_restore_fences_old_numbers_and_retains_item_versions_and_queue_withou
     assert_eq!(queue.revision, 1);
     assert_eq!(queue.authority.unwrap().queue.current(), "fern");
     assert_eq!(queue.sound, queue::Sound::Unknown);
-    let new = turn.write_record(&pin(fresh, 1, FROM, "fern", None)).unwrap();
+    let new = turn.write_record(&pin(fresh, 1, FROM, "fern", None), DATA_BUDGET_DEFAULT).unwrap();
     assert_eq!(new.notice.unwrap().revision, 2);
     let record::Outcome::Winner(version) = new.answer.outcome else { panic!("new scope has no winner"); };
     assert!(version.edit.item().gone());

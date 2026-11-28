@@ -13,7 +13,7 @@ use rusqlite::{OptionalExtension, Result, Transaction, params};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::{Written, invalid, receipts, sql, unsigned};
+use super::{Written, check_write_budget, invalid, receipts, sql, unsigned};
 use crate::store::keeper::EXPIRED_PER_IDLE;
 
 const PURGE_INTERVAL: i64 = 24 * 60 * 60;
@@ -65,7 +65,7 @@ pub fn state(tx: &Transaction<'_>, account: AccountId) -> Result<(u64, Horizon)>
 }
 
 pub fn write(
-    tx: &Transaction<'_>, scope: Scope, request: &WriteRequest, now: i64, kept_at: u64,
+    tx: &Transaction<'_>, scope: Scope, request: &WriteRequest, now: i64, kept_at: u64, budget: u64,
 ) -> Result<(Written<WriteAnswer>, bool)> {
     let identity = invalid(request.write.identity())?;
     let book = receipts::Book::load(tx, identity)?;
@@ -90,6 +90,7 @@ pub fn write(
         return Ok((Written::new(answer, None), false));
     }
 
+    check_write_budget(tx, budget)?;
     let account = sql(scope.account.get())?;
     let key = key(&request.write.payload)?;
     let current = tx.query_row(

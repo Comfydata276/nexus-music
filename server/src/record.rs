@@ -91,10 +91,11 @@ async fn write(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> R
         let json = envelope(&body, 3)?;
         members(&json["write"], 3)?;
         members(&json["write"]["scope"], 4)?;
+        let budget = calls.budget;
         let accounts = calls.accounts.clone();
         answer(calls.accounts.desk.ask(move |keeper| {
             let mut sharing = Sharing::open(keeper, &request.head, &hash, (accounts.clock)())?;
-            let written = sharing.write_record(&request)?;
+            let written = sharing.write_record(&request, budget)?;
             if let Some(notice) = written.notice {
                 publish(&accounts, sharing.scope().account, notice);
             }

@@ -35,7 +35,7 @@ pub(crate) struct Calls {
     pub public_origin: Option<Arc<str>>,
     event_slots: Arc<Mutex<HashSet<u64>>>,
     report_slots: Arc<Mutex<HashSet<u64>>>,
-    budget: u64,
+    pub budget: u64,
 }
 
 pub(crate) fn router(

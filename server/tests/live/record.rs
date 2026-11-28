@@ -531,3 +531,51 @@ async fn sharing_routes_and_capability_follow_the_live_switch() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_full_data_budget_blocks_fresh_numbers_and_preserves_saved_answers() {
+    const BUDGET: u64 = 1024 * 1024;
+    let rig = Rig::configured("record-budget", &[1], false, Arc::new(|| NOW),
+        Some((8, nexus_music_server::record::revisions)), BUDGET).await;
+    let scope = scope(&rig, 0);
+    let first = write(scope, 1, SECOND, pin("kept", Some(1)));
+    let saved = submit(&rig, 0, &first).await;
+    let fresh = write(scope, 2, SECOND, pin("waiting", Some(2)));
+    let mut skewed = write(scope, 3, SECOND, pin("skewed", Some(3)));
+    skewed.sent_at += 301;
+
+    rig.accounts.desk.ask(|keeper| {
+        keeper.write_data(NOW, |tx| {
+            tx.execute_batch(
+                "CREATE TABLE budget_fixture (padding BLOB);
+                 INSERT INTO budget_fixture VALUES (zeroblob(1048576));",
+            )?;
+            assert!(nexus_music_server::events::data_bytes(tx)? >= BUDGET);
+            Ok(((), true))
+        }).unwrap();
+    }).await.unwrap();
+
+    for request in [&fresh, &skewed] {
+        let bytes = account::encode(request).unwrap();
+        let (status, body) = post(&rig, 0, WRITE, bytes.bytes()).await;
+        assert!(matches!(account::read_reply::<WriteAnswer>(status, &body).unwrap(),
+            Reply::Refused(Refusal::NotDealtWith)));
+    }
+    assert_eq!(submit(&rig, 0, &first).await, saved);
+    let conflict = submit(&rig, 0, &write(scope, 1, SECOND, pin("conflict", Some(1)))).await;
+    assert_eq!(conflict.outcome, Outcome::Refused(Refused::ConflictingReuse));
+    assert_eq!((conflict.floor, conflict.revision), (1, 1));
+    assert_eq!(read(&rig, 0, Cursor::Start(None)).await.rows.len(), 1);
+
+    rig.accounts.desk.ask(|keeper| {
+        keeper.write_data(NOW, |tx| {
+            tx.execute_batch("DROP TABLE budget_fixture")?;
+            assert!(nexus_music_server::events::data_bytes(tx)? < BUDGET);
+            Ok(((), true))
+        }).unwrap();
+    }).await.unwrap();
+
+    let written = submit(&rig, 0, &fresh).await;
+    assert!(matches!(written.outcome, Outcome::Winner(_)));
+    assert_eq!((written.floor, written.revision), (2, 2));
+}
