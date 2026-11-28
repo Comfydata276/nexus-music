@@ -75,6 +75,7 @@ use slint::ComponentHandle;
 use crate::ui;
 
 mod call;
+mod live;
 mod signin;
 pub mod vault;
 
@@ -187,6 +188,19 @@ pub fn music_refused(count: u64, generation: u64) {
 /// Offline mode switched by the person: kept for the machine's next start.
 pub fn offline_is(on: bool) {
     signin::offline_is(on);
+}
+
+/// Change linking or sharing for the current account under the sign-in machine lock.
+/// The caller supplies the eligible-until time from `live::now_ms()` and its applied cursors.
+#[allow(dead_code)] // W12/W13 connect their settings and applied cursors here.
+pub(crate) fn configure_line(
+    scope: nexus_core::nexus::client::AppScope,
+    steering: bool,
+    sharing: bool,
+    eligible_until_ms: Option<u64>,
+    cursors: nexus_core::nexus::client::LineCursors,
+) {
+    signin::line_configuration(nexus_core::nexus::client::LineEvent::Configure { scope, steering, sharing, eligible_until_ms, cursors });
 }
 
 /// From the first moment of quitting: the machine stops, so that no ask is granted its send,
@@ -464,6 +478,10 @@ pub fn probe_mode() -> Option<i32> {
         args.next();
         OWN.get_or_init(own_file);
         return Some(call::in_process(args));
+    }
+    if std::env::args_os().nth(1).is_some_and(|first| first == live::RESOLVE_ARG) {
+        args.next();
+        return Some(live::resolve_in_process(args));
     }
     probe_mode_with(args, true)
 }
