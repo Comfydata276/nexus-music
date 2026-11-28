@@ -201,6 +201,9 @@ fn sharing_expired_receipt_stays_too_old_after_cleanup_and_restart() {
     keeper.close();
     let mut keeper = opened(&root, cutoff - 1000);
     assert_eq!(edit(&mut keeper, 1, cutoff - 1000, &original).unwrap().answer, first);
+    let last_used: i64 = keeper.data().connection()
+        .query_row("SELECT last_used FROM sessions WHERE device = ?1", [ids.a1 as i64], |row| row.get(0)).unwrap();
+    assert_eq!(last_used, (cutoff - 1000) as i64);
     let expired = edit(&mut keeper, 1, cutoff, &original).unwrap();
     assert_eq!(expired.answer.outcome, record::Outcome::Refused(record::Refused::TooOld));
     assert_eq!((expired.answer.floor, expired.answer.revision), (2, 1));

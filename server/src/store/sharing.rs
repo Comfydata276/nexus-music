@@ -46,10 +46,16 @@ impl<'a> Sharing<'a> {
     /// rows. The mutable borrow keeps this check bound to the operations below.
     pub fn open(keeper: &'a mut Keeper, head: &RequestHead, hash: &Fingerprint, now_ms: u64) -> Result<Self, Refusal> {
         let (_, device, mut account) = events::signed_in(keeper, head, hash)?;
-        if events::inspect_session(keeper, &mut account, device, hash, now_ms)? != SessionKind::App {
+        // Inspect the kind without touching the account. The arrival below
+        // persists the normal app-session activity and checks expiry and scope.
+        if account.rows().devices.get(&device).and_then(|row| row.session.as_ref())
+            .is_some_and(|session| session.kind != SessionKind::App)
+        {
             return Err(events::denied());
         }
-        events::arrive(keeper, head, hash, device, &mut account, Access::Read, now_ms)?;
+        if events::arrive(keeper, head, hash, device, &mut account, Access::Read, now_ms)? != SessionKind::App {
+            return Err(events::denied());
+        }
         let state = account.state().clone();
         let scope = Scope { backend: keeper.backend(), account: state.id, device, restore: keeper.restore() };
         let kept_at = keeper.sharing_time(now_ms) / 1000;
