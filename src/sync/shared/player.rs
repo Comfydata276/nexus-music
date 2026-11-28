@@ -350,14 +350,13 @@ impl Controller {
         let here = SharingHere { device, ownership, sounding: self.shared_sounding(), queue: local.as_ref(),
             dismissed_through: player.dismissed.get() };
         let looked = queue::sharing_look(&view, &here, self.queue_clock(network.scope()), chrono::Utc::now().timestamp());
-        let (offered, auto) = match looked {
+        let offered = match looked {
             SharingLook::Nothing => {
                 self.clear_shared_offer();
                 player.last_resolved.set(0);
                 return revision;
             }
-            SharingLook::TakeUp(offered) => (offered, true),
-            SharingLook::Continue(offered) => (offered, false),
+            SharingLook::TakeUp(offered) | SharingLook::Continue(offered) => offered,
         };
         if player.last_resolved.replace(revision) == revision {
             return revision;
@@ -382,10 +381,6 @@ impl Controller {
                     return;
                 }
                 let offer = Offer { revision, claimed_at, queue, resolved };
-                if auto && !ctl.shared_sounding() {
-                    ctl.pickup_queue(offer, false);
-                    return;
-                }
                 let Some(title) = ctl.pickup_label(&offer) else {
                     player.last_resolved.set(0);
                     return;
@@ -426,16 +421,14 @@ impl Controller {
         let offer = self.sharing.player.offer.borrow_mut().take();
         if let Some(offer) = offer {
             self.ui.global::<crate::ui::Player>().set_elsewhere("".into());
-            self.pickup_queue(offer, true);
+            self.pickup_queue(offer);
         }
         true
     }
 
-    fn pickup_queue(self: &Rc<Self>, offer: Offer, play: bool) {
+    fn pickup_queue(self: &Rc<Self>, offer: Offer) {
         let Some(pickup) = queue::pickup(&offer.queue, &self.playable_slots(&offer)) else {
-            if play {
-                self.toast("Those songs can't play here right now.");
-            }
+            self.toast("Those songs can't play here right now.");
             return;
         };
         let player = &self.sharing.player;
@@ -447,9 +440,7 @@ impl Controller {
         self.queue_stamp.set(offer.claimed_at);
         self.queue_owner.taken_up(format!("nexus:{}", offer.revision));
         self.replace_queue_at(pickup.songs.into_iter().cloned().collect(), pickup.index, pickup.position, pickup.queued, pickup.context);
-        if play {
-            self.toggle_play();
-        }
+        self.toggle_play();
     }
 }
 
