@@ -388,14 +388,19 @@ pub struct Authority {
     pub queue: Queue,
 }
 
+fn saved_times(fields: &Fields<'_>) -> Result<(TimeRange, i64), BadMessage> {
+    let claimed_at: TimeRange = fields.get("claimed_at")?;
+    let saved_at = signed(fields, "saved_at")?;
+    if saved_at <= 0 || claimed_at.latest > saved_at {
+        return Err(BadMessage::Form);
+    }
+    Ok((claimed_at, saved_at))
+}
+
 impl Value for Authority {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         let f = exact(raw, 4)?;
-        let claimed_at: TimeRange = f.get("claimed_at")?;
-        let saved_at = signed(&f, "saved_at")?;
-        if saved_at <= 0 || claimed_at.latest > saved_at {
-            return Err(BadMessage::Form);
-        }
+        let (claimed_at, saved_at) = saved_times(&f)?;
         Ok(Self { device: f.get("device")?, claimed_at, saved_at, queue: f.get("queue")? })
     }
 }
@@ -464,21 +469,26 @@ pub enum Refused {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    Stored(Authority),
+    Mine { claimed_at: TimeRange, saved_at: i64 },
+    Other(Authority),
     Refused(Refused),
 }
 
 impl Value for Outcome {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        match exact(raw, 1)?.select(&["stored", "refused"])? {
-            ("stored", raw) => Ok(Self::Stored(Authority::read(raw)?)),
+        match exact(raw, 1)?.select(&["mine", "other", "refused"])? {
+            ("mine", raw) => {
+                let (claimed_at, saved_at) = saved_times(&exact(raw, 2)?)?;
+                Ok(Self::Mine { claimed_at, saved_at })
+            }
+            ("other", raw) => Ok(Self::Other(Authority::read(raw)?)),
             (_, raw) => Ok(Self::Refused(wire::plain_json(raw.get())?)),
         }
     }
 }
 
-/// Immutable terminal answer. A repeated receipt can report its historic queue and
-/// watermark, but carries no live sound assertion to age or inadvertently refresh.
+/// Immutable terminal answer. A winning requester already has its queue.
+/// The answer can include another device's historic queue and watermark.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SaveAnswer {
     pub identity: Identity,
@@ -492,7 +502,20 @@ impl SaveAnswer {
     fn valid(&self) -> bool {
         self.identity.operation == Operation::Queue
             && self.floor >= self.identity.number.get()
-            && (self.revision > 0 || matches!(self.outcome, Outcome::Refused(_)))
+            && match &self.outcome {
+                Outcome::Mine { .. } => self.revision > 0,
+                Outcome::Other(authority) => self.revision > 0 && authority.device != self.identity.scope.device,
+                Outcome::Refused(_) => true,
+            }
+    }
+
+    /// Both successful outcomes have stored the requester's own queue.
+    pub fn authority_device(&self) -> Option<DeviceId> {
+        match &self.outcome {
+            Outcome::Mine { .. } => Some(self.identity.scope.device),
+            Outcome::Other(authority) => Some(authority.device),
+            Outcome::Refused(_) => None,
+        }
     }
 
     /// Apply only after the enclosing receipt and current app generation were
@@ -667,7 +690,8 @@ pub fn save<'a>(
         sound_evidence: SoundEvidence::reported(capture, (turn.current_place)(scope.device)),
     };
     let winner = turn.winner(&mine, capture.observed_revision);
-    let authority_changed = winner.entry.device == scope.device
+    let mine_wins = winner.entry.device == scope.device;
+    let authority_changed = mine_wins
         || turn.state.authority.is_none_or(|old| old.entry.device != winner.entry.device);
     let revision = if authority_changed {
         let Some(revision) = revision.checked_add(1) else { return refused(Refused::RevisionExhausted) };
@@ -676,10 +700,13 @@ pub fn save<'a>(
         revision
     };
 
+    let outcome = if mine_wins {
+        Outcome::Mine { claimed_at, saved_at: turn.received_at }
+    } else {
+        Outcome::Other(winner.entry.clone())
+    };
     Ok(SaveDecision::New {
-        answer: SaveAnswer {
-            identity, floor: floor_at_decision, revision, outcome: Outcome::Stored(winner.entry.clone()),
-        },
+        answer: SaveAnswer { identity, floor: floor_at_decision, revision, outcome },
         store: Some(mine),
         authority_changed,
     })

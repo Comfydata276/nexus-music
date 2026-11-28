@@ -95,7 +95,7 @@ impl World {
             self.saves.insert(stored.entry.device, stored);
         }
         if authority_changed {
-            self.owner = Some(winning(&answer).device);
+            self.owner = Some(winning(&answer));
             self.revision = answer.revision;
         }
         answer
@@ -106,9 +106,8 @@ impl World {
     }
 }
 
-fn winning(answer: &SaveAnswer) -> &Authority {
-    let Outcome::Stored(authority) = &answer.outcome else { panic!("{answer:?}") };
-    authority
+fn winning(answer: &SaveAnswer) -> DeviceId {
+    answer.authority_device().unwrap_or_else(|| panic!("{answer:?}"))
 }
 
 #[test]
@@ -141,7 +140,13 @@ fn all_five_rows_store_mine_and_return_the_authoritative_offer() {
         let answer = world.submit(&latest, 15, clock(0, 0, 0));
         assert_eq!(world.saves[&scope(B).device].entry.queue, *latest.write.payload.queue(), "{}", row.name);
         assert_eq!(world.owner, Some(scope(row.winner).device), "{}", row.name);
-        assert_eq!(*winning(&answer), world.saves[&scope(row.winner).device].entry, "{}", row.name);
+        let winner = &world.saves[&scope(row.winner).device].entry;
+        let outcome = if row.winner == B {
+            Outcome::Mine { claimed_at: winner.claimed_at, saved_at: winner.saved_at }
+        } else {
+            Outcome::Other(winner.clone())
+        };
+        assert_eq!(answer.outcome, outcome, "{}", row.name);
         assert_eq!(answer.revision, if row.winner == A { 1 } else { 2 }, "{}", row.name);
     }
 }
@@ -183,7 +188,7 @@ fn a_third_sounding_device_competes_with_a_non_authoritative_live_queue() {
     world.close(A);
     assert_eq!(world.view(12).sound, Sound::WasSounding);
     let result = world.submit(&save_for(C, 1, 1, 7, 12, true), 12, clock(0, 0, 0));
-    assert_eq!(winning(&result).device, scope(B).device);
+    assert_eq!(winning(&result), scope(B).device);
     assert_eq!(world.view(12).sound, Sound::Now);
 }
 
@@ -224,7 +229,7 @@ fn a_slow_save_cannot_come_back_with_a_fresh_send_clock() {
     assert_eq!((world.revision, world.saves.len()), (1, 1));
 
     let accepted = world.submit(&save_for(C, 1, 1, 11, 11, false), 41, clock(0, 0, 0));
-    assert_eq!(winning(&accepted).device, scope(A).device);
+    assert_eq!(winning(&accepted), scope(A).device);
     assert_eq!(world.saves.len(), 2);
 }
 
@@ -268,12 +273,12 @@ fn sounding_http_and_placed_devices_compare_claims_and_can_share_offers() {
     world.submit(&save_for(A, 1, 0, 2, 3, true), 3, clock(0, 0, 0));
     let offline_line = Capture::new(queue("birch", 555), 1, START + 1, START + 4, true, None).unwrap();
     let answer = world.submit(&request(B, 1, offline_line), 4, clock(0, 0, 0));
-    assert_eq!(winning(&answer).device, scope(A).device);
+    assert_eq!(winning(&answer), scope(A).device);
     assert_eq!(world.saves[&scope(B).device].sound_evidence, SoundEvidence::Http);
     assert_eq!(world.saves[&scope(B).device].sound(None, START + 4), Sound::Now);
     world.close(A);
     let answer = world.submit(&save_for(B, 2, 1, 4, 5, false), 5, clock(0, 0, 0));
-    assert_eq!(winning(&answer).device, scope(B).device);
+    assert_eq!(winning(&answer), scope(B).device);
     let here = SharingHere { device: scope(C).device, ownership: Ownership::Own { claimed_at: START + 3 },
         sounding: false, queue: None, dismissed_through: 0 };
     let view = world.view(5);
@@ -288,11 +293,11 @@ fn old_place_capture_cannot_lend_sound_to_a_replacement() {
     world.submit(&save_for(A, 1, 0, 1, 2, true), 2, clock(0, 0, 0));
     world.places.insert(scope(B).device, place(12));
     let result = world.submit(&save_for(B, 1, 1, 2, 3, true), 3, clock(0, 0, 0));
-    assert_eq!(winning(&result).device, scope(A).device);
+    assert_eq!(winning(&result), scope(A).device);
     assert_eq!(world.saves[&scope(B).device].sound_evidence, SoundEvidence::Unknown);
     let without_place = Capture::new(queue("birch", 555), 1, START + 3, START + 4, true, None).unwrap();
     let result = world.submit(&request(B, 2, without_place), 4, clock(0, 0, 0));
-    assert_eq!(winning(&result).device, scope(A).device);
+    assert_eq!(winning(&result), scope(A).device);
     assert_eq!(world.saves[&scope(B).device].sound_evidence, SoundEvidence::Unknown);
 }
 
@@ -434,6 +439,7 @@ fn exact_fixture_bytes_digest_and_typed_requests_and_replies() {
         }};
     }
     reply!(SaveAnswer, "queue-save-done.json");
+    reply!(SaveAnswer, "queue-save-other-done.json");
     reply!(ReadAnswer, "queue-read-done.json");
 }
 
@@ -594,7 +600,7 @@ fn link_off_devices_share_using_the_clock_in_the_http_request() {
     body["clock"] = serde_json::json!({"min_offset":-90,"max_offset":-89,"age_seconds":3});
     let request = wire::read::<SaveRequest>(&serde_json::to_vec(&body).unwrap()).unwrap();
     let answer = world.submit_request(&request, 12);
-    assert_eq!(winning(&answer).device, scope(A).device);
+    assert_eq!(winning(&answer), scope(A).device);
     let read_request = ReadRequest { head: request.head, clock: None };
     assert_eq!(wire::read::<ReadRequest>(wire::encode(&read_request).unwrap().bytes()).unwrap(), read_request);
     let view = world.view(12);
@@ -625,14 +631,14 @@ fn a_late_offline_choice_keeps_the_revision_seen_at_the_press() {
     let fresh = phone.capture(queue("birch", 0), START + 400, false, None).unwrap().unwrap();
     assert_eq!(fresh.observed_revision(), 4);
     let answer = world.submit(&request(B, 2, fresh), 400, sample);
-    assert_eq!(winning(&answer).device, scope(A).device);
+    assert_eq!(winning(&answer), scope(A).device);
     assert_eq!(world.view(400).authority.unwrap().queue.ids().last().unwrap(), "ash");
 
     // An explicit Continue is a new press against the offered revision.
     phone.chose(ways.touch(Who::Here, What::Playing), START + 401, view.revision);
     let continued = phone.capture(queue("ash", 500), START + 401, false, None).unwrap().unwrap();
     assert_eq!(continued.observed_revision(), 5);
-    assert_eq!(winning(&world.submit(&request(B, 3, continued), 401, sample)).device, scope(B).device);
+    assert_eq!(winning(&world.submit(&request(B, 3, continued), 401, sample)), scope(B).device);
 }
 
 #[test]
@@ -643,7 +649,7 @@ fn http_only_sound_protects_the_playing_pc_and_duplicates_do_not_refresh_it() {
         Capture::new(queue("ash", 120), 0, START + 100, START + captured, true, None).unwrap());
     world.submit(&sounding(1, 100), 100, sample);
     let quiet = world.submit(&save_for(B, 1, 0, 105, 105, false), 105, sample);
-    assert_eq!(winning(&quiet).device, scope(A).device);
+    assert_eq!(winning(&quiet), scope(A).device);
     let view = world.view(105);
     let tablet = SharingHere { device: scope(C).device, ownership: Ownership::Empty,
         sounding: false, queue: None, dismissed_through: 0 };
@@ -661,7 +667,7 @@ fn http_only_sound_protects_the_playing_pc_and_duplicates_do_not_refresh_it() {
     assert_eq!(world.view(250).sound, Sound::WasSounding);
     assert_eq!(world.view(250).authority.unwrap().device, scope(A).device);
     let new_quiet = world.submit(&save_for(B, 2, 0, 105, 250, false), 250, sample);
-    assert_eq!(winning(&new_quiet).device, scope(B).device);
+    assert_eq!(winning(&new_quiet), scope(B).device);
 }
 
 #[test]
@@ -686,11 +692,28 @@ fn car_choice_that_never_reached_the_server_is_saved_after_restart() {
     assert_eq!(restored.observed_revision(), choice.observed_revision());
     assert_eq!((restored.sounding(), restored.place()), (false, None));
     let answer = world.submit(&request(B, 1, restored.clone()), 400, sample);
-    assert_eq!(winning(&answer).device, scope(B).device);
+    assert_eq!(winning(&answer), scope(B).device);
     assert!(restarted.stored(&restored));
     assert_eq!(restarted.pending(), None);
 
     let passive = QueueClaim::default();
     assert_eq!(passive.capture(album, START + 500, true, None), Ok(None));
     assert!(wire::read::<PendingClaim>(br#"{"claimed_at":0,"observed_revision":4}"#).is_err());
+}
+
+#[test]
+fn periodic_sound_receipt_does_not_echo_the_requesters_queue() {
+    let mut world = World::default();
+    let ids: Vec<_> = (0..500).map(|n| format!("lantern-{n:03}-orchard-branch")).collect();
+    let make_queue = |ids, position| Queue::new(ids, "lantern-050-orchard-branch".into(),
+        50, position, 4, "Lantern Walk".into()).unwrap();
+    for (number, captured, position_ms) in [(1, 100, 0), (2, 160, 12_500)] {
+        let payload = Capture::new(make_queue(ids.clone(), position_ms), 0, START + 100,
+            START + captured, true, None).unwrap();
+        let answer = world.submit(&request(A, number, payload), captured, clock(0, 0, 0));
+        assert!(matches!(answer.outcome, Outcome::Mine { .. }));
+        let retained = serde_json::to_vec(&answer).unwrap();
+        assert!(retained.len() < 400, "{} bytes per receipt", retained.len());
+        assert_eq!(world.view(captured).authority.unwrap().queue.position_ms(), position_ms);
+    }
 }
