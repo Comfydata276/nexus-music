@@ -70,6 +70,29 @@ fn capable() -> (Rig, AppScope) {
 }
 
 #[test]
+fn four_slow_feature_calls_leave_room_for_music_login_renewal() {
+    let (mut rig, scope) = capable();
+    let mut flights: Vec<_> = SAMPLES[..3].iter().enumerate()
+        .map(|(i, sample)| sample.ask(&mut rig, scope, (i + 1) as u64))
+        .collect();
+    let stats = account::encode(&events::StatsRequest { head: scope.head(), after: None }).unwrap();
+    let out = feature_post(&mut rig, 4, scope, events::STATS_PATH, &stats);
+    flights.push(only_ask(&out).id);
+
+    let full = SAMPLES[3].post(&mut rig, scope, 5);
+    assert_eq!(app_result(&full, 5), Some(AppResult::Unreachable));
+    assert!(asks(&full).is_empty());
+    let full = feature_post(&mut rig, 6, scope, events::STATS_PATH, &stats);
+    assert_eq!(app_result(&full, 6), Some(AppResult::Unreachable));
+    assert!(asks(&full).is_empty());
+
+    let out = rig.refuse(1);
+    let renewal = ask_to(&out, account::MUSIC_LOGIN);
+    assert!(rig.client.waits_for(renewal.id));
+    assert!(flights.into_iter().all(|ask| rig.client.waits_for(ask)));
+}
+
+#[test]
 fn all_sharing_posts_send_the_original_typed_bytes_and_release_checked_replies() {
     let (mut rig, scope) = capable();
     for (i, sample) in SAMPLES.iter().enumerate() {

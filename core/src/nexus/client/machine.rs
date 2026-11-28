@@ -91,6 +91,11 @@ impl Client {
         if live.offline || live.flight.len() >= FLIGHT_MAX || live.waiting(|other| other.same_kind(&what)) {
             return false;
         }
+        if matches!(what, Purpose::App { .. })
+            && live.flight.iter().filter(|flight| matches!(flight.what, Purpose::App { .. })).count() >= APP_FLIGHT_MAX
+        {
+            return false;
+        }
         let Some((origin, expected)) = live.origin_for(&what) else { return false };
         let at = origin.origin().to_string();
         if !matches!(what, Purpose::Hello(_) | Purpose::Verify { .. }) && live.too_old.as_deref() == Some(at.as_str()) {
