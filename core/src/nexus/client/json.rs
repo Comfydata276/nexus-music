@@ -59,6 +59,10 @@
 //!
 //! A feature POST yields an ask tagged with app_request. Wait for app_result with that
 //! request after handing the answer back, and use the answer only if result is "checked".
+//! The same `app_post` event takes a `SharingPost::path()` and the corresponding
+//! C13/C14 request JSON as text. Sharing requires `live_supported: true` from the
+//! verified hello. Without that offer the result is "not_available". Check the
+//! ask with `waits_for` immediately before sending and use its `max_body` limit.
 //! Out: `{"generation":N,"do":[…]}`, with app_session when present and each effect as
 //! [`Do`] serialises it; or
 //! `{"error":"input"}` for input this cannot read, which names no part of it and changes

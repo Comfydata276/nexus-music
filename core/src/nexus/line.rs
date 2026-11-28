@@ -346,8 +346,7 @@ pub fn authentic_receipt(key: &StampKey, receipt: &Receipt) -> bool {
     }) == stamp.tag
 }
 
-/// Reserved typed POST slots. C13/C14 supply their request and reply readers
-/// before these paths can enter the app session machine's closed dispatch list.
+/// Typed sharing POSTs in the app session machine's closed dispatch list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SharingPost {
     Read(Kind),

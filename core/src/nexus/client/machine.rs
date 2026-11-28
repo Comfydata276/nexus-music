@@ -812,8 +812,8 @@ impl Client {
             }
             Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, given, out),
             Purpose::Diagnostics => self.answered_diagnostics(status, bytes, given, out),
-            Purpose::App { request, endpoint, .. } => {
-                let result = self.answer_for_app(endpoint, status, bytes, given, out);
+            Purpose::App { request, endpoint, scope, write } => {
+                let result = self.answer_for_app(endpoint, scope, write, status, bytes, given, out);
                 out.push(Do::AppResult { request, result });
             }
         }
