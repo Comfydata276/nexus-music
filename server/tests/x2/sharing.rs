@@ -240,7 +240,7 @@ fn sharing_record_pages_survive_interleaving_and_purge_forces_full_snapshot() {
     assert_eq!(page.window.through, last);
     assert_eq!(page.rows.last().unwrap().revision.get(), last);
     let mut before = from_device(&mut keeper, 1, expired - 1000);
-    assert_eq!(before.purge_record().unwrap(), None);
+    assert!(before.purge_record().unwrap().is_none());
     let mut due = from_device(&mut keeper, 1, expired);
     let removed = due.purge_record().unwrap().unwrap();
     assert_eq!((removed.kind, removed.revision), (line::Kind::Record, last + 1));
@@ -252,7 +252,7 @@ fn sharing_record_pages_survive_interleaving_and_purge_forces_full_snapshot() {
     stale.sent_at = (expired / 1000) as i64;
     let refused = due.write_record(&stale).unwrap();
     assert_eq!(refused.answer.outcome, record::Outcome::Refused(record::Refused::BeforeHorizon));
-    assert_eq!(refused.notice, None);
+    assert!(refused.notice.is_none());
     keeper.close();
 }
 
@@ -283,7 +283,7 @@ fn sharing_queue_replays_historic_authority_and_can_store_a_maximum_window() {
     lost.sent_at = 1;
     let replay = turn.save_queue(&lost, later, |_| panic!("a replay looked for live sound")).unwrap();
     assert_eq!(replay.answer, original);
-    assert_eq!(replay.notice, None);
+    assert!(replay.notice.is_none());
     let read = turn.queue(|_| None).unwrap().current;
     assert_eq!((read.revision, read.sound), (2, queue::Sound::Unknown));
     assert_eq!(read.authority.unwrap().queue.current(), "a different queue");
