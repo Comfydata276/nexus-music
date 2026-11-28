@@ -1,7 +1,7 @@
 //! The Nexus account line's player-side state machine. The relay adapter above
 //! remains available to its existing callers until the clients switch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use super::{Brief, Carried, LOST_MS, MOST_TO_COME, Ready, entry, known};
 use crate::{
@@ -12,8 +12,8 @@ use crate::{
         message::{Against, At, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, Want, Why},
         moving::{Adopted, Adopting, Gave, Giving, MOVE_MS, MarkKey, MarkRequest, MarkResult, PlayerVersion, START_MS, Taking, Took},
         rule::{AskWindow, OPEN_MS, Reservation, Rule, SeenAsk, Waiting},
-        steer::{Outcome, Wait},
-        view::{PhoneAction, PhoneDecision, PhoneRouting, RemoteView, View},
+        steer::{MOST_PRESSED, Outcome, Wait},
+        view::{PhoneAction, PhoneDecision, PhoneRouting, Press, RemoteView, View},
         words::{self, Here},
     },
     nexus::{
@@ -128,9 +128,14 @@ struct Peer {
     device: DeviceId,
     name: String,
     incoming: AskWindow,
+    incoming_reads: AskWindow,
     last_sent: u64,
+    last_read: u64,
     last_look: Option<(u64, Want)>,
     outgoing: Option<Sent>,
+    look: Option<Sent>,
+    pressed: VecDeque<Pressed>,
+    notice: Option<Against>,
     state: Option<Heard>,
 }
 
@@ -160,6 +165,21 @@ enum Purpose {
     Give { giving: Giving, player: PlayerVersion, sent: usize, left: usize, name: String },
     Pull { player: PlayerVersion, name: String },
     StopGiver(String),
+}
+
+impl Purpose {
+    fn reads(&self) -> bool {
+        matches!(self, Self::Look(_) | Self::Pull { .. })
+    }
+}
+
+#[derive(Debug)]
+struct Pressed {
+    command: Command,
+    original: Option<Against>,
+    nonce: Nonce,
+    purpose: Purpose,
+    until_ms: u64,
 }
 
 #[derive(Debug)]
@@ -307,9 +327,7 @@ impl LiveDevice {
         let mut out = Vec::new();
         if let Some(session) = self.session.take() {
             for peer in session.peers.into_values() {
-                if let Some(sent) = peer.outgoing {
-                    self.unsent(sent, false, &mut out);
-                }
+                self.retire_peer(peer, &mut out);
             }
         }
         self.discard_unreachable(now_ms, &mut out);
@@ -333,12 +351,24 @@ impl LiveDevice {
         }
         let mut out = Vec::new();
         for peer in previous.into_values() {
-            if let Some(sent) = peer.outgoing {
-                self.unsent(sent, false, &mut out);
-            }
+            self.retire_peer(peer, &mut out);
         }
         self.discard_unreachable(now_ms, &mut out);
         out
+    }
+
+    fn retire_peer(&self, mut peer: Peer, out: &mut Vec<LiveEffect>) {
+        Self::drop_waiting(&mut peer, out);
+        for sent in [peer.outgoing, peer.look].into_iter().flatten() {
+            self.unsent(sent, false, out);
+        }
+    }
+
+    fn drop_waiting(peer: &mut Peer, out: &mut Vec<LiveEffect>) {
+        if !peer.pressed.is_empty() {
+            out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, peer.pressed.len())));
+            peer.pressed.clear();
+        }
     }
 
     fn discard_unreachable(&mut self, now_ms: u64, out: &mut Vec<LiveEffect>) {
@@ -477,15 +507,22 @@ impl LiveDevice {
         if target.state.as_ref().is_some_and(|heard| heard.state.speaks != SPEAKS) {
             return false;
         }
-        self.selection = Some(Selection {
+        let selection = Selection {
             account_generation: peer.line.account_generation, device: peer.device,
             name: target.name.clone(), lost_ms: None,
             last_view: target.state.as_ref().and_then(|heard| heard.view.clone()),
-        });
+        };
+        if self.selected_peer() != Some(peer) {
+            self.let_go();
+        }
+        self.selection = Some(selection);
         true
     }
 
     pub fn let_go(&mut self) {
+        if let Some(peer) = self.selected_peer().and_then(|id| self.peer_mut(id)) {
+            peer.pressed.clear();
+        }
         self.selection = None;
     }
 
@@ -496,7 +533,8 @@ impl LiveDevice {
         if !matches!(decision.action(), PhoneAction::TakeOver | PhoneAction::TakeOverAndCountFallback) {
             return None;
         }
-        let name = self.selection.take()?.name;
+        let name = self.steering()?.to_owned();
+        self.let_go();
         Some((words::phone_took_control(&name), decision.action() == PhoneAction::TakeOverAndCountFallback))
     }
 
@@ -546,7 +584,7 @@ impl LiveDevice {
             (PeerPayload::Answer(answer, state), Some(number)) => self.receive_answer(id(number), answer, state, turn),
             (PeerPayload::State(state), None) => {
                 if let Some(state) = state.filter(|state| state.queue.is_none()) {
-                    self.hear_state(peer, state, turn.now_ms, turn.now_ms);
+                    self.notice_state(peer, state.against);
                 }
                 Vec::new()
             }
@@ -558,7 +596,9 @@ impl LiveDevice {
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         let can_judge = session.asks.allow(turn.now_ms);
         let Some(peer) = self.peer_mut(id.peer) else { return Vec::new() };
-        match peer.incoming.see(id.number, frame) {
+        let read = matches!(ask, Some((LiveAsk::Look(_), _)));
+        let window = if read { &mut peer.incoming_reads } else { &mut peer.incoming };
+        match window.see(id.number, frame) {
             SeenAsk::Answer(answer) if can_judge => return vec![answer_to(id, answer)],
             SeenAsk::OldOrDifferent if can_judge => {
                 return LiveAnswer::Refused(Why::Invalid).payload().map(|answer| answer_to(id, answer)).into_iter().collect();
@@ -566,22 +606,20 @@ impl LiveDevice {
             SeenAsk::Pending | SeenAsk::Answer(_) | SeenAsk::OldOrDifferent => return Vec::new(),
             SeenAsk::New => {}
         }
-        let mut out = Vec::new();
-        self.expire_work(turn, &mut out);
-        if self.mark.as_ref().is_some_and(|mark| matches!(&mark.handoff, Handoff::Pull(work) if work.id.peer == id.peer))
-            && let Some(mark) = self.mark.take()
-        {
-            self.abort_mark(mark, Why::Changed, Some(turn), &mut out);
-        }
         if !can_judge {
-            // Keep the high-water mark under load. A duplicate can read this
-            // answer later, without issuing more replies in this second.
-            if let Some(peer) = self.peer_mut(id.peer)
-                && let Some(payload) = LiveAnswer::Refused(Why::Busy).payload()
-            {
-                peer.incoming.answer(id.number, id.nonce, payload);
+            if let Some(payload) = LiveAnswer::Refused(Why::Busy).payload() {
+                window.answer(id.number, id.nonce, payload);
             }
-            return out;
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if !read {
+            self.expire_work(turn, &mut out);
+            if self.mark.as_ref().is_some_and(|mark| matches!(&mark.handoff, Handoff::Pull(work) if work.id.peer == id.peer))
+                && let Some(mark) = self.mark.take()
+            {
+                self.abort_mark(mark, Why::Changed, Some(turn), &mut out);
+            }
         }
         let Some((ask, speaks)) = ask else {
             self.reply(id, LiveAnswer::Refused(Why::Invalid), &mut out);
@@ -591,10 +629,12 @@ impl LiveDevice {
             LiveAsk::Look(want) => {
                 self.catch_up(turn);
                 let want = if want == Want::Queue && (speaks != SPEAKS || self.selection.is_some()) { Want::Brief } else { want };
-                if let Some(state) = self.state(want, turn).payload() {
-                    self.cache_reply(id, state, &mut out);
-                } else {
-                    self.reply(id, LiveAnswer::Refused(Why::Cannot), &mut out);
+                let answer = self.state(want, turn).payload().or_else(|| LiveAnswer::Refused(Why::Cannot).payload());
+                if let Some(answer) = answer
+                    && let Some(peer) = self.peer_mut(id.peer)
+                    && peer.incoming_reads.answer(id.number, id.nonce, answer.clone())
+                {
+                    out.push(answer_to(id, answer));
                 }
             }
             LiveAsk::Do { command, against } => {
@@ -641,6 +681,12 @@ impl LiveDevice {
 
     fn reply(&mut self, id: AskId, answer: LiveAnswer, out: &mut Vec<LiveEffect>) {
         if let Some(payload) = answer.payload() {
+            self.cache_reply(id, payload, out);
+        }
+    }
+
+    fn reply_with_state(&mut self, id: AskId, answer: LiveAnswer, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+        if let Some(payload) = answer.encode(Some(&self.state(Want::Brief, turn))) {
             self.cache_reply(id, payload, out);
         }
     }
@@ -709,13 +755,13 @@ impl LiveDevice {
                 (Carried::Changed, Ready::Songs(songs)) => LiveAnswer::Added(songs.len()),
                 _ => result_of(carried),
             };
-            self.reply(id, result, &mut out);
+            self.reply_with_state(id, result, turn, &mut out);
         }
         out
     }
 
-    /// A one-shot look or ordinary command. Calls during a pending ask return
-    /// None. The caller can press again after a terminal delivery outcome.
+    /// Stage a one-shot exchange in its read or command slot. UI actions
+    /// use press, add, play or pause_row to queue and report refusals.
     pub fn ask(&mut self, target: LivePeer, ask: LiveAsk, nonce: Nonce, turn: &LiveTurn<'_>) -> Option<LiveEffect> {
         let purpose = match &ask {
             LiveAsk::Look(Want::Queue) | LiveAsk::Do { command: Command::Moved, .. } => return None,
@@ -729,15 +775,103 @@ impl LiveDevice {
         self.stage(target, ask, nonce, purpose, turn).map(|(_, effect)| effect)
     }
 
-    pub fn press(&mut self, view: &RemoteView, press: crate::link::view::Press, nonce: Nonce, turn: &LiveTurn<'_>) -> Option<LiveEffect> {
-        if self.selected_peer() != Some(view.peer) {
-            return None;
+    /// Handle an already routed remote press. Pass the captured view for row
+    /// actions. Media Next and Previous can be used before a Full view arrives.
+    pub fn press(&mut self, view: Option<&RemoteView>, press: Press, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        let Some(target) = self.selected_peer().filter(|peer| self.authorized(*peer, turn)) else {
+            return vec![LiveEffect::Say(words::NOT_HERE.into())];
+        };
+        if view.is_some_and(|view| view.peer != target) {
+            return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
         }
-        self.ask(view.peer, view.ask(press)?, nonce, turn)
+        let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else { return Vec::new() };
+        let command = match press {
+            Press::Next => Some(Command::Next),
+            Press::Previous => Some(Command::Previous),
+            Press::Play(true) => Some(Command::Play),
+            Press::Play(false) => Some(Command::Pause),
+            Press::Toggle if view.is_none_or(|view| view.stale) => self.fresh_selected(turn.now_ms, turn.authorized)
+                .map(|heard| if heard.state.playing { Command::Pause } else { Command::Play }),
+            Press::Volume(to) => Some(Command::Volume { to: if to.is_finite() { to.clamp(0.0, 1.0) } else { 1.0 } }),
+            _ => view.filter(|view| !view.stale).and_then(|view| press.command(&view.player)),
+        };
+        let Some(command) = command else {
+            return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+        };
+        // Row indices and track-relative positions belong to the version the
+        // person saw. Rebase ordinary transport controls, never those indices.
+        let original = match command {
+            Command::Jump { .. } | Command::Remove { .. } | Command::Move { .. }
+            | Command::Seek { .. } | Command::Clear { .. } => view.map(|view| view.against),
+            _ => None,
+        };
+        self.enqueue(target, Pressed {
+            command, original, nonce, purpose: Purpose::Command(name), until_ms: turn.now_ms.saturating_add(MOVE_MS),
+        }, turn)
+    }
+
+    fn enqueue(&mut self, target: LivePeer, press: Pressed, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        if !self.authorized(target, turn) {
+            return vec![LiveEffect::Say(words::NOT_HERE.into())];
+        }
+        let Some(peer) = self.peer_mut(target) else { return Vec::new() };
+        if press.command.latest_only() {
+            peer.pressed.retain(|earlier| earlier.command.name() != press.command.name());
+        }
+        if peer.pressed.len() >= MOST_PRESSED {
+            return vec![LiveEffect::Say(words::steering_presses_full(&peer.name))];
+        }
+        peer.pressed.push_back(press);
+        let mut out = Vec::new();
+        self.send_waiting(target, turn, &mut out);
+        out
+    }
+
+    fn send_waiting(&mut self, target: LivePeer, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+        let live = self.authorized(target, turn);
+        let Some(peer) = self.peer_mut(target) else { return };
+        if peer.pressed.is_empty() {
+            return;
+        }
+        if !live || peer.pressed.front().is_some_and(|press| turn.now_ms >= press.until_ms) {
+            Self::drop_waiting(peer, out);
+            return;
+        }
+        if peer.outgoing.is_some() {
+            return;
+        }
+        let Some(heard) = peer.state.as_ref().filter(|heard| heard.fresh(turn.now_ms)) else { return };
+        if heard.state.speaks != SPEAKS {
+            Self::drop_waiting(peer, out);
+            return;
+        }
+        if heard.state.busy {
+            return;
+        }
+        let (against, can_set_volume) = (heard.state.against, heard.state.can_set_volume);
+        let name = peer.name.clone();
+        while let Some(press) = peer.pressed.pop_front() {
+            if press.original.is_some_and(|old| old.queue_number != against.queue_number || old.at.generation != against.at.generation) {
+                out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
+                continue;
+            }
+            if matches!(press.command, Command::Volume { .. }) && !can_set_volume {
+                out.push(LiveEffect::Say(words::remote_volume_unavailable(&name)));
+                continue;
+            }
+            let ask = LiveAsk::Do { command: press.command, against };
+            if let Some((_, send)) = self.stage(target, ask, press.nonce, press.purpose, turn) {
+                out.push(send);
+            } else {
+                out.push(LiveEffect::Say(words::steering_presses_dropped(&name, 1)));
+            }
+            return;
+        }
     }
 
     /// Discovery asks are new reads. The app supplies a fresh nonce for each
-    /// and issues it through ask; this method does not queue sends.
+    /// and issues it through ask. Check after every event, including an
+    /// answer that has released the command slot without fresh state.
     pub fn looks_due(&self, now_ms: u64) -> Vec<(LivePeer, Want)> {
         let Some(session) = &self.session else { return Vec::new() };
         let selected = self.selected_peer();
@@ -748,9 +882,11 @@ impl LiveDevice {
             } else {
                 (Want::Brief, LOOK_IDLE_MS)
             };
-            (target.outgoing.is_none()
-                && target.last_look.is_none_or(|(last, previous)| now_ms.saturating_sub(last) >= every
-                    || want == Want::Full && previous != Want::Full))
+            let waiting_for_state = target.outgoing.is_none() && !target.pressed.is_empty()
+                && target.state.as_ref().is_none_or(|heard| !heard.fresh(now_ms));
+            (target.look.is_none() && (waiting_for_state
+                || target.last_look.is_none_or(|(last, previous)| now_ms.saturating_sub(last) >= every
+                    || want == Want::Full && previous != Want::Full)))
                 .then_some((peer, want))
         }).collect()
     }
@@ -799,7 +935,7 @@ impl LiveDevice {
         if ids.is_empty() {
             return Some(vec![LiveEffect::Say(words::NOT_RADIO.into())]);
         }
-        Some(self.ask_selection(Command::Add { ids, next }, Purpose::Add(name.clone()), &name, nonce, turn))
+        Some(self.ask_selection(Command::Add { ids, next }, Purpose::Add(name), nonce, turn))
     }
 
     pub fn play(&mut self, ids: &[String], start: usize, context: &str, nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>> {
@@ -807,21 +943,16 @@ impl LiveDevice {
         let Some((adopt, left)) = Adopt::fitted(ids, start, 0, 0.0, context) else {
             return Some(vec![LiveEffect::Say(words::cannot_play_there(&name))]);
         };
-        Some(self.ask_selection(Command::Adopt(adopt), Purpose::PlayThere { name: name.clone(), left }, &name, nonce, turn))
+        Some(self.ask_selection(Command::Adopt(adopt), Purpose::PlayThere { name, left }, nonce, turn))
     }
 
-    fn ask_selection(&mut self, command: Command, purpose: Purpose, name: &str, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+    fn ask_selection(&mut self, command: Command, purpose: Purpose, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(target) = self.selected_peer() else {
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
-        let against = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.against);
-        if let Some(against) = against.filter(|against| self.actionable(target, &command, *against, turn).is_some())
-            && let Some((_, effect)) = self.stage(target, LiveAsk::Do { command, against }, nonce, purpose, turn)
-        {
-            vec![effect]
-        } else {
-            self.wait_for_control(target, name, turn)
-        }
+        self.enqueue(target, Pressed {
+            command, original: None, nonce, purpose, until_ms: turn.now_ms.saturating_add(MOVE_MS),
+        }, turn)
     }
 
     fn wait_for_control(&self, target: LivePeer, name: &str, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -847,16 +978,14 @@ impl LiveDevice {
         vec![LiveEffect::Say(note)]
     }
 
-    pub fn pause_row(&mut self, target: LivePeer, nonce: Nonce, turn: &LiveTurn<'_>) -> Option<LiveEffect> {
-        let heard = self.peer(target)?.state.as_ref()?;
-        let against = heard.state.against;
-        if !heard.state.playing {
-            return None;
-        }
-        let name = self.peer(target)?.name.clone();
-        self.actionable(target, &Command::Pause, against, turn)?;
-        self.stage(target, LiveAsk::Do { command: Command::Pause, against }, nonce, Purpose::Pause(name), turn)
-            .map(|(_, effect)| effect)
+    pub fn pause_row(&mut self, target: LivePeer, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else {
+            return vec![LiveEffect::Say(words::NOT_HERE.into())];
+        };
+        self.enqueue(target, Pressed {
+            command: Command::Pause, original: None, nonce, purpose: Purpose::Pause(name),
+            until_ms: turn.now_ms.saturating_add(MOVE_MS),
+        }, turn)
     }
 
     fn actionable(&self, target: LivePeer, command: &Command, against: Against, turn: &LiveTurn<'_>) -> Option<()> {
@@ -871,18 +1000,23 @@ impl LiveDevice {
             return None;
         }
         let peer = self.peer_mut(target)?;
-        if peer.outgoing.is_some() {
+        let (slot, last) = if purpose.reads() {
+            (&mut peer.look, &mut peer.last_read)
+        } else {
+            (&mut peer.outgoing, &mut peer.last_sent)
+        };
+        if slot.is_some() {
             return None;
         }
-        let number = RequestId::new(peer.last_sent.checked_add(1)?)?;
+        let number = RequestId::new(last.checked_add(1)?)?;
         let payload = ask.payload()?;
         let id = AskId { peer: target, nonce, number };
         if let LiveAsk::Look(want) = ask {
             peer.last_look = Some((turn.now_ms, want));
         }
         let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_), .. }) { MOVE_MS } else { WAIT_MS };
-        peer.last_sent = number.get();
-        peer.outgoing = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose });
+        *last = number.get();
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -919,6 +1053,9 @@ impl LiveDevice {
         let name = self.peer(target)?.name.clone();
         self.catch_up(turn);
         let player = self.player_version(turn.player.facts().queue_number);
+        if let Some(peer) = self.peer_mut(target) {
+            peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
+        }
         let (_, effect) = self.stage(target, LiveAsk::Look(Want::Queue), nonce, Purpose::Pull { player, name }, turn)?;
         self.let_go();
         Some(effect)
@@ -926,16 +1063,20 @@ impl LiveDevice {
 
     fn take_sent(&mut self, id: AskId) -> Option<Sent> {
         let peer = self.peer_mut(id.peer)?;
-        (peer.outgoing.as_ref()?.id == id).then(|| peer.outgoing.take()).flatten()
+        peer.outgoing.take_if(|sent| sent.id == id)
+            .or_else(|| peer.look.take_if(|sent| sent.id == id))
     }
 
     pub fn delivery(&mut self, line: LineId, reply: line::Reply) -> Vec<LiveEffect> {
-        let Some(session) = self.session.as_ref().filter(|session| session.line == line) else { return Vec::new() };
-        let Some(sent) = session.peers.get(&reply.to).and_then(|peer| peer.outgoing.as_ref())
-            .filter(|sent| sent.id.nonce == reply.nonce) else { return Vec::new() };
-        let id = sent.id;
+        let Some(session) = self.session.as_mut().filter(|session| session.line == line) else { return Vec::new() };
+        let Some(peer) = session.peers.get_mut(&reply.to) else { return Vec::new() };
         let mut out = Vec::new();
-        if let Some(sent) = self.take_sent(id) {
+        let sent = peer.outgoing.take_if(|sent| sent.id.nonce == reply.nonce)
+            .or_else(|| peer.look.take_if(|sent| sent.id.nonce == reply.nonce));
+        if let Some(sent) = sent {
+            if matches!(reply.delivery, line::Delivery::NotThere) || !sent.purpose.reads() || peer.outgoing.is_none() {
+                Self::drop_waiting(peer, &mut out);
+            }
             self.unsent(sent, true, &mut out);
         }
         out
@@ -965,15 +1106,21 @@ impl LiveDevice {
     }
 
     fn receive_answer(&mut self, id: AskId, answer: Option<LiveAnswer>, state: Option<LiveState>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
-        let Some(sent) = self.peer(id.peer).and_then(|peer| peer.outgoing.as_ref()).filter(|sent| sent.id == id) else {
+        let Some(sent) = self.peer(id.peer).and_then(|peer|
+            [&peer.outgoing, &peer.look].into_iter().flatten().find(|sent| sent.id == id)
+        ) else {
             return Vec::new();
         };
-        let look = matches!(&sent.purpose, Purpose::Look(_) | Purpose::Pull { .. });
-        let state = if look { state } else { None };
+        let look = sent.purpose.reads();
         if matches!(answer, Some(LiveAnswer::Added(_))) && !matches!(&sent.purpose, Purpose::Add(_)) {
             return Vec::new();
         }
-        if state.is_none() && (answer.is_none() || (look && !matches!(answer, Some(LiveAnswer::Refused(_))))) {
+        let valid = if look {
+            (state.is_some() && answer.is_none()) || matches!(answer, Some(LiveAnswer::Refused(_)))
+        } else {
+            answer.is_some()
+        };
+        if !valid {
             return Vec::new();
         }
         let Some(sent) = self.take_sent(id) else { return Vec::new() };
@@ -990,6 +1137,9 @@ impl LiveDevice {
                 out.push(LiveEffect::Answered { id, answer });
                 out.push(LiveEffect::Say(words::gave(gave, name, *left, *songs, self.here)));
             } else {
+                if let Some(peer) = self.peer_mut(id.peer) && (!look || peer.outgoing.is_none()) {
+                    Self::drop_waiting(peer, &mut out);
+                }
                 self.unsent(sent, false, &mut out);
             }
             return out;
@@ -1000,6 +1150,9 @@ impl LiveDevice {
                 (Want::Brief, None, None) | (Want::Full, Some(_), None)))
             {
                 self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms);
+                self.send_waiting(id.peer, turn, &mut out);
+            } else if let Some(peer) = self.peer_mut(id.peer) && peer.outgoing.is_none() {
+                Self::drop_waiting(peer, &mut out);
             }
             return out;
         }
@@ -1012,6 +1165,23 @@ impl LiveDevice {
             Some(LiveAnswer::Refused(why)) => Outcome::Refused(why),
             None => return out,
         };
+        if let Some(state) = state {
+            self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms);
+        } else if let Some(peer) = self.peer_mut(id.peer) {
+            // A bare answer cannot be used as the basis of the next press.
+            peer.state = None;
+            peer.last_look = None;
+        }
+        if let Some(peer) = self.peer_mut(id.peer) {
+            if outcome != Outcome::Done {
+                Self::drop_waiting(peer, &mut out);
+            } else if !peer.pressed.is_empty() && peer.state.as_ref().is_none_or(|heard| !heard.fresh(turn.now_ms)) {
+                // An ambient look may have been sampled before this command.
+                // Request newer evidence before sending the next press.
+                peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
+                peer.last_look = None;
+            }
+        }
         match sent.purpose {
             Purpose::Give { giving, player, sent: songs, left, name } => {
                 self.catch_up(turn);
@@ -1050,15 +1220,36 @@ impl LiveDevice {
             }
             _ => {}
         }
+        self.send_waiting(id.peer, turn, &mut out);
         out
+    }
+
+    // The two monotonic clocks have no shared origin. A push can prompt a
+    // look and retire older evidence. Only a correlated reply can renew it.
+    fn notice_state(&mut self, id: LivePeer, against: Against) {
+        let selected = self.selected_peer() == Some(id);
+        let Some(peer) = self.peer_mut(id) else { return };
+        let last = peer.notice.into_iter().chain(peer.state.as_ref().map(|heard| heard.state.against))
+            .map(state_order).max();
+        if last.is_some_and(|last| state_order(against) <= last) {
+            return;
+        }
+        peer.notice = Some(against);
+        peer.last_look = None;
+        peer.state = None;
+        if selected && let Some(selection) = self.selection.as_mut()
+            && selection.last_view.as_ref().is_some_and(|view| view.against.queue_number != against.queue_number)
+        {
+            selection.last_view = None;
+        }
     }
 
     fn hear_state(&mut self, id: LivePeer, state: LiveState, since_ms: u64, heard_ms: u64) {
         let selecting = self.selected_peer() == Some(id);
         let Some(peer) = self.peer_mut(id) else { return };
-        if peer.state.as_ref().is_some_and(|old|
-            (state.against.at.generation, state.against.at.minute, since_ms)
-                < (old.state.against.at.generation, old.state.against.at.minute, old.since_ms))
+        if peer.notice.is_some_and(|notice| state_order(state.against) < state_order(notice))
+            || peer.state.as_ref().is_some_and(|old|
+                (state_order(state.against), since_ms) < (state_order(old.state.against), old.since_ms))
         {
             return;
         }
@@ -1067,9 +1258,12 @@ impl LiveDevice {
             player: View { full, playing: state.playing, heard_ms },
         }).or_else(|| {
             let mut view = peer.state.take()?.view?;
-            if state.against != view.against || state.speaks != SPEAKS {
+            if state.against.queue_number != view.against.queue_number
+                || state.against.at.generation != view.against.at.generation || state.speaks != SPEAKS
+            {
                 return None;
             }
+            view.against = state.against;
             let position = view.player.position(heard_ms);
             view.player.full.position = position;
             view.player.playing = state.playing;
@@ -1282,7 +1476,7 @@ impl LiveDevice {
                 self.steer(id.peer, turn);
                 out.push(LiveEffect::Say(words::gave(Gave::Moved, &name, left, sent, self.here)));
             }
-            Handoff::Pull(_) if self.still_pending(id, turn) => self.reply(id, result_of(carried), &mut out),
+            Handoff::Pull(_) if self.still_pending(id, turn) => self.reply_with_state(id, result_of(carried), turn, &mut out),
             Handoff::Pull(_) => {}
         }
         out
@@ -1294,9 +1488,19 @@ impl LiveDevice {
         let mut out = Vec::new();
         let now = turn.now_ms;
         if let Some(session) = self.session.as_mut() {
-            let expired: Vec<_> = session.peers.values_mut().filter_map(|peer|
-                peer.outgoing.take_if(|sent| now >= sent.until_ms)
-            ).collect();
+            let mut expired = Vec::new();
+            for (place, peer) in &mut session.peers {
+                let id = LivePeer { line: session.line, place: *place, device: peer.device };
+                let live = (turn.authorized)(id, now);
+                let sent = peer.outgoing.take_if(|sent| !live || now >= sent.until_ms);
+                let look = peer.look.take_if(|sent| !live || now >= sent.until_ms);
+                if !live || sent.is_some() || (look.is_some() && peer.outgoing.is_none())
+                    || peer.pressed.front().is_some_and(|press| now >= press.until_ms)
+                {
+                    Self::drop_waiting(peer, &mut out);
+                }
+                expired.extend([sent, look].into_iter().flatten());
+            }
             for sent in expired {
                 self.unsent(sent, false, &mut out);
             }
@@ -1362,7 +1566,7 @@ impl LiveDevice {
             }
         };
         if self.still_pending(adoption.id, turn) {
-            self.reply(adoption.id, answer, out);
+            self.reply_with_state(adoption.id, answer, turn, out);
         }
     }
 
@@ -1421,7 +1625,11 @@ impl LiveDevice {
     /// start sooner than this. A worker acknowledgment is an event of its own.
     pub fn next_deadline_ms(&self) -> Option<u64> {
         self.session.iter().flat_map(|session| session.peers.values())
-            .filter_map(|peer| peer.outgoing.as_ref().map(|sent| sent.until_ms))
+            .flat_map(|peer| [
+                peer.outgoing.as_ref().map(|sent| sent.until_ms),
+                peer.look.as_ref().map(|sent| sent.until_ms),
+                peer.pressed.front().map(|press| press.until_ms),
+            ].into_iter().flatten())
             .chain(self.pending.as_ref().map(|work| work.until_ms))
             .chain(self.mark.as_ref().map(|mark| mark.until_ms))
             .chain(self.adoption.as_ref().map(|adoption| adoption.until_ms))
@@ -1442,9 +1650,14 @@ impl Peer {
     fn new(place: &line::Place) -> Self {
         Self {
             name: place.name.as_str().into(), device: place.device,
-            incoming: AskWindow::default(), last_sent: 0, last_look: None, outgoing: None, state: None,
+            incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
+            last_read: 0, last_look: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None,
         }
     }
+}
+
+fn state_order(against: Against) -> (u64, u64, u64) {
+    (against.at.generation, against.queue_number, against.at.minute)
 }
 
 fn line_order(line: LineId) -> (u64, u64) {

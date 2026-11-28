@@ -343,3 +343,18 @@ pub fn cannot_get_playing_queue(name: &str) -> String {
 pub fn took_late(name: &str) -> String {
     format!("Playing here. It started too late to tell {name} to pause, so {name} may still be playing.")
 }
+
+pub const STEERING_VIEW_CHANGED: &str = "That control was for an older player view. Check the player and press again.";
+
+pub fn steering_presses_full(name: &str) -> String {
+    format!("Too many presses are waiting for {name}. This press wasn't sent.")
+}
+
+pub fn steering_presses_dropped(name: &str, count: usize) -> String {
+    let last = if count == 1 { "press wasn't" } else { "presses weren't" };
+    format!("{count} queued {last} sent to {name}.")
+}
+
+pub fn remote_volume_unavailable(name: &str) -> String {
+    format!("Volume on {name} can't be set from here.")
+}

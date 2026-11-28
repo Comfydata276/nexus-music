@@ -81,7 +81,7 @@ pub struct LiveState {
 }
 
 impl LiveState {
-    pub fn payload(&self) -> Option<Payload> {
+    fn value(&self) -> Value {
         let mut value = json!({
             "speaks": self.speaks,
             "at": [self.against.at.generation, self.against.at.minute],
@@ -99,7 +99,11 @@ impl LiveState {
         if let Some(queue) = &self.queue {
             value["queue"] = queue.value();
         }
-        let payload = Payload::read(value.to_string().as_bytes()).ok()?;
+        value
+    }
+
+    pub fn payload(&self) -> Option<Payload> {
+        let payload = Payload::read(self.value().to_string().as_bytes()).ok()?;
         Self::read(&payload)?;
         Some(payload)
     }
@@ -119,8 +123,12 @@ impl LiveState {
         if bytes.len() > most {
             return None;
         }
+        Self::from_fields(&fields)
+    }
+
+    fn from_fields(fields: &Map<String, Value>) -> Option<Self> {
         Some(Self {
-            speaks: speaks(&fields)?,
+            speaks: speaks(fields)?,
             against: Against {
                 at: at(fields.get("at")?)?,
                 queue_number: fields.get("queue_number")?.as_u64()?,
@@ -154,25 +162,45 @@ pub enum LiveAnswer {
 
 impl LiveAnswer {
     pub fn payload(self) -> Option<Payload> {
-        let body = match self {
+        self.encode(None)
+    }
+
+    pub(in crate::link) fn encode(self, state: Option<&LiveState>) -> Option<Payload> {
+        let mut body = match self {
             Self::Changed => json!({"changed": true}),
             Self::AlreadySo => json!({"already_so": true}),
             Self::Added(count) if (1..=super::super::command::MOST_ADDED).contains(&count) => json!({"added": count}),
             Self::Added(_) => return None,
             Self::Refused(why) => json!({"refused": why.text()}),
         };
+        if let Some(state) = state {
+            body["state"] = state.value();
+        }
         Payload::read(body.to_string().as_bytes()).ok()
     }
 
     pub fn read(payload: &Payload) -> Option<Self> {
-        if payload.bytes().len() > MOST_LOOK {
+        Self::read_with_state(payload).map(|(answer, _)| answer)
+    }
+
+    pub(in crate::link) fn read_with_state(payload: &Payload) -> Option<(Self, Option<LiveState>)> {
+        if payload.bytes().len() > MOST_BRIEF {
             return None;
         }
-        let fields = fields(payload.bytes())?;
+        let mut fields = fields(payload.bytes())?;
+        let state = if let Some(value) = fields.remove("state") {
+            let state = LiveState::from_fields(value.as_object()?)?;
+            if state.full.is_some() || state.queue.is_some() {
+                return None;
+            }
+            Some(state)
+        } else {
+            None
+        };
         if fields.len() != 1 {
             return None;
         }
-        match fields.iter().next()? {
+        let answer = match fields.iter().next()? {
             (key, Value::Bool(true)) if key == "changed" => Some(Self::Changed),
             (key, Value::Bool(true)) if key == "already_so" => Some(Self::AlreadySo),
             (key, count) if key == "added" => Some(Self::Added(
@@ -181,7 +209,8 @@ impl LiveAnswer {
             )),
             (key, Value::String(why)) if key == "refused" => Some(Self::Refused(Why::read(why)?)),
             _ => None,
-        }
+        }?;
+        Some((answer, state))
     }
 }
 

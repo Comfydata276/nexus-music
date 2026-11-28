@@ -2227,9 +2227,10 @@ impl MarkedPeer {
         let decoded = match frame.kind {
             PeerKind::Ask => PeerPayload::Ask(LiveAsk::read(&frame.payload)),
             PeerKind::Answer => {
-                let result = LiveAnswer::read(&frame.payload);
-                let state = if result.is_none() { LiveState::read(&frame.payload) } else { None };
-                PeerPayload::Answer(result, state)
+                match LiveAnswer::read_with_state(&frame.payload) {
+                    Some((result, state)) => PeerPayload::Answer(Some(result), state),
+                    None => PeerPayload::Answer(None, LiveState::read(&frame.payload)),
+                }
             }
             PeerKind::State => PeerPayload::State(LiveState::read(&frame.payload)),
         };

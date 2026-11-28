@@ -220,9 +220,11 @@ impl Node {
     }
 
     fn hear_at(&mut self, other: &mut Self, want: Want, now_ms: u64) {
-        let local = peer(other.line, &self.own);
-        let said = other.turn(now_ms, |device, turn| device.publish(local, nonce(90), want, turn).unwrap());
-        assert!(self.receive(&other.own, said, now_ms).is_empty());
+        let remote = peer(self.line, &other.own);
+        let next_nonce = 100 + self.device.peer(remote).unwrap().last_read as u8;
+        let look = self.turn(now_ms, |device, turn| device.ask(remote, LiveAsk::Look(want), nonce(next_nonce), turn)).unwrap();
+        let reply = take_send(&mut other.receive(&self.own, look, now_ms));
+        assert!(matches!(&self.receive(&other.own, reply, now_ms)[..], [LiveEffect::Answered { .. }]));
     }
 
     fn install(&self, request: &MarkRequest) -> InstalledMark {
@@ -392,13 +394,13 @@ fn same_name_at_different_places_keeps_distinct_windows_and_view() {
     let rows = node.rows(NOW);
     assert_eq!((&rows[0].name, &rows[1].name), (&"Pocket".to_string(), &"Pocket".to_string()));
     assert_eq!((rows[0].playing, rows[1].playing), (true, false));
-    let row_pause = node.turn(NOW, |device, turn| device.pause_row(peer(LINE, &left), nonce(9), turn)).unwrap();
+    let row_pause = take_send(&mut node.turn(NOW, |device, turn| device.pause_row(peer(LINE, &left), nonce(9), turn)));
     assert_eq!(sent(row_pause).1.to, left.place);
     assert!(node.turn(NOW, |device, turn| device.steer(peer(LINE, &right), turn)));
     let view = node.view(NOW).unwrap().clone();
     assert!(!view.player.playing);
     assert_eq!(view.peer.place, right.place);
-    let next = node.turn(NOW, |device, turn| device.press(&view, Press::Next, nonce(10), turn)).unwrap();
+    let next = take_send(&mut node.turn(NOW, |device, turn| device.press(Some(&view), Press::Next, nonce(10), turn)));
     assert_eq!(sent(next).1.to, right.place);
     assert!(!node.rows(NOW)[1].playing);
 
@@ -417,15 +419,17 @@ fn old_queue_with_same_first_song_is_refused_even_at_same_generation() {
     viewer.hear(&mut target, Want::Full);
     viewer.turn(NOW, |device, turn| assert!(device.steer(remote, turn)));
     let old = viewer.view(NOW).unwrap().clone();
-    let queued = viewer.turn(NOW, |device, turn| device.press(&old, Press::Remove(0), nonce(2), turn)).unwrap();
+    let queued = take_send(&mut viewer.turn(NOW, |device, turn| device.press(Some(&old), Press::Remove(0), nonce(2), turn)));
 
     target.player.facts.queue_number += 1; // same current and next id, new list
     let source = viewer.own.clone();
-    assert_eq!(received_answer(&mut target.receive(&source, queued, NOW)), LiveAnswer::Refused(Why::Changed));
+    let refusal = take_send(&mut target.receive(&source, queued, NOW));
+    assert!(matches!(&refusal, LiveEffect::Send { peer, .. } if LiveAnswer::read(&peer.payload) == Some(LiveAnswer::Refused(Why::Changed))));
+    viewer.receive(&target.own, refusal, NOW);
     assert!(target.player.applies.is_empty());
     viewer.hear(&mut target, Want::Full);
     assert_ne!(viewer.view(NOW).unwrap().against.queue_number, old.against.queue_number);
-    assert!(viewer.turn(NOW, |device, turn| device.press(&old, Press::Remove(0), nonce(3), turn)).is_none());
+    assert!(matches!(&viewer.turn(NOW, |device, turn| device.press(Some(&old), Press::Remove(0), nonce(3), turn))[..], [LiveEffect::Say(note)] if note == words::STEERING_VIEW_CHANGED));
 }
 
 #[test]
@@ -785,7 +789,7 @@ fn stale_view_restores_only_after_same_device_gets_new_place_and_fresh_state() {
     node.device.close(LINE, NOW + 1);
     assert!(node.view(NOW + 1).unwrap().stale);
     assert_eq!(node.view(NOW).unwrap().peer, old.peer);
-    assert!(node.turn(NOW + 1, |device, turn| device.press(&old, Press::Next, nonce(22), turn)).is_none());
+    assert!(matches!(&node.turn(NOW + 1, |device, turn| device.press(Some(&old), Press::Next, nonce(22), turn))[..], [LiveEffect::Say(note)] if note == words::NOT_HERE));
 
     let new_remote = line::Place { place: PlaceId::from_bytes([44; 16]), ..from.clone() };
     node.own.place = PlaceId::from_bytes([45; 16]);
@@ -798,7 +802,7 @@ fn stale_view_restores_only_after_same_device_gets_new_place_and_fresh_state() {
     assert!(!node.view(NOW + 3).unwrap().stale);
     assert_eq!(node.view(NOW).unwrap().peer.place, new_remote.place);
     assert_eq!(node.view(NOW).unwrap().against.queue_number, 100);
-    assert!(node.turn(NOW + 3, |device, turn| device.press(&old, Press::Next, nonce(22), turn)).is_none());
+    assert!(matches!(&node.turn(NOW + 3, |device, turn| device.press(Some(&old), Press::Next, nonce(22), turn))[..], [LiveEffect::Say(note)] if note == words::STEERING_VIEW_CHANGED));
 }
 
 #[test]
@@ -903,4 +907,117 @@ fn a_brief_state_for_a_new_queue_clears_the_old_full_view() {
     pc.player.facts.queue_number += 1;
     phone.hear_at(&mut pc, Want::Brief, NOW + 1);
     assert!(phone.view(NOW + 1).is_none());
+}
+
+#[test]
+fn queued_press_next_twice_within_one_second_reaches_both_skips() {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Full);
+    let target = peer(phone.line, &pc.own);
+    phone.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    let view = phone.view(NOW).unwrap();
+    let first = take_send(&mut phone.turn(NOW, |device, turn| device.press(Some(&view), Press::Next, nonce(51), turn)));
+    let second = phone.turn(NOW + 500, |device, turn| device.press(None, Press::Next, nonce(52), turn));
+    assert!(second.is_empty(), "queued behind the first command");
+    let work_one = work(&pc.receive(&phone.own, first, NOW));
+    let answer = take_send(&mut pc.finish(work_one, NOW + 600));
+    let mut answered = phone.receive(&pc.own, answer, NOW + 601);
+    let second = take_send(&mut answered);
+    assert!(matches!(&second, LiveEffect::Send { peer, .. } if matches!(
+        LiveAsk::read(&peer.payload), Some((LiveAsk::Do { against, command: Command::Next }, _))
+            if against == pc.against()
+    )));
+    let work_two = work(&pc.receive(&phone.own, second, NOW + 602));
+    let answer = take_send(&mut pc.finish(work_two, NOW + 603));
+    assert!(matches!(&phone.receive(&pc.own, answer, NOW + 604)[..],
+        [LiveEffect::Answered { answer: Some(LiveAnswer::Changed), .. }]));
+    assert_eq!(pc.player.applies, [(Command::Next, Who::Elsewhere), (Command::Next, Who::Elsewhere)]);
+}
+
+#[test]
+fn queued_press_next_while_a_look_is_held_reaches_the_player() {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Full);
+    let target = peer(phone.line, &pc.own);
+    phone.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    let view = phone.view(NOW).unwrap();
+    let look = phone.turn(NOW, |device, turn| device.ask(target, LiveAsk::Look(Want::Full), nonce(51), turn)).unwrap();
+    let next = take_send(&mut phone.turn(NOW + 1, |device, turn| device.press(Some(&view), Press::Next, nonce(52), turn)));
+    let accepted = work(&pc.receive(&phone.own, next, NOW + 1));
+    let old_snapshot = take_send(&mut pc.receive(&phone.own, look, NOW + 2));
+    let applied = take_send(&mut pc.finish(accepted, NOW + 3));
+    assert!(matches!(&phone.receive(&pc.own, applied, NOW + 4)[..], [LiveEffect::Answered { answer: Some(LiveAnswer::Changed), .. }]));
+    assert!(matches!(&phone.receive(&pc.own, old_snapshot, NOW + 5_000)[..], [LiveEffect::Answered { answer: None, .. }]));
+    assert_eq!(pc.player.applies, [(Command::Next, Who::Elsewhere)]);
+}
+
+#[test]
+fn queued_presses_are_reported_when_device_leaves() {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Full);
+    let target = peer(phone.line, &pc.own);
+    phone.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    let view = phone.view(NOW).unwrap();
+    for nonce_id in 51..=53 {
+        phone.turn(NOW, |device, turn| device.press(Some(&view), Press::Next, nonce(nonce_id), turn));
+    }
+    let gone = PlaceList::new(vec![phone.own.clone()]).unwrap();
+    let effects = phone.device.places(phone.line, gone, NOW + 1);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(note) if note == "2 queued presses weren't sent to Den.")));
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Unknown(_))));
+    assert!(phone.poll(NOW + 2).is_empty());
+    assert!(matches!(&phone.turn(NOW + 2, |device, turn| device.press(None, Press::Next, nonce(54), turn))[..],
+        [LiveEffect::Say(note)] if note == words::NOT_HERE));
+}
+
+
+#[test]
+fn repeated_pushed_state_does_not_extend_confirmed_playing() {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Full);
+    let target = peer(phone.line, &pc.own);
+    phone.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    let recipient = peer(pc.line, &phone.own);
+    let push = pc.turn(NOW, |device, turn| device.publish(recipient, nonce(51), Want::Brief, turn)).unwrap();
+    phone.receive(&pc.own, push, NOW + FRESH_MS - 1);
+    assert!(phone.routing(NOW + FRESH_MS - 1).displayed_playing());
+    assert!(!phone.routing(NOW + FRESH_MS).displayed_playing());
+    assert!(phone.view(NOW + FRESH_MS).unwrap().stale);
+}
+
+#[test]
+fn ninth_waiting_press_is_refused_with_shared_words() {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Brief);
+    let target = peer(phone.line, &pc.own);
+    phone.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    for n in 1..=MOST_PRESSED + 1 {
+        let effects = phone.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(n as u8), turn));
+        if n == 1 {
+            assert!(matches!(&effects[..], [LiveEffect::Send { .. }]));
+        } else {
+            assert!(effects.is_empty());
+        }
+    }
+    let effects = phone.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(27), turn));
+    assert!(matches!(&effects[..], [LiveEffect::Say(note)] if note == &words::steering_presses_full("Den")));
+}
+
+
+#[test]
+fn c12_not_delivered_stops_the_queued_sequence_without_replay() {
+    let (mut pc, mut phone) = pair();
+    phone.hear(&mut pc, Want::Brief);
+    let target = peer(phone.line, &pc.own);
+    phone.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    let first = take_send(&mut phone.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(51), turn)));
+    assert!(phone.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(52), turn)).is_empty());
+    let (_, first) = sent(first);
+    let refused = phone.device.delivery(phone.line, line::Reply {
+        to: target.place, nonce: first.nonce, delivery: line::Delivery::NotDelivered,
+    });
+    assert!(refused.iter().any(|effect| matches!(effect, LiveEffect::NotDelivered(id) if id.nonce == first.nonce)));
+    assert!(refused.iter().any(|effect| matches!(effect, LiveEffect::Say(note) if note == "1 queued press wasn't sent to Den.")));
+    assert!(phone.poll(NOW + 1).is_empty());
+    assert!(pc.player.applies.is_empty());
 }
