@@ -35,6 +35,17 @@ pub enum SeedError {
     DuplicateKey,
 }
 
+impl SeedError {
+    pub fn words(&self) -> &'static str {
+        match self {
+            Self::TooMany => "This PC has more choices than the shared record can keep.",
+            Self::Invalid(BadMessage::TooLarge) => "One choice on this PC is too large for the shared record.",
+            Self::DuplicateKey => "This PC has a duplicate choice the shared record can't keep.",
+            Self::WrongScope | Self::Invalid(_) => "This PC has choices the shared record can't use.",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Outbox {
     scope: Scope,

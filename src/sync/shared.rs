@@ -29,7 +29,7 @@ use super::profile::{self, Mode, Profile, Projection};
 static HTTP: std::sync::LazyLock<crate::pool::Pool> =
     std::sync::LazyLock::new(|| crate::pool::Pool::new("nexus-share", 4, false));
 
-pub(crate) type Opened = Option<(Entry, io::Result<Projection>)>;
+pub(crate) type Opened = Option<(Entry, io::Result<Projection>, Option<(String, bool)>)>;
 
 /// Snapshot of the released files, kept before any opted-in handover can
 /// replace their login fields. Only the account owning the carried folder can
@@ -134,6 +134,39 @@ impl Entry {
         self.path.with_extension("local.json")
     }
 
+    fn refusal_path(&self) -> PathBuf {
+        self.path.with_extension("refused.json")
+    }
+
+    fn read_refusal(&self) -> Option<SeedRefusal> {
+        serde_json::from_slice(&std::fs::read(self.refusal_path()).ok()?).ok()
+    }
+
+    fn commit_cutover(&self, now: i64) -> io::Result<Cutover> {
+        let mut profile = Profile::read(&self.draft())?;
+        if profile.stream.scope() != self.scope {
+            profile.carry(self.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
+        }
+        let planning = if profile.enabled {
+            profile.plan(now)
+        } else {
+            // Check admission while the released path can still be reopened.
+            // The optional, disabled profile keeps no seed or write numbers.
+            let mut trial = profile.clone();
+            trial.enabled = true;
+            trial.plan(now)
+        };
+        if let Err(reason) = planning {
+            let words = reason.words().to_owned();
+            let refusal = SeedRefusal { source: profile.source_revision, words: words.clone() };
+            let _ = config::write_surely(&self.refusal_path(), &serde_json::to_vec(&refusal)?);
+            return Ok(Cutover::Refused(words));
+        }
+        profile.keep(&self.path)?;
+        let _ = std::fs::remove_file(self.refusal_path());
+        Ok(Cutover::Kept(profile.projection()))
+    }
+
     fn local_path(&self) -> PathBuf {
         if self.kept || !matches!(std::fs::symlink_metadata(&self.path), Err(error) if error.kind() == io::ErrorKind::NotFound) {
             self.path.clone()
@@ -162,6 +195,7 @@ pub(crate) struct Sharing {
     released_theme: RefCell<Option<String>>,
     carrying: Cell<bool>,
     source_healthy: RefCell<Arc<AtomicBool>>,
+    seed_refusal: RefCell<Option<String>>,
     player: player::PlayerSharing,
     recent: recent::Recent,
 }
@@ -174,7 +208,19 @@ enum Phase {
     Local,
     Cutting,
     Kept,
+    Refused,
     Blocked,
+}
+
+enum Cutover {
+    Kept(Projection),
+    Refused(String),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SeedRefusal {
+    source: Option<u64>,
+    words: String,
 }
 
 impl Controller {
@@ -216,10 +262,15 @@ impl Controller {
         let old_added = self.paths.added.clone();
         let next_folder = folder.clone();
         self.saver.transaction(move || {
+            let refusal = if entry.kept { None } else { entry.read_refusal() };
+            let mut same_refusal = false;
             let opened = if entry.kept {
                 Profile::read(&entry.path)
             } else {
                 entry.adopted(&next_folder, &released, &old_added, false)
+                    .inspect(|profile| {
+                        same_refusal = refusal.as_ref().is_some_and(|refusal| refusal.source == profile.source_revision);
+                    })
             }.and_then(|profile| {
                 let held = profile.stream.scope();
                 if (held.backend, held.account, held.device) != (entry.scope.backend, entry.scope.account, entry.scope.device)
@@ -229,6 +280,7 @@ impl Controller {
                 }
                 Ok(profile.projection())
             });
+            let refusal = refusal.map(|refusal| (refusal.words, same_refusal));
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
                     return;
@@ -236,7 +288,7 @@ impl Controller {
                 // signed_in_with may leave the previous player and clears its
                 // schedules. Publish the new projection in enter, before it draws.
                 if crate::nexus::music_hand_is_current(handed) {
-                    ctl.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, Some((entry, opened)));
+                    ctl.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, Some((entry, opened, refusal)));
                 }
             });
         });
@@ -258,6 +310,8 @@ impl Controller {
         self.end_shared_queue();
         self.sharing.recent.clear();
         self.sharing.wanted_off.set(false);
+        self.sharing.seed_refusal.borrow_mut().take();
+        self.ui.global::<crate::ui::Settings>().set_nexus_refusal(false);
         self.sharing.carrying.set(false);
         if let Some(theme) = self.sharing.released_theme.borrow_mut().take() {
             self.settings.borrow_mut().theme = theme;
@@ -271,17 +325,23 @@ impl Controller {
     }
 
     pub(crate) fn install_shared_profile(&self, profile: Opened) {
-        let Some((mut entry, opened)) = profile else {
+        let Some((mut entry, opened, refusal)) = profile else {
             if self.added.borrow().is_detached() {
                 *self.added.borrow_mut() = crate::added::Added::load(self.paths.added.clone());
             }
             return;
         };
+        let (refusal, same_refusal) = refusal.map_or((None, false), |(words, same)| (Some(words), same));
+        *self.sharing.seed_refusal.borrow_mut() = refusal;
+        if self.sharing.seed_refusal.borrow().is_some() {
+            self.sync_says("");
+        }
         if self.sharing.released_theme.borrow().is_none() {
             *self.sharing.released_theme.borrow_mut() = Some(self.settings.borrow().theme.clone());
         }
         self.sharing.phase.set(match &opened {
             Ok(_) if entry.kept => Phase::Kept,
+            Ok(_) if same_refusal => Phase::Refused,
             Ok(_) => Phase::Local,
             Err(_) => Phase::Blocked,
         });
@@ -317,22 +377,19 @@ impl Controller {
         let cap = current.filter(|now| now.verified).map(|now| crate::nexus::sharing_supported(now.scope()));
         let phase = self.sharing.phase.get();
         let mode = profile::mode(entry.kept, crate::nexus::shared_state_test(), cap);
-        self.ui.global::<crate::ui::Settings>().set_nexus_shared(entry.kept || matches!(mode, Mode::Shared));
+        self.ui.global::<crate::ui::Settings>().set_nexus_shared(entry.kept);
         match phase {
             Phase::Blocked => self.sync_says("This account's shared choices couldn't be opened on this PC."),
+            Phase::Refused => {
+                if !self.legacy_sharing.allowed() {
+                    self.reopen_released(&entry, Phase::Refused);
+                }
+            }
             Phase::Opening | Phase::Cutting => {}
             _ => match mode {
                 Mode::Released => {
-                    self.suspend_shared_network();
                     if phase != Phase::Released {
-                        self.sharing.phase.set(Phase::Released);
-                        self.sharing.released_active.set(true);
-                        let draft = entry.draft();
-                        self.saver.transaction(move || { let _ = std::fs::remove_file(draft); });
-                        self.settings.borrow_mut().show();
-                        *self.added.borrow_mut() = crate::added::Added::load(self.paths.added.clone());
-                        self.legacy_sharing.open();
-                        self.start_sync();
+                        self.reopen_released(&entry, Phase::Released);
                     }
                 }
                 Mode::AwaitHello => {
@@ -366,6 +423,28 @@ impl Controller {
                 }
             }
         }
+    }
+
+    fn reopen_released(self: &Rc<Self>, entry: &Entry, phase: Phase) {
+        self.suspend_shared_network();
+        self.sharing.phase.set(phase);
+        self.sharing.released_active.set(true);
+        let draft = entry.draft();
+        self.saver.transaction(move || { let _ = std::fs::remove_file(draft); });
+        let before = super::shown(&self.settings.borrow());
+        self.settings.borrow_mut().show();
+        let after = super::shown(&self.settings.borrow());
+        self.tell(&super::Told { pins: before.0 != after.0, theme: before.1 != after.1, lists: before.2 != after.2, save: false });
+        self.ui.global::<crate::ui::Settings>().set_nexus_shared(false);
+        self.ui.global::<crate::ui::Settings>().set_sync(self.settings.borrow().sync);
+        *self.added.borrow_mut() = crate::added::Added::load(self.paths.added.clone());
+        self.legacy_sharing.open();
+        self.start_sync();
+        self.sync_says("");
+    }
+
+    pub(super) fn shared_seed_refusal(&self) -> Option<String> {
+        self.sharing.seed_refusal.borrow().clone()
     }
 
     fn begin_shared_cutover(self: &Rc<Self>, entry: Entry) {
@@ -419,36 +498,35 @@ impl Controller {
                 });
                 return;
             }
-            let committed = Profile::read(&entry.draft()).and_then(|mut profile| {
-                if !healthy.load(Ordering::Acquire) {
-                    return Err(io::Error::other("The released source couldn't be refreshed."));
-                }
-                if profile.stream.scope() != entry.scope {
-                    profile.carry(entry.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
-                }
-                let planning = profile.plan(chrono::Utc::now().timestamp());
-                let refused = planning.is_err();
-                profile.keep(&entry.path)?;
-                Ok((profile.projection(), refused))
-            });
+            let committed = if healthy.load(Ordering::Acquire) {
+                entry.commit_cutover(chrono::Utc::now().timestamp())
+            } else {
+                Err(io::Error::other("The released source couldn't be refreshed."))
+            };
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
                     return;
                 }
-                let Ok((profile, refused)) = committed else {
-                    ctl.sharing.phase.set(Phase::Blocked);
-                    ctl.sync_says("This account's shared choices couldn't be kept on this PC.");
-                    return;
+                let profile = match committed {
+                    Ok(Cutover::Kept(profile)) => profile,
+                    Ok(Cutover::Refused(words)) => {
+                        *ctl.sharing.seed_refusal.borrow_mut() = Some(words);
+                        ctl.reopen_released(&entry, Phase::Refused);
+                        return;
+                    }
+                    Err(_) => {
+                        ctl.sharing.phase.set(Phase::Blocked);
+                        ctl.sync_says("This account's shared choices couldn't be kept on this PC.");
+                        return;
+                    }
                 };
+                ctl.sharing.seed_refusal.borrow_mut().take();
                 let mut kept = entry;
                 kept.kept = true;
                 *ctl.sharing.entry.borrow_mut() = Some(kept);
                 ctl.sharing.phase.set(Phase::Kept);
                 ctl.draw_shared_profile(profile);
                 ctl.shared_session_changed();
-                if refused {
-                    ctl.sync_says("This PC has choices that exceed what the shared record can keep.");
-                }
             });
         });
     }
@@ -834,6 +912,43 @@ fn record_idle(serial: u64) {
 mod tests {
     use super::*;
     use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
+
+    #[test]
+    fn a_refused_seed_keeps_the_released_schedule_and_the_reason_for_restart() {
+        use nexus_core::nexus::record::{MAX_ITEMS, SeedError};
+        let root = std::env::temp_dir().join(format!("w12-refused-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
+            device: DeviceId::new(1).unwrap(), restore: 0 };
+        let cases = [
+            ((0..=MAX_ITEMS).map(|index| format!("p{index}")).collect(), SeedError::TooMany),
+            (vec![], SeedError::Invalid(nexus_core::nexus::wire::BadMessage::TooLarge)),
+            (vec!["same".into(), "same".into()], SeedError::DuplicateKey),
+        ];
+        for (index, (pins, reason)) in cases.into_iter().enumerate() {
+            let mut settings = config::Settings { server: "https://music.example.org".into(), username: "wren".into(), sync: true, ..Default::default() };
+            settings.choices.agreed.pins = pins;
+            settings.choices.agreed.pins_at = 10;
+            let mut legacy = Legacy::of(&settings);
+            legacy.carried_to = Some(Legacy::who(&scope.backend.to_hex(), scope.account.get()));
+            let folder = legacy.stem();
+            let entry = Entry { scope, life: 0, path: root.join(format!("case{index}")), legacy: Some(legacy), kept: false };
+            let mut draft = entry.adopted(&folder, &settings, &root.join("notes"), true).unwrap();
+            if index == 1 {
+                draft.added.lists.entry("p".into()).or_default().insert("s".into(), nexus_core::notes::Note {
+                    times: vec![1234567890; 150], at: 10,
+                });
+                draft.keep(&entry.draft()).unwrap();
+            }
+            assert!(draft.enabled);
+            assert!(matches!(entry.commit_cutover(20).unwrap(), Cutover::Refused(ref words) if words == reason.words()));
+            assert!(!entry.path.exists());
+            let kept = entry.read_refusal().unwrap();
+            assert_eq!((kept.words.as_str(), kept.source), (reason.words(), draft.source_revision));
+            assert!(Profile::read(&entry.draft()).unwrap().enabled);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_draft_cannot_seed_choices_older_than_the_released_writer() {

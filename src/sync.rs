@@ -645,6 +645,9 @@ impl Controller {
     /// What is said under "Keep my devices in step" when this PC isn't sharing as it should,
     /// and noted in the diagnostics when it changes. Empty when all is well.
     fn sync_says(&self, words: &str) {
+        let refusal = self.shared_seed_refusal();
+        self.ui.global::<crate::ui::Settings>().set_nexus_refusal(refusal.is_some());
+        let words = refusal.as_deref().unwrap_or(words);
         if *self.sync_note.borrow() == words {
             return;
         }

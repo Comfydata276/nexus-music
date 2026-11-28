@@ -2851,7 +2851,7 @@ export component SettingsPage inherits Rectangle {
 
                         SettingRow {
                             title: "Keep my devices in step";
-                            detail: "Your queue, Recently played, pinned playlists, each list's shuffle and sort, the dates songs were added and the theme follow you to Nexus Music on other devices." + (Settings.nexus-shared ? " Kept by your Nexus server. Sharing works with Link my devices off." : " Kept on your server in a playlist named “Nexus Music sync”, which other apps will show; leave it be.") + ((Settings.sync || Settings.nexus-shared) && Settings.sync-note != "" ? " " + Settings.sync-note : "");
+                            detail: "Your queue, Recently played, pinned playlists, each list's shuffle and sort, the dates songs were added and the theme follow you to Nexus Music on other devices." + (Settings.nexus-shared ? " Kept by your Nexus server. Sharing works with Link my devices off." : " Kept on your server in a playlist named “Nexus Music sync”, which other apps will show; leave it be.") + ((Settings.sync || Settings.nexus-shared || Settings.nexus-refusal) && Settings.sync-note != "" ? " " + Settings.sync-note : "");
                             Toggle {
                                 on: Settings.sync;
                                 label: "Keep my devices in step";
