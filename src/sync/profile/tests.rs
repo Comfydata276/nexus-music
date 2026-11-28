@@ -138,3 +138,86 @@ fn the_released_choices_and_date_notes_follow_only_the_r1_owner() {
     assert!(edits.iter().any(|edit| matches!(edit.item(), Item::Theme { name } if name == "Dusk")));
     assert!(edits.iter().any(|edit| matches!(edit.item(), Item::Dates { dates, .. } if dates == &[32, 32])));
 }
+
+fn claim(profile: &mut Profile, shape: u64, generation: u64, now: i64) -> (u64, QueueClaim) {
+    let mut claim = QueueClaim::default();
+    claim.chose(nexus_core::ways::Owed { count: false, claim: true }, now, 7);
+    profile.choose_queue(Choice { shape, generation, claim: claim.pending().unwrap() });
+    (generation, claim)
+}
+
+fn captured(claim: QueueClaim, now: i64, position_ms: u64) -> Capture {
+    let queue = queue::Queue::new(vec!["dawn".to_owned(), "dawn".to_owned()], "dawn".to_owned(),
+        1, position_ms, 0, "Lantern".to_owned()).unwrap();
+    claim.capture(queue, now, false, None).unwrap().unwrap()
+}
+
+#[test]
+fn restart_keeps_a_queue_choice_and_replays_the_same_capture() {
+    let path = temp();
+    let mut live = draft(true);
+    let (generation, claim) = claim(&mut live, 15, 3, 100);
+    let write = live.reserve_queue(generation, captured(claim, 103, 250)).unwrap();
+    live.keep(&path).unwrap();
+
+    let mut restarted = Profile::read(&path).unwrap();
+    assert!(restarted.resume_queue(16).is_none());
+    let (generation, still) = restarted.resume_queue(15).unwrap();
+    assert_eq!(generation, 3);
+    assert_eq!(still.pending(), claim.pending());
+    let retry = restarted.reserve_queue(generation, captured(still, 115, 500)).unwrap();
+    assert_eq!(write, retry);
+    assert!(matches!(restarted.outbox.prepare(&mut restarted.stream), Ok(None)));
+    restarted.outbox.push(Edit::new(110, Item::Theme { name: "Fern".to_owned() }).unwrap());
+    assert!(matches!(restarted.reserve_record(), Err(IssueError::Occupied)));
+    restarted.abandon_queue_capture();
+    let fresh = restarted.reserve_queue(generation, captured(still, 116, 750)).unwrap();
+    assert!(fresh.number > retry.number);
+    assert_eq!(fresh.payload.queue().index(), 1);
+    assert_eq!(fresh.payload.queue().position_ms(), 750);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_losing_save_clears_only_its_own_choice_and_requests_a_read_once() {
+    let mut live = draft(true);
+    let (generation, choice) = claim(&mut live, 15, 3, 100);
+    let write = live.reserve_queue(generation, captured(choice, 103, 250)).unwrap();
+    let answer = queue::SaveAnswer {
+        identity: write.identity().unwrap(),
+        floor: write.number.get(),
+        revision: 8,
+        outcome: queue::Outcome::Other {
+            device: DeviceId::new(9).unwrap(),
+            claimed_at: queue::TimeRange { earliest: 100, latest: 101 },
+            saved_at: 103,
+        },
+    };
+    assert_eq!(live.finish_queue(generation + 1, &answer), None);
+    assert!(live.resume_queue(15).is_some());
+    assert_eq!(live.finish_queue(generation, &answer), Some(AfterSave::ReadQueue));
+    assert_eq!(live.finish_queue(generation, &answer), None);
+    assert!(live.resume_queue(15).is_none());
+
+    let (_, choice) = claim(&mut live, 15, 4, 100);
+    live.reserve_queue(4, captured(choice, 109, 500)).unwrap();
+    assert_eq!(live.finish_queue(4, &answer), None);
+    assert!(live.resume_queue(15).is_some());
+    live.carry(Scope { restore: 2, ..scope() }).unwrap();
+    assert!(live.resume_queue(15).is_none());
+}
+
+#[test]
+fn a_cutover_requires_verified_capability_and_is_permanent_for_that_profile() {
+    assert_eq!(mode(false, false, Some(true)), Mode::Released);
+    assert_eq!(mode(false, true, None), Mode::AwaitHello);
+    assert_eq!(mode(false, true, Some(false)), Mode::Released);
+    assert_eq!(mode(false, true, Some(true)), Mode::Shared);
+
+    for capability in [None, Some(false), Some(true)] {
+        assert_eq!(mode(true, false, capability), Mode::Paused);
+    }
+    assert_eq!(mode(true, true, None), Mode::Paused);
+    assert_eq!(mode(true, true, Some(false)), Mode::Paused);
+    assert_eq!(mode(true, true, Some(true)), Mode::Shared);
+}

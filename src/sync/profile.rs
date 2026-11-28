@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 use nexus_core::nexus::{
     account::DeviceId,
+    queue::{self, AfterSave, Capture, PendingClaim, QueueClaim},
     record::{self, Edit, Outbox, Replica, Version},
     wire,
-    write::{Numbered, Operation, Scope, Stream},
+    write::{IssueError, Numbered, Operation, Scope, Stream},
 };
 use nexus_core::{notes, step};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,25 @@ use serde_json::value::RawValue;
 pub(super) fn path(settings: &Path, scope: Scope) -> PathBuf {
     let person = crate::config::person_folder(&scope.backend.to_hex(), scope.account.get());
     settings.with_file_name(format!("sharing-{person}.json"))
+}
+
+/// Whether the startup may use the released sync and queue schedules. A
+/// checkpoint that cannot be read still blocks a return to released writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Released,
+    AwaitHello,
+    Shared,
+    Paused,
+}
+
+pub(super) fn mode(kept: bool, development: bool, capability: Option<bool>) -> Mode {
+    match (kept, development, capability) {
+        (_, true, Some(true)) => Mode::Shared,
+        (true, _, _) => Mode::Paused,
+        (false, true, None) => Mode::AwaitHello,
+        _ => Mode::Released,
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -49,6 +69,71 @@ pub(super) struct Profile {
     released_tag: Option<String>,
     pub(super) import: Import,
     pub(super) holds: Vec<Held>,
+    queue: QueueState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub(super) struct Choice {
+    pub(super) shape: u64,
+    pub(super) generation: u64,
+    pub(super) claim: PendingClaim,
+}
+
+#[derive(Clone, Serialize)]
+struct Prepared {
+    generation: u64,
+    capture: Capture,
+}
+
+#[derive(Clone, Default, Serialize)]
+struct QueueState {
+    choice: Option<Choice>,
+    prepared: Option<Prepared>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadQueueState {
+    choice: Option<ReadChoice>,
+    prepared: Option<ReadPrepared>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadChoice {
+    shape: u64,
+    generation: u64,
+    claim: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadPrepared {
+    generation: u64,
+    capture: Box<RawValue>,
+}
+
+impl ReadQueueState {
+    fn restore(self, stream: Stream) -> io::Result<QueueState> {
+        let choice = self.choice.map(|kept| {
+            let claim = wire::read(kept.claim.get().as_bytes()).map_err(invalid)?;
+            Ok::<_, io::Error>(Choice { shape: kept.shape, generation: kept.generation, claim })
+        }).transpose()?;
+        let prepared = self.prepared.map(|kept| {
+            let capture = wire::read(kept.capture.get().as_bytes()).map_err(invalid)?;
+            Ok::<_, io::Error>(Prepared { generation: kept.generation, capture })
+        }).transpose()?;
+        let mut checked = stream;
+        match (stream.unresolved().filter(|id| id.operation == Operation::Queue), &prepared) {
+            (Some(id), Some(prepared))
+                if checked.reserve(prepared.capture.clone()).ok().and_then(|write| write.identity().ok()) == Some(id)
+                    && choice.is_none_or(|choice| choice.generation == prepared.generation
+                        && QueueClaim::resume(choice.claim).stored(&prepared.capture)) => {}
+            (None, None) => {}
+            _ => return Err(invalid("the reservation does not name the saved queue")),
+        }
+        Ok(QueueState { choice, prepared })
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -73,6 +158,7 @@ impl Clone for Profile {
             released_tag: self.released_tag.clone(),
             import: self.import.clone(),
             holds: self.holds.clone(),
+            queue: self.queue.clone(),
         }
     }
 }
@@ -91,6 +177,7 @@ struct Saved<'a> {
     import: &'a Import,
     complete: bool,
     holds: &'a [Held],
+    queue: &'a QueueState,
 }
 
 #[derive(Deserialize)]
@@ -108,6 +195,8 @@ struct Read {
     import: Import,
     complete: bool,
     holds: Vec<DiskHeld>,
+    #[serde(default)]
+    queue: ReadQueueState,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +231,7 @@ impl Profile {
             released_tag: None,
             import: Import::default(),
             holds: Vec::new(),
+            queue: QueueState::default(),
         }
     }
 
@@ -209,8 +299,9 @@ impl Profile {
             let edit = wire::read(held.edit.get().as_bytes()).map_err(invalid)?;
             Ok(Held { edit, reason: held.reason })
         }).collect::<io::Result<Vec<_>>>()?;
+        let queue = disk.queue.restore(stream)?;
         Ok(Self { stream, outbox, replica, choices: disk.choices, added: disk.added,
-            enabled: disk.enabled, released_tag: disk.released_tag, import: disk.import, holds })
+            enabled: disk.enabled, released_tag: disk.released_tag, import: disk.import, holds, queue })
     }
 
     pub(super) fn keep(&self, path: &Path) -> io::Result<()> {
@@ -227,6 +318,7 @@ impl Profile {
             import: &self.import,
             complete: self.import.complete(),
             holds: &self.holds,
+            queue: &self.queue,
         };
         crate::config::write_surely(path, &serde_json::to_vec(&data)?)
     }
@@ -237,6 +329,7 @@ impl Profile {
             self.outbox.carry(scope)?;
             self.replica.reset(scope);
             self.stream = Stream::new(scope);
+            self.queue = QueueState::default();
         }
         Ok(())
     }
@@ -265,7 +358,7 @@ impl Profile {
         Ok(true)
     }
 
-    pub(super) fn reserve_record(&mut self) -> Result<Option<Numbered<Edit>>, nexus_core::nexus::write::IssueError> {
+    pub(super) fn reserve_record(&mut self) -> Result<Option<Numbered<Edit>>, IssueError> {
         self.outbox.prepare(&mut self.stream)
     }
 
@@ -285,6 +378,61 @@ impl Profile {
             self.holds.push(Held { edit: edit.clone(), reason });
         }
         Ok(result)
+    }
+
+    /// Pair the restart marker with the local queue file's shape. The caller
+    /// durably keeps this turn before a save can use the claim.
+    pub(super) fn choose_queue(&mut self, choice: Choice) {
+        if self.queue.choice != Some(choice) {
+            self.abandon_queue_capture();
+            self.queue.choice = Some(choice);
+        }
+    }
+
+    pub(super) fn resume_queue(&self, shape: u64) -> Option<(u64, QueueClaim)> {
+        let choice = self.queue.choice.filter(|choice| choice.shape == shape)?;
+        Some((choice.generation, QueueClaim::resume(choice.claim)))
+    }
+
+    pub(super) fn clear_queue_choice(&mut self) {
+        self.abandon_queue_capture();
+        self.queue.choice = None;
+    }
+
+    pub(super) fn abandon_queue_capture(&mut self) {
+        if let Some(id) = self.stream.unresolved().filter(|id| id.operation == Operation::Queue) {
+            self.stream.retire(id);
+        }
+        self.queue.prepared = None;
+    }
+
+    /// A retry uses the immutable capture and number already kept. After a
+    /// deliberate abandon, a fresh capture takes the next number.
+    pub(super) fn reserve_queue(&mut self, generation: u64, capture: Capture) -> Result<Numbered<Capture>, IssueError> {
+        if self.queue.choice.is_some_and(|choice| choice.generation != generation)
+            || self.queue.prepared.as_ref().is_some_and(|held| held.generation != generation)
+        {
+            return Err(IssueError::Occupied);
+        }
+        let capture = self.queue.prepared.as_ref().map_or(capture, |held| held.capture.clone());
+        if self.queue.choice.is_some_and(|choice| !QueueClaim::resume(choice.claim).stored(&capture)) {
+            return Err(IssueError::Occupied);
+        }
+        let write = self.stream.reserve(capture)?;
+        self.queue.prepared = Some(Prepared { generation, capture: write.payload.clone() });
+        Ok(write)
+    }
+
+    pub(super) fn finish_queue(&mut self, generation: u64, answer: &queue::SaveAnswer) -> Option<AfterSave> {
+        let prepared = self.queue.prepared.as_ref().filter(|held| held.generation == generation)?;
+        let after = answer.finish_reservation(&mut self.stream)?;
+        if after != AfterSave::Refused && self.queue.choice.is_some_and(|choice| {
+            choice.generation == generation && QueueClaim::resume(choice.claim).stored(&prepared.capture)
+        }) {
+            self.queue.choice = None;
+        }
+        self.queue.prepared = None;
+        Some(after)
     }
 }
 
