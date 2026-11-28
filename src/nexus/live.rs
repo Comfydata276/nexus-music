@@ -1,7 +1,7 @@
 //! One worker per core-issued opening. It owns the only WebSocket and has no retry loop.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -290,14 +290,20 @@ fn resolve(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, as with ordinary asks.
     }
     let mut child = command.spawn()?;
-    let status = loop {
-        if let Err(error) = within(cancel, deadline) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
+    let status = finish_lookup(&mut child, cancel, deadline)?;
+    if !status.success() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let mut text = String::new();
+    child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?.take(1024).read_to_string(&mut text)?;
+    Ok(text.lines().take(MAX_ADDRESSES).filter_map(|line| line.parse().ok()).collect())
+}
+
+fn finish_lookup(child: &mut Child, cancel: &Cancel, deadline: u64) -> io::Result<ExitStatus> {
+    loop {
+        let result = within(cancel, deadline).and_then(|()| child.try_wait());
+        match result {
+            Ok(Some(status)) => return Ok(status),
             Ok(None) => std::thread::sleep(POLL),
             Err(error) => {
                 let _ = child.kill();
@@ -305,13 +311,7 @@ fn resolve(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<
                 return Err(error);
             }
         }
-    };
-    if !status.success() {
-        return Err(io::ErrorKind::NotFound.into());
     }
-    let mut text = String::new();
-    child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?.take(1024).read_to_string(&mut text)?;
-    Ok(text.lines().take(MAX_ADDRESSES).filter_map(|line| line.parse().ok()).collect())
 }
 
 fn connect(address: SocketAddr, wait: &Wait<'_>, deadline: u64) -> io::Result<TcpStream> {
@@ -367,18 +367,30 @@ fn open(
 fn transport<'a>(host: &str, port: u16, wait: &'a Wait<'a>, deadline: u64) -> io::Result<Transport<'a>> {
     let cancel = wait.cancel;
     within(cancel, deadline)?;
-    // The Wine lab terminates HTTPS for ordinary calls separately. The only plaintext
-    // endpoint is a loopback test peer, selected in a development build.
-    let plain = test_var("NEXUS_TEST_LIVE_LOOPBACK_PORT").and_then(|port| port.parse::<u16>().ok())
-        .filter(|_| host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()));
-    let addresses = resolve(host, plain.unwrap_or(port), cancel, deadline)?;
+    let mut addresses = resolve(host, port, cancel, deadline)?;
+    // Test override stays loopback-only even when the verified HTTPS origin is a name.
+    let plain = loopback_port(
+        &mut addresses,
+        test_var("NEXUS_TEST_LIVE_LOOPBACK_PORT").and_then(|port| port.parse::<u16>().ok()),
+    );
     let tcp = connect_any(addresses, wait, deadline)?;
     let tcp = SocketIo { tcp, wait, deadline: Some(deadline), interest: Interest::Read };
-    if plain.is_some() {
+    if plain {
         return Ok(Transport::Plain(tcp));
     }
     let tls = native_tls::TlsConnector::new().map_err(|_| io::ErrorKind::ConnectionAborted)?;
     tls.connect(host, tcp).map(Transport::Tls).map_err(|_| io::ErrorKind::ConnectionAborted.into())
+}
+
+fn loopback_port(addresses: &mut [SocketAddr], port: Option<u16>) -> bool {
+    let Some(port) = port else { return false };
+    if addresses.is_empty() || addresses.iter().any(|address| !address.ip().is_loopback()) {
+        return false;
+    }
+    for address in addresses {
+        address.set_port(port);
+    }
+    true
 }
 
 /// A TLS handshake or an in-progress write may wait for the exact I/O it needs.
@@ -629,6 +641,30 @@ mod tests {
         let first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (second, _) = listener.accept().unwrap();
         (first, second)
+    }
+
+    #[test]
+    fn the_plain_test_port_only_replaces_loopback_candidates() {
+        let first = SocketAddr::from(([127, 0, 0, 1], 443));
+        let remote = SocketAddr::from(([192, 0, 2, 1], 443));
+        let mut mixed = [first, remote];
+        assert!(!loopback_port(&mut mixed, Some(4782)));
+        assert_eq!(mixed, [first, remote]);
+        let mut local = [first, SocketAddr::from(([127, 0, 0, 2], 443))];
+        assert!(loopback_port(&mut local, Some(4782)));
+        assert!(local.iter().all(|address| address.ip().is_loopback() && address.port() == 4782));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_kills_and_reaps_an_unfinished_lookup() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let cancel = Cancel::default();
+        cancel.stop();
+        let started = Instant::now();
+        assert_eq!(finish_lookup(&mut child, &cancel, now_ms() + 5_000).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert!(!child.try_wait().unwrap().unwrap().success());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
