@@ -14,6 +14,7 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, Barrier};
 
 const FROM: u64 = T0 + 5 * MINUTE;
+const DAY_MS: u64 = 24 * 60 * MINUTE;
 
 fn request_head(restore: u64) -> RequestHead {
     RequestHead { speaks: SPEAKS, restore }
@@ -227,7 +228,8 @@ fn sharing_record_pages_survive_interleaving_and_purge_forces_full_snapshot() {
     let mut keeper = opened(&root, FROM);
     let owner = scope(&keeper, ALICE, ids.a1);
     let rows = record::PAGE_ROWS as u64;
-    let expired = FROM + nexus_core::notes::KEEP_REMOVED as u64 * 1000;
+    let expires = FROM + nexus_core::notes::KEEP_REMOVED as u64 * 1000;
+    let expired = expires + DAY_MS;
     edit(&mut keeper, 1, FROM, &pin(owner, 1, FROM, "removed", None)).unwrap();
     for i in 0..rows {
         edit(&mut keeper, 1, FROM, &pin(owner, i + 2, FROM, &format!("pin-{i}"), Some(i as u32))).unwrap();
@@ -242,6 +244,7 @@ fn sharing_record_pages_survive_interleaving_and_purge_forces_full_snapshot() {
     assert!(!page.more);
     assert_eq!(page.window.through, last);
     assert_eq!(page.rows.last().unwrap().revision.get(), last);
+    assert!(from_device(&mut keeper, 1, expires - 1000).purge_record().unwrap().is_none());
     let mut before = from_device(&mut keeper, 1, expired - 1000);
     assert!(before.purge_record().unwrap().is_none());
     let mut due = from_device(&mut keeper, 1, expired);
@@ -256,6 +259,30 @@ fn sharing_record_pages_survive_interleaving_and_purge_forces_full_snapshot() {
     let refused = due.write_record(&stale).unwrap();
     assert_eq!(refused.answer.outcome, record::Outcome::Refused(record::Refused::BeforeHorizon));
     assert!(refused.notice.is_none());
+    keeper.close();
+}
+
+#[test]
+fn sharing_purges_one_daily_tombstone_cohort_per_account() {
+    let root = Root::new("sharing-daily-purge");
+    let ids = world(&root);
+    let mut keeper = opened(&root, FROM);
+    let owner = scope(&keeper, ALICE, ids.a1);
+    let hour = 60 * MINUTE;
+    for (number, delay, key) in [(1, 0, "first"), (2, 6 * hour, "same day"), (3, DAY_MS + hour, "next day")] {
+        edit(&mut keeper, 1, FROM + delay, &pin(owner, number, FROM + delay, key, None)).unwrap();
+    }
+    let due = FROM + nexus_core::notes::KEEP_REMOVED as u64 * 1000 + DAY_MS;
+    keeper.idle(due - 1000).unwrap();
+    assert_eq!(revisions(&keeper, owner.account).unwrap().0, 3);
+    keeper.idle(due).unwrap();
+    assert_eq!(revisions(&keeper, owner.account).unwrap().0, 4);
+    assert_eq!(row_count(&keeper, "record_items"), 1);
+    keeper.idle(due + hour).unwrap();
+    assert_eq!(revisions(&keeper, owner.account).unwrap().0, 4);
+    keeper.idle(due + DAY_MS + hour).unwrap();
+    assert_eq!(revisions(&keeper, owner.account).unwrap().0, 5);
+    assert_eq!(row_count(&keeper, "record_items"), 0);
     keeper.close();
 }
 

@@ -16,6 +16,8 @@ use serde_json::value::RawValue;
 use super::{Written, invalid, receipts, sql, unsigned};
 use crate::store::keeper::EXPIRED_PER_IDLE;
 
+const PURGE_INTERVAL: i64 = 24 * 60 * 60;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeptVersion {
@@ -151,29 +153,39 @@ pub fn page(tx: &Transaction<'_>, account: AccountId, cursor: Cursor) -> Result<
 pub fn purge(tx: &Transaction<'_>, account: AccountId, now: i64) -> Result<Option<u64>> {
     let id = sql(account.get())?;
     let cutoff = now - KEEP_REMOVED;
-    let mut pick = tx.prepare(
-        "SELECT revision, changed_at FROM record_items
-         WHERE account = ?1 AND tombstone_at <= ?2 ORDER BY tombstone_at, revision LIMIT ?3",
+    let due: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM record_items WHERE account = ?1 AND tombstone_at <= ?2)",
+        params![id, cutoff - PURGE_INTERVAL], |row| row.get(0),
     )?;
-    let batch = pick.query_map(params![id, cutoff, EXPIRED_PER_IDLE], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
-        .collect::<Result<Vec<_>>>()?;
-    let Some(max_changed_at) = batch.iter().map(|&(_, changed_at)| changed_at).max() else { return Ok(None) };
+    if !due {
+        return Ok(None);
+    }
+
+    let max_changed_at: i64 = tx.query_row(
+        "SELECT max(changed_at) FROM record_items WHERE account = ?1 AND tombstone_at <= ?2",
+        params![id, cutoff], |row| row.get(0),
+    )?;
+    let mut delete = tx.prepare(
+        "DELETE FROM record_items WHERE account = ?1 AND revision IN (
+            SELECT revision FROM record_items WHERE account = ?1 AND tombstone_at <= ?2
+            ORDER BY tombstone_at, revision LIMIT ?3
+        )",
+    )?;
+    // One horizon for the day's cohort, even when it takes several SQL batches.
+    // The account's item cap bounds the total work in this transaction.
+    while delete.execute(params![id, cutoff, EXPIRED_PER_IDLE])? == EXPIRED_PER_IDLE as usize {}
     let revision = tx.query_row(
         "UPDATE record_state SET revision = revision + 1, purged_revision = revision + 1,
              purged_changed_at = max(purged_changed_at, ?2) WHERE account = ?1 RETURNING revision",
         params![id, max_changed_at], |row| unsigned(row, 0),
     )?;
-    let mut delete = tx.prepare("DELETE FROM record_items WHERE account = ?1 AND revision = ?2")?;
-    for (removed, _) in batch {
-        delete.execute(params![id, removed])?;
-    }
     Ok(Some(revision))
 }
 
 pub fn expire(tx: &Transaction<'_>, now: i64) -> Result<bool> {
     let account = tx.query_row(
         "SELECT account FROM record_items WHERE tombstone_at <= ?1 ORDER BY tombstone_at, account LIMIT 1",
-        [now - KEEP_REMOVED], |row| unsigned(row, 0),
+        [now - KEEP_REMOVED - PURGE_INTERVAL], |row| unsigned(row, 0),
     ).optional()?;
     let Some(account) = account else { return Ok(false) };
     let id = AccountId::new(account).ok_or(rusqlite::Error::InvalidQuery)?;
