@@ -2,15 +2,19 @@
 //! handover still uses its original entry points.
 
 use super::{
-    Authority, Capture, ClockReading, MAX_CONTEXT_CHARS, Queue, Sound, TimeRange, View,
+    Authority, Capture, ClockReading, MAX_CONTEXT_CHARS, Queue, Sound, TimeRange, View, exact, signed,
+    wire::{self, BadMessage, Value},
 };
 use crate::{
     handover::{OFFER_FOR, resume_position, saved_eligible, saved_span},
     link::text,
     model::Song,
-    nexus::{account::DeviceId, line::PlaceId, wire::BadMessage},
+    nexus::{account::DeviceId, line::PlaceId},
     ways::Owed,
 };
+
+use serde::Serialize;
+use serde_json::value::RawValue;
 
 /// At most fifty before the exact current occurrence and 450 from it. Count
 /// only surviving manual entries and keep their order when station slots drop.
@@ -37,26 +41,77 @@ pub fn saved_window(
     ).map(Some)
 }
 
-/// Runtime claim for a currently owned player queue. Start empty on process
-/// startup, account change, passive replacement and handing on. The local
-/// queue can still be owned and protected from automatic take-up.
+/// The unsaved choice kept beside the local queue in its account scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PendingClaim {
+    claimed_at: i64,
+    observed_revision: u64,
+}
+
+impl Value for PendingClaim {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let f = exact(raw, 2)?;
+        let claimed_at = signed(&f, "claimed_at")?;
+        if claimed_at <= 0 {
+            return Err(BadMessage::Form);
+        }
+        Ok(Self { claimed_at, observed_revision: f.get("observed_revision")? })
+    }
+}
+
+impl wire::Message for PendingClaim {
+    const MAX_BYTES: usize = 128;
+}
+
+/// Runtime claim for a currently owned player queue. Resume an unsaved choice
+/// when its queue is restored in the same scope. A passive restore without a
+/// pending choice starts empty, as do account changes and handing on.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct QueueClaim(Option<Choice>);
 
 #[derive(Clone, Copy, Debug)]
 struct Choice {
-    claimed_at: i64,
-    observed_revision: u64,
+    stamp: PendingClaim,
+    pending: bool,
+    may_report_sound: bool,
 }
 
 impl QueueClaim {
+    /// A restored choice may be saved with its original stamp and revision.
+    /// Sound comes from a new player choice in this run.
+    pub fn resume(pending: PendingClaim) -> Self {
+        Self(Some(Choice { stamp: pending, pending: true, may_report_sound: false }))
+    }
+
+    pub fn pending(&self) -> Option<PendingClaim> {
+        self.0.filter(|choice| choice.pending).map(|choice| choice.stamp)
+    }
+
     /// Feed the result of the one Ways statement for this choice. Automatic
     /// playback progress can update a capture under an existing claim. Use the
     /// authority revision seen at the press, or the offered revision for Continue.
     pub fn chose(&mut self, owed: Owed, at: i64, observed_revision: u64) {
         if owed.claim {
-            self.0 = (at > 0).then_some(Choice { claimed_at: at, observed_revision });
+            self.0 = (at > 0).then_some(Choice {
+                stamp: PendingClaim { claimed_at: at, observed_revision },
+                pending: true,
+                may_report_sound: true,
+            });
         }
+    }
+
+    /// Clear the persisted obligation after a checked successful save of this
+    /// choice, whichever device won. The app also fences the player choice
+    /// generation, including distinct presses in the same second.
+    pub fn stored(&mut self, capture: &Capture) -> bool {
+        let Some(choice) = self.0.as_mut() else { return false };
+        if !choice.pending || choice.stamp.claimed_at != capture.claimed_at()
+            || choice.stamp.observed_revision != capture.observed_revision()
+        {
+            return false;
+        }
+        choice.pending = false;
+        true
     }
 
     pub fn clear(&mut self) {
@@ -69,13 +124,14 @@ impl QueueClaim {
         self, queue: Queue, captured_at: i64, sounding: bool, place: Option<PlaceId>,
     ) -> Result<Option<Capture>, BadMessage> {
         self.0.map(|choice| {
-            Capture::new(queue, choice.observed_revision, choice.claimed_at, captured_at, sounding, place)
+            let (sounding, place) = if choice.may_report_sound { (sounding, place) } else { (false, None) };
+            Capture::new(queue, choice.stamp.observed_revision, choice.stamp.claimed_at, captured_at, sounding, place)
         }).transpose()
     }
 }
 
 /// A saved local queue can be protected across restart independently of whether
-/// anything this run has entitled it to save.
+/// it has an unsaved choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ownership {
     Empty,

@@ -663,3 +663,34 @@ fn http_only_sound_protects_the_playing_pc_and_duplicates_do_not_refresh_it() {
     let new_quiet = world.submit(&save_for(B, 2, 0, 105, 250, false), 250, sample);
     assert_eq!(winning(&new_quiet).device, scope(B).device);
 }
+
+#[test]
+fn car_choice_that_never_reached_the_server_is_saved_after_restart() {
+    let mut world = World { revision: 3, ..World::default() };
+    let sample = clock(0, 0, 0);
+    world.submit(&save_for(A, 1, 3, 80, 80, false), 80, sample);
+    let mut phone = QueueClaim::default();
+    let mut ways = Ways::default();
+    phone.chose(ways.touch(Who::Here, What::Playing), START + 100, world.revision);
+    let album = queue("birch", 420);
+    let choice = phone.capture(album.clone(), START + 100, false, None).unwrap().unwrap();
+    let kept = wire::encode(&phone.pending().unwrap()).unwrap();
+    assert_eq!(kept.bytes(), include_bytes!("../../../tests/fixtures/queue/pending-claim.json"));
+
+    // The local file restores the unsaved choice beside the album after a kill.
+    let pending = wire::read::<PendingClaim>(kept.bytes()).unwrap();
+    let mut restarted = QueueClaim::resume(pending);
+    restarted.chose(ways.touch(Who::Nobody, What::Playing), START + 400, world.revision);
+    let restored = restarted.capture(album.clone(), START + 400, true, Some(place(B))).unwrap().unwrap();
+    assert_eq!(restored.claimed_at(), choice.claimed_at());
+    assert_eq!(restored.observed_revision(), choice.observed_revision());
+    assert_eq!((restored.sounding(), restored.place()), (false, None));
+    let answer = world.submit(&request(B, 1, restored.clone()), 400, sample);
+    assert_eq!(winning(&answer).device, scope(B).device);
+    assert!(restarted.stored(&restored));
+    assert_eq!(restarted.pending(), None);
+
+    let passive = QueueClaim::default();
+    assert_eq!(passive.capture(album, START + 500, true, None), Ok(None));
+    assert!(wire::read::<PendingClaim>(br#"{"claimed_at":0,"observed_revision":4}"#).is_err());
+}
