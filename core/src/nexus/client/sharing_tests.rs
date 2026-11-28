@@ -107,7 +107,9 @@ fn each_sharing_reply_is_bound_to_backend_account_restore_and_life() {
             let out = rig.reply(ask, (200, serde_json::to_vec(&reply).unwrap()));
             assert_ne!(app_result(&out, 1), Some(AppResult::Checked), "{} {field}", sample.endpoint.path());
             assert!(kept_saved(&out).is_empty());
-            assert_eq!(rig.client.app_session().unwrap().scope, scope);
+            let session = rig.client.app_session().unwrap();
+            assert_eq!(session.scope, scope);
+            assert_eq!(session.verified, field != "backend");
         }
         let (mut rig, scope) = capable();
         let ask = sample.ask(&mut rig, scope, 1);
@@ -118,6 +120,8 @@ fn each_sharing_reply_is_bound_to_backend_account_restore_and_life() {
         let journal = index_of(&out, |item| matches!(item, Do::Journal(JournalDo::LifeMoved { life, .. }) if *life == scope.life + 1));
         assert!(journal < index_of(&out, |item| matches!(item, Do::AppResult { result: AppResult::Stopped, .. })));
         assert!(!rig.client.waits_for(queued));
+        let late = rig.reply(queued, (200, sample.reply.as_bytes().to_vec()));
+        assert!(app_result(&late, 2).is_none());
         assert_eq!(app_result(&sample.post(&mut rig, scope, 3), 3), Some(AppResult::Stopped));
     }
 }
@@ -186,6 +190,9 @@ fn sharing_asks_lose_send_and_reply_authority_on_offline_sign_out_cancel_and_rep
                 _ => unreachable!(),
             }
             assert!(!rig.client.waits_for(ask), "{} {fence}", sample.endpoint.path());
+            let late = rig.reply(ask, (200, sample.reply.as_bytes().to_vec()));
+            assert!(app_result(&late, 1).is_none());
+            assert!(kept_saved(&late).is_empty());
             let out = rig.reply(ask, session_ended());
             assert!(app_result(&out, 1).is_none());
             assert!(forgets(&out).is_empty());
@@ -252,6 +259,8 @@ fn sharing_fixture_pairs_round_trip_through_the_phone_json_entry() {
     let (mut rig, scope) = capable();
     let fixtures: Value = serde_json::from_str(include_str!("../../../tests/fixtures/line/sharing-posts.json")).unwrap();
     assert_eq!(fixtures["scope"], json!(scope));
+    assert_eq!(fixtures["device"], 3);
+    assert_eq!(fixtures["calls"].as_array().unwrap().len(), SAMPLES.len());
     let call = |client: &mut Client, input: Value| -> Value {
         serde_json::from_slice(&client.call_json(&serde_json::to_vec(&input).unwrap())).unwrap()
     };
@@ -272,5 +281,34 @@ fn sharing_fixture_pairs_round_trip_through_the_phone_json_entry() {
             "answered": {"ask": ask["id"], "status": 200, "body": sample.reply}
         }}}));
         assert!(out["do"].as_array().unwrap().contains(&json!({"app_result":{"request":7,"result":"checked"}})));
+    }
+}
+
+#[test]
+fn stale_sharing_refusals_cannot_displace_a_current_session() {
+    for sample in SAMPLES {
+        let (mut rig, scope) = capable();
+        let ask = sample.ask(&mut rig, scope, 1);
+        let queued = sample.ask(&mut rig, scope, 2);
+        let out = rig.reply(ask, refused_stamped(
+            Refusal::NotAllowed(NotAllowed::Incompatible { speaks: Speaks::new(2, 2).unwrap() }),
+            receipt_full(scope.backend, scope.account, scope.restore - 1, scope.life, 1),
+        ));
+        assert_eq!(app_result(&out, 1), Some(AppResult::Stopped));
+        assert!(rig.client.waits_for(queued));
+        assert!(rig.client.app_session().unwrap().verified);
+    }
+}
+
+#[test]
+fn sharing_reads_keep_the_small_typed_refusal_limit() {
+    let (mut rig, scope) = capable();
+    for sample in SAMPLES.into_iter().filter(|sample| matches!(sample.endpoint, SharingPost::Read(_))) {
+        let ask = sample.ask(&mut rig, scope, 1);
+        let (status, mut oversized) = session_ended();
+        oversized.resize(account::SMALL_REPLY_MAX_BYTES + 1, b' ');
+        let out = rig.reply(ask, (status, oversized));
+        assert_eq!(app_result(&out, 1), Some(AppResult::Invalid));
+        assert!(rig.client.app_session().unwrap().verified);
     }
 }
