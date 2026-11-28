@@ -245,6 +245,7 @@ pub const MIGRATIONS: &[Migration] = &[
         form: 4,
         sql: "ALTER TABLE meta ADD COLUMN lidarr_checked_seal BLOB CHECK (length(lidarr_checked_seal) = 32);",
     },
+    Migration { form: 5, sql: FORM_5 },
 ];
 
 /// Form 2 (S13, for the audit's B-M1): the asked history keeps what it shows of each release
@@ -257,6 +258,75 @@ ALTER TABLE requests_owners ADD COLUMN placed INTEGER NOT NULL DEFAULT 0 CHECK (
 CREATE TRIGGER requests_owners_placed_stays BEFORE UPDATE OF placed ON requests_owners
 WHEN OLD.placed = 1 AND NEW.placed = 0 BEGIN
     SELECT RAISE(ABORT, 'a placement once recorded is never cleared');
+END;
+";
+
+/// Form 5 (S15): one numbered stream for record edits and queue saves. Numbers are
+/// unsigned eight-byte big-endian blobs. A restore retires the old streams; ending a
+/// session alone does not. The backend id is implicit in the file's own meta row.
+const FORM_5: &str = "
+CREATE TABLE sharing_floors (
+    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    device INTEGER NOT NULL CHECK (device > 0),
+    restore INTEGER NOT NULL CHECK (restore >= 0),
+    floor BLOB NOT NULL CHECK (length(floor) = 8),
+    PRIMARY KEY (account, device, restore)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE sharing_receipts (
+    account INTEGER NOT NULL,
+    device INTEGER NOT NULL,
+    restore INTEGER NOT NULL,
+    number BLOB NOT NULL CHECK (length(number) = 8),
+    operation INTEGER NOT NULL CHECK (operation IN (0, 1)),
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    committed_at INTEGER NOT NULL CHECK (committed_at >= 0),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    outcome BLOB NOT NULL CHECK (length(outcome) BETWEEN 1 AND 262144),
+    PRIMARY KEY (account, device, restore, number),
+    FOREIGN KEY (account, device, restore) REFERENCES sharing_floors ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX sharing_receipts_by_age ON sharing_receipts (committed_at);
+CREATE TRIGGER sharing_retire_streams AFTER UPDATE OF restore ON meta
+WHEN NEW.restore > OLD.restore BEGIN
+    DELETE FROM sharing_floors WHERE restore < NEW.restore;
+END;
+CREATE TABLE record_state (
+    account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    purged_revision INTEGER NOT NULL DEFAULT 0 CHECK (purged_revision BETWEEN 0 AND revision),
+    purged_changed_at INTEGER NOT NULL DEFAULT 0 CHECK (purged_changed_at >= 0)
+) STRICT;
+CREATE TABLE record_items (
+    account INTEGER NOT NULL REFERENCES record_state (account) ON DELETE CASCADE,
+    key BLOB NOT NULL CHECK (length(key) BETWEEN 1 AND 1024),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    version BLOB NOT NULL CHECK (length(version) BETWEEN 1 AND 1152),
+    changed_at INTEGER NOT NULL CHECK (changed_at > 0),
+    tombstone_at INTEGER CHECK (tombstone_at > 0),
+    PRIMARY KEY (account, key),
+    UNIQUE (account, revision)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX record_tombstones_by_age ON record_items (tombstone_at, account)
+    WHERE tombstone_at IS NOT NULL;
+CREATE INDEX record_tombstones_by_account ON record_items (account, tombstone_at, revision)
+    WHERE tombstone_at IS NOT NULL;
+CREATE TABLE device_queues (
+    device INTEGER PRIMARY KEY REFERENCES devices (id) ON DELETE CASCADE,
+    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    saved_restore INTEGER NOT NULL CHECK (saved_restore >= 0),
+    sounding_at INTEGER CHECK (sounding_at > 0),
+    saved BLOB NOT NULL CHECK (length(saved) BETWEEN 1 AND 262144)
+) STRICT;
+CREATE INDEX device_queues_by_account ON device_queues (account, saved_restore, sounding_at);
+CREATE TABLE queue_state (
+    account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    device INTEGER REFERENCES device_queues (device) ON DELETE SET NULL
+) STRICT;
+CREATE INDEX queue_state_by_device ON queue_state (device);
+CREATE TRIGGER queue_authority_removed AFTER UPDATE OF device ON queue_state
+WHEN OLD.device IS NOT NULL AND NEW.device IS NULL BEGIN
+    UPDATE queue_state SET revision = revision + 1 WHERE account = NEW.account;
 END;
 ";
 
