@@ -45,14 +45,14 @@ use std::time::{Duration, Instant};
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Name, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalDo, Keep, Kept, LineEffect,
-    LineEvent, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
+    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
 };
 use nexus_core::nexus::proto::{self, Version};
 use nexus_core::origin::{Address, HandoverSource};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use zeroize::Zeroizing;
 
-use super::{call, live, note, test_var, vault};
+use super::{call, live, note, vault};
 use crate::config::{self, SignedIn};
 use crate::ui;
 
@@ -153,10 +153,44 @@ pub(super) fn line_event(event: LineEvent) {
     }
 }
 
+pub(super) fn line_upgraded(line: LineId, clock: Option<super::clock::Observation>) {
+    let mut machine = machine();
+    if machine.started && line_io_allowed() && machine.line.as_mut().is_some_and(|driver| driver.upgraded(line, clock)) {
+        line_step(&mut machine, LineEvent::Upgraded { line }, live::now_ms());
+    }
+}
+
+#[allow(dead_code)] // The shared queue can use the checked live sample as well as HTTP.
+pub(super) fn line_clock_sample(scope: core::AppScope) -> Option<super::clock::Observation> {
+    let machine = machine();
+    let driver = machine.line.as_ref()?;
+    let (line, observation) = driver.clock_sample(scope)?;
+    machine.client.line_is_live(line, live::now_ms()).then_some(observation)
+}
+
+pub(super) fn sharing_line_place(scope: core::AppScope) -> Option<nexus_core::nexus::line::PlaceId> {
+    machine().client.line_place(scope, live::now_ms())
+}
+
+pub(super) fn sharing_supported(scope: core::AppScope) -> bool {
+    let machine = machine();
+    machine.client.app_session().is_some_and(|now| now.scope == scope)
+        && machine.client.line_supported()
+}
+
 // A preference change while Offline still belongs to core. Its result cannot send.
 pub(super) fn line_configuration(event: LineEvent) {
     let mut machine = machine();
     if machine.started && machine.line.is_some() && !QUITTING.load(Ordering::SeqCst) {
+        line_step(&mut machine, event, live::now_ms());
+    }
+}
+
+pub(super) fn line_preference(scope: core::AppScope, preference: live::Preference) {
+    let mut machine = machine();
+    if machine.started && !QUITTING.load(Ordering::SeqCst)
+        && let Some(event) = machine.line.as_mut().and_then(|driver| driver.preference(scope, preference))
+    {
         line_step(&mut machine, event, live::now_ms());
     }
 }
@@ -570,12 +604,9 @@ pub fn install(ui: &ui::MainWindow) {
     app_global.set_nexus_email(email.as_str().into());
     OFFLINE.store(offline, Ordering::SeqCst);
     machine().app = Some(app());
-    if let Some(steering) = test_var("NEXUS_TEST_LIVE_LINE").and_then(|value| match value.as_str() {
-        "1" => Some(true),
-        "off" => Some(false),
-        _ => None,
-    }) {
-        machine().line = Some(live::Driver::new(steering));
+    let steering = super::steering_test();
+    if steering.is_some() || super::shared_state_test() {
+        machine().line = Some(live::Driver::new(steering.unwrap_or(false)));
         if std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock).is_err() {
             machine().line = None;
         }
@@ -749,7 +780,10 @@ fn perform_line(epoch: u64, effect: LineEffect) {
                 line_step(&mut machine, LineEvent::Closed { line: permit.line }, live::now_ms());
             }
         }
-        LineEffect::Show { words, .. } => {
+        LineEffect::Fetch { scope, fetch, kind, cursor } => {
+            crate::controller::post(move |ctl| ctl.fetch_shared(scope, fetch, kind, cursor));
+        }
+        LineEffect::Show { words, .. } if super::steering_test().is_some() => {
             on_window(epoch, move || {
                 crate::controller::with(|ctl| ctl.ui.global::<ui::Settings>().set_nexus_live(words.into()));
             });
@@ -1005,7 +1039,8 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
             Do::AppResult { .. } => true,
             Do::Hand(hand) => {
                 let cause = cause.clone();
-                on_window(epoch, move || hand_over(hand, &cause));
+                let sharing = matches!(&hand, Hand::Login { .. }).then(|| shared_entry(paths)).flatten();
+                on_window(epoch, move || hand_over(hand, &cause, sharing));
                 true
             }
             Do::Show(shown) => {
@@ -1054,6 +1089,10 @@ fn window_now(job: impl FnOnce() + Send + 'static) {
 /// change not made within the wait, or whose writer went, is not done, and nothing after it
 /// is (W7c item 11). A read is answered by the journal's reader itself.
 fn do_journal(epoch: u64, journal: JournalDo) -> Done {
+    let taken = match &journal {
+        JournalDo::Taken { account, life, .. } => Some((*account, *life)),
+        _ => None,
+    };
     let (handed, receipt) = mpsc::channel();
     let ran = on_window(epoch, move || {
         let answered = crate::journal::handle_client(journal, tell);
@@ -1074,7 +1113,16 @@ fn do_journal(epoch: u64, journal: JournalDo) -> Done {
         // A read: nothing to wait for here.
         Ok(None) => Done::All,
         // The writer says `()` only once the change is on its disk.
-        Ok(Some(Some(change))) if settled(&change, SETTLE_WAIT, |()| true) => Done::All,
+        Ok(Some(Some(change))) if settled(&change, SETTLE_WAIT, |()| true) => {
+            if let Some((account, life)) = taken {
+                crate::controller::post(move |ctl| {
+                    if epoch == epoch_now() && !QUITTING.load(Ordering::SeqCst) {
+                        ctl.shared_journal_taken(account, life);
+                    }
+                });
+            }
+            Done::All
+        }
         _ => Done::Stopped,
     }
 }
@@ -1249,7 +1297,11 @@ fn dispatch(ask: Ask) {
         let waited = || {
             let machine = machine();
             !QUITTING.load(Ordering::SeqCst)
-                && app_request.is_none_or(|request| !OFFLINE.load(Ordering::SeqCst) && app_calls::waiting(request))
+                && app_request.is_none_or(|request| !OFFLINE.load(Ordering::SeqCst)
+                    && app_calls::waiting(request, |scope| {
+                        machine.client.app_session().is_some_and(|session| session.scope == scope)
+                            && machine.client.line_supported()
+                    }))
                 && machine.client.waits_for(id)
         };
         let stopped = || {
@@ -1272,17 +1324,20 @@ fn dispatch(ask: Ask) {
             max_body: ask.max_body,
         };
         note(format_args!("dispatch ask{id}"));
+        let sent = super::clock::Point::now();
         let answer = call::send(&request, deadline, &waited);
+        let received = super::clock::Point::now();
         drop(ask);
         match answer {
-            Ok((status, body)) => {
+            Ok(call::Reply { status, body, server_ms }) => {
                 if !waited() {
                     note(format_args!("ask {id} answer dropped"));
                     stopped();
                     return;
                 }
                 if let Some(request) = app_request {
-                    app_calls::stage(request, status, &body);
+                    let clock = server_ms.and_then(|ms| super::clock::Observation::measure(ms, sent, received));
+                    app_calls::stage(request, status, &body, clock);
                 }
                 let hello = request_hello(&url, status, &body);
                 tell_for(Happened::Answered { ask: id, status, body: AnswerBody::new(body.to_vec()) }, app_request);
@@ -1327,7 +1382,23 @@ fn request_hello(url: &str, status: u16, body: &[u8]) -> Option<proto::Hello> {
 /// with. **The music server's address is checked as one the backend handed over** (design
 /// 7.1), by the request that actually handed it (at a start, the one recorded with it): one
 /// under the Nexus server's own paths is never used, here or at any later start.
-fn hand_over(hand: Hand, cause: &Cause) {
+fn shared_entry(paths: &config::Paths) -> Option<crate::sync::shared::Entry> {
+    use nexus_core::nexus::{proto::BackendId, write::Scope};
+    let saved = read_saved(view().record.saved.as_ref()?)?;
+    let scope = Scope {
+        backend: BackendId::from_hex(&saved.backend_id)?,
+        account: saved.account,
+        device: account::DeviceId::new(saved.device)?,
+        restore: saved.restore,
+    };
+    crate::sync::shared::Entry::inspect(&paths.settings, scope, saved.life, legacy_now().clone())
+}
+
+pub(super) fn music_hand_is_current(handed: (u64, u64)) -> bool {
+    *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) == Some(handed)
+}
+
+fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Entry>) {
     match hand {
         Hand::Login { login, generation } => {
             let record = view().record.clone();
@@ -1352,6 +1423,7 @@ fn hand_over(hand: Hand, cause: &Cause) {
             }
             *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((login.count, generation));
             let music = kept_music(&login);
+            let handed = (music.count, generation);
             let folder = record.folder.clone();
             let legacy = uses_released_folder(&folder);
             note(format_args!("music login handed, number {}", music.count));
@@ -1359,7 +1431,7 @@ fn hand_over(hand: Hand, cause: &Cause) {
                 if ctl.client().is_some() && ctl.account() == folder {
                     ctl.music_login_renewed(&music, (music.count, generation));
                 } else {
-                    ctl.signed_in_with(&music, (music.count, generation), &folder, legacy, &nexus, &email);
+                    ctl.hand_profile(sharing, music, handed, folder, legacy, nexus, email);
                 }
             });
         }

@@ -2,9 +2,8 @@
 //!
 //! Saving the queue means turning thousands of songs into text and putting it on disk. Done
 //! on the window's thread that is a pause in everything on screen, so it is handed to one
-//! thread here instead. When several versions of the same file are waiting, only the newest
-//! is written. Nothing else is written here: every other file is written where it changes,
-//! by the thread that changes it (`docs/FILES.md`).
+//! thread here instead. Queue writes to the same file can coalesce between transactions.
+//! Shared-profile transactions run here too, ordered with the local queue files.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -14,8 +13,9 @@ use std::time::Duration;
 type Make = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
 enum Job {
-    Write(PathBuf, Make),
+    Write(PathBuf, Make, crate::config::Durable),
     Remove(PathBuf),
+    Transaction(Box<dyn FnOnce() + Send>),
     /// Answered once everything asked for before it has been tried: with whether the last
     /// write of every file was done.
     Sync(Sender<bool>),
@@ -35,11 +35,21 @@ impl Saver {
     /// Replaces the file at `path` with what `make` returns. `make` runs on the saver's
     /// thread, so the work of building the contents is off the caller's hands too.
     pub fn write(&self, path: PathBuf, make: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) {
-        let _ = self.jobs.send(Job::Write(path, Box::new(make)));
+        let _ = self.jobs.send(Job::Write(path, Box::new(make), crate::config::Durable::InPassing));
+    }
+
+    pub fn write_durable(&self, path: PathBuf, make: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) {
+        let _ = self.jobs.send(Job::Write(path, Box::new(make), crate::config::Durable::Flushed));
     }
 
     pub fn remove(&self, path: PathBuf) {
         let _ = self.jobs.send(Job::Remove(path));
+    }
+
+    /// Enqueues an ordered, non-coalescing disk transaction. It may post its
+    /// completion to the window, but must never wait for the window or network.
+    pub fn transaction(&self, work: impl FnOnce() + Send + 'static) {
+        let _ = self.jobs.send(Job::Transaction(Box::new(work)));
     }
 
     /// Waits until everything asked for so far has been tried, and says whether it is on the
@@ -62,18 +72,30 @@ fn work(waiting: Receiver<Job>) {
         let paths: Vec<Option<PathBuf>> = batch
             .iter()
             .map(|job| match job {
-                Job::Write(path, _) | Job::Remove(path) => Some(path.clone()),
-                Job::Sync(_) => None,
+                Job::Write(path, ..) | Job::Remove(path) => Some(path.clone()),
+                Job::Sync(_) | Job::Transaction(_) => None,
             })
             .collect();
+        let next_transaction = batch.iter().enumerate().rev().scan(batch.len(), |end, (index, job)| {
+            let limit = *end;
+            if matches!(job, Job::Transaction(_)) {
+                *end = index;
+            }
+            Some(limit)
+        }).collect::<Vec<_>>();
         for (index, job) in batch.into_iter().enumerate() {
-            let superseded = paths[index].is_some() && paths[index + 1..].contains(&paths[index]);
+            let limit = next_transaction[paths.len() - 1 - index];
+            let superseded = paths[index].is_some() && paths[index + 1..limit].contains(&paths[index]);
             match job {
                 _ if superseded => {}
-                Job::Write(path, make) => {
+                Job::Write(path, make, durable) => {
                     if let Some(bytes) = make() {
                         // In passing, as 0.40.10 wrote them (`config::Durable::InPassing`).
-                        match crate::config::write_in_passing(&path, &bytes) {
+                        let written = match durable {
+                            crate::config::Durable::InPassing => crate::config::write_in_passing(&path, &bytes),
+                            crate::config::Durable::Flushed => crate::config::write_surely(&path, &bytes),
+                        };
+                        match written {
                             Ok(()) => failed.remove(&path),
                             Err(_) => failed.insert(path),
                         };
@@ -85,6 +107,7 @@ fn work(waiting: Receiver<Job>) {
                         _ => failed.remove(&path),
                     };
                 }
+                Job::Transaction(work) => work(),
                 Job::Sync(done) => {
                     let _ = done.send(failed.is_empty());
                 }

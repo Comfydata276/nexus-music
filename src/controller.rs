@@ -444,6 +444,8 @@ pub struct Controller {
     pub queue_timer: slint::Timer,
     /// The exchange with the server, and the save of the queue: one of each at a time.
     pub exchange: crate::sync::Turn,
+    pub(crate) legacy_sharing: crate::sync::LegacySharing,
+    pub(crate) sharing: crate::sync::shared::Sharing,
     pub queue_save: crate::sync::Turn,
     /// The server's clock minus this PC's, as the last exchange measured it; and what is
     /// said under the setting when this PC isn't sharing as it should (see `sync`).
@@ -649,6 +651,8 @@ impl Controller {
             sync_timer: slint::Timer::default(),
             sync_look_timer: slint::Timer::default(),
             queue_timer: slint::Timer::default(),
+            legacy_sharing: Default::default(),
+            sharing: Default::default(),
             exchange: Default::default(),
             queue_save: Default::default(),
             clock: Cell::new(nexus_core::time::Clock::Unmeasured),
@@ -784,18 +788,22 @@ impl Controller {
     pub fn edit_playlist(self: &Rc<Self>, id: String, expected: Vec<String>, edit: crate::playlists::Edit) {
         use crate::playlists::{Outcome, carry_out};
         let Some(client) = self.client() else { return };
+        let turn = self.turn.get();
         self.playlist_pool.spawn(move || {
             let result = carry_out(&client, &id, &expected, &edit);
             post(move |ctl| {
+                if ctl.turn.get() != turn {
+                    return;
+                }
                 let key = format!("playlist:{id}");
                 let showing = ctl.current_route() == Some(Route::Playlist(id.clone()));
                 // The person's own change, taken by the server: what it added is dated, and
                 // what it took out is told to the other devices. (Only what the change itself
                 // did: whatever else the playlist gained meanwhile is not this PC's to date.)
                 if let Ok(Outcome::Done { before, .. }) = &result {
-                    if ctl.added.borrow_mut().edited(&id, before, &edit, chrono::Utc::now().timestamp()) {
-                        ctl.share_soon();
-                    }
+                    let (id, before) = (id.clone(), before.clone());
+                    let at = chrono::Utc::now().timestamp();
+                    ctl.change_added(move |added| added.edited(&id, &before, &edit, at));
                 }
                 match result {
                     // It had changed elsewhere: show how it stands now. Either way its length
@@ -874,12 +882,12 @@ impl Controller {
 
     /// Saves the settings after a change the person made: flushed to the disk.
     pub fn save_settings(&self) {
-        self.settings.borrow().save(&self.paths.settings);
+        self.with_released_settings(|settings| settings.save(&self.paths.settings));
     }
 
     /// Saves the settings in passing, as an exchange or a new queue starting does.
     pub fn save_settings_in_passing(&self) {
-        self.settings.borrow().save_in_passing(&self.paths.settings);
+        self.with_released_settings(|settings| settings.save_in_passing(&self.paths.settings));
     }
 
     // ---- start-up and sign-in ----------------------------------------------------------------
@@ -1320,7 +1328,16 @@ impl Controller {
     /// things are under `folder` (`legacy`: the folder this PC had before, carried over to
     /// them). `handed` is the login's number and the generation it was handed under: what a
     /// refusal of it carries back. Never called by anything that plays.
-    pub fn signed_in_with(self: &Rc<Self>, music: &config::MusicLogin, handed: (u64, u64), folder: &str, legacy: bool, nexus: &str, email: &str) {
+    pub(crate) fn signed_in_with_profile(
+        self: &Rc<Self>,
+        music: &config::MusicLogin,
+        handed: (u64, u64),
+        folder: &str,
+        legacy: bool,
+        nexus: &str,
+        email: &str,
+        profile: crate::sync::shared::Opened,
+    ) {
         let client = Client::from_pair(&music.server, &music.username, &music.salt, &music.token);
         client.handed_as(handed);
         if self.client().is_some() {
@@ -1337,6 +1354,7 @@ impl Controller {
         *self.folder.borrow_mut() = folder.to_string();
         self.legacy_folder.set(legacy);
         self.covers.reset();
+        self.install_shared_profile(profile);
         self.enter(client, None);
         // The server is plainly worth asking: stop treating it as out of reach, and send
         // whatever was being held for it.
@@ -2336,7 +2354,11 @@ impl Controller {
                 for (id, name, added) in &done {
                     // Dated as they were on the playlist they came from, where that's known.
                     let dated: Vec<(String, i64)> = added.iter().map(|(song, at)| (song.clone(), if *at > 0 { *at } else { now })).collect();
-                    ctl.added.borrow_mut().record_at(id, &dated, false, now);
+                    let id = id.clone();
+                    ctl.change_added(move |added| {
+                        added.record_at(&id, &dated, false, now);
+                        false
+                    });
                     songs += added.len();
                     if !added.is_empty() {
                         names.push(name.clone());
@@ -2465,6 +2487,7 @@ impl Controller {
     pub fn run_import(self: &Rc<Self>, paths: Vec<std::path::PathBuf>) {
         let (Some(client), Some(index)) = (self.client(), crate::search::current()) else { return };
         self.toast("Importing your playlists…");
+        let turn = self.turn.get();
         self.api_pool.spawn(move || {
             let result = crate::import::run(&client, &index, &paths);
             // The songs that weren't found, as a file beside the ones that were chosen.
@@ -2479,7 +2502,11 @@ impl Controller {
                     }
                 }
             }
-            post(move |ctl| ctl.import_finished(result, saved));
+            post(move |ctl| {
+                if ctl.turn.get() == turn {
+                    ctl.import_finished(result, saved);
+                }
+            });
         });
     }
 
@@ -2491,7 +2518,11 @@ impl Controller {
         // When each song was added on Spotify becomes its "Date added" here.
         let now = chrono::Utc::now().timestamp();
         for report in reports.iter().filter(|report| !report.dated.is_empty()) {
-            self.added.borrow_mut().record_at(&report.playlist, &report.dated, !report.existed, now);
+            let (playlist, dated, fresh) = (report.playlist.clone(), report.dated.clone(), !report.existed);
+            self.change_added(move |added| {
+                added.record_at(&playlist, &dated, fresh, now);
+                false
+            });
         }
         self.share_soon();
         self.invalidate("playlist:");
@@ -2824,6 +2855,7 @@ impl Controller {
         } else {
             self.ui.global::<ui::App>().set_login_error(message.into());
         }
+        self.end_shared_profile();
         self.folder.borrow_mut().clear();
         self.legacy_folder.set(false);
     }
@@ -3616,7 +3648,7 @@ impl Controller {
     /// noticed is never dated for the other devices.)
     fn observe_playlist(&self, page: &PageData) {
         if let Some(playlist) = &page.playlist {
-            self.added.borrow_mut().notice(&playlist.id, &page.songs, chrono::Utc::now().timestamp());
+            self.notice_added(&playlist.id, &page.songs);
         }
     }
 
@@ -3651,7 +3683,7 @@ impl Controller {
     /// The order a playlist's page shows these songs in, as positions in `songs`. Playing
     /// the playlist from elsewhere (the sidebar, a menu) follows the same order.
     pub fn playlist_order(&self, id: &str, songs: &[Song]) -> Vec<usize> {
-        self.added.borrow_mut().notice(id, songs, chrono::Utc::now().timestamp());
+        self.notice_added(id, songs);
         let (sort, descending) = self.list_sort(&format!("playlist:{id}"));
         let mut view = TrackView { sort, descending, ..Default::default() };
         view.arrange(songs, &self.playlist_dates(id, songs));
@@ -3940,7 +3972,7 @@ impl Controller {
     /// or by a look at what other devices have changed (which reads it anyway).
     pub fn playlists_arrived(self: &Rc<Self>, mut playlists: Vec<Playlist>) {
         // The playlist the app keeps its shared data in isn't one to listen to.
-        playlists.retain(|p| !nexus_core::link::secret::unlisted(&p.name, false));
+        playlists.retain(|p| !nexus_core::playlists::unlisted(&p.name, false));
         *self.playlists.borrow_mut() = playlists;
         self.show_playlists();
         self.reload_changed_playlist();
@@ -4105,7 +4137,7 @@ impl Controller {
         );
         page.set_close_to_tray(settings.close_to_tray);
         page.set_check_updates(settings.check_updates);
-        page.set_sync(settings.sync);
+        page.set_sync(self.shared_enabled().unwrap_or(settings.sync));
         page.set_sync_note(self.sync_note.borrow().as_str().into());
         page.set_cache_limit(config::CACHE_LIMITS.iter().position(|limit| limit.1 == settings.cache_limit_mb).unwrap_or(0) as i32);
         page.set_cache_ahead(config::CACHE_AHEAD.iter().position(|songs| *songs == settings.cache_ahead).unwrap_or(0) as i32);
@@ -4648,8 +4680,10 @@ impl Controller {
         });
         settings.on_set_sync(|on| {
             with(|ctl| {
-                ctl.change_setting(true, |s| s.sync = on);
-                ctl.sync_switched(on);
+                if !ctl.switch_shared(on) {
+                    ctl.change_setting(true, |s| s.sync = on);
+                    ctl.sync_switched(on);
+                }
             });
         });
         settings.on_set_check_updates(|on| {
@@ -4677,6 +4711,7 @@ impl Controller {
                 let changed = ctl.settings.borrow().offline != on;
                 crate::nexus::offline_is(on);
                 if changed && on {
+                    ctl.shared_session_changed();
                     diagnostics::offline_changed(true);
                 }
                 ctl.set_offline_mode(on);
@@ -4792,7 +4827,7 @@ pub(crate) fn store_page(file: &std::path::Path, page: &PageData) {
     }
     // The page of a playlist the app keeps for itself holds, as its comment, what the app
     // keeps there: for one of them that is a secret. It is never written to disk.
-    if page.playlist.as_ref().is_some_and(|playlist| !nexus_core::link::secret::page_may_be_kept(&playlist.name, &playlist.comment)) {
+    if page.playlist.as_ref().is_some_and(|playlist| !nexus_core::playlists::page_may_be_kept(&playlist.name, &playlist.comment)) {
         return;
     }
     let Ok(json) = serde_json::to_vec(page) else { return };
@@ -4825,7 +4860,7 @@ pub(crate) fn read_page(path: &std::path::Path) -> Option<(Duration, PageData)> 
     // A page that was written before it was known not to be (by an earlier version, or
     // while its playlist had another name) holds what the app keeps in that playlist's
     // comment. It is not read: it goes.
-    if data.playlist.as_ref().is_some_and(|playlist| !nexus_core::link::secret::page_may_be_kept(&playlist.name, &playlist.comment)) {
+    if data.playlist.as_ref().is_some_and(|playlist| !nexus_core::playlists::page_may_be_kept(&playlist.name, &playlist.comment)) {
         let _ = std::fs::remove_file(path);
         return None;
     }

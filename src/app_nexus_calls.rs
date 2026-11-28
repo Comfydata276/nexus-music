@@ -1,7 +1,8 @@
 //! Worker calls for the account features. W7 owns sign-in, the bearer, dispatch
 //! and stamp processing. An operation only carries the context it began under.
 
-use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 
 use nexus_core::nexus::{
     account::{AccountId, RequestHead, RequestId, SessionId},
@@ -44,9 +45,15 @@ impl From<AppSession> for Context {
     }
 }
 
+pub(crate) struct TimedReply {
+    pub reply: TransportReply,
+    #[allow(dead_code)] // Used when the dev-only sharing driver is installed.
+    pub clock: Option<crate::nexus::clock::Observation>,
+}
+
 pub(crate) struct Driver {
     pub context: fn() -> Option<Context>,
-    pub post: fn(Context, &str, &[u8]) -> Result<TransportReply, TransportError>,
+    pub post: fn(Context, &str, &[u8], Option<Arc<AtomicBool>>) -> Result<TimedReply, TransportError>,
 }
 
 static DRIVER: OnceLock<Driver> = OnceLock::new();
@@ -68,11 +75,20 @@ pub(crate) fn post(
     path: &str,
     body: &[u8],
 ) -> Result<TransportReply, TransportError> {
+    post_timed(context, path, body, None).map(|answer| answer.reply)
+}
+
+pub(crate) fn post_timed(
+    context: Context,
+    path: &str,
+    body: &[u8],
+    sharing: Option<Arc<AtomicBool>>,
+) -> Result<TimedReply, TransportError> {
     let driver = DRIVER.get().ok_or(TransportError::Stopped)?;
     if !active(context) {
         return Err(TransportError::Stopped);
     }
-    (driver.post)(context, path, body)
+    (driver.post)(context, path, body, sharing)
 }
 
 pub(crate) fn new_id() -> Result<RequestId, TransportError> {

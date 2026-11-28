@@ -309,6 +309,10 @@ impl Value for WriteAnswer {
         })
     }
 }
+impl wire::Message for WriteAnswer {
+    const MAX_BYTES: usize = MAX_ITEM_BYTES + 1024;
+}
+
 impl account::ReplyResult for WriteAnswer {
     fn agrees(&self, receipt: &account::Receipt) -> bool {
         let s = self.identity.scope;

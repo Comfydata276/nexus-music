@@ -19,7 +19,7 @@ use tungstenite::protocol::{Message, WebSocketConfig};
 use tungstenite::{Error, HandshakeError};
 use zeroize::Zeroizing;
 
-use super::{own_program, signin, test_var};
+use super::{call, clock, own_program, signin, test_var};
 
 mod wait;
 use wait::{Interest, Wait};
@@ -29,6 +29,24 @@ const POLL: Duration = Duration::from_millis(20);
 const WRITE_WAIT_MS: u64 = 2_000;
 const MAX_ADDRESSES: usize = 16;
 const REFUSAL_BYTES: usize = 4096;
+
+#[cfg(test)]
+#[test]
+fn the_line_keeps_both_preferences_through_either_users_change() {
+    let scope = AppScope {
+        generation: 1, backend: nexus_core::nexus::proto::BackendId::from_bytes([1; 16]),
+        account: account::AccountId::new(1).unwrap(), session: account::SessionId::new(1).unwrap(), restore: 1, life: 1,
+    };
+    let mut driver = Driver::new(false);
+    driver.set_scope(Some(scope));
+    assert!(matches!(driver.preference(scope, Preference::Steering(true)), Some(LineEvent::Configure { steering: true, sharing: false, .. })));
+    assert!(matches!(driver.preference(scope, Preference::Sharing(true)), Some(LineEvent::Configure { steering: true, sharing: true, .. })));
+    assert!(matches!(driver.preference(scope, Preference::Steering(false)), Some(LineEvent::Configure { steering: false, sharing: true, .. })));
+    let old = AppScope { generation: 0, ..scope };
+    assert!(driver.preference(old, Preference::Sharing(false)).is_none());
+    assert!(matches!(driver.preference(scope, Preference::Steering(true)), Some(LineEvent::Configure { steering: true, sharing: true, .. })));
+    assert!(matches!(driver.preference(scope, Preference::Sharing(false)), Some(LineEvent::Configure { steering: true, sharing: false, .. })));
+}
 
 /// One clock for core's permits, callbacks and wakeups. It includes suspended time.
 pub(super) fn now_ms() -> u64 {
@@ -54,35 +72,66 @@ pub(super) fn now_ms() -> u64 {
 
 /// Transport state held under the account machine's lock. Only the worker owns I/O.
 pub(super) struct Driver {
+    default_steering: bool,
     steering: bool,
+    sharing: bool,
     scope: Option<AppScope>,
     next_ms: Option<u64>,
     opening: Option<LineId>,
     worker: Option<(LineId, Worker)>,
+    clock: Option<(LineId, clock::Observation)>,
+}
+
+pub(super) enum Preference {
+    Steering(bool),
+    Sharing(bool),
 }
 
 impl Driver {
     pub(super) fn new(steering: bool) -> Self {
-        Self { steering, scope: None, next_ms: None, opening: None, worker: None }
+        Self { default_steering: steering, steering, sharing: false, scope: None, next_ms: None, opening: None, worker: None, clock: None }
     }
 
     pub(super) fn wake(&self) -> Option<(AppScope, u64)> {
         Some((self.scope?, self.next_ms?))
     }
 
+    fn set_scope(&mut self, scope: Option<AppScope>) -> bool {
+        let fresh = scope.is_some_and(|scope| self.scope.is_none_or(|before| !before.same_session(scope)));
+        if self.scope != scope {
+            self.clock = None;
+        }
+        self.scope = scope;
+        if fresh {
+            self.steering = self.default_steering;
+            self.sharing = false;
+        }
+        fresh
+    }
+
+    fn policy(&self, scope: AppScope) -> LineEvent {
+        LineEvent::Configure {
+            scope, steering: self.steering, sharing: self.sharing,
+            eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+        }
+    }
+
+    pub(super) fn preference(&mut self, scope: AppScope, preference: Preference) -> Option<LineEvent> {
+        if self.scope != Some(scope) {
+            return None;
+        }
+        match preference {
+            Preference::Steering(steering) => self.steering = steering,
+            Preference::Sharing(sharing) => self.sharing = sharing,
+        }
+        Some(self.policy(scope))
+    }
+
     pub(super) fn reduce(&mut self, client: &mut Client, mut update: LineUpdate, at_ms: u64, given: &Given) -> LineUpdate {
         let scope = client.app_session().map(|session| session.scope);
-        let fresh = scope.is_some_and(|scope| self.scope.is_none_or(|before| !before.same_session(scope)));
-        self.scope = scope;
+        let fresh = self.set_scope(scope);
         if let Some(scope) = scope.filter(|_| fresh) {
-            let event = LineEvent::Configure {
-                scope,
-                steering: self.steering,
-                sharing: false,
-                eligible_until_ms: Some(u64::MAX),
-                cursors: LineCursors::default(),
-            };
-            merge(&mut update, client.line_happened(event, at_ms, given));
+            merge(&mut update, client.line_happened(self.policy(scope), at_ms, given));
         }
         if let Some(line) = self.effects(&mut update) {
             let mut closed = client.line_happened(LineEvent::Closed { line }, at_ms, given);
@@ -103,6 +152,7 @@ impl Driver {
                 }
                 if self.worker.as_ref().is_some_and(|(id, _)| id == line) {
                     self.worker = None;
+                    self.clock = None;
                 }
                 false
             }
@@ -116,14 +166,29 @@ impl Driver {
                 }
                 false
             }
-            // W12 drives Fetch when it configures sharing. W13 marks Dispatch at
-            // ingress and forwards steering effects to the serialized player.
-            LineEffect::Fetch { .. } | LineEffect::Ready { .. } | LineEffect::Places { .. }
+            // W13 marks Dispatch at ingress and forwards steering effects to
+            // the serialized player.
+            LineEffect::Ready { .. } | LineEffect::Places { .. }
                 | LineEffect::Dispatch { .. } | LineEffect::Delivery { .. } => false,
-            LineEffect::Show { .. } => true,
+            LineEffect::Show { .. } | LineEffect::Fetch { .. } => true,
         });
         self.next_ms = update.next_ms;
         failed
+    }
+
+    pub(super) fn upgraded(&mut self, line: LineId, clock: Option<clock::Observation>) -> bool {
+        if !self.worker.as_ref().is_some_and(|(id, _)| *id == line) {
+            return false;
+        }
+        self.clock = clock.map(|sample| (line, sample));
+        true
+    }
+
+    pub(super) fn clock_sample(&self, scope: AppScope) -> Option<(LineId, clock::Observation)> {
+        if self.scope != Some(scope) {
+            return None;
+        }
+        self.clock
     }
 
     pub(super) fn take_opening(&mut self, line: LineId) -> bool {
@@ -580,6 +645,7 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
     let closed = LineEvent::Closed { line };
     let malformed = LineEvent::Malformed { line };
     let Ok(request) = url.into_client_request() else { return closed };
+    let sent = clock::Point::now();
     let (mut ws, answer) = match tungstenite::client::client_with_config(request, &mut *wire, Some(config())) {
         Ok(upgraded) => upgraded,
         Err(HandshakeError::Failure(Error::Http(answer))) => {
@@ -594,7 +660,9 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
     let wire = ws.get_mut();
     wire.stream.raw().deadline = None;
     wire.deadline = None; // Core retains the opening-to-Ready deadline.
-    signin::line_event(LineEvent::Upgraded { line });
+    let received = clock::Point::now();
+    let sample = call::server_time(answer.headers()).and_then(|time| clock::Observation::measure(time, sent, received));
+    signin::line_upgraded(line, sample);
     loop {
         if ws.get_mut().cancel.check().is_err() {
             return closed;

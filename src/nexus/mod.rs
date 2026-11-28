@@ -75,6 +75,7 @@ use slint::ComponentHandle;
 use crate::ui;
 
 mod call;
+pub(crate) mod clock;
 mod live;
 mod signin;
 pub mod vault;
@@ -190,17 +191,52 @@ pub fn offline_is(on: bool) {
     signin::offline_is(on);
 }
 
-/// Change linking or sharing for the current account under the sign-in machine lock.
-/// The caller supplies the eligible-until time from `live::now_ms()` and its applied cursors.
-#[allow(dead_code)] // W12/W13 connect their settings and applied cursors here.
-pub(crate) fn configure_line(
-    scope: nexus_core::nexus::client::AppScope,
-    steering: bool,
-    sharing: bool,
-    eligible_until_ms: Option<u64>,
-    cursors: nexus_core::nexus::client::LineCursors,
-) {
-    signin::line_configuration(nexus_core::nexus::client::LineEvent::Configure { scope, steering, sharing, eligible_until_ms, cursors });
+/// W13's scoped steering preference, serialized with the sharing preference.
+#[allow(dead_code)]
+pub(crate) fn set_steering(scope: nexus_core::nexus::client::AppScope, steering: bool) {
+    signin::line_preference(scope, live::Preference::Steering(steering));
+}
+
+pub(crate) fn steering_test() -> Option<bool> {
+    match test_var("NEXUS_TEST_LIVE_LINE").as_deref() {
+        Some("1") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn set_sharing(scope: nexus_core::nexus::client::AppScope, sharing: bool) {
+    signin::line_preference(scope, live::Preference::Sharing(sharing));
+}
+
+pub(crate) fn refresh_sharing(scope: nexus_core::nexus::client::AppScope) {
+    signin::line_configuration(nexus_core::nexus::client::LineEvent::Refresh { scope });
+}
+
+pub(crate) fn sharing_fetched(scope: nexus_core::nexus::client::AppScope, fetch: u64, page: Option<nexus_core::nexus::client::LinePage>) {
+    signin::line_configuration(nexus_core::nexus::client::LineEvent::Fetched { scope, fetch, page });
+}
+
+pub(crate) fn music_hand_is_current(handed: (u64, u64)) -> bool {
+    signin::music_hand_is_current(handed)
+}
+
+pub(crate) fn sharing_line_clock(scope: nexus_core::nexus::client::AppScope) -> Option<clock::Observation> {
+    signin::line_clock_sample(scope)
+}
+
+pub(crate) fn sharing_line_place(scope: nexus_core::nexus::client::AppScope) -> Option<nexus_core::nexus::line::PlaceId> {
+    signin::sharing_line_place(scope)
+}
+
+/// Development builds opt into the new record and queue together. The W11
+/// line setting remains independent, including its explicit Off value.
+pub(crate) fn shared_state_test() -> bool {
+    test_var("NEXUS_TEST_SHARED_STATE").as_deref() == Some("1")
+}
+
+pub(crate) fn sharing_supported(scope: nexus_core::nexus::client::AppScope) -> bool {
+    signin::sharing_supported(scope)
 }
 
 /// From the first moment of quitting: the machine stops, so that no ask is granted its send,

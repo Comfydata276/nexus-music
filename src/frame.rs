@@ -57,6 +57,10 @@ unsafe extern "system" fn on_message(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
+    if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 && crate::nexus::shared_state_test() {
+        crate::controller::post(|ctl| ctl.refresh_shared());
+    }
     let layout = LAYOUT.get();
     if !layout.enabled {
         return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };

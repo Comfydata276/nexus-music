@@ -75,6 +75,17 @@ pub enum LineStatus {
     Reopening,
 }
 
+impl LineStatus {
+    pub fn sharing_words(self) -> &'static str {
+        match self {
+            Self::Disabled => "Sharing is paused on this PC.",
+            Self::Unsupported => "This Nexus server does not offer shared settings and saved queues.",
+            Self::Offline => "Sharing is paused while Offline is on.",
+            _ => "Sharing is waiting for your Nexus server. Your changes are kept on this PC.",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineEffect {
@@ -499,6 +510,18 @@ impl Client {
         self.steering_allowed(line, at_ms)
             && self.line.connection.as_ref().is_some_and(|conn| conn.id == line
                 && matches!(conn.state, ConnState::Ready { heard, .. } if at_ms < heard.saturating_add(line::SILENCE_MS)))
+    }
+
+    /// This session's current Ready place for a saved queue's sound evidence.
+    pub fn line_place(&self, scope: AppScope, at_ms: u64) -> Option<PlaceId> {
+        if self.app_session()?.scope != scope {
+            return None;
+        }
+        let conn = self.line.connection.as_ref()?;
+        match conn.state {
+            ConnState::Ready { place, .. } if self.line_is_live(conn.id, at_ms) => Some(place),
+            _ => None,
+        }
     }
 
     /// Recheck the exact peer against the current roster at the player turn.
