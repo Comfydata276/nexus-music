@@ -34,8 +34,10 @@ pub(crate) type Opened = Option<(Entry, io::Result<Projection>)>;
 /// Snapshot of the released files, kept before any opted-in handover can
 /// replace their login fields. Only the account owning the carried folder can
 /// import these bytes.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
 struct Released {
+    #[serde(default)]
+    revision: u64,
     server: String,
     username: String,
     choices: nexus_core::step::Choices,
@@ -46,7 +48,7 @@ struct Released {
 impl Released {
     fn take(settings: &config::Settings, added: &Path) -> io::Result<Self> {
         Ok(Self {
-            server: settings.server.clone(), username: settings.username.clone(),
+            revision: 0, server: settings.server.clone(), username: settings.username.clone(),
             choices: settings.choices.clone(), enabled: settings.sync, added: crate::added::Added::read_released(added)?,
         })
     }
@@ -71,41 +73,61 @@ impl Entry {
     pub(crate) fn inspect(settings: &Path, scope: Scope, life: u64, legacy: Option<Legacy>) -> Option<Self> {
         let path = profile::path(settings, scope);
         let kept = !matches!(std::fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound);
-        (kept || crate::nexus::shared_state_test()).then_some(Self { scope, life, path, legacy, kept })
+        let draft = || std::fs::symlink_metadata(path.with_extension("local.json")).is_ok();
+        (kept || crate::nexus::shared_state_test() || draft()).then_some(Self { scope, life, path, legacy, kept })
     }
 
-    fn adopted(
-        &self, folder: &str, settings: &config::Settings, notes: &Path, latest: bool,
-    ) -> io::Result<Profile> {
-        let Some(legacy) = self.legacy.as_ref() else {
-            return Ok(Profile::adopt(self.scope, folder, None, settings, Default::default()));
-        };
-        let archive = self.path.with_file_name("sharing-released-source.json");
-        let exact = (legacy.server.as_str(), legacy.username.as_str()) == (settings.server.as_str(), settings.username.as_str());
-        let snapshot = match std::fs::read(&archive) {
-            Ok(bytes) => Some(serde_json::from_slice::<Released>(&bytes)?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound && exact => {
-                let snapshot = Released::take(settings, notes)?;
-                config::write_surely(&archive, &serde_json::to_vec(&snapshot)?)?;
-                Some(snapshot)
+    fn adopted(&self, folder: &str, settings: &config::Settings, notes: &Path, replace: bool) -> io::Result<Profile> {
+        let source = self.released_source(settings, notes)?.filter(|source| {
+            self.legacy.as_ref().is_some_and(|legacy| {
+                source.matches(legacy) && legacy.stem() == folder
+                    && legacy.carried_to.as_deref() == Some(config::Legacy::who(&self.scope.backend.to_hex(), self.scope.account.get()).as_str())
+            })
+        });
+        let revision = source.as_ref().map(|source| source.revision);
+        if !replace {
+            match Profile::read(&self.draft()) {
+                Ok(profile) if profile.source_revision == revision => return Ok(profile),
+                Ok(_) => {},
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+                Err(error) => return Err(error),
             }
+        }
+        let mut profile = match source {
+            Some(source) => {
+                let released = config::Settings {
+                    server: source.server, username: source.username, choices: source.choices,
+                    sync: source.enabled, ..Default::default()
+                };
+                Profile::adopt(self.scope, folder, self.legacy.as_ref(), &released, source.added)
+            }
+            None => Profile::adopt(self.scope, folder, None, settings, Default::default()),
+        };
+        profile.source_revision = revision;
+        profile.keep(&self.draft())?;
+        Ok(profile)
+    }
+
+    fn released_source(&self, settings: &config::Settings, notes: &Path) -> io::Result<Option<Released>> {
+        let Some(legacy) = self.legacy.as_ref() else { return Ok(None) };
+        let archive = self.path.with_file_name("sharing-released-source.json");
+        let exact = legacy.server == settings.server && legacy.username == settings.username;
+        let old = match std::fs::read(&archive) {
+            Ok(bytes) => Some(serde_json::from_slice::<Released>(&bytes)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        let owns_released = legacy.carried_to.as_deref() == Some(
-            config::Legacy::who(&self.scope.backend.to_hex(), self.scope.account.get()).as_str(),
-        ) && legacy.stem() == folder;
-        if owns_released {
-            let snapshot = if latest && exact { Some(Released::take(settings, notes)?) } else { snapshot };
-            if let Some(snapshot) = snapshot.filter(|source| source.matches(legacy)) {
-                let released = config::Settings {
-                    server: snapshot.server, username: snapshot.username, choices: snapshot.choices,
-                    sync: snapshot.enabled, ..Default::default()
-                };
-                return Ok(Profile::adopt(self.scope, folder, Some(legacy), &released, snapshot.added));
-            }
+        if !exact {
+            return Ok(old.transpose()?);
         }
-        Ok(Profile::adopt(self.scope, folder, None, settings, Default::default()))
+        let old = old.and_then(Result::ok);
+        let mut current = Released::take(settings, notes)?;
+        current.revision = old.as_ref().map_or(0, |source| source.revision);
+        if old.as_ref() != Some(&current) {
+            current.revision = fastrand::u64(1..);
+            config::write_surely(&archive, &serde_json::to_vec(&current)?)?;
+        }
+        Ok(Some(current))
     }
 
     fn draft(&self) -> PathBuf {
@@ -171,6 +193,14 @@ impl Controller {
     ) {
         self.end_shared_profile();
         let serial = self.sharing.serial.get();
+        let entry = entry.filter(|entry| {
+            if entry.kept || crate::nexus::shared_state_test() {
+                return true;
+            }
+            let draft = entry.draft();
+            self.saver.transaction(move || { let _ = std::fs::remove_file(draft); });
+            false
+        });
         let Some(entry) = entry else {
             self.legacy_sharing.open();
             return self.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, None);
@@ -189,14 +219,7 @@ impl Controller {
             let opened = if entry.kept {
                 Profile::read(&entry.path)
             } else {
-                let draft = entry.draft();
-                match Profile::read(&draft) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        entry.adopted(&next_folder, &released, &old_added, false)
-                            .and_then(|profile| profile.keep(&draft).map(|()| profile))
-                    }
-                    result => result,
-                }
+                entry.adopted(&next_folder, &released, &old_added, false)
             }.and_then(|profile| {
                 let held = profile.stream.scope();
                 if (held.backend, held.account, held.device) != (entry.scope.backend, entry.scope.account, entry.scope.device)
@@ -304,6 +327,8 @@ impl Controller {
                     if phase != Phase::Released {
                         self.sharing.phase.set(Phase::Released);
                         self.sharing.released_active.set(true);
+                        let draft = entry.draft();
+                        self.saver.transaction(move || { let _ = std::fs::remove_file(draft); });
                         self.settings.borrow_mut().show();
                         *self.added.borrow_mut() = crate::added::Added::load(self.paths.added.clone());
                         self.legacy_sharing.open();
@@ -311,7 +336,9 @@ impl Controller {
                     }
                 }
                 Mode::AwaitHello => {
-                    self.fence_legacy_sharing();
+                    if !self.sharing.released_active.get() {
+                        self.fence_legacy_sharing();
+                    }
                     self.sync_says("Waiting to check what your Nexus server offers.");
                 }
                 Mode::Paused => {
@@ -354,8 +381,7 @@ impl Controller {
                 let source = entry.clone();
                 let healthy = self.sharing.source_healthy.borrow().clone();
                 self.saver.transaction(move || {
-                    let result = source.adopted(&folder, &released, &released_added, true)
-                        .and_then(|profile| profile.keep(&source.draft()));
+                    let result = source.adopted(&folder, &released, &released_added, true);
                     if result.is_err() {
                         healthy.store(false, Ordering::Release);
                         post(move |ctl| {
@@ -808,6 +834,37 @@ fn record_idle(serial: u64) {
 mod tests {
     use super::*;
     use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
+
+    #[test]
+    fn a_draft_cannot_seed_choices_older_than_the_released_writer() {
+        let root = std::env::temp_dir().join(format!("w12-fresh-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let added = root.join("playlist-added.json");
+        let mut settings = config::Settings {
+            server: "https://music.example.org".into(), username: "wren".into(), sync: true,
+            ..Default::default()
+        };
+        let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
+            device: DeviceId::new(1).unwrap(), restore: 0 };
+        let mut legacy = Legacy::of(&settings);
+        legacy.carried_to = Some(Legacy::who(&scope.backend.to_hex(), scope.account.get()));
+        let folder = legacy.stem();
+        let entry = Entry { scope, life: 0, path: root.join("owner"), legacy: Some(legacy), kept: false };
+        settings.choices.agreed.pins = vec!["old".into()];
+        settings.choices.agreed.pins_at = 20;
+        entry.adopted(&folder, &settings, &added, false).unwrap();
+
+        settings.choices.agreed.pins = vec!["new".into()];
+        settings.choices.agreed.pins_at = 30;
+        settings.choices.agreed.theme = "Ocean".into();
+        settings.choices.agreed.theme_at = 30;
+        let mut cutover = entry.adopted(&folder, &settings, &added, false).unwrap();
+        cutover.plan(40).unwrap();
+        assert_eq!(cutover.shown().pins, ["new"]);
+        assert_eq!(cutover.shown().theme, "Ocean");
+        assert!(cutover.outbox.pending().iter().any(|edit| matches!(edit.item(), nexus_core::nexus::record::Item::Pin { key, .. } if key == "new")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_released_sources_survive_an_unrelated_first_handover() {

@@ -68,6 +68,7 @@ pub(super) struct Profile {
     pub(super) added: notes::Kept,
     pub(super) enabled: bool,
     released_tag: Option<String>,
+    pub(super) source_revision: Option<u64>,
     pub(super) import: Import,
     pub(super) holds: Vec<Held>,
     queue: QueueState,
@@ -165,6 +166,7 @@ impl Clone for Profile {
             added: self.added.clone(),
             enabled: self.enabled,
             released_tag: self.released_tag.clone(),
+            source_revision: self.source_revision,
             import: self.import.clone(),
             holds: self.holds.clone(),
             queue: self.queue.clone(),
@@ -183,6 +185,8 @@ struct Saved<'a> {
     added: &'a notes::Kept,
     enabled: bool,
     released_tag: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_revision: Option<u64>,
     import: &'a Import,
     complete: bool,
     holds: &'a [Held],
@@ -201,6 +205,7 @@ struct Read {
     added: notes::Kept,
     enabled: bool,
     released_tag: Option<String>,
+    source_revision: Option<u64>,
     import: Import,
     complete: bool,
     holds: Vec<DiskHeld>,
@@ -238,6 +243,7 @@ impl Profile {
             added,
             enabled,
             released_tag: None,
+            source_revision: None,
             import: Import::default(),
             holds: Vec::new(),
             queue: QueueState::default(),
@@ -315,7 +321,7 @@ impl Profile {
         }).collect::<io::Result<Vec<_>>>()?;
         let queue = disk.queue.restore(stream)?;
         Ok(Self { stream, outbox, replica, choices: disk.choices, added: disk.added,
-            enabled: disk.enabled, released_tag: disk.released_tag, import: disk.import, holds, queue })
+            enabled: disk.enabled, released_tag: disk.released_tag, source_revision: disk.source_revision, import: disk.import, holds, queue })
     }
 
     pub(super) fn keep(&self, path: &Path) -> io::Result<()> {
@@ -329,6 +335,7 @@ impl Profile {
             added: &self.added,
             enabled: self.enabled,
             released_tag: self.released_tag.as_deref(),
+            source_revision: self.source_revision,
             import: &self.import,
             complete: self.import.complete(),
             holds: &self.holds,
