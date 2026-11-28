@@ -71,7 +71,7 @@ impl Controller {
         let backend = entry.scope.backend;
         let serial = self.sharing.serial.get();
         let known = self.known_shared_songs();
-        HTTP.spawn(move || {
+        self.api_pool.spawn(move || {
             let starts = crate::journal::recent_at(&root, backend, account, life);
             let played = timed_songs(starts, |id| known.get(id).cloned().flatten());
             post(move |ctl| {
@@ -96,7 +96,7 @@ impl Controller {
         let serial = self.sharing.network_serial.get();
         let music = self.client();
         let known = self.known_shared_songs();
-        HTTP.spawn(move || {
+        HTTP.reads.spawn(move || {
             let Some(page) = network.recent(revision.or(cursor)) else { return fetch.done(None) };
             if revision == Some(page.revision) {
                 return fetch.done(revision);

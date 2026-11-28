@@ -250,7 +250,7 @@ impl Controller {
             })();
             let Some(write) = reserved else { return queue_idle(serial, permit) };
             let capture = write.payload.clone();
-            HTTP.spawn(move || {
+            HTTP.writes.spawn(move || {
                 let Some((answer, clock)) = network.save_queue(write, Some(clock.into()), permit.clone()) else {
                     return queue_idle(serial, permit);
                 };
@@ -311,7 +311,7 @@ impl Controller {
     pub(super) fn fetch_queue(self: &Rc<Self>, network: Session, fetch: Fetch) {
         let clock = self.queue_clock(network.scope()).map(Into::into);
         let serial = self.sharing.network_serial.get();
-        HTTP.spawn(move || {
+        HTTP.reads.spawn(move || {
             let result = network.queue_page(clock);
             post(move |ctl| {
                 let current = ctl.sharing.network_serial.get() == serial && network.active();

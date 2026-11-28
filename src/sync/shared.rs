@@ -26,8 +26,23 @@ use crate::controller::{Controller, post, with};
 use super::network::Session;
 use super::profile::{self, Mode, Profile, Projection};
 
-static HTTP: std::sync::LazyLock<crate::pool::Pool> =
-    std::sync::LazyLock::new(|| crate::pool::Pool::new("nexus-share", 4, false));
+struct SharingWorkers {
+    reads: crate::pool::Pool,
+    writes: crate::pool::Pool,
+}
+
+impl SharingWorkers {
+    fn new() -> Self {
+        Self {
+            reads: crate::pool::Pool::new("nexus-share-read", 1, false),
+            writes: crate::pool::Pool::new("nexus-share-write", 1, false),
+        }
+    }
+}
+
+// Keep two C16 feature slots for the account's other features. In particular,
+// the three reads from one refresh can never occupy three slots together.
+static HTTP: std::sync::LazyLock<SharingWorkers> = std::sync::LazyLock::new(SharingWorkers::new);
 
 pub(crate) type Opened = Option<(Entry, io::Result<Projection>, Option<(String, bool)>)>;
 
@@ -771,7 +786,7 @@ impl Controller {
             let Ok(initial) = Profile::read(&path) else { return fetch.done(None) };
             let mut catch_up = CatchUp::new(&initial.replica);
             let mut scratch = initial.replica;
-            HTTP.spawn(move || {
+            HTTP.reads.spawn(move || {
                 let last = loop {
                     let Some(page) = network.record_page(catch_up.cursor()) else { return fetch.done(None) };
                     if !page.more {
@@ -832,7 +847,7 @@ impl Controller {
                 Some(write)
             })();
             let Some(write) = reserved else { return record_idle(serial) };
-            HTTP.spawn(move || {
+            HTTP.writes.spawn(move || {
                 let Some((answer, receipt)) = network.write_record(write) else { return record_idle(serial) };
                 post(move |ctl| {
                     if ctl.sharing.network_serial.get() != serial || !network.active() {
@@ -928,6 +943,30 @@ fn record_idle(serial: u64) {
 mod tests {
     use super::*;
     use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
+
+    #[test]
+    fn a_slow_refresh_leaves_two_feature_slots_free() {
+        use std::sync::mpsc;
+        let workers = SharingWorkers::new();
+        let (started, observed) = mpsc::channel();
+        let (release_read, wait_read) = mpsc::channel();
+        let (release_write, wait_write) = mpsc::channel();
+        let read = started.clone();
+        workers.reads.spawn(move || { read.send("read").unwrap(); let _ = wait_read.recv(); });
+        let write = started.clone();
+        workers.writes.spawn(move || { write.send("write").unwrap(); let _ = wait_write.recv(); });
+        let read = started.clone();
+        workers.reads.spawn(move || { let _ = read.send("second read"); });
+        workers.reads.spawn(move || { let _ = started.send("third read"); });
+        let mut occupied = [observed.recv_timeout(Duration::from_secs(2)).unwrap(), observed.recv_timeout(Duration::from_secs(2)).unwrap()];
+        occupied.sort();
+        assert_eq!(occupied, ["read", "write"]);
+        assert!(observed.recv_timeout(Duration::from_millis(35)).is_err());
+        release_read.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), "second read");
+        assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), "third read");
+        release_write.send(()).unwrap();
+    }
 
     #[test]
     fn opening_many_playlists_in_a_blocked_profile_never_repeats_the_notice() {
