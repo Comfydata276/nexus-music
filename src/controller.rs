@@ -4711,6 +4711,7 @@ impl Controller {
                 let changed = ctl.settings.borrow().offline != on;
                 crate::nexus::offline_is(on);
                 if changed && on {
+                    ctl.shared_session_changed();
                     diagnostics::offline_changed(true);
                 }
                 ctl.set_offline_mode(on);
