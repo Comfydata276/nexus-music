@@ -631,6 +631,9 @@ pub struct QueuePlace {
     /// since: when that device saved it, as the server said (see `nexus_core::handover`).
     /// Kept so that a restart doesn't make the queue this PC's own.
     pub taken: Option<String>,
+    /// The exact Saver transaction which marked a handed-on queue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub handed_mark: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sharing_generation: Option<u64>,
 }

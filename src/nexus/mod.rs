@@ -213,6 +213,10 @@ pub(crate) fn request_link_devices() {
     signin::tell(nexus_core::nexus::client::Happened::Pressed(nexus_core::nexus::client::Press::OpenDevices));
 }
 
+pub(crate) fn link_line_is_live(line: nexus_core::nexus::client::LineId) -> bool {
+    signin::link_line_is_live(line)
+}
+
 pub(crate) fn link_now_ms() -> u64 {
     live::now_ms()
 }

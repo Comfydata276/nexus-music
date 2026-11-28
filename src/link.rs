@@ -2,8 +2,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}};
 
 use slint::{Model, ModelRc, VecModel};
 
@@ -12,7 +13,7 @@ use nexus_core::link::{
     command::Command,
     device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
     message::{Entry, Full, Handed, LiveAsk},
-    moving::{MarkResult, MarkRequest},
+    moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
     view::{Press, RemoteView},
     words::{self, Here},
 };
@@ -24,6 +25,7 @@ use nexus_core::nexus::{
 use nexus_core::requests::{AlbumRef, Library, SongRef};
 use nexus_core::ways::{Owed, Who};
 
+use crate::config::{self, QueuePlace, SavedQueue};
 use crate::controller::{Controller, post};
 use crate::subsonic::Song;
 use crate::ui;
@@ -49,6 +51,7 @@ pub(crate) struct Link {
     rows: RefCell<Vec<(String, LivePeer)>>,
     volume_before_mute: Cell<Option<f64>>,
     account: Cell<Option<u64>>,
+    mark: RefCell<Option<MarkAttempt>>,
 }
 
 impl Link {
@@ -63,6 +66,7 @@ impl Link {
             rows: RefCell::default(),
             volume_before_mute: Cell::new(None),
             account: Cell::new(None),
+            mark: RefCell::default(),
         }
     }
 
@@ -71,6 +75,9 @@ impl Link {
             // The only ordinary player advance inside a core turn is catch_up.
             // It enters Ways already counted. The core counts its return value.
             device.borrow_mut().counted(owed);
+            if let Some(mark) = self.mark.borrow().as_ref() {
+                mark.fence.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -166,8 +173,9 @@ impl Controller {
                 LiveEffect::Work { id, command: Command::Adopt(adopt) } => self.link_find(id, adopt.songs, Find::Adopt),
                 LiveEffect::Work { id, .. } => self.link_finish(id, Find::Add, Songs::default()),
                 LiveEffect::LoadPull { id, queue } => self.link_find(id, queue.songs, Find::Pull),
-                LiveEffect::WriteMark(request) => self.link_mark_unavailable(request),
-                LiveEffect::PauseMarked(_) | LiveEffect::UndoMark(_) => {}
+                LiveEffect::WriteMark(request) => self.write_link_mark(request),
+                LiveEffect::PauseMarked(key) => self.link_turn(|device, turn| device.pause_marked(key, turn)),
+                LiveEffect::UndoMark(key) => self.undo_link_mark(key),
                 LiveEffect::Say(words) => {
                     *self.link.note.borrow_mut() = words.clone();
                     self.toast(words);
@@ -175,10 +183,6 @@ impl Controller {
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
             }
         }
-    }
-
-    fn link_mark_unavailable(self: &Rc<Self>, request: MarkRequest) {
-        self.link_turn(|device, turn| device.mark_finished(request, MarkResult::Failed, turn));
     }
 
     fn link_finish(self: &Rc<Self>, id: AskId, purpose: Find, songs: Songs) {
@@ -338,6 +342,13 @@ impl Controller {
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });
         linked.on_stop_steering(|| { crate::controller::with(Controller::link_let_go); });
+        linked.on_play_here(|| {
+            crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
+                let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
+                let Some(send) = device.play_here(nonce, turn) else { return Vec::new() };
+                vec![send, LiveEffect::Say(words::moving(Here::Pc.this_lower()))]
+            }));
+        });
     }
 
     fn show_link(self: &Rc<Self>) {
@@ -595,5 +606,148 @@ impl LivePlayer for Player<'_> {
             _ => {}
         }
         if ctl.ways.taken() { Carried::Changed } else { Carried::Refused }
+    }
+}
+
+struct MarkAttempt {
+    key: MarkKey,
+    fence: Arc<AtomicBool>,
+    stamp: String,
+    place: PathBuf,
+    installed: Option<InstalledMark>,
+}
+
+impl Controller {
+    pub(crate) fn link_mark_pending(&self) -> bool {
+        self.link.mark.borrow().as_ref().is_some_and(|mark| {
+            mark.installed.is_none() && mark.fence.load(Ordering::Acquire)
+        })
+    }
+
+    pub(crate) fn link_mark_stamp(&self) -> Option<String> {
+        self.link.mark.borrow().as_ref().filter(|mark| mark.installed.is_some()).map(|mark| mark.stamp.clone())
+    }
+
+    pub(crate) fn link_handed_queue(&self) -> bool {
+        self.link_mark_pending() || self.queue_owner.taken().as_deref() == Some(nexus_core::handover::HANDED)
+    }
+
+    pub(crate) fn link_queue_replaced(&self) {
+        self.link_queue_claimed();
+    }
+
+    pub(crate) fn link_queue_claimed(&self) {
+        if let Some(mark) = self.link.mark.borrow_mut().take() {
+            mark.fence.store(false, Ordering::Release);
+        }
+    }
+
+    fn write_link_mark(self: &Rc<Self>, request: MarkRequest) {
+        let key = request.key();
+        let current = self.link.device.as_ref().map(|device| device.borrow().player_version(self.queue_number.get()));
+        let files = self.queue_files().zip(nonce());
+        let Some((current, ((queue, place, _), stamp))) = current.filter(|current| *current == key.player).zip(files)
+        else {
+            return self.link_turn(|device, turn| device.mark_finished(request, MarkResult::Failed, turn));
+        };
+        // Put the ordinary queue and position ahead of the mark on the same Saver.
+        // Until it answers, ordinary position checkpoints cannot replace this mark.
+        self.save_queue();
+        let shape = self.queue_saved.get();
+        let previous = self.queue_owner.taken();
+        let fence = Arc::new(AtomicBool::new(true));
+        let stamp = stamp.to_hex();
+        *self.link.mark.borrow_mut() = Some(MarkAttempt {
+            key, fence: fence.clone(), stamp: stamp.clone(), place: place.clone(), installed: None,
+        });
+        self.fence_shared_queue_handoff();
+        self.saver.transaction(move || {
+            #[cfg(debug_assertions)]
+            if let Some(ms) = std::env::var("NEXUS_TEST_W13_MARK_DELAY_MS").ok().and_then(|delay| delay.parse().ok()) {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            let live = || fence.load(Ordering::Acquire) && crate::nexus::link_line_is_live(key.line);
+            let installed = keep_mark(&request, current, previous, &queue, &place, shape, &stamp, live);
+            post(move |ctl| ctl.link_mark_finished(request, installed, place, stamp));
+        });
+    }
+
+    fn link_mark_finished(
+        self: &Rc<Self>, request: MarkRequest, installed: Option<InstalledMark>, place: PathBuf, stamp: String,
+    ) {
+        let key = request.key();
+        let mut written = false;
+        {
+            let mut active = self.link.mark.borrow_mut();
+            let ours = active.as_mut().filter(|mark| mark.key == key && mark.stamp == stamp);
+            match (ours, installed) {
+                (Some(mark), Some(installed)) if self.queue_number.get() == key.player.queue_number => {
+                    // Install the owner before core's separate final authority checks.
+                    self.queue_owner.taken_up(installed.owner().into());
+                    written = mark.fence.load(Ordering::Acquire);
+                    mark.installed = Some(installed);
+                }
+                (_, Some(installed)) => self.saver.transaction(move || undo_mark_file(&place, &stamp, key, &installed)),
+                _ => {}
+            }
+        }
+        self.link_turn(|device, turn| device.mark_finished(
+            request, if written { MarkResult::Written } else { MarkResult::Failed }, turn,
+        ));
+    }
+
+    fn undo_link_mark(&self, key: MarkKey) {
+        let Some(mark) = self.link.mark.borrow_mut().take_if(|mark| mark.key == key) else { return };
+        mark.fence.store(false, Ordering::Release);
+        if let Some(installed) = mark.installed {
+            if let Some(owner) = installed.compare_and_undo(key, self.queue_number.get(), Some(mark.key)) {
+                if let Some(owner) = owner {
+                    self.queue_owner.taken_up(owner.to_owned());
+                } else {
+                    self.queue_owner.claimed();
+                }
+            }
+            self.saver.transaction(move || undo_mark_file(&mark.place, &mark.stamp, key, &installed));
+        }
+        self.resume_shared_queue_handoff();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keep_mark(
+    request: &MarkRequest, current: PlayerVersion, previous: Option<String>, queue: &Path, place: &Path,
+    shape: u64, stamp: &str, live: impl Fn() -> bool,
+) -> Option<InstalledMark> {
+    if !live() {
+        return None;
+    }
+    let installed = request.install(current, previous)?;
+    let saved = SavedQueue::load(queue)?;
+    let kept_shape = config::queue_shape(&saved.songs, &saved.order, &saved.context, &saved.source, &saved.origins, &saved.source_list);
+    let mut position = QueuePlace::load(place)?;
+    if kept_shape != shape || position.shape != shape || position.sharing_generation != saved.sharing_generation {
+        return None;
+    }
+    // Normal local checkpoints may have used a non-flushing write.
+    std::fs::OpenOptions::new().write(true).open(queue).ok()?.sync_all().ok()?;
+    if !live() {
+        return None;
+    }
+    position.taken = Some(installed.owner().into());
+    position.handed_mark = Some(stamp.to_owned());
+    config::write_surely(place, &serde_json::to_vec(&position).ok()?).ok()?;
+    Some(installed)
+}
+
+fn undo_mark_file(path: &Path, stamp: &str, key: MarkKey, installed: &InstalledMark) {
+    let Some(mut position) = QueuePlace::load(path) else { return };
+    if position.handed_mark.as_deref() != Some(stamp) {
+        return;
+    }
+    let Some(owner) = installed.compare_and_undo(key, key.player.queue_number, Some(key)) else { return };
+    position.taken = owner.map(str::to_owned);
+    position.handed_mark = None;
+    if let Ok(bytes) = serde_json::to_vec(&position) {
+        let _ = config::write_surely(path, &bytes);
     }
 }

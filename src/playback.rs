@@ -2158,6 +2158,9 @@ impl Controller {
     // ---- remembering the queue between runs ----------------------------------------------------
 
     pub fn save_queue(&self) {
+        if self.link_mark_pending() {
+            return;
+        }
         let pb = self.playback.borrow();
         // Note when the queue last really changed, and pass the change on to other devices.
         let fingerprint = queue_fingerprint(&pb);
@@ -2212,6 +2215,7 @@ impl Controller {
         }
         let place = crate::config::QueuePlace {
             shape, cursor: pb.cursor, position: pb.position, stamp, taken: self.queue_owner.taken(),
+            handed_mark: self.link_mark_stamp(),
             sharing_generation: self.shared_queue_place(),
         };
         let write = move || serde_json::to_vec(&place).ok();
@@ -2384,6 +2388,7 @@ impl Controller {
     /// **A whole queue is in the player in place of what was there** (or the player has
     /// been emptied): it has a new number. The one place the number moves.
     fn whole_queue(&self) {
+        self.link_queue_replaced();
         self.queue_number.set(self.queue_number.get() + 1);
     }
 

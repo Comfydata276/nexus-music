@@ -206,6 +206,10 @@ pub(super) fn line_io_allowed() -> bool {
     !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) && !NOT_KEPT.load(Ordering::SeqCst)
 }
 
+pub(super) fn link_line_is_live(line: LineId) -> bool {
+    line_io_allowed() && machine().client.line_is_live(line, live::now_ms())
+}
+
 pub(super) fn link_account() -> Option<(core::AppScope, bool)> {
     let machine = machine();
     let session = machine.client.app_session()?;
