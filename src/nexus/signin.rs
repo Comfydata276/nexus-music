@@ -153,6 +153,14 @@ pub(super) fn line_event(event: LineEvent) {
     }
 }
 
+// A preference change while Offline still belongs to core. Its result cannot send.
+pub(super) fn line_configuration(event: LineEvent) {
+    let mut machine = machine();
+    if machine.started && machine.line.is_some() && !QUITTING.load(Ordering::SeqCst) {
+        line_step(&mut machine, event, live::now_ms());
+    }
+}
+
 fn line_step(machine: &mut Machine, event: LineEvent, at_ms: u64) {
     let given = given();
     let update = machine.client.line_happened(event, at_ms, &given);

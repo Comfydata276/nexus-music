@@ -577,37 +577,44 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
         if ws.get_mut().cancel.check().is_err() {
             return closed;
         }
-        // Alternate ingress and egress even with a full inbox or a continuously busy reader.
-        match inbox.try_recv() {
-            Ok(permit) => {
-                if let Some(LineSend::Text(text)) = signin::line_grant(permit) {
-                    ws.get_mut().frame = true;
-                    ws.get_mut().stream.raw().deadline = Some(now_ms().saturating_add(WRITE_WAIT_MS));
-                    let sent = ws.send(Message::Text(text.expose().into()));
-                    ws.get_mut().stream.raw().deadline = None;
-                    ws.get_mut().frame = false;
-                    if sent.is_err() {
-                        return closed; // Never flush or retry a partially written frame.
-                    }
-                }
+        if drain_inbox(inbox, |permit| {
+            if let Some(LineSend::Text(text)) = signin::line_grant(permit) {
+                let wire = ws.get_mut();
+                wire.frame = true;
+                wire.stream.raw().deadline = Some(now_ms().saturating_add(WRITE_WAIT_MS));
+                let sent = ws.send(Message::Text(text.expose().into()));
+                let wire = ws.get_mut();
+                wire.stream.raw().deadline = None;
+                wire.frame = false;
+                sent?; // Never flush or retry a failed frame.
             }
-            Err(TryRecvError::Disconnected) => return closed,
-            Err(TryRecvError::Empty) => {}
+            Ok(())
+        }).is_err() {
+            return closed;
         }
-        match ws.read() {
-            Ok(Message::Text(text)) => signin::line_event(LineEvent::Text { line, body: AnswerBody::new(text.as_str().as_bytes().to_vec()) }),
-            Ok(Message::Close(_)) => return closed,
-            // The Nexus heartbeat is application text. Stock tungstenite would enqueue
-            // automatic replies to Ping and Close; the unarmed writer cannot emit them.
-            Ok(_) | Err(Error::Capacity(_) | Error::Protocol(_) | Error::Utf8(_)) => return malformed,
-            Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => {
-                let raw = ws.get_mut().stream.raw();
-                let deadline = signin::line_deadline();
-                if raw.wait.ready(&raw.tcp, raw.interest, deadline).is_err() {
-                    return closed;
-                }
+        loop {
+            match ws.read() {
+                Ok(Message::Text(text)) => signin::line_event(LineEvent::Text { line, body: AnswerBody::new(text.as_str().as_bytes().to_vec()) }),
+                Ok(Message::Close(_)) => return closed,
+                // The Nexus heartbeat is text. Never flush an automatic Pong or Close.
+                Ok(_) | Err(Error::Capacity(_) | Error::Protocol(_) | Error::Utf8(_)) => return malformed,
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => return closed,
             }
-            Err(_) => return closed,
+        }
+        let raw = ws.get_mut().stream.raw();
+        if raw.wait.ready(&raw.tcp, raw.interest, signin::line_deadline()).is_err() {
+            return closed;
+        }
+    }
+}
+
+fn drain_inbox(inbox: &Receiver<LinePermit>, mut send: impl FnMut(LinePermit) -> Result<(), Error>) -> Result<(), Error> {
+    loop {
+        match inbox.try_recv() {
+            Ok(permit) => send(permit)?,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => return Err(Error::ConnectionClosed),
         }
     }
 }
@@ -641,6 +648,21 @@ mod tests {
         let first = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (second, _) = listener.accept().unwrap();
         (first, second)
+    }
+
+    #[test]
+    fn a_ready_burst_drains_in_order_before_the_socket_wait() {
+        let (sender, inbox) = mpsc::sync_channel(line::MAX_WAITING_MESSAGES);
+        let line = LineId { account_generation: 1, line_generation: 2 };
+        for serial in 0..line::MAX_WAITING_MESSAGES as u64 {
+            sender.try_send(LinePermit { line, serial }).unwrap();
+        }
+        let mut seen = Vec::new();
+        drain_inbox(&inbox, |permit| {
+            seen.push(permit.serial);
+            Ok(())
+        }).unwrap();
+        assert_eq!(seen, (0..line::MAX_WAITING_MESSAGES as u64).collect::<Vec<_>>());
     }
 
     #[test]
