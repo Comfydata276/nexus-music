@@ -2203,3 +2203,17 @@ mod tests {
         eprintln!("{:<58} {:>7.1} microseconds", "a library of fifty thousand songs put in place", began.elapsed().as_secs_f64() * 1e6 / 20.0);
     }
 }
+
+/// A Nexus peer frame taken off the line. Build this from the Dispatch effect
+/// at ingress, before posting to the player. Its epoch cannot be restamped.
+#[derive(Debug)]
+pub struct MarkedPeer {
+    pub(super) line: crate::nexus::client::LineId,
+    pub(super) frame: crate::nexus::line::FromPeer,
+}
+
+impl MarkedPeer {
+    pub fn at_ingress(line: crate::nexus::client::LineId, frame: crate::nexus::line::FromPeer) -> Self {
+        Self { line, frame }
+    }
+}

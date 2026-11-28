@@ -75,18 +75,7 @@ pub fn no_random(here: Here) -> String {
 
 /// What a device is doing, in a few words, for the list. `age_s` is how old the state is.
 pub fn about(tell: &Tell, age_s: u64) -> String {
-    let mut about = match (tell.steering.is_empty(), tell.busy, tell.title.is_empty(), tell.playing) {
-        (false, ..) => format!("Steering {}", tell.steering),
-        (_, true, _, _) => "In the middle of something…".to_string(),
-        (_, _, true, _) => "Nothing playing".to_string(),
-        (_, _, _, true) => format!("Playing {}", tell.title),
-        (_, _, _, false) => format!("Paused on {}", tell.title),
-    };
-    // (Older than a look and its answer: it says how old it is.)
-    if age_s >= 50 {
-        about.push_str(&format!(" (as of {age_s} seconds ago)"));
-    }
-    about
+    about_player(&tell.steering, tell.busy, &tell.title, tell.playing, age_s)
 }
 
 /// Why something could not be asked of a device just now.
@@ -312,4 +301,45 @@ mod tests {
         assert_eq!(not_sent(Wait::Speaks(SPEAKS + 1), "Den", Here::Pc), "Update Nexus Music on this PC to control Den from here");
         assert_eq!(update_to_move("Den", 1, Here::Pc), "Update Nexus Music on Den to control it from here. Nothing was moved.");
     }
+}
+
+/// A local Play detached the phone from the target without sending a command.
+pub fn phone_took_control(name: &str) -> String {
+    format!("You pressed Play here, so this phone stopped steering {name}. {name} was left as it was.")
+}
+
+/// A taker started, but the handoff fence retired or its mark failed.
+pub fn started_and_kept_playing(name: &str, here: Here) -> String {
+    format!("{name} has started. {} was left as it was. Both may be playing.", here.this())
+}
+
+pub fn live_about(state: &super::message::LiveState, age_s: u64) -> String {
+    about_player(&state.steering, state.busy, &state.title, state.playing, age_s)
+}
+
+fn about_player(steering: &str, busy: bool, title: &str, playing: bool, age_s: u64) -> String {
+    let mut about = match (steering.is_empty(), busy, title.is_empty(), playing) {
+        (false, ..) => format!("Steering {steering}"),
+        (_, true, _, _) => "In the middle of something…".into(),
+        (_, _, true, _) => "Nothing playing".into(),
+        (_, _, _, true) => format!("Playing {title}"),
+        (_, _, _, false) => format!("Paused on {title}"),
+    };
+    if age_s >= 50 {
+        about.push_str(&format!(" (as of {age_s} seconds ago)"));
+    }
+    about
+}
+
+pub fn pull_line_lost(name: &str) -> String {
+    format!("Linking stopped before {name} could be told to pause. {name} may still be playing.")
+}
+
+pub fn cannot_get_playing_queue(name: &str) -> String {
+    format!("{name} has no playing queue to move right now.")
+}
+
+/// The pulled queue audibly started after the giver's stop deadline.
+pub fn took_late(name: &str) -> String {
+    format!("Playing here. It started too late to tell {name} to pause, so {name} may still be playing.")
 }
