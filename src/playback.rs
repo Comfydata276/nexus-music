@@ -1243,6 +1243,7 @@ impl Controller {
                 }
                 self.record_played();
                 self.report_now_playing();
+                self.link_audio_started();
             }
             Event::Finished => {
                 let next = {
@@ -1925,20 +1926,32 @@ impl Controller {
                 }
             }
         }
-        self.show_local_player();
+        let current = self.playback.borrow().current().cloned();
+        if !self.link_steering() {
+            self.show_local_track(current.as_ref());
+        }
+        self.sync_transport();
+        self.sync_queue();
         self.sync_history();
         self.sync_playing();
         self.save_queue();
+        if !self.link_steering() {
+            self.show_local_track_details(current.as_ref());
+        }
     }
 
     pub(crate) fn show_local_player(self: &Rc<Self>) {
-        if self.link_steering() {
-            self.sync_transport();
-            return;
-        }
-        let player = self.ui.global::<ui::Player>();
         let current = self.playback.borrow().current().cloned();
-        match &current {
+        self.show_local_track(current.as_ref());
+        self.sync_transport();
+        self.sync_queue();
+        self.sync_playing();
+        self.show_local_track_details(current.as_ref());
+    }
+
+    fn show_local_track(&self, current: Option<&Song>) {
+        let player = self.ui.global::<ui::Player>();
+        match current {
             Some(song) => {
                 player.set_track(self.track_row(song));
                 player.set_track_id(song.id.as_str().into());
@@ -1955,14 +1968,17 @@ impl Controller {
         }
         player.set_position(self.playback.borrow().position as f32);
         player.set_context(self.playback.borrow().context.as_str().into());
-        self.sync_transport();
-        self.sync_queue();
+    }
+
+    fn show_local_track_details(self: &Rc<Self>, current: Option<&Song>) {
         if matches!(self.current_route(), Some(Route::Lyrics | Route::NowPlaying)) {
             self.load_lyrics();
         }
         self.show_format();
         #[cfg(windows)]
-        self.media_track(current.as_ref());
+        self.media_track(current);
+        #[cfg(not(windows))]
+        let _ = current;
     }
 
     pub fn sync_transport(self: &Rc<Self>) {
@@ -2388,7 +2404,7 @@ impl Controller {
     /// **A whole queue is in the player in place of what was there** (or the player has
     /// been emptied): it has a new number. The one place the number moves.
     fn whole_queue(&self) {
-        self.link_queue_replaced();
+        self.link_clear_mark();
         self.queue_number.set(self.queue_number.get() + 1);
     }
 
@@ -2565,8 +2581,13 @@ impl Controller {
         player.on_seek_by(|seconds| {
             with(|ctl| {
                 let (position, duration) = {
-                    let player = ctl.ui.global::<ui::Player>();
-                    (f64::from(player.get_position()), f64::from(player.get_duration()))
+                    if ctl.link_steering() {
+                        let player = ctl.ui.global::<ui::Player>();
+                        (f64::from(player.get_position()), f64::from(player.get_duration()))
+                    } else {
+                        let local = ctl.playback.borrow();
+                        (local.position, local.current().map_or(0.0, |song| f64::from(song.duration)))
+                    }
                 };
                 // A radio station has no length to move about in.
                 if duration > 0.0 {
@@ -2648,6 +2669,15 @@ impl Controller {
         player.on_queue_moved(|index, delta| {
             with(|ctl| ctl.queue_row_moved(index, delta));
         });
+        player.on_queue_dragged(|index, delta, revision| {
+            with(|ctl| {
+                if revision == ctl.ui.global::<ui::Player>().get_queue_revision() {
+                    ctl.queue_row_moved(index, delta);
+                } else {
+                    ctl.toast(nexus_core::link::words::STEERING_VIEW_CHANGED);
+                }
+            });
+        });
         player.on_choose_sleep(|x, y| {
             with(|ctl| ctl.open_sleep_menu(x, y));
         });
@@ -2702,10 +2732,10 @@ impl Controller {
             let pb = self.playback.borrow();
             let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
             // Play buttons for the list the queue came from pause and resume it.
-            let source = if pb.current().is_some() { pb.source.as_str() } else { "" };
+            let source = if !self.link_steering() && pb.current().is_some() { pb.source.as_str() } else { "" };
             self.ui.global::<ui::App>().set_playing_source(source.into());
             self.ui.global::<ui::View>().set_playing_here(!source.is_empty() && source == key);
-            if !pb.source.is_empty() && pb.source == key { pb.current_origin() } else { None }
+            if !source.is_empty() && source == key { pb.current_origin() } else { None }
         };
         for row in 0..self.tracks_model.row_count() {
             let Some(mut track) = self.tracks_model.row_data(row) else { continue };
@@ -2763,6 +2793,9 @@ impl Controller {
 
     /// Whether the queue was started from the list with this route key.
     pub fn is_playing_from(&self, key: &str) -> bool {
+        if self.link_steering() {
+            return false;
+        }
         let pb = self.playback.borrow();
         !key.is_empty() && pb.source == key && pb.current().is_some()
     }
@@ -2788,6 +2821,7 @@ impl Controller {
             }
             crate::pages::PlaySource::Albums(ids) => {
                 let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
+                let choice = self.link_choice();
                 self.request(
                     move |client| {
                         let mut all = Vec::new();
@@ -2797,6 +2831,7 @@ impl Controller {
                         Ok(all)
                     },
                     move |ctl, result| match result {
+                        _ if !ctl.link_choice_done(choice) => {}
                         Ok(all) => {
                             // Played from this page, though its rows aren't these songs.
                             ctl.play_from.replace(Some(PlayFrom { key, rows: Vec::new(), list: Vec::new() }));

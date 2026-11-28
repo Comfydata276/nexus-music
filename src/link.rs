@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}};
 
-use slint::{Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use nexus_core::link::{
     bind::MarkedPeer,
@@ -14,13 +14,14 @@ use nexus_core::link::{
     device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
     message::{Entry, Full, Handed, LiveAsk},
     moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
+    rule::Waiting,
     view::{Press, RemoteView},
     words::{self, Here},
 };
 use nexus_core::nexus::{
     account::DeviceKind,
     client::{DeviceRow, LineEffect, LineEvent},
-    line::Nonce,
+    line::{Nonce, PlaceList},
 };
 use nexus_core::requests::{AlbumRef, Library, SongRef};
 use nexus_core::ways::{Owed, Who};
@@ -49,9 +50,12 @@ pub(crate) struct Link {
     note: RefCell<String>,
     devices: RefCell<Vec<DeviceRow>>,
     rows: RefCell<Vec<(String, LivePeer)>>,
+    kinds: RefCell<HashMap<u64, DeviceKind>>,
+    queue_menu: RefCell<Option<RemoteView>>,
     volume_before_mute: Cell<Option<f64>>,
     account: Cell<Option<u64>>,
     mark: RefCell<Option<MarkAttempt>>,
+    lookup: Cell<bool>,
 }
 
 impl Link {
@@ -64,9 +68,12 @@ impl Link {
             note: RefCell::default(),
             devices: RefCell::default(),
             rows: RefCell::default(),
+            kinds: RefCell::default(),
+            queue_menu: RefCell::default(),
             volume_before_mute: Cell::new(None),
             account: Cell::new(None),
             mark: RefCell::default(),
+            lookup: Cell::new(false),
         }
     }
 
@@ -87,10 +94,16 @@ impl Link {
 pub(crate) fn ingress(effect: LineEffect) {
     match effect {
         LineEffect::Ready { line, ready } => {
-            post(move |ctl| ctl.link_turn(|device, turn| device.ready(line, ready, turn.now_ms)));
+            post(move |ctl| {
+                ctl.remember_link_kinds(&ready.places);
+                ctl.link_turn(|device, turn| device.ready(line, ready, turn.now_ms));
+            });
         }
         LineEffect::Places { line, places } => {
-            post(move |ctl| ctl.link_turn(|device, turn| device.places(line, places, turn.now_ms)));
+            post(move |ctl| {
+                ctl.remember_link_kinds(&places);
+                ctl.link_turn(|device, turn| device.places(line, places, turn.now_ms));
+            });
         }
         LineEffect::Cancel { line } => {
             post(move |ctl| ctl.link_turn(|device, turn| device.close(line, turn.now_ms)));
@@ -197,6 +210,9 @@ impl Controller {
     }
 
     fn link_find(self: &Rc<Self>, id: AskId, ids: Vec<String>, purpose: Find) {
+        if self.link.lookup.replace(true) {
+            return self.link_finish(id, purpose, Songs::default());
+        }
         let index = crate::search::current();
         let client = matches!(purpose, Find::Add).then(|| self.client()).flatten();
         self.api_pool.spawn(move || {
@@ -218,7 +234,10 @@ impl Controller {
                     }
                 }
             }
-            post(move |ctl| ctl.link_finish(id, purpose, Songs(found)));
+            post(move |ctl| {
+                ctl.link.lookup.set(false);
+                ctl.link_finish(id, purpose, Songs(found));
+            });
         });
     }
 }
@@ -241,11 +260,76 @@ impl Controller {
             return false;
         }
         let view = self.link.shown.borrow().clone();
+        self.link_press_view(view.as_ref(), press);
+        true
+    }
+
+    fn link_press_view(self: &Rc<Self>, view: Option<&RemoteView>, press: Press) {
         self.link_turn(|device, turn| nonce().map_or_else(
             || vec![LiveEffect::Say(words::no_random(Here::Pc))],
-            |nonce| device.press(view.as_ref(), press, nonce, turn),
+            |nonce| device.press(view, press, nonce, turn),
         ));
+    }
+
+    pub(crate) fn link_queue_menu(&self, opened: bool) {
+        *self.link.queue_menu.borrow_mut() = if opened { self.link.shown.borrow().clone() } else { None };
+    }
+
+    pub(crate) fn link_remove_from_menu(self: &Rc<Self>, offset: usize) -> bool {
+        let Some(view) = self.link.queue_menu.borrow_mut().take() else { return false };
+        if self.link_steering() {
+            self.link_press_view(Some(&view), Press::Remove(offset));
+        } else {
+            self.toast(words::STEERING_VIEW_CHANGED);
+        }
         true
+    }
+
+    pub(crate) fn link_choice(&self) -> LinkChoice {
+        let Some(device) = &self.link.device else { return LinkChoice::Local(None) };
+        if !self.settings.borrow().link_devices {
+            return LinkChoice::Local(None);
+        }
+        let mut device = device.borrow_mut();
+        if device.steering().is_some() {
+            LinkChoice::Remote(device.selected_peer())
+        } else {
+            LinkChoice::Local(Some(device.local_wait(crate::nexus::link_now_ms(), 60_000)))
+        }
+    }
+
+    pub(crate) fn link_choice_done(&self, choice: LinkChoice) -> bool {
+        let Some(device) = &self.link.device else { return true };
+        let mut device = device.borrow_mut();
+        let still = match choice {
+            LinkChoice::Local(None) => true,
+            LinkChoice::Local(Some(waiting)) => {
+                device.local_done(waiting);
+                device.steering().is_none()
+            }
+            LinkChoice::Remote(Some(peer)) => device.selected_peer() == Some(peer) && authorized(peer, crate::nexus::link_now_ms()),
+            LinkChoice::Remote(None) => false,
+        };
+        drop(device);
+        if !still {
+            self.toast(words::STEERING_VIEW_CHANGED);
+        }
+        still
+    }
+
+    pub(crate) fn link_audio_started(self: &Rc<Self>) {
+        if !enabled() || !self.settings.borrow().link_devices
+            || self.link.device.as_ref().is_none_or(|device| device.try_borrow().is_err())
+        {
+            return;
+        }
+        if self.link_facts().sounding_queue.is_some() {
+            self.link_turn(|device, turn| device.poll(nonce(), turn));
+        }
+    }
+
+    fn remember_link_kinds(&self, places: &PlaceList) {
+        *self.link.kinds.borrow_mut() = places.as_slice().iter().map(|place| (place.device.get(), place.kind)).collect();
     }
 
     pub(crate) fn link_mute(self: &Rc<Self>) -> bool {
@@ -382,10 +466,11 @@ impl Controller {
             )
         };
         let roster = self.link.devices.borrow();
+        let kinds = self.link.kinds.borrow();
         let name = |id, name: &str| {
             let duplicates = roster.iter().filter(|row| row.name == name).count() > 1
                 || rows.iter().filter(|row| row.name == name).count() > 1;
-            let kind = roster.iter().find(|row| row.id == id).map(|row| row.kind);
+            let kind = kinds.get(&id).copied().or_else(|| roster.iter().find(|row| row.id == id).map(|row| row.kind));
             if duplicates {
                 let kind = if kind == Some(DeviceKind::Phone) { "Phone" } else { "PC" };
                 format!("{name} ({kind} {id})")
@@ -413,6 +498,7 @@ impl Controller {
                 name: name(row.id, &row.name).into(), about: words::NOT_HERE.into(), ..Default::default()
             }));
         drop(roster);
+        drop(kinds);
         *self.link.rows.borrow_mut() = keys;
         if !global.get_devices().iter().eq(list.iter().cloned()) {
             global.set_devices(ModelRc::new(VecModel::from(list)));
@@ -436,6 +522,7 @@ impl Controller {
         if steering {
             self.show_link_player(view, now_ms, before);
         } else if before {
+            self.bump_link_queue_revision();
             self.link.shown.borrow_mut().take();
             self.link.volume_before_mute.set(None);
             self.ui.global::<ui::Player>().set_queue_cursor(-1);
@@ -451,6 +538,11 @@ impl Controller {
             if !was_steering || previous != next {
                 self.ui.global::<ui::Player>().set_queue_cursor(-1);
                 self.link.volume_before_mute.set(None);
+            }
+            let old_view = shown.as_ref().map(|view| (view.peer, view.against, view.stale));
+            let new_view = view.as_ref().map(|view| (view.peer, view.against, view.stale));
+            if old_view != new_view {
+                self.bump_link_queue_revision();
             }
             let changed = !was_steering || shown.as_ref().map(|view| &view.player.full) != view.as_ref().map(|view| &view.player.full);
             *shown = view;
@@ -493,11 +585,22 @@ impl Controller {
         self.media_playing(playing, position);
     }
 
+    fn bump_link_queue_revision(&self) {
+        let player = self.ui.global::<ui::Player>();
+        player.set_queue_revision(player.get_queue_revision().wrapping_add(1));
+    }
+
     fn link_track(&self, song: &Song) -> ui::Track {
         let mut track = self.track_row(song);
         track.unavailable = false;
         track
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LinkChoice {
+    Local(Option<Waiting>),
+    Remote(Option<LivePeer>),
 }
 
 fn song_of(entry: &Entry) -> Song {
@@ -661,11 +764,7 @@ impl Controller {
         enabled() && (self.link_mark_pending() || self.queue_owner.taken().as_deref() == Some(nexus_core::handover::HANDED))
     }
 
-    pub(crate) fn link_queue_replaced(&self) {
-        self.link_queue_claimed();
-    }
-
-    pub(crate) fn link_queue_claimed(&self) {
+    pub(crate) fn link_clear_mark(&self) {
         if let Some(mark) = self.link.mark.borrow_mut().take() {
             mark.fence.store(false, Ordering::Release);
         }
@@ -681,6 +780,7 @@ impl Controller {
         };
         // Put the ordinary queue and position ahead of the mark on the same Saver.
         // Until it answers, ordinary position checkpoints cannot replace this mark.
+        self.link_clear_mark();
         self.save_queue();
         let shape = self.queue_saved.get();
         let previous = self.queue_owner.taken();

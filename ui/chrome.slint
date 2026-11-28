@@ -822,8 +822,9 @@ component QueueRow inherits Rectangle {
     in property <bool> focused;
     callback play;
     callback menu(x: length, y: length);
-    callback reordered(from: int, delta: int);
+    callback reordered(from: int, delta: int, revision: int);
     callback nudge(by: length);
+    property <int> drag-revision;
 
     height: 64px;
     border-radius: 6px;
@@ -838,7 +839,7 @@ component QueueRow inherits Rectangle {
         count: root.count;
         list-top: root.list-top;
         list-bottom: root.list-bottom;
-        moved(from, delta) => { root.reordered(from, delta); }
+        moved(from, delta) => { root.reordered(from, delta, root.drag-revision); }
         nudge(by) => { root.nudge(by); }
     }
 
@@ -854,6 +855,7 @@ component QueueRow inherits Rectangle {
                 root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
             if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.drag-revision = Player.queue-revision;
                 reorder.press(self.mouse-y);
             }
             if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
@@ -1267,7 +1269,7 @@ export component QueuePanel inherits Rectangle {
                         list-bottom: upcoming.absolute-position.y + upcoming.height;
                         play => { Player.queue-activated(index); }
                         menu(x, y) => { Player.queue-menu(index, x, y); }
-                        reordered(from, delta) => { Player.queue-moved(from, delta); }
+                        reordered(from, delta, revision) => { Player.queue-dragged(from, delta, revision); }
                         nudge(by) => {
                             upcoming.content-y = clamp(upcoming.content-y + by, min(0px, upcoming.visible-height - upcoming.content-height), 0px);
                         }
@@ -1403,7 +1405,7 @@ export component ConnectPanel inherits Rectangle {
                     Rectangle {
                         height: device.update == "" ? 54px : 78px;
                         horizontal-stretch: 1;
-                        background: device.selected || row.has-hover && device.ready ? Theme.hover : transparent;
+                        background: device.selected || (row.has-hover && device.ready) ? Theme.hover : transparent;
                         border-radius: 7px;
                         opacity: device.ready || device.update != "" ? 1 : 0.55;
                         accessible-role: button;

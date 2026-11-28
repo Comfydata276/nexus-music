@@ -499,6 +499,8 @@ export global Player {
     callback choose-sleep(x: length, y: length);
     // The queue row at `index` was dragged `delta` places down (or up, when negative).
     callback queue-moved(index: int, delta: int);
+    in property <int> queue-revision;
+    callback queue-dragged(index: int, delta: int, revision: int);
     callback history-activated(index: int);
     callback history-menu(index: int, x: length, y: length);
 

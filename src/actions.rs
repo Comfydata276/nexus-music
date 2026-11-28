@@ -94,6 +94,7 @@ impl Controller {
     }
 
     fn open_menu(&self, target: Target, title: &str, entries: Vec<ui::MenuEntry>, x: f32, y: f32) {
+        self.link_queue_menu(false);
         let menu = self.ui.global::<ui::Menu>();
         menu.set_title(title.into());
         menu.set_entries(ModelRc::new(VecModel::from(entries.clone())));
@@ -304,6 +305,9 @@ impl Controller {
         };
         if let Some(song) = song {
             self.song_menu(song, None, (index >= 0).then_some(index as usize), x, y);
+            if self.link_steering() {
+                self.link_queue_menu(true);
+            }
         }
     }
 
@@ -674,23 +678,29 @@ impl Controller {
         match (id, &target) {
             ("play", _) => self.play_target(target, name),
             ("play-next", _) => {
+                let choice = self.link_choice();
                 self.with_songs_or(
                     target,
                     move |ctl, songs| {
-                        ctl.enqueue(songs, true);
-                        ctl.toast("Playing next");
+                        if ctl.link_choice_done(choice) && !ctl.link_add(&songs, true) {
+                            ctl.enqueue(songs, true);
+                            ctl.toast("Playing next");
+                        }
                     },
-                    |_| {},
+                    move |ctl| { ctl.link_choice_done(choice); },
                 )
             }
             ("add-queue", _) => {
+                let choice = self.link_choice();
                 self.with_songs_or(
                     target,
                     move |ctl, songs| {
-                        ctl.enqueue(songs, false);
-                        ctl.toast("Added to queue");
+                        if ctl.link_choice_done(choice) && !ctl.link_add(&songs, false) {
+                            ctl.enqueue(songs, false);
+                            ctl.toast("Added to queue");
+                        }
                     },
-                    |_| {},
+                    move |ctl| { ctl.link_choice_done(choice); },
                 )
             }
             ("pl-new", _) => self.with_songs(target, |ctl, songs| ctl.prompt_new_playlist(songs)),
@@ -708,7 +718,11 @@ impl Controller {
             ("remove-playlist", Target::Song { playlist: Some((playlist, index)), .. }) => {
                 self.remove_from_playlist(playlist.clone(), *index)
             }
-            ("remove-queue", Target::Song { upcoming: Some(offset), .. }) => self.remove_upcoming(*offset),
+            ("remove-queue", Target::Song { upcoming: Some(offset), .. }) => {
+                if !self.link_remove_from_menu(*offset) {
+                    self.remove_upcoming(*offset);
+                }
+            }
             ("star-all", Target::Songs { songs, .. }) | ("unstar-all", Target::Songs { songs, .. }) => {
                 let like = id == "star-all";
                 // Only the songs this changes anything for, each once.
@@ -1377,10 +1391,14 @@ impl Controller {
     }
 
     fn start_radio(self: &Rc<Self>, seed: Song) {
+        let choice = self.link_choice();
         let id = seed.id.clone();
         self.request(
             move |client| client.similar_songs(&id, 60),
             move |ctl, result| {
+                if !ctl.link_choice_done(choice) {
+                    return;
+                }
                 let similar = result.unwrap_or_default();
                 if similar.is_empty() {
                     ctl.toast("No similar songs found. Radio needs Last.fm set up in Navidrome.");
@@ -1436,9 +1454,13 @@ impl Controller {
             Target::Playlist { id, .. } => Some(id.clone()),
             _ => None,
         };
+        let choice = self.link_choice();
         self.with_songs_or(
             target,
             move |ctl, all| {
+                if !ctl.link_choice_done(choice) {
+                    return;
+                }
                 // A playlist plays in the order its page shows it in.
                 let rows: Vec<usize> = match &playlist {
                     Some(id) => ctl.playlist_order(id, &all),
@@ -1449,7 +1471,7 @@ impl Controller {
                 ctl.play_from.replace(source.map(|key| crate::playback::PlayFrom { key, rows, list }));
                 ctl.play_songs(songs, 0, &name, true)
             },
-            |_| {},
+            move |ctl| { ctl.link_choice_done(choice); },
         );
     }
 

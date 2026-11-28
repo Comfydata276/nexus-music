@@ -118,7 +118,7 @@ impl Controller {
         self.link.counted(owed);
         if owed.claim {
             if press.claims_shared_queue() || self.shared_enabled().is_none() {
-                self.link_queue_claimed();
+                self.link_clear_mark();
             }
             self.claim_queue(press);
         }
