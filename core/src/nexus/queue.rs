@@ -1,0 +1,595 @@
+//! Saved queues and the account's authority (§15.11). Queue writes use the same
+//! durable stream as record edits. The caller supplies checked scope, clocks and
+//! live places and commits each new disposition atomically with its receipt.
+
+use super::{
+    account::{self, DeviceId, RequestHead},
+    line::PlaceId,
+    wire::{self, BadMessage, Fields, Value},
+    write::{self, Identity, Numbered, Operation, Scope, Semantic, StoredReceipt},
+};
+use crate::{
+    handover::{QUEUE_AHEAD, QUEUE_BEHIND},
+    link::{command::MOST_CONTEXT, text},
+    time::CLOCK_SLACK,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+#[path = "../handover/sharing.rs"]
+mod sharing;
+pub use sharing::*;
+
+pub const MAX_ID_BYTES: usize = 256;
+pub const MAX_CONTEXT_CHARS: usize = MOST_CONTEXT;
+pub const SAVE_BYTES: usize = 256 * 1024;
+pub const READ_BYTES: usize = 1024;
+pub const MAX_SAVE_AGE: i64 = 30;
+pub const MAX_SAMPLE_AGE: u64 = 300;
+pub const MAX_SAMPLE_UNCERTAINTY: i64 = 30;
+pub const SOUND_FOR: i64 = 90;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Queue {
+    ids: Vec<String>,
+    current: String,
+    index: usize,
+    position_ms: u64,
+    queued: usize,
+    context: String,
+}
+
+impl Queue {
+    pub fn new(
+        ids: Vec<String>, current: String, index: usize, position_ms: u64, queued: usize,
+        context: String,
+    ) -> Result<Self, BadMessage> {
+        if ids.len() > QUEUE_BEHIND + QUEUE_AHEAD || ids.iter().any(|id| id.len() > MAX_ID_BYTES) {
+            return Err(BadMessage::TooLarge);
+        }
+        if ids.get(index) != Some(&current)
+            || index > QUEUE_BEHIND
+            || ids.len() - index > QUEUE_AHEAD
+            || queued >= ids.len() - index
+            || ids.iter().any(|id| id.is_empty() || id.chars().any(char::is_control))
+            || text::cut(&context, MAX_CONTEXT_CHARS) != context
+        {
+            return Err(BadMessage::Form);
+        }
+        Ok(Self { ids, current, index, position_ms, queued, context })
+    }
+
+    pub fn ids(&self) -> &[String] { &self.ids }
+    pub fn current(&self) -> &str { &self.current }
+    pub fn index(&self) -> usize { self.index }
+    pub fn position_ms(&self) -> u64 { self.position_ms }
+    pub fn queued(&self) -> usize { self.queued }
+    pub fn context(&self) -> &str { &self.context }
+}
+
+impl Value for Queue {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Input {
+            ids: Vec<String>,
+            current: String,
+            index: usize,
+            position_ms: u64,
+            queued: usize,
+            context: String,
+        }
+        let input: Input = wire::plain_json(raw.get())?;
+        Self::new(input.ids, input.current, input.index, input.position_ms, input.queued, input.context)
+    }
+}
+impl wire::Message for Queue {
+    const MAX_BYTES: usize = SAVE_BYTES;
+}
+
+/// Frozen with the write number. The capture's own time prevents an old position
+/// from acquiring a new life just by changing the transport's send time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Capture {
+    queue: Queue,
+    observed_revision: u64,
+    claimed_at: i64,
+    captured_at: i64,
+    sounding: bool,
+    place: Option<PlaceId>,
+}
+
+impl Capture {
+    fn new(
+        queue: Queue, observed_revision: u64, claimed_at: i64, captured_at: i64,
+        sounding: bool, place: Option<PlaceId>,
+    ) -> Result<Self, BadMessage> {
+        if claimed_at <= 0 || claimed_at > captured_at || (!sounding && place.is_some()) {
+            return Err(BadMessage::Form);
+        }
+        Ok(Self { queue, observed_revision, claimed_at, captured_at, sounding, place })
+    }
+
+    pub fn queue(&self) -> &Queue { &self.queue }
+    pub fn observed_revision(&self) -> u64 { self.observed_revision }
+    pub fn claimed_at(&self) -> i64 { self.claimed_at }
+    pub fn captured_at(&self) -> i64 { self.captured_at }
+    pub fn sounding(&self) -> bool { self.sounding }
+    pub fn place(&self) -> Option<PlaceId> { self.place }
+}
+
+impl Value for Capture {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let f = exact(raw, 6)?;
+        Self::new(f.get("queue")?, f.get("observed_revision")?, signed(&f, "claimed_at")?,
+            signed(&f, "captured_at")?, f.get("sounding")?, f.get("place")?)
+    }
+}
+impl wire::Message for Capture {
+    const MAX_BYTES: usize = SAVE_BYTES;
+}
+impl Semantic for Capture {
+    const OPERATION: Operation = Operation::Queue;
+
+    fn canonical(&self) -> Result<Vec<u8>, BadMessage> {
+        serde_json::to_vec(self).map_err(|_| BadMessage::Form)
+    }
+}
+
+fn exact(raw: &RawValue, count: usize) -> Result<Fields<'_>, BadMessage> {
+    let fields = Fields::read(raw)?;
+    if fields.0.len() != count {
+        return Err(BadMessage::Form);
+    }
+    Ok(fields)
+}
+
+fn signed(fields: &Fields<'_>, field: &str) -> Result<i64, BadMessage> {
+    wire::plain_json(fields.0.get(field).ok_or(BadMessage::Form)?.get())
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct SaveRequest {
+    pub head: RequestHead,
+    pub write: Numbered<Capture>,
+    pub sent_at: i64,
+}
+
+impl Value for SaveRequest {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let f = exact(raw, 3)?;
+        Ok(Self { head: f.get("head")?, write: f.get("write")?, sent_at: signed(&f, "sent_at")? })
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        if self.head.restore != self.write.scope.restore {
+            return Err(BadMessage::Form);
+        }
+        Ok(())
+    }
+}
+impl wire::Message for SaveRequest {
+    const MAX_BYTES: usize = SAVE_BYTES;
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ReadRequest {
+    pub head: RequestHead,
+}
+impl Value for ReadRequest {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        Ok(Self { head: exact(raw, 1)?.get("head")? })
+    }
+}
+impl wire::Message for ReadRequest {
+    const MAX_BYTES: usize = READ_BYTES;
+}
+
+/// Inclusive time bounds, in Unix seconds when used on a queue. A claim only
+/// beats another when it could not have been made at or before that other claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct TimeRange {
+    pub earliest: i64,
+    pub latest: i64,
+}
+impl TimeRange {
+    fn after(self, other: Self) -> bool {
+        self.earliest > other.latest
+    }
+}
+impl Value for TimeRange {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let f = exact(raw, 2)?;
+        let earliest = signed(&f, "earliest")?;
+        let latest = signed(&f, "latest")?;
+        if earliest > latest {
+            return Err(BadMessage::Form);
+        }
+        Ok(Self { earliest, latest })
+    }
+}
+
+/// A checked server-minus-device offset interval. Adapters derive it from an
+/// authenticated exchange, discard it on clock/network/scope changes, and track
+/// elapsed age on a monotonic clock. Time values in the protocol are whole seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockSample(TimeRange);
+
+impl ClockSample {
+    pub fn new(min_offset: i64, max_offset: i64) -> Option<Self> {
+        if min_offset > max_offset
+            || min_offset < -CLOCK_SLACK
+            || max_offset > CLOCK_SLACK
+            || max_offset - min_offset > MAX_SAMPLE_UNCERTAINTY
+        {
+            return None;
+        }
+        Some(Self(TimeRange { earliest: min_offset, latest: max_offset }))
+    }
+
+    /// The server read its clock between the local start and finish. Include any
+    /// additional uncertainty from the transport's time encoding in new() instead.
+    pub fn measured(device_started: i64, server_at: i64, device_finished: i64) -> Option<Self> {
+        Self::new(server_at.checked_sub(device_finished)?, server_at.checked_sub(device_started)?)
+    }
+
+    fn server_time(self, device_at: i64) -> Option<TimeRange> {
+        Some(TimeRange {
+            earliest: device_at.checked_add(self.0.earliest)?,
+            latest: device_at.checked_add(self.0.latest)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ClockReading {
+    pub sample: ClockSample,
+    pub age_seconds: u64,
+}
+
+impl ClockReading {
+    fn fresh(self) -> Option<ClockSample> {
+        (self.age_seconds <= MAX_SAMPLE_AGE).then_some(self.sample)
+    }
+
+    /// Translate from backend Unix seconds into the viewing device's clock.
+    pub fn device_time(self, server_time: TimeRange) -> Option<TimeRange> {
+        let ClockSample(offset) = self.fresh()?;
+        Some(TimeRange {
+            earliest: server_time.earliest.checked_sub(offset.latest)?,
+            latest: server_time.latest.checked_sub(offset.earliest)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sound {
+    #[default]
+    Unknown,
+    Now,
+    WasSounding,
+}
+
+/// Durable latest save for one device. A place is kept only when it proved sound
+/// at acceptance; its continued presence is always tested against the registry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DeviceSave {
+    pub entry: Authority,
+    pub sounding_place: Option<PlaceId>,
+}
+
+impl DeviceSave {
+    pub fn sound(&self, current_place: Option<PlaceId>, now: i64) -> Sound {
+        match self.sounding_place {
+            None => Sound::Unknown,
+            Some(place) if current_place == Some(place)
+                && (0..SOUND_FOR).contains(&now.saturating_sub(self.entry.saved_at)) => Sound::Now,
+            Some(_) => Sound::WasSounding,
+        }
+    }
+}
+
+impl Value for DeviceSave {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let f = exact(raw, 2)?;
+        Ok(Self { entry: f.get("entry")?, sounding_place: f.get("sounding_place")? })
+    }
+}
+impl wire::Message for DeviceSave {
+    const MAX_BYTES: usize = SAVE_BYTES;
+}
+
+/// The current authority's queue in a response, or the payload of a stored device
+/// save. All times here are on the backend's clock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Authority {
+    pub device: DeviceId,
+    pub claimed_at: TimeRange,
+    pub saved_at: i64,
+    pub queue: Queue,
+}
+
+impl Value for Authority {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let f = exact(raw, 4)?;
+        let claimed_at: TimeRange = f.get("claimed_at")?;
+        let saved_at = signed(&f, "saved_at")?;
+        if saved_at <= 0 || claimed_at.latest > saved_at {
+            return Err(BadMessage::Form);
+        }
+        Ok(Self { device: f.get("device")?, claimed_at, saved_at, queue: f.get("queue")? })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct View {
+    pub revision: u64,
+    pub authority: Option<Authority>,
+    pub sound: Sound,
+}
+
+impl Value for View {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let f = exact(raw, 3)?;
+        let view = Self {
+            revision: f.get("revision")?,
+            authority: f.get("authority")?,
+            sound: wire::plain_json(f.0.get("sound").ok_or(BadMessage::Form)?.get())?,
+        };
+        if !view.valid() {
+            return Err(BadMessage::Form);
+        }
+        Ok(view)
+    }
+}
+
+impl View {
+    fn valid(&self) -> bool {
+        if self.authority.is_some() {
+            self.revision > 0
+        } else {
+            self.sound == Sound::Unknown
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadAnswer {
+    Current(View),
+    Clock,
+}
+
+impl Value for ReadAnswer {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        if raw.get().starts_with('"') {
+            return wire::read_text(raw, |word| (word == "clock").then_some(Self::Clock));
+        }
+        let (_, raw) = exact(raw, 1)?.select(&["current"])?;
+        Ok(Self::Current(View::read(raw)?))
+    }
+}
+impl account::ReplyResult for ReadAnswer {
+    const MAX_DONE_BYTES: usize = wire::BODY_MAX_BYTES;
+
+    fn agrees(&self, _: &account::Receipt) -> bool {
+        match self {
+            Self::Current(view) => view.valid(),
+            Self::Clock => true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Refused {
+    Clock,
+    Late,
+    FutureRevision,
+    RevisionExhausted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Stored(Authority),
+    Refused(Refused),
+}
+
+impl Value for Outcome {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        match exact(raw, 1)?.select(&["stored", "refused"])? {
+            ("stored", raw) => Ok(Self::Stored(Authority::read(raw)?)),
+            (_, raw) => Ok(Self::Refused(wire::plain_json(raw.get())?)),
+        }
+    }
+}
+
+/// Immutable terminal answer. A repeated receipt can report its historic queue and
+/// watermark, but carries no live sound assertion to age or inadvertently refresh.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SaveAnswer {
+    pub identity: Identity,
+    pub revision: u64,
+    pub outcome: Outcome,
+}
+
+impl Value for SaveAnswer {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let f = exact(raw, 3)?;
+        Ok(Self { identity: f.get("identity")?, revision: f.get("revision")?, outcome: f.get("outcome")? })
+    }
+}
+impl account::ReplyResult for SaveAnswer {
+    const MAX_DONE_BYTES: usize = wire::BODY_MAX_BYTES;
+
+    fn agrees(&self, receipt: &account::Receipt) -> bool {
+        let scope = self.identity.scope;
+        self.identity.operation == Operation::Queue
+            && scope.backend == receipt.stamp.backend
+            && scope.account == receipt.stamp.account
+            && scope.restore == receipt.stamp.restore
+            && (self.revision > 0 || matches!(self.outcome, Outcome::Refused(_)))
+    }
+}
+
+/// The account's latest authority revision and the saved row to which it points.
+/// A missing row (e.g. after device removal) can have a nonzero revision.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct State<'a> {
+    pub revision: u64,
+    pub authority: Option<&'a DeviceSave>,
+}
+
+pub struct SaveTurn<'a> {
+    pub state: State<'a>,
+    /// Other potentially sounding saves for this account. The authority row is
+    /// considered separately, whether or not it is included here.
+    pub candidates: &'a [&'a DeviceSave],
+    pub current_place: &'a dyn Fn(DeviceId) -> Option<PlaceId>,
+    pub clock: Option<ClockReading>,
+    /// Backend time when the complete request arrived.
+    pub received_at: i64,
+    /// Backend time in the serialized write turn.
+    pub now: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveDecision<'a> {
+    /// Commit receipt, high-water mark, per-device row if any, and authority if
+    /// changed. Notify only after that commit.
+    New {
+        answer: SaveAnswer,
+        store: Option<DeviceSave>,
+        authority_changed: bool,
+    },
+    Previous(&'a SaveAnswer),
+    ConflictingReuse,
+    TooOld,
+}
+
+impl SaveTurn<'_> {
+    fn claim(&self, capture: &Capture, sent_at: i64) -> Result<TimeRange, Refused> {
+        let clock = self.clock.and_then(ClockReading::fresh).ok_or(Refused::Clock)?;
+        if self.received_at <= 0 || self.received_at > self.now || capture.captured_at > sent_at {
+            return Err(Refused::Clock);
+        }
+        let sent = clock.server_time(sent_at).ok_or(Refused::Clock)?;
+        if sent.earliest > self.received_at {
+            return Err(Refused::Clock);
+        }
+        let captured = clock.server_time(capture.captured_at).ok_or(Refused::Clock)?;
+        if self.received_at.saturating_sub(captured.earliest) > MAX_SAVE_AGE {
+            return Err(Refused::Late);
+        }
+        let mut claimed = clock.server_time(capture.claimed_at).ok_or(Refused::Clock)?;
+        claimed.latest = claimed.latest.min(self.received_at);
+        Ok(claimed)
+    }
+
+    fn current_sound(&self, save: &DeviceSave) -> Sound {
+        save.sound((self.current_place)(save.entry.device), self.now)
+    }
+
+    fn winner<'a>(&'a self, mine: &'a DeviceSave, observed: u64) -> &'a DeviceSave {
+        let incumbent = self.state.authority;
+        let others = incumbent.filter(|save| save.entry.device != mine.entry.device);
+        if self.current_sound(mine) == Sound::Now {
+            let sounding = others.into_iter().chain(self.candidates.iter().copied()).filter(|save| {
+                save.entry.device != mine.entry.device && self.current_sound(save) == Sound::Now
+            });
+            let latest = sounding.clone().map(|save| save.entry.claimed_at.latest).max();
+            // Rows 1–2. The challenger must be later than every sounding contender.
+            if latest.is_none_or(|latest| mine.entry.claimed_at.earliest > latest) {
+                return mine;
+            }
+            if let Some(newest) = sounding.max_by_key(|save| (save.entry.claimed_at.earliest, save.entry.device)) {
+                // Preserve a sounding incumbent on a tie. Its own new
+                // save replaces the old observation when it is the requester.
+                let incumbent = incumbent.map(|save| if save.entry.device == mine.entry.device { mine } else { save });
+                if let Some(incumbent) = incumbent.filter(|save| {
+                    self.current_sound(save) == Sound::Now && !newest.entry.claimed_at.after(save.entry.claimed_at)
+                }) {
+                    return incumbent;
+                }
+                return newest;
+            }
+        }
+        match others {
+            // Row 3 takes precedence over having looked.
+            Some(other) if self.current_sound(other) == Sound::Now => other,
+            // Row 5: a stale view plus an older, tied or ambiguous claim loses.
+            Some(other) if observed != self.state.revision && !mine.entry.claimed_at.after(other.entry.claimed_at) => other,
+            // Row 4, or no competing incumbent.
+            _ => mine,
+        }
+    }
+}
+
+/// Decide with the floor, original outcome and queue rows from the same transaction.
+/// The authenticated scope and current proof must still hold in that write turn.
+pub fn save<'a>(
+    request: &SaveRequest, scope: Scope, floor: u64, receipt: Option<&'a StoredReceipt<SaveAnswer>>,
+    turn: SaveTurn<'_>,
+) -> Result<SaveDecision<'a>, BadMessage> {
+    request.check()?;
+    let identity = request.write.identity()?;
+    let now = turn.now.try_into().map_err(|_| BadMessage::Form)?;
+    match write::decide(&identity, scope, floor, receipt, now) {
+        write::Decision::New => {}
+        write::Decision::Previous(answer) => return Ok(SaveDecision::Previous(answer)),
+        write::Decision::ConflictingReuse => return Ok(SaveDecision::ConflictingReuse),
+        write::Decision::TooOld => return Ok(SaveDecision::TooOld),
+    }
+
+    let revision = turn.state.revision;
+    let refused = |reason| Ok(SaveDecision::New {
+        answer: SaveAnswer { identity, revision, outcome: Outcome::Refused(reason) },
+        store: None,
+        authority_changed: false,
+    });
+    let capture = &request.write.payload;
+    let claimed_at = match turn.claim(capture, request.sent_at) {
+        Ok(claim) => claim,
+        Err(reason) => return refused(reason),
+    };
+    if capture.observed_revision > revision {
+        return refused(Refused::FutureRevision);
+    }
+
+    let mine = DeviceSave {
+        entry: Authority { device: scope.device, claimed_at, saved_at: turn.received_at, queue: capture.queue.clone() },
+        sounding_place: capture.place.filter(|place| Some(*place) == (turn.current_place)(scope.device)),
+    };
+    let winner = turn.winner(&mine, capture.observed_revision);
+    let authority_changed = winner.entry.device == scope.device
+        || turn.state.authority.is_none_or(|old| old.entry.device != winner.entry.device);
+    let revision = if authority_changed {
+        let Some(revision) = revision.checked_add(1) else { return refused(Refused::RevisionExhausted) };
+        revision
+    } else {
+        revision
+    };
+
+    Ok(SaveDecision::New {
+        answer: SaveAnswer { identity, revision, outcome: Outcome::Stored(winner.entry.clone()) },
+        store: Some(mine),
+        authority_changed,
+    })
+}
+
+/// Reads fresh sound from the exact current place. This is a complete snapshot,
+/// even at an unchanged revision. Clock refusals carry no offered queue.
+pub fn read(
+    state: State<'_>, clock: Option<ClockReading>, now: i64, current_place: impl FnOnce(DeviceId) -> Option<PlaceId>,
+) -> ReadAnswer {
+    if clock.and_then(ClockReading::fresh).is_none() {
+        return ReadAnswer::Clock;
+    }
+    let sound = state.authority.map_or(Sound::Unknown, |save| save.sound(current_place(save.entry.device), now));
+    ReadAnswer::Current(View { revision: state.revision, authority: state.authority.map(|save| save.entry.clone()), sound })
+}
+
+#[cfg(test)]
+mod tests;

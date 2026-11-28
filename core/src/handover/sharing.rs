@@ -1,0 +1,184 @@
+//! The player's side of Nexus saved-queue sharing. The legacy music-server
+//! handover still uses its original entry points.
+
+use super::{
+    Authority, Capture, ClockReading, MAX_CONTEXT_CHARS, Queue, Sound, TimeRange, View,
+};
+use crate::{
+    handover::{OFFER_FOR, resume_position, saved_eligible, saved_span},
+    link::text,
+    model::Song,
+    nexus::{account::DeviceId, line::PlaceId, wire::BadMessage},
+    ways::Owed,
+};
+
+/// At most fifty before the exact current occurrence and 450 from it. Count
+/// only surviving manual entries and keep their order when station slots drop.
+pub fn saved_window(
+    songs: &[&Song], cursor: usize, position: f64, queued: usize, context: &str,
+) -> Result<Option<Queue>, BadMessage> {
+    let Some(current) = songs.get(cursor).filter(|song| saved_eligible(song)) else {
+        return Ok(None);
+    };
+    let (from, count) = saved_span(cursor);
+    let mut ids = Vec::new();
+    let mut index = 0;
+    let mut kept_queued = 0;
+    for (slot, song) in songs.iter().enumerate().skip(from).take(count) {
+        if saved_eligible(song) {
+            index += usize::from(slot < cursor);
+            kept_queued += usize::from(slot > cursor && slot - cursor <= queued);
+            ids.push(song.id.clone());
+        }
+    }
+    Queue::new(
+        ids, current.id.clone(), index, (position.max(0.0) * 1000.0) as u64,
+        kept_queued, text::cut(context, MAX_CONTEXT_CHARS),
+    ).map(Some)
+}
+
+/// Runtime claim for a currently owned player queue. Start empty on process
+/// startup, account change, passive replacement and handing on. The local
+/// queue can still be owned and protected from automatic take-up.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueueClaim(Option<i64>);
+
+impl QueueClaim {
+    /// Feed the result of the one Ways statement for this choice. Automatic
+    /// playback progress can update a capture under an existing claim.
+    pub fn chose(&mut self, owed: Owed, at: i64) {
+        if owed.claim {
+            self.0 = (at > 0).then_some(at);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    /// Take a fresh player snapshot for each opportunity. The caller fences
+    /// its account and player generation at send and uses the shared Stream.
+    pub fn capture(
+        self, queue: Queue, observed_revision: u64, captured_at: i64, sounding: bool, place: Option<PlaceId>,
+    ) -> Result<Option<Capture>, BadMessage> {
+        self.0.map(|claimed_at| {
+            Capture::new(queue, observed_revision, claimed_at, captured_at, sounding, place)
+        }).transpose()
+    }
+}
+
+/// A saved local queue can be protected across restart independently of whether
+/// anything this run has entitled it to save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ownership {
+    Empty,
+    Own { claimed_at: i64 },
+    Following { revision: u64, claimed_at: i64 },
+    HandedOn { claimed_at: i64 },
+}
+
+pub struct SharingHere<'a> {
+    pub device: DeviceId,
+    pub ownership: Ownership,
+    pub sounding: bool,
+    /// The window for comparison, if the current entry is eligible to save.
+    /// A radio or locally owned queue outside wire bounds is still protected.
+    pub queue: Option<&'a Queue>,
+    /// The latest offer taken or acted past. Scope this to backend/restore.
+    pub dismissed_through: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offered<'a> {
+    pub revision: u64,
+    pub authority: &'a Authority,
+    /// Claim range on the viewing device's clock.
+    pub claimed_at: TimeRange,
+    pub sound: Sound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharingLook<'a> {
+    Nothing,
+    TakeUp(Offered<'a>),
+    Continue(Offered<'a>),
+}
+
+/// The app applies only an in-order, scope-checked view. A look can never
+/// generate a save, so restoring the player's own queue stays passive.
+pub fn sharing_look<'a>(
+    view: &'a View, here: &SharingHere<'_>, clock: Option<ClockReading>, now: i64,
+) -> SharingLook<'a> {
+    let (Some(theirs), Some(clock)) = (&view.authority, clock) else {
+        return SharingLook::Nothing;
+    };
+    if theirs.device == here.device || view.revision <= here.dismissed_through {
+        return SharingLook::Nothing;
+    }
+    let Some(claimed_at) = clock.device_time(theirs.claimed_at) else {
+        return SharingLook::Nothing;
+    };
+    let (stamp, own) = match here.ownership {
+        Ownership::Empty => (0, false),
+        Ownership::Own { claimed_at } => (claimed_at, true),
+        Ownership::Following { revision, .. } if view.revision <= revision => return SharingLook::Nothing,
+        Ownership::Following { claimed_at, .. } | Ownership::HandedOn { claimed_at } => (claimed_at, false),
+    };
+    let offered = Offered { revision: view.revision, authority: theirs, claimed_at, sound: view.sound };
+    if !here.sounding && !own && claimed_at.earliest >= stamp {
+        return SharingLook::TakeUp(offered);
+    }
+
+    // Position moves during playback without making a different queue. The
+    // exact occurrence of a repeated id still matters.
+    let same = here.queue.is_some_and(|mine| mine.index() == theirs.queue.index() && mine.ids() == theirs.queue.ids());
+    let timely = if here.sounding {
+        let at = TimeRange { earliest: theirs.saved_at, latest: theirs.saved_at };
+        clock.device_time(at).is_some_and(|at| {
+            at.earliest <= now && now.saturating_sub(at.earliest) < OFFER_FOR
+        })
+    } else {
+        claimed_at.earliest > stamp
+    };
+    if timely && !same {
+        SharingLook::Continue(offered)
+    } else {
+        SharingLook::Nothing
+    }
+}
+
+#[derive(Debug)]
+pub struct Pickup<'a> {
+    pub songs: Vec<&'a Song>,
+    pub index: usize,
+    pub position: f64,
+    pub queued: usize,
+    pub context: &'a str,
+}
+
+/// The caller resolves each slot with its existing local playability checks.
+/// Omit unavailable entries without substituting for the exact start. No
+/// server clock or network is needed to use an already accepted offer.
+pub fn pickup<'a>(queue: &'a Queue, resolved: &[Option<&'a Song>]) -> Option<Pickup<'a>> {
+    if resolved.len() != queue.ids().len() {
+        return None;
+    }
+    let playable = |slot: usize| {
+        resolved[slot].filter(|song| saved_eligible(song) && song.id == queue.ids()[slot])
+    };
+    let start = playable(queue.index())?;
+    let mut songs = Vec::new();
+    let mut index = 0;
+    let mut queued = 0;
+    for slot in 0..resolved.len() {
+        if let Some(song) = playable(slot) {
+            index += usize::from(slot < queue.index());
+            queued += usize::from(slot > queue.index() && slot - queue.index() <= queue.queued());
+            songs.push(song);
+        }
+    }
+    Some(Pickup {
+        songs, index, queued, context: queue.context(),
+        position: resume_position(queue.position_ms(), start.duration as f64),
+    })
+}

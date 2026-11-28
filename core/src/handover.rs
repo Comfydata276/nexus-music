@@ -193,12 +193,21 @@ pub struct Saved {
 /// device could pick up by id).
 pub fn window(in_order: &[&Song], cursor: usize, position: f64) -> Option<Saved> {
     let current = in_order.get(cursor)?;
-    if !current.radio_url.is_empty() || current.id.is_empty() {
+    if !saved_eligible(current) {
         return None;
     }
-    let from = cursor.saturating_sub(QUEUE_BEHIND);
-    let ids = in_order.iter().skip(from).take(cursor - from + QUEUE_AHEAD).filter(|song| song.radio_url.is_empty() && !song.id.is_empty()).map(|song| song.id.clone()).collect();
+    let (from, count) = saved_span(cursor);
+    let ids = in_order.iter().skip(from).take(count).filter(|song| saved_eligible(song)).map(|song| song.id.clone()).collect();
     Some(Saved { ids, current: current.id.clone(), position: (position.max(0.0) * 1000.0) as u64 })
+}
+
+pub(crate) fn saved_eligible(song: &Song) -> bool {
+    song.radio_url.is_empty() && !song.id.is_empty()
+}
+
+pub(crate) fn saved_span(cursor: usize) -> (usize, usize) {
+    let from = cursor.saturating_sub(QUEUE_BEHIND);
+    (from, cursor - from + QUEUE_AHEAD)
 }
 
 /// This device's side of the comparison.
@@ -247,10 +256,14 @@ pub struct Place {
 pub fn place(theirs: &PlayQueue, clock: Clock) -> Place {
     let cursor = theirs.songs.iter().position(|song| song.id == theirs.current).unwrap_or(0);
     let duration = theirs.songs.get(cursor).map(|song| song.duration as f64).unwrap_or(0.0);
-    let position = theirs.position as f64 / 1000.0;
-    let position = if duration > 0.0 && position >= duration - 1.0 { 0.0 } else { position.max(0.0) };
+    let position = resume_position(theirs.position, duration);
     let stamp = parse_time(&theirs.changed).saturating_sub(clock.offset().unwrap_or(0));
     Place { cursor, position, stamp, taken: theirs.changed.clone() }
+}
+
+pub(crate) fn resume_position(position_ms: u64, duration: f64) -> f64 {
+    let position = position_ms as f64 / 1000.0;
+    if duration > 0.0 && position >= duration - 1.0 { 0.0 } else { position.max(0.0) }
 }
 
 /// What to do about the server's saved queue, after a look at it.
