@@ -260,7 +260,7 @@ fn sharing_record_pages_survive_interleaving_and_purge_forces_full_snapshot() {
 }
 
 #[test]
-fn sharing_queue_replays_historic_authority_and_can_store_a_maximum_window() {
+fn sharing_queue_replays_compact_historic_authority_and_can_store_a_maximum_window() {
     let root = Root::new("sharing-queue");
     let ids = world(&root);
     let mut keeper = opened(&root, FROM);
@@ -275,8 +275,17 @@ fn sharing_queue_replays_historic_authority_and_can_store_a_maximum_window() {
     let at = FROM + 1000;
     let mut lost = queue_save(phone, 1, at, at, 1, &tracks("fern"), false);
     let original = save(&mut keeper, 3, at, &lost).answer;
-    let queue::Outcome::Other(authority) = &original.outcome else { panic!("quiet phone took the say"); };
-    assert_eq!(authority.queue, largest);
+    assert_eq!(original.outcome, queue::Outcome::Other {
+        device: alice.device,
+        claimed_at: queue::TimeRange { earliest: (FROM / 1000) as i64, latest: (FROM / 1000) as i64 },
+        saved_at: (FROM / 1000) as i64,
+    });
+    let bytes: i64 = keeper.data().connection().query_row(
+        "SELECT length(outcome) FROM sharing_receipts WHERE device = ?1", [ids.a2 as i64], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(bytes, 101);
+    let current = from_device(&mut keeper, 3, at).queue(|_| None).unwrap().current;
+    assert_eq!(current.authority.unwrap().queue, largest);
     assert_eq!(row_count(&keeper, "device_queues"), 2);
     let later = FROM + 91_000;
     let newer = queue_save(alice, 2, later, later, 1, &tracks("a different queue"), false);

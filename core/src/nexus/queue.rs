@@ -474,7 +474,7 @@ pub enum Refused {
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Mine { claimed_at: TimeRange, saved_at: i64 },
-    Other(Authority),
+    Other { device: DeviceId, claimed_at: TimeRange, saved_at: i64 },
     Refused(Refused),
 }
 
@@ -485,14 +485,25 @@ impl Value for Outcome {
                 let (claimed_at, saved_at) = saved_times(&exact(raw, 2)?)?;
                 Ok(Self::Mine { claimed_at, saved_at })
             }
-            ("other", raw) => Ok(Self::Other(Authority::read(raw)?)),
+            ("other", raw) => {
+                let fields = exact(raw, 3)?;
+                let (claimed_at, saved_at) = saved_times(&fields)?;
+                Ok(Self::Other { device: fields.get("device")?, claimed_at, saved_at })
+            }
             (_, raw) => Ok(Self::Refused(wire::plain_json(raw.get())?)),
         }
     }
 }
 
-/// Immutable terminal answer. A winning requester already has its queue.
-/// The answer can include another device's historic queue and watermark.
+/// What a matched save reply means for the requesting device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterSave {
+    Stored,
+    ReadQueue,
+    Refused,
+}
+
+/// Immutable terminal answer. After a loss, read the current queue to build an offer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SaveAnswer {
     pub identity: Identity,
@@ -508,7 +519,7 @@ impl SaveAnswer {
             && self.floor >= self.identity.number.get()
             && match &self.outcome {
                 Outcome::Mine { .. } => self.revision > 0,
-                Outcome::Other(authority) => self.revision > 0 && authority.device != self.identity.scope.device,
+                Outcome::Other { device, .. } => self.revision > 0 && *device != self.identity.scope.device,
                 Outcome::Refused(_) => true,
             }
     }
@@ -517,18 +528,24 @@ impl SaveAnswer {
     pub fn authority_device(&self) -> Option<DeviceId> {
         match &self.outcome {
             Outcome::Mine { .. } => Some(self.identity.scope.device),
-            Outcome::Other(authority) => Some(authority.device),
+            Outcome::Other { device, .. } => Some(*device),
             Outcome::Refused(_) => None,
         }
     }
 
     /// Apply only after the enclosing receipt and current app generation were
-    /// checked. Persist the stream and the local disposition together.
-    pub fn finish_reservation(&self, stream: &mut write::Stream) -> bool {
+    /// checked. Persist the stream and the local disposition together. ReadQueue
+    /// requests one ordinary Queue read after the sender's own save was accepted.
+    pub fn finish_reservation(&self, stream: &mut write::Stream) -> Option<AfterSave> {
         if !self.valid() || !stream.retire(self.identity) {
-            return false;
+            return None;
         }
-        stream.skip_past(self.floor).is_ok()
+        stream.skip_past(self.floor).ok()?;
+        Some(match self.outcome {
+            Outcome::Mine { .. } => AfterSave::Stored,
+            Outcome::Other { .. } => AfterSave::ReadQueue,
+            Outcome::Refused(_) => AfterSave::Refused,
+        })
     }
 }
 
@@ -544,7 +561,7 @@ impl Value for SaveAnswer {
     }
 }
 impl account::ReplyResult for SaveAnswer {
-    const MAX_DONE_BYTES: usize = wire::BODY_MAX_BYTES;
+    const MAX_DONE_BYTES: usize = account::SMALL_REPLY_MAX_BYTES;
 
     fn agrees(&self, receipt: &account::Receipt) -> bool {
         let scope = self.identity.scope;
@@ -707,7 +724,7 @@ pub fn save<'a>(
     let outcome = if mine_wins {
         Outcome::Mine { claimed_at, saved_at: turn.received_at }
     } else {
-        Outcome::Other(winner.entry.clone())
+        Outcome::Other { device: winner.entry.device, claimed_at: winner.entry.claimed_at, saved_at: winner.entry.saved_at }
     };
     Ok(SaveDecision::New {
         answer: SaveAnswer { identity, floor: floor_at_decision, revision, outcome },

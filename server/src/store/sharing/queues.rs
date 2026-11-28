@@ -1,12 +1,11 @@
 use nexus_core::nexus::{
     account::{AccountId, DeviceId, encode, read as decode},
     line::{self, PlaceId},
-    queue::{self, Authority, DeviceSave, Outcome, ReadAnswer, Refused, SaveAnswer, SaveDecision, SaveRequest, SaveTurn, SoundEvidence, State, TimeRange},
+    queue::{self, DeviceSave, Outcome, ReadAnswer, Refused, SaveAnswer, SaveDecision, SaveRequest, SaveTurn, SoundEvidence, State, TimeRange},
     write::{Decision, Scope},
 };
 use rusqlite::{OptionalExtension, Result, Row, Transaction, params};
 use serde::Deserialize;
-use serde_json::value::RawValue;
 
 use super::{Written, invalid, receipts, sql, unsigned};
 
@@ -27,19 +26,10 @@ impl KeptTimeRange {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct KeptAuthority {
-    device: u64,
-    claimed_at: KeptTimeRange,
-    saved_at: i64,
-    queue: Box<RawValue>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum KeptOutcome {
     Mine { claimed_at: KeptTimeRange, saved_at: i64 },
-    Other(KeptAuthority),
+    Other { device: u64, claimed_at: KeptTimeRange, saved_at: i64 },
     Refused(Refused),
 }
 
@@ -47,12 +37,11 @@ impl KeptOutcome {
     fn outcome(self) -> Result<Outcome> {
         Ok(match self {
             Self::Mine { claimed_at, saved_at } => Outcome::Mine { claimed_at: claimed_at.claimed(saved_at)?, saved_at },
-            Self::Other(other) => Outcome::Other(Authority {
-                device: DeviceId::new(other.device).ok_or(rusqlite::Error::InvalidQuery)?,
-                claimed_at: other.claimed_at.claimed(other.saved_at)?,
-                saved_at: other.saved_at,
-                queue: invalid(decode(other.queue.get().as_bytes()))?,
-            }),
+            Self::Other { device, claimed_at, saved_at } => Outcome::Other {
+                device: DeviceId::new(device).ok_or(rusqlite::Error::InvalidQuery)?,
+                claimed_at: claimed_at.claimed(saved_at)?,
+                saved_at,
+            },
             Self::Refused(reason) => Outcome::Refused(reason),
         })
     }
