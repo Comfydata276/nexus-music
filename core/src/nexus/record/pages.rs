@@ -1,6 +1,6 @@
 //! A cursor is an account's committed record revision. Rows carry the unique revision
 //! of their last mutation. Read the watermark, horizon and matching rows in one store
-//! snapshot. If the store moved between pages, restart the scan at the current watermark.
+//! snapshot. A continuation advances over intervening writes; a purge restarts the scan.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,19 +51,22 @@ impl wire::Message for ReadRequest {
 }
 
 pub fn window(cursor: Cursor, revision: u64, horizon: Horizon) -> Result<Window, BadMessage> {
-    let since = match cursor {
-        Cursor::Start(since) => since,
-        Cursor::Continue(w)
-            if !w.valid() || w.after <= w.since.unwrap_or(0) || w.after >= w.through || w.through > revision =>
-        {
-            return Err(BadMessage::Form);
-        }
-        Cursor::Continue(w) if w.through == revision && w.since.is_none_or(|s| s >= horizon.revision) => return Ok(w),
-        Cursor::Continue(w) => w.since,
-    };
     if horizon.revision > revision {
         return Err(BadMessage::Form);
     }
+    let since = match cursor {
+        Cursor::Start(since) => since,
+        Cursor::Continue(w) if !w.valid() || w.after <= w.since.unwrap_or(0) || w.after >= w.through => {
+            return Err(BadMessage::Form);
+        }
+        Cursor::Continue(w) if w.through > revision => return Ok(Window::start(None, revision)),
+        // A changed row gets a fresh revision beyond the old watermark. It remains
+        // reachable after this cursor. Only a purge can remove a row unseen.
+        Cursor::Continue(w) if w.through >= horizon.revision && w.since.is_none_or(|s| s >= horizon.revision) => {
+            return Ok(Window { through: revision, ..w });
+        }
+        Cursor::Continue(w) => w.since,
+    };
     Ok(Window::start(
         since.filter(|s| (horizon.revision..=revision).contains(s)),
         revision,
@@ -198,7 +201,8 @@ pub struct CatchUp {
     observed_at_start: u64,
     base: Option<u64>,
     cursor: Cursor,
-    changes: BTreeMap<Key, Version>,
+    // Page watermark at which we last saw a key, and its winner.
+    changes: BTreeMap<Key, (u64, Version)>,
 }
 
 impl CatchUp {
@@ -232,7 +236,8 @@ impl CatchUp {
             return Err(BadMessage::Form);
         }
         match self.cursor {
-            Cursor::Continue(expected) if expected == w => {}
+            Cursor::Continue(expected)
+                if expected.after == w.after && expected.since == w.since && expected.through <= w.through => {}
             Cursor::Start(_) if w.after == w.since.unwrap_or(0) => self.changes.clear(),
             Cursor::Continue(old)
                 if w.after == w.since.unwrap_or(0)
@@ -246,8 +251,16 @@ impl CatchUp {
         }
         let last = page.rows.last().map(|r| r.revision.get()).unwrap_or(w.after);
         for row in page.rows {
-            if self.changes.insert(row.version.edit.item.key(), row.version).is_some() || self.changes.len() > MAX_ITEMS
+            let key = row.version.edit.item.key();
+            if self
+                .changes
+                .get(&key)
+                .is_some_and(|(as_of, _)| row.revision.get() <= *as_of)
             {
+                return Err(BadMessage::Form);
+            }
+            self.changes.insert(key, (w.through, row.version));
+            if self.changes.len() > MAX_ITEMS {
                 return Err(BadMessage::Form);
             }
         }
@@ -263,7 +276,11 @@ impl CatchUp {
         } else {
             replica.items.clear();
         }
-        replica.items.append(&mut self.changes);
+        replica.items.extend(
+            std::mem::take(&mut self.changes)
+                .into_iter()
+                .map(|(key, (_, v))| (key, v)),
+        );
         replica.revision = Some(w.through);
         if replacing_ahead {
             replica.observed = w.through;
