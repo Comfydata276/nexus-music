@@ -299,7 +299,8 @@ fn departed_peer_loses_its_staged_send_and_server_delivery_does_not_mean_executi
     assert!(matches!(reply.effects.as_slice(), [LineEffect::Delivery { reply, .. }] if reply.delivery == line::Delivery::NotDelivered));
     let staged = drive(&mut client, 4, LineEvent::Peer { line: open.line, peer });
     let [LineEffect::Send { permit }] = staged.effects[..] else { panic!("another peer permit") };
-    assert!(matches!(text(&mut client, open.line, 5, fixture!("places.json")).effects.as_slice(), [LineEffect::Places { .. }]));
+    assert!(matches!(text(&mut client, open.line, 5, fixture!("places.json")).effects.as_slice(),
+        [LineEffect::Places { .. }, LineEffect::Delivery { reply, .. }] if reply.delivery == line::Delivery::NotDelivered));
     assert!(client.waits_for_line(permit, 5).is_none());
     assert!(text(&mut client, open.line, 5, fixture!("peer-in.json")).effects.is_empty());
 }
@@ -474,4 +475,39 @@ fn quiet_line_dies_on_the_boundary_before_its_pending_heartbeat_can_send() {
     let expired = text(&mut client, first.line, 1 + line::SILENCE_MS, HEARTBEAT);
     assert!(cancelled(&expired, first.line));
     assert_eq!(expired.next_ms, Some(1 + line::SILENCE_MS + line::REOPEN_FIRST_MS));
+}
+
+#[test]
+fn every_unsent_peer_has_one_local_outcome_at_expiry_or_refusal() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let reports_drop = |effect: &LineEffect| matches!(effect, LineEffect::Delivery { line, reply }
+        if *line == open.line && reply.to == peer.to && reply.nonce == peer.nonce && reply.delivery == line::Delivery::NotDelivered);
+
+    let first = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    let [LineEffect::Send { permit }] = first.effects[..] else { panic!("peer permit") };
+    let due = 2 + line::SEND_WITHIN_MS;
+    assert_eq!(first.next_ms, Some(due));
+    assert!(drive(&mut client, due - 1, LineEvent::Tick { scope }).effects.is_empty());
+    let expired = drive(&mut client, due, LineEvent::Tick { scope });
+    assert!(expired.effects.iter().any(reports_drop));
+    assert!(client.waits_for_line(permit, due).is_none());
+    assert!(client.take_line_deliveries().is_empty());
+
+    let second = drive(&mut client, due + 1, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    let [LineEffect::Send { permit: refused }] = second.effects[..] else { panic!("peer permit") };
+    let rejected_at = due + 1 + line::SEND_WITHIN_MS;
+    assert!(client.waits_for_line(refused, rejected_at).is_none());
+    assert!(client.waits_for_line(refused, rejected_at).is_none());
+    let rejected = client.take_line_deliveries();
+    assert_eq!(rejected.len(), 1);
+    assert!(reports_drop(&rejected[0]));
+
+    drive(&mut client, rejected_at, LineEvent::Closed { line: open.line });
+    let stale = drive(&mut client, rejected_at, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    assert_eq!(stale.effects.len(), 1);
+    assert!(reports_drop(&stale.effects[0]));
 }

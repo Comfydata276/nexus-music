@@ -657,16 +657,24 @@ impl Client {
                     WaitIn::Ask { ask } => (self.waits_for(ask), None),
                     WaitIn::Line { permit, at_ms } => {
                         let send = self.waits_for_line(permit, at_ms);
+                        let effects = self.take_line_deliveries();
+                        if !effects.is_empty() {
+                            line = Some(LineOut { effects, next_ms: self.next_line_ms() });
+                        }
                         (send.is_some(), send)
                     }
                 };
                 return serde_json::to_vec(&Out {
-                    generation: self.generation, things: &[], waits: Some(waits), app_session: None, line: None, line_send, live_supported: None,
+                    generation: self.generation, things: &[], waits: Some(waits), app_session: None, line, line_send, live_supported: None,
                 }).unwrap_or_else(|_| error());
             }
         };
+        let mut effects = self.take_line_deliveries();
         if let Some(cancelled) = self.take_line_cancellation() {
-            line = Some(LineOut { effects: vec![LineEffect::Cancel { line: cancelled }], next_ms: None });
+            effects.insert(0, LineEffect::Cancel { line: cancelled });
+        }
+        if !effects.is_empty() {
+            line = Some(LineOut { effects, next_ms: self.next_line_ms() });
         }
         serde_json::to_vec(&Out {
             generation: self.generation, things: &things, waits: None, app_session: self.app_session(), line, line_send: None,
