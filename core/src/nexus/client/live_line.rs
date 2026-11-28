@@ -2,7 +2,7 @@
 //! `at_ms` suffix come from one monotonic clock supplied by the driver.
 
 use super::*;
-use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
+use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +40,8 @@ pub enum LineEvent {
         cursors: LineCursors,
     },
     Reconnect { scope: AppScope },
+    /// A fresh HTTP read opportunity, on foreground entry or after an accepted write.
+    Refresh { scope: AppScope },
     Tick { scope: AppScope },
     Upgraded { line: LineId },
     Rejected { line: LineId, status: u16, body: AnswerBody },
@@ -131,7 +133,7 @@ impl Policy {
 
 enum ConnState {
     Opening { deadline: u64, permit: Option<LinePermit>, upgraded: bool },
-    Ready { place: PlaceId, device: DeviceId, places: PlaceList, heard: u64, sent: u64 },
+    Ready { place: PlaceId, device: DeviceId, places: PlaceList, ready_since: u64, heard: u64, sent: u64 },
 }
 
 struct Conn {
@@ -142,8 +144,18 @@ struct Conn {
 struct PendingFrame {
     permit: LinePermit,
     expires: u64,
-    target: Option<PlaceId>,
+    peer: Option<(PlaceId, Nonce)>,
     body: Hidden,
+}
+
+impl PendingFrame {
+    fn undelivered(&self) -> Option<LineEffect> {
+        self.peer.map(|(to, nonce)| not_delivered(self.permit.line, to, nonce))
+    }
+}
+
+fn not_delivered(line: LineId, to: PlaceId, nonce: Nonce) -> LineEffect {
+    LineEffect::Delivery { line, reply: line::Reply { to, nonce, delivery: line::Delivery::NotDelivered } }
 }
 
 #[derive(Default)]
@@ -164,7 +176,9 @@ impl Read {
     }
 
     fn finish(&mut self, page: Option<LinePage>) {
-        let Some(_) = self.flight.take() else { return };
+        if self.flight.take().is_none() {
+            return;
+        }
         if let Some(page) = page
             && self.cursor.is_none_or(|old| old <= page.cursor)
             && (!page.more || self.cursor != Some(page.cursor))
@@ -183,6 +197,7 @@ pub(super) struct LiveLine {
     policy: Option<Policy>,
     connection: Option<Conn>,
     frames: Vec<PendingFrame>,
+    deliveries: Vec<LineEffect>,
     reads: [Read; 3],
     reconcile_at: Option<u64>,
     attempt: bool,
@@ -214,10 +229,20 @@ impl LiveLine {
         if let Some(connection) = self.connection.take() {
             self.cancelled = Some(connection.id);
         }
-        self.frames.clear();
+        self.discard_frames(|_| true);
         self.attempt = false;
         self.reopen_at = None;
         self.retry_delay = None;
+    }
+
+    fn discard_frames(&mut self, discard: impl Fn(&PendingFrame) -> bool) {
+        self.frames.retain(|frame| {
+            if !discard(frame) {
+                return true;
+            }
+            self.deliveries.extend(frame.undelivered());
+            false
+        });
     }
 
     fn suspend_reads(&mut self) {
@@ -256,10 +281,14 @@ impl LiveLine {
     }
 
     fn lost(&mut self, given: &Given, retryable: bool) {
-        let established = self.connection.as_ref().is_some_and(|conn| matches!(conn.state, ConnState::Ready { .. }));
-        let series = self.retry_delay;
+        let ready_since = match self.connection.as_ref().map(|conn| &conn.state) {
+            Some(ConnState::Ready { ready_since, .. }) => Some(*ready_since),
+            _ => None,
+        };
+        let stable = ready_since.is_some_and(|since| self.at_ms.saturating_sub(since) >= line::REOPEN_STABLE_MS);
+        let series = self.retry_delay.filter(|_| !stable);
         self.cancel();
-        if retryable && (established || series.is_some()) {
+        if retryable && (ready_since.is_some() || series.is_some()) {
             self.retry_delay = series;
             self.retry(given);
         }
@@ -296,6 +325,12 @@ impl Client {
         self.line.cancelled.take()
     }
 
+    /// Local outcomes already decided by a send check or an ordinary account
+    /// transition. Drain under the driver lock with the result of that call.
+    pub fn take_line_deliveries(&mut self) -> Vec<LineEffect> {
+        std::mem::take(&mut self.line.deliveries)
+    }
+
     pub(super) fn fence_line(&mut self) {
         let Some(policy) = self.line.policy.as_ref() else { return };
         let Some(session) = self.app_session().filter(|now| now.scope.same_session(policy.scope)) else {
@@ -304,7 +339,7 @@ impl Client {
         };
         let life_moved = session.scope.life != policy.scope.life;
         if session.offline || self.line_network_down
-            || (!self.line_capable() && (self.line.connection.is_some() || self.line.reopen_at.is_some()))
+            || (!self.line_supported() && (self.line.connection.is_some() || self.line.reopen_at.is_some()))
         {
             self.line.cancel();
             self.line.suspend_reads();
@@ -318,7 +353,61 @@ impl Client {
         }
     }
 
-    fn line_capable(&self) -> bool {
+    /// Start the account machine and return any line effects from replacing it.
+    /// Configure the new scope separately when it is available.
+    pub fn start_with_line(&mut self, app: App, kept: Kept, given: &Given) -> LineUpdate {
+        let configured = self.line.policy.is_some();
+        let things = self.start(app, kept, given);
+        self.finish_account_line_update(things, configured)
+    }
+
+    /// Stop the account machine and retire its exact line and next wake.
+    pub fn stop_with_line(&mut self) -> LineUpdate {
+        let configured = self.line.policy.is_some();
+        self.stop();
+        self.finish_account_line_update(Vec::new(), configured)
+    }
+
+    /// Drive an ordinary account event and the configured line together.
+    /// Pass the same monotonic clock used for line events and send checks.
+    pub fn happened_with_line(&mut self, event: Happened, at_ms: u64, given: &Given) -> LineUpdate {
+        let configured = self.line.policy.is_some();
+        let was_usable = configured && self.line_online() && self.line_supported();
+        let things = self.happened(event, given);
+        if self.line.policy.is_none() {
+            return self.finish_account_line_update(things, configured);
+        }
+        self.line.at_ms = self.line.at_ms.max(at_ms);
+        self.check_line_deadlines(given);
+        if !was_usable && self.line_online() && self.line_supported() {
+            self.line.attempt = true;
+        }
+        let mut effects = Vec::new();
+        self.drive_line(&mut effects);
+        self.drain_line_effects(&mut effects);
+        LineUpdate { effects, things, next_ms: self.next_line_ms() }
+    }
+
+    fn finish_account_line_update(&mut self, things: Vec<Do>, configured: bool) -> LineUpdate {
+        let mut effects = Vec::new();
+        if configured && self.line.policy.is_none() {
+            let status = LineStatus::Disabled;
+            effects.push(LineEffect::Show { status, words: words::line(status) });
+        }
+        self.drain_line_effects(&mut effects);
+        LineUpdate { effects, things, next_ms: self.next_line_ms() }
+    }
+
+    fn drain_line_effects(&mut self, effects: &mut Vec<LineEffect>) {
+        effects.extend(self.take_line_deliveries());
+        if let Some(line) = self.take_line_cancellation() {
+            effects.insert(0, LineEffect::Cancel { line });
+        }
+    }
+
+    /// The verified account's backend advertises the devices-together feature.
+    /// The app's rollout switch and the person's choices are separate.
+    pub fn line_supported(&self) -> bool {
         let Some(session) = self.app_session().filter(|session| session.verified) else { return false };
         self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
             self.line_hello.iter().any(|(at, id)| *at == saved.nexus && *id == session.scope.backend)
@@ -330,7 +419,7 @@ impl Client {
     }
 
     pub(super) fn heard_line_hello(&mut self, origin: &str, hello: &proto::Hello) {
-        let supports = hello.does(proto::HAS_LIVE) && hello.speaks.meets(&SPEAKS);
+        let supports = hello.does(proto::HAS_LIVE) && hello.does(proto::HAS_ACCOUNTS) && hello.speaks.meets(&SPEAKS);
         self.line_hello.retain(|(at, _)| at != origin);
         if supports {
             self.line_hello.push((origin.to_owned(), hello.id));
@@ -349,15 +438,11 @@ impl Client {
         }
         self.line.at_ms = self.line.at_ms.max(at_ms);
         let at_ms = self.line.at_ms;
-        if !self.line_online() || !self.line_capable()
-            || !self.line.policy.as_ref().is_some_and(|policy| policy.steering && policy.eligible(at_ms))
-        {
-            return None;
-        }
+        let allowed_at_write = self.steering_allowed(permit.line, at_ms);
         let conn = self.line.connection.as_mut()?;
         match &mut conn.state {
             ConnState::Opening { deadline, permit: allowed, .. } => {
-                if *allowed != Some(permit) || at_ms >= *deadline {
+                if !allowed_at_write || *allowed != Some(permit) || at_ms >= *deadline {
                     return None;
                 }
                 let deadline_ms = *deadline;
@@ -376,9 +461,10 @@ impl Client {
             ConnState::Ready { places, heard, sent, .. } => {
                 let index = self.line.frames.iter().position(|frame| frame.permit == permit)?;
                 let frame = self.line.frames.remove(index);
-                if at_ms >= frame.expires || at_ms >= heard.saturating_add(line::SILENCE_MS)
-                    || frame.target.is_some_and(|target| places.find(target).is_none())
+                if !allowed_at_write || at_ms >= frame.expires || at_ms >= heard.saturating_add(line::SILENCE_MS)
+                    || frame.peer.is_some_and(|(target, _)| places.find(target).is_none())
                 {
+                    self.line.deliveries.extend(frame.undelivered());
                     return None;
                 }
                 *sent = at_ms;
@@ -387,13 +473,29 @@ impl Client {
         }
     }
 
+    fn steering_allowed(&self, line: LineId, at_ms: u64) -> bool {
+        self.line_online() && self.line_supported()
+            && self.line.policy.as_ref().is_some_and(|policy| {
+                policy.steering && policy.eligible(at_ms) && line.account_generation == policy.scope.generation
+            })
+    }
+
     /// True only while this exact epoch can still deliver to the steering layer.
     pub fn line_is_live(&self, line: LineId, at_ms: u64) -> bool {
         let at_ms = self.line.at_ms.max(at_ms);
-        self.line_online() && self.line_capable()
-            && self.line.policy.as_ref().is_some_and(|policy| policy.steering && policy.eligible(at_ms))
+        self.steering_allowed(line, at_ms)
             && self.line.connection.as_ref().is_some_and(|conn| conn.id == line
                 && matches!(conn.state, ConnState::Ready { heard, .. } if at_ms < heard.saturating_add(line::SILENCE_MS)))
+    }
+
+    /// Recheck the exact peer against the current roster at the player turn.
+    /// A queued Places effect may not have reached the player yet.
+    pub fn line_has_peer(&self, line: LineId, place: PlaceId, device: DeviceId, at_ms: u64) -> bool {
+        self.line_is_live(line, at_ms)
+            && self.line.connection.as_ref().is_some_and(|conn| {
+                matches!(&conn.state, ConnState::Ready { place: own, places, .. }
+                    if *own != place && places.find(place).is_some_and(|peer| peer.device == device))
+            })
     }
 
     pub fn line_happened(&mut self, event: LineEvent, at_ms: u64, given: &Given) -> LineUpdate {
@@ -401,7 +503,7 @@ impl Client {
         self.fence_line();
         let current = match &event {
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
-            | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
+            | LineEvent::Refresh { scope } | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
             LineEvent::Upgraded { line } | LineEvent::Rejected { line, .. } | LineEvent::Closed { line }
             | LineEvent::Text { line, .. } | LineEvent::Malformed { line } | LineEvent::Peer { line, .. } => self.line.accepts(*line),
         };
@@ -420,6 +522,7 @@ impl Client {
                     }
                 }
                 LineEvent::Tick { .. } => {}
+                LineEvent::Refresh { .. } => self.line.fetch_all(),
                 LineEvent::Fetched { fetch, page, .. } => {
                     if let Some(read) = self.line.reads.iter_mut().find(|read| read.flight.is_some_and(|(id, _)| id == fetch)) {
                         read.finish(page);
@@ -436,15 +539,21 @@ impl Client {
                 LineEvent::Closed { line } if self.line.accepts(line) => self.line.lost(given, true),
                 LineEvent::Malformed { line } if self.line.accepts(line) => self.line.lost(given, true),
                 LineEvent::Text { line, body } if self.line.accepts(line) => self.line_text(body, given, &mut update),
-                LineEvent::Peer { line, peer } if self.line_is_live(line, at_ms) => self.stage_peer(peer, &mut update.effects),
+                LineEvent::Peer { line, peer } => {
+                    if self.line_is_live(line, at_ms) {
+                        self.stage_peer(peer, &mut update.effects);
+                    } else {
+                        update.effects.push(not_delivered(line, peer.to, peer.nonce));
+                    }
+                }
                 _ => {}
             }
             self.fence_line();
             self.drive_line(&mut update.effects);
+        } else if let LineEvent::Peer { line, peer } = event {
+            update.effects.push(not_delivered(line, peer.to, peer.nonce));
         }
-        if let Some(line) = self.take_line_cancellation() {
-            update.effects.insert(0, LineEffect::Cancel { line });
-        }
+        self.drain_line_effects(&mut update.effects);
         update.next_ms = self.next_line_ms();
         update
     }
@@ -460,7 +569,7 @@ impl Client {
         }) {
             self.line.lost(given, true);
         }
-        self.line.frames.retain(|frame| at < frame.expires);
+        self.line.discard_frames(|frame| at >= frame.expires);
     }
 
     fn reject_line(&mut self, status: u16, body: AnswerBody, given: &Given, things: &mut Vec<Do>) {
@@ -468,7 +577,7 @@ impl Client {
         // Unsuccessful upgrades do not establish a line. A network failure can
         // continue an existing series; an HTTP response always ends that series.
         self.line.cancel();
-        if matches!(answer, Outcome::Refused(..)) {
+        if matches!(answer, Outcome::Refused(Why::SessionEnded | Why::DataPutBack | Why::Incompatible { .. }, _)) {
             self.apply_line_outcome(answer, given, things);
         }
     }
@@ -495,13 +604,11 @@ impl Client {
                 return;
             };
             let device = self.live.as_ref().and_then(|live| live.saved.as_ref()).and_then(|saved| DeviceId::new(saved.device));
-            if ready.places.find(ready.place).map(|own| own.device) != device {
+            let Some(device) = device.filter(|device| ready.places.find(ready.place).is_some_and(|own| own.device == *device)) else {
                 self.line.lost(given, true);
                 return;
-            }
-            let Some(device) = device else { return };
-            conn.state = ConnState::Ready { place: ready.place, device, places: ready.places.clone(), heard: at, sent: at };
-            self.line.retry_delay = None;
+            };
+            conn.state = ConnState::Ready { place: ready.place, device, places: ready.places.clone(), ready_since: at, heard: at, sent: at };
             self.line.reopen_at = None;
             if self.line.policy.as_ref().is_some_and(|p| p.sharing) {
                 for kind in Kind::ALL {
@@ -522,7 +629,8 @@ impl Client {
                 }
                 *places = new.places.clone();
                 // A departed target cannot become a viable queued send later.
-                self.line.frames.retain(|frame| frame.target.is_none_or(|target| places.find(target).is_some()));
+                let places = &new.places;
+                self.line.discard_frames(|frame| frame.peer.is_some_and(|(target, _)| places.find(target).is_none()));
                 update.effects.push(LineEffect::Places { line: id, places: new.places });
             }
             ServerFrame::Notice(notice) => {
@@ -558,7 +666,7 @@ impl Client {
         let (id, to, nonce) = (*id, peer.to, peer.nonce);
         let delivery = if to == *place || places.find(to).is_none() {
             line::Delivery::NotThere
-        } else if self.stage_frame(ClientFrame::Peer(peer), Some(to), effects) {
+        } else if self.stage_frame(ClientFrame::Peer(peer), Some((to, nonce)), effects) {
             return;
         } else {
             line::Delivery::NotDelivered
@@ -566,12 +674,12 @@ impl Client {
         effects.push(LineEffect::Delivery { line: id, reply: line::Reply { to, nonce, delivery } });
     }
 
-    fn stage_frame(&mut self, frame: ClientFrame, target: Option<PlaceId>, effects: &mut Vec<LineEffect>) -> bool {
+    fn stage_frame(&mut self, frame: ClientFrame, peer: Option<(PlaceId, Nonce)>, effects: &mut Vec<LineEffect>) -> bool {
         let Some(id) = self.line.connection.as_ref().map(|c| c.id) else { return false };
         let Ok(body) = frame.encode() else { return false };
         let staged_bytes: usize = self.line.frames.iter().map(|f| f.body.expose().len()).sum();
         // Keep room for an independent heartbeat even with a full peer queue.
-        if target.is_some() && (self.line.frames.len() >= line::MAX_WAITING_MESSAGES - 1
+        if peer.is_some() && (self.line.frames.len() >= line::MAX_WAITING_MESSAGES - 1
             || staged_bytes + body.bytes().len() > line::MAX_WAITING_BYTES - line::HEARTBEAT_TEXT_BYTES)
         {
             return false;
@@ -580,7 +688,7 @@ impl Client {
         let Some(serial) = self.line.serial() else { return false };
         let permit = LinePermit { line: id, serial };
         self.line.frames.push(PendingFrame {
-            permit, target,
+            permit, peer,
             expires: self.line.at_ms.saturating_add(line::SEND_WITHIN_MS),
             body: Hidden(Zeroizing::new(text.to_owned())),
         });
@@ -593,7 +701,7 @@ impl Client {
         let at = self.line.at_ms;
         let scope = policy.scope;
         let eligible = policy.eligible(at);
-        let capable = self.line_capable();
+        let capable = self.line_supported();
         let online = self.line_online();
         let steering = policy.steering;
         let sharing = policy.sharing;
@@ -611,7 +719,7 @@ impl Client {
         }
         if let Some(Conn { state: ConnState::Ready { sent, .. }, .. }) = self.line.connection
             && at >= sent.saturating_add(line::HEARTBEAT_MS)
-            && !self.line.frames.iter().any(|frame| frame.target.is_none())
+            && !self.line.frames.iter().any(|frame| frame.peer.is_none())
         {
             self.stage_frame(ClientFrame::Heartbeat {}, None, effects);
         }
@@ -675,18 +783,19 @@ impl Client {
         }
     }
 
-    fn next_line_ms(&self) -> Option<u64> {
+    pub(super) fn next_line_ms(&self) -> Option<u64> {
         let policy = self.line.policy.as_ref()?;
         let at = self.line.at_ms;
         let deadline = policy.until.filter(|deadline| *deadline > at && *deadline != u64::MAX);
         let connection = self.line.connection.as_ref().map(|conn| match conn.state {
             ConnState::Opening { deadline, .. } => deadline,
             ConnState::Ready { sent, heard, .. } => {
-                let heartbeat = self.line.frames.iter().find(|frame| frame.target.is_none())
+                let heartbeat = self.line.frames.iter().find(|frame| frame.peer.is_none())
                     .map_or(sent.saturating_add(line::HEARTBEAT_MS), |frame| frame.expires);
                 heartbeat.min(heard.saturating_add(line::SILENCE_MS))
             }
         });
-        [deadline, connection, self.line.reopen_at, self.line.reconcile_at].into_iter().flatten().min()
+        let frame_expiry = self.line.frames.iter().map(|frame| frame.expires).min();
+        [deadline, connection, self.line.reopen_at, self.line.reconcile_at, frame_expiry].into_iter().flatten().min()
     }
 }
