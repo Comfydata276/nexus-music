@@ -63,6 +63,9 @@
 //! C13/C14 request JSON as text. Sharing requires `live_supported: true` from the
 //! verified hello. Without that offer the result is "not_available". Check the
 //! ask with `waits_for` immediately before sending and use its `max_body` limit.
+//! When the account machine retires an in-flight sharing ask after a life change,
+//! session end, data restore or backend refusal, it completes the request with "stopped"
+//! in that same turn.
 //! Out: `{"generation":N,"do":[…]}`, with app_session when present and each effect as
 //! [`Do`] serialises it; or
 //! `{"error":"input"}` for input this cannot read, which names no part of it and changes

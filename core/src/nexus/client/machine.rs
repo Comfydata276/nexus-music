@@ -21,6 +21,21 @@ impl Live {
         self.flight.iter().any(|flight| what(&flight.what))
     }
 
+    /// Retire flights behind an account fence and resolve their sharing callers.
+    pub(super) fn retain_flights(&mut self, out: &mut Vec<Do>, keep: impl Fn(&Purpose) -> bool) {
+        self.flight.retain(|flight| {
+            if keep(&flight.what) {
+                return true;
+            }
+            if let Purpose::App { request, endpoint, .. } = flight.what
+                && endpoint.sharing()
+            {
+                out.push(Do::AppResult { request, result: AppResult::Stopped });
+            }
+            false
+        });
+    }
+
     /// Where an ask of this kind goes, and the backend expected there (`None` for one that
     /// carries nothing secret, or whose own `hello` is the check).
     fn origin_for(&self, what: &Purpose) -> Option<(NexusOrigin, Option<(String, String)>)> {
@@ -489,17 +504,17 @@ impl Client {
         }
         out.push(Do::Forget(Forget::Saved));
         drop(saved);
-        self.ended(SignInState::SignedOut);
+        self.ended(SignInState::SignedOut, out);
         self.ask_tell(given, out);
     }
 
     /// The account signed in is gone (signed out, forced out, the data put back): fence
     /// what was asked for it, and go back to the sign-in form. Telling the backend of a
     /// sign-out is the device's, not the account's, and is kept.
-    fn ended(&mut self, state: SignInState) {
+    fn ended(&mut self, state: SignInState, out: &mut Vec<Do>) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(live) = self.live.as_mut() {
-            live.flight.retain(|flight| flight.what.parting());
+            live.retain_flights(out, Purpose::parting);
             live.renewal = Renewal::default();
             live.devices = Devices::not_asked();
             live.password = PasswordShown::idle();
@@ -667,7 +682,7 @@ impl Client {
             if Some(seen.backend) != expected {
                 // Another backend answers at this origin: it is not ours. Nothing more is
                 // sent to it, and nothing it said is acted on (7.1).
-                self.became_stranger();
+                self.became_stranger(out);
                 return None;
             }
             if seen.account != account {
@@ -687,7 +702,7 @@ impl Client {
             Outcome::Refused(Why::Incompatible { .. }, _) => {
                 if let Some(live) = self.live.as_mut() {
                     live.too_old = live.saved.as_ref().map(|saved| saved.nexus.clone());
-                    live.flight.retain(|flight| flight.what.parting());
+                    live.retain_flights(out, Purpose::parting);
                     live.sending.reset();
                     live.diagnostics.drop_read();
                 }
@@ -738,7 +753,7 @@ impl Client {
         // Everything read, queued or held under the earlier life is retired at once: nothing
         // of a deleted life is posted once the machine knows the life moved.
         if moved {
-            self.retire_life(life);
+            self.retire_life(life, out);
         }
         true
     }
@@ -750,7 +765,7 @@ impl Client {
         let Some(live) = self.live.as_mut() else { return };
         live.saved = None;
         out.push(Do::Forget(Forget::Saved));
-        self.ended(SignInState::ForcedOut);
+        self.ended(SignInState::ForcedOut, out);
     }
 
     /// "The server's data was put back, sign in again" (12.3, 12.4): the session goes, and
@@ -771,7 +786,7 @@ impl Client {
             saved.notice = None;
             out.push(Do::Keep(Keep::Saved(saved.copy())));
         }
-        self.ended(SignInState::StartAgain);
+        self.ended(SignInState::StartAgain, out);
         if let Some(live) = self.live.as_mut()
             && refused.is_some()
         {
@@ -790,7 +805,7 @@ impl Client {
         let Some((what, _)) = self.take_flight(ask) else { return };
         match what {
             Purpose::Hello(pending) => self.answered_hello(pending, status, bytes, given, out),
-            Purpose::Verify { origin } => self.answered_verify(origin, status, bytes, given),
+            Purpose::Verify { origin } => self.answered_verify(origin, status, bytes, given, out),
             Purpose::SignIn { origin, backend_id, secret } => {
                 let outcome = outcome(account::read_reply::<SignInAnswer>(status, bytes));
                 self.answered_sign_in(origin, backend_id, secret, outcome, given, out);
@@ -859,7 +874,7 @@ impl Client {
     /// goes there, nothing is forgotten, the music login plays on, and the person is asked to
     /// sign in again. Nothing that is a backend: as if unreachable, and asked again when it
     /// may be.
-    fn answered_verify(&mut self, origin: String, status: u16, body: &[u8], given: &Given) {
+    fn answered_verify(&mut self, origin: String, status: u16, body: &[u8], given: &Given, out: &mut Vec<Do>) {
         let active = self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved| saved.nexus == origin);
         let Found::Backend(hello) = proto::classify(status, body) else {
             if active {
@@ -874,7 +889,7 @@ impl Client {
         let Some(live) = self.live.as_mut() else { return };
         let ours = live.saved.as_ref().filter(|saved| saved.nexus == origin).map(|saved| BackendId::from_hex(&saved.backend_id) == Some(hello.id));
         if ours == Some(false) && live.signed_in() {
-            self.became_stranger();
+            self.became_stranger(out);
             return;
         }
         // Reached: what was waiting for it is asked now ([`Client::settle`]). Only the
@@ -890,10 +905,10 @@ impl Client {
 
     /// Another backend answers at the active address: nothing more goes to it, nothing is
     /// forgotten, the music plays on, and the person is asked to sign in again.
-    fn became_stranger(&mut self) {
+    fn became_stranger(&mut self, out: &mut Vec<Do>) {
         if let Some(live) = self.live.as_mut() {
             live.stranger = true;
-            live.flight.retain(|flight| flight.what.parting());
+            live.retain_flights(out, Purpose::parting);
             live.sending.reset();
             live.diagnostics.drop_read();
             if live.renewal.refused.is_some() {

@@ -195,6 +195,48 @@ fn sharing_terminal_refusals_reach_the_account_machine_before_completion() {
 }
 
 #[test]
+fn dropping_pending_sharing_calls_completes_them_in_the_account_turn() {
+    for transition in ["life", "signout", "ended", "restored", "old", "stranger"] {
+        let (mut rig, scope) = capable();
+        let trigger = SAMPLES[0].ask(&mut rig, scope, 1);
+        let pending = SAMPLES[3].ask(&mut rig, scope, 2);
+        let out = match transition {
+            "life" | "stranger" => {
+                let mut body: Value = serde_json::from_str(SAMPLES[0].reply).unwrap();
+                if transition == "life" {
+                    body["done"]["receipt"]["stamp"]["life"] = json!(scope.life + 1);
+                } else {
+                    body["done"]["receipt"]["stamp"]["backend"] = json!(stranger().to_hex());
+                }
+                rig.reply(trigger, (200, serde_json::to_vec(&body).unwrap()))
+            }
+            "signout" => rig.press(Press::SignOut),
+            "ended" => rig.reply(trigger, session_ended()),
+            "restored" => rig.reply(trigger, refused(Refusal::NotSignedIn(NotSignedIn::DataPutBack))),
+            "old" => rig.reply(trigger, refused(Refusal::NotAllowed(NotAllowed::Incompatible {
+                speaks: Speaks::new(2, 2).unwrap(),
+            }))),
+            _ => unreachable!(),
+        };
+        let completions: Vec<_> = out.iter().filter_map(|effect| match effect {
+            Do::AppResult { request: 2, result } => Some(*result),
+            _ => None,
+        }).collect();
+        assert_eq!(completions, [AppResult::Stopped], "{transition}");
+        let stopped = index_of(&out, |effect| matches!(effect, Do::AppResult { request: 2, .. }));
+        match transition {
+            "life" => assert!(index_of(&out, |effect| matches!(effect, Do::Journal(JournalDo::LifeMoved { .. }))) < stopped),
+            "signout" | "ended" => assert!(index_of(&out, |effect| matches!(effect, Do::Forget(Forget::Saved))) < stopped),
+            "restored" => assert!(index_of(&out, |effect| matches!(effect, Do::Keep(Keep::Saved(saved)) if saved.session.is_none())) < stopped),
+            _ => assert!(!rig.client.app_session().unwrap().verified),
+        }
+        assert!(!rig.client.waits_for(pending));
+        assert!(app_result(&rig.reply(pending, (200, SAMPLES[3].reply.as_bytes().to_vec())), 2).is_none());
+        assert!(app_result(&rig.fail(pending, How::Cut), 2).is_none());
+    }
+}
+
+#[test]
 fn sharing_asks_lose_send_and_reply_authority_on_offline_sign_out_cancel_and_replacement() {
     for sample in SAMPLES {
         for fence in ["offline", "signout", "cancel", "replace"] {
