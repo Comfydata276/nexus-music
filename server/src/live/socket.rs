@@ -15,7 +15,7 @@ use nexus_core::nexus::line::{
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout, timeout_at};
 
-use super::{Config, Registration, fixed, mailbox::Stop};
+use super::{Config, Registration, encode, mailbox::Stop};
 use crate::accounts::admit::{Caller, Shown};
 use crate::accounts::session::{Accounts, refused};
 use crate::bounds::{ANSWER_DEADLINE, LIVE_WRITE_DEADLINE};
@@ -76,9 +76,9 @@ async fn serve_line(
     line.registry.close(line.key);
     match stop {
         Stop::Ended(reason) => {
-            let end = fixed(ServerFrame::End(reason));
+            let Some(end) = encode(ServerFrame::End(reason)).and_then(|bytes| bytes.try_into().ok()) else { return };
             let _ = timeout(LIVE_WRITE_DEADLINE, async {
-                socket.send(Message::Text(end.try_into().expect("encoded end is UTF-8"))).await?;
+                socket.send(Message::Text(end)).await?;
                 socket.send(Message::Close(None)).await
             }).await;
         }
@@ -173,7 +173,7 @@ async fn run(
                     }
                     check_by = now + REVALIDATE;
                 }
-                let text = text.try_into().expect("encoded line message is UTF-8");
+                let Ok(text) = text.try_into() else { return Stop::Silent };
                 tokio::select! {
                     biased;
                     _ = ending(stopped) => {

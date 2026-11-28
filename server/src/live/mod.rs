@@ -4,7 +4,7 @@ mod mailbox;
 pub(crate) mod socket;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -112,10 +112,6 @@ fn encode(frame: ServerFrame) -> Option<Bytes> {
     frame.encode().ok().map(|body| Bytes::copy_from_slice(body.bytes()))
 }
 
-fn fixed(frame: ServerFrame) -> Bytes {
-    encode(frame).expect("a fixed live frame fits the wire")
-}
-
 impl Registry {
     /// The setting parser bounds the cap. A direct construction must use the same range.
     pub fn new(cap: usize) -> Self {
@@ -123,9 +119,13 @@ impl Registry {
         Self { cap, state: Mutex::default() }
     }
 
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Check inside the writer turn that judges a queue's sound claim.
     pub fn is_current(&self, account: AccountId, device: DeviceId, place: PlaceId) -> bool {
-        self.state.lock().unwrap().accounts.get(&account)
+        self.state().accounts.get(&account)
             .and_then(|lines| lines.places.get(&device))
             .is_some_and(|entry| entry.key.place == place)
     }
@@ -133,7 +133,7 @@ impl Registry {
     /// Call in the writer turn after a successful commit. The next opening reads
     /// the committed revision from storage even if there are no listeners now.
     pub fn notice(&self, account: AccountId, kind: Kind, revision: u64) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         let accounts = &mut state.accounts;
         let Some(lines) = accounts.get_mut(&account) else { return };
         let high = match kind {
@@ -144,8 +144,8 @@ impl Registry {
         if revision <= *high {
             return;
         }
+        let Some(text) = encode(ServerFrame::Notice(Notice { kind, revision })) else { return };
         *high = revision;
-        let text = fixed(ServerFrame::Notice(Notice { kind, revision }));
         for entry in lines.places.values() {
             entry.output.notice(text.clone());
         }
@@ -159,7 +159,7 @@ impl Registry {
         place: Place,
         revisions: Revisions,
     ) -> Result<Registration, Refusal> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         let accounts = &mut state.accounts;
         let device = place.device;
         let old = accounts.get(&account);
@@ -187,11 +187,17 @@ impl Registry {
         }
         // Ready and the roster are queued under the same lock as notices and forwarding.
         lines.publish_places(Some(device));
+        if lines.current(key).is_none() {
+            if lines.places.is_empty() {
+                accounts.remove(&account);
+            }
+            return Err(Refusal::NotDealtWith);
+        }
         Ok(Registration { registry: self.clone(), key, place, output })
     }
 
     fn close(&self, key: LineKey) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         let accounts = &mut state.accounts;
         let Some(lines) = accounts.get_mut(&key.account) else { return };
         if lines.current(key).is_none() {
@@ -207,7 +213,7 @@ impl Registry {
     fn deliver(&self, sender: &Registration, peer: ToPeer) {
         let ToPeer { to, nonce, .. } = peer;
         let text = encode(ServerFrame::Peer(peer.forward(&sender.place)));
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         let accounts = &mut state.accounts;
         let Some(lines) = accounts.get_mut(&sender.key.account) else { return };
         let Some(source) = lines.current(sender.key) else { return };
@@ -225,8 +231,8 @@ impl Registry {
             }
             (Some(_), None) => Delivery::NotDelivered,
         };
-        let reply = fixed(ServerFrame::Reply(Reply { to, nonce, delivery }));
-        let queued = source.push(OutputKind::Other, reply);
+        let queued = encode(ServerFrame::Reply(Reply { to, nonce, delivery }))
+            .is_some_and(|reply| source.push(OutputKind::Other, reply));
         let stalled_peer = stalled.filter(|device| *device != sender.key.device);
         if let Some(device) = stalled_peer {
             lines.remove(device, Stop::Silent);
@@ -243,14 +249,14 @@ impl Registry {
     }
 
     fn heartbeat(&self, key: LineKey) -> bool {
-        let state = self.state.lock().unwrap();
-        state.accounts.get(&key.account).and_then(|lines| lines.current(key)).is_some_and(|entry| {
-            entry.output.push(OutputKind::Other, fixed(ServerFrame::Heartbeat {}))
-        })
+        let Some(text) = encode(ServerFrame::Heartbeat {}) else { return false };
+        let state = self.state();
+        state.accounts.get(&key.account).and_then(|lines| lines.current(key))
+            .is_some_and(|entry| entry.output.push(OutputKind::Other, text))
     }
 
     fn count_input(&self, key: LineKey, now: Instant) -> bool {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         if !state.accounts.get(&key.account).is_some_and(|lines| lines.current(key).is_some()) {
             return false;
         }
@@ -276,7 +282,7 @@ impl Registry {
     /// The keeper calls this at its first session fence, before its SQLite rows can lag
     /// the store kept apart. Register also runs in that writer's turn.
     pub(crate) fn fence(&self, effects: &Effects) -> SessionFence {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         let accounts = &mut state.accounts;
         let mut fence = SessionFence::default();
         for update in &effects.updates {
@@ -312,7 +318,7 @@ impl Registry {
     }
 
     pub(crate) fn restore(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         state.rates.clear();
         for (_, lines) in state.accounts.drain() {
             for entry in lines.places.values() {
@@ -333,38 +339,54 @@ impl AccountLines {
         }
     }
 
+    fn keep_places(&mut self, opening: Option<DeviceId>, mut keep: impl FnMut(&Mailbox) -> bool) -> bool {
+        let before = self.places.len();
+        self.places.retain(|device, entry| {
+            if Some(*device) == opening || keep(&entry.output) {
+                return true;
+            }
+            entry.output.stop(Stop::Silent);
+            false
+        });
+        self.places.len() == before
+    }
+
     fn publish_places(&mut self, opening: Option<DeviceId>) {
         while !self.places.is_empty() {
-            let places = PlaceList::new(self.places.values().map(|entry| entry.place.clone()).collect())
-                .expect("one unique place per device");
-            let roster = fixed(ServerFrame::Places(Places { places: places.clone() }));
-            let mut changed = false;
-            self.places.retain(|device, entry| {
-                if Some(*device) == opening || entry.output.fits(roster.len()) {
-                    return true;
-                }
-                entry.output.stop(Stop::Silent);
-                changed = true;
-                false
-            });
-            if changed {
+            let roster = PlaceList::new(self.places.values().map(|entry| entry.place.clone()).collect())
+                .and_then(|places| ServerFrame::Places(Places { places: places.clone() }).encode().map(|body| (places, body)));
+            let Ok((places, roster)) = roster else {
+                // There is no valid roster to publish for this account.
+                self.keep_places(None, |_| false);
+                return;
+            };
+            if !self.keep_places(opening, |output| output.fits(roster.bytes().len())) {
                 continue;
             }
-            for (device, entry) in &self.places {
-                let text = if Some(*device) == opening {
-                    fixed(ServerFrame::Ready(Ready {
-                        place: entry.key.place,
-                        places: places.clone(),
-                        revisions: self.revisions.clone(),
-                    }))
-                } else {
-                    roster.clone()
-                };
-                // Only the registry adds output. The socket can only free space while the
-                // registry lock is held.
-                assert!(entry.output.push(OutputKind::Other, text));
+            let roster = Bytes::copy_from_slice(roster.bytes());
+            // A completed write can queue a deferred FetchAll after the room check.
+            // Send Ready only after every surviving peer accepts the roster.
+            if !self.enqueue_roster(opening, roster) {
+                continue;
+            }
+            if let Some(device) = opening
+                && let Some(entry) = self.places.get(&device)
+            {
+                let ready = encode(ServerFrame::Ready(Ready {
+                    place: entry.key.place,
+                    places,
+                    revisions: self.revisions.clone(),
+                }));
+                if !ready.is_some_and(|text| entry.output.push(OutputKind::Other, text)) {
+                    self.remove(device, Stop::Silent);
+                    continue;
+                }
             }
             break;
         }
+    }
+
+    fn enqueue_roster(&mut self, opening: Option<DeviceId>, text: Bytes) -> bool {
+        self.keep_places(opening, |output| output.push(OutputKind::Other, text.clone()))
     }
 }
