@@ -93,7 +93,11 @@ impl Rule {
     /// Whether a choice made here is waiting for its work, or a command is being carried
     /// out. Neither counts past the time it was given.
     pub fn busy(&self, now_ms: u64) -> bool {
-        self.command.is_some_and(|(_, until)| until > now_ms) || self.waiting.iter().any(|(_, until)| *until > now_ms)
+        self.command.is_some_and(|(_, until)| until > now_ms) || self.local_busy(now_ms)
+    }
+
+    pub(super) fn local_busy(&self, now_ms: u64) -> bool {
+        self.waiting.iter().any(|(_, until)| *until > now_ms)
     }
 
     pub fn by(&self) -> Option<Nonce> {
@@ -524,3 +528,6 @@ mod tests {
         assert_eq!(command(&mut Rule::default(), At { generation: 1, minute: u64::MAX - 1 }, u64::MAX, X), Ok(()));
     }
 }
+
+mod numbered;
+pub(super) use numbered::{AskWindow, SeenAsk};

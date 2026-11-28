@@ -210,3 +210,63 @@ mod tests {
         assert!(START_MS < MOVE_MS);
     }
 }
+
+/// The two local numbers that identify exactly what a handoff may change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct PlayerVersion {
+    pub generation: u64,
+    pub queue_number: u64,
+}
+
+/// Names a single durable handoff attempt and the exact queue it can mark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct MarkKey {
+    pub(super) serial: u64,
+    pub line: crate::nexus::client::LineId,
+    pub player: PlayerVersion,
+}
+
+/// Deliver this one worker request back to the player as Written or Failed.
+#[derive(Debug, serde::Serialize)]
+pub struct MarkRequest {
+    pub(super) key: MarkKey,
+}
+
+impl MarkRequest {
+    pub fn key(&self) -> MarkKey {
+        self.key
+    }
+
+    /// Construct the durable value only at the compare-and-write boundary.
+    pub fn install(&self, current: PlayerVersion, previous: Option<String>) -> Option<InstalledMark> {
+        (self.key.player == current).then_some(InstalledMark { key: self.key, previous })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkResult {
+    Written,
+    Failed,
+}
+
+/// Keep the key beside the marked ownership while the write is outstanding.
+/// Local ownership changes clear that key, even when the queue number stays.
+#[derive(Debug, serde::Serialize)]
+pub struct InstalledMark {
+    key: MarkKey,
+    previous: Option<String>,
+}
+
+impl InstalledMark {
+    pub fn owner(&self) -> &'static str {
+        crate::handover::HANDED
+    }
+
+    /// The rollback belongs only to the current queue with this exact mark.
+    /// Apply the returned owner and clear the installed key in the same turn.
+    pub fn compare_and_undo(&self, undo: MarkKey, current_queue: u64, current_mark: Option<MarkKey>) -> Option<Option<&str>> {
+        (self.key == undo && self.key.player.queue_number == current_queue && current_mark == Some(undo))
+            .then_some(self.previous.as_deref())
+    }
+}
