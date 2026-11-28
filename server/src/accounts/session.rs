@@ -25,12 +25,15 @@ use nexus_core::nexus::account::{
 use nexus_core::nexus::kept::{Access, Account, AccountState, Bearer, Denied, Effects, Fingerprint, FreshSession, GrantIntent, GrantUse, LeaveFor, PasswordCheck, SessionKind, SessionTarget};
 use nexus_core::nexus::proto::{BackendId, SPEAKS, Speaks};
 
-use super::admit::{Admission, Live};
+use super::admit::{Admission, Caller, Live, Shown, before_body};
 use super::check::{Checked, PasswordWorkers};
 use super::desk::{Busy, Desk, Lane};
 use super::rows;
 use super::setup::{CodeKey, SetUpCode, random};
+use crate::head::Callers;
+use crate::live::{Config as LiveConfig, Registration, Registry};
 use crate::store::data::{self, Change};
+use nexus_core::nexus::line::{Place, PlaceId};
 use crate::store::keeper::Keeper;
 
 /// The clock every decision is made by: milliseconds on this machine's clock (kept takes the
@@ -487,6 +490,57 @@ impl Accounts {
         }
     }
 
+    pub fn live_registry(&self) -> Option<&Arc<Registry>> {
+        self.admission.live_registry.get()
+    }
+
+    /// The cheap gate has already resolved the bearer. Register on the writer so a
+    /// session ending or a committed sharing change cannot pass the opening.
+    pub(crate) async fn open_line(
+        &self,
+        head: RequestHead,
+        hash: &Fingerprint,
+        shown: Shown,
+        config: &LiveConfig,
+    ) -> Result<(Registration, Caller), Answer> {
+        self.live(&head, hash).map_err(refused)?;
+        let caller = before_body(Callers::App, shown)?.ok_or_else(|| refused(ended()))?;
+        let hash = hash.clone();
+        let clock = self.clock.clone();
+        let registry = config.registry.clone();
+        let read_revisions = config.read_revisions;
+        self.desk.ask(move |keeper| {
+            check_app_line(keeper, &head, &hash, caller, clock())?;
+            let before_device = DeviceId::new(caller.device.get() - 1);
+            let (devices, _) = rows::devices(keeper.data().connection(), caller.account.get(), before_device, 1)
+                .map_err(not_dealt_with)?;
+            let device = devices.into_iter().next().filter(|device| device.id == caller.device)
+                .ok_or_else(ended)?;
+            let mut id = [0; nexus_core::nexus::line::PLACE_BYTES];
+            getrandom::fill(&mut id).map_err(not_dealt_with)?;
+            let place = Place {
+                place: PlaceId::from_bytes(id),
+                device: caller.device,
+                name: device.name,
+                kind: device.kind,
+                speaks: head.speaks,
+            };
+            let revisions = read_revisions(keeper, caller.account)?;
+            let line = registry.register(caller.account, caller.session, head.restore, place, revisions)?;
+            Ok((line, caller))
+        }).await.map_err(Refusal::from).and_then(|answer| answer).map_err(refused)
+    }
+
+    /// Valid traffic keeps the app session active under the same hourly write limit
+    /// as ordinary calls. Frames between these turns use the cheap read snapshot.
+    pub(crate) async fn touch_line(&self, caller: Caller, restore: u64, hash: Fingerprint) -> Result<(), Refusal> {
+        let clock = self.clock.clone();
+        self.desk.ask(move |keeper| {
+            let head = RequestHead { speaks: SPEAKS, restore };
+            check_app_line(keeper, &head, &hash, caller, clock())
+        }).await?
+    }
+
     /// 8.7: the list of a person's devices, each with the id of its session.
     pub async fn devices(&self, bearer: account::Session, request: ListDevices) -> Answer {
         if let Err(refusal) = self.live(&request.head, &Fingerprint::of(bearer.expose_bytes())) {
@@ -681,6 +735,33 @@ fn signed_in(keeper: &mut Keeper, head: &RequestHead, hash: &Fingerprint) -> Res
     let (number, device) = rows::session_by_hash(keeper.data().connection(), hash.as_bytes()).map_err(not_dealt_with)?.ok_or_else(ended)?;
     let account = keeper.load(number).map_err(not_dealt_with)?;
     Ok((number, device, account))
+}
+
+fn check_app_line(
+    keeper: &mut Keeper,
+    head: &RequestHead,
+    hash: &Fingerprint,
+    caller: Caller,
+    now: u64,
+) -> Result<(), Refusal> {
+    let (number, device, mut account) = signed_in(keeper, head, hash)?;
+    if number != caller.account.get() || device != caller.device {
+        return Err(ended());
+    }
+    let kind = account
+        .request(head.restore, keeper.clock(now), |turn| turn.session_kind(Bearer { device, hash, grant: None }))
+        .apply(|effects| keeper.persist(effects, &[], now))
+        .map_err(not_dealt_with)?
+        .map_err(said)?;
+    if kind != SessionKind::App {
+        return Err(Refusal::NotAllowed(NotAllowed::Denied));
+    }
+    let matches = account.rows().devices.get(&device).and_then(|row| row.session.as_ref())
+        .is_some_and(|session| session.id == caller.session);
+    if !matches {
+        return Err(ended());
+    }
+    Ok(())
 }
 
 /// A call accepted from a session (kept's `arrive`), and what that keeps.

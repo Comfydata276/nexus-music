@@ -28,6 +28,8 @@ pub struct Settings {
     /// How large the data may grow, in bytes, before new events wait (`NEXUS_DATA_BUDGET`,
     /// design 19.2; S12's intake). 4 GB unless given.
     pub data_budget: u64,
+    /// The independent WebSocket budget (`NEXUS_LIVE_LINES`).
+    pub live_lines: usize,
     /// Lidarr as this container reaches it (`NEXUS_LIDARR`, design 16; step 3), e.g.
     /// `http://lidarr:8686`: plain HTTP is allowed, as it is inside the container's network.
     /// Unset, requests through the backend are not set up. Never set from the admin's page:
@@ -103,7 +105,13 @@ impl Settings {
                 "NEXUS_LIDARR is wrong: give Lidarr as this container reaches it, http:// or https://, a host, and if need be a port and a path, with nothing else (no name, password, query or #), for example http://lidarr:8686".to_string()
             })?),
         };
-        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, lidarr })
+        let live_lines = match setting("NEXUS_LIVE_LINES") {
+            None => crate::bounds::LIVE_LINES_DEFAULT,
+            Some(value) => value.parse::<usize>().ok()
+                .filter(|cap| (1..=nexus_core::nexus::line::MAX_LINES).contains(cap))
+                .ok_or_else(|| "NEXUS_LIVE_LINES is wrong: give a whole number from 1 to 256".to_string())?,
+        };
+        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, live_lines, lidarr })
     }
 
     /// Whether both folders are there, and apart on the disk as well as in their names: not
@@ -239,6 +247,7 @@ mod tests {
             listen: "0.0.0.0:8080".parse().unwrap(),
             public_origin: None,
             data_budget: DATA_BUDGET_DEFAULT,
+            live_lines: crate::bounds::LIVE_LINES_DEFAULT,
             lidarr: None,
         };
         assert_eq!(settings("state").check_folders(), Ok(()));
@@ -382,6 +391,17 @@ mod tests {
             let why = read(&pairs).unwrap_err();
             assert!(why.starts_with("NEXUS_LIDARR is wrong"), "{value}: {why}");
             assert!(!why.contains("secret") && !why.contains("apikey"), "the value is not repeated: {why}");
+        }
+    }
+
+    #[test]
+    fn the_live_line_budget_is_independent_and_bounded() {
+        assert_eq!(read(BOTH).unwrap().live_lines, 64);
+        for (value, cap) in [("1", 1), (" 128 ", 128), ("256", 256)] {
+            assert_eq!(read(&with(&[("NEXUS_LIVE_LINES", value)])).unwrap().live_lines, cap);
+        }
+        for value in ["0", "-1", "257", "four"] {
+            assert!(read(&with(&[("NEXUS_LIVE_LINES", value)])).unwrap_err().starts_with("NEXUS_LIVE_LINES is wrong"));
         }
     }
 

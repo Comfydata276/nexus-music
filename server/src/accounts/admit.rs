@@ -154,6 +154,7 @@ pub fn before_body(callers: Callers, shown: Shown) -> Result<Option<Caller>, Ans
 /// The cheap read path, the known devices, and the key codes are fingerprinted with.
 pub struct Admission {
     reader: Mutex<Connection>,
+    pub(crate) live_registry: crate::live::RegistrySlot,
     pub seen: Seen,
     codes: CodeKey,
     clock: Clock,
@@ -175,7 +176,8 @@ impl Admission {
                 }
             }
         }
-        Ok(Admission { reader: Mutex::new(reader), seen: Seen::new(known), codes: CodeKey::of(keeper), clock })
+        let live_registry = keeper.live_registry.clone();
+        Ok(Admission { reader: Mutex::new(reader), live_registry, seen: Seen::new(known), codes: CodeKey::of(keeper), clock })
     }
 
     fn read<T>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Option<T> {
@@ -196,6 +198,30 @@ impl Admission {
             // Not readable now: the thread that writes judges it, as before.
             None => Live::Yes,
             Some((_, false)) => Live::Ended,
+        }
+    }
+
+    /// An app line's exact session, account state and restore from one read snapshot.
+    /// The keeper fences any earlier store-apart ending before changing these rows.
+    pub(crate) fn check_line(&self, restore: u64, caller: Caller) -> Result<(), Refusal> {
+        // These identities came from SQLite in the first admission.
+        let ids = [caller.session.get() as i64, caller.device.get() as i64, caller.account.get() as i64];
+        let found = self.read(|data| data.query_row(
+            "SELECT restore, EXISTS (
+                SELECT 1 FROM sessions
+                JOIN devices ON devices.id = sessions.device
+                JOIN accounts ON accounts.number = devices.account
+                WHERE sessions.id = ?1 AND devices.id = ?2 AND accounts.number = ?3
+                  AND sessions.kind = 'app' AND accounts.status = 'on' AND accounts.reset_required = 0
+             ) FROM meta WHERE one = 1",
+            ids,
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+        ));
+        match found {
+            Some((current, _)) if u64::try_from(current).ok() != Some(restore) => Err(Refusal::NotSignedIn(NotSignedIn::DataPutBack)),
+            Some((_, true)) => Ok(()),
+            Some((_, false)) => Err(Refusal::NotSignedIn(NotSignedIn::SessionEnded)),
+            None => Err(Refusal::NotDealtWith),
         }
     }
 

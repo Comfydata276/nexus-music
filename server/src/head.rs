@@ -247,6 +247,39 @@ impl From<(&'static str, &'static str)> for Route {
     }
 }
 
+/// Added to the ordinary table only when the live listener is enabled.
+pub const LIVE_ROUTE: Route = Route::new(nexus_core::nexus::line::LIVE, nexus_core::nexus::line::METHOD, 0);
+
+/// The whole WebSocket opening is made before a live place is allocated.
+pub(crate) fn live_head(head: &Head) -> Option<nexus_core::nexus::account::RequestHead> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use nexus_core::nexus::line;
+
+    fn one<'a>(head: &'a Head, name: &str) -> Option<&'a str> {
+        let mut values = head.all(name);
+        let value = values.next()?;
+        if values.next().is_some() {
+            return None;
+        }
+        std::str::from_utf8(value).ok()
+    }
+
+    let request_line = format!("{} {} HTTP/1.1\r\n", line::METHOD, line::LIVE);
+    if !head.read.starts_with(request_line.as_bytes()) || !head.body().is_empty()
+        || ["cookie", "sec-websocket-extensions", "sec-websocket-protocol"]
+            .iter().any(|name| head.all(name).next().is_some())
+        || head.all("content-length").next().is_some_and(|length| length != b"0")
+        || !one(head, "upgrade")?.eq_ignore_ascii_case("websocket")
+        || !one(head, "connection")?.split(',').any(|word| word.trim().eq_ignore_ascii_case("upgrade"))
+        || one(head, "sec-websocket-version")? != "13"
+        || STANDARD.decode(one(head, "sec-websocket-key")?).ok()?.len() != 16
+        || one(head, "host")?.is_empty()
+    {
+        return None;
+    }
+    line::read_head(one(head, "x-nexus-speaks")?, one(head, "x-nexus-restore")?)
+}
+
 /// Every path the backend answers, the one method each answers, and the largest body each
 /// takes. A call that carries a password takes 4 KiB at most (7.2, the slice notes' S8).
 pub const ROUTES: &[Route] = &[
