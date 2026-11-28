@@ -133,6 +133,7 @@ pub struct Keeper {
     /// may lag by, a floor kept in this process alone and never written back (core-fu's M1).
     loaded: Clock,
     broken: bool,
+    pub(crate) live_registry: crate::live::RegistrySlot,
 }
 
 fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
@@ -283,7 +284,7 @@ impl Keeper {
     fn with(state: &Path, folder: &Path, held: lock::Held, store: Store, data: Data) -> Result<Keeper, Refused> {
         let changes = data.meta().map_err(|error| unreadable(&error))?.changes;
         let (high_water, loaded) = (store.high_water, Clock::after_load(store.high_water, store.high_water));
-        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, loaded, broken: false })
+        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, loaded, broken: false, live_registry: Default::default() })
     }
 
     /// Opens both stores in `state` and `folder` (`NEXUS_STATE`, `NEXUS_DATA`) at `now`, and
@@ -473,6 +474,9 @@ impl Keeper {
             let pending = if mode == RestoreMode::Adopt { Pending::TakeAsIs { restore: new } } else { Pending::Restore { restore: new } };
             let next = planned(&self.store, self.data.connection(), new, mode, pending, self.clock(now))?;
             self.write_store(next).map_err(refused)?;
+        }
+        if let Some(lines) = self.live_registry.get() {
+            lines.restore();
         }
         // Begun before and done again: the time it is done at reaches the store first.
         if now > self.store.high_water {
@@ -861,7 +865,11 @@ impl Keeper {
             }
         }
         next.pending = Some(Pending::Change { accounts: numbers.clone() });
+        let fence = self.live_registry.get().map(|lines| lines.fence(effects));
         self.write_store(next)?;
+        if let Some(fence) = fence {
+            fence.confirm();
+        }
         let at = self.store.high_water;
         let mut changes: Vec<Change<'_>> = Vec::new();
         for (update, &number) in effects.updates.iter().zip(&numbers) {

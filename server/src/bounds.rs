@@ -32,6 +32,11 @@ pub const BODY_MAX_BYTES: usize = 1024 * 1024;
 /// The most requests served at once (work slots), once their heads are read.
 pub const CONNECTIONS_MAX: usize = 64;
 
+/// Separate from the ordinary request slots. A live write gets this much time
+/// altogether, including any flush under backpressure.
+pub const LIVE_LINES_DEFAULT: usize = 64;
+pub const LIVE_WRITE_DEADLINE: Duration = Duration::from_secs(2);
+
 /// Of [`CONNECTIONS_MAX`], the slots only a request that is someone's may take (the review of
 /// S8, C1; the lead's ruling of 28 Nov 15:38): one whose session resolves, a known device
 /// signing in to its own account, or a live one-time code. A flood of strangers can take the
