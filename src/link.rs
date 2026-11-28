@@ -1,7 +1,8 @@
 //! The Windows player adapter for the Nexus account line.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}};
@@ -12,7 +13,8 @@ use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
     device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
-    message::{Entry, Full, Handed, LiveAsk},
+    message::{Entry, Full, Handed, LiveAsk, Want},
+    news::News,
     moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
     rule::Waiting,
     view::{Press, RemoteView},
@@ -56,6 +58,8 @@ pub(crate) struct Link {
     account: Cell<Option<u64>>,
     mark: RefCell<Option<MarkAttempt>>,
     lookup: Cell<bool>,
+    news: RefCell<News>,
+    telling: RefCell<VecDeque<LivePeer>>,
 }
 
 impl Link {
@@ -74,6 +78,8 @@ impl Link {
             account: Cell::new(None),
             mark: RefCell::default(),
             lookup: Cell::new(false),
+            news: RefCell::default(),
+            telling: RefCell::default(),
         }
     }
 
@@ -96,6 +102,8 @@ pub(crate) fn ingress(effect: LineEffect) {
         LineEffect::Ready { line, ready } => {
             post(move |ctl| {
                 ctl.remember_link_kinds(&ready.places);
+                ctl.link.news.borrow_mut().forget();
+                ctl.link.telling.borrow_mut().clear();
                 ctl.link_turn(|device, turn| device.ready(line, ready, turn.now_ms));
             });
         }
@@ -106,7 +114,8 @@ pub(crate) fn ingress(effect: LineEffect) {
             });
         }
         LineEffect::Cancel { line } => {
-            post(move |ctl| ctl.link_turn(|device, turn| device.close(line, turn.now_ms)));
+            let at_ms = crate::nexus::link_now_ms();
+            post(move |ctl| ctl.link_turn(|device, _| device.close(line, at_ms)));
         }
         LineEffect::Dispatch { line, peer } => {
             let marked = MarkedPeer::at_ingress(line, peer);
@@ -169,13 +178,41 @@ impl Controller {
         self.link_account();
         self.link_turn(|device, turn| {
             let mut effects = device.poll(nonce(), turn);
-            for (peer, want) in device.looks_due(turn.now_ms) {
+            let looks = device.looks_due(turn.now_ms);
+            if looks.is_empty() && effects.is_empty() {
+                return self.link_news(device, turn);
+            }
+            for (peer, want) in looks {
                 if let Some(effect) = nonce().and_then(|nonce| device.ask(peer, LiveAsk::Look(want), nonce, turn)) {
                     effects.push(effect);
                 }
             }
             effects
         });
+    }
+
+    fn link_news(&self, device: &mut LiveDevice, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        let facts = turn.player.facts();
+        let sounding = facts.sounding_queue == Some(facts.queue_number);
+        // A start's confirmed audio is the news for that player generation.
+        // The periodic looks still answer normally while the player buffers.
+        if facts.playing && !sounding {
+            return Vec::new();
+        }
+        let mut telling = self.link.telling.borrow_mut();
+        if telling.is_empty() {
+            let brief = turn.player.brief();
+            let mut hash = DefaultHasher::new();
+            (device.rule().generation(), facts.queue_number, device.rule().busy(turn.now_ms),
+                sounding, facts.can_set_volume, brief.title, brief.artist, device.steering()).hash(&mut hash);
+            let peers = device.rows(turn.now_ms, &authorized);
+            if self.link.news.borrow_mut().due(hash.finish(), peers.len(), turn.now_ms) {
+                telling.extend(peers.into_iter().map(|row| row.peer));
+            }
+        }
+        // Space out a roster-wide update. Each notice can cause a fresh look
+        // and a reply, even if this device has nothing else to send.
+        telling.pop_front().and_then(|peer| device.publish(peer, nonce()?, Want::Brief, turn)).into_iter().collect()
     }
 
     fn link_effects(self: &Rc<Self>, effects: Vec<LiveEffect>) {
