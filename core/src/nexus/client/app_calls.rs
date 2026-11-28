@@ -19,6 +19,16 @@ impl AppScope {
         RequestHead { speaks: SPEAKS, restore: self.restore }
     }
 
+    /// Check the signed position of a sharing reply against this request scope.
+    /// Used after decoding a typed reply on the verified Nexus origin.
+    pub fn accepts_receipt(self, receipt: &Receipt) -> bool {
+        let stamp = &receipt.stamp;
+        stamp.backend == self.backend
+            && stamp.account == self.account
+            && stamp.restore == self.restore
+            && stamp.life == self.life
+    }
+
     pub fn same_session(self, other: Self) -> bool {
         Self { life: other.life, ..self } == other
     }

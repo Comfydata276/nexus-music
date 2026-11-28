@@ -16,6 +16,7 @@ pub mod compare;
 pub mod diag;
 pub mod events;
 pub mod kept;
+pub mod line;
 pub mod music;
 pub mod proto;
 pub mod requests;

@@ -1,0 +1,692 @@
+//! Live-line authority beside the ordinary request machine. All times with an
+//! `at_ms` suffix come from one monotonic clock supplied by the driver.
+
+use super::*;
+use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineId {
+    pub account_generation: u64,
+    pub line_generation: u64,
+}
+
+/// A single attempt, bound to its exact opening or outbound frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinePermit {
+    pub line: LineId,
+    pub serial: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineCursors {
+    pub record: Option<u64>,
+    pub queue: Option<u64>,
+    pub recent: Option<u64>,
+}
+
+#[derive(Debug)]
+pub enum LineEvent {
+    /// A fresh session starts with both switches disabled. A driver's eligibility
+    /// is an exclusive deadline. Use u64::MAX while foreground or playing.
+    Configure {
+        scope: AppScope,
+        steering: bool,
+        sharing: bool,
+        eligible_until_ms: Option<u64>,
+        cursors: LineCursors,
+    },
+    Reconnect { scope: AppScope },
+    Tick { scope: AppScope },
+    Upgraded { line: LineId },
+    Rejected { line: LineId, status: u16, body: AnswerBody },
+    Closed { line: LineId },
+    Text { line: LineId, body: AnswerBody },
+    /// A binary or oversized message, or a protocol error detected by the transport.
+    Malformed { line: LineId },
+    Peer { line: LineId, peer: ToPeer },
+    /// Answer every Fetch, including a failure. Supply a page only after the
+    /// typed HTTP ask, receipt, scope, and page were accepted.
+    Fetched { scope: AppScope, fetch: u64, page: Option<LinePage> },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinePage {
+    pub cursor: u64,
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineStatus {
+    Disabled,
+    Unsupported,
+    Offline,
+    Away,
+    Opening,
+    Ready,
+    Unavailable,
+    Reopening,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEffect {
+    Open { permit: LinePermit, deadline_ms: u64 },
+    Send { permit: LinePermit },
+    /// Close this exact socket (or opening). Retire the steering epoch immediately.
+    Cancel { line: LineId },
+    /// A reason to issue a fresh typed HTTP read. 'cursor' is the last applied page.
+    Fetch { scope: AppScope, fetch: u64, kind: Kind, cursor: Option<u64> },
+    Ready { line: LineId, ready: Ready },
+    Places { line: LineId, places: PlaceList },
+    Dispatch { line: LineId, peer: FromPeer },
+    Delivery { line: LineId, reply: line::Reply },
+    Show { status: LineStatus, words: &'static str },
+}
+
+#[derive(Debug, Serialize)]
+pub struct LineOpening {
+    pub method: &'static str,
+    pub url: String,
+    pub authorization: Hidden,
+    pub headers: [(&'static str, String); 2],
+    pub deadline_ms: u64,
+}
+
+/// Returned only once, immediately before the transport writes. The driver
+/// writes to the line named in the permit, and closes it on any send failure.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineSend {
+    Upgrade(LineOpening),
+    Text(Hidden),
+}
+
+#[derive(Debug, Default)]
+pub struct LineUpdate {
+    pub effects: Vec<LineEffect>,
+    /// These are the normal account effects, in their ordinary order.
+    pub things: Vec<Do>,
+    /// Replace the driver's wake-up with this absolute monotonic deadline.
+    pub next_ms: Option<u64>,
+}
+
+struct Policy {
+    scope: AppScope,
+    steering: bool,
+    sharing: bool,
+    until: Option<u64>,
+}
+
+impl Policy {
+    fn eligible(&self, at_ms: u64) -> bool {
+        self.until.is_some_and(|until| at_ms < until)
+    }
+}
+
+enum ConnState {
+    Opening { deadline: u64, permit: Option<LinePermit>, upgraded: bool },
+    Ready { place: PlaceId, device: DeviceId, places: PlaceList, heard: u64, sent: u64 },
+}
+
+struct Conn {
+    id: LineId,
+    state: ConnState,
+}
+
+struct PendingFrame {
+    permit: LinePermit,
+    expires: u64,
+    target: Option<PlaceId>,
+    body: Hidden,
+}
+
+#[derive(Default)]
+struct Read {
+    cursor: Option<u64>,
+    target: u64,
+    dirty: bool,
+    refresh: bool,
+    flight: Option<(u64, u64)>, // request id, target when asked
+}
+
+impl Read {
+    fn notice(&mut self, revision: u64) {
+        self.target = self.target.max(revision);
+        // An equivalent notice during an outstanding read adds no work.
+        self.dirty |= self.cursor.is_none_or(|cursor| cursor < revision)
+            && self.flight.is_none_or(|(_, asked)| asked < revision);
+    }
+
+    fn finish(&mut self, page: Option<LinePage>) {
+        let Some(_) = self.flight.take() else { return };
+        if let Some(page) = page
+            && self.cursor.is_none_or(|old| old <= page.cursor)
+            && (!page.more || self.cursor != Some(page.cursor))
+        {
+            let advanced = self.cursor != Some(page.cursor);
+            self.cursor = Some(page.cursor);
+            self.dirty = page.more || ((self.dirty || advanced) && page.cursor < self.target);
+        }
+        // Failed or inconsistent pages preserve the last cursor. A notice/timer
+        // that came in during the request can still prompt a fresh read.
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LiveLine {
+    policy: Option<Policy>,
+    connection: Option<Conn>,
+    frames: Vec<PendingFrame>,
+    reads: [Read; 3],
+    reconcile_at: Option<u64>,
+    attempt: bool,
+    at_ms: u64,
+    reopen_at: Option<u64>,
+    // Some only in a series which began with the drop of an established line.
+    retry_delay: Option<u64>,
+    serial: u64,
+    generation: u64,
+    cancelled: Option<LineId>,
+    shown: Option<LineStatus>,
+}
+
+impl LiveLine {
+    fn serial(&mut self) -> Option<u64> {
+        self.serial = self.serial.checked_add(1)?;
+        Some(self.serial)
+    }
+
+    fn forget(&mut self) {
+        self.cancel();
+        self.policy = None;
+        self.reads = Default::default();
+        self.reconcile_at = None;
+        self.shown = None;
+    }
+
+    fn cancel(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            self.cancelled = Some(connection.id);
+        }
+        self.frames.clear();
+        self.attempt = false;
+        self.reopen_at = None;
+        self.retry_delay = None;
+    }
+
+    fn suspend_reads(&mut self) {
+        for read in &mut self.reads {
+            read.flight = None;
+            read.dirty = false;
+            read.refresh = false;
+        }
+        self.reconcile_at = None;
+    }
+
+    fn configure(&mut self, policy: Policy, cursors: LineCursors) {
+        let old = self.policy.as_ref();
+        if old.is_none() {
+            self.reads = [cursors.record, cursors.queue, cursors.recent].map(|cursor| Read { cursor, ..Read::default() });
+        }
+        let eligible = policy.eligible(self.at_ms);
+        let old_eligible = old.is_some_and(|p| p.eligible(self.at_ms));
+        self.attempt |= eligible && policy.steering && (!old_eligible || old.is_none_or(|p| !p.steering));
+        if !policy.sharing {
+            self.suspend_reads();
+        }
+        self.policy = Some(policy);
+    }
+
+    fn retry(&mut self, given: &Given) {
+        let delay = self.retry_delay.unwrap_or(line::REOPEN_FIRST_MS);
+        let spread = delay / 4;
+        let jitter = given.random.as_ref().map_or(0, |random| {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(&random.0[..8]);
+            u64::from_be_bytes(bytes) % (spread + 1)
+        });
+        self.reopen_at = Some(self.at_ms.saturating_add(delay - jitter));
+        self.retry_delay = Some((delay * 2).min(line::REOPEN_MAX_MS));
+    }
+
+    fn lost(&mut self, given: &Given, retryable: bool) {
+        let established = self.connection.as_ref().is_some_and(|conn| matches!(conn.state, ConnState::Ready { .. }));
+        let series = self.retry_delay;
+        self.cancel();
+        if retryable && (established || series.is_some()) {
+            self.retry_delay = series;
+            self.retry(given);
+        }
+    }
+
+    fn fetch_all(&mut self) {
+        for read in &mut self.reads {
+            read.refresh = true;
+        }
+    }
+
+    fn read(&mut self, kind: Kind) -> &mut Read {
+        &mut self.reads[match kind { Kind::Record => 0, Kind::Queue => 1, Kind::Recent => 2 }]
+    }
+
+    fn accepts(&self, line: LineId) -> bool {
+        self.connection.as_ref().is_some_and(|conn| conn.id == line)
+    }
+
+    fn opening_sent(&self) -> bool {
+        self.connection.as_ref().is_some_and(|conn| matches!(conn.state, ConnState::Opening { permit: None, upgraded: false, .. }))
+    }
+}
+
+impl Client {
+    pub(super) fn stop_line(&mut self) {
+        self.line.forget();
+        self.line_network_down = false;
+    }
+
+    /// Drain after each ordinary `happened`, `start` or `stop`, under the same
+    /// driver lock. A new line update also drains this effect before making work.
+    pub fn take_line_cancellation(&mut self) -> Option<LineId> {
+        self.line.cancelled.take()
+    }
+
+    pub(super) fn fence_line(&mut self) {
+        let Some(policy) = self.line.policy.as_ref() else { return };
+        let Some(session) = self.app_session().filter(|now| now.scope.same_session(policy.scope)) else {
+            self.line.forget();
+            return;
+        };
+        let life_moved = session.scope.life != policy.scope.life;
+        if session.offline || self.line_network_down
+            || (!self.line_capable() && (self.line.connection.is_some() || self.line.reopen_at.is_some()))
+        {
+            self.line.cancel();
+            self.line.suspend_reads();
+        }
+        if life_moved {
+            self.line.reads = Default::default();
+            self.line.reconcile_at = None;
+            if let Some(policy) = &mut self.line.policy {
+                policy.scope = session.scope;
+            }
+        }
+    }
+
+    fn line_capable(&self) -> bool {
+        let Some(session) = self.app_session().filter(|session| session.verified) else { return false };
+        self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
+            self.line_hello.iter().any(|(at, id)| *at == saved.nexus && *id == session.scope.backend)
+        )
+    }
+
+    fn line_online(&self) -> bool {
+        !self.line_network_down && self.app_session().is_some_and(|now| !now.offline && now.verified)
+    }
+
+    pub(super) fn heard_line_hello(&mut self, origin: &str, hello: &proto::Hello) {
+        let supports = hello.does(proto::HAS_LIVE) && hello.speaks.meets(&SPEAKS);
+        self.line_hello.retain(|(at, _)| at != origin);
+        if supports {
+            self.line_hello.push((origin.to_owned(), hello.id));
+        }
+    }
+
+    fn same_line_scope(&self, scope: AppScope) -> bool {
+        self.app_session().is_some_and(|session| session.scope == scope)
+    }
+
+    /// Test and consume one live send permit. Each worker must call this under
+    /// the account driver lock immediately before its actual upgrade or write.
+    pub fn waits_for_line(&mut self, permit: LinePermit, at_ms: u64) -> Option<LineSend> {
+        if !self.line.accepts(permit.line) {
+            return None;
+        }
+        self.line.at_ms = self.line.at_ms.max(at_ms);
+        let at_ms = self.line.at_ms;
+        if !self.line_online() || !self.line_capable()
+            || !self.line.policy.as_ref().is_some_and(|policy| policy.steering && policy.eligible(at_ms))
+        {
+            return None;
+        }
+        let conn = self.line.connection.as_mut()?;
+        match &mut conn.state {
+            ConnState::Opening { deadline, permit: allowed, .. } => {
+                if *allowed != Some(permit) || at_ms >= *deadline {
+                    return None;
+                }
+                let deadline_ms = *deadline;
+                *allowed = None;
+                let saved = self.live.as_ref()?.saved.as_ref()?;
+                let origin = NexusOrigin::typed(&saved.nexus).ok()?;
+                let https = origin.call(line::LIVE).ok()?.wire();
+                Some(LineSend::Upgrade(LineOpening {
+                    method: line::METHOD,
+                    url: format!("wss://{}", https.strip_prefix("https://")?),
+                    authorization: Hidden(saved.session.as_ref()?.authorization()),
+                    headers: line::head_headers(&self.head()?),
+                    deadline_ms,
+                }))
+            }
+            ConnState::Ready { places, heard, sent, .. } => {
+                let index = self.line.frames.iter().position(|frame| frame.permit == permit)?;
+                let frame = self.line.frames.remove(index);
+                if at_ms >= frame.expires || at_ms >= heard.saturating_add(line::SILENCE_MS)
+                    || frame.target.is_some_and(|target| places.find(target).is_none())
+                {
+                    return None;
+                }
+                *sent = at_ms;
+                Some(LineSend::Text(frame.body))
+            }
+        }
+    }
+
+    /// True only while this exact epoch can still deliver to the steering layer.
+    pub fn line_is_live(&self, line: LineId, at_ms: u64) -> bool {
+        let at_ms = self.line.at_ms.max(at_ms);
+        self.line_online() && self.line_capable()
+            && self.line.policy.as_ref().is_some_and(|policy| policy.steering && policy.eligible(at_ms))
+            && self.line.connection.as_ref().is_some_and(|conn| conn.id == line
+                && matches!(conn.state, ConnState::Ready { heard, .. } if at_ms < heard.saturating_add(line::SILENCE_MS)))
+    }
+
+    pub fn line_happened(&mut self, event: LineEvent, at_ms: u64, given: &Given) -> LineUpdate {
+        let mut update = LineUpdate::default();
+        self.fence_line();
+        let current = match &event {
+            LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
+            | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
+            LineEvent::Upgraded { line } | LineEvent::Rejected { line, .. } | LineEvent::Closed { line }
+            | LineEvent::Text { line, .. } | LineEvent::Malformed { line } | LineEvent::Peer { line, .. } => self.line.accepts(*line),
+        };
+        if current {
+            self.line.at_ms = self.line.at_ms.max(at_ms);
+            // Check the old grace and connection deadlines before accepting a callback.
+            // Configure can renew eligibility afterwards but cannot revive the old socket.
+            self.check_line_deadlines(given);
+            match event {
+                LineEvent::Configure { scope, steering, sharing, eligible_until_ms, cursors } => {
+                    self.line.configure(Policy { scope, steering, sharing, until: eligible_until_ms }, cursors);
+                }
+                LineEvent::Reconnect { .. } => {
+                    if self.line.connection.is_none() {
+                        self.line.attempt = true;
+                    }
+                }
+                LineEvent::Tick { .. } => {}
+                LineEvent::Fetched { fetch, page, .. } => {
+                    if let Some(read) = self.line.reads.iter_mut().find(|read| read.flight.is_some_and(|(id, _)| id == fetch)) {
+                        read.finish(page);
+                    }
+                }
+                LineEvent::Upgraded { line } if self.line.accepts(line) && self.line.opening_sent() => {
+                    if let Some(Conn { state: ConnState::Opening { upgraded, .. }, .. }) = &mut self.line.connection {
+                        *upgraded = true;
+                    }
+                }
+                LineEvent::Rejected { line, status, body } if self.line.accepts(line) && self.line.opening_sent() => {
+                    self.reject_line(status, body, given, &mut update.things);
+                }
+                LineEvent::Closed { line } if self.line.accepts(line) => self.line.lost(given, true),
+                LineEvent::Malformed { line } if self.line.accepts(line) => self.line.lost(given, true),
+                LineEvent::Text { line, body } if self.line.accepts(line) => self.line_text(body, given, &mut update),
+                LineEvent::Peer { line, peer } if self.line_is_live(line, at_ms) => self.stage_peer(peer, &mut update.effects),
+                _ => {}
+            }
+            self.fence_line();
+            self.drive_line(&mut update.effects);
+        }
+        if let Some(line) = self.take_line_cancellation() {
+            update.effects.insert(0, LineEffect::Cancel { line });
+        }
+        update.next_ms = self.next_line_ms();
+        update
+    }
+
+    fn check_line_deadlines(&mut self, given: &Given) {
+        let at = self.line.at_ms;
+        if self.line.policy.as_ref().is_some_and(|p| !p.eligible(at)) {
+            self.line.cancel();
+            self.line.suspend_reads();
+        } else if self.line.connection.as_ref().is_some_and(|conn| match conn.state {
+            ConnState::Opening { deadline, .. } => at >= deadline,
+            ConnState::Ready { heard, .. } => at >= heard.saturating_add(line::SILENCE_MS),
+        }) {
+            self.line.lost(given, true);
+        }
+        self.line.frames.retain(|frame| at < frame.expires);
+    }
+
+    fn reject_line(&mut self, status: u16, body: AnswerBody, given: &Given, things: &mut Vec<Do>) {
+        let answer = outcome(account::read_reply::<SignedOut>(status, &body.0));
+        // Unsuccessful upgrades do not establish a line. A network failure can
+        // continue an existing series; an HTTP response always ends that series.
+        self.line.cancel();
+        if matches!(answer, Outcome::Refused(..)) {
+            self.apply_line_outcome(answer, given, things);
+        }
+    }
+
+    fn apply_line_outcome(&mut self, answer: Outcome<SignedOut>, given: &Given, things: &mut Vec<Do>) {
+        self.common(answer, given, things);
+        self.show(given, things);
+    }
+
+    fn line_text(&mut self, body: AnswerBody, given: &Given, update: &mut LineUpdate) {
+        let Ok(frame) = ServerFrame::read(&body.0) else {
+            self.line.lost(given, true);
+            return;
+        };
+        let Some(conn) = self.line.connection.as_mut() else { return };
+        let id = conn.id;
+        let at = self.line.at_ms;
+        if let ConnState::Opening { upgraded, .. } = conn.state {
+            if !upgraded {
+                return;
+            }
+            let ServerFrame::Ready(ready) = frame else {
+                self.line.lost(given, true);
+                return;
+            };
+            let device = self.live.as_ref().and_then(|live| live.saved.as_ref()).and_then(|saved| DeviceId::new(saved.device));
+            if ready.places.find(ready.place).map(|own| own.device) != device {
+                self.line.lost(given, true);
+                return;
+            }
+            let Some(device) = device else { return };
+            conn.state = ConnState::Ready { place: ready.place, device, places: ready.places.clone(), heard: at, sent: at };
+            self.line.retry_delay = None;
+            self.line.reopen_at = None;
+            if self.line.policy.as_ref().is_some_and(|p| p.sharing) {
+                for kind in Kind::ALL {
+                    self.line.read(kind).notice(ready.revisions.get(kind));
+                }
+            }
+            update.effects.push(LineEffect::Ready { line: id, ready });
+            return;
+        }
+        let ConnState::Ready { place, device, places, heard, .. } = &mut conn.state else { return };
+        *heard = at;
+        match frame {
+            ServerFrame::Ready(_) => self.line.lost(given, true),
+            ServerFrame::Places(new) => {
+                if new.places.find(*place).is_none_or(|own| own.device != *device) {
+                    self.line.lost(given, true);
+                    return;
+                }
+                *places = new.places.clone();
+                // A departed target cannot become a viable queued send later.
+                self.line.frames.retain(|frame| frame.target.is_none_or(|target| places.find(target).is_some()));
+                update.effects.push(LineEffect::Places { line: id, places: new.places });
+            }
+            ServerFrame::Notice(notice) => {
+                if self.line.policy.as_ref().is_some_and(|p| p.sharing) {
+                    self.line.read(notice.kind).notice(notice.revision);
+                }
+            }
+            ServerFrame::FetchAll {} => {
+                if self.line.policy.as_ref().is_some_and(|p| p.sharing) {
+                    self.line.fetch_all();
+                }
+            }
+            ServerFrame::Peer(peer) => {
+                if peer.from != *place && places.find(peer.from).is_some_and(|p| p.device == peer.device) {
+                    update.effects.push(LineEffect::Dispatch { line: id, peer });
+                }
+            }
+            ServerFrame::Reply(reply) => update.effects.push(LineEffect::Delivery { line: id, reply }),
+            ServerFrame::End(ending) => {
+                self.line.cancel();
+                let why = match ending {
+                    line::End::SessionEnded => Why::SessionEnded,
+                    line::End::DataPutBack => Why::DataPutBack,
+                };
+                self.apply_line_outcome(Outcome::Refused(why, None), given, &mut update.things);
+            }
+            ServerFrame::Heartbeat {} => {}
+        }
+    }
+
+    fn stage_peer(&mut self, peer: ToPeer, effects: &mut Vec<LineEffect>) {
+        let Some(Conn { id, state: ConnState::Ready { place, places, .. } }) = &self.line.connection else { return };
+        let (id, to, nonce) = (*id, peer.to, peer.nonce);
+        let delivery = if to == *place || places.find(to).is_none() {
+            line::Delivery::NotThere
+        } else if self.stage_frame(ClientFrame::Peer(peer), Some(to), effects) {
+            return;
+        } else {
+            line::Delivery::NotDelivered
+        };
+        effects.push(LineEffect::Delivery { line: id, reply: line::Reply { to, nonce, delivery } });
+    }
+
+    fn stage_frame(&mut self, frame: ClientFrame, target: Option<PlaceId>, effects: &mut Vec<LineEffect>) -> bool {
+        let Some(id) = self.line.connection.as_ref().map(|c| c.id) else { return false };
+        let Ok(body) = frame.encode() else { return false };
+        let staged_bytes: usize = self.line.frames.iter().map(|f| f.body.expose().len()).sum();
+        // Keep room for an independent heartbeat even with a full peer queue.
+        if target.is_some() && (self.line.frames.len() >= line::MAX_WAITING_MESSAGES - 1
+            || staged_bytes + body.bytes().len() > line::MAX_WAITING_BYTES - line::HEARTBEAT_TEXT_BYTES)
+        {
+            return false;
+        }
+        let Ok(text) = std::str::from_utf8(body.bytes()) else { return false };
+        let Some(serial) = self.line.serial() else { return false };
+        let permit = LinePermit { line: id, serial };
+        self.line.frames.push(PendingFrame {
+            permit, target,
+            expires: self.line.at_ms.saturating_add(line::SEND_WITHIN_MS),
+            body: Hidden(Zeroizing::new(text.to_owned())),
+        });
+        effects.push(LineEffect::Send { permit });
+        true
+    }
+
+    fn drive_line(&mut self, effects: &mut Vec<LineEffect>) {
+        let Some(policy) = &self.line.policy else { return };
+        let at = self.line.at_ms;
+        let scope = policy.scope;
+        let eligible = policy.eligible(at);
+        let capable = self.line_capable();
+        let online = self.line_online();
+        let steering = policy.steering;
+        let sharing = policy.sharing;
+        if !steering || !eligible || !capable || !online {
+            // An explicit opening while waiting on the initial hello is kept
+            // pending. There is no transport ticket until the hello is verified.
+            let awaiting_hello = self.app_session().is_some_and(|s| !s.offline && !s.verified)
+                && self.live.as_ref().is_some_and(|live| !live.stranger && live.too_old.is_none())
+                && eligible && steering && !self.line_network_down;
+            let attempt = awaiting_hello && self.line.attempt;
+            self.line.cancel();
+            self.line.attempt = attempt;
+        } else if self.line.connection.is_none() && (self.line.attempt || self.line.reopen_at.is_some_and(|due| at >= due)) {
+            self.issue_open(scope, effects);
+        }
+        if let Some(Conn { state: ConnState::Ready { sent, .. }, .. }) = self.line.connection
+            && at >= sent.saturating_add(line::HEARTBEAT_MS)
+            && !self.line.frames.iter().any(|frame| frame.target.is_none())
+        {
+            self.stage_frame(ClientFrame::Heartbeat {}, None, effects);
+        }
+
+        if eligible && capable && online && sharing {
+            if self.line.reconcile_at.is_none_or(|due| at >= due) {
+                self.line.fetch_all();
+                self.line.reconcile_at = Some(at.saturating_add(line::RECONCILE_MS));
+            }
+            self.issue_fetches(scope, effects);
+        } else {
+            self.line.suspend_reads();
+        }
+        let status = if !steering {
+            LineStatus::Disabled
+        } else if !eligible {
+            LineStatus::Away
+        } else if self.app_session().is_some_and(|s| s.offline) {
+            LineStatus::Offline
+        } else if online && !capable {
+            LineStatus::Unsupported
+        } else {
+            match self.line.connection.as_ref().map(|conn| &conn.state) {
+                Some(ConnState::Opening { .. }) => LineStatus::Opening,
+                Some(ConnState::Ready { .. }) => LineStatus::Ready,
+                None if self.line.reopen_at.is_some() => LineStatus::Reopening,
+                None => LineStatus::Unavailable,
+            }
+        };
+        if self.line.shown != Some(status) {
+            self.line.shown = Some(status);
+            effects.push(LineEffect::Show { status, words: words::line(status) });
+        }
+    }
+
+    fn issue_open(&mut self, scope: AppScope, effects: &mut Vec<LineEffect>) {
+        self.line.attempt = false;
+        self.line.reopen_at = None;
+        let Some(generation) = self.line.generation.checked_add(1) else { return };
+        let Some(serial) = self.line.serial() else { return };
+        self.line.generation = generation;
+        let id = LineId { account_generation: scope.generation, line_generation: generation };
+        let permit = LinePermit { line: id, serial };
+        let deadline = self.line.at_ms.saturating_add(line::OPEN_WITHIN_MS);
+        self.line.connection = Some(Conn { id, state: ConnState::Opening { deadline, permit: Some(permit), upgraded: false } });
+        effects.push(LineEffect::Open { permit, deadline_ms: deadline });
+    }
+
+    fn issue_fetches(&mut self, scope: AppScope, effects: &mut Vec<LineEffect>) {
+        for kind in Kind::ALL {
+            let read = self.line.read(kind);
+            if (!read.dirty && !read.refresh) || read.flight.is_some() {
+                continue;
+            }
+            let Some(fetch) = self.line.serial() else { return };
+            let read = self.line.read(kind);
+            read.flight = Some((fetch, read.target));
+            read.dirty = false;
+            read.refresh = false;
+            effects.push(LineEffect::Fetch { scope, fetch, kind, cursor: read.cursor });
+        }
+    }
+
+    fn next_line_ms(&self) -> Option<u64> {
+        let policy = self.line.policy.as_ref()?;
+        let at = self.line.at_ms;
+        let deadline = policy.until.filter(|deadline| *deadline > at && *deadline != u64::MAX);
+        let connection = self.line.connection.as_ref().map(|conn| match conn.state {
+            ConnState::Opening { deadline, .. } => deadline,
+            ConnState::Ready { sent, heard, .. } => {
+                let heartbeat = self.line.frames.iter().find(|frame| frame.target.is_none())
+                    .map_or(sent.saturating_add(line::HEARTBEAT_MS), |frame| frame.expires);
+                heartbeat.min(heard.saturating_add(line::SILENCE_MS))
+            }
+        });
+        [deadline, connection, self.line.reopen_at, self.line.reconcile_at].into_iter().flatten().min()
+    }
+}

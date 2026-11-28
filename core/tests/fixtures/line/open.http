@@ -1,0 +1,10 @@
+GET /nexus/api/live HTTP/1.1
+Host: fixture.invalid:8443
+Connection: Upgrade
+Upgrade: websocket
+Sec-WebSocket-Version: 13
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Authorization: Bearer 0707070707070707070707070707070707070707070707070707070707070707
+X-Nexus-Speaks: 1,1
+X-Nexus-Restore: 41
+
