@@ -1,0 +1,47 @@
+{
+  "configure": {
+    "line": {
+      "event": {
+        "configure": {
+          "scope": {
+            "generation": 1,
+            "backend": "08080808080808080808080808080808",
+            "account": 10,
+            "session": 30,
+            "restore": 41,
+            "life": 1
+          },
+          "steering": true,
+          "sharing": false,
+          "eligible_until_ms": 100
+        }
+      },
+      "at_ms": 1,
+      "given": {"now_ms": 0}
+    }
+  },
+  "opening_effect": {
+    "open": {
+      "permit": {"line": {"account_generation": 1, "line_generation": 1}, "serial": 1},
+      "deadline_ms": 15001
+    }
+  },
+  "check": {
+    "waits_for": {
+      "permit": {"line": {"account_generation": 1, "line_generation": 1}, "serial": 1},
+      "at_ms": 2
+    }
+  },
+  "grant": {
+    "upgrade": {
+      "method": "GET",
+      "url": "wss://fixture.invalid:8443/nexus/api/live",
+      "authorization": "Bearer 0707070707070707070707070707070707070707070707070707070707070707",
+      "headers": [["X-Nexus-Speaks", "1,1"], ["X-Nexus-Restore", "41"]],
+      "deadline_ms": 15001
+    }
+  },
+  "cancel_effect": {
+    "cancel": {"line": {"account_generation": 1, "line_generation": 1}}
+  }
+}
