@@ -121,7 +121,7 @@ fn candidates(tx: &Transaction<'_>, scope: Scope, incumbent: Option<i64>, now: i
 }
 
 pub fn save(
-    tx: &Transaction<'_>, scope: Scope, request: &SaveRequest, now: i64, received_at: i64, kept_at: u64,
+    tx: &Transaction<'_>, scope: Scope, request: &SaveRequest, now: i64, received_at: i64, kept_at: u64, budget: u64,
     current_place: &dyn Fn(DeviceId) -> Option<PlaceId>,
 ) -> Result<(Written<SaveAnswer>, bool)> {
     let identity = invalid(request.write.identity())?;
@@ -144,6 +144,7 @@ pub fn save(
         return Ok((Written::new(answer, None), false));
     }
 
+    super::check_write_budget(tx, budget)?;
     let incumbent = authority(tx, scope, device)?;
     let candidates = candidates(tx, scope, device, now)?;
     let candidates = candidates.iter().collect::<Vec<_>>();

@@ -66,13 +66,14 @@ impl Drop for SaveLease {
 struct Calls {
     accounts: Arc<Accounts>,
     public_origin: Option<Arc<str>>,
+    budget: u64,
 }
 
-pub(crate) fn router(base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<str>>) -> Router {
+pub(crate) fn router(base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<str>>, budget: u64) -> Router {
     base.merge(Router::new()
         .route(READ_PATH, post(read))
         .route(SAVE_PATH, post(save))
-        .with_state(Calls { accounts, public_origin }))
+        .with_state(Calls { accounts, public_origin, budget }))
 }
 
 async fn read(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Response<Body> {
@@ -97,10 +98,11 @@ async fn save(
         return events::finish(Err(Refusal::Malformed));
     };
     let head = RequestHead { speaks: request.head.speaks, restore: request.head.restore };
+    let budget = calls.budget;
     let reply = calls.turn(&headers, head, move |sharing, registry| {
         let _slot = slot;
         let account = sharing.scope().account;
-        let written = match sharing.save_queue(&request, received_at, |device| {
+        let written = match sharing.save_queue(&request, received_at, budget, |device| {
             registry.and_then(|lines| lines.current_place(account, device))
         }) {
             Ok(written) => written,

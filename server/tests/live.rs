@@ -631,7 +631,7 @@ async fn removing_a_queue_authority_commits_its_notice_and_preserves_the_write_f
                 "clock": {"min_offset": 0, "max_offset": 0, "age_seconds": 0}
             })).unwrap();
             let request: queue::SaveRequest = account::read(&body).unwrap();
-            let saved = sharing.save_queue(&request, NOW, |_| None).unwrap();
+            let saved = sharing.save_queue(&request, NOW, DATA_BUDGET_DEFAULT, |_| None).unwrap();
             saved.notice.unwrap().revision
         }).await.unwrap();
         let (mut observer, ready) = rig.open(1).await;

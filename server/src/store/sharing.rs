@@ -117,7 +117,7 @@ impl<'a> Sharing<'a> {
     /// The clock and current-place lookup are used only for a new save.
     /// `received_at_ms` is the sharing clock when the complete request arrived.
     pub fn save_queue(
-        &mut self, request: &queue::SaveRequest, received_at_ms: u64,
+        &mut self, request: &queue::SaveRequest, received_at_ms: u64, budget: u64,
         current_place: impl Fn(DeviceId) -> Option<line::PlaceId>,
     ) -> Result<Written<queue::SaveAnswer>, Refusal> {
         self.check_scope(request.write.scope, request.head.restore)?;
@@ -125,7 +125,7 @@ impl<'a> Sharing<'a> {
         let kept_at = self.kept_at;
         let now = sql(kept_at).map_err(events::unavailable)?;
         let received_at = seconds(received_at_ms)?;
-        self.keeper.write_data(self.now_ms, |tx| queues::save(tx, scope, request, now, received_at, kept_at, &current_place))
+        self.keeper.write_data(self.now_ms, |tx| queues::save(tx, scope, request, now, received_at, kept_at, budget, &current_place))
             .map_err(events::unavailable)
     }
 

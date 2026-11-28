@@ -206,7 +206,7 @@ impl Shell {
         let requests = crate::requests::Requests::new(accounts.clone(), public_origin.clone());
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
         let router = if live.is_some() {
-            crate::queue::router(router, accounts.clone(), public_origin.clone())
+            crate::queue::router(router, accounts.clone(), public_origin.clone(), data_budget)
         } else {
             router
         };

@@ -59,7 +59,7 @@ fn edit(keeper: &mut Keeper, session: u8, at: u64, request: &WriteRequest) -> Re
 }
 
 fn save(keeper: &mut Keeper, session: u8, at: u64, request: &queue::SaveRequest) -> Written<queue::SaveAnswer> {
-    Sharing::open(keeper, &request.head, &fp(session), at).unwrap().save_queue(request, at, |_| None).unwrap()
+    Sharing::open(keeper, &request.head, &fp(session), at).unwrap().save_queue(request, at, u64::MAX, |_| None).unwrap()
 }
 
 fn row_count(keeper: &Keeper, table: &str) -> u64 {
@@ -77,7 +77,7 @@ pub(super) fn fault_write(keeper: &mut Keeper, ids: &Ids, scenario: &str, now: u
         turn.write_record(&pin(owner, 7, now, "heron", Some(0)), DATA_BUDGET_DEFAULT).map(|_| ())
     } else {
         let request = queue_save(owner, 7, now, now, 0, &tracks("heron"), true);
-        turn.save_queue(&request, now, |_| None).map(|_| ())
+        turn.save_queue(&request, now, u64::MAX, |_| None).map(|_| ())
     }.map_err(|why| format!("{why:?}"))
 }
 
@@ -321,7 +321,7 @@ fn sharing_queue_replays_compact_historic_authority_and_can_store_a_maximum_wind
     let mut turn = from_device(&mut keeper, 3, later);
     lost.clock = None;
     lost.sent_at = 1;
-    let replay = turn.save_queue(&lost, later, |_| panic!("a replay looked for live sound")).unwrap();
+    let replay = turn.save_queue(&lost, later, u64::MAX, |_| panic!("a replay looked for live sound")).unwrap();
     assert_eq!(replay.answer, original);
     assert!(replay.notice.is_none());
     let read = turn.queue(|_| None).unwrap().current;

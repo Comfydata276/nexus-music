@@ -463,6 +463,41 @@ async fn queue_routes_and_hello_capability_follow_the_live_switch() {
 }
 
 #[tokio::test]
+async fn a_full_data_budget_blocks_fresh_queue_numbers_but_preserves_replays() {
+    const BUDGET: u64 = 1024 * 1024;
+    let rig = Rig::configured("queue-budget", &[2], false, Arc::new(|| NOW), Some((2, revisions)), BUDGET).await;
+    let first = Save::new(&rig, 0, 1, 0, 0);
+    let saved = first.run().await;
+    say(&rig, &saved, 0, 1);
+    let fresh = Save::new(&rig, 0, 2, 1, 0);
+    let (mut observer, _) = rig.open(1).await;
+
+    rig.accounts.desk.ask(|keeper| {
+        keeper.write_data(NOW, |tx| {
+            tx.execute_batch("CREATE TABLE queue_budget_fixture (padding BLOB);
+                INSERT INTO queue_budget_fixture VALUES (zeroblob(1048576));")?;
+            assert!(nexus_music_server::events::data_bytes(tx)? >= BUDGET);
+            Ok(((), true))
+        }).unwrap();
+    }).await.unwrap();
+    let (head, body) = rig.post(SAVE, Some(&rig.devices[0].bearer), &fresh.bytes()).await;
+    assert_eq!(account::read_reply::<SaveAnswer>(head.status, &body).unwrap(), Reply::Refused(Refusal::NotDealtWith));
+    assert_eq!(first.run().await, saved);
+    assert_eq!(current(&rig, 1).await.revision, 1);
+    assert!(observer.frame_within(NO_FRAME).await.is_err());
+
+    rig.accounts.desk.ask(|keeper| {
+        keeper.write_data(NOW, |tx| {
+            tx.execute_batch("DROP TABLE queue_budget_fixture")?;
+            assert!(nexus_music_server::events::data_bytes(tx)? < BUDGET);
+            Ok(((), true))
+        }).unwrap();
+    }).await.unwrap();
+    say(&rig, &fresh.run().await, 0, 2);
+    assert!(matches!(observer.frame().await, Some(ServerFrame::Notice(n)) if n.kind == Kind::Queue && n.revision == 2));
+}
+
+#[tokio::test]
 async fn authenticated_replies_and_ready_opening_carry_the_server_clock_in_milliseconds() {
     let (now, clock) = clock();
     let rig = Rig::with_clock("queue-server-time", Some(2), &[2], false, clock).await;
