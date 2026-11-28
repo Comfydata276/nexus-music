@@ -76,8 +76,13 @@ pub enum LineStatus {
 }
 
 impl LineStatus {
-    pub fn words(self) -> &'static str {
-        words::line(self)
+    pub fn sharing_words(self) -> &'static str {
+        match self {
+            Self::Disabled => "Sharing is paused on this PC.",
+            Self::Unsupported => "This Nexus server does not offer shared settings and saved queues.",
+            Self::Offline => "Sharing is paused while Offline is on.",
+            _ => "Sharing is waiting for your Nexus server. Your changes are kept on this PC.",
+        }
     }
 }
 

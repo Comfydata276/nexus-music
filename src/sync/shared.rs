@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 use slint::ComponentHandle as _;
@@ -138,6 +139,7 @@ pub(crate) struct Sharing {
     wanted_off: Cell<bool>,
     released_theme: RefCell<Option<String>>,
     carrying: Cell<bool>,
+    source_healthy: RefCell<Arc<AtomicBool>>,
     player: player::PlayerSharing,
     recent: recent::Recent,
 }
@@ -176,6 +178,7 @@ impl Controller {
         self.fence_legacy_sharing();
         self.sharing.phase.set(Phase::Opening);
         *self.sharing.entry.borrow_mut() = Some(entry.clone());
+        *self.sharing.source_healthy.borrow_mut() = Arc::new(AtomicBool::new(true));
         // Capture this before signed_in_with replaces either field. Reading the
         // original dates here would be a second disk operation on the window.
         let released = self.settings.borrow().clone();
@@ -316,9 +319,9 @@ impl Controller {
                     self.fence_legacy_sharing();
                     use nexus_core::nexus::client::LineStatus;
                     self.sync_says(match cap {
-                        Some(false) => LineStatus::Unsupported.words(),
-                        Some(true) => LineStatus::Disabled.words(),
-                        None => LineStatus::Unavailable.words(),
+                        Some(false) => LineStatus::Unsupported.sharing_words(),
+                        Some(true) => LineStatus::Disabled.sharing_words(),
+                        None => LineStatus::Unavailable.sharing_words(),
                     });
                 }
                 Mode::Shared if phase != Phase::Kept => self.begin_shared_cutover(entry),
@@ -327,6 +330,11 @@ impl Controller {
                         self.start_shared_network(context.scope());
                     } else {
                         self.suspend_shared_network();
+                        self.sync_says(if current.is_some_and(|context| context.offline) {
+                            nexus_core::nexus::client::LineStatus::Offline.sharing_words()
+                        } else {
+                            ""
+                        });
                     }
                 }
             }
@@ -336,6 +344,29 @@ impl Controller {
     fn begin_shared_cutover(self: &Rc<Self>, entry: Entry) {
         if self.legacy_sharing.allowed() {
             self.fence_legacy_sharing();
+            if self.sharing.released_active.replace(false) {
+                // Old work can return but cannot now change these sources.
+                // Queue the refresh before any subsequently arriving local edit.
+                let released = self.settings.borrow().clone();
+                let released_added = self.paths.added.clone();
+                let folder = self.account();
+                let serial = self.sharing.serial.get();
+                let source = entry.clone();
+                let healthy = self.sharing.source_healthy.borrow().clone();
+                self.saver.transaction(move || {
+                    let result = source.adopted(&folder, &released, &released_added, true)
+                        .and_then(|profile| profile.keep(&source.draft()));
+                    if result.is_err() {
+                        healthy.store(false, Ordering::Release);
+                        post(move |ctl| {
+                            if ctl.sharing.serial.get() == serial {
+                                ctl.sharing.phase.set(Phase::Blocked);
+                                ctl.sync_says("This account's shared choices couldn't be kept on this PC.");
+                            }
+                        });
+                    }
+                });
+            }
         }
         if self.exchange.busy() || self.queue_save.busy() || self.legacy_sharing.queue_reads.get() != 0 {
             self.sharing.settle.start(slint::TimerMode::SingleShot, Duration::from_millis(30), || {
@@ -349,9 +380,7 @@ impl Controller {
             return;
         };
         let serial = self.sharing.serial.get();
-        let latest_released = self.sharing.released_active.replace(false).then(|| self.settings.borrow().clone());
-        let released_added = self.paths.added.clone();
-        let folder = self.account();
+        let healthy = self.sharing.source_healthy.borrow().clone();
         self.saver.transaction(move || {
             let verified = crate::app_nexus_calls::current().is_some_and(|context| context.scope() == scope && context.verified)
                 && crate::nexus::sharing_supported(scope);
@@ -365,8 +394,8 @@ impl Controller {
                 return;
             }
             let committed = Profile::read(&entry.draft()).and_then(|mut profile| {
-                if let Some(released) = latest_released {
-                    profile = entry.adopted(&folder, &released, &released_added, true)?;
+                if !healthy.load(Ordering::Acquire) {
+                    return Err(io::Error::other("The released source couldn't be refreshed."));
                 }
                 if profile.stream.scope() != entry.scope {
                     profile.carry(entry.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;

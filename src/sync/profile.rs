@@ -1,6 +1,7 @@
 //! The checkpoint for one adopted Nexus profile. A reservation and its edit
 //! survive together. The caller publishes a draft only after keeping it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader};
@@ -367,11 +368,21 @@ impl Profile {
         self.released_tag.as_deref().unwrap_or("local")
     }
 
+    fn visible_outbox(&self) -> Cow<'_, Outbox> {
+        if self.holds.is_empty() {
+            Cow::Borrowed(&self.outbox)
+        } else {
+            let edits = self.holds.iter().map(|held| &held.edit).chain(self.outbox.pending()).cloned().collect();
+            Cow::Owned(Outbox::restore(self.stream.scope(), edits))
+        }
+    }
+
     pub(super) fn shown(&self) -> step::Shown {
         if !self.import.planned {
             return self.choices.shown(self.tag());
         }
-        let items = self.outbox.visible_items(&self.replica);
+        let outbox = self.visible_outbox();
+        let items = outbox.visible_items(&self.replica);
         let mut shown = step::Shown {
             pins: record::pin_order(items.iter().copied()).into_iter().map(str::to_owned).collect(),
             ..Default::default()
@@ -395,8 +406,11 @@ impl Profile {
         if !self.import.planned {
             let tag = self.tag().to_owned();
             self.choices.change(&tag, change);
-        } else if let Some(edit) = self.outbox.choice(&self.replica, change, at)? {
-            self.outbox.push(edit);
+        } else {
+            let edit = self.visible_outbox().choice(&self.replica, change, at)?;
+            if let Some(edit) = edit {
+                self.outbox.push(edit);
+            }
         }
         Ok(())
     }
@@ -409,10 +423,11 @@ impl Profile {
         for notes in added.lists.values_mut() {
             notes.retain(|_, note| note.at == 0);
         }
-        for item in self.outbox.visible_items(&self.replica) {
+        let outbox = self.visible_outbox();
+        for item in outbox.visible_items(&self.replica) {
             if let record::Item::Dates { playlist, song, dates } = item {
                 let key = item.key();
-                let at = self.outbox.visible_date(&key, self.replica.items.get(&key)).unwrap_or_default();
+                let at = outbox.visible_date(&key, self.replica.items.get(&key)).unwrap_or_default();
                 added.seen.insert(playlist.clone());
                 added.lists.entry(playlist.clone()).or_default()
                     .insert(song.clone(), notes::Note { times: dates.clone(), at });
