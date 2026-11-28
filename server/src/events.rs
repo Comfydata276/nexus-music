@@ -17,7 +17,9 @@ use nexus_core::nexus::account::{
 };
 use nexus_core::nexus::events::{self, Answered, BatchAnswer, IncomingBatch, Outcome};
 use nexus_core::nexus::kept::{Access, Account, AccountState, Bearer, Denied, Fingerprint, GrantIntent, GrantUse, LeaveFor, SessionKind};
+use nexus_core::nexus::line::{self, Notice};
 use nexus_core::nexus::proto::SPEAKS;
+use nexus_core::nexus::record::{RecentPage, Start, recent_ordered};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use zeroize::Zeroize;
 
@@ -44,18 +46,16 @@ pub(crate) fn router(base: Router, accounts: Arc<Accounts>, public_origin: Optio
         report_slots: Arc::default(),
         budget,
     };
-    base.merge(
-        Router::new()
-            .route(events::SEND_PATH, post(send))
-            .route(events::DELETE_PATH, post(delete))
-            .route(account::DELETE_LISTENING_DATA, post(delete))
-            .route(account::GRANT, post(grant))
-            .route(STATS_PATH, post(stats))
-            .route(crate::diag::SEND_PATH, post(crate::diag::send))
-            .route(crate::diag::LIST_PATH, post(crate::diag::list))
-            .route(crate::diag::ADMIN_PATH, post(crate::diag::admin))
-            .with_state(calls),
-    )
+    let routes = Router::new()
+        .route(events::SEND_PATH, post(send))
+        .route(events::DELETE_PATH, post(delete))
+        .route(account::DELETE_LISTENING_DATA, post(delete))
+        .route(account::GRANT, post(grant))
+        .route(STATS_PATH, post(stats))
+        .route(crate::diag::SEND_PATH, post(crate::diag::send))
+        .route(crate::diag::LIST_PATH, post(crate::diag::list))
+        .route(crate::diag::ADMIN_PATH, post(crate::diag::admin));
+    base.merge(crate::record::routes(routes).with_state(calls))
 }
 
 pub(crate) fn respond(answer: Answer) -> Response<Body> {
@@ -139,6 +139,18 @@ pub(crate) fn inspect_session(
     })
         // Any activity or expiry here was on a temporary account snapshot. The
         // writer rechecks the live session and persists its own decision.
+        .apply(|_| Ok::<_, Refusal>(()))?
+        .map_err(said)
+}
+
+pub(crate) fn inspect_access(
+    keeper: &Keeper, account: &mut Account, device: DeviceId, hash: &Fingerprint, access: Access, now: u64,
+) -> Result<SessionKind, Refusal> {
+    account.request(keeper.restore(), keeper.clock(now), |turn| {
+        turn.arrive(Bearer { device, hash, grant: None }, access).map(|request| request.kind())
+    })
+        // Recent reads check the same history access as stats without persisting
+        // the session activity from this temporary account snapshot.
         .apply(|_| Ok::<_, Refusal>(()))?
         .map_err(said)
 }
@@ -296,25 +308,29 @@ async fn send(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Re
             let batch = IncomingBatch::read(&body).map_err(|_| Refusal::Malformed)?;
             Ok::<_, Refusal>((permit, prepare(batch)))
         }).await.map_err(unavailable)??;
-        let clock = calls.accounts.clock.clone();
+        let accounts = calls.accounts.clone();
         let budget = calls.budget;
         answer(calls.accounts.desk.ask(move |keeper| {
-            let now = clock();
+            let now = (accounts.clock)();
             let (number, device, mut account) = signed_in(keeper, &head, &hash)?;
             permit.check(number, device)?;
             let current_life = account.state().life;
             let access = if life == current_life { Access::WriteHistory } else { Access::Read };
             arrive(keeper, &head, &hash, device, &mut account, access, now)?;
-            let answers = if life == current_life {
+            let (answers, started) = if life == current_life {
                 keeper.write_data(now, |tx| insert(tx, number, device, current_life, life, budget, rows))
                     .map_err(unavailable)?
             } else {
                 // The client's core reader interprets the stamp as LifeMoved before
                 // applying any outcomes.
-                Vec::new()
+                (Vec::new(), false)
             };
+            let receipt = receipt(keeper, account.state())?;
+            if started {
+                publish_recent(&accounts, &receipt);
+            }
             let result_body = BatchAnswer::new(answers).map_err(unavailable)?;
-            result(Reply::Done { result: result_body, receipt: receipt(keeper, account.state())? }, events::write_reply)
+            result(Reply::Done { result: result_body, receipt }, events::write_reply)
         }).await)
     }.await;
     finish(outcome)
@@ -334,6 +350,12 @@ fn measured_bytes(query: &mut rusqlite::Statement<'_>) -> rusqlite::Result<u64> 
     u64::try_from(bytes).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, bytes))
 }
 
+fn publish_recent(accounts: &Accounts, receipt: &Receipt) {
+    crate::record::publish(accounts, receipt.stamp.account, Notice {
+        kind: line::Kind::Recent, revision: receipt.stamp.change,
+    });
+}
+
 fn insert(
     tx: &Transaction<'_>,
     account: u64,
@@ -342,7 +364,7 @@ fn insert(
     life: u64,
     budget: u64,
     rows: Vec<Prepared>,
-) -> rusqlite::Result<(Vec<Answered>, bool)> {
+) -> rusqlite::Result<((Vec<Answered>, bool), bool)> {
     let account = sql(account)?;
     let device = sql(device.get())?;
     let mut size = tx.prepare(DATA_BYTES)?;
@@ -354,6 +376,7 @@ fn insert(
     )?;
     let mut answers = Vec::with_capacity(rows.len());
     let mut changed = false;
+    let mut started = false;
     for Prepared { id, event } in rows {
         let outcome = match event {
             Err(outcome) => outcome,
@@ -377,6 +400,7 @@ fn insert(
                         if used <= budget {
                             tx.execute_batch("RELEASE listening_event")?;
                             changed = true;
+                            started |= event.is_start;
                             Outcome::Taken
                         } else {
                             tx.execute_batch("ROLLBACK TO listening_event; RELEASE listening_event")?;
@@ -388,7 +412,7 @@ fn insert(
         };
         answers.push(Answered { id, outcome });
     }
-    Ok((answers, changed))
+    Ok(((answers, started), changed))
 }
 
 fn secret_body<T>(body: Bytes, read: impl FnOnce(&[u8]) -> Result<T, account::BadMessage>) -> Result<T, account::BadMessage> {
@@ -449,15 +473,17 @@ async fn delete(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> 
     let outcome = async {
         let hash = bearer(&calls, &headers)?;
         let request = secret_body(body, account::read::<DeleteListeningData>).map_err(|_| Refusal::Malformed)?;
-        let clock = calls.accounts.clock.clone();
+        let accounts = calls.accounts.clone();
         answer(calls.accounts.desk.ask(move |keeper| {
-            let now = clock();
+            let now = (accounts.clock)();
             let (_, device, mut account) = signed_in(keeper, &request.head, &hash)?;
             target(account.state(), request.change.account, request.change.target_revision)?;
             let grant = Some(GrantUse { request_id: request.request_id, secret: &request.grant });
             account.request(request.head.restore, keeper.clock(now), |turn| turn.delete_history(Bearer { device, hash: &hash, grant }))
                 .apply(|effects| keeper.persist(effects, &[], now)).map_err(unavailable)?.map_err(said)?;
-            result(Reply::Done { result: SignedOut {}, receipt: receipt(keeper, account.state())? }, account::encode)
+            let receipt = receipt(keeper, account.state())?;
+            publish_recent(&accounts, &receipt);
+            result(Reply::Done { result: SignedOut {}, receipt }, account::encode)
         }).await)
     }.await;
     finish(outcome)
@@ -533,4 +559,34 @@ fn stats_page(
     }
     let starts = u64::try_from(total).map_err(|_| rusqlite::Error::InvalidQuery)?;
     Ok(events::StatsPage { starts, recent, next, account_revision: Some(revision) })
+}
+
+/// Life changes erase these rows in the same store commit. The caller has checked
+/// ReadHistory, so rows held after an interrupted deletion cannot be projected.
+pub(crate) fn recent_page(db: &Connection, account: u64, revision: u64) -> rusqlite::Result<RecentPage> {
+    let mut query = db.prepare(
+        "SELECT json_extract(line, '$.event.song_id') AS song, at_ms
+         FROM listening_events
+         WHERE account = ?1 AND is_start = 1
+         ORDER BY at_ms DESC, song COLLATE BINARY ASC",
+    )?;
+    let rows = query.query_map([sql(account)?], |row| {
+        let at_ms: i64 = row.get(1)?;
+        Ok(Start {
+            song: row.get(0)?,
+            at_ms: u64::try_from(at_ms).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, at_ms))?,
+        })
+    })?;
+    let mut failure = None;
+    let starts = recent_ordered(rows.map_while(|row| match row {
+        Ok(start) => Some(start),
+        Err(error) => {
+            failure = Some(error);
+            None
+        }
+    })).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(RecentPage { revision, starts })
 }

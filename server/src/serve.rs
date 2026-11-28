@@ -192,6 +192,8 @@ impl Shell {
 
     fn make_backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, live: Option<LiveConfig>) -> Arc<Self> {
         let mut routes = head::ROUTES.to_vec();
+        // S17: record and Recently played use ordinary app admission.
+        routes.extend(crate::record::ROUTES);
         let live = live.map(|config| {
             assert!(accounts.admission.live_registry.set(config.registry.clone()).is_ok(), "one live registry per backend");
             routes.push(head::LIVE_ROUTE);
