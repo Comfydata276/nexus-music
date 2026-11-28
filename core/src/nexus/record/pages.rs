@@ -61,10 +61,13 @@ pub fn window(cursor: Cursor, revision: u64, horizon: Horizon) -> Result<Window,
         Cursor::Continue(w) if w.through == revision && w.since.is_none_or(|s| s >= horizon.revision) => return Ok(w),
         Cursor::Continue(w) => w.since,
     };
-    if since.is_some_and(|s| s > revision) || horizon.revision > revision {
+    if horizon.revision > revision {
         return Err(BadMessage::Form);
     }
-    Ok(Window::start(since.filter(|s| *s >= horizon.revision), revision))
+    Ok(Window::start(
+        since.filter(|s| (horizon.revision..=revision).contains(s)),
+        revision,
+    ))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -148,8 +151,9 @@ impl account::ReplyResult for Page {
 
 /// Confirmed state only. Pin a CatchUp to one app session/scope and discard it when that
 /// changes. Publish the completed map and its revision in a single local transaction.
-#[derive(Default, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Replica {
+    pub(super) scope: Scope,
     pub revision: Option<u64>,
     pub items: BTreeMap<Key, Version>,
     /// Highest record watermark seen in an acknowledged write. Does not advance the
@@ -158,6 +162,24 @@ pub struct Replica {
 }
 
 impl Replica {
+    pub fn new(scope: Scope) -> Self {
+        Self {
+            scope,
+            revision: None,
+            observed: 0,
+            items: BTreeMap::new(),
+        }
+    }
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+    /// A verified change of scope invalidates all old confirmed rows and both watermarks.
+    pub fn reset(&mut self, scope: Scope) {
+        if scope != self.scope {
+            *self = Self::new(scope);
+        }
+    }
+
     pub(super) fn acknowledge(&mut self, revision: u64, actual: Version) {
         if self.revision.is_some_and(|r| revision <= r) || revision < self.observed {
             return;
@@ -172,6 +194,8 @@ impl Replica {
 }
 
 pub struct CatchUp {
+    scope: Scope,
+    observed_at_start: u64,
     base: Option<u64>,
     cursor: Cursor,
     changes: BTreeMap<Key, Version>,
@@ -180,6 +204,8 @@ pub struct CatchUp {
 impl CatchUp {
     pub fn new(replica: &Replica) -> Self {
         Self {
+            scope: replica.scope,
+            observed_at_start: replica.observed,
             base: replica.revision,
             cursor: Cursor::Start(replica.revision),
             changes: BTreeMap::new(),
@@ -194,9 +220,13 @@ impl CatchUp {
     pub fn take(&mut self, page: Page, replica: &mut Replica) -> Result<bool, BadMessage> {
         page.validate()?;
         let w = page.window;
-        if w.through < replica.observed
+        // A cursor ahead of this history was explicitly answered with a full read.
+        // An acknowledgement that arrived during the read still wins the race.
+        let ahead = self.base.is_some_and(|old| old > w.through);
+        let replacing_ahead = ahead && w.since.is_none() && replica.observed == self.observed_at_start;
+        if self.scope != replica.scope
+            || ((w.through < replica.observed || ahead) && !replacing_ahead)
             || replica.revision != self.base
-            || self.base.is_some_and(|old| old > w.through)
             || w.since.is_some() && w.since != self.base
         {
             return Err(BadMessage::Form);
@@ -235,6 +265,9 @@ impl CatchUp {
         }
         replica.items.append(&mut self.changes);
         replica.revision = Some(w.through);
+        if replacing_ahead {
+            replica.observed = w.through;
+        }
         Ok(true)
     }
 }

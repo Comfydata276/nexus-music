@@ -33,6 +33,7 @@ fn version(edit: Edit, device: u64, number: u64) -> Version {
     Version {
         edit,
         device: scope(device).device,
+        restore: scope(device).restore,
         number: n(number),
     }
 }
@@ -195,7 +196,7 @@ fn explicit_clock_refusal_is_final_and_gets_a_new_number_before_the_next_edit() 
     assert_eq!(
         device.finish(
             &mut stream,
-            &mut Replica::default(),
+            &mut Replica::new(scope(2)),
             WriteAnswer {
                 identity: first.identity().unwrap(),
                 revision: 0,
@@ -218,7 +219,7 @@ fn explicit_clock_refusal_is_final_and_gets_a_new_number_before_the_next_edit() 
     assert!(matches!(
         device.finish(
             &mut stream,
-            &mut Replica::default(),
+            &mut Replica::new(scope(2)),
             WriteAnswer {
                 identity: corrected_with_new_number.identity().unwrap(),
                 revision: 1,
@@ -273,6 +274,7 @@ fn ninety_day_tombstone_and_expired_cursor_force_a_replacing_snapshot() {
     );
     for base in [2, 4] {
         let mut replica = Replica {
+            scope: scope(1),
             observed: 0,
             revision: Some(base),
             items: picks(std::slice::from_ref(&old)),
@@ -332,7 +334,7 @@ fn repeat_after_a_lost_receipt_or_crash_recovers_the_exact_write() {
     assert_eq!(
         recovered.finish(
             &mut reopened,
-            &mut Replica::default(),
+            &mut Replica::new(scope(1)),
             WriteAnswer {
                 identity: saved.identity,
                 revision: 1,
@@ -479,7 +481,7 @@ fn exact_item_and_account_limits_keep_overflow_as_a_visible_local_choice() {
     assert_eq!(
         b.finish(
             &mut s,
-            &mut Replica::default(),
+            &mut Replica::new(scope(1)),
             WriteAnswer {
                 identity: req.write.identity().unwrap(),
                 revision: 1,
@@ -615,7 +617,7 @@ fn pending_edit_is_visible_only_over_an_older_winner_and_receipts_match_the_head
         assert!(
             b.finish(
                 &mut s,
-                &mut Replica::default(),
+                &mut Replica::new(scope(3)),
                 WriteAnswer {
                     identity: ask(scope(3), number, edit.clone(), 30).write.identity().unwrap(),
                     revision: 1,
@@ -631,14 +633,14 @@ fn pending_edit_is_visible_only_over_an_older_winner_and_receipts_match_the_head
 
 #[test]
 fn pages_stage_a_single_watermark_and_restart_when_the_store_moves() {
-    let mut replica = Replica::default();
+    let mut replica = Replica::new(scope(1));
     let mut catch = CatchUp::new(&replica);
     let first = window(catch.cursor(), 501, Horizon::default()).unwrap();
     let rows = (1..=501).map(|i| row(i, version(pin(&format!("sprig-{i}"), Some(i as u32), 10), 2, i)));
     let page = Page::from_rows(first, rows).unwrap();
     assert!(page.more);
     assert!(!catch.take(page, &mut replica).unwrap());
-    assert_eq!(replica, Replica::default());
+    assert_eq!(replica, Replica::new(scope(1)));
     // More writes landed between HTTP reads. Restart and drop all staged rows.
     let restart = window(catch.cursor(), 502, Horizon::default()).unwrap();
     assert_eq!(restart.after, 0);
@@ -679,7 +681,7 @@ fn pages_stage_a_single_watermark_and_restart_when_the_store_moves() {
 
 #[test]
 fn corrupt_or_overlapping_continuations_never_publish_partial_settings() {
-    let mut replica = Replica::default();
+    let mut replica = Replica::new(scope(1));
     let mut catch = CatchUp::new(&replica);
     let first = window(catch.cursor(), 5, Horizon::default()).unwrap();
     let op = version(theme("Birch", 20), 2, 1);
@@ -706,7 +708,7 @@ fn corrupt_or_overlapping_continuations_never_publish_partial_settings() {
             )
             .is_err()
     );
-    assert_eq!(replica, Replica::default());
+    assert_eq!(replica, Replica::new(scope(1)));
 }
 
 #[test]
@@ -779,7 +781,7 @@ fn a_replayed_receipt_cannot_resurrect_a_pin_absent_from_a_newer_snapshot() {
     let write = b.prepare(&mut stream).unwrap().unwrap();
     let mut replica = Replica {
         revision: Some(12),
-        ..Replica::default()
+        ..Replica::new(scope(2))
     };
     let answer = WriteAnswer {
         identity: write.identity().unwrap(),
@@ -792,7 +794,7 @@ fn a_replayed_receipt_cannot_resurrect_a_pin_absent_from_a_newer_snapshot() {
 
 #[test]
 fn an_in_flight_read_older_than_an_acknowledged_edit_must_restart() {
-    let mut replica = Replica::default();
+    let mut replica = Replica::new(scope(2));
     let mut catch = CatchUp::new(&replica);
     let older = window(catch.cursor(), 1, Horizon::default()).unwrap();
     let mut b = Outbox::new(scope(2));
@@ -827,7 +829,7 @@ fn receipt_for_another_payload_or_stream_never_retires_the_pending_head() {
         assert!(
             b.finish(
                 &mut stream,
-                &mut Replica::default(),
+                &mut Replica::new(scope(1)),
                 WriteAnswer {
                     identity: different,
                     revision: 0,
@@ -1080,4 +1082,111 @@ fn switching_accounts_only_seeds_the_verified_profiles_agreement_and_own_waiting
             .iter()
             .any(|e| e.item().key() == Key::Pin("b-waiting".into()))
     );
+}
+
+#[test]
+fn restore_restarts_the_replica_and_carries_pending_edits_into_the_new_history_once() {
+    let page = window(Cursor::Start(Some(1000)), 800, Horizon::default()).unwrap();
+    assert_eq!(
+        page,
+        Window {
+            since: None,
+            through: 800,
+            after: 0
+        }
+    );
+    let old = scope(1);
+    let new = Scope {
+        restore: old.restore + 1,
+        ..old
+    };
+    let mut replica = Replica::new(old);
+    replica.revision = Some(1000);
+    replica.observed = 1001;
+    replica.items.insert(Key::Theme, version(theme("Old", 9), 1, 10));
+    let mut late = CatchUp::new(&replica);
+    let mut out = Outbox::new(old);
+    let edit = pin("fern", Some(0), 20);
+    out.push(edit.clone());
+    let mut old_stream = Stream::restore(old, 10, None).unwrap();
+    let original = out.prepare(&mut old_stream).unwrap().unwrap();
+    assert!(out.carry(scope(2)).is_err());
+    out.carry(new).unwrap();
+    assert!(out.prepare(&mut old_stream).is_err());
+    replica.reset(new);
+    assert!(replica.items.is_empty() && replica.revision.is_none() && replica.observed == 0);
+    assert!(
+        late.take(
+            Page::from_rows(
+                Window {
+                    since: None,
+                    after: 0,
+                    through: 1010
+                },
+                []
+            )
+            .unwrap(),
+            &mut replica
+        )
+        .is_err()
+    );
+    let mut catch = CatchUp::new(&replica);
+    assert_eq!(catch.cursor(), Cursor::Start(None));
+    // Put-back retained an earlier edit of the same key, at the same second, by this very device.
+    let survived = version(pin("fern", None, 20), 1, 1);
+    assert!(
+        catch
+            .take(
+                Page::from_rows(page, [row(800, survived.clone())]).unwrap(),
+                &mut replica
+            )
+            .unwrap()
+    );
+    let mut stream = Stream::new(new);
+    let w = out.prepare(&mut stream).unwrap().unwrap();
+    let id = w.identity().unwrap();
+    assert_ne!(id, original.identity().unwrap());
+    let c = change(&ask(new, 1, edit, 30), 30, Some(&survived), 1, Horizon::default()).unwrap();
+    assert!(c.store_winner);
+    let saved = StoredReceipt {
+        identity: id,
+        committed_at: 30,
+        outcome: c.outcome,
+    };
+    let repeated = out.prepare(&mut stream).unwrap().unwrap();
+    assert_eq!(
+        decide(&repeated.identity().unwrap(), new, 1, Some(&saved), 31),
+        Decision::Previous(&saved.outcome)
+    );
+    assert_eq!(
+        out.finish(
+            &mut stream,
+            &mut replica,
+            WriteAnswer {
+                identity: id,
+                revision: 801,
+                outcome: saved.outcome
+            }
+        ),
+        Ok(Disposition::Confirmed)
+    );
+    assert!(out.pending().is_empty());
+    assert_eq!(order(&replica.items), ["fern"]);
+    let mut catch = CatchUp::new(&replica);
+    let w = window(catch.cursor(), 802, Horizon::default()).unwrap();
+    let pin = replica.items[&Key::Pin("fern".into())].clone();
+    let later = Version {
+        restore: new.restore,
+        ..version(theme("New", 32), 2, 1)
+    };
+    assert!(
+        catch
+            .take(
+                Page::from_rows(w, [row(801, pin), row(802, later)]).unwrap(),
+                &mut replica
+            )
+            .unwrap()
+    );
+    assert_eq!(replica.revision, Some(802));
+    assert_eq!(replica.items[&Key::Theme].edit, theme("New", 32));
 }

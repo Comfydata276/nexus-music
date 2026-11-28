@@ -159,12 +159,13 @@ impl Value for Edit {
 pub struct Version {
     pub edit: Edit,
     pub device: DeviceId,
+    pub restore: u64,
     pub number: NonZeroU64,
 }
 
 impl Version {
-    fn order(&self) -> (i64, DeviceId, NonZeroU64) {
-        (self.edit.changed_at, self.device, self.number)
+    fn order(&self) -> (i64, DeviceId, u64, NonZeroU64) {
+        (self.edit.changed_at, self.device, self.restore, self.number)
     }
 }
 
@@ -174,6 +175,7 @@ impl Value for Version {
         Ok(Self {
             edit: f.get("edit")?,
             device: f.get("device")?,
+            restore: f.get("restore")?,
             number: NonZeroU64::new(f.get("number")?).ok_or(BadMessage::Form)?,
         })
     }
@@ -330,6 +332,7 @@ pub fn change(
     let next = Version {
         edit: edit.clone(),
         device: request.write.scope.device,
+        restore: request.write.scope.restore,
         number: request.write.number,
     };
     if let Some(current) = current {

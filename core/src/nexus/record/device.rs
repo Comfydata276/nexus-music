@@ -81,6 +81,15 @@ impl Outbox {
     pub fn scope(&self) -> Scope {
         self.scope
     }
+    /// Rebind only the FIFO intentions to a verified later restore of this profile.
+    /// Open the shared Stream for new_scope; old reservations no longer authorize a send.
+    pub fn carry(&mut self, new_scope: Scope) -> Result<(), BadMessage> {
+        if SeedMark::from(self.scope) != SeedMark::from(new_scope) || new_scope.restore < self.scope.restore {
+            return Err(BadMessage::Form);
+        }
+        self.scope = new_scope;
+        Ok(())
+    }
     pub fn pending(&self) -> &VecDeque<Edit> {
         &self.pending
     }
@@ -246,7 +255,7 @@ impl Outbox {
             payload: head.clone(),
         };
         let identity = reserved.identity()?;
-        if answer.identity != identity || stream.unresolved() != Some(identity) {
+        if replica.scope() != self.scope || answer.identity != identity || stream.unresolved() != Some(identity) {
             return Err(BadMessage::Form);
         }
         let disposition = match answer.outcome {
@@ -254,6 +263,7 @@ impl Outbox {
                 let issued = Version {
                     edit: head.clone(),
                     device: self.scope.device,
+                    restore: self.scope.restore,
                     number: answer.identity.number,
                 };
                 if answer.revision == 0 || winner(&issued, &actual)? != &actual {
