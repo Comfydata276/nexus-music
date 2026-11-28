@@ -766,7 +766,7 @@ impl Controller {
         }
     }
 
-    pub(crate) fn fetch_shared(self: &Rc<Self>, scope: AppScope, fetch: u64, kind: Kind, cursor: Option<u64>) {
+    pub(crate) fn fetch_shared(self: &Rc<Self>, scope: AppScope, fetch: u64, kind: Kind, _cursor: Option<u64>) {
         let request = Fetch { scope, fetch };
         let network = self.sharing.network.borrow().as_ref().filter(|session| session.scope() == scope).cloned();
         let path = self.sharing.entry.borrow().as_ref().map(|entry| entry.path.clone());
@@ -776,7 +776,7 @@ impl Controller {
         match kind {
             Kind::Record => self.fetch_record(network, request, path),
             Kind::Queue => self.fetch_queue(network, request),
-            Kind::Recent => self.fetch_recent(network, request, cursor),
+            Kind::Recent => self.fetch_recent(network, request),
         }
     }
 

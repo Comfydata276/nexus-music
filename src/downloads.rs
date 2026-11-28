@@ -359,7 +359,11 @@ impl Downloads {
     /// The songs on their way (in the order they'll arrive), then the downloaded ones, most
     /// recently added first.
     pub fn songs(&self) -> Vec<Song> {
-        self.jobs.iter().map(|job| job.song.clone()).chain(self.entries.iter().rev().map(|e| e.song.clone())).collect()
+        self.song_refs().cloned().collect()
+    }
+
+    pub(crate) fn song_refs(&self) -> impl Iterator<Item = &Song> {
+        self.jobs.iter().map(|job| &job.song).chain(self.entries.iter().rev().map(|entry| &entry.song))
     }
 
     pub fn downloaded_count(&self) -> usize {
