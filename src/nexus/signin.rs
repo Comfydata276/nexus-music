@@ -153,6 +153,27 @@ pub(super) fn line_event(event: LineEvent) {
     }
 }
 
+pub(super) fn line_upgraded(line: LineId, clock: Option<super::clock::Observation>) {
+    let mut machine = machine();
+    if machine.started && line_io_allowed() && machine.line.as_mut().is_some_and(|driver| driver.upgraded(line, clock)) {
+        line_step(&mut machine, LineEvent::Upgraded { line }, live::now_ms());
+    }
+}
+
+#[allow(dead_code)] // The shared queue can use the checked live sample as well as HTTP.
+pub(super) fn line_clock_sample(scope: core::AppScope) -> Option<super::clock::Observation> {
+    let machine = machine();
+    let driver = machine.line.as_ref()?;
+    let (line, observation) = driver.clock_sample(scope)?;
+    machine.client.line_is_live(line, live::now_ms()).then_some(observation)
+}
+
+pub(super) fn sharing_supported(scope: core::AppScope) -> bool {
+    let machine = machine();
+    machine.client.app_session().is_some_and(|now| now.scope == scope)
+        && machine.client.line_supported()
+}
+
 // A preference change while Offline still belongs to core. Its result cannot send.
 pub(super) fn line_configuration(event: LineEvent) {
     let mut machine = machine();
@@ -1249,7 +1270,11 @@ fn dispatch(ask: Ask) {
         let waited = || {
             let machine = machine();
             !QUITTING.load(Ordering::SeqCst)
-                && app_request.is_none_or(|request| !OFFLINE.load(Ordering::SeqCst) && app_calls::waiting(request))
+                && app_request.is_none_or(|request| !OFFLINE.load(Ordering::SeqCst)
+                    && app_calls::waiting(request, |scope| {
+                        machine.client.app_session().is_some_and(|session| session.scope == scope)
+                            && machine.client.line_supported()
+                    }))
                 && machine.client.waits_for(id)
         };
         let stopped = || {
@@ -1272,7 +1297,9 @@ fn dispatch(ask: Ask) {
             max_body: ask.max_body,
         };
         note(format_args!("dispatch ask{id}"));
+        let sent = super::clock::Point::now();
         let answer = call::send(&request, deadline, &waited);
+        let received = super::clock::Point::now();
         drop(ask);
         match answer {
             Ok(call::Reply { status, body, server_ms }) => {
@@ -1282,7 +1309,8 @@ fn dispatch(ask: Ask) {
                     return;
                 }
                 if let Some(request) = app_request {
-                    app_calls::stage(request, status, &body, server_ms);
+                    let clock = server_ms.and_then(|ms| super::clock::Observation::measure(ms, sent, received));
+                    app_calls::stage(request, status, &body, clock);
                 }
                 let hello = request_hello(&url, status, &body);
                 tell_for(Happened::Answered { ask: id, status, body: AnswerBody::new(body.to_vec()) }, app_request);

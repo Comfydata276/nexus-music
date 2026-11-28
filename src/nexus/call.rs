@@ -289,13 +289,22 @@ fn read_reply(bytes: &[u8], max_body: usize) -> Option<Reply> {
     Some(Reply { status, body, server_ms })
 }
 
-pub(super) const TIME_HEADER: &str = "x-nexus-time";
+const TIME_HEADER: &str = "x-nexus-time";
 
 pub(super) fn server_millis(bytes: &[u8]) -> Option<u64> {
     if bytes.is_empty() || bytes.len() > 20 || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
     }
     std::str::from_utf8(bytes).ok()?.parse().ok()
+}
+
+pub(super) fn server_time(headers: &ureq::http::HeaderMap) -> Option<u64> {
+    let mut values = headers.get_all(TIME_HEADER).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    server_millis(value.as_bytes())
 }
 
 /// The status followed by the whole body.
@@ -501,14 +510,7 @@ fn fetch(get: bool, url: &str, authorization: Option<&str>, body: &[u8], max_bod
     if (get && status != 200) || (300..400).contains(&status) {
         return Ok(Reply { status, body: Zeroizing::new(Vec::new()), server_ms: None });
     }
-    let server_ms = authorization.and_then(|_| {
-        let mut values = response.headers().get_all(TIME_HEADER).iter();
-        let value = values.next()?;
-        if values.next().is_some() {
-            return None;
-        }
-        server_millis(value.as_bytes())
-    });
+    let server_ms = authorization.and_then(|_| server_time(response.headers()));
     let bytes = response.body_mut().with_config().limit(max_body as u64).read_to_vec().map_err(|error| match failed(&error) {
         FAILED_TIMEOUT => FAILED_TIMEOUT,
         _ => FAILED_CUT,
@@ -585,6 +587,17 @@ mod tests {
             assert_eq!(reply.server_ms, None, "{invalid:?}");
         }
         assert!(read_reply(b"1800000000123\n200\n{}", 1).is_none());
+    }
+
+    #[test]
+    fn only_a_single_nexus_time_header_is_a_sample() {
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("date", "Wed, 01 Jan 2036 00:00:00 GMT".parse().unwrap());
+        assert_eq!(server_time(&headers), None);
+        headers.append("x-nexus-time", "1800000000123".parse().unwrap());
+        assert_eq!(server_time(&headers), Some(1800000000123));
+        headers.append("x-nexus-time", "1800000000124".parse().unwrap());
+        assert_eq!(server_time(&headers), None);
     }
 
     #[test]

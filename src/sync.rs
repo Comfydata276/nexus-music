@@ -12,6 +12,8 @@
 // Kept beside the released driver until record and queue can switch together.
 #[allow(dead_code)]
 mod profile;
+#[allow(dead_code)]
+mod network;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

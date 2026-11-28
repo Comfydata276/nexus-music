@@ -1139,7 +1139,7 @@ impl Controller {
                 if name.is_empty() {
                     return;
                 }
-                if let Some(kept) = nexus_core::link::secret::kept_name(&name, false) {
+                if let Some(kept) = nexus_core::playlists::kept_name(&name, false) {
                     // A name the app keeps for a playlist of its own.
                     return self.toast(kept);
                 }
@@ -1162,7 +1162,7 @@ impl Controller {
                 if name.is_empty() {
                     return;
                 }
-                if let Some(kept) = nexus_core::link::secret::kept_name(&name, false) {
+                if let Some(kept) = nexus_core::playlists::kept_name(&name, false) {
                     // A name the app keeps for a playlist of its own.
                     return self.toast(kept);
                 }

@@ -3940,7 +3940,7 @@ impl Controller {
     /// or by a look at what other devices have changed (which reads it anyway).
     pub fn playlists_arrived(self: &Rc<Self>, mut playlists: Vec<Playlist>) {
         // The playlist the app keeps its shared data in isn't one to listen to.
-        playlists.retain(|p| !nexus_core::link::secret::unlisted(&p.name, false));
+        playlists.retain(|p| !nexus_core::playlists::unlisted(&p.name, false));
         *self.playlists.borrow_mut() = playlists;
         self.show_playlists();
         self.reload_changed_playlist();
@@ -4792,7 +4792,7 @@ pub(crate) fn store_page(file: &std::path::Path, page: &PageData) {
     }
     // The page of a playlist the app keeps for itself holds, as its comment, what the app
     // keeps there: for one of them that is a secret. It is never written to disk.
-    if page.playlist.as_ref().is_some_and(|playlist| !nexus_core::link::secret::page_may_be_kept(&playlist.name, &playlist.comment)) {
+    if page.playlist.as_ref().is_some_and(|playlist| !nexus_core::playlists::page_may_be_kept(&playlist.name, &playlist.comment)) {
         return;
     }
     let Ok(json) = serde_json::to_vec(page) else { return };
@@ -4825,7 +4825,7 @@ pub(crate) fn read_page(path: &std::path::Path) -> Option<(Duration, PageData)> 
     // A page that was written before it was known not to be (by an earlier version, or
     // while its playlist had another name) holds what the app keeps in that playlist's
     // comment. It is not read: it goes.
-    if data.playlist.as_ref().is_some_and(|playlist| !nexus_core::link::secret::page_may_be_kept(&playlist.name, &playlist.comment)) {
+    if data.playlist.as_ref().is_some_and(|playlist| !nexus_core::playlists::page_may_be_kept(&playlist.name, &playlist.comment)) {
         let _ = std::fs::remove_file(path);
         return None;
     }

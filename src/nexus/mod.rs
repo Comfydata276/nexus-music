@@ -75,6 +75,7 @@ use slint::ComponentHandle;
 use crate::ui;
 
 mod call;
+pub(crate) mod clock;
 mod live;
 mod signin;
 pub mod vault;
@@ -201,6 +202,16 @@ pub(crate) fn configure_line(
     cursors: nexus_core::nexus::client::LineCursors,
 ) {
     signin::line_configuration(nexus_core::nexus::client::LineEvent::Configure { scope, steering, sharing, eligible_until_ms, cursors });
+}
+
+/// Development builds opt into the new record and queue together. The W11
+/// line setting remains independent, including its explicit Off value.
+pub(crate) fn shared_state_test() -> bool {
+    test_var("NEXUS_TEST_SHARED_STATE").as_deref() == Some("1")
+}
+
+pub(crate) fn sharing_supported(scope: nexus_core::nexus::client::AppScope) -> bool {
+    signin::sharing_supported(scope)
 }
 
 /// From the first moment of quitting: the machine stops, so that no ask is granted its send,

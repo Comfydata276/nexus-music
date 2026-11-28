@@ -19,7 +19,7 @@ use tungstenite::protocol::{Message, WebSocketConfig};
 use tungstenite::{Error, HandshakeError};
 use zeroize::Zeroizing;
 
-use super::{own_program, signin, test_var};
+use super::{call, clock, own_program, signin, test_var};
 
 mod wait;
 use wait::{Interest, Wait};
@@ -59,11 +59,12 @@ pub(super) struct Driver {
     next_ms: Option<u64>,
     opening: Option<LineId>,
     worker: Option<(LineId, Worker)>,
+    clock: Option<(LineId, clock::Observation)>,
 }
 
 impl Driver {
     pub(super) fn new(steering: bool) -> Self {
-        Self { steering, scope: None, next_ms: None, opening: None, worker: None }
+        Self { steering, scope: None, next_ms: None, opening: None, worker: None, clock: None }
     }
 
     pub(super) fn wake(&self) -> Option<(AppScope, u64)> {
@@ -73,6 +74,9 @@ impl Driver {
     pub(super) fn reduce(&mut self, client: &mut Client, mut update: LineUpdate, at_ms: u64, given: &Given) -> LineUpdate {
         let scope = client.app_session().map(|session| session.scope);
         let fresh = scope.is_some_and(|scope| self.scope.is_none_or(|before| !before.same_session(scope)));
+        if self.scope != scope {
+            self.clock = None;
+        }
         self.scope = scope;
         if let Some(scope) = scope.filter(|_| fresh) {
             let event = LineEvent::Configure {
@@ -103,6 +107,7 @@ impl Driver {
                 }
                 if self.worker.as_ref().is_some_and(|(id, _)| id == line) {
                     self.worker = None;
+                    self.clock = None;
                 }
                 false
             }
@@ -124,6 +129,21 @@ impl Driver {
         });
         self.next_ms = update.next_ms;
         failed
+    }
+
+    pub(super) fn upgraded(&mut self, line: LineId, clock: Option<clock::Observation>) -> bool {
+        if !self.worker.as_ref().is_some_and(|(id, _)| *id == line) {
+            return false;
+        }
+        self.clock = clock.map(|sample| (line, sample));
+        true
+    }
+
+    pub(super) fn clock_sample(&self, scope: AppScope) -> Option<(LineId, clock::Observation)> {
+        if self.scope != Some(scope) {
+            return None;
+        }
+        self.clock
     }
 
     pub(super) fn take_opening(&mut self, line: LineId) -> bool {
@@ -580,6 +600,7 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
     let closed = LineEvent::Closed { line };
     let malformed = LineEvent::Malformed { line };
     let Ok(request) = url.into_client_request() else { return closed };
+    let sent = clock::Point::now();
     let (mut ws, answer) = match tungstenite::client::client_with_config(request, &mut *wire, Some(config())) {
         Ok(upgraded) => upgraded,
         Err(HandshakeError::Failure(Error::Http(answer))) => {
@@ -594,7 +615,9 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
     let wire = ws.get_mut();
     wire.stream.raw().deadline = None;
     wire.deadline = None; // Core retains the opening-to-Ready deadline.
-    signin::line_event(LineEvent::Upgraded { line });
+    let received = clock::Point::now();
+    let sample = call::server_time(answer.headers()).and_then(|time| clock::Observation::measure(time, sent, received));
+    signin::line_upgraded(line, sample);
     loop {
         if ws.get_mut().cancel.check().is_err() {
             return closed;

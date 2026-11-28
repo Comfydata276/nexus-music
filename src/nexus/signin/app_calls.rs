@@ -1,14 +1,15 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
-use nexus_core::nexus::client::{AppResult, AppSession, Happened, Typed};
+use nexus_core::nexus::client::{AppResult, AppScope, AppSession, Happened, Typed};
 use nexus_core::nexus::requests::{TransportError, TransportReply};
 use zeroize::Zeroizing;
 
 use super::{NOT_KEPT, OFFLINE, QUITTING, machine, tell, view};
+use crate::nexus::clock::Observation;
 
 use crate::app_nexus_calls::{self, Context, Driver, TimedReply};
 
@@ -18,8 +19,15 @@ static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 
 struct Pending {
     context: Context,
-    done: Sender<Result<super::call::Reply, TransportError>>,
-    answer: Option<super::call::Reply>,
+    sharing: Option<Arc<AtomicBool>>,
+    done: Sender<Result<CheckedAnswer, TransportError>>,
+    answer: Option<CheckedAnswer>,
+}
+
+struct CheckedAnswer {
+    status: u16,
+    body: Zeroizing<Vec<u8>>,
+    clock: Option<Observation>,
 }
 
 pub(super) fn attach() {
@@ -74,19 +82,26 @@ fn pending() -> MutexGuard<'static, HashMap<u64, Pending>> {
     PENDING.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
-pub(super) fn waiting(request: u64) -> bool {
-    pending().contains_key(&request)
+pub(super) fn waiting(request: u64, sharing_allowed: impl FnOnce(AppScope) -> bool) -> bool {
+    pending().get(&request).is_some_and(|task| {
+        task.sharing.is_none()
+            || (permitted(task.sharing.as_ref()) && sharing_allowed(task.context.scope()))
+    })
 }
 
-pub(super) fn stage(request: u64, status: u16, body: &[u8], server_ms: Option<u64>) {
+fn permitted(sharing: Option<&Arc<AtomicBool>>) -> bool {
+    sharing.is_none_or(|permit| permit.load(Ordering::Acquire))
+}
+
+pub(super) fn stage(request: u64, status: u16, body: &[u8], clock: Option<Observation>) {
     if let Some(pending) = pending().get_mut(&request) {
-        pending.answer = Some(super::call::Reply { status, body: Zeroizing::new(body.to_vec()), server_ms });
+        pending.answer = Some(CheckedAnswer { status, body: Zeroizing::new(body.to_vec()), clock });
     }
 }
 
 pub(super) fn finish(request: u64, result: AppResult) {
-    let Some(Pending { done, answer, context: owner }) = pending().remove(&request) else { return };
-    let result = if result == AppResult::Checked && !app_nexus_calls::active(owner) {
+    let Some(Pending { done, answer, context: owner, sharing }) = pending().remove(&request) else { return };
+    let result = if result == AppResult::Checked && (!app_nexus_calls::active(owner) || !permitted(sharing.as_ref())) {
         AppResult::Stopped
     } else {
         result
@@ -99,18 +114,21 @@ pub(super) fn finish(request: u64, result: AppResult) {
     let _ = done.send(result);
 }
 
-fn post(context: Context, path: &str, body: &[u8]) -> Result<TimedReply, TransportError> {
+fn post(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBool>>) -> Result<TimedReply, TransportError> {
+    if !permitted(sharing.as_ref()) {
+        return Err(TransportError::Stopped);
+    }
     let request = NEXT_REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let text = std::str::from_utf8(body).map_err(|_| TransportError::Unreachable)?;
     let (done, result) = mpsc::channel();
-    pending().insert(request, Pending { context, done, answer: None });
+    pending().insert(request, Pending { context, done, answer: None, sharing });
     tell(Happened::AppPost { request, scope: context.scope(), path: path.into(), body: Typed::new(text) });
     // Includes the effect queue, W7's initial delay, the child process deadline and the
     // writer's confirmation of a life move. This worker never retries an expired ask.
     match result.recv_timeout(Duration::from_secs(57)) {
-        Ok(answer) => answer.map(|super::call::Reply { status, mut body, server_ms }| TimedReply {
+        Ok(answer) => answer.map(|CheckedAnswer { status, mut body, clock }| TimedReply {
             reply: TransportReply { status, body: std::mem::take(&mut *body) },
-            server_ms,
+            clock,
         }),
         Err(_) => {
             pending().remove(&request);
