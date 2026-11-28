@@ -196,6 +196,7 @@ pub(crate) struct Sharing {
     carrying: Cell<bool>,
     source_healthy: RefCell<Arc<AtomicBool>>,
     seed_refusal: RefCell<Option<String>>,
+    blocked_notice: BlockedNotice,
     player: player::PlayerSharing,
     recent: recent::Recent,
 }
@@ -221,6 +222,15 @@ enum Cutover {
 struct SeedRefusal {
     source: Option<u64>,
     words: String,
+}
+
+#[derive(Default)]
+struct BlockedNotice(Cell<bool>);
+
+impl BlockedNotice {
+    fn should_show(&self, explicit: bool) -> bool {
+        explicit && !self.0.replace(true)
+    }
 }
 
 impl Controller {
@@ -603,7 +613,7 @@ impl Controller {
         self.change_profile_then(move |profile| {
             profile.choose(change, chrono::Utc::now().timestamp()).map(|()| true)
                 .map_err(|error| io::Error::other(format!("{error:?}")))
-        }, applied);
+        }, applied, true);
         true
     }
 
@@ -634,10 +644,11 @@ impl Controller {
         }
         let playlist = playlist.to_owned();
         let ids = songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
-        self.change_added(move |added| {
-            added.notice_ids(&playlist, &ids.iter().map(String::as_str).collect::<Vec<_>>(), at);
-            false
-        });
+        self.change_profile_then(move |profile| {
+            profile.edit_added(|added| {
+                added.notice_ids(&playlist, &ids.iter().map(String::as_str).collect::<Vec<_>>(), at);
+            }).map_err(|error| io::Error::other(format!("{error:?}")))
+        }, |_| {}, false);
     }
 
     /// Use the per-profile dates for this account. The released default
@@ -656,17 +667,20 @@ impl Controller {
     }
 
     fn change_profile(&self, change: impl FnOnce(&mut Profile) -> io::Result<bool> + Send + 'static) {
-        self.change_profile_then(change, |_| {});
+        self.change_profile_then(change, |_| {}, true);
     }
 
     fn change_profile_then(
         &self,
         change: impl FnOnce(&mut Profile) -> io::Result<bool> + Send + 'static,
         applied: impl FnOnce(&Rc<Self>) + Send + 'static,
+        report_failure: bool,
     ) {
         let phase = self.sharing.phase.get();
-        if phase == Phase::Blocked || phase == Phase::Opening {
-            self.toast("This account's choices couldn't be saved.");
+        if matches!(phase, Phase::Blocked | Phase::Opening) {
+            if self.sharing.blocked_notice.should_show(report_failure) {
+                self.toast("This account's choices couldn't be saved.");
+            }
             return;
         }
         let Some(entry) = self.sharing.entry.borrow().clone() else { return };
@@ -694,7 +708,9 @@ impl Controller {
                     Ok(None) => {}
                     Err(_) => {
                         ctl.shared_session_changed();
-                        ctl.toast("This account's choices couldn't be saved.");
+                        if report_failure {
+                            ctl.toast("This account's choices couldn't be saved.");
+                        }
                     }
                 }
             });
@@ -912,6 +928,16 @@ fn record_idle(serial: u64) {
 mod tests {
     use super::*;
     use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
+
+    #[test]
+    fn opening_many_playlists_in_a_blocked_profile_never_repeats_the_notice() {
+        let notices = BlockedNotice::default();
+        for _ in 0..5 {
+            assert!(!notices.should_show(false));
+        }
+        assert!(notices.should_show(true));
+        assert!(!notices.should_show(true));
+    }
 
     #[test]
     fn a_refused_seed_keeps_the_released_schedule_and_the_reason_for_restart() {
