@@ -32,7 +32,7 @@ fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
             life: 1,
             change: 1,
             notice: None,
-            session: Some(Session::from_bytes([7; 32])),
+            session: Some(Session::from_bytes([if account == 10 { 7 } else { 9 }; 32])),
             sign_out: Some(SignOutNote { session: SessionId::new(account + 20).unwrap(), secret: account::SignOutSecret::from_bytes([8; 32]) }),
             music: None,
         }),
@@ -85,7 +85,12 @@ fn upgrade(client: &mut Client, permit: LinePermit, at_ms: u64) {
 
 fn ready(client: &mut Client, permit: LinePermit, at_ms: u64) -> LineUpdate {
     upgrade(client, permit, at_ms);
-    let update = text(client, permit.line, at_ms, READY);
+    let place = line::PlaceId::from_bytes([3 + permit.line.line_generation.min(250) as u8; 16]);
+    let mut ready = std::str::from_utf8(READY).unwrap().to_owned();
+    if permit.line.line_generation != 1 {
+        ready = ready.replace("01010101010101010101010101010101", &place.to_hex());
+    }
+    let update = text(client, permit.line, at_ms, ready.as_bytes());
     assert!(update.effects.iter().any(|effect| matches!(effect, LineEffect::Ready { line, .. } if *line == permit.line)));
     assert!(client.line_is_live(permit.line, at_ms));
     update
@@ -236,7 +241,7 @@ fn stale_ready_close_and_force_out_cannot_cross_account_or_line_generations() {
     drive(&mut client, 3, LineEvent::Closed { line: first.line });
     let second = opening(&drive(&mut client, 1_003, LineEvent::Tick { scope: a }));
     ready(&mut client, second, 1_004);
-    assert!(text(&mut client, first.line, 1_005, READY).effects.is_empty());
+    assert!(text(&mut client, first.line, u64::MAX, READY).effects.is_empty());
     assert!(drive(&mut client, 1_005, LineEvent::Closed { line: first.line }).effects.is_empty());
     assert!(!client.line_is_live(first.line, 1_005));
     assert!(client.line_is_live(second.line, 1_005));
@@ -372,20 +377,101 @@ fn scope_and_signature_validation_bind_reserved_post_receipts() {
 #[test]
 fn json_authorizes_the_upgrade_only_at_the_wire_and_cancels_it_in_stop() {
     let mut client = Client::default();
-    let scope = start(&mut client, 10, true);
-    let call = |client: &mut Client, value: Value| -> Value {
-        serde_json::from_slice(&client.call_json(&serde_json::to_vec(&value).unwrap())).unwrap()
+    start(&mut client, 10, true);
+    let sample: Value = serde_json::from_slice(fixture!("open-driver.json")).unwrap();
+    let call = |client: &mut Client, value: &Value| -> Value {
+        serde_json::from_slice(&client.call_json(&serde_json::to_vec(value).unwrap())).unwrap()
     };
-    let out = call(&mut client, json!({"line":{"event":{"configure":{"scope":scope,"steering":true,"sharing":false,"eligible_until_ms":100}},"at_ms":1,"given":{"now_ms":0}}}));
-    let permit = out["line"]["effects"][0]["open"]["permit"].clone();
-    assert!(permit.is_object());
+    let out = call(&mut client, &sample["configure"]);
+    assert_eq!(out["line"]["effects"][0], sample["opening_effect"]);
+    assert_eq!(out["live_supported"], true);
     assert!(!out.to_string().contains("authorization"));
-    let waits = json!({"waits_for":{"permit":permit,"at_ms":2}});
-    let sent = call(&mut client, waits.clone());
+    let sent = call(&mut client, &sample["check"]);
     assert_eq!(sent["waits"], true);
-    assert_eq!(sent["line_send"]["upgrade"]["url"], "wss://fixture.invalid:8443/nexus/api/live");
-    assert_eq!(call(&mut client, waits)["waits"], false);
-    let stopped = call(&mut client, json!({"stop":{}}));
-    assert_eq!(stopped["line"]["effects"], json!([{"cancel":{"line":permit["line"]}}]));
+    assert_eq!(sent["line_send"], sample["grant"]);
+    assert_eq!(call(&mut client, &sample["check"])["waits"], false);
+    let stopped = call(&mut client, &json!({"stop":{}}));
+    assert_eq!(stopped["line"]["effects"], json!([sample["cancel_effect"]]));
     assert_eq!(stopped["line"]["next_ms"], Value::Null);
+}
+
+#[test]
+fn retry_is_jittered_capped_and_cancelled_at_grace() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, 200_000));
+    ready(&mut client, open, 1);
+    let with_random = Given { random: Some(Random::new([0xff; 32])), ..given() };
+    let mut time = 2;
+    let mut current = open.line;
+    for nominal in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+        let lost = client.line_happened(LineEvent::Closed { line: current }, time, &with_random);
+        let due = lost.next_ms.unwrap();
+        assert!((nominal * 3 / 4..nominal).contains(&(due - time)));
+        assert!(!opens(&drive(&mut client, due - 1, LineEvent::Tick { scope })));
+        let retry = opening(&drive(&mut client, due, LineEvent::Tick { scope }));
+        assert!(matches!(client.waits_for_line(retry, due), Some(LineSend::Upgrade(_))));
+        current = retry.line;
+        time = due + 1;
+    }
+    let end = drive(&mut client, 200_000, LineEvent::Tick { scope });
+    assert!(cancelled(&end, current));
+    assert_eq!(end.next_ms, None);
+}
+
+#[test]
+fn upgrade_refusals_follow_the_account_machine_and_end_a_reopen_series() {
+    for refusal in [
+        Refusal::NotSignedIn(NotSignedIn::SessionEnded),
+        Refusal::NotAllowed(NotAllowed::Incompatible { speaks: Speaks::new(3, 4).unwrap() }),
+    ] {
+        let mut client = Client::default();
+        let scope = start(&mut client, 10, true);
+        let open = opening(&configure(&mut client, scope, false, u64::MAX));
+        ready(&mut client, open, 1);
+        drive(&mut client, 2, LineEvent::Closed { line: open.line });
+        let retry = opening(&drive(&mut client, 1_002, LineEvent::Tick { scope }));
+        assert!(matches!(client.waits_for_line(retry, 1_002), Some(LineSend::Upgrade(_))));
+        let status = refusal.status();
+        let body = AnswerBody::new(serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap());
+        let update = drive(&mut client, 1_003, LineEvent::Rejected { line: retry.line, status, body });
+        assert!(cancelled(&update, retry.line));
+        assert_eq!(update.next_ms, None);
+        if status == 401 {
+            assert!(update.things.iter().any(|effect| matches!(effect, Do::Forget(Forget::Saved))));
+            assert!(client.app_session().is_none());
+        } else {
+            assert!(!client.app_session().unwrap().verified);
+        }
+        assert!(!opens(&drive(&mut client, 90_000, LineEvent::Tick { scope })));
+    }
+}
+
+#[test]
+fn sharing_without_steering_uses_http_and_no_live_place() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let update = drive(&mut client, 0, LineEvent::Configure {
+        scope, steering: false, sharing: true, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+    });
+    assert!(!opens(&update));
+    assert_eq!(fetches(&update).len(), 3);
+    assert_eq!(update.next_ms, Some(line::RECONCILE_MS));
+    assert!(!opens(&drive(&mut client, 1, LineEvent::Reconnect { scope })));
+}
+
+#[test]
+fn quiet_line_dies_on_the_boundary_before_its_pending_heartbeat_can_send() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, first, 1);
+    let update = drive(&mut client, line::SILENCE_MS - 1, LineEvent::Tick { scope });
+    let [LineEffect::Send { permit }] = update.effects[..] else { panic!("heartbeat") };
+    assert!(client.line_is_live(first.line, line::SILENCE_MS));
+    assert!(!client.line_is_live(first.line, 1 + line::SILENCE_MS));
+    assert!(client.waits_for_line(permit, 1 + line::SILENCE_MS).is_none());
+    let expired = text(&mut client, first.line, 1 + line::SILENCE_MS, HEARTBEAT);
+    assert!(cancelled(&expired, first.line));
+    assert_eq!(expired.next_ms, Some(1 + line::SILENCE_MS + line::REOPEN_FIRST_MS));
 }

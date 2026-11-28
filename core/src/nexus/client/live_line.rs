@@ -164,7 +164,9 @@ impl Read {
     }
 
     fn finish(&mut self, page: Option<LinePage>) {
-        let Some(_) = self.flight.take() else { return };
+        if self.flight.take().is_none() {
+            return;
+        }
         if let Some(page) = page
             && self.cursor.is_none_or(|old| old <= page.cursor)
             && (!page.more || self.cursor != Some(page.cursor))
@@ -304,7 +306,7 @@ impl Client {
         };
         let life_moved = session.scope.life != policy.scope.life;
         if session.offline || self.line_network_down
-            || (!self.line_capable() && (self.line.connection.is_some() || self.line.reopen_at.is_some()))
+            || (!self.line_supported() && (self.line.connection.is_some() || self.line.reopen_at.is_some()))
         {
             self.line.cancel();
             self.line.suspend_reads();
@@ -318,7 +320,9 @@ impl Client {
         }
     }
 
-    fn line_capable(&self) -> bool {
+    /// The verified account's backend advertises the devices-together feature.
+    /// The app's rollout switch and the person's choices are separate.
+    pub fn line_supported(&self) -> bool {
         let Some(session) = self.app_session().filter(|session| session.verified) else { return false };
         self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
             self.line_hello.iter().any(|(at, id)| *at == saved.nexus && *id == session.scope.backend)
@@ -330,7 +334,7 @@ impl Client {
     }
 
     pub(super) fn heard_line_hello(&mut self, origin: &str, hello: &proto::Hello) {
-        let supports = hello.does(proto::HAS_LIVE) && hello.speaks.meets(&SPEAKS);
+        let supports = hello.does(proto::HAS_LIVE) && hello.does(proto::HAS_ACCOUNTS) && hello.speaks.meets(&SPEAKS);
         self.line_hello.retain(|(at, _)| at != origin);
         if supports {
             self.line_hello.push((origin.to_owned(), hello.id));
@@ -349,8 +353,7 @@ impl Client {
         }
         self.line.at_ms = self.line.at_ms.max(at_ms);
         let at_ms = self.line.at_ms;
-        if !self.line_online() || !self.line_capable()
-            || !self.line.policy.as_ref().is_some_and(|policy| policy.steering && policy.eligible(at_ms))
+        if !self.steering_allowed(permit.line, at_ms)
         {
             return None;
         }
@@ -387,11 +390,17 @@ impl Client {
         }
     }
 
+    fn steering_allowed(&self, line: LineId, at_ms: u64) -> bool {
+        self.line_online() && self.line_supported()
+            && self.line.policy.as_ref().is_some_and(|policy| {
+                policy.steering && policy.eligible(at_ms) && line.account_generation == policy.scope.generation
+            })
+    }
+
     /// True only while this exact epoch can still deliver to the steering layer.
     pub fn line_is_live(&self, line: LineId, at_ms: u64) -> bool {
         let at_ms = self.line.at_ms.max(at_ms);
-        self.line_online() && self.line_capable()
-            && self.line.policy.as_ref().is_some_and(|policy| policy.steering && policy.eligible(at_ms))
+        self.steering_allowed(line, at_ms)
             && self.line.connection.as_ref().is_some_and(|conn| conn.id == line
                 && matches!(conn.state, ConnState::Ready { heard, .. } if at_ms < heard.saturating_add(line::SILENCE_MS)))
     }
@@ -495,11 +504,10 @@ impl Client {
                 return;
             };
             let device = self.live.as_ref().and_then(|live| live.saved.as_ref()).and_then(|saved| DeviceId::new(saved.device));
-            if ready.places.find(ready.place).map(|own| own.device) != device {
+            let Some(device) = device.filter(|device| ready.places.find(ready.place).is_some_and(|own| own.device == *device)) else {
                 self.line.lost(given, true);
                 return;
-            }
-            let Some(device) = device else { return };
+            };
             conn.state = ConnState::Ready { place: ready.place, device, places: ready.places.clone(), heard: at, sent: at };
             self.line.retry_delay = None;
             self.line.reopen_at = None;
@@ -593,7 +601,7 @@ impl Client {
         let at = self.line.at_ms;
         let scope = policy.scope;
         let eligible = policy.eligible(at);
-        let capable = self.line_capable();
+        let capable = self.line_supported();
         let online = self.line_online();
         let steering = policy.steering;
         let sharing = policy.sharing;

@@ -602,6 +602,8 @@ struct Out<'a> {
     line: Option<LineOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     line_send: Option<LineSend>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_supported: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -659,7 +661,7 @@ impl Client {
                     }
                 };
                 return serde_json::to_vec(&Out {
-                    generation: self.generation, things: &[], waits: Some(waits), app_session: None, line: None, line_send,
+                    generation: self.generation, things: &[], waits: Some(waits), app_session: None, line: None, line_send, live_supported: None,
                 }).unwrap_or_else(|_| error());
             }
         };
@@ -668,6 +670,7 @@ impl Client {
         }
         serde_json::to_vec(&Out {
             generation: self.generation, things: &things, waits: None, app_session: self.app_session(), line, line_send: None,
+            live_supported: self.line_supported().then_some(true),
         }).unwrap_or_else(|_| error())
     }
 }
