@@ -15,7 +15,7 @@ use nexus_core::nexus::line::{
 use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout, timeout_at};
 
-use super::{Config, Registration, encode, mailbox::Stop};
+use super::{Config, Registration, encode, mailbox::{Mailbox, Stop}};
 use crate::accounts::admit::{Caller, Shown};
 use crate::accounts::session::{Accounts, refused};
 use crate::bounds::{ANSWER_DEADLINE, LIVE_WRITE_DEADLINE};
@@ -105,6 +105,14 @@ async fn ending(stopped: &mut watch::Receiver<Option<Stop>>) -> Stop {
     }
 }
 
+async fn discarded_ending(output: &Mailbox, stopped: &mut watch::Receiver<Option<Stop>>) -> Option<Stop> {
+    if !output.is_discarded() {
+        return None;
+    }
+    // The keeper has retired the place. Its durable fence may still be writing.
+    Some(timeout(LIVE_WRITE_DEADLINE, ending(stopped)).await.unwrap_or(Stop::Silent))
+}
+
 fn stop_for(refusal: Refusal) -> Stop {
     match refusal {
         Refusal::NotSignedIn(NotSignedIn::SessionEnded) => Stop::Ended(End::SessionEnded),
@@ -154,11 +162,11 @@ async fn run(
             _ = sleep_until(check_by) => {}
             _ = heartbeat.tick() => {
                 if !line.registry.heartbeat(line.key) {
-                    return ending_if_known(stopped);
+                    return discarded_ending(&line.output, stopped).await.unwrap_or(Stop::Silent);
                 }
             }
             text = line.output.next() => {
-                if let Some(stop) = *stopped.borrow() {
+                if let Some(stop) = discarded_ending(&line.output, stopped).await {
                     return stop;
                 }
                 let now = Instant::now();
@@ -174,14 +182,17 @@ async fn run(
                     check_by = now + REVALIDATE;
                 }
                 let Ok(text) = text.try_into() else { return Stop::Silent };
+                let mut started = false;
                 tokio::select! {
                     biased;
-                    _ = ending(stopped) => {
-                        // If a write may be partially on the wire, do not flush it as
-                        // part of an ending. Close the transport immediately.
-                        return Stop::Silent;
+                    stop = ending(stopped) => {
+                        // A write already on the wire must not be flushed with End.
+                        return if started { Stop::Silent } else { stop };
                     }
-                    written = timeout_at(write_by, socket.send(Message::Text(text))) => {
+                    written = timeout_at(write_by, async {
+                        started = true;
+                        socket.send(Message::Text(text)).await
+                    }) => {
                         if !matches!(written, Ok(Ok(()))) {
                             return Stop::Silent;
                         }
@@ -200,7 +211,7 @@ async fn run(
                 }
                 check_by = now + REVALIDATE;
                 if !line.registry.count_input(line.key, now) {
-                    return ending_if_known(stopped);
+                    return discarded_ending(&line.output, stopped).await.unwrap_or(Stop::Silent);
                 }
                 let frame = match message {
                     Some(Ok(Message::Text(text))) => match ClientFrame::read(text.as_bytes()) {
@@ -231,5 +242,34 @@ async fn run(
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_discarded_line_waits_for_the_confirmed_end_with_a_deadline() {
+        let output = Mailbox::default();
+        let mut stop = output.subscribe();
+        assert!(discarded_ending(&output, &mut stop).await.is_none());
+        output.discard();
+
+        let pending = discarded_ending(&output, &mut stop);
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("discard is not a confirmed end"),
+            _ = std::future::ready(()) => {}
+        }
+        output.ended(Stop::Ended(End::SessionEnded));
+        assert!(matches!(pending.await, Some(Stop::Ended(End::SessionEnded))));
+
+        let unconfirmed = Mailbox::default();
+        let mut stop = unconfirmed.subscribe();
+        unconfirmed.discard();
+        assert!(matches!(discarded_ending(&unconfirmed, &mut stop).await, Some(Stop::Silent)));
     }
 }

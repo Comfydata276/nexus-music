@@ -141,6 +141,10 @@ impl Mailbox {
         self.stop.subscribe()
     }
 
+    pub(super) fn is_discarded(&self) -> bool {
+        self.queue().stopped
+    }
+
     pub(super) fn discard(&self) {
         *self.queue() = Queue { stopped: true, ..Queue::default() };
     }
