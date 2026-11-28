@@ -105,6 +105,10 @@ impl Item {
 pub struct Edit {
     changed_at: i64,
     item: Item,
+    // Compare a numbered recovery with the same device's original place in this
+    // second. This precondition belongs to the request identity, never to a stored row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_of: Option<NonZeroU64>,
 }
 
 impl Edit {
@@ -113,10 +117,41 @@ impl Edit {
             return Err(BadMessage::Form);
         }
         item.validate()?;
-        let edit = Self { changed_at, item };
-        edit.canonical()?;
+        let edit = Self {
+            changed_at,
+            item,
+            retry_of: None,
+        };
+        if edit.canonical()?.len() > MAX_ITEM_BYTES {
+            return Err(BadMessage::TooLarge);
+        }
         Ok(edit)
     }
+    fn version(&self, scope: Scope, number: NonZeroU64) -> Version {
+        Version {
+            edit: Self {
+                retry_of: None,
+                ..self.clone()
+            },
+            device: scope.device,
+            restore: scope.restore,
+            number,
+        }
+    }
+
+    /// A lost original may already have been overtaken by this device's own edit in
+    /// the same second. A new transport number must not turn that older intent into a win.
+    fn overtaken_retry(&self, scope: Scope, actual: &Version) -> bool {
+        self.retry_of.is_some_and(|original| {
+            actual.number > original || (actual.number == original && actual.edit.item == self.item)
+        }) && (self.changed_at, scope.device, scope.restore) == (actual.edit.changed_at, actual.device, actual.restore)
+    }
+
+    fn settled_by(&self, scope: Scope, issued: &Version, actual: &Version) -> Result<bool, BadMessage> {
+        let newer = winner(issued, actual)? == actual;
+        Ok(newer || self.overtaken_retry(scope, actual))
+    }
+
     pub fn changed_at(&self) -> i64 {
         self.changed_at
     }
@@ -128,18 +163,14 @@ impl Edit {
 impl Semantic for Edit {
     const OPERATION: Operation = Operation::Record;
     fn canonical(&self) -> Result<Vec<u8>, BadMessage> {
-        let bytes = serde_json::to_vec(self).map_err(|_| BadMessage::Form)?;
-        if bytes.len() > MAX_ITEM_BYTES {
-            Err(BadMessage::TooLarge)
-        } else {
-            Ok(bytes)
-        }
+        serde_json::to_vec(self).map_err(|_| BadMessage::Form)
     }
 }
 
 // A local adapter may persist each immutable edit as its own bounded row.
 impl wire::Message for Edit {
-    const MAX_BYTES: usize = MAX_ITEM_BYTES;
+    // The optional precondition adds at most ,"retry_of": plus 20 digits.
+    const MAX_BYTES: usize = MAX_ITEM_BYTES + 32;
 }
 
 impl Value for Edit {
@@ -149,9 +180,13 @@ impl Value for Edit {
         struct Input {
             changed_at: i64,
             item: Item,
+            retry_of: Option<NonZeroU64>,
         }
         let input: Input = wire::plain_json(raw.get())?;
-        Self::new(input.changed_at, input.item)
+        Ok(Self {
+            retry_of: input.retry_of,
+            ..Self::new(input.changed_at, input.item)?
+        })
     }
 }
 
@@ -159,21 +194,27 @@ impl Value for Edit {
 pub struct Version {
     pub edit: Edit,
     pub device: DeviceId,
+    pub restore: u64,
     pub number: NonZeroU64,
 }
 
 impl Version {
-    fn order(&self) -> (i64, DeviceId, NonZeroU64) {
-        (self.edit.changed_at, self.device, self.number)
+    fn order(&self) -> (i64, DeviceId, u64, NonZeroU64) {
+        (self.edit.changed_at, self.device, self.restore, self.number)
     }
 }
 
 impl Value for Version {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         let f = Fields::read(raw)?;
+        let edit: Edit = f.get("edit")?;
+        if edit.retry_of.is_some() {
+            return Err(BadMessage::Form);
+        }
         Ok(Self {
-            edit: f.get("edit")?,
+            edit,
             device: f.get("device")?,
+            restore: f.get("restore")?,
             number: NonZeroU64::new(f.get("number")?).ok_or(BadMessage::Form)?,
         })
     }
@@ -205,7 +246,9 @@ impl Value for WriteRequest {
         })
     }
     fn check(&self) -> Result<(), BadMessage> {
-        if self.head.restore != self.write.scope.restore {
+        if self.head.restore != self.write.scope.restore
+            || self.write.payload.retry_of.is_some_and(|n| n >= self.write.number)
+        {
             Err(BadMessage::Form)
         } else {
             Ok(())
@@ -248,6 +291,8 @@ impl Value for Outcome {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct WriteAnswer {
     pub identity: super::write::Identity,
+    /// Committed high-water of this authenticated device stream at decision time.
+    pub floor: u64,
     /// The account's record watermark when this outcome was first committed.
     pub revision: u64,
     pub outcome: Outcome,
@@ -258,6 +303,7 @@ impl Value for WriteAnswer {
         let f = Fields::read(raw)?;
         Ok(Self {
             identity: f.get("identity")?,
+            floor: f.get("floor")?,
             revision: f.get("revision")?,
             outcome: f.get("outcome")?,
         })
@@ -266,7 +312,8 @@ impl Value for WriteAnswer {
 impl account::ReplyResult for WriteAnswer {
     fn agrees(&self, receipt: &account::Receipt) -> bool {
         let s = self.identity.scope;
-        self.identity.operation == Operation::Record
+        self.floor >= self.identity.number.get()
+            && self.identity.operation == Operation::Record
             && s.backend == receipt.stamp.backend
             && s.account == receipt.stamp.account
             && s.restore == receipt.stamp.restore
@@ -314,6 +361,7 @@ pub fn change(
     count: usize,
     horizon: Horizon,
 ) -> Result<Change, BadMessage> {
+    request.check()?;
     let edit = &request.write.payload;
     let refused = |why| {
         Ok(Change {
@@ -327,13 +375,9 @@ pub fn change(
     if edit.changed_at > now.saturating_add(CLOCK_SLACK) {
         return refused(Refused::FutureEdit);
     }
-    let next = Version {
-        edit: edit.clone(),
-        device: request.write.scope.device,
-        number: request.write.number,
-    };
+    let next = edit.version(request.write.scope, request.write.number);
     if let Some(current) = current {
-        if winner(current, &next)? == current {
+        if edit.settled_by(request.write.scope, &next, current)? {
             return Ok(Change {
                 outcome: Outcome::Winner(current.clone()),
                 store_winner: false,

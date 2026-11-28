@@ -221,6 +221,16 @@ impl Stream {
         Ok(write)
     }
 
+    /// After retiring a matched reservation, burn numbers through the authenticated
+    /// server floor. A replayed or smaller floor can never rewind this device.
+    pub fn skip_past(&mut self, floor: u64) -> Result<(), IssueError> {
+        if floor > self.high && self.unresolved.is_some() {
+            return Err(IssueError::Occupied);
+        }
+        self.high = self.high.max(floor);
+        Ok(())
+    }
+
     /// Finish only the matching reservation in the same local transaction as the domain
     /// disposition. For an explicit clock refusal retain the edit, then reserve anew.
     pub fn retire(&mut self, identity: Identity) -> bool {
