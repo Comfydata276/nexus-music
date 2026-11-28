@@ -294,7 +294,7 @@ impl Controller {
         let cap = current.filter(|now| now.verified).map(|now| crate::nexus::sharing_supported(now.scope()));
         let phase = self.sharing.phase.get();
         let mode = profile::mode(entry.kept, crate::nexus::shared_state_test(), cap);
-        self.ui.global::<crate::ui::Settings>().set_nexus_shared(!matches!(mode, Mode::Released));
+        self.ui.global::<crate::ui::Settings>().set_nexus_shared(entry.kept || matches!(mode, Mode::Shared));
         match phase {
             Phase::Blocked => self.sync_says("This account's shared choices couldn't be opened on this PC."),
             Phase::Opening | Phase::Cutting => {}
