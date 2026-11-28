@@ -389,12 +389,15 @@ fn saved_window_preserves_repeated_start_queued_boundary_and_context() {
 }
 
 #[test]
-fn cached_pickup_uses_the_exact_playable_start_and_remaps_manual_entries() {
+fn cached_pickup_falls_forward_only_when_the_exact_start_cannot_play() {
     let queue = Queue::new(["dawn", "dawn", "birch", "cedar", "bay"].map(str::to_owned).to_vec(),
         "dawn".into(), 1, 25_000, 2, "Lantern Walk".into()).unwrap();
     let song = |id: &str| Song { id: id.into(), duration: 26, ..Song::default() };
     let (first, start, cedar, bay) = (song("dawn"), song("dawn"), song("cedar"), song("bay"));
-    assert!(pickup(&queue, &[Some(&first), None, None, Some(&cedar), Some(&bay)]).is_none());
+    let fallback = pickup(&queue, &[Some(&first), None, None, Some(&cedar), Some(&bay)]).unwrap();
+    assert_eq!((fallback.index, fallback.songs[fallback.index].id.as_str(), fallback.position, fallback.queued),
+        (1, "cedar", 0.0, 0));
+    assert!(pickup(&queue, &[Some(&first), None, None, None, None]).is_none());
     let resolved = [None, Some(&start), None, Some(&cedar), Some(&bay)];
     let picked = pickup(&queue, &resolved).unwrap();
     assert_eq!((picked.index, picked.position, picked.queued, picked.context), (0, 0.0, 1, "Lantern Walk"));
@@ -716,4 +719,13 @@ fn periodic_sound_receipt_does_not_echo_the_requesters_queue() {
         assert!(retained.len() < 400, "{} bytes per receipt", retained.len());
         assert_eq!(world.view(captured).authority.unwrap().queue.position_ms(), position_ms);
     }
+}
+
+
+#[test]
+fn released_queue_markers_keep_their_ownership_after_upgrade() {
+    assert_eq!(Ownership::from_released(START, None), Ownership::Own { claimed_at: START });
+    assert_eq!(Ownership::from_released(START, Some(crate::handover::HANDED)), Ownership::HandedOn { claimed_at: START });
+    assert_eq!(Ownership::from_released(START, Some("2026-11-28T20:12:00Z")),
+        Ownership::Following { revision: 0, claimed_at: START });
 }

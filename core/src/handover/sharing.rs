@@ -6,7 +6,7 @@ use super::{
     wire::{self, BadMessage, Value},
 };
 use crate::{
-    handover::{OFFER_FOR, resume_position, saved_eligible, saved_span},
+    handover::{HANDED, OFFER_FOR, resume_position, saved_eligible, saved_span},
     link::text,
     model::Song,
     nexus::{account::DeviceId, line::PlaceId},
@@ -140,6 +140,19 @@ pub enum Ownership {
     HandedOn { claimed_at: i64 },
 }
 
+impl Ownership {
+    /// Retain ownership of a nonempty queue saved by the released apps. The
+    /// caller supplies Empty for an empty player and scopes any pending claim
+    /// separately.
+    pub fn from_released(stamp: i64, taken: Option<&str>) -> Self {
+        match taken {
+            None => Self::Own { claimed_at: stamp },
+            Some(HANDED) => Self::HandedOn { claimed_at: stamp },
+            Some(_) => Self::Following { revision: 0, claimed_at: stamp },
+        }
+    }
+}
+
 pub struct SharingHere<'a> {
     pub device: DeviceId,
     pub ownership: Ownership,
@@ -220,8 +233,8 @@ pub struct Pickup<'a> {
 }
 
 /// The caller resolves each slot with its existing local playability checks.
-/// Omit unavailable entries without substituting for the exact start. No
-/// server clock or network is needed to use an already accepted offer.
+/// Start at the exact saved occurrence if playable, or at the first playable
+/// occurrence after it. No network is needed to use an accepted offer.
 pub fn pickup<'a>(queue: &'a Queue, resolved: &[Option<&'a Song>]) -> Option<Pickup<'a>> {
     if resolved.len() != queue.ids().len() {
         return None;
@@ -229,19 +242,23 @@ pub fn pickup<'a>(queue: &'a Queue, resolved: &[Option<&'a Song>]) -> Option<Pic
     let playable = |slot: usize| {
         resolved[slot].filter(|song| saved_eligible(song) && song.id == queue.ids()[slot])
     };
-    let start = playable(queue.index())?;
+    let (start_slot, start) = (queue.index()..resolved.len())
+        .find_map(|slot| playable(slot).map(|song| (slot, song)))?;
+    let manual_end = queue.index() + queue.queued();
     let mut songs = Vec::new();
     let mut index = 0;
     let mut queued = 0;
     for slot in 0..resolved.len() {
         if let Some(song) = playable(slot) {
-            index += usize::from(slot < queue.index());
-            queued += usize::from(slot > queue.index() && slot - queue.index() <= queue.queued());
+            index += usize::from(slot < start_slot);
+            queued += usize::from(slot > start_slot && slot <= manual_end);
             songs.push(song);
         }
     }
-    Some(Pickup {
-        songs, index, queued, context: queue.context(),
-        position: resume_position(queue.position_ms(), start.duration as f64),
-    })
+    let position = if start_slot == queue.index() {
+        resume_position(queue.position_ms(), start.duration as f64)
+    } else {
+        0.0
+    };
+    Some(Pickup { songs, index, queued, context: queue.context(), position })
 }

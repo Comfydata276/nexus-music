@@ -28,6 +28,10 @@ pub const MAX_SAVE_AGE: i64 = 30;
 pub const MAX_SAMPLE_AGE: u64 = 300;
 pub const MAX_SAMPLE_UNCERTAINTY: i64 = 30;
 pub const SOUND_FOR: i64 = 90;
+/// Seconds to wait for a burst of local queue choices to settle.
+pub const SAVE_SETTLE_SECONDS: u64 = 3;
+/// Seconds between fresh saves while the device is sounding.
+pub const SOUND_SAVE_EVERY: u64 = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Queue {
