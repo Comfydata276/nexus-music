@@ -3158,3 +3158,6 @@ fn feature_post_and_completion_use_the_existing_json_entry() {
     rig.client.call_json(&serde_json::to_vec(&cancel).unwrap());
     assert!(!rig.client.waits_for(value["do"][0]["ask"]["id"].as_u64().unwrap()));
 }
+
+#[path = "sharing_tests.rs"]
+mod sharing;

@@ -1029,7 +1029,7 @@ enum Purpose {
     Events { account: JournalAccount, batch: events::Batch },
     /// The Diagnostics report (14.4).
     Diagnostics,
-    App { request: u64, endpoint: app_calls::Endpoint, life: u64 },
+    App { request: u64, endpoint: app_calls::Endpoint, scope: AppScope, write: Option<super::write::Identity> },
 }
 
 impl Purpose {
@@ -1301,6 +1301,7 @@ impl Client {
         let Some(flight) = self.live.as_ref().and_then(|live| live.flight.iter().find(|flight| flight.id == ask)) else { return false };
         match &flight.what {
             Purpose::Tell { backend, origin, .. } => self.seen(origin) == Some(*backend),
+            Purpose::App { endpoint, scope, .. } if endpoint.sharing() => self.sharing_current(*scope),
             _ => true,
         }
     }

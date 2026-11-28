@@ -364,7 +364,7 @@ impl Client {
         let Some(live) = self.live.as_mut() else { return };
         live.flight.retain(|flight| match &flight.what {
             Purpose::Events { batch, .. } => batch.life() >= life,
-            Purpose::App { endpoint, life: asked, .. } if endpoint.life_bound() => *asked >= life,
+            Purpose::App { endpoint, scope, .. } if endpoint.life_bound() => scope.life >= life,
             _ => true,
         });
         live.sending.reset();

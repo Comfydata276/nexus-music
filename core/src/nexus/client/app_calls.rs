@@ -1,7 +1,7 @@
 //! App-session features use the same checked origin, ask fence and receipt handling as sign-in.
 
 use super::*;
-use crate::nexus::requests;
+use crate::nexus::{account::ReplyResult, line::{Kind, SharingPost}, queue, record, requests, write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AppScope {
@@ -50,6 +50,8 @@ pub enum AppResult {
     Invalid,
     Stopped,
     Unreachable,
+    /// The verified hello has not offered this feature.
+    NotAvailable,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +60,7 @@ pub(super) enum Endpoint {
     Grant,
     Delete,
     Requests,
+    Sharing(SharingPost),
 }
 
 impl Endpoint {
@@ -67,7 +70,11 @@ impl Endpoint {
             account::GRANT => Self::Grant,
             account::DELETE_LISTENING_DATA => Self::Delete,
             requests::REQUESTS => Self::Requests,
-            _ => return None,
+            _ => Self::Sharing(
+                Kind::ALL.into_iter().map(SharingPost::Read)
+                    .chain([SharingPost::RecordWrite, SharingPost::QueueSave])
+                    .find(|post| post.path() == path)?,
+            ),
         })
     }
 
@@ -77,6 +84,7 @@ impl Endpoint {
             Self::Grant => account::GRANT,
             Self::Delete => account::DELETE_LISTENING_DATA,
             Self::Requests => requests::REQUESTS,
+            Self::Sharing(post) => post.path(),
         }
     }
 
@@ -85,42 +93,105 @@ impl Endpoint {
             Self::Stats => (CALL_WITHIN_MS, events::STATS_REPLY_BYTES),
             Self::Grant | Self::Delete => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
             Self::Requests => (35_000, requests::LIST_REPLY_MAX_BYTES),
+            Self::Sharing(SharingPost::Read(_)) => (CALL_WITHIN_MS, account::LIST_REPLY_MAX_BYTES),
+            Self::Sharing(SharingPost::RecordWrite) => (CALL_WITHIN_MS, record::WriteAnswer::MAX_DONE_BYTES),
+            Self::Sharing(SharingPost::QueueSave) => (CALL_WITHIN_MS, queue::SaveAnswer::MAX_DONE_BYTES),
         }
     }
 
-    fn accepts(self, scope: AppScope, bytes: &[u8]) -> bool {
+    fn read(self, scope: AppScope, device: u64, bytes: &[u8]) -> Result<Option<write::Identity>, account::BadMessage> {
         let head = match self {
-            Self::Stats => account::read::<events::StatsRequest>(bytes).ok().map(|ask| ask.head),
-            Self::Grant => account::read::<account::GrantRequest>(bytes).ok().and_then(|ask| {
+            Self::Stats => account::read::<events::StatsRequest>(bytes)?.head,
+            Self::Grant => {
+                let ask = account::read::<account::GrantRequest>(bytes)?;
                 let account::GrantChange::DeleteListeningData { account, .. } = ask.change;
-                (account == scope.account).then_some(ask.head)
-            }),
-            Self::Delete => account::read::<account::DeleteListeningData>(bytes).ok()
-                .and_then(|ask| (ask.change.account == scope.account).then_some(ask.head)),
-            Self::Requests => requests::read_call(bytes).ok().map(|ask| ask.head),
+                if account != scope.account {
+                    return Err(account::BadMessage::Form);
+                }
+                ask.head
+            }
+            Self::Delete => {
+                let ask = account::read::<account::DeleteListeningData>(bytes)?;
+                if ask.change.account != scope.account {
+                    return Err(account::BadMessage::Form);
+                }
+                ask.head
+            }
+            Self::Requests => requests::read_call(bytes).map_err(account::BadMessage::from)?.head,
+            Self::Sharing(SharingPost::Read(Kind::Record)) => account::read::<record::ReadRequest>(bytes)?.head,
+            Self::Sharing(SharingPost::Read(Kind::Queue)) => account::read::<queue::ReadRequest>(bytes)?.head,
+            Self::Sharing(SharingPost::Read(Kind::Recent)) => account::read::<record::RecentRequest>(bytes)?.head,
+            Self::Sharing(SharingPost::RecordWrite) => {
+                let ask = account::read::<record::WriteRequest>(bytes)?;
+                return bind_write(scope, device, ask.head, &ask.write).map(Some);
+            }
+            Self::Sharing(SharingPost::QueueSave) => {
+                let ask = account::read::<queue::SaveRequest>(bytes)?;
+                return bind_write(scope, device, ask.head, &ask.write).map(Some);
+            }
         };
-        head.is_some_and(|head| head == scope.head())
+        if head != scope.head() {
+            return Err(account::BadMessage::Form);
+        }
+        Ok(None)
     }
 
-    fn answer(self, status: u16, body: &[u8]) -> Outcome<()> {
-        fn discard<T>(result: Outcome<T>) -> Outcome<()> {
-            match result {
-                Outcome::Done(_, seen) => Outcome::Done((), seen),
-                Outcome::Refused(why, seen) => Outcome::Refused(why, seen),
-                Outcome::Nothing => Outcome::Nothing,
+    fn answer(self, status: u16, body: &[u8], scope: AppScope) -> (Outcome<Option<write::Identity>>, bool) {
+        let scope = self.sharing().then_some(scope);
+        match self {
+            Self::Stats => app_answer(events::read_stats_reply(status, body), scope, |_| None),
+            Self::Grant => app_answer(account::read_reply::<account::GrantIssued>(status, body), scope, |_| None),
+            Self::Delete => app_answer(account::read_reply::<SignedOut>(status, body), scope, |_| None),
+            Self::Requests => app_answer(requests::read_reply(status, body).map_err(account::BadMessage::from), scope, |_| None),
+            Self::Sharing(SharingPost::Read(Kind::Record)) => app_answer(account::read_reply::<record::Page>(status, body), scope, |_| None),
+            Self::Sharing(SharingPost::Read(Kind::Queue)) => app_answer(account::read_reply::<queue::ReadAnswer>(status, body), scope, |_| None),
+            Self::Sharing(SharingPost::Read(Kind::Recent)) => app_answer(account::read_reply::<record::RecentPage>(status, body), scope, |_| None),
+            Self::Sharing(SharingPost::RecordWrite) => {
+                app_answer(account::read_reply::<record::WriteAnswer>(status, body), scope, |answer| Some(answer.identity))
+            }
+            Self::Sharing(SharingPost::QueueSave) => {
+                app_answer(account::read_reply::<queue::SaveAnswer>(status, body), scope, |answer| Some(answer.identity))
             }
         }
-        match self {
-            Self::Stats => discard(outcome(events::read_stats_reply(status, body))),
-            Self::Grant => discard(outcome(account::read_reply::<account::GrantIssued>(status, body))),
-            Self::Delete => discard(outcome(account::read_reply::<SignedOut>(status, body))),
-            Self::Requests => discard(outcome(requests::read_reply(status, body).map_err(account::BadMessage::from))),
-        }
+    }
+
+    pub(super) fn sharing(self) -> bool {
+        matches!(self, Self::Sharing(_))
     }
 
     pub(super) fn life_bound(self) -> bool {
-        matches!(self, Self::Grant | Self::Delete)
+        matches!(self, Self::Grant | Self::Delete | Self::Sharing(_))
     }
+}
+
+fn bind_write<P: write::Semantic>(scope: AppScope, device: u64, head: RequestHead, write: &write::Numbered<P>) -> Result<write::Identity, account::BadMessage> {
+    let expected = write::Scope {
+        backend: scope.backend, account: scope.account, restore: scope.restore,
+        device: DeviceId::new(device).ok_or(account::BadMessage::Form)?,
+    };
+    if head != scope.head() || write.scope != expected {
+        return Err(account::BadMessage::Form);
+    }
+    write.identity()
+}
+
+fn app_answer<T>(
+    reply: Result<Reply<T>, account::BadMessage>,
+    scope: Option<AppScope>,
+    identity: impl FnOnce(T) -> Option<write::Identity>,
+) -> (Outcome<Option<write::Identity>>, bool) {
+    let receipt = match &reply {
+        Ok(Reply::Done { receipt, .. }) => Some(receipt),
+        Ok(Reply::RefusedWithReceipt(refused)) => Some(refused.receipt()),
+        _ => None,
+    };
+    let scoped = scope.zip(receipt).is_none_or(|(scope, receipt)| scope.accepts_receipt(receipt));
+    let answer = match outcome(reply) {
+        Outcome::Done(result, seen) => Outcome::Done(identity(result), seen),
+        Outcome::Refused(why, seen) => Outcome::Refused(why, seen),
+        Outcome::Nothing => Outcome::Nothing,
+    };
+    (answer, scoped)
 }
 
 impl Client {
@@ -151,11 +222,13 @@ impl Client {
         if !now.scope.same_session(scope) || (endpoint.life_bound() && now.scope.life != scope.life) {
             return AppResult::Stopped;
         }
-        if !endpoint.accepts(scope, body.expose().as_bytes()) {
-            return AppResult::Invalid;
+        if endpoint.sharing() && !self.line_supported() {
+            return AppResult::NotAvailable;
         }
+        let Some(saved) = self.live.as_ref().and_then(|live| live.saved.as_ref()) else { return AppResult::Stopped };
+        let Ok(write) = endpoint.read(scope, saved.device, body.expose().as_bytes()) else { return AppResult::Invalid };
         let secret = self.session();
-        let what = Purpose::App { request, endpoint, life: scope.life };
+        let what = Purpose::App { request, endpoint, scope, write };
         if secret.is_some() && self.ask(what, endpoint.path(), secret.as_ref(), Some(Hidden(body.0)), out) {
             AppResult::Checked
         } else {
@@ -163,12 +236,34 @@ impl Client {
         }
     }
 
-    pub(super) fn answer_for_app(&mut self, endpoint: Endpoint, status: u16, body: &[u8], given: &Given, out: &mut Vec<Do>) -> AppResult {
-        let answer = endpoint.answer(status, body);
-        let invalid = matches!(answer, Outcome::Nothing);
+    pub(super) fn sharing_current(&self, scope: AppScope) -> bool {
+        self.line_supported() && self.app_session().is_some_and(|now| !now.offline && now.scope == scope)
+    }
+
+    pub(super) fn answer_for_app(&mut self, endpoint: Endpoint, scope: AppScope, write: Option<write::Identity>, status: u16, body: &[u8], given: &Given, out: &mut Vec<Do>) -> AppResult {
+        if endpoint.sharing() && !self.sharing_current(scope) {
+            return AppResult::Stopped;
+        }
+        let (answer, scoped) = endpoint.answer(status, body, scope);
+        if scoped && matches!(&answer, Outcome::Done(identity, _) if *identity != write) {
+            return AppResult::Invalid;
+        }
+        // An earlier stamp is stale even if it carries a refusal. Newer stamps can
+        // advance the account machine, but their body belongs to a different scope.
+        let seen = match &answer {
+            Outcome::Done(_, seen) | Outcome::Refused(_, Some(seen)) => Some(seen),
+            _ => None,
+        };
+        if !scoped && seen.is_some_and(|seen| seen.backend == scope.backend && seen.account == scope.account
+            && (seen.restore, seen.life) < (scope.restore, scope.life))
+        {
+            return AppResult::Stopped;
+        }
+        let account_off = endpoint.sharing() && matches!(answer, Outcome::Refused(Why::AccountOff, _));
         match self.common(answer, given, out) {
             None => AppResult::Stopped,
-            Some(_) if invalid => AppResult::Invalid,
+            Some(_) if !scoped || account_off => AppResult::Stopped,
+            Some(Outcome::Nothing) => AppResult::Invalid,
             Some(_) => AppResult::Checked,
         }
     }
