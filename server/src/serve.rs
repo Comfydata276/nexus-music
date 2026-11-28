@@ -161,6 +161,7 @@ pub struct Shell {
     requests: Option<Arc<crate::requests::Requests>>,
     live: Option<Arc<Live>>,
     request_answers: Semaphore,
+    queue_saves: crate::queue::SaveSlots,
     open: AtomicUsize,
     serving: AtomicUsize,
     refused: [AtomicU64; REFUSALS.len()],
@@ -196,6 +197,7 @@ impl Shell {
             assert!(accounts.admission.live_registry.set(config.registry.clone()).is_ok(), "one live registry per backend");
             routes.push(head::LIVE_ROUTE);
             routes.extend(crate::record::ROUTES);
+            routes.extend(crate::queue::ROUTES);
             Arc::new(Live { accounts: accounts.clone(), config })
         });
         let public_origin = public_origin.map(Arc::<str>::from);
@@ -203,6 +205,11 @@ impl Shell {
         let admit = accounts.admission.clone();
         let requests = crate::requests::Requests::new(accounts.clone(), public_origin.clone());
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
+        let router = if live.is_some() {
+            crate::queue::router(router, accounts.clone(), public_origin.clone(), data_budget)
+        } else {
+            router
+        };
         let router = crate::events::router(router, accounts, public_origin, data_budget, live.is_some());
         let router = requests.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
@@ -217,7 +224,7 @@ impl Shell {
 
     /// As [`Shell::with_routes`], with the proxy at an address or by a name ([`Proxy`]).
     pub fn with_proxy(proxy: impl Into<Proxy>, router: Router, routes: Vec<Route>) -> Arc<Self> {
-        Arc::new(Shell { proxy: proxy.into(), router, routes, admit: None, requests: None, live: None, request_answers: Semaphore::new(8), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
+        Arc::new(Shell { proxy: proxy.into(), router, routes, admit: None, requests: None, live: None, request_answers: Semaphore::new(8), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
     }
 
     #[cfg(test)]
@@ -511,8 +518,9 @@ async fn connection(
                 let released = Arc::new(Notify::new());
                 let service = {
                     let released = released.clone();
+                    let admit = shell.admit.clone();
                     hyper::service::service_fn(move |request| {
-                        let (live, hash, released) = (live.clone(), hash.clone(), released.clone());
+                        let (live, hash, released, admit) = (live.clone(), hash.clone(), released.clone(), admit.clone());
                         let opening = account::RequestHead { speaks: opening.speaks, restore: opening.restore };
                         async move {
                             let mut response = match hash {
@@ -522,6 +530,9 @@ async fn connection(
                                 )),
                             };
                             finish(&mut response);
+                            if matches!(shown, Shown::Caller(_)) || response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                                stamp_time(&mut response, admit.as_deref());
+                            }
                             Ok::<_, Infallible>(response)
                         }
                     })
@@ -535,14 +546,18 @@ async fn connection(
             let service = {
                 let shell = shell.clone();
                 let admin_path = head.target.starts_with(crate::admin::PAGE);
+                let sign_in = head.target == account::SIGN_IN;
                 hyper::service::service_fn(move |request| {
                     let shell = shell.clone();
                     async move {
-                        let mut response = answer(request, length, admitted, check, shell).await?;
+                        let mut response = answer(request, length, admitted, check, shell.clone()).await?;
                         if admin_path {
                             for (name, value) in crate::admin::PAGE_HEADERS {
                                 response.headers_mut().insert(name, HeaderValue::from_static(value));
                             }
+                        }
+                        if matches!(shown, Some(Shown::Caller(_))) || sign_in && response.status().is_success() {
+                            stamp_time(&mut response, shell.admit.as_deref());
                         }
                         Ok::<_, Infallible>(response)
                     }
@@ -627,6 +642,13 @@ fn finish(response: &mut Response<Body>) {
     headers.remove(SET_COOKIE);
 }
 
+/// Stamp just before handing the reply head to Hyper to write.
+fn stamp_time(response: &mut Response<Body>, admit: Option<&Admission>) {
+    if let Some(admit) = admit {
+        response.headers_mut().insert("x-nexus-time", HeaderValue::from(admit.sharing_now()));
+    }
+}
+
 pub(crate) fn refusal(status: StatusCode) -> Response<Body> {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = status;
@@ -669,9 +691,20 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
     // The session, before a byte of the body is read (one check for every route, the
     // backend's): a route that needs one is refused at once without it, or with one of the
     // other kind; one that has it is handed who is calling.
+    let queue_save = parts.uri.path() == crate::queue::SAVE_PATH;
+    let mut save_slot = None;
     if let Some((callers, shown)) = check {
         match crate::accounts::admit::before_body(callers, shown) {
             Ok(Some(caller)) => {
+                if queue_save {
+                    match shell.queue_saves.take(caller.session) {
+                        Ok(slot) => {
+                            parts.extensions.insert(slot.clone());
+                            save_slot = Some(slot);
+                        }
+                        Err(reason) => return Ok(session_response(crate::accounts::session::refused(reason))),
+                    }
+                }
                 parts.extensions.insert(caller);
             }
             Ok(None) => {}
@@ -689,6 +722,9 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
         }
         Ok(Ok(bytes)) => Bytes::from(bytes),
     };
+    if queue_save && let Some(admit) = &shell.admit {
+        parts.extensions.insert(crate::queue::ReceivedAt(admit.sharing_now()));
+    }
     // Requests may wait longer for an upstream search. Bound those answers
     // independently so a slow Lidarr cannot fill the listener's sign-in reserve.
     let requests = shell.requests.is_some() && matches!(parts.uri.path(),
@@ -722,6 +758,7 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
         Ok(Ok(Err(never))) => match never {},
     };
     finish(&mut response);
+    drop(save_slot);
     Ok(response)
 }
 

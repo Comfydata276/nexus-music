@@ -125,9 +125,11 @@ impl Registry {
 
     /// Check inside the writer turn that judges a queue's sound claim.
     pub fn is_current(&self, account: AccountId, device: DeviceId, place: PlaceId) -> bool {
-        self.state().accounts.get(&account)
-            .and_then(|lines| lines.places.get(&device))
-            .is_some_and(|entry| entry.key.place == place)
+        self.current_place(account, device) == Some(place)
+    }
+
+    pub(crate) fn current_place(&self, account: AccountId, device: DeviceId) -> Option<PlaceId> {
+        Some(self.state().accounts.get(&account)?.places.get(&device)?.key.place)
     }
 
     /// Call in the writer turn after a successful commit. The next opening reads
