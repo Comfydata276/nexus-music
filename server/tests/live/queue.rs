@@ -156,7 +156,7 @@ async fn five_authority_rows_three_devices_and_a_minute_late_capture() {
 #[tokio::test]
 async fn http_only_sound_expires_at_ninety_seconds_and_a_replay_does_not_refresh_it() {
     let (time, read_clock) = clock();
-    let rig = Rig::with_clock("queue-http-only", None, &[3], false, read_clock).await;
+    let rig = Rig::with_clock("queue-http-only", Some(2), &[3], false, read_clock).await;
     let mut original = Save::new(&rig, 0, 1, 0, 0).sounded(None);
     let accepted = original.run().await;
     say(&rig, &accepted, 0, 1);
@@ -278,7 +278,7 @@ async fn capture_age_and_saved_time_use_complete_body_ingress_even_with_a_wait_f
             now
         })
     };
-    let rig = Rig::with_clock("queue-ingress", None, &[2], false, read_clock).await;
+    let rig = Rig::with_clock("queue-ingress", Some(2), &[2], false, read_clock).await;
     let (entered, held) = tokio::sync::oneshot::channel();
     let (release, resume) = std::sync::mpsc::channel();
     let accounts = rig.accounts.clone();
@@ -431,6 +431,35 @@ fn response_time(head: &HttpHead) -> Option<u64> {
     let millis: u64 = value.parse().expect("unsigned decimal Unix milliseconds");
     assert_eq!(value, millis.to_string());
     Some(millis)
+}
+
+#[tokio::test]
+async fn queue_routes_and_hello_capability_follow_the_live_switch() {
+    for (name, cap) in [("queue-gate-off", None), ("queue-gate-on", Some(2))] {
+        let rig = Rig::with_clock(name, cap, &[2], false, Arc::new(|| NOW)).await;
+        let mut wire = Wire::connect(rig.at, None).await;
+        let head = wire.request("GET /nexus/api/hello HTTP/1.1\r\nHost: fixture.invalid\r\nX-Nexus-Scheme: https\r\n\r\n").await;
+        assert_eq!(head.status, 200);
+        let hello: Value = serde_json::from_slice(&wire.body(&head).await).unwrap();
+        assert_eq!(hello["has"].as_array().unwrap().iter().any(|has| has == line::HAS_LIVE), cap.is_some());
+
+        let save = Save::new(&rig, 0, 1, 0, 0);
+        if cap.is_some() {
+            say(&rig, &save.run().await, 0, 1);
+            assert_eq!(current(&rig, 1).await.revision, 1);
+            let (_line, ready) = rig.open(1).await;
+            assert_eq!(ready.revisions.queue, 1);
+        } else {
+            let bearer = Some(&rig.devices[0].bearer);
+            let (unknown, blank) = rig.post("/nexus/api/missing", bearer, b"{}").await;
+            for (path, bytes) in [(READ, read_body().bytes().to_vec()), (SAVE, save.bytes())] {
+                let (head, body) = rig.post(path, bearer, &bytes).await;
+                assert_eq!((head.status, body), (unknown.status, blank.clone()));
+            }
+            let mut wire = Wire::connect(rig.at, None).await;
+            assert_eq!(wire.request(&opening(&rig.devices[1].bearer)).await.status, 404);
+        }
+    }
 }
 
 #[tokio::test]

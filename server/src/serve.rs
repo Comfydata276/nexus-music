@@ -197,6 +197,7 @@ impl Shell {
             assert!(accounts.admission.live_registry.set(config.registry.clone()).is_ok(), "one live registry per backend");
             routes.push(head::LIVE_ROUTE);
             routes.extend(crate::record::ROUTES);
+            routes.extend(crate::queue::ROUTES);
             Arc::new(Live { accounts: accounts.clone(), config })
         });
         let public_origin = public_origin.map(Arc::<str>::from);
@@ -204,9 +205,11 @@ impl Shell {
         let admit = accounts.admission.clone();
         let requests = crate::requests::Requests::new(accounts.clone(), public_origin.clone());
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
-        // S18 queue calls are available whether or not the live listener is enabled.
-        routes.extend(crate::queue::ROUTES);
-        let router = crate::queue::router(router, accounts.clone(), public_origin.clone());
+        let router = if live.is_some() {
+            crate::queue::router(router, accounts.clone(), public_origin.clone())
+        } else {
+            router
+        };
         let router = crate::events::router(router, accounts, public_origin, data_budget, live.is_some());
         let router = requests.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
