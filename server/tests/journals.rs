@@ -1380,11 +1380,14 @@ mod listening {
         }).unwrap();
         keeper.close();
         // The store must index existing starts when it upgrades form 2.
-        fixture.db().execute_batch(
+        let db = fixture.db();
+        db.execute_batch(include_str!("fixtures/remove-form-5-test-tables.sql")).unwrap();
+        db.execute_batch(
             "ALTER TABLE meta DROP COLUMN lidarr_checked_seal;
              DROP INDEX listening_by_time;
              PRAGMA user_version = 2;",
         ).unwrap();
+        drop(db);
         let clock = fixture.start_with_clock();
         let (owner, owner_stamp) = fixture.sign_in(with_code(code), 1);
         let (member, member_stamp) = fixture.sign_in(with_code(member_code), 2);
