@@ -10,12 +10,13 @@ use nexus_core::nexus::account::{
     Name, NotAllowed, NotSignedIn, OneTimeCode, Password, Refusal, Reply, RequestHead, RequestId,
     Session, SessionId, SignIn, SignedIn,
 };
-use nexus_core::nexus::kept::{Fingerprint, FreshSession, SessionKind};
+use nexus_core::nexus::kept::{DataChange, Effects, Fingerprint, FreshSession, SessionKind, Update};
 use nexus_core::nexus::line::{
     self, ClientFrame, Delivery, End, Kind, Nonce, Payload, PeerKind, PlaceId, Ready, Revisions,
     ServerFrame, ToPeer,
 };
 use nexus_core::nexus::proto::{self, Hello, SPEAKS, Version};
+use nexus_core::nexus::queue;
 use nexus_music_server::accounts::{
     admit::Admission, check::PasswordWorkers, desk::Desk, music::MusicSide,
     session::{Accounts, Clock}, setup::{CodeKey, SetUpCode, dummy_salt_key, make_code},
@@ -24,7 +25,7 @@ use nexus_music_server::live::{Config, Registry};
 use nexus_music_server::music::MusicClient;
 use nexus_music_server::serve::{self, Shell};
 use nexus_music_server::settings::DATA_BUDGET_DEFAULT;
-use nexus_music_server::store::{data, keeper::{First, Keeper}};
+use nexus_music_server::store::{data, keeper::{First, Keeper}, sharing::{self, Sharing}};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -47,9 +48,10 @@ fn request_head() -> RequestHead {
     RequestHead { speaks: SPEAKS, restore: 0 }
 }
 
-fn revisions(keeper: &Keeper, _: AccountId) -> Result<Revisions, Refusal> {
+fn revisions(keeper: &Keeper, account: AccountId) -> Result<Revisions, Refusal> {
     let meta = keeper.data().meta().map_err(|_| Refusal::NotDealtWith)?;
-    Ok(Revisions { record: meta.changes, queue: 0, recent: 0 })
+    let (_, queue) = sharing::revisions(keeper, account)?;
+    Ok(Revisions { record: meta.changes, queue, recent: 0 })
 }
 
 struct Device {
@@ -580,6 +582,72 @@ async fn ready_reads_the_committed_watermark_and_notice_overflow_coalesces_to_on
     assert_eq!(ready.revisions.record, committed + 49);
     rig.registry().notice(account, Kind::Record, committed + 50);
     assert!(matches!(replacement.frame().await, Some(ServerFrame::Notice(got)) if got.revision == committed + 50));
+}
+
+#[tokio::test]
+async fn removing_a_queue_authority_commits_its_notice_and_preserves_the_write_floor() {
+    for name in ["force-out-authority", "drop-authority-device"] {
+        let rig = Rig::new(name, 2, &[2], false).await;
+        let owner = &rig.devices[0];
+        let account = owner.account;
+        let device = owner.device;
+        let hash = Fingerprint::of(owner.bearer.expose_bytes());
+        let saved = rig.accounts.desk.ask(move |keeper| {
+            let mut sharing = Sharing::open(keeper, &request_head(), &hash, NOW).unwrap();
+            let second = NOW / 1000;
+            let body = serde_json::to_vec(&serde_json::json!({
+                "head": request_head(),
+                "write": {"scope": sharing.scope(), "number": 1, "payload": {
+                    "queue": {"ids": ["fern"], "current": "fern", "index": 0,
+                        "position_ms": 0, "queued": 0, "context": "Fixture"},
+                    "observed_revision": 0, "claimed_at": second, "captured_at": second,
+                    "sounding": false, "place": null
+                }},
+                "sent_at": second,
+                "clock": {"min_offset": 0, "max_offset": 0, "age_seconds": 0}
+            })).unwrap();
+            let request: queue::SaveRequest = account::read(&body).unwrap();
+            let saved = sharing.save_queue(&request, NOW, |_| None).unwrap();
+            saved.notice.unwrap().revision
+        }).await.unwrap();
+        let (mut observer, ready) = rig.open(1).await;
+        assert_eq!(ready.revisions.queue, saved);
+
+        if name == "force-out-authority" {
+            rig.force_out(1, 0).await;
+        } else {
+            // A device absent from the account's new rows is physically removed.
+            rig.accounts.desk.ask(move |keeper| {
+                let loaded = keeper.load(account.get()).unwrap();
+                let mut rows = loaded.rows();
+                let mut apart = loaded.apart();
+                rows.devices.remove(&device).unwrap();
+                apart.devices.remove(&device).unwrap();
+                let effects = Effects {
+                    high_water: NOW,
+                    updates: vec![Update { apart_first: apart.clone(), data: rows,
+                        change: DataChange::Keep, music: None, apart_last: apart }],
+                };
+                keeper.persist(&effects, &[], NOW).unwrap();
+            }).await.unwrap();
+        }
+
+        let Some(ServerFrame::Notice(notice)) = observer.frame().await else { panic!("queue notice after removal") };
+        assert_eq!((notice.kind, notice.revision), (Kind::Queue, saved + 1));
+        let hash = Fingerprint::of(rig.devices[1].bearer.expose_bytes());
+        rig.accounts.desk.ask(move |keeper| {
+            let row: i64 = keeper.data().connection().query_row(
+                "SELECT count(*) FROM sharing_floors WHERE account = ?1 AND device = ?2",
+                [account.get() as i64, device.get() as i64], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(row, 1);
+            let view = Sharing::open(keeper, &request_head(), &hash, NOW).unwrap()
+                .queue(|_| None).unwrap().current;
+            assert!(view.authority.is_none());
+            assert_eq!(view.revision, saved + 1);
+        }).await.unwrap();
+        assert!(observer.frame_within(NO_FRAME).await.is_err());
+    }
 }
 
 #[tokio::test]

@@ -1,0 +1,23 @@
+nexus-music-server store kept apart 6
+backend 44c2bc75fafa10d14b8e8a0ec74d7fb5
+restore 0
+high-water 1800000120000
+mark 20 at 1800000120000
+key 5a10cd21519e064e8182fbe9cdccd6cfc3d084ead946ce335b139e7f3c6ce576
+seal 36b478089404ca43be3c078e86ae903220a0f1b2c2dfa81c83663ec1747dab02
+set-up 1
+data-made 1
+next-account 4
+next-device 5
+next-session 5
+lidarr 2 687474703a2f2f6c69646172722e6578616d706c652e746573743a38363836 090909090909090909090909090909090909090909090909eca71bd00724b618611e3219a4a1de65627b984747354ddf79f923e6af5bba8470efa5cb
+requests 3 0 1
+account 1 name 93459973fe1bba1143e21528c0d056b2aef53b8cb760d38a0cdded4ca5a57551 restore 0 life 0 status on passwords 1 reset 0 code 0:1:1800604800000 admin 1 music 0 managed 0 recovery - held 0 revision 1
+device 1 number 0 known 1 last 1 leaves 2 permit 1:-
+account 2 name e47d701843d24f7b418ad79f86fcdfab38a5f3f493a13c7dd838f46bc3beb107 restore 0 life 0 status on passwords 1 reset 0 code 0:1:1800604800000 admin 0 music 1 managed 0 recovery - held 0 revision 1
+device 2 number 0 known 1 last 2 leaves 0 permit 2:-
+device 3 number 0 known 1 last 3 leaves 1 permit 3:9/delete-history,0,1,0,1800000120000,1,f8261a56bbc8efc5675429c512d3b14de7f6a0866c1247fe4865d3968314a1cd
+account 3 name 4195a34452726ac059be973bbce80ca19f59800e920c9442a306cfae6c19fbf8 restore 0 life 0 status on passwords 1 reset 0 code 0:1:1800604800000 admin 0 music 1 managed 0 recovery - held 0 revision 1
+device 4 number 0 known 1 last 4 leaves 0 permit 4:-
+pending none
+sum eb956c95407b34eba82d33776d64050244fbd3b71d6845b9bd4dea2932abb02c

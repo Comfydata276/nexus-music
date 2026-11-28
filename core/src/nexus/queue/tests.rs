@@ -111,7 +111,7 @@ fn winning(answer: &SaveAnswer) -> DeviceId {
 }
 
 #[test]
-fn all_five_rows_store_mine_and_return_the_authoritative_offer() {
+fn all_five_rows_store_mine_and_report_authority() {
     struct Row {
         name: &'static str,
         incumbent_sounds: bool,
@@ -144,11 +144,39 @@ fn all_five_rows_store_mine_and_return_the_authoritative_offer() {
         let outcome = if row.winner == B {
             Outcome::Mine { claimed_at: winner.claimed_at, saved_at: winner.saved_at }
         } else {
-            Outcome::Other(winner.clone())
+            Outcome::Other { device: winner.device, claimed_at: winner.claimed_at, saved_at: winner.saved_at }
         };
         assert_eq!(answer.outcome, outcome, "{}", row.name);
         assert_eq!(answer.revision, if row.winner == A { 1 } else { 2 }, "{}", row.name);
     }
+}
+
+#[test]
+fn a_lost_save_requests_one_fresh_queue_read() {
+    let mut world = World::default();
+    world.open(A);
+    let sample = clock(0, 0, 0);
+    world.submit(&save_for(A, 1, 0, 1, 2, true), 2, sample);
+    let mut stream = Stream::new(scope(B));
+    let request = save_for(B, 1, 1, 3, 3, false);
+    stream.reserve(request.write.payload.clone()).unwrap();
+    let answer = world.submit(&request, 3, sample);
+    assert!(matches!(answer.outcome, Outcome::Other { device, .. } if device == scope(A).device));
+    assert!(serde_json::to_vec(&answer).unwrap().len() < 420);
+
+    // The winner refreshed before the queue read. Offer the current snapshot.
+    world.submit(&save_for(A, 2, 1, 1, 4, true), 4, sample);
+    assert_eq!(answer.finish_reservation(&mut stream), Some(AfterSave::ReadQueue));
+    let view = world.view(4);
+    assert!(view.revision > answer.revision);
+    let here = SharingHere { device: scope(B).device, ownership: Ownership::Empty,
+        sounding: false, queue: None, dismissed_through: 0 };
+    assert!(matches!(sharing_look(&view, &here, sample, START + 4), SharingLook::TakeUp(_)));
+    assert_eq!(answer.finish_reservation(&mut stream), None);
+
+    let mut old = serde_json::to_value(&answer).unwrap();
+    old["outcome"]["other"]["queue"] = serde_json::to_value(&view.authority.unwrap().queue).unwrap();
+    assert!(SaveAnswer::read(serde_json::value::to_raw_value(&old).unwrap().as_ref()).is_err());
 }
 
 #[test]
@@ -517,7 +545,7 @@ fn an_explicit_clock_refusal_keeps_its_answer_after_a_fresh_sample() {
     assert_eq!(request.write.identity().unwrap(), receipt.identity);
     assert_eq!(save(&request, scope(A), 3, Some(&receipt), turn()).unwrap(),
         SaveDecision::Previous(&receipt.outcome));
-    assert!(receipt.outcome.finish_reservation(&mut stream));
+    assert_eq!(receipt.outcome.finish_reservation(&mut stream), Some(AfterSave::Refused));
     let capture = claim.capture(queue("ash", 9), START + 2, false, None).unwrap().unwrap();
     let fresh = stream.reserve(capture).unwrap();
     assert_eq!(fresh.number.get(), 2);
@@ -583,15 +611,15 @@ fn a_matching_number_refusal_repairs_the_shared_stream_before_recapture() {
     };
     let mut wrong = answer.clone();
     wrong.identity.scope = scope(B);
-    assert!(!wrong.finish_reservation(&mut stream));
+    assert_eq!(wrong.finish_reservation(&mut stream), None);
     assert_eq!(stream.high(), 1);
 
-    assert!(answer.finish_reservation(&mut stream));
+    assert_eq!(answer.finish_reservation(&mut stream), Some(AfterSave::Refused));
     assert_eq!(stream.high(), 7);
     let fresh = claim.capture(queue("ash", 15), START + 2, false, None).unwrap().unwrap();
     let fresh = stream.reserve(fresh).unwrap();
     assert_eq!((fresh.number.get(), fresh.payload.queue().position_ms()), (8, 15));
-    assert!(!answer.finish_reservation(&mut stream));
+    assert_eq!(answer.finish_reservation(&mut stream), None);
 }
 
 #[test]

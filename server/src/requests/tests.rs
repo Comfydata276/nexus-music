@@ -938,6 +938,7 @@ fn a_request_works_after_upgrading_the_deployed_form() {
     keeper.close();
 
     let db = Connection::open(root.join("data/nexus.db")).unwrap();
+    db.execute_batch(include_str!("../../tests/fixtures/remove-form-5-test-tables.sql")).unwrap();
     db.execute_batch("ALTER TABLE meta DROP COLUMN lidarr_checked_seal;
         DROP INDEX listening_by_time;
         DROP TRIGGER requests_owners_placed_stays;

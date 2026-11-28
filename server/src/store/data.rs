@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use nexus_core::nexus::compare::DataView;
 use nexus_core::nexus::account::{AccountId, DeviceId, Email, SECRET_BYTES, SessionId};
 use nexus_core::nexus::music::MusicInstallation;
-use nexus_core::nexus::kept::{SessionKind, AccountState, DeviceRow, Fingerprint, Leave, LiveCode, MusicRecovery, Rows, Session, Status};
+use nexus_core::nexus::kept::{SessionKind, AccountState, Apart, DeviceRow, Fingerprint, Leave, LiveCode, MusicRecovery, Rows, Session, Status};
 use nexus_core::nexus::proto::BackendId;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
@@ -245,6 +245,7 @@ pub const MIGRATIONS: &[Migration] = &[
         form: 4,
         sql: "ALTER TABLE meta ADD COLUMN lidarr_checked_seal BLOB CHECK (length(lidarr_checked_seal) = 32);",
     },
+    Migration { form: 5, sql: FORM_5 },
 ];
 
 /// Form 2 (S13, for the audit's B-M1): the asked history keeps what it shows of each release
@@ -257,6 +258,72 @@ ALTER TABLE requests_owners ADD COLUMN placed INTEGER NOT NULL DEFAULT 0 CHECK (
 CREATE TRIGGER requests_owners_placed_stays BEFORE UPDATE OF placed ON requests_owners
 WHEN OLD.placed = 1 AND NEW.placed = 0 BEGIN
     SELECT RAISE(ABORT, 'a placement once recorded is never cleared');
+END;
+";
+
+/// Form 5 (S15): one numbered stream for record edits and queue saves. Numbers are
+/// unsigned eight-byte big-endian blobs. The restore number fences the old streams.
+/// Keeping their floors avoids deleting a month's receipts in the restore transaction.
+/// The backend id is implicit in the file's own meta row.
+const FORM_5: &str = "
+CREATE TABLE sharing_floors (
+    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    device INTEGER NOT NULL CHECK (device > 0),
+    restore INTEGER NOT NULL CHECK (restore >= 0),
+    floor BLOB NOT NULL CHECK (length(floor) = 8),
+    PRIMARY KEY (account, device, restore)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE sharing_receipts (
+    account INTEGER NOT NULL,
+    device INTEGER NOT NULL,
+    restore INTEGER NOT NULL,
+    number BLOB NOT NULL CHECK (length(number) = 8),
+    operation INTEGER NOT NULL CHECK (operation IN (0, 1)),
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    committed_at INTEGER NOT NULL CHECK (committed_at >= 0),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    outcome BLOB NOT NULL CHECK (length(outcome) BETWEEN 1 AND 262144),
+    PRIMARY KEY (account, device, restore, number),
+    FOREIGN KEY (account, device, restore) REFERENCES sharing_floors ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX sharing_receipts_by_age ON sharing_receipts (committed_at);
+CREATE TABLE record_state (
+    account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    purged_revision INTEGER NOT NULL DEFAULT 0 CHECK (purged_revision BETWEEN 0 AND revision),
+    purged_changed_at INTEGER NOT NULL DEFAULT 0 CHECK (purged_changed_at >= 0)
+) STRICT;
+CREATE TABLE record_items (
+    account INTEGER NOT NULL REFERENCES record_state (account) ON DELETE CASCADE,
+    key BLOB NOT NULL CHECK (length(key) BETWEEN 1 AND 1024),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    version BLOB NOT NULL CHECK (length(version) BETWEEN 1 AND 1152),
+    changed_at INTEGER NOT NULL CHECK (changed_at > 0),
+    tombstone_at INTEGER CHECK (tombstone_at >= 0),
+    PRIMARY KEY (account, key),
+    UNIQUE (account, revision)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX record_tombstones_by_age ON record_items (tombstone_at, account)
+    WHERE tombstone_at IS NOT NULL;
+CREATE INDEX record_tombstones_by_account ON record_items (account, tombstone_at, revision)
+    WHERE tombstone_at IS NOT NULL;
+CREATE TABLE device_queues (
+    device INTEGER PRIMARY KEY REFERENCES devices (id) ON DELETE CASCADE,
+    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    saved_restore INTEGER NOT NULL CHECK (saved_restore >= 0),
+    sounding_at INTEGER CHECK (sounding_at > 0),
+    saved BLOB NOT NULL CHECK (length(saved) BETWEEN 1 AND 262144)
+) STRICT;
+CREATE INDEX device_queues_by_account ON device_queues (account, saved_restore, sounding_at);
+CREATE TABLE queue_state (
+    account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    device INTEGER REFERENCES device_queues (device) ON DELETE SET NULL
+) STRICT;
+CREATE INDEX queue_state_by_device ON queue_state (device);
+CREATE TRIGGER queue_authority_removed AFTER UPDATE OF device ON queue_state
+WHEN OLD.device IS NOT NULL AND NEW.device IS NULL BEGIN
+    UPDATE queue_state SET revision = revision + 1 WHERE account = NEW.account;
 END;
 ";
 
@@ -515,20 +582,18 @@ impl Data {
             .optional()
     }
 
-    /// Does `changes` as one step: all of them, or (if any fails, or the program stops
-    /// part-way) none; and counts the step (12.3's mark). The points it passes: `data: before
-    /// commit`, `data: committed`. How far the data's changes have got, after it.
-    pub fn apply(&mut self, changes: &[Change<'_>], written_at: u64) -> rusqlite::Result<u64> {
-        let step = self.connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for change in changes {
-            change.apply(&step)?;
-        }
-        step.execute("UPDATE meta SET written_at = max(written_at, ?1), changes = changes + 1 WHERE one = 1", [number(written_at)?])?;
-        let changes: i64 = step.query_row("SELECT changes FROM meta WHERE one = 1", [], |row| row.get(0))?;
-        crash::point("data: before commit").map_err(io_error)?;
-        step.commit()?;
-        crash::point("data: committed").map_err(io_error)?;
-        unsigned(changes)
+    /// Applies account changes and returns the committed count and any queue notices.
+    pub(super) fn apply(&mut self, changes: &[Change<'_>], written_at: u64) -> rusqlite::Result<(u64, Vec<super::sharing::AccountNotice>)> {
+        let (notices, count) = self.apply_with(written_at, |tx| {
+            let mut notices = Vec::new();
+            for change in changes {
+                if let Some(notice) = change.apply(tx)? {
+                    notices.push(notice);
+                }
+            }
+            Ok((notices, true))
+        })?;
+        Ok((count.ok_or(rusqlite::Error::InvalidQuery)?, notices))
     }
 
     /// Does `step` as one step of its own (another slice's rows: events, Diagnostics). If it
@@ -754,7 +819,7 @@ pub enum Change<'a> {
     /// An account's rows as C3r decided them: its state, each device's number and session.
     /// A device the rows do not have is removed; one the data does not have is added, to be
     /// described by [`Change::Describe`].
-    Install { number: u64, rows: &'a Rows, at: u64 },
+    Install { number: u64, rows: &'a Rows, apart: &'a Apart, at: u64 },
     /// A device's name, kind and app's version, as it signed in.
     Describe { device: u64, name: &'a str, kind: &'a str, version: &'a str },
     /// When a device was last heard from: kept in the data alone (12.3's mark shows it).
@@ -787,7 +852,7 @@ impl std::fmt::Debug for Change<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Change::Account { number, .. } => f.debug_struct("Account").field("number", number).finish_non_exhaustive(),
-            Change::Install { number, rows, at } => {
+            Change::Install { number, rows, at, .. } => {
                 f.debug_struct("Install").field("number", number).field("devices", &rows.devices.keys().collect::<Vec<_>>()).field("at", at).finish_non_exhaustive()
             }
             Change::Describe { device, .. } => f.debug_struct("Describe").field("device", device).finish_non_exhaustive(),
@@ -861,7 +926,8 @@ fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountStat
 }
 
 impl Change<'_> {
-    fn apply(&self, step: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    fn apply(&self, step: &rusqlite::Transaction<'_>) -> rusqlite::Result<Option<super::sharing::AccountNotice>> {
+        let mut notice = None;
         match *self {
             Change::Account { number: account, shown, state } => {
                 step.execute(
@@ -870,7 +936,9 @@ impl Change<'_> {
                 )?;
                 set_state(step, account, state)?;
             }
-            Change::Install { number: account, rows, at } => {
+            Change::Install { number: account, rows, apart, at } => {
+                let id = AccountId::new(account).ok_or(rusqlite::Error::InvalidQuery)?;
+                notice = super::sharing::retire_devices(step, id, rows, apart)?.map(|written| (id, written));
                 if set_state(step, account, &rows.account)? != 1 {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
@@ -975,7 +1043,7 @@ impl Change<'_> {
                 )?;
             }
         }
-        Ok(())
+        Ok(notice)
     }
 }
 

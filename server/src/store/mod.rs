@@ -17,3 +17,4 @@ pub mod data;
 pub mod keeper;
 pub mod lock;
 pub mod private;
+pub mod sharing;

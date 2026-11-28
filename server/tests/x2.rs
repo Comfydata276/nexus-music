@@ -19,6 +19,9 @@ use nexus_music_server::store::keeper::{self, Failed, Keeper, Started};
 use nexus_core::nexus::compare;
 use nexus_music_server::store::{apart, copies, crash};
 
+#[path = "x2/sharing.rs"]
+mod sharing;
+
 /// A made-up time, in milliseconds.
 const T0: u64 = 1_800_000_000_000;
 const MINUTE: u64 = 60_000;
@@ -449,11 +452,12 @@ fn run(scenario: &str, root: &Root) -> Result<(), String> {
         }
         "take-as-is" => keeper::take_as_is(&root.state(), &root.data(), now).map(|_| ()).map_err(|why| why.0),
         "the nightly copy" => copies::nightly(&root.data(), now).map(|_| ()),
+        "a record edit" | "a queue save" => sharing::fault_write(&mut keeper(), &ids, scenario, now),
         "a change of form" => {
             let known: Vec<Migration> = data::MIGRATIONS.iter().copied().chain([NEXT_FORM]).collect();
             Data::open_with(&root.data(), now, &known).map(|_| ())
         }
-        "the form brought forward" => Keeper::open(&root.state(), &root.data(), now).map(|(keeper, _)| keeper.close()).map_err(|why| why.0),
+        "the form brought forward" | "the form 4 upgrade" => Keeper::open(&root.state(), &root.data(), now).map(|(keeper, _)| keeper.close()).map_err(|why| why.0),
         other => Err(format!("no scenario {other}")),
     }
 }
@@ -1348,13 +1352,15 @@ fn a_changes_debug_holds_no_code_name_or_email() {
     let root = Root::new("debug");
     world(&root);
     let mut keeper = opened(&root, T0 + MINUTE);
-    let rows = keeper.load(ALICE).unwrap().rows();
+    let account = keeper.load(ALICE).unwrap();
+    let rows = account.rows();
+    let apart = account.apart();
     let state = rows.account.clone();
     let code = [0xab; 32];
     let pass = password(0xcd);
     let changes = [
         Change::Account { number: ALICE, shown: "Alice Made-Up", state: &state },
-        Change::Install { number: ALICE, rows: &rows, at: T0 },
+        Change::Install { number: ALICE, rows: &rows, apart: &apart, at: T0 },
         Change::Describe { device: 7, name: "Alice's made-up phone", kind: "phone", version: "9.9" },
         Change::Code { account: ALICE, number: 0, code: &code, made_at: T0, until: T0 + 1 },
         Change::Password { account: ALICE, password: Some(&pass) },
