@@ -231,6 +231,7 @@ pub(super) struct LiveLine {
     sharing_waiting: bool,
     sharing_check_at: Option<u64>,
     sharing_hello_at: Option<(AppScope, u64)>,
+    sharing_hello_due: Option<u64>,
     attempt: bool,
     at_ms: u64,
     reopen_at: Option<u64>,
@@ -256,6 +257,7 @@ impl LiveLine {
         self.sharing_waiting = false;
         self.sharing_check_at = None;
         self.sharing_hello_at = None;
+        self.sharing_hello_due = None;
         self.shown = None;
     }
 
@@ -383,6 +385,7 @@ impl Client {
             self.line.reconcile_at = None;
             self.line.sharing_waiting = false;
             self.line.sharing_check_at = None;
+            self.line.sharing_hello_due = None;
             if let Some(policy) = &mut self.line.policy {
                 policy.scope = session.scope;
             }
@@ -409,11 +412,12 @@ impl Client {
     pub fn happened_with_line(&mut self, event: Happened, at_ms: u64, given: &Given) -> LineUpdate {
         let configured = self.line.policy.is_some();
         let was_usable = configured && self.line_online() && self.line_supported();
+        // An ordinary sharing POST's answer can ask for a scoped hello.
+        self.line.at_ms = self.line.at_ms.max(at_ms);
         let mut things = self.happened(event, given);
         if self.line.policy.is_none() {
             return self.finish_account_line_update(things, configured);
         }
-        self.line.at_ms = self.line.at_ms.max(at_ms);
         self.check_line_deadlines(given);
         if !was_usable && self.line_online() && self.line_supported() {
             self.line.attempt = true;
@@ -468,16 +472,18 @@ impl Client {
         }
         let Some(live) = self.live.as_ref() else { return };
         let Some(origin) = live.saved.as_ref().map(|saved| saved.nexus.clone()) else { return };
-        // The phone can receive simultaneous 404s from the sharing routes and
-        // the live upgrade. Windows keeps its existing reachability check.
-        let bounded = live.app.kind == DeviceKind::Phone;
+        // A sharing POST and the live upgrade can both report missing routes.
+        // Keep one scoped check per interval and remember a refusal received
+        // during the wait, even if nothing is queued to be shared.
         let at = self.line.at_ms;
-        if bounded && self.line.sharing_hello_at.is_some_and(|(checked, last)| {
-            checked == scope && at.saturating_sub(last) < line::RECONCILE_MS
-        }) {
+        if let Some((checked, last)) = self.line.sharing_hello_at
+            && checked == scope && at < last.saturating_add(line::RECONCILE_MS)
+        {
+            self.line.sharing_hello_due = Some(last.saturating_add(line::RECONCILE_MS));
             return;
         }
-        if self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out) && bounded {
+        self.line.sharing_hello_due = None;
+        if self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out) {
             self.line.sharing_hello_at = Some((scope, at));
             if self.line.sharing_check_at.is_some() {
                 self.line.sharing_check_at = Some(at.saturating_add(line::RECONCILE_MS));
@@ -819,6 +825,11 @@ impl Client {
         } else {
             self.line.suspend_reads();
         }
+        if !eligible || !online || !capable {
+            self.line.sharing_hello_due = None;
+        } else if self.line.sharing_hello_due.is_some_and(|due| at >= due) {
+            self.check_line_hello(scope, things);
+        }
         // Use the sharing clock while routes are absent only if a cut-over
         // client has something to send. The first check waits a full interval.
         if eligible && online && !capable && self.line.sharing_waiting {
@@ -893,7 +904,8 @@ impl Client {
             }
         });
         let frame_expiry = self.line.frames.iter().map(|frame| frame.expires).min();
-        [deadline, connection, self.line.reopen_at, self.line.reconcile_at, self.line.sharing_check_at, frame_expiry]
+        [deadline, connection, self.line.reopen_at, self.line.reconcile_at,
+            self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry]
             .into_iter().flatten().min()
     }
 }

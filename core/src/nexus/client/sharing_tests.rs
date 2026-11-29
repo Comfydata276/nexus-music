@@ -112,6 +112,42 @@ fn all_sharing_posts_send_the_original_typed_bytes_and_release_checked_replies()
 }
 
 #[test]
+fn missing_sharing_routes_check_hello_on_pc_with_steering_on_or_off() {
+    for steering in [false, true] {
+        let (mut rig, scope) = capable();
+        let given = rig.given();
+        rig.client.line_happened(LineEvent::Configure {
+            scope, steering, sharing: true,
+            eligible_until_ms: Some(u64::MAX), cursors: Default::default(),
+        }, 0, &given);
+        let absent = |rig: &mut Rig, ask, status, at| rig.client.happened_with_line(
+            Happened::Answered { ask, status, body: AnswerBody::new(Vec::new()) }, at, &given,
+        );
+        let read = SAMPLES[0].ask(&mut rig, scope, 11);
+        let write = SAMPLES[1].ask(&mut rig, scope, 12);
+        let first = absent(&mut rig, read, 404, 100);
+        let check = ask_to(&first.things, proto::HELLO);
+        assert!(check.authorization.is_none());
+        rig.reply(check.id, hello_from(scope.backend, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]));
+        let retry = absent(&mut rig, write, 405, 102);
+        assert_eq!(asks_to(&retry.things, proto::HELLO), 0);
+
+        let due = 100 + crate::nexus::line::RECONCILE_MS;
+        let early = rig.client.line_happened(LineEvent::Tick { scope }, due - 1, &given);
+        assert_eq!(asks_to(&early.things, proto::HELLO), 0);
+        let tick = rig.client.line_happened(LineEvent::Tick { scope }, due, &given);
+        let check = only_ask(&tick.things);
+        let (status, body) = hello_from(scope.backend, &[proto::HAS_ACCOUNTS]);
+        rig.client.happened_with_line(
+            Happened::Answered { ask: check.id, status, body: AnswerBody::new(body) }, due + 1, &given,
+        );
+        assert!(!rig.client.line_supported());
+        assert!(asks(&SAMPLES[0].post(&mut rig, scope, 13)).is_empty());
+        assert!(asks(&SAMPLES[1].post(&mut rig, scope, 14)).is_empty());
+    }
+}
+
+#[test]
 fn each_sharing_reply_is_bound_to_backend_account_restore_and_life() {
     for sample in SAMPLES {
         for (field, wrong) in [
