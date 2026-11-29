@@ -259,6 +259,7 @@ fn id(n: u64) -> EventId {
 
 fn start(n: u64, at: u64, pos: u32) -> Placed {
     Record::new(id(n), at, Kind::Start {
+        genres: Vec::new(),
         song_id: format!("test-{n}"),
         title: TITLE.into(),
         artist: "A private artist".into(),
@@ -452,6 +453,7 @@ fn overview_reads_two_devices_and_only_the_sessions_account() {
         heard_ms: Some(heard_ms), why: Stopped::Next,
     }).unwrap().place(n).unwrap();
     let playlist_start = Record::new(id(2), 200, Kind::Start {
+        genres: vec![" Art  Rock ".into(), "Post-Rock".into(), "Art Rock".into()],
         song_id: "test-1".into(), title: "Same song via a playlist".into(), artist: "A private artist".into(),
         album: "A private album".into(), from: PlayedFrom::Playlist { id: "playlist-1".into() },
         began: Began::PressedHere, sound: Sound::KeptCopy, position_ms: 0,
@@ -471,6 +473,10 @@ fn overview_reads_two_devices_and_only_the_sessions_account() {
     assert_eq!(stats.heard_ms, 66_000, "stops after the period count, but only with the original start's device");
     assert_eq!(stats.songs[0].name, "Same song via a playlist");
     assert_eq!(stats.playlists[0].key, "playlist-1");
+    assert_eq!(stats.genres.iter().map(|rank| (rank.name.as_str(), rank.starts)).collect::<Vec<_>>(),
+        [("Art Rock", 1), ("Post-Rock", 1)]);
+    assert!(overview(&fixture, &first, &stamp, 0, 200).0.genres.is_empty());
+    assert!(overview(&fixture, &other, &other_stamp, 0, 1_000).0.genres.is_empty());
     assert_eq!(stats.first_ms, Some(100));
     assert_eq!(overview(&fixture, &second, &second_stamp, 100, 300).0, stats);
     assert_eq!(overview(&fixture, &other, &other_stamp, 100, 300).0.starts, 1);
@@ -484,6 +490,7 @@ fn overview_reads_two_devices_and_only_the_sessions_account() {
     }"#).0, 400);
 
     let latest = fixture.stats(&first, &stamp, None);
+    assert_eq!(json::<String>(&latest, "$.done.result.recent[1].event.event.genres[0]"), "Art Rock");
     let Reply::Done { result, receipt } = events::read_stats_reply(200, &latest).unwrap() else {
         panic!("stats refused");
     };
@@ -1174,6 +1181,7 @@ mod listening {
 
     fn song(n: u64, when: u64, title: &str, artist: &str) -> Placed {
         Record::new(id(n), when, Kind::Start {
+            genres: Vec::new(),
             song_id: format!("library-id-{n}"),
             title: title.into(),
             artist: artist.into(),
@@ -1303,6 +1311,7 @@ mod listening {
         for first in (1..=8_000).step_by(200) {
             let rows: Vec<_> = (first..first + 200).map(|n| {
                 Record::new(id(n), at, Kind::Start {
+                    genres: Vec::new(),
                     song_id: n.to_string(), title: format!("{n:05}{long}"),
                     artist: long.clone(), album: long.clone(), from: PlayedFrom::Queue,
                     began: Began::PressedHere, sound: Sound::Streamed, position_ms: 0,

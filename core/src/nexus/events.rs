@@ -21,6 +21,8 @@ pub const WAITING_BYTES: u64 = 64 * 1024 * 1024;
 pub const TAKEN_BYTES: u64 = 16 * 1024 * 1024;
 pub const EVENT_BYTES: usize = 2 * 1024;
 pub const TEXT_CHARS: usize = 200;
+pub const GENRES_MAX: usize = 8;
+pub const GENRE_CHARS: usize = 64;
 pub const BATCH_BYTES: usize = 512 * 1024;
 pub const BATCH_EVENTS: usize = 500;
 pub const BATCH_REPLY_BYTES: usize = account::LIST_REPLY_MAX_BYTES;
@@ -366,6 +368,8 @@ pub enum Kind {
         title: String,
         artist: String,
         album: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        genres: Vec<String>,
         from: PlayedFrom,
         began: Began,
         sound: Sound,
@@ -461,6 +465,7 @@ impl wire::Value for Kind {
                     title: text(&fields, "title")?,
                     artist: text(&fields, "artist")?,
                     album: text(&fields, "album")?,
+                    genres: fields.0.get("genres").map(|raw| wire::plain_json(raw.get())).transpose()?.unwrap_or_default(),
                     from: wire::plain_json(from.get())?,
                     began: typed(&fields, "began")?,
                     sound: typed(&fields, "sound")?,
@@ -611,6 +616,31 @@ pub fn clean_text(text: &str) -> String {
     clean_display_up_to(text, TEXT_CHARS)
 }
 
+/// Keep the library's individual tags in order. The legacy single label
+/// supplies a genre if the server gives no usable tags in the newer list.
+pub fn recorded_genres<'a>(genres: impl IntoIterator<Item = &'a str>, legacy: &str) -> Vec<String> {
+    let genres = clean_genres(genres);
+    if genres.is_empty() {
+        clean_genres([legacy])
+    } else {
+        genres
+    }
+}
+
+fn clean_genres<'a>(genres: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut kept = Vec::new();
+    for genre in genres {
+        let genre = clean_display_up_to(genre, GENRE_CHARS);
+        if !genre.is_empty() && !kept.contains(&genre) {
+            kept.push(genre);
+            if kept.len() == GENRES_MAX {
+                break;
+            }
+        }
+    }
+    kept
+}
+
 impl Kind {
     fn clean_display(&mut self, clean: impl Fn(&str) -> String) {
         let clean_words = |words: &mut String| {
@@ -623,7 +653,8 @@ impl Kind {
             };
         };
         match self {
-            Self::Start { title, artist, album, from, .. } => {
+            Self::Start { title, artist, album, genres, from, .. } => {
+                *genres = clean_genres(genres.iter().map(String::as_str));
                 for text in [title, artist, album] {
                     *text = clean(text);
                 }
@@ -640,7 +671,7 @@ impl Kind {
 // Only quotes and backslashes are escaped in cleaned strings. Count them while
 // removing characters so the playback path serializes the record at most once.
 fn trim_start(kind: &mut Kind, mut over: usize) -> Result<(), Wrong> {
-    let Kind::Start { title, artist, album, from, .. } = kind else {
+    let Kind::Start { title, artist, album, genres, from, .. } = kind else {
         return Err(Wrong::Size);
     };
     let search = if let PlayedFrom::Search { words } = from {
@@ -651,9 +682,13 @@ fn trim_start(kind: &mut Kind, mut over: usize) -> Result<(), Wrong> {
     } else {
         None
     };
-    let mut texts = [Some((title, 0)), Some((artist, 0)), Some((album, 0)), search];
+    let mut texts: Vec<_> = [Some((title, 0)), Some((artist, 0)), Some((album, 0)), search]
+        .into_iter().flatten().chain(genres.iter_mut().map(|genre| {
+            let minimum = genre.chars().next().map_or(0, char::len_utf8);
+            (genre, minimum)
+        })).collect();
     while over > 0 {
-        let (text, _) = texts.iter_mut().flatten()
+        let (text, _) = texts.iter_mut()
             .filter(|(text, minimum)| text.len() > *minimum)
             .max_by_key(|(text, _)| text.len())
             .ok_or(Wrong::Size)?;
@@ -661,6 +696,7 @@ fn trim_start(kind: &mut Kind, mut over: usize) -> Result<(), Wrong> {
         let removed = ch.len_utf8() + usize::from(matches!(ch, '"' | '\\'));
         over = over.saturating_sub(removed);
     }
+    *genres = clean_genres(genres.iter().map(String::as_str));
     Ok(())
 }
 
@@ -716,6 +752,7 @@ impl Record {
                 title,
                 artist,
                 album,
+                genres,
                 from,
                 position_ms,
                 ..
@@ -731,6 +768,12 @@ impl Record {
                 };
                 nonempty(song_id)
                     && [title, artist, album].iter().all(|s| text_ok(s))
+                    && genres.len() <= GENRES_MAX
+                    && genres.iter().enumerate().all(|(i, genre)| {
+                        !genre.trim().is_empty() && genre.chars().count() <= GENRE_CHARS
+                            && !genre.chars().any(disallowed_display_char)
+                            && !genres[..i].contains(genre)
+                    })
                     && from_ok
                     && amount(*position_ms)
             }

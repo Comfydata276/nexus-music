@@ -41,6 +41,7 @@ fn event(n: u8, event: Kind) -> Placed {
 
 fn start(n: u8) -> Placed {
     event(n, Kind::Start {
+        genres: Vec::new(),
         song_id: "song-1".into(),
         title: "L'été 🐦".into(),
         artist: "Mira Bell".into(),
@@ -653,6 +654,7 @@ fn long_display_fields_are_trimmed_but_untrimmed_wire_events_are_refused() {
         (PlayedFrom::Search { words: "曲".repeat(TEXT_CHARS) }, None),
     ] {
         let kind = Kind::Start {
+            genres: Vec::new(),
             song_id: song.clone(),
             title: title.clone(),
             artist: artist.clone(),
@@ -857,4 +859,44 @@ fn self_deletion_pins_the_current_revision_scope_and_action_through_both_posts()
 
     let old_server = StatsPage { account_revision: None, ..page };
     assert!(matches!(HistoryDeletion::new(head(), &stamp, &old_server, action), Err(HistoryDeleteError::MissingRevision)));
+}
+
+#[test]
+fn start_genres_are_clean_bounded_and_optional() {
+    let song: crate::model::Song = serde_json::from_value(serde_json::json!({
+        "genre": "Legacy combined label",
+        "genres": [
+            {"name": "  Art\u{202e}  Rock  "}, {"name": "Art Rock"},
+            {"name": "Post-Rock"}, {"name": ""}, {"name": 3},
+        ],
+    })).unwrap();
+    let from_song = |song: &crate::model::Song| recorded_genres(song.genres.iter().map(|tag| tag.name.as_str()), &song.genre);
+    assert_eq!(from_song(&song), ["Art Rock", "Post-Rock"]);
+    for metadata in [serde_json::json!({"genre":"Folk"}), serde_json::json!({"genre":"Folk","genres":null})] {
+        assert_eq!(from_song(&serde_json::from_value(metadata).unwrap()), ["Folk"]);
+    }
+    assert!(from_song(&crate::model::Song::default()).is_empty());
+    assert_eq!(recorded_genres([], "Rock / Jazz"), ["Rock / Jazz"]);
+    let long_tags = (0..GENRES_MAX + 2).map(|num| format!("{num}{}", "🎶".repeat(90))).collect::<Vec<_>>();
+    let kinds = [Vec::new(), long_tags];
+    for (number, genres) in kinds.into_iter().enumerate() {
+        let kind = Kind::Start {
+            song_id: "🎶".repeat(TEXT_CHARS),
+            title: "🎶".repeat(TEXT_CHARS),
+            artist: "🎶".repeat(TEXT_CHARS),
+            album: "🎶".repeat(TEXT_CHARS),
+            genres,
+            from: PlayedFrom::Album { id: "🎶".repeat(TEXT_CHARS) },
+            began: Began::PressedHere,
+            sound: Sound::Streamed,
+            position_ms: 0,
+        };
+        let placed = Record::new(id(number as u8 + 1), 1, kind).unwrap().place(1).unwrap();
+        let line = placed.line().unwrap();
+        let parsed = Placed::read(&line).unwrap();
+        let Kind::Start { genres, .. } = parsed.record().kind() else { panic!("expected a Start"); };
+        assert_eq!(genres.len(), if number == 0 { 0 } else { GENRES_MAX });
+        assert!(genres.iter().all(|genre| genre.chars().count() <= GENRE_CHARS));
+        assert_eq!(String::from_utf8(line).unwrap().contains("\"genres\""), number != 0);
+    }
 }

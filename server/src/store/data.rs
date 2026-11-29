@@ -250,6 +250,10 @@ pub const MIGRATIONS: &[Migration] = &[
         form: 6,
         sql: FORM_6,
     },
+    // The event JSON now preserves Start.genres. Older writers silently drop
+    // that field when accepting a batch, so fence them before such rows exist.
+    // The JSON column already holds the payload and earlier rows need no rewrite.
+    Migration { form: 7, sql: "" },
 ];
 
 // Form 6 keeps managed ownership, sealed admin logins, and one half of the recovery key.

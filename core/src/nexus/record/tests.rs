@@ -748,6 +748,7 @@ fn recent_starts_fold_adjacent_repeats_only_and_bound_the_display() {
             events::EventId::from_bytes([t as u8; 16]),
             t,
             events::Kind::Start {
+                genres: Vec::new(),
                 song_id: song.into(),
                 title: "Fern".into(),
                 artist: "Mica".into(),

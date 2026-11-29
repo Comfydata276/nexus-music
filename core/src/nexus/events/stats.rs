@@ -25,6 +25,7 @@ const LAST_YEAR: usize = 9999;
 pub const TITLE: &str = "Your stats";
 pub const TOP_ARTISTS_TITLE: &str = "Top artists";
 pub const TOP_ALBUMS_TITLE: &str = "Top albums";
+pub const TOP_GENRES_TITLE: &str = "Top genres";
 pub const TOP_PLAYLISTS_TITLE: &str = "Top playlists";
 pub const TOP_SONGS_TITLE: &str = "Top songs";
 pub const UNNAMED_PLAYLIST: &str = "Playlist name unavailable";
@@ -39,7 +40,7 @@ pub const UNAVAILABLE: &str = "Your Nexus server couldn't provide your stats. Tr
 pub const REFRESH: &str = "Refresh";
 pub const DELETE_HISTORY: &str = "Delete history…";
 pub const DELETED: &str = "Your listening history was deleted.";
-pub const ABOUT: &str = "These are song starts your Nexus server recorded across your devices. Listening time uses the time heard when a device records the end of a song. Genre isn't recorded.";
+pub const ABOUT: &str = "These are song starts your Nexus server recorded across your devices. Listening time uses the time heard when a device records the end of a song.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Span {
@@ -199,6 +200,8 @@ pub struct Overview {
     pub artists: Vec<Rank>,
     pub albums: Vec<Rank>,
     pub playlists: Vec<Rank>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<Rank>,
 }
 
 impl Value for Overview {
@@ -223,6 +226,7 @@ impl Value for Overview {
             artists: list("artists", TOP_GROUPS)?,
             albums: list("albums", TOP_GROUPS)?,
             playlists: list("playlists", TOP_GROUPS)?,
+            genres: if fields.0.contains_key("genres") { list("genres", TOP_GROUPS)? } else { Vec::new() },
         };
         overview.check()?;
         Ok(overview)
@@ -235,8 +239,8 @@ impl Value for Overview {
             || self.unique_songs > self.starts
             || self.unique_artists > self.starts
             || self.songs.len() > TOP_SONGS
-            || [self.artists.len(), self.albums.len(), self.playlists.len()].into_iter().any(|len| len > TOP_GROUPS)
-            || [&self.songs, &self.artists, &self.albums, &self.playlists].into_iter().any(|ranks| {
+            || [&self.artists, &self.albums, &self.playlists, &self.genres].into_iter().any(|ranks| ranks.len() > TOP_GROUPS)
+            || [&self.songs, &self.artists, &self.albums, &self.playlists, &self.genres].into_iter().any(|ranks| {
                 ranks.iter().any(|row| row.starts == 0 || row.starts > self.starts)
                     || ranks.windows(2).any(|rows| rows[0].starts < rows[1].starts)
             })
@@ -280,13 +284,14 @@ pub struct Tally {
     artists: HashMap<String, u64>,
     albums: HashMap<(String, String), u64>,
     playlists: HashMap<String, u64>,
+    genres: HashMap<String, u64>,
 }
 
 impl Tally {
     /// Feed newest starts first so a song's newest recorded tags win. The
     /// caller joins at most one recorded stop to the start on its own device.
     pub fn observe(&mut self, record: &Record, heard_ms: Option<u32>) {
-        let Kind::Start { song_id, title, artist, album, from, .. } = record.kind() else { return };
+        let Kind::Start { song_id, title, artist, album, genres, from, .. } = record.kind() else { return };
         if self.starts == START_LIMIT {
             self.partial = true;
             return;
@@ -305,6 +310,13 @@ impl Tally {
         if !album.is_empty() {
             *self.albums.entry((album, artist)).or_default() += 1;
         }
+        for genre in genres {
+            if let Some(count) = self.genres.get_mut(genre) {
+                *count += 1;
+            } else {
+                self.genres.insert(genre.clone(), 1);
+            }
+        }
         if let PlayedFrom::Playlist { id } = from {
             *self.playlists.entry(id.clone()).or_default() += 1;
         }
@@ -321,14 +333,20 @@ impl Tally {
             artists: top(self.artists.into_iter().map(|(name, n)| rank(String::new(), name, String::new(), n)), TOP_GROUPS),
             albums: top(self.albums.into_iter().map(|((name, artist), n)| rank(String::new(), name, artist, n)), TOP_GROUPS),
             playlists: top(self.playlists.into_iter().map(|(key, n)| rank(key, String::new(), String::new(), n)), TOP_GROUPS),
+            genres: top(self.genres.into_iter().map(|(name, n)| rank(String::new(), name, String::new(), n)), TOP_GROUPS),
         }
     }
 }
 
 fn top(rows: impl Iterator<Item = Rank>, limit: usize) -> Vec<Rank> {
     let mut rows: Vec<_> = rows.collect();
-    rows.sort_unstable_by(|a, b| b.starts.cmp(&a.starts).then((&a.name, &a.detail, &a.key).cmp(&(&b.name, &b.detail, &b.key))));
-    rows.truncate(limit);
+    let rank_order = |a: &Rank, b: &Rank| b.starts.cmp(&a.starts)
+        .then((&a.name, &a.detail, &a.key).cmp(&(&b.name, &b.detail, &b.key)));
+    if rows.len() > limit {
+        rows.select_nth_unstable_by(limit, rank_order);
+        rows.truncate(limit);
+    }
+    rows.sort_unstable_by(rank_order);
     rows
 }
 
@@ -356,6 +374,7 @@ mod tests {
         let start = |id: u8, song_id: &str, album: &str, artist: &str, from| Record::new(
             EventId::from_bytes([id; 16]), u64::from(id),
             Kind::Start {
+                genres: Vec::new(),
                 song_id: song_id.into(), title: "Recorded song".into(), artist: artist.into(), album: album.into(),
                 from, began: Began::PressedHere, sound: Sound::Streamed, position_ms: 0,
             },

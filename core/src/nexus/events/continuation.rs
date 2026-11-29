@@ -120,6 +120,7 @@ mod tests {
 
     fn start(number: u8, song: &str) -> Placed {
         place(number, Kind::Start {
+            genres: Vec::new(),
             song_id: song.to_owned(), title: song.to_owned(), artist: String::new(), album: String::new(),
             from: PlayedFrom::Queue, began: Began::PressedHere, sound: Sound::Streamed, position_ms: 0,
         })

@@ -358,6 +358,7 @@ fn start(id: u16, song: &str, at_ms: u64) -> Placed {
     let mut bytes = [0; 16];
     bytes[..2].copy_from_slice(&id.to_be_bytes());
     events::Record::new(EventId::from_bytes(bytes), at_ms, events::Kind::Start {
+        genres: Vec::new(),
         song_id: song.into(), title: "A made-up title".into(), artist: "A made-up artist".into(),
         album: "A made-up album".into(), from: PlayedFrom::Album { id: "fixture".into() },
         began: Began::PressedHere, sound: Sound::Streamed, position_ms: 0,

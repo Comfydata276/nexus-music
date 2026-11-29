@@ -44,6 +44,10 @@ pub(in crate::pages) fn project(period: usize, overview: &Overview, library: Opt
             cover: known.map_or_else(String::new, |list| list.cover_art.clone()),
         }
     }).collect();
+    let genres = overview.genres.iter().map(|row| CardData {
+        kind: Kind::Genre, title: row.name.clone(), subtitle: stats::starts(row.starts),
+        id: String::new(), cover: String::new(),
+    }).collect();
     let songs = overview.songs.iter().map(|row| {
         let known = library.and_then(|library| library.songs.iter().find(|song| song.id == row.key));
         let mut song = known.cloned().unwrap_or_default();
@@ -68,7 +72,11 @@ pub(in crate::pages) fn project(period: usize, overview: &Overview, library: Opt
         show_album: true,
         show_cover: true,
         show_number: true,
-        shelves: [shelf(stats::TOP_ALBUMS_TITLE, albums), shelf(stats::TOP_PLAYLISTS_TITLE, lists)].into_iter().flatten().collect(),
+        shelves: [
+            shelf(stats::TOP_ALBUMS_TITLE, albums),
+            shelf(stats::TOP_PLAYLISTS_TITLE, lists),
+            shelf(stats::TOP_GENRES_TITLE, genres),
+        ].into_iter().flatten().collect(),
         context: stats::TOP_SONGS_TITLE.into(),
         ..blank
     }
@@ -100,5 +108,11 @@ mod tests {
         assert_eq!(page.song_notes[0], "1 start");
         assert_eq!(page.lead[0].cards[0].title, "Sample Artist");
         assert_eq!(page.shelves[0].cards[0].title, stats::UNNAMED_PLAYLIST);
+        assert!(page.shelves.iter().all(|shelf| shelf.title != stats::TOP_GENRES_TITLE));
+
+        let tagged = Overview { genres: vec![Rank { detail: String::new(), album: String::new(), ..rank("", "Chamber Pop") }], ..overview };
+        let page = project(0, &tagged, None, &[]);
+        let shelf = page.shelves.iter().find(|shelf| shelf.title == stats::TOP_GENRES_TITLE).unwrap();
+        assert_eq!((shelf.cards[0].title.as_str(), shelf.cards[0].subtitle.as_str()), ("Chamber Pop", "1 start"));
     }
 }

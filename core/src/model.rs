@@ -41,6 +41,9 @@ pub struct Song {
     pub sampling_rate: u32,
     pub bit_depth: u32,
     pub genre: String,
+    /// OpenSubsonic's per-song genre tags. Older servers send only `genre`.
+    #[serde(deserialize_with = "song_genres", skip_serializing_if = "Vec::is_empty")]
+    pub genres: Vec<SongGenre>,
     pub starred: Option<String>,
     /// When the song was added to the library.
     pub created: String,
@@ -56,6 +59,20 @@ pub struct Song {
     /// it's in "Next in queue", ahead of the rest of whatever list is playing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SongGenre {
+    pub name: String,
+}
+
+fn song_genres<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<SongGenre>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(value.as_array().into_iter().flatten()
+        .filter_map(|tag| tag.get("name").and_then(serde_json::Value::as_str))
+        .map(|name| SongGenre { name: name.to_string() })
+        .collect())
 }
 
 /// An artist named on a song.

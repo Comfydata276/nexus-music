@@ -662,6 +662,7 @@ impl Notice {
         Self(concat!(
             "What this server records\n\n",
             "Every song you start, when, from which device, and what you were playing it from. ",
+            "The song's genres, when your music library has them. ",
             "How long you listened, and whether you skipped, paused or moved within it. ",
             "The words you type into search, including searches that find nothing. ",
             "When you open the app, and when it goes wrong.\n\n",

@@ -2281,6 +2281,7 @@ fn placed(n: u64) -> Placed {
 fn big(n: u64) -> Placed {
     let text = "é".repeat(200);
     let kind = Kind::Start {
+        genres: Vec::new(),
         song_id: format!("song-{n}"),
         title: text.clone(),
         artist: text.clone(),

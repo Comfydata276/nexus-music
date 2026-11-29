@@ -2481,7 +2481,8 @@ fn form_5_music_login_survives_form_6_and_form_5_cannot_open_the_new_store() {
          VALUES (1, 1, 'listener', x'012345', 'http://music.example.test');",
     ).unwrap();
     drop(connection);
-    let data::Opened::Open(upgraded) = Data::open(&root.data(), T0 + MINUTE).unwrap() else { panic!("missing data"); };
+    let current = &data::MIGRATIONS[..6];
+    let data::Opened::Open(upgraded) = Data::open_with(&root.data(), T0 + MINUTE, current).unwrap() else { panic!("missing data"); };
     assert_eq!(upgraded.form().unwrap(), 6);
     let retained: (String, Vec<u8>, Option<String>, Option<Vec<u8>>) = upgraded.connection().query_row(
         "SELECT name, sealed, navidrome_id, navidrome_owner FROM music_logins WHERE account = 1",
@@ -2493,9 +2494,42 @@ fn form_5_music_login_survives_form_6_and_form_5_cannot_open_the_new_store() {
     let bytes = fs::read(&path).unwrap();
     assert!(Data::open_with(&root.data(), T0 + 2 * MINUTE, old).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    let data::Opened::Open(again) = Data::open(&root.data(), T0 + 3 * MINUTE).unwrap() else { panic!("missing data"); };
+    let data::Opened::Open(again) = Data::open_with(&root.data(), T0 + 3 * MINUTE, current).unwrap() else { panic!("missing data"); };
     again.close();
     assert_eq!(before_form_copies(&root), 1);
     let compact = |sql: &str| sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(compact(data::MIGRATIONS[5].sql), compact(include_str!("fixtures/form-6-navidrome.sql")));
+}
+
+
+#[test]
+fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
+    let root = Root::new("start-genre-form");
+    let backend = BackendId::from_bytes([12; 16]);
+    let prior = &data::MIGRATIONS[..6];
+    Data::create_with(&root.data(), &backend, T0, prior).unwrap().close();
+    let path = data::place(&root.data());
+    let row = |db: &rusqlite::Connection| db.query_row(
+        "SELECT line FROM listening_events WHERE row_id = 1", [], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let original = rusqlite::Connection::open(&path).unwrap();
+    original.execute_batch(include_str!("fixtures/form-6-listening.sql")).unwrap();
+    let line = row(&original);
+    drop(original);
+
+    let data::Opened::Open(upgraded) = Data::open(&root.data(), T0 + MINUTE).unwrap() else { panic!("missing data"); };
+    assert_eq!(upgraded.form().unwrap(), 7);
+    assert_eq!(row(upgraded.connection()), line);
+    let event = nexus_core::nexus::events::Placed::read(line.as_bytes()).unwrap();
+    assert!(matches!(event.record().kind(), nexus_core::nexus::events::Kind::Start { genres, .. } if genres.is_empty()));
+    upgraded.close();
+    assert_eq!(before_form_copies(&root), 1);
+    let bytes = fs::read(&path).unwrap();
+    let error = Data::open_with(&root.data(), T0 + 2 * MINUTE, prior).err().unwrap();
+    assert!(error.contains("in form 7") && error.contains("knows form 6"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let data::Opened::Open(again) = Data::open(&root.data(), T0 + 3 * MINUTE).unwrap() else { panic!("missing data"); };
+    assert_eq!(row(again.connection()), line);
+    again.close();
+    assert_eq!(before_form_copies(&root), 1);
 }

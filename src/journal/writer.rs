@@ -1047,6 +1047,7 @@ mod tests {
 
     fn start(id: u8) -> Observation {
         observation(id, Kind::Start {
+            genres: Vec::new(),
             song_id: format!("fictional-song-{id}"), title: "Paper Moons".into(),
             artist: "The Quiet Satellites".into(), album: "Gold Telescope".into(),
             from: PlayedFrom::Playlist { id: "fictional-list".into() },

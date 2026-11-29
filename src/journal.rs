@@ -493,6 +493,7 @@ pub(crate) fn started(
         title: events::clean_text(&song.title),
         artist: events::clean_text(song.artist_label()),
         album: events::clean_text(&song.album),
+        genres: events::recorded_genres(song.genres.iter().map(|tag| tag.name.as_str()), &song.genre),
         from,
         began,
         sound,
