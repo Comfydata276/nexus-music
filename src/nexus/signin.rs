@@ -1714,6 +1714,7 @@ mod tests {
     #[test]
     fn an_unwritable_notice_acknowledgement_does_not_lose_the_sign_in() {
         let (_one, dir, paths) = profile("notice-write");
+        config::keep_legacy(&paths, &config::Legacy::of(&config::Settings::default())).unwrap();
         std::fs::create_dir_all(notice_path(&paths)).unwrap();
         let mut signed_in = saved();
         signed_in.notice = None;

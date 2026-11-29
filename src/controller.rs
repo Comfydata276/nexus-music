@@ -2872,7 +2872,7 @@ impl Controller {
     /// Releases the music login and removes the signed-out account's queue and recents.
     pub fn sign_out(
         self: &Rc<Self>, message: &str,
-        owner: Option<(nexus_core::nexus::client::JournalAccount, bool)>,
+        owner: Option<(crate::app_nexus_calls::JournalAccount, bool)>,
     ) {
         if let Some((owner, carried)) = owner {
             remove_account_plays(&self.saver, &self.paths, owner, carried, None);
@@ -2893,7 +2893,7 @@ impl Controller {
 
     pub(crate) fn clear_listening_history(self: &Rc<Self>) {
         let Some(context) = crate::app_nexus_calls::current() else { return };
-        let owner = nexus_core::nexus::client::JournalAccount { backend_id: context.backend, account: context.account };
+        let owner = crate::app_nexus_calls::JournalAccount { backend_id: context.backend, account: context.account };
         let carried = self.legacy_folder();
         let cleared = chrono::Utc::now().timestamp();
         self.history_cleared_at.set(cleared);
@@ -5041,7 +5041,7 @@ fn play_files(paths: &config::Paths, folder: &str, carried: bool) -> (PathBuf, P
 /// Delete history keeps the queue and records a tombstone for the released
 /// server's legacy playlist. Sign-out removes the queue and its saved position too.
 fn remove_account_plays(
-    saver: &crate::saver::Saver, paths: &config::Paths, owner: nexus_core::nexus::client::JournalAccount,
+    saver: &crate::saver::Saver, paths: &config::Paths, owner: crate::app_nexus_calls::JournalAccount,
     carried: bool, history_cleared_at: Option<i64>,
 ) {
     let folder = config::person_folder(&owner.backend_id.to_hex(), owner.account.get());
@@ -5060,7 +5060,7 @@ fn remove_account_plays(
 #[cfg(test)]
 mod account_play_tests {
     use super::*;
-    use nexus_core::nexus::{account::AccountId, client::JournalAccount, proto::BackendId};
+    use crate::app_nexus_calls::{AccountId, BackendId, JournalAccount};
 
     #[test]
     fn sign_out_and_delete_history_touch_only_the_owning_accounts_play_files() {
