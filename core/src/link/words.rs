@@ -57,6 +57,7 @@ pub const IN_A_JAM: &str = "Leave the jam before moving to another device";
 /// is still finding its own.
 pub const NOT_HERE: &str = "Not here just now";
 pub const LOOKING_FOR_IT: &str = "Looking for it…";
+pub const WAITING_FOR_DEVICE: &str = "Waiting for the device…";
 
 /// Why a look came to nothing.
 pub fn stopped(stop: Stop, here: Here) -> String {

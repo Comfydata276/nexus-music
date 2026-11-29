@@ -137,6 +137,9 @@ struct Peer {
     pressed: VecDeque<Pressed>,
     notice: Option<Against>,
     state: Option<Heard>,
+    // A brief acknowledgement can confirm delivery but doesn't report
+    // volume or position. Keep those projections until the next Full.
+    confirming: Option<Against>,
 }
 
 #[derive(Debug)]
@@ -153,6 +156,7 @@ struct Sent {
     sent_ms: u64,
     until_ms: u64,
     purpose: Purpose,
+    projection: Option<(Command, Against)>,
 }
 
 #[derive(Debug)]
@@ -177,6 +181,7 @@ impl Purpose {
 struct Pressed {
     command: Command,
     original: Option<Against>,
+    pressed_ms: u64,
     nonce: Nonce,
     purpose: Purpose,
     until_ms: u64,
@@ -445,7 +450,28 @@ impl LiveDevice {
         view.stale = self.fresh_selected(now_ms, authorized).is_none_or(|heard|
             heard.view.as_ref().is_none_or(|fresh| fresh.peer != view.peer || fresh.against != view.against)
         );
+        if let Some(id) = self.selected_peer().filter(|id| *id == view.peer && authorized(*id, now_ms))
+            && let Some(peer) = self.peer(id)
+        {
+            let same_player = |against: Against| against.queue_number == view.against.queue_number
+                && against.at.generation == view.against.at.generation;
+            view.pending = peer.confirming.is_some_and(same_player);
+            if let Some(sent) = &peer.outgoing
+                && let Some((command, against)) = &sent.projection
+                && same_player(*against) && now_ms < sent.until_ms
+            {
+                view.project(command, sent.sent_ms);
+            }
+            for press in &peer.pressed {
+                if now_ms < press.until_ms && press.original.is_none_or(|against|
+                    against.queue_number == view.against.queue_number && against.at.generation == view.against.at.generation)
+                {
+                    view.project(&press.command, press.pressed_ms);
+                }
+            }
+        }
         if view.stale {
+            view.confirmed_playing = false;
             view.player.playing = false;
             view.can_set_volume = false;
         }
@@ -790,8 +816,10 @@ impl LiveDevice {
             Press::Previous => Some(Command::Previous),
             Press::Play(true) => Some(Command::Play),
             Press::Play(false) => Some(Command::Pause),
-            Press::Toggle if view.is_none_or(|view| view.stale) => self.fresh_selected(turn.now_ms, turn.authorized)
-                .map(|heard| if heard.state.playing { Command::Pause } else { Command::Play }),
+            Press::Toggle => self.view(turn.now_ms, turn.authorized).filter(|view| !view.stale)
+                .map(|view| view.player.playing)
+                .or_else(|| self.fresh_selected(turn.now_ms, turn.authorized).map(|heard| heard.state.playing))
+                .map(|playing| if playing { Command::Pause } else { Command::Play }),
             Press::Volume(to) => Some(Command::Volume { to: if to.is_finite() { to.clamp(0.0, 1.0) } else { 1.0 } }),
             _ => view.filter(|view| !view.stale).and_then(|view| press.command(&view.player)),
         };
@@ -806,7 +834,7 @@ impl LiveDevice {
             _ => None,
         };
         self.enqueue(target, Pressed {
-            command, original, nonce, purpose: Purpose::Command(name), until_ms: turn.now_ms.saturating_add(MOVE_MS),
+            command, original, pressed_ms: turn.now_ms, nonce, purpose: Purpose::Command(name), until_ms: turn.now_ms.saturating_add(MOVE_MS),
         }, turn)
     }
 
@@ -959,7 +987,7 @@ impl LiveDevice {
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         self.enqueue(target, Pressed {
-            command, original: None, nonce, purpose, until_ms: turn.now_ms.saturating_add(MOVE_MS),
+            command, original: None, pressed_ms: turn.now_ms, nonce, purpose, until_ms: turn.now_ms.saturating_add(MOVE_MS),
         }, turn)
     }
 
@@ -991,7 +1019,7 @@ impl LiveDevice {
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         self.enqueue(target, Pressed {
-            command: Command::Pause, original: None, nonce, purpose: Purpose::Pause(name),
+            command: Command::Pause, original: None, pressed_ms: turn.now_ms, nonce, purpose: Purpose::Pause(name),
             until_ms: turn.now_ms.saturating_add(MOVE_MS),
         }, turn)
     }
@@ -1023,8 +1051,12 @@ impl LiveDevice {
             peer.last_look = Some((turn.now_ms, want));
         }
         let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_), .. }) { MOVE_MS } else { WAIT_MS };
+        let projection = match ask {
+            LiveAsk::Do { command, against } if RemoteView::projects(&command) => Some((command, against)),
+            _ => None,
+        };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -1157,7 +1189,7 @@ impl LiveDevice {
             if let Some(state) = state.filter(|state| matches!((want, &state.full, &state.queue),
                 (Want::Brief, None, None) | (Want::Full, Some(_), None)))
             {
-                self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms);
+                self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, None);
                 self.send_waiting(id.peer, turn, &mut out);
             } else if let Some(peer) = self.peer_mut(id.peer) && peer.outgoing.is_none() {
                 Self::drop_waiting(peer, &mut out);
@@ -1174,10 +1206,22 @@ impl LiveDevice {
             None => return out,
         };
         if let Some(state) = state {
-            self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms);
+            let confirmed = sent.projection.filter(|(command, before)| {
+                // Rebase a following seek only over a specific acknowledged
+                // seek or volume change. An unrelated advance still fences it.
+                matches!(command, Command::Seek { .. } | Command::Volume { .. })
+                    && state.against.queue_number == before.queue_number
+                    && match answer {
+                        Some(LiveAnswer::Changed) => before.at.generation.checked_add(1) == Some(state.against.at.generation),
+                        Some(LiveAnswer::AlreadySo) => state.against.at.generation == before.at.generation,
+                        _ => false,
+                    }
+            });
+            self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, confirmed);
         } else if let Some(peer) = self.peer_mut(id.peer) {
             // A bare answer cannot be used as the basis of the next press.
             peer.state = None;
+            peer.confirming = None;
             peer.last_look = None;
         }
         if let Some(peer) = self.peer_mut(id.peer) {
@@ -1252,7 +1296,10 @@ impl LiveDevice {
         }
     }
 
-    fn hear_state(&mut self, id: LivePeer, state: LiveState, since_ms: u64, heard_ms: u64) {
+    fn hear_state(&mut self, id: LivePeer, state: LiveState, since_ms: u64, heard_ms: u64, confirmed: Option<(Command, Against)>) {
+        let last_view = self.selection.as_ref()
+            .filter(|_| self.selected_peer() == Some(id))
+            .and_then(|selection| selection.last_view.clone());
         let selecting = self.selected_peer() == Some(id);
         let Some(peer) = self.peer_mut(id) else { return };
         if peer.notice.is_some_and(|notice| state_order(state.against) < state_order(notice))
@@ -1261,24 +1308,43 @@ impl LiveDevice {
         {
             return;
         }
-        let view = state.full.clone().map(|full| RemoteView {
-            peer: id, against: state.against, can_set_volume: state.can_set_volume, stale: false,
-            player: View { full, playing: state.playing, heard_ms },
-        }).or_else(|| {
-            let mut view = peer.state.take()?.view?;
-            if state.against.queue_number != view.against.queue_number
-                || state.against.at.generation != view.against.at.generation || state.speaks != SPEAKS
-            {
-                return None;
-            }
-            view.against = state.against;
-            let position = view.player.position(heard_ms);
-            view.player.full.position = position;
-            view.player.playing = state.playing;
-            view.player.heard_ms = heard_ms;
-            view.can_set_volume = state.can_set_volume;
-            Some(view)
-        });
+        let view = if let Some(full) = state.full.clone() {
+            peer.confirming = None;
+            Some(RemoteView {
+                peer: id, against: state.against, can_set_volume: state.can_set_volume, stale: false,
+                confirmed_playing: state.playing, pending: false, player: View { full, playing: state.playing, heard_ms },
+            })
+        } else {
+            let base = peer.state.take().and_then(|heard| heard.view).or(last_view);
+            base.filter(|view| {
+                view.peer == id && state.speaks == SPEAKS && state.against.queue_number == view.against.queue_number
+                    && (state.against.at.generation == view.against.at.generation
+                        || confirmed.as_ref().is_some_and(|(_, before)| before.at.generation == view.against.at.generation))
+            }).map(|mut view| {
+                view.against = state.against;
+                view.player.full.position = view.player.position(heard_ms);
+                view.player.playing = state.playing;
+                view.player.heard_ms = heard_ms;
+                view.confirmed_playing = state.playing;
+                view.can_set_volume = state.can_set_volume;
+                if let Some((command, before)) = confirmed {
+                    // The exact acknowledgement preserves the track. Only a
+                    // later Full is authoritative about the slider values.
+                    for press in &mut peer.pressed {
+                        if matches!(press.command, Command::Seek { .. }) && press.original.is_some_and(|old|
+                            old.queue_number == before.queue_number && old.at.generation == before.at.generation)
+                        {
+                            press.original = Some(state.against);
+                        }
+                    }
+                    view.player.at_once(&command, heard_ms);
+                    peer.confirming = Some(state.against);
+                    peer.last_look = None;
+                    peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
+                }
+                view
+            })
+        };
         let new_view = selecting.then(|| view.clone()).flatten();
         let queue = state.against.queue_number;
         peer.state = Some(Heard { state, since_ms, view });
@@ -1314,7 +1380,7 @@ impl LiveDevice {
             return;
         };
         let source = state.against;
-        self.hear_state(id.peer, state, pressed_ms, turn.now_ms);
+        self.hear_state(id.peer, state, pressed_ms, turn.now_ms, None);
         out.push(LiveEffect::LoadPull { id, queue: handed.clone() });
         self.pull = Some(Pull { id, name, source, handed, player, pressed_ms });
     }
@@ -1659,7 +1725,7 @@ impl Peer {
         Self {
             name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
-            last_read: 0, last_look: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None,
+            last_read: 0, last_look: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
         }
     }
 }

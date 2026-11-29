@@ -1378,7 +1378,7 @@ export component ConnectPanel inherits Rectangle {
                 if Linked.steering != "": VerticalLayout {
                     spacing: 8px;
                     Text {
-                        text: "Steering " + Linked.steering;
+                        text: "Steering " + Linked.steering + (Linked.steering-status == "" ? "" : " · " + Linked.steering-status);
                         color: Linked.stale ? Theme.muted : Theme.accent-bright;
                         font-size: 14px;
                         font-weight: 600;
@@ -1557,7 +1557,7 @@ export component PlayerBar inherits Rectangle {
 
                 now-format := Text {
                     property <string> waiting: Player.reconnecting ? "Reconnecting…" : Player.stalled ? "Buffering…" : "";
-                    text: Linked.steering != "" ? "Steering " + Linked.steering : self.waiting != "" ? self.waiting : Player.format;
+                    text: Linked.steering != "" ? (Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status) : self.waiting != "" ? self.waiting : Player.format;
                     color: self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
                     font-size: 11px;
                     font-weight: 600;

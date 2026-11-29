@@ -55,6 +55,8 @@ struct Player {
     can_load: bool,
     can_pause: bool,
     radio: bool,
+    position: f64,
+    volume: f64,
     queued: Vec<String>,
     applies: Vec<(Command, Who)>,
 }
@@ -70,6 +72,8 @@ impl Player {
             can_load: true,
             can_pause: true,
             radio: false,
+            position: 12.0,
+            volume: 0.75,
             queued: vec!["bay".into(), "glen".into(), "bay".into()],
             applies: Vec::new(),
         }
@@ -93,9 +97,9 @@ impl LivePlayer for Player {
     }
     fn full(&self) -> Full {
         Full::fitted(
-            12.0, self.has_song.then(|| song("hill")),
+            self.position, self.has_song.then(|| song("hill")),
             self.queued.iter().map(|id| song(id)), self.queued.len(), "Evening",
-            false, 0, 0.75,
+            false, 0, self.volume,
         )
     }
     fn handed(&self) -> Handed {
@@ -131,6 +135,14 @@ impl LivePlayer for Player {
                 self.facts.playing = true;
                 self.facts.sounding_queue = None;
                 self.has_song = true;
+                Carried::Changed
+            }
+            Command::Seek { to } => {
+                self.position = to.min(229.0);
+                Carried::Changed
+            }
+            Command::Volume { to } => {
+                self.volume = *to;
                 Carried::Changed
             }
             _ => Carried::Changed,
@@ -860,6 +872,70 @@ fn choosing_a_peer_pauses_local_radio_or_stalled_music_without_claiming_the_queu
         let (_, look) = sent(take_send(&mut effects));
         assert_eq!(LiveAsk::read(&look.payload), Some((LiveAsk::Look(Want::Full), SPEAKS)));
     }
+}
+
+#[test]
+fn queued_volume_and_seek_presses_accumulate_then_await_full_state() {
+    for seek in [false, true] {
+        let (mut node, mut other) = pair();
+        let target = peer(node.line, &other.own);
+        assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+        node.hear(&mut other, Want::Full);
+        let delta = if seek { 5.0 } else { 0.05 };
+        let value = |view: &RemoteView| if seek { view.player.full.position } else { view.player.full.volume };
+        let first = value(&node.view(NOW).unwrap());
+        let mut sends = Vec::new();
+        for n in 1..=3 {
+            let view = node.view(NOW).unwrap();
+            let to = value(&view) + delta;
+            let press = if seek { Press::Seek(to) } else { Press::Volume(to) };
+            sends.extend(node.turn(NOW, |device, turn| device.press(Some(&view), press, nonce(n), turn)));
+            let shown = node.view(NOW).unwrap();
+            assert!(shown.pending && !shown.stale);
+            assert!((value(&shown) - (first + f64::from(n) * delta)).abs() < 0.0001);
+        }
+        // Only one request at a time. As acknowledged seeks change the
+        // generation, the next seek can inherit that exact acknowledged mark.
+        assert_eq!(sends.len(), 1);
+        let expected_receipts = if seek { 3 } else { 2 };
+        for n in 0..expected_receipts {
+            let effects = other.receive(&node.own, take_send(&mut sends), NOW + n);
+            let answer = take_send(&mut other.finish(work(&effects), NOW + n));
+            sends = node.receive(&other.own, answer, NOW + n);
+            let shown = node.view(NOW + n).unwrap();
+            assert!(shown.pending && !shown.stale);
+            assert!((value(&shown) - (first + 3.0 * delta)).abs() < 0.0001);
+        }
+        assert_eq!(other.player.applies.len(), expected_receipts as usize);
+        // Full can correct an optimistic value.
+        other.player.position = 30.0;
+        other.player.volume = 0.4;
+        node.hear_at(&mut other, Want::Full, NOW + expected_receipts);
+        let shown = node.view(NOW + expected_receipts).unwrap();
+        assert!(!shown.pending && !shown.stale);
+        assert_eq!(value(&shown), if seek { 30.0 } else { 0.4 });
+    }
+}
+
+#[test]
+fn toggles_use_the_projected_controls_and_routing_uses_confirmed_sound() {
+    let (mut node, mut other) = pair();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let view = node.view(NOW).unwrap();
+    let mut first = node.turn(NOW, |device, turn| device.press(Some(&view), Press::Toggle, nonce(1), turn));
+    let shown = node.view(NOW).unwrap();
+    assert!(shown.pending && shown.player.playing && !shown.confirmed_playing);
+    assert!(!node.routing(NOW).displayed_playing());
+    // Even a press quoting the prior displayed view resolves against the
+    // outstanding Play request, so this queues Pause.
+    assert!(node.turn(NOW, |device, turn| device.press(Some(&view), Press::Toggle, nonce(2), turn)).is_empty());
+    assert!(!node.view(NOW).unwrap().player.playing);
+    let effects = other.receive(&node.own, take_send(&mut first), NOW);
+    let answer = take_send(&mut other.finish(work(&effects), NOW));
+    let (_, ask) = sent(take_send(&mut node.receive(&other.own, answer, NOW)));
+    assert!(matches!(LiveAsk::read(&ask.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))));
 }
 
 #[test]

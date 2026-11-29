@@ -9,6 +9,10 @@ pub struct RemoteView {
     pub against: Against,
     pub can_set_volume: bool,
     pub stale: bool,
+    /// The other device was heard sounding on the current line.
+    pub confirmed_playing: bool,
+    /// The controls include a request that a later state can confirm or correct.
+    pub pending: bool,
     pub player: View,
 }
 
@@ -22,10 +26,14 @@ impl RemoteView {
         Some(LiveAsk::Do { command: press.command(&self.player)?, against: self.against })
     }
 
-    /// Project ordinary control changes while a reply is outstanding. Play
-    /// and Pause use confirmed state for the indicator and external toggles.
+    pub(in crate::link) fn projects(command: &Command) -> bool {
+        matches!(command, Command::Play | Command::Pause | Command::Seek { .. } | Command::Volume { .. })
+    }
+
+    /// Project control positions and play/pause without claiming audible playback.
     pub fn project(&mut self, command: &Command, now_ms: u64) {
-        if !self.stale && !matches!(command, Command::Play | Command::Pause) {
+        if Self::projects(command) {
+            self.pending = true;
             self.player.at_once(command, now_ms);
         }
     }

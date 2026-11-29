@@ -582,6 +582,8 @@ impl Controller {
             } else {
                 words::NOT_HERE.into()
             }
+        } else if view.as_ref().is_some_and(|view| view.pending) {
+            words::WAITING_FOR_DEVICE.into()
         } else {
             "".into()
         });
