@@ -413,6 +413,7 @@ export global Drag {
 export struct LinkedDevice {
     place: string,
     name: string,
+    detail: string,
     about: string,
     update: string,
     ready: bool,
@@ -542,6 +543,7 @@ export global Prompt {
 
 export global Toast {
     in property <bool> visible;
+    in property <bool> wrap-note;
     in property <string> text;
     // Something that can be done about what the toast says ("Undo"); empty for nothing.
     in property <string> action;

@@ -49,7 +49,6 @@ pub(crate) struct Link {
     pub(crate) caught: Cell<u64>,
     shown: RefCell<Option<RemoteView>>,
     steering: Cell<bool>,
-    note: RefCell<String>,
     devices: RefCell<Vec<DeviceRow>>,
     rows: RefCell<Vec<(String, LivePeer)>>,
     kinds: RefCell<HashMap<u64, DeviceKind>>,
@@ -69,7 +68,6 @@ impl Link {
             caught: Cell::new(0),
             shown: RefCell::default(),
             steering: Cell::new(false),
-            note: RefCell::default(),
             devices: RefCell::default(),
             rows: RefCell::default(),
             kinds: RefCell::default(),
@@ -233,8 +231,8 @@ impl Controller {
                 LiveEffect::PauseMarked(key) => self.link_turn(|device, turn| device.pause_marked(key, turn)),
                 LiveEffect::UndoMark(key) => self.undo_link_mark(key),
                 LiveEffect::Say(words) => {
-                    *self.link.note.borrow_mut() = words.clone();
-                    self.toast(words);
+                    self.ui.global::<ui::Linked>().set_note(words.as_str().into());
+                    self.toast_link(words);
                 }
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
             }
@@ -445,7 +443,7 @@ impl Controller {
 
     fn link_choose(self: &Rc<Self>, key: &str, pause: bool) {
         let peer = self.link.rows.borrow().iter().find(|(place, _)| key == place).map(|(_, peer)| *peer);
-        let Some(peer) = peer else { return };
+        let Some(peer) = peer else { return self.toast_link(words::STEERING_VIEW_CHANGED) };
         self.link_turn(|device, turn| {
             let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
             if pause {
@@ -471,7 +469,7 @@ impl Controller {
         let generation = account.map(|(scope, _)| scope.generation);
         if self.link.account.replace(generation) != generation {
             self.link.devices.borrow_mut().clear();
-            self.link.note.borrow_mut().clear();
+            self.ui.global::<ui::Linked>().set_note("".into());
             self.link_let_go();
         }
         let global = self.ui.global::<ui::Linked>();
@@ -538,23 +536,20 @@ impl Controller {
         };
         let roster = self.link.devices.borrow();
         let kinds = self.link.kinds.borrow();
-        let name = |id, name: &str| {
+        let detail = |id, name: &str| {
             let duplicates = roster.iter().filter(|row| row.name == name).count() > 1
                 || rows.iter().filter(|row| row.name == name).count() > 1;
             let kind = kinds.get(&id).copied().or_else(|| roster.iter().find(|row| row.id == id).map(|row| row.kind));
-            if duplicates {
-                let kind = if kind == Some(DeviceKind::Phone) { "Phone" } else { "PC" };
-                format!("{name} ({kind} {id})")
-            } else {
-                name.to_owned()
-            }
+            if duplicates { words::device_detail(kind.unwrap_or(DeviceKind::Pc), id) } else { String::new() }
         };
-        // The core can retain the last view through its grace period.
+        // The core retains the last view through its grace period.
         // On the PC the player and queue immediately show the local controls.
         let steering = selected.is_some_and(|peer| authorized(peer, now_ms));
         let device_name = selection.as_ref().filter(|_| steering).map(|selection| {
-            selected.or_else(|| view.as_ref().map(|view| view.peer))
-                .map_or_else(|| selection.clone(), |peer| name(peer.device.get(), selection))
+            let duplicate = selected.and_then(|peer| rows.iter().find(|row| row.peer == peer))
+                .filter(|row| row.name == *selection).map(|row| detail(row.peer.device.get(), selection))
+                .unwrap_or_default();
+            if duplicate.is_empty() { selection.clone() } else { format!("{selection} ({duplicate})") }
         });
         let mut list = Vec::with_capacity(rows.len() + roster.len());
         let mut keys = Vec::with_capacity(rows.len());
@@ -562,14 +557,16 @@ impl Controller {
             let key = row.peer.place.to_hex();
             keys.push((key.clone(), row.peer));
             list.push(ui::LinkedDevice {
-                place: key.into(), name: name(row.peer.device.get(), &row.name).into(),
+                place: key.into(), name: row.name.as_str().into(),
+                detail: detail(row.peer.device.get(), &row.name).into(),
                 about: row.about.as_str().into(), ready: row.ready, playing: row.playing,
                 update: row.update.as_str().into(), selected: steering && selected == Some(row.peer),
             });
         }
         list.extend(roster.iter().filter(|row| !row.this_one && !rows.iter().any(|live| live.peer.device.get() == row.id))
             .map(|row| ui::LinkedDevice {
-                name: name(row.id, &row.name).into(), about: words::NOT_HERE.into(), ..Default::default()
+                name: row.name.as_str().into(), detail: detail(row.id, &row.name).into(),
+                about: words::NOT_HERE.into(), ..Default::default()
             }));
         drop(roster);
         drop(kinds);
@@ -593,7 +590,6 @@ impl Controller {
             "".into()
         });
         global.set_can_set_volume(!steering || view.as_ref().is_some_and(|view| view.can_set_volume));
-        global.set_note(self.link.note.borrow().as_str().into());
         if steering {
             self.show_link_player(view, now_ms, before);
         } else if before {

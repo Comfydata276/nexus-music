@@ -609,6 +609,10 @@ export component MainWindow inherits Window {
         }
 
         ToastOverlay {
+            property <length> open-space: Toast.wrap-note && Linked.on && Linked.open
+                ? root.width - clamp(root.width * 0.26, 280px, 360px) - Theme.gap : root.width;
+            available-width: min(560px, self.open-space - 32px);
+            x: (self.open-space - self.width) / 2;
             y: root.height - self.height - (App.signed-in ? 100px : 32px);
         }
 

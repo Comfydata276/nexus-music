@@ -126,6 +126,7 @@ struct Session {
 #[derive(Debug)]
 struct Peer {
     device: DeviceId,
+    device_name: String,
     name: String,
     incoming: AskWindow,
     incoming_reads: AskWindow,
@@ -351,7 +352,13 @@ impl LiveDevice {
         let mut previous = std::mem::take(&mut session.peers);
         for place in places.as_slice().iter().filter(|place| place.place != session.own) {
             let mut peer = previous.remove(&place.place).unwrap_or_else(|| Peer::new(place));
-            peer.name = place.name.as_str().into();
+            peer.device_name = place.name.as_str().into();
+            peer.name = if places.as_slice().iter().any(|other| other.device != place.device && other.name == place.name) {
+                let detail = words::device_detail(place.kind, place.device.get());
+                format!("{} ({detail})", peer.device_name)
+            } else {
+                peer.device_name.clone()
+            };
             session.peers.insert(place.place, peer);
         }
         let mut out = Vec::new();
@@ -511,7 +518,7 @@ impl LiveDevice {
                 .map_or_else(String::new, |heard| words::update_to_control(&peer.name, heard.state.speaks, self.here, false));
             LiveRow {
                 peer: id,
-                name: peer.name.clone(),
+                name: peer.device_name.clone(),
                 about: if live {
                     fresh.map_or_else(|| words::LOOKING_FOR_IT.into(), |heard|
                         words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000))
@@ -1738,7 +1745,7 @@ impl Heard {
 impl Peer {
     fn new(place: &line::Place) -> Self {
         Self {
-            name: place.name.as_str().into(), device: place.device,
+            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
         }

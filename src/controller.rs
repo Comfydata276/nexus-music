@@ -715,7 +715,7 @@ impl Controller {
         };
         if let Some(note) = note {
             slint::Timer::single_shot(Duration::from_millis(1500), move || {
-                with(|ctl| ctl.show_toast(note.into(), "", Duration::from_secs(10)));
+                with(|ctl| ctl.show_toast(note.into(), "", Duration::from_secs(10), false));
             });
         }
     }
@@ -726,7 +726,7 @@ impl Controller {
         let note = config::no_links_note(&mut self.settings.borrow_mut().said_no_links);
         if let Some(note) = note {
             self.save_settings_in_passing();
-            self.show_toast(note.into(), "", Duration::from_secs(10));
+            self.show_toast(note.into(), "", Duration::from_secs(10), false);
         }
     }
 
@@ -761,17 +761,22 @@ impl Controller {
     }
 
     pub fn toast(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "", Duration::from_millis(3200));
+        self.show_toast(text.into(), "", Duration::from_millis(3200), false);
+    }
+
+    pub(crate) fn toast_link(&self, text: impl Into<SharedString>) {
+        self.show_toast(text.into(), "", Duration::from_millis(5200), true);
     }
 
     /// A toast with "Undo" on it, shown for longer so there's time to press it.
     pub fn toast_with_undo(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "Undo", Duration::from_secs(8));
+        self.show_toast(text.into(), "Undo", Duration::from_secs(8), false);
     }
 
-    fn show_toast(&self, text: SharedString, action: &str, shown_for: Duration) {
+    fn show_toast(&self, text: SharedString, action: &str, shown_for: Duration, wrap: bool) {
         diagnostics::observe(diagnostics::Line::Note(diagnostics::Note::AppMessage));
         let toast = self.ui.global::<ui::Toast>();
+        toast.set_wrap_note(wrap);
         toast.set_text(text);
         toast.set_action(action.into());
         toast.set_visible(true);

@@ -413,7 +413,10 @@ fn same_name_at_different_places_keeps_distinct_windows_and_view() {
     assert_eq!((&rows[0].name, &rows[1].name), (&"Pocket".to_string(), &"Pocket".to_string()));
     assert_eq!((rows[0].playing, rows[1].playing), (true, false));
     let row_pause = take_send(&mut node.turn(NOW, |device, turn| device.pause_row(peer(LINE, &left), nonce(9), turn)));
-    assert_eq!(sent(row_pause).1.to, left.place);
+    let paused = a.receive(&node.own, row_pause, NOW);
+    let reply = take_send(&mut a.finish(work(&paused), NOW));
+    assert!(matches!(&node.receive(&a.own, reply, NOW)[..],
+        [LiveEffect::Answered { .. }, LiveEffect::Say(note)] if note == "Paused Pocket (Phone 2)."));
     assert!(node.turn(NOW, |device, turn| device.steer(peer(LINE, &right), turn)));
     let view = node.view(NOW).unwrap().clone();
     assert!(!view.player.playing);

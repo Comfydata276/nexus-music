@@ -1075,12 +1075,13 @@ export component QueuePanel inherits Rectangle {
         }
 
         if App.queue-tab == 0 && Linked.steering != "": Text {
-            height: 26px;
+            height: Linked.steering-status == "" ? 26px : max(26px, self.preferred-height + 4px);
             text: "Steering " + Linked.steering + (Linked.steering-status != "" ? " · " + Linked.steering-status : "");
             color: Linked.stale ? Theme.faint : Theme.accent-bright;
             font-size: 13px;
             font-weight: 600;
             vertical-alignment: center;
+            wrap: word-wrap;
             overflow: elide;
         }
 
@@ -1400,7 +1401,8 @@ export component ConnectPanel inherits Rectangle {
                     }
                 }
 
-                for device in Linked.devices: HorizontalLayout {
+                for device in Linked.devices: device-row := HorizontalLayout {
+                    property <string> qualified-name: device.name + (device.detail == "" ? "" : " (" + device.detail + ")");
                     spacing: 4px;
                     Rectangle {
                         height: device.update == "" ? 54px : 78px;
@@ -1409,7 +1411,7 @@ export component ConnectPanel inherits Rectangle {
                         border-radius: 7px;
                         opacity: device.ready || device.update != "" ? 1 : 0.55;
                         accessible-role: button;
-                        accessible-label: device.name + ", " + device.about + (device.update == "" ? "" : ". " + device.update);
+                        accessible-label: device-row.qualified-name + ", " + device.about + (device.update == "" ? "" : ". " + device.update);
                         accessible-action-default => { if device.ready && !device.selected { Linked.choose(device.place); } }
                         row := TouchArea {
                             enabled: device.ready && !device.selected;
@@ -1427,11 +1429,20 @@ export component ConnectPanel inherits Rectangle {
                                 font-weight: 600;
                                 overflow: elide;
                             }
-                            Text {
-                                text: device.about;
-                                color: Theme.muted;
-                                font-size: 12px;
-                                overflow: elide;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: device.about;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                if device.detail != "": Text {
+                                    text: device.detail;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                }
                             }
                             if device.update != "": Text {
                                 text: device.update;
@@ -1445,7 +1456,7 @@ export component ConnectPanel inherits Rectangle {
                         alignment: center;
                         IconButton {
                             icon: Icons.pause-fill;
-                            label: "Pause " + device.name;
+                            label: "Pause " + device-row.qualified-name;
                             clicked => { Linked.pause(device.place); }
                         }
                     }
@@ -1561,6 +1572,8 @@ export component PlayerBar inherits Rectangle {
                     color: self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
                     font-size: 11px;
                     font-weight: 600;
+                    max-height: 26px;
+                    wrap: Linked.steering != "" ? word-wrap : no-wrap;
                     overflow: elide;
                     accessible-label: Linked.steering != "" ? self.text : self.waiting != "" ? self.waiting : "Audio format: " + Player.format;
                 }
