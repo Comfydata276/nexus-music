@@ -1223,7 +1223,7 @@ fn lidarr_check_status_survives_restart_and_updates_when_the_same_key_is_checked
         password: Password::presented(PASSWORD).unwrap(),
     }, 2, TEST_PAGE);
     assert_eq!(server.lidarr_setting(&second), unchecked);
-    assert_eq!(lidarr.take_calls(), ["GET system/status"]);
+    assert_eq!(lidarr.take_calls(), ["GET system/status", "GET system/status"]);
 
     lock(&lidarr.state).status_down = false;
     assert_eq!(server.configure(&second), admin::LidarrKeyCheck::Works);
@@ -1233,7 +1233,7 @@ fn lidarr_check_status_survives_restart_and_updates_when_the_same_key_is_checked
     server.kill_child();
     server.launch(lidarr.address);
     assert_eq!(server.lidarr_setting(&second), checked);
-    assert_eq!(lidarr.take_calls(), ["GET system/status"]);
+    assert_eq!(lidarr.take_calls(), ["GET system/status", "GET system/status"]);
 }
 
 #[test]
@@ -1505,7 +1505,7 @@ fn startup_puts_back_a_recorded_artist_setting_for_the_same_lidarr() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(lock(&lidarr.state).new_releases.as_deref(), Some("all"));
-    assert_eq!(lidarr.take_calls(), ["GET artist", "GET artist", "GET artist/5", "PUT artist/5"]);
+    assert_eq!(lidarr.take_calls(), ["GET system/status", "GET artist", "GET artist", "GET artist/5", "PUT artist/5"]);
 }
 
 #[test]
@@ -1533,7 +1533,7 @@ fn startup_discards_a_gone_artist_and_a_later_request_can_place_an_album() {
         assert!(Instant::now() < until, "the gone artist's recovery row was still kept");
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(lidarr.take_calls(), ["GET artist"]);
+    assert_eq!(lidarr.take_calls(), ["GET system/status", "GET artist"]);
     assert_eq!(lock(&lidarr.state).new_releases, None);
     let member = server.redeem(member, 2, "");
     let offer = server.offer(&member);
@@ -1898,7 +1898,7 @@ fn a_cut_singles_batch_leaves_recovery_even_when_its_account_is_switched_off() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(db.query_row("SELECT COUNT(*) FROM requests_way_back", [], |row| row.get::<_, i64>(0)).unwrap(), 0);
-    assert_eq!(lidarr.take_calls(), ["GET artist", "GET artist/5", "PUT artist/5"]);
+    assert_eq!(lidarr.take_calls(), ["GET system/status", "GET artist", "GET artist/5", "PUT artist/5"]);
 }
 
 #[test]

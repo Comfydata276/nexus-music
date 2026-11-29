@@ -104,9 +104,8 @@ pub(super) async fn overview(State(calls): State<Calls>, headers: HeaderMap, bod
         let slot = calls.overview_slots.reserve(snapshot.account).await?;
         let (number, life) = (snapshot.account, snapshot.life);
         let span = request.span;
-        let overview = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            snapshot.read(span)
+        let (overview, _slot) = tokio::task::spawn_blocking(move || {
+            snapshot.read(span).map(|overview| (overview, slot))
         }).await.map_err(unavailable)??;
 
         let clock = calls.accounts.clock.clone();
