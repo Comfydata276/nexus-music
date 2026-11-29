@@ -1619,7 +1619,7 @@ impl Controller {
         } else {
             crate::requests::status_text()
         };
-        self.show_toast(note.into(), "", Duration::from_secs(8), false);
+        self.show_toast(note.into(), "", Duration::from_secs(8), true);
     }
 
     pub(crate) fn server_batch_changed(&self) {
