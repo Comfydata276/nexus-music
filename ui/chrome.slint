@@ -1183,7 +1183,7 @@ export component QueuePanel inherits Rectangle {
                 overflow: elide;
             }
 
-            if Player.queue.length > 0 && Player.queued == 0: VerticalLayout {
+            if Player.queue.length > 0 && Player.queued == 0 && Linked.steering == "": VerticalLayout {
                 alignment: center;
                 LinkText {
                     text: "Save";
@@ -1240,7 +1240,7 @@ export component QueuePanel inherits Rectangle {
                             overflow: elide;
                         }
 
-                        VerticalLayout {
+                        if Linked.steering == "": VerticalLayout {
                             alignment: center;
                             LinkText {
                                 text: "Save";
