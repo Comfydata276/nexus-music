@@ -93,7 +93,7 @@ function loadPage(fetch, { origin = "https://owner.example.test:8443", sessionSt
     AbortController,
     fetch,
   };
-  const instrumentation = "globalThis.forTest = { parseReply, typedCode, hasDraft: () => draft !== null };";
+  const instrumentation = "globalThis.forTest = { parseReply, typedCode, hasDraft: () => draft !== null, control: key => controls.get(key) };";
   from("delete-navidrome").checked = false;
   from("listening-days").value = "30";
   from("listening-top").value = "artists";
@@ -105,8 +105,24 @@ function loadPage(fetch, { origin = "https://owner.example.test:8443", sessionSt
       if (found) return found;
     }
   };
+  const findSwitch = (node, name) => {
+    if (node.tag === "button" && node.role === "switch" && name.test(node.ariaLabel)) return node;
+    for (const child of node.children) {
+      const found = findSwitch(child, name);
+      if (found) return found;
+    }
+  };
   return {
     from,
+    /* A switch inside `container`, by its accessible name. */
+    switchIn(container, name) { return findSwitch(from(container), name); },
+    /* Press the switch, which must stand at `checked` before. */
+    flip(container, name, checked) {
+      const control = findSwitch(from(container), name);
+      assert.ok(control, String(name));
+      assert.equal(control.ariaChecked, String(checked), "the switch shows the saved setting");
+      return control.events.get("click")();
+    },
     containsInDom(text) {
       return Array.from(elements.values()).some(element => element.textContent.includes(text) || element.value.includes(text));
     },
@@ -199,8 +215,12 @@ test("submit uses the page sign-in marker and explains a wrong password", async 
   await page.signIn("sample@example.test", "example admin password");
   assert.match(page.from("status").textContent, /^That email or password is not right/);
   assert.equal(page.from("password").value, "");
-  assert.equal(page.from("email").value, "");
+  /* A2: as in the apps, a refused sign-in keeps the email (it is no secret), so only the password is typed again. */
+  assert.equal(page.from("email").value, "sample@example.test");
+  assert.equal(page.context.document.activeElement, page.from("password"));
   assert.equal(page.from("admin").hidden, true);
+  page.windowEvents.get("pagehide")();
+  assert.equal(page.from("email").value, "", "leaving the page still clears it");
 });
 
 test("sign-in identity is rendered literally and cleared on sign-out", async () => {
@@ -266,12 +286,14 @@ test("authorized reads render text and paginate losslessly", async () => {
     if (path === "/nexus/api/admin/music-server") return done({ internal: injected, public: injected });
     if (path === "/nexus/api/admin/diagnostics-default") return done({ enabled: true });
     if (path === "/nexus/api/admin/lidarr") return done({ address: null, configured: false });
+    if (path === "/nexus/api/admin/check-music-server") return done({ target: "server", reach: "music_server" });
     throw new Error("Unexpected request " + path);
   });
 
   await page.signIn("owner@example.test", "example admin password");
   await new Promise(setImmediate);
-  assert.equal(requests.length, 6);
+  assert.equal(requests.length, 7);
+  assert.equal(requests.find(([path]) => path === "/nexus/api/admin/check-music-server")[1].headers["X-Nexus-Passive"], "1");
   for (const [, options] of requests) {
     assert.equal(options.headers.Authorization, "Bearer " + token);
     assert.deepEqual(JSON.parse(options.body).head, { speaks: [1, 1], restore: 2 });
@@ -280,7 +302,8 @@ test("authorized reads render text and paginate losslessly", async () => {
   assert.equal(page.from("accounts-list").children[0].textContent.split(injected).length, 3, "the name and the device");
   assert.equal(page.from("music-internal").textContent, injected);
   assert.equal(page.from("music-public").textContent, injected);
-  assert.equal(page.from("diagnostics-status").textContent, "New devices send diagnostics by default.");
+  assert.equal(page.from("diagnostics-status").textContent, "On. A new device sends reports unless its owner switches them off in the app.");
+  assert.equal(page.from("diagnostics-toggle").ariaChecked, "true");
   assert.equal(page.from("requests-list").children.length, 1);
   assert.equal(page.from("accounts-more").hidden, false);
   await page.click("requests-more");
@@ -461,15 +484,15 @@ test("all changes show a confirmation and spend one grant on the exact wire targ
   await confirm();
   page.press("accounts-list", "Switch account on");
   await confirm();
-  page.press("requests-list", "Turn requests off");
-  assert.equal(page.from("grant-summary").textContent, "Stop Pat <script>sample()</script> (pat@example.test) from requesting music.");
+  page.flip("requests-list", /request music$/, true);
+  assert.equal(page.from("grant-summary").textContent, "Stop Pat <script>sample()</script> (pat@example.test) requesting music. Requests disappears from their apps.");
   await confirm();
-  page.press("requests-list", "Allow requests");
-  assert.equal(page.from("grant-summary").textContent, "Let Pat <script>sample()</script> (pat@example.test) request music.");
+  page.flip("requests-list", /request music$/, false);
+  assert.equal(page.from("grant-summary").textContent, "Let Pat <script>sample()</script> (pat@example.test) request music. Requests appears in their apps.");
   await confirm();
-  page.press("accounts-list", "Make administrator");
+  page.flip("accounts-list", /is an administrator$/, false);
   await confirm();
-  page.press("accounts-list", "Remove administrator access");
+  page.flip("accounts-list", /is an administrator$/, true);
   await confirm();
   mock.code("01AB234CDE57");
   page.press("accounts-list", "Reset password");
@@ -482,7 +505,7 @@ test("all changes show a confirmation and spend one grant on the exact wire targ
   page.press("accounts-list", "Sign this device out");
   assert.match(page.from("grant-note").textContent, /Downloaded music stays/);
   await confirm();
-  page.press("accounts-list", "Use their existing Navidrome account");
+  page.press("accounts-list", "Update their Navidrome sign-in");
   page.submit("music-login-form", { "music-user": "Pat", "music-password": typedMusicPassword });
   assert.equal(page.from("music-password").value, "");
   assert.equal(page.from("music-user").value, "");
@@ -501,7 +524,7 @@ test("all changes show a confirmation and spend one grant on the exact wire targ
   assert.equal(page.from("music-public").textContent, address);
 
   assert.equal(page.from("lidarr-address").textContent, lidarrAddress);
-  assert.equal(page.from("lidarr-key-status").textContent, "Lidarr key is not set.");
+  assert.equal(page.from("lidarr-key-status").textContent, "Not added yet. Requests can’t work in the apps until it is.");
   for (const invalidKey of ["with spaces", "é", "a".repeat(513)]) {
     page.submit("lidarr-form", { "lidarr-key": invalidKey });
     assert.equal(page.from("lidarr-key").value, "");
@@ -512,7 +535,7 @@ test("all changes show a confirmation and spend one grant on the exact wire targ
 
   assert.equal(page.from("grant-summary").textContent.includes(lidarrKey), false);
   await confirm();
-  assert.equal(page.from("lidarr-key-status").textContent, "Lidarr key is saved.");
+  assert.equal(page.from("lidarr-key-status").textContent, "Saved. This server can ask Lidarr for music.");
   assert.equal(page.from("lidarr-address").textContent.includes(lidarrKey), false);
   page.click("diagnostics-toggle");
   await confirm();
@@ -548,8 +571,9 @@ test("refusals give a next step, cancel does not spend, and expired password ask
 
   page.click("diagnostics-toggle");
   await page.submit("grant-form", { "grant-password": "wrong" });
-  assert.match(page.from("change-status").textContent, /^That isn’t your Nexus password\./);
+  assert.match(page.from("grant-error").textContent, /^That isn’t your Nexus password\./);
   assert.equal(mock.calls.filter(call => call.phase === "change").length, 0);
+  page.click("grant-cancel");
 
   mock.refuseNext("grant_required");
   page.click("diagnostics-toggle");
@@ -571,10 +595,11 @@ test("refusals give a next step, cancel does not spend, and expired password ask
   assert.equal(page.from("code-value").textContent, "");
   assert.match(page.from("change-status").textContent, /already shown/);
   await settle();
-  page.press("accounts-list", "Use their existing Navidrome account");
+  page.press("accounts-list", "Update their Navidrome sign-in");
   page.submit("music-login-form", { "music-user": "Pat", "music-password": "wrong music password" });
   await page.submit("grant-form", { "grant-password": adminPassword });
-  assert.match(page.from("change-status").textContent, /Navidrome didn’t accept that user name and password/);
+  assert.match(page.from("music-login-error").textContent, /Navidrome didn’t accept that user name and password/);
+  page.click("music-login-cancel");
   mock.code(code);
   page.submit("create-form", { "create-name": "Example", "create-email": "one@example.test" });
   await page.submit("grant-form", { "grant-password": adminPassword });
@@ -731,11 +756,14 @@ test("the own row hides lockout controls and the current tab stays signed in", a
   for (const control of ["Switch account off", "Remove account", "Remove administrator access"]) {
     assert.equal(page.button("accounts-list", control), undefined);
   }
-  assert.ok(page.button("accounts-list", "Use my existing Navidrome account"));
-  assert.ok(page.button("you-music", "Use my existing Navidrome account"));
-  const [current, other] = own.children[0].children[1].children[1].children[1].children;
-  assert.match(current.textContent, /Admin page · This tab · Last used/);
-  assert.match(other.textContent, /Admin page · Signed in · Last used/);
+  assert.equal(page.switchIn("accounts-list", /is an administrator$/), undefined);
+  assert.ok(page.button("accounts-list", "Use my Navidrome account"));
+  assert.ok(page.button("you-music", "Use my Navidrome account"));
+  assert.match(own.textContent, /You can sign in to the apps, but nothing plays until you have one/, "said to you, not about a third person");
+  /* The row, opened: its settings, of which the third is Devices, with the list under its words. */
+  const [current, other] = own.children[0].children[1].children[0].children[2].children[2].children;
+  assert.match(current.textContent, /^Admin pageThis tab\. Last used /);
+  assert.match(other.textContent, /^Admin pageSigned in\. Last used /);
   page.press("accounts-list", "Sign this admin page out");
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
@@ -775,9 +803,9 @@ test("requests shows one container instruction and no key field when Lidarr has 
   await settle();
   assert.equal(page.from("lidarr-settings").hidden, true);
   assert.equal(page.from("requests-availability").hidden, false);
-  assert.equal(page.from("requests-availability").textContent,
-    "Music requests aren't set up on this server. The server's owner sets Lidarr's address on the container.");
-  assert.ok(page.button("requests-list", "Turn requests off"));
+  assert.match(page.from("requests-availability").textContent,
+    /^Requests aren’t set up on this server yet, because it hasn’t been told where Lidarr is\. .*NEXUS_LIDARR on its container/);
+  assert.equal(page.switchIn("requests-list", /request music$/).ariaChecked, "true");
 });
 
 test("Lidarr key setup distinguishes a refusal from both successful saves", async () => {
@@ -806,11 +834,11 @@ test("Lidarr key setup distinguishes a refusal from both successful saves", asyn
   assert.equal(page.containsInDom(lidarrKey), false);
   assert.ok(requests.every(request => !request.body.includes(lidarrKey)));
   for (const [outcome, message, rowStatus] of [
-    ["works", "The Lidarr key works and is saved.", "Lidarr key is saved."],
-    ["refused", "Lidarr didn’t accept that key, so it wasn’t saved. Copy it again from Lidarr. Any earlier key is still in use.", "Lidarr key is saved."],
+    ["works", "The Lidarr key works and is saved.", "Saved. This server can ask Lidarr for music."],
+    ["refused", "Lidarr didn’t accept that key, so it wasn’t saved. Copy it again from Lidarr. Any earlier key is still in use.", "Saved. This server can ask Lidarr for music."],
     ["unreachable", "Lidarr couldn’t be reached, so the key was saved without a check. Check Lidarr is running, then type the key again to check it.",
-      "Lidarr key is saved but hasn’t been checked."],
-    ["works", "The Lidarr key works and is saved.", "Lidarr key is saved."],
+      "Saved, but not checked: Lidarr couldn’t be reached when it was typed."],
+    ["works", "The Lidarr key works and is saved.", "Saved. This server can ask Lidarr for music."],
   ]) {
     check = outcome;
     const offset = requests.length;
@@ -849,12 +877,12 @@ test("a stale Requests grant re-reads the winner's switch value", async () => {
   });
   await page.signIn("owner@example.test", adminPassword);
   await settle();
-  page.press("requests-list", "Turn requests off");
+  page.flip("requests-list", /request music$/, true);
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
   assert.equal(reads, 2);
-  assert.match(page.from("requests-list").textContent, /can’t ask for music/);
-  assert.ok(page.button("requests-list", "Allow requests"));
+  assert.match(page.from("requests-list").textContent, /Requests is hidden in their apps/);
+  assert.equal(page.switchIn("requests-list", /request music$/).ariaChecked, "false", "the switch shows what was saved, not what was asked");
   assert.match(page.from("change-status").textContent, /may have changed in another tab/);
 });
 
@@ -866,7 +894,7 @@ test("a new browser tab reads whether the saved Lidarr key has been checked", as
   for (const page of [loadPage(fetch), loadPage(fetch)]) {
     await page.signIn("owner@example.test", adminPassword);
     await settle();
-    assert.equal(page.from("lidarr-key-status").textContent, "Lidarr key is saved but hasn’t been checked.");
+    assert.equal(page.from("lidarr-key-status").textContent, "Saved, but not checked: Lidarr couldn’t be reached when it was typed.");
     assert.equal(page.from("lidarr-setup-label").textContent, "Type the Lidarr key again to check it");
   }
 });
@@ -1024,10 +1052,14 @@ test("recent plays isolate direction in the title, album, listener and time", as
   const title = line.children[0].children[0];
   assert.equal(title.tag, "bdi");
   assert.equal(title.textContent, "Night Walk\u202e ending");
-  assert.deepEqual(detail.children.map(node => node.tag), ["bdi", "bdi", "bdi", "bdi"]);
+  assert.deepEqual(detail.children.map(node => node.tag), ["bdi", "bdi", "bdi"]);
   assert.equal(detail.children[1].textContent, "Porch Light");
-  assert.equal(detail.children[2].textContent, examplePlay.name);
-  assert.match(detail.children[3].textContent, /\d/);
+  assert.match(detail.children[2].textContent, /\d/);
+  /* Who played it stands opposite the song, isolated like the rest. */
+  const who = line.children[1];
+  assert.equal(who.className, "listening-who");
+  assert.equal(who.children[0].tag, "bdi");
+  assert.equal(who.textContent, examplePlay.name);
 });
 
 test("listening refuses out-of-order rankings before drawing meters", async () => {
@@ -1155,7 +1187,7 @@ test("administrator setup reports refusal, saves the name and forgets without sh
   typeLogin();
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
-  assert.equal(page.from("navidrome-status").textContent, "Added for Navidrome user music-administrator.");
+  assert.equal(page.from("navidrome-status").textContent, "Added, as Navidrome user music-administrator");
   assert.equal(page.from("navidrome-form").hidden, true);
   assert.equal(page.from("navidrome-error").textContent, "");
   assert.equal(page.from("create-music-make").disabled, false);
@@ -1163,7 +1195,7 @@ test("administrator setup reports refusal, saves the name and forgets without sh
   page.click("navidrome-forget");
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
-  assert.match(page.from("navidrome-status").textContent, /^Not added\./);
+  assert.match(page.from("navidrome-status").textContent, /^Not added$/);
   assert.equal(page.from("create-music-make").disabled, true);
 });
 
@@ -1188,13 +1220,13 @@ test("combined add suggests the email username, accepts an edit and shows failur
   assert.match(page.from("code-result").textContent, /already exists/);
   assert.equal(mock.calls.at(-1).payload.add.username, "preferred");
   page.click("code-done");
-  page.press("accounts-list", "Make their Navidrome account");
+  page.press("accounts-list", "Make them a Navidrome account");
   assert.equal(page.from("music-password").disabled, true);
   assert.equal(page.from("music-user").value, "pat");
   page.submit("music-login-form", { "music-user": "another" });
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
-  assert.match(page.from("accounts-list").textContent, /Navidrome: account made here/);
+  assert.match(page.from("accounts-list").textContent, /This server made their Navidrome account and keeps its password/);
   assert.ok(page.button("accounts-list", "Give them a new Navidrome password"));
 });
 
@@ -1219,7 +1251,7 @@ test("delete checkbox is limited to managed accounts and the choice changes the 
   assert.deepEqual(checked.mock.calls.at(-1).payload, { remove: checked.mock.id });
   const typed = await instance(false);
   assert.equal(typed.page.from("delete-navidrome-field").hidden, true);
-  assert.match(typed.page.from("accounts-list").textContent, /Navidrome: their own account/);
+  assert.match(typed.page.from("accounts-list").textContent, /with their own account, typed here/);
   assert.match(html, /Their playlists, favourites and play history in Navidrome are deleted with it/);
 });
 
@@ -1293,17 +1325,20 @@ test("every password box has show and hide, and leaving the page hides them agai
   assert.deepEqual(secretInputs.sort(), ["create-music-password", "grant-password", "music-password", "navidrome-password",
     "password", "setup-confirm", "setup-password"]);
   for (const id of [...secretInputs, "lidarr-key"]) {
-    assert.match(html, new RegExp('<button id="' + id + '-reveal" class="reveal" type="button" aria-controls="' + id + '">Show'));
+    /* The eye, as in the apps: its two pictures, and the words a screen reader hears for what a press will do. */
+    assert.match(html, new RegExp('<button id="' + id + '-reveal" class="reveal" type="button" aria-controls="' + id +
+      '" aria-pressed="false"><svg class="eye"[^>]*aria-hidden="true">.*?<svg class="eye-off"[^>]*aria-hidden="true">.*?<span class="sr" id="' +
+      id + '-reveal-words">Show (password|key)</span></button>'));
   }
   const page = loadPage(adminStandIn().fetch);
   for (const id of secretInputs) {
     page.click(id + "-reveal");
     assert.equal(page.from(id).type, "text", id);
-    assert.equal(page.from(id + "-reveal").textContent, "Hide password");
+    assert.equal(page.from(id + "-reveal-words").textContent, "Hide password");
     assert.equal(page.from(id + "-reveal").ariaPressed, "true");
     page.click(id + "-reveal");
     assert.equal(page.from(id).type, "password", id);
-    assert.equal(page.from(id + "-reveal").textContent, "Show password");
+    assert.equal(page.from(id + "-reveal-words").textContent, "Show password");
   }
   page.click("lidarr-key-reveal");
   assert.equal(page.from("lidarr-key").className, "revealed");
@@ -1367,8 +1402,7 @@ test("errors stay by what caused them and raise a toast; successes raise one tha
   await page.submit("grant-form", { "grant-password": "not my password" });
   assert.equal(page.from("grant").open, true, "the dialog stays for another try");
   assert.equal(page.from("grant-error").textContent, "That isn’t your Nexus password. Type it again.");
-  assert.equal(page.from("change-status").textContent, page.from("grant-error").textContent);
-  assert.equal(page.from("toast").className, "toast failed");
+  assert.equal(page.from("change-status").textContent, "", "said in the dialog: a toast over a dialog could not be closed");
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
   assert.equal(page.from("grant").open, false);
@@ -1379,8 +1413,8 @@ test("errors stay by what caused them and raise a toast; successes raise one tha
   assert.equal(page.from("toast").hidden, true);
   assert.equal(page.from("change-status").textContent, "");
 
-  page.press("accounts-list", "Use their existing Navidrome account");
-  assert.match(page.from("music-login-explain").textContent, /not the Nexus email and password/);
+  page.press("accounts-list", "Update their Navidrome sign-in");
+  assert.match(page.from("music-login-explain").textContent, /They are not their Nexus email and password/);
   page.submit("music-login-form", { "music-user": "pat-navidrome", "music-password": "pat's Nexus password" });
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
@@ -1388,11 +1422,12 @@ test("errors stay by what caused them and raise a toast; successes raise one tha
   assert.match(page.from("music-login-error").textContent, /not their Nexus email and password/);
   assert.equal(page.from("music-user").value, "pat-navidrome");
   assert.equal(page.from("music-password").value, "");
-  assert.match(page.from("change-status").textContent, /Navidrome didn’t accept/);
+  assert.equal(page.from("change-status").textContent, "");
   page.click("music-login-cancel");
+  assert.match(page.from("accounts-list").children[0].textContent, /Navidrome didn’t accept/, "cancelled: the words stay on the person's row");
 
   mock.refuseNext("denied");
-  page.press("accounts-list", "Make administrator");
+  page.flip("accounts-list", /is an administrator$/, false);
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
   const row = page.from("accounts-list").children[0];
@@ -1405,40 +1440,132 @@ test("destructive confirmations are marked as such", async () => {
   await page.signIn("owner@example.test", adminPassword);
   await settle();
   for (const [label, className] of [["Remove account", "danger-solid"], ["Switch account off", "danger-solid"],
-    ["Sign this device out", "danger-solid"], ["Reset password", ""], ["Make administrator", ""]]) {
+    ["Sign this device out", "danger-solid"], ["Reset password", ""]]) {
     page.press("accounts-list", label);
     assert.equal(page.from("grant-commit").className, className, label);
     page.click("grant-cancel");
   }
+  page.flip("accounts-list", /is an administrator$/, false);
+  assert.equal(page.from("grant-commit").className, "", "giving administrator access is not marked as destructive");
+  page.click("grant-cancel");
 });
 
-test("the set-up guide ticks itself off, leads to each place, and can be hidden and reopened", async () => {
+test("the set-up guide does each step where it stands, ticks itself off, and can be hidden and reopened", async () => {
   const localStorage = memoryStorage();
   const mock = adminStandIn();
-  const page = loadPage(mock.fetch, { localStorage });
+  const owner = { id: 1, email: "owner@example.test", name: "Owner", enabled: true, admin: true, requests_enabled: true };
+  const fetch = async (path, options) => {
+    if (path !== "/nexus/api/admin/accounts") return mock.fetch(path, options);
+    /* The owner's own row before the stand-in's (whose id is too large to pass through JSON.parse). */
+    const others = await (await mock.fetch(path, options)).text();
+    const set = mock.calls.some(call => call.phase === "change" && call.action === "set_music_login");
+    assert.ok(others.includes('"rows":[{'));
+    return new Response(others.replace('"rows":[', '"rows":[' + JSON.stringify({ ...owner, music: set ? "set" : "none_set" }) + ","));
+  };
+  const page = loadPage(fetch, { localStorage });
   await page.signIn("owner@example.test", adminPassword);
   await settle();
   assert.equal(page.from("area-guide").hidden, false, "set-up unfinished: the guide comes first");
   assert.equal(page.from("area-accounts").hidden, true);
-  const steps = page.from("guide-steps").children;
-  assert.deepEqual(steps.map(step => step.className ?? ""), ["done", "", "", "done"]);
-  assert.match(steps[1].textContent, /optional/);
+  const standing = () => ["address", "admin", "own", "people"].map(step => page.from("step-" + step).className);
+  assert.deepEqual(standing(), ["done", "current", "later", "done"]);
+  assert.deepEqual(["address", "admin", "own", "people"].map(step => page.from("step-" + step + "-sr").textContent),
+    [" (done)", " (the step to do next)", "", " (done)"], "said in words too, not only by a tick and a ring");
+  assert.match(page.from("step-address-done").textContent, new RegExp("^" + testAddress.replaceAll(".", "\\.")));
   assert.equal(page.from("nav-guide").hidden, false);
-  assert.equal(page.from("nav-guide-count").textContent, "1 to do");
+  assert.equal(page.from("nav-guide-count").textContent, "1 step to do");
   assert.equal(page.from("nav-guide").ariaCurrent, "page");
-  page.press("guide-steps", "Set it under Your account");
-  assert.equal(page.from("area-you").hidden, false);
-  assert.equal(page.window.location.hash, "you");
-  assert.equal(page.from("nav-you").ariaCurrent, "page");
-  assert.equal(page.from("nav-guide").ariaCurrent, null);
-  page.go("guide");
+  assert.equal(page.from("step-admin-go").className, "primary", "the step to do next is the one that stands out");
+
+  /* Hidden, and reopened from the rail. */
   page.click("guide-hide");
   assert.equal(localStorage.getItem("nexus-admin-guide"), "hidden");
   assert.equal(page.from("nav-guide").hidden, true);
+  assert.equal(page.from("guide-link").hidden, false);
   assert.equal(page.from("area-accounts").hidden, false);
   page.click("guide-link");
   assert.equal(localStorage.getItem("nexus-admin-guide"), null);
   assert.equal(page.from("nav-guide").hidden, false);
+  assert.equal(page.from("guide-link").hidden, true, "one way to the guide at a time");
+  page.go("guide");
+
+  /* The optional step can be skipped, and taken up after all: its form opens in the step itself. */
+  page.click("step-admin-skip");
+  assert.equal(localStorage.getItem("nexus-admin-guide-skipped"), "admin");
+  assert.deepEqual(standing(), ["done", "later", "current", "done"]);
+  assert.match(page.from("step-admin-done").textContent, /^Skipped\. You’ll type each person’s Navidrome user name and password/);
+  assert.equal(page.from("step-admin-skip").hidden, true);
+  assert.equal(page.from("step-admin-go").textContent, "Add it after all");
+  page.click("step-admin-go");
+  assert.equal(page.from("navidrome-form").hidden, false);
+  assert.ok(page.from("step-admin-home").children.includes(page.from("navidrome-form")), "the form is in the step, not in another area");
+  assert.equal(page.from("step-admin-actions").hidden, true);
+  assert.equal(page.from("area-guide").hidden, false);
+  page.submit("navidrome-form", { "navidrome-user": "music-administrator", "navidrome-password": typedMusicPassword });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("navidrome-form").hidden, true);
+  assert.equal(page.from("step-admin-actions").hidden, false);
+  assert.equal(page.context.document.activeElement, page.from("step-admin-go"), "focus comes back to the step");
+  assert.match(page.from("step-admin-done").textContent, /^Added, as Navidrome user music-administrator\.$/);
+  assert.deepEqual(standing(), ["done", "done", "current", "done"]);
+  assert.equal(page.from("step-own-make").hidden, false, "with the admin sign-in, this server can make the account too");
+
+  /* The same form, asked for from the Navidrome area, opens there instead. */
+  page.go("navidrome");
+  page.click("navidrome-open");
+  assert.ok(page.from("navidrome-home").children.includes(page.from("navidrome-form")));
+  assert.equal(page.from("navidrome-open").hidden, true);
+  page.click("navidrome-cancel");
+  assert.equal(page.from("navidrome-open").hidden, false);
+  assert.equal(page.context.document.activeElement, page.from("navidrome-open"));
+  page.go("guide");
+
+  /* The owner's own Navidrome sign-in: his slip of 29 Nov is caught as it is typed, and answered in his own terms. */
+  page.click("step-own-existing");
+  assert.equal(page.from("music-login").open, true);
+  assert.equal(page.from("music-login-title").textContent, "Use my Navidrome account");
+  assert.match(page.from("music-login-explain").textContent, /They are not your Nexus email and password/);
+  page.input("music-user", "owner@example.test");
+  assert.equal(page.from("music-user-hint").hidden, false);
+  assert.match(page.from("music-user-hint").textContent, /^That looks like an email address\. Navidrome usually wants a user name/);
+  page.input("music-user", "owner-music");
+  assert.equal(page.from("music-user-hint").hidden, true);
+  page.submit("music-login-form", { "music-user": "owner@example.test", "music-password": "wrong music password" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("music-login").open, true, "refused: the dialog is back, with the name kept");
+  assert.equal(page.from("music-user").value, "owner@example.test");
+  for (const place of ["music-login-error", "step-own-error"]) {
+    assert.match(page.from(place).textContent, /Use your Navidrome details, not your Nexus email and password/, place);
+  }
+  assert.equal(page.from("change-status").textContent, "", "in the dialog and by the step, not in a toast over the dialog");
+  assert.deepEqual(standing(), ["done", "done", "current", "done"]);
+  page.submit("music-login-form", { "music-user": "owner-music", "music-password": typedMusicPassword });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("change-status").textContent, "Your Navidrome sign-in works and is saved.");
+  assert.equal(page.from("step-own-error").textContent, "");
+  assert.deepEqual(standing(), ["done", "done", "done", "done"]);
+  assert.equal(page.from("step-own-existing").hidden, true);
+  assert.equal(page.from("step-own-done").textContent, "Ready to listen");
+  assert.equal(page.from("guide-title").textContent, "Your server is ready");
+  assert.equal(page.from("nav-guide").hidden, true);
+  assert.equal(page.from("step-people-add").textContent, "Add another person");
+  assert.equal(page.from("guide-finish").hidden, false);
+  page.click("guide-finish");
+  assert.equal(page.from("area-accounts").hidden, false);
+  assert.equal(localStorage.getItem("nexus-admin-guide"), "hidden");
+
+  /* A later visit, even in a browser that never hid the guide, lands on Accounts: set-up is finished. */
+  const later = loadPage(fetch, { localStorage: memoryStorage() });
+  await later.signIn("owner@example.test", adminPassword);
+  assert.equal(later.from("landing").hidden, false, "until the first reads are in, no area is shown");
+  assert.equal(later.from("nav-accounts").ariaCurrent, undefined, "and no area is marked as the current one");
+  await settle();
+  assert.equal(later.from("landing").hidden, true);
+  assert.equal(later.from("area-accounts").hidden, false);
+  assert.notEqual(later.from("area-guide").hidden, false);
 });
 
 test("the address this server uses and the address the apps use are each checked and said plainly", async () => {
@@ -1455,10 +1582,15 @@ test("the address this server uses and the address the apps use are each checked
   });
   await page.signIn("owner@example.test", adminPassword);
   await settle();
-  assert.deepEqual(asked, []);
+  assert.deepEqual(asked, ["server"], "the server's own address is checked once, as the page starts");
+  assert.doesNotMatch(page.from("attention").textContent, /can’t reach Navidrome/, "Navidrome answers: nothing about it needs the owner");
+  /* Lidarr has an address and no key yet: that is said, with the way to it. */
+  assert.equal(page.from("attention").hidden, false);
+  assert.match(page.from("attention").textContent, /^Requests can’t reach Lidarr yetAdd the Lidarr API key/);
+  page.press("attention", "Add the key");
+  assert.equal(page.from("area-requests").hidden, false);
   page.go("navidrome");
   await settle();
-  assert.deepEqual(asked, ["server"], "opening the area checks the server's own address once");
   assert.match(page.from("check-server-result").textContent, /^Answers as a music server/);
   assert.equal(page.from("change-status").textContent, "", "a check nobody asked for raises no toast");
   page.go("accounts");
@@ -1468,6 +1600,13 @@ test("the address this server uses and the address the apps use are each checked
   await page.click("check-server");
   assert.match(page.from("check-server-result").textContent, /^This server couldn’t reach it.*Check that Navidrome is running/);
   assert.equal(page.from("toast").className, "toast failed");
+  /* What stops everyone listening is also said at the top of Accounts, with the way to it. */
+  assert.equal(page.from("attention").hidden, false);
+  assert.match(page.from("attention").textContent, /^This server can’t reach NavidromeUntil it can, it can’t make, check or cut off anyone’s Navidrome account\./, "the worst first");
+  assert.equal(page.from("attention").children[0].className, "bad");
+  page.go("accounts");
+  page.press("attention", "Open Navidrome");
+  assert.equal(page.from("area-navidrome").hidden, false);
   await page.click("check-apps");
   assert.match(page.from("check-apps-result").textContent, /couldn’t reach it.*can be normal if the address only works from outside/);
   assert.equal(page.from("check-apps-result").children[0].className, "state warn");
@@ -1528,7 +1667,8 @@ test("a new account with an existing Navidrome account is checked under the same
   await settle();
   assert.match(page.from("code-result").textContent, /Their Navidrome sign-in wasn’t saved: Navidrome didn’t accept.*Set it from their row/);
   assert.equal(page.from("code-value").textContent, code, "the code is still shown once");
-  assert.equal(page.from("toast").className, "toast failed");
+  assert.equal(page.from("change-status").textContent, "", "said with the code, not in a toast over it");
+  assert.match(page.from("add-error").textContent, /Their Navidrome sign-in wasn’t saved/, "and kept beside Add an account");
 });
 
 test("a refresh keeps this tab signed in until it is idle or signed out", async () => {
@@ -1604,7 +1744,7 @@ test("a waiting Navidrome change that settles is said in a toast, not dropped qu
   const page = loadPage(mock.fetch);
   await page.signIn("owner@example.test", adminPassword);
   await settle();
-  assert.equal(page.from("nav-navidrome-count").textContent, "1 waiting");
+  assert.equal(page.from("nav-navidrome-count").textContent, "1 change waiting");
   assert.match(page.from("navidrome-jobs").textContent, /^Navidrome user pat is waiting.*Waiting for 3 minutes/);
   mock.navidromeJobs([{ account: 44, name: "pat", waiting: false, cutoff: true, retained: false, trying_minutes: 0, problem: null }]);
   await page.fire(2500);
@@ -1753,7 +1893,7 @@ test("5. failures stay beside their action: the Requests switch, removing the ad
   await page.signIn("owner@example.test", adminPassword);
   await settle();
   refuse = { path: "/nexus/api/admin/set-requests-enabled", reason: "conflict" };
-  page.press("requests-list", "Turn requests off");
+  page.flip("requests-list", /request music$/, true);
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
   await settle();
@@ -1761,7 +1901,7 @@ test("5. failures stay beside their action: the Requests switch, removing the ad
   page.click("toast-close");
   assert.match(page.from("requests-list").textContent, /may have changed in another tab/, "closing the toast keeps it");
   refuse = null;
-  page.press("requests-list", "Turn requests off");
+  page.flip("requests-list", /request music$/, true);
   assert.doesNotMatch(page.from("requests-list").textContent, /may have changed/, "trying again clears it");
   page.click("grant-cancel");
 
@@ -1790,14 +1930,15 @@ test("6. focus comes back to the same control after a row is drawn again, a list
   const page = loadPage(mock.fetch);
   await page.signIn("owner@example.test", adminPassword);
   await settle();
-  const before = page.button("accounts-list", "Make administrator");
+  const before = page.switchIn("accounts-list", /is an administrator$/);
   page.focusOn(before);
-  page.press("accounts-list", "Make administrator");
+  page.flip("accounts-list", /is an administrator$/, false);
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
   await settle();
-  const after = page.button("accounts-list", "Remove administrator access");
+  const after = page.switchIn("accounts-list", /is an administrator$/);
   assert.notEqual(after, before, "the row was drawn again");
+  assert.equal(after.ariaChecked, "true");
   assert.equal(page.context.document.activeElement, after, "focus is on the same control in the new row");
 
   const resume = page.button("navidrome-jobs", "Resume Navidrome change");
@@ -1915,4 +2056,581 @@ test("10. the setup guide can be reopened from Your account, which a phone alway
   page.click("you-guide");
   assert.equal(localStorage.getItem("nexus-admin-guide"), null);
   assert.equal(page.from("nav-guide").hidden, false);
+});
+
+/* A2: the page a Fable engineer took over from A1. One test per thing a person does differently, driving the script. */
+
+test("A2: too many wrong passwords at sign-in is said as that, by the box, with the wait counting down", async () => {
+  const mock = adminStandIn();
+  let busy = { retry_after_seconds: 3, too_many_tries: true };
+  let asked = 0;
+  const page = loadPage((path, options) => {
+    if (path !== "/nexus/api/signin" || !busy) return mock.fetch(path, options);
+    asked++;
+    return Promise.resolve(new Response(JSON.stringify({ refused: { busy } }), { status: 429 }));
+  });
+  await page.signIn("owner@example.test", "a wrong guess");
+  const marked = "Too many password attempts. Try again in 3 seconds.";
+  assert.equal(page.from("signin-wait").textContent, marked);
+  assert.equal(page.from("announce").textContent, marked, "said once to a screen reader");
+  assert.equal(page.from("status").textContent, "");
+  assert.equal(page.from("submit").disabled, true);
+  assert.equal(page.from("submit").textContent, "Try again in 3 s");
+  assert.equal(page.from("email").value, "owner@example.test", "the email stays: only the password is typed again");
+  assert.equal(page.from("password").value, "");
+  await page.signIn("owner@example.test", adminPassword);
+  assert.equal(asked, 1, "nothing is asked of the server during the wait");
+  page.advance(1000);
+  page.fire(1000);
+  assert.equal(page.from("signin-wait").textContent, "Too many password attempts. Try again in 2 seconds.");
+  assert.equal(page.from("submit").textContent, "Try again in 2 s");
+  assert.equal(page.from("announce").textContent, marked, "the counting is for the eye; it is not read out each second");
+  page.advance(1000);
+  page.fire(1000);
+  assert.equal(page.from("signin-wait").textContent, "Too many password attempts. Try again in 1 second.");
+  page.advance(1000);
+  page.fire(1000);
+  assert.equal(page.from("signin-wait").textContent, "");
+  assert.equal(page.from("submit").disabled, false);
+  assert.equal(page.from("submit").textContent, "Sign in");
+  assert.equal(page.from("status").textContent, "You can try your password again now.");
+  assert.equal(page.context.document.activeElement, page.from("password"));
+
+  /* An older server, or one that really is busy, names a wait without the mark: said as busy, counted the same. */
+  busy = { retry_after_seconds: 2 };
+  await page.signIn("owner@example.test", "another guess");
+  assert.equal(page.from("signin-wait").textContent, "The Nexus server is busy. Try again in 2 seconds.");
+  assert.equal(page.from("submit").disabled, true);
+  page.windowEvents.get("pagehide")();
+  assert.equal(page.from("signin-wait").textContent, "", "leaving the page ends the count");
+  assert.equal(page.from("submit").textContent, "Sign in");
+  assert.ok(!page.pendingTimers().includes(1000));
+
+  busy = { retry_after_seconds: null };
+  await page.signIn("owner@example.test", "another guess");
+  assert.equal(page.from("status").textContent, "The Nexus server is busy. Wait a moment and try again.");
+  assert.equal(page.from("status").className, "error");
+  assert.equal(page.from("submit").disabled, false);
+
+  busy = null;
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.equal(page.from("admin").hidden, false);
+});
+
+test("A2: too many wrong Nexus passwords in a confirmation keeps the change and counts the wait in the dialog", async () => {
+  const mock = adminStandIn();
+  let busy = { retry_after_seconds: 4, too_many_tries: true };
+  let asked = 0;
+  const page = loadPage((path, options) => {
+    if (path !== "/nexus/api/admin/grant" || !busy) return mock.fetch(path, options);
+    asked++;
+    return Promise.resolve(new Response(JSON.stringify({ refused: { busy } }), { status: 429 }));
+  });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  page.click("diagnostics-toggle");
+  await page.submit("grant-form", { "grant-password": "a wrong guess" });
+  assert.equal(page.from("grant").open, true, "the change is kept: nothing has to be done again");
+  assert.equal(page.hasDraft(), true);
+  assert.equal(page.from("grant-wait").textContent, "Too many password attempts. Try again in 4 seconds.");
+  assert.equal(page.from("announce").textContent, "Too many password attempts. Try again in 4 seconds.");
+  assert.equal(page.from("grant-error").textContent, "");
+  assert.equal(page.from("grant-commit").disabled, true);
+  assert.equal(page.from("grant-commit").textContent, "Try again in 4 s");
+  assert.equal(page.from("grant-cancel").disabled, false, "the wait can be walked away from");
+  assert.equal(page.from("change-status").textContent, "", "no toast for a wait: it is said in the dialog");
+  assert.equal(page.from("grant-password").value, "");
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  assert.equal(asked, 1, "nothing is asked of the server during the wait");
+  page.advance(1000);
+  page.fire(1000);
+  assert.equal(page.from("grant-wait").textContent, "Too many password attempts. Try again in 3 seconds.");
+  page.advance(3000);
+  page.fire(1000);
+  assert.equal(page.from("grant-wait").textContent, "");
+  assert.equal(page.from("grant-commit").disabled, false);
+  assert.equal(page.from("grant-commit").textContent, "Stop sending by default", "the button says the change again");
+  assert.equal(page.context.document.activeElement, page.from("grant-password"));
+  busy = null;
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("grant").open, false);
+  assert.equal(mock.calls.filter(call => call.phase === "change").length, 1);
+  assert.equal(page.from("diagnostics-toggle").ariaChecked, "false", "the switch shows what was saved");
+
+  /* Cancel during a wait ends the count with the dialog. */
+  busy = { retry_after_seconds: 30 };
+  page.click("diagnostics-toggle");
+  await page.submit("grant-form", { "grant-password": "a wrong guess" });
+  assert.equal(page.from("grant-wait").textContent, "The Nexus server is busy. Try again in 30 seconds.", "no mark: said as busy");
+  page.click("grant-cancel");
+  assert.equal(page.from("grant").open, false);
+  assert.equal(page.from("grant-wait").textContent, "");
+  assert.equal(page.hasDraft(), false);
+  assert.ok(!page.pendingTimers().includes(1000));
+});
+
+test("A2: a person's row says at a glance whether they can listen, and the rail counts who can't", async () => {
+  const mock = adminStandIn();
+  const row = (id, name, more) => ({ id, name, email: name.toLowerCase() + "@example.test", admin: false, enabled: true,
+    requests_enabled: true, music: "set", ...more });
+  const device = (account, device, session, more) => ({ account, device, name: "Pixel", kind: "phone", app_version: "0.8.0",
+    last_seen_ms: 1788883200000, session, page: false, ...more });
+  let devicesAsked;
+  const devices = new Promise(resolve => { devicesAsked = resolve; });
+  const page = loadPage(async (path, options) => {
+    if (path === "/nexus/api/admin/accounts") {
+      return new Response(JSON.stringify({ done: { rows: [row(1, "Owner", { admin: true, email: "owner@example.test" }),
+        row(2, "Ready", { music: "managed" }), row(3, "Waiting", { music: "none_set", requests_enabled: false }),
+        row(4, "Gone", { enabled: false }), row(5, "Stale", { music: "managed_unavailable" })], more: false } }));
+    }
+    if (path === "/nexus/api/admin/devices") {
+      await devices;
+      return new Response(JSON.stringify({ done: { rows: [device(1, 1, 17, { page: true, name: "Nexus admin browser" }),
+        device(2, 2, 21), device(2, 3, null), device(2, 4, 22, { kind: "pc", name: "Desk" })], more: false } }));
+    }
+    return mock.fetch(path, options);
+  });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  const [owner, ready, waiting, gone, stale] = page.from("accounts-list").children.map(item => item.children[0]);
+  const summary = person => person.children[0];
+  const standing = person => summary(person).children[2];
+  assert.equal(standing(ready).textContent, "Ready to listen", "before the devices are in, nothing is claimed about them");
+  devicesAsked();
+  await settle();
+  assert.equal(standing(ready).children[0].className, "state good");
+  assert.equal(standing(ready).textContent, "Ready to listen2 devices signed in", "a signed-out device is not counted");
+  assert.equal(standing(owner).textContent, "Ready to listenNot signed in on a device yet", "this page is not an app");
+  assert.equal(summary(owner).children[0].textContent, "O");
+  assert.equal(standing(waiting).textContent, "Can’t play music yetNo Navidrome sign-in");
+  assert.equal(standing(waiting).children[0].className, "state warn");
+  assert.equal(standing(gone).textContent, "Switched offCan’t sign in");
+  assert.equal(gone.className, "person off");
+  assert.equal(standing(stale).textContent, "Navidrome sign-in stopped working");
+  assert.equal(page.from("nav-accounts-count").textContent, "2 people can’t play music yet", "switched-off people are not counted");
+
+  /* Open, a person is the apps' settings rows: what each thing is, how it stands, and its one control. */
+  const rows = waiting.children[1].children[0].children;
+  assert.deepEqual(rows.map(each => each.children[0].children[0].textContent),
+    ["Navidrome sign-in", "Password", "Devices", "Requests", "Administrator", "Stop their access", "Remove them"]);
+  assert.match(rows[0].textContent, /No Navidrome sign-in yet\. They can sign in to the apps, but nothing plays until they have one\./);
+  assert.match(rows[1].textContent, /Forgotten\? Reset it: they’re signed out everywhere, and you get a new one-time code to pass on\./);
+  assert.match(rows[2].textContent, /Lost a phone\? Sign it out here\.Not signed in on any device\./);
+  assert.match(rows[3].textContent, /^RequestsOff\. Requests is hidden in their apps\./);
+  const requests = page.control("account:3:requests");
+  assert.equal(requests.role, "switch");
+  assert.equal(requests.ariaChecked, "false");
+  assert.equal(requests.ariaLabel, "Let Waiting request music");
+  assert.equal(page.control("requests:3").ariaChecked, "false", "the same setting, under Requests");
+  requests.events.get("click")();
+  assert.equal(page.from("grant-title").textContent, "Let them request music");
+  assert.equal(page.from("grant-summary").textContent, "Let Waiting (waiting@example.test) request music. Requests appears in their apps.");
+  page.click("grant-cancel");
+  assert.match(ready.children[1].children[0].children[2].textContent, /PixelPhone, app 0\.8\.0\. Last heard .*Sign this device out.*DeskPC, app 0\.8\.0\./);
+});
+
+test("A2: an email typed where a Navidrome user name goes is questioned before anything is sent", async () => {
+  const page = loadPage(adminStandIn().fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  page.click("add-open");
+  assert.equal(page.from("create-music-user-hint").hidden, true);
+  page.input("create-music-user", "sam@example.test");
+  assert.equal(page.from("create-music-user-hint").hidden, false);
+  assert.match(page.from("create-music-user-hint").textContent, /^That looks like an email address\./);
+  page.click("add-cancel");
+  assert.equal(page.from("create-music-user-hint").hidden, true, "a cancelled form forgets it");
+  /* Making an account: the suggested name comes from the email, and is not questioned. */
+  const navidrome = adminStandIn();
+  navidrome.setMusic("none_set");
+  const made = loadPage(navidrome.fetch);
+  await made.signIn("owner@example.test", adminPassword);
+  await settle();
+  made.press("accounts-list", "Use their Navidrome account");
+  made.input("music-user", "pat@example.test");
+  assert.equal(made.from("music-user-hint").hidden, false);
+  made.click("music-login-cancel");
+});
+
+test("A2: one press copies everything the person needs, and it is confirmed inside the code's own dialog", async () => {
+  const mock = adminStandIn();
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  page.submit("create-form", { "create-name": "Example", "create-email": "one@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("new-code").open, true);
+  assert.equal(page.from("change-status").textContent, "", "a toast that only confirmed makes way for the dialog");
+  assert.equal(page.from("code-result").textContent, "Account added.", "which says the same itself");
+  await page.click("code-copy-all");
+  assert.equal(page.copied.at(-1), "Nexus Music: your sign-in\nNexus server: https://owner.example.test:8443\nOne-time code: " + code +
+    "\nIn the app, choose “I have a one-time code”, enter the server and the code, then choose a password of your own. " +
+    "The code works once and expires in 7 days.");
+  assert.equal(page.from("code-copied").textContent, "Message copied. Paste it to them privately.");
+  assert.equal(page.from("change-status").textContent, "");
+  await page.click("code-copy");
+  assert.equal(page.copied.at(-1), code);
+  assert.equal(page.from("code-copied").textContent, "Code copied. Paste it to them privately.");
+  page.click("code-done");
+  assert.equal(page.from("code-copied").textContent, "");
+  await page.click("code-copy-all");
+  assert.equal(page.copied.length, 2, "a closed code can't be copied");
+});
+
+test("A2: a failure's toast goes when the person moves on, and its words stay by what caused it", async () => {
+  const mock = adminStandIn();
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  page.go("accounts");
+  mock.refuseNext("denied");
+  page.flip("accounts-list", /is an administrator$/, false);
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("grant").open, false);
+  assert.equal(page.from("toast").className, "toast failed");
+  assert.equal(page.from("toast").hidden, false, "it stays while the person is still there");
+  assert.ok(!page.pendingTimers().includes(7000));
+  page.go("listening");
+  assert.equal(page.from("toast").hidden, true, "another area: the toast does not follow");
+  assert.match(page.from("accounts-list").textContent, /You don’t have permission for this change/, "the words are still on the person's row");
+});
+
+/* The review of f29989d (A2, last round): one test per finding, driving the script. */
+
+const ownerRow = { id: 1, email: "owner@example.test", name: "Owner", enabled: true, admin: true, requests_enabled: true };
+
+/* The stand-in's accounts with the owner's own row before them (its ids are too large to pass through JSON.parse). */
+function withOwner(mock, music) {
+  return async (path, options) => {
+    if (path !== "/nexus/api/admin/accounts") return mock.fetch(path, options);
+    const others = await (await mock.fetch(path, options)).text();
+    return new Response(others.replace('"rows":[', '"rows":[' + JSON.stringify({ ...ownerRow, music: music() }) + ","));
+  };
+}
+
+test("A2 review 1: the guide says the server is ready only when people can listen, and says what stops them", async () => {
+  const mock = adminStandIn();
+  mock.setMusic("none_set");
+  const answers = ["not_music_server", "unreachable"];
+  const accounts = withOwner(mock, () => "set");
+  const fetch = async (path, options) => {
+    if (path !== "/nexus/api/admin/check-music-server") return accounts(path, options);
+    const { target } = JSON.parse(options.body);
+    return new Response(JSON.stringify({ done: { target, reach: target === "apps" ? answers.shift() : "music_server" } }));
+  };
+  const page = loadPage(fetch, { localStorage: memoryStorage() });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.equal(page.from("area-accounts").hidden, false, "every step was done once, so a visit lands on Accounts");
+  page.go("guide");
+  const standing = () => ["address", "admin", "own", "people"].map(step => page.from("step-" + step).className);
+
+  /* A listener whose Navidrome sign-in was put off: added, but not able to listen. */
+  assert.deepEqual(standing(), ["done", "current", "done", "later"]);
+  assert.equal(page.from("guide-title").textContent, "Get started", "not 'Your server is ready'");
+  assert.match(page.from("guide-lede").textContent, /^Not ready yet: what still stops people listening is marked below/);
+  assert.equal(page.from("guide-finish").hidden, true);
+  assert.equal(page.from("nav-guide").hidden, false);
+  assert.equal(page.from("nav-guide-count").textContent, "1 step to do");
+  assert.equal(page.from("step-people-done").textContent, "1 person added. One of them can’t listen yet:");
+  const blocked = page.from("step-people-blocked").children;
+  assert.equal(blocked.length, 1);
+  assert.equal(blocked[0].textContent, "Pat <script>sample()</script> can’t play music yet: no Navidrome sign-in.Give them a Navidrome sign-in");
+  assert.equal(page.button("step-people-blocked", "Give them a Navidrome sign-in").ariaLabel, "Give a Navidrome sign-in to Pat <script>sample()</script>");
+  assert.notEqual(page.from("step-people-add").hidden, true, "adding people, and so their codes, stays available");
+
+  /* An address known not to be a music server unticks its step; one this server can't reach is only unverified. */
+  await page.click("check-apps");
+  assert.deepEqual(standing(), ["current", "later", "done", "later"]);
+  assert.match(page.from("step-address-done").textContent, /Something answers, but not a music serverThe apps can’t play music from this address\. Check it, then change it\.$/);
+  assert.equal(page.from("step-address-go").textContent, "Change the address");
+  assert.equal(page.from("step-address-go").className, "primary");
+  assert.equal(page.from("nav-guide-count").textContent, "2 steps to do");
+  await page.click("check-apps");
+  assert.equal(page.from("step-address").className, "done");
+  assert.match(page.from("step-address-done").textContent, /This server couldn’t reach itThat can be normal if the address only works from outside your home network\. Try it on a phone using mobile data\.$/);
+
+  /* The way to put the person right opens their row. */
+  page.press("step-people-blocked", "Give them a Navidrome sign-in");
+  assert.equal(page.from("area-accounts").hidden, false);
+  const pat = page.from("accounts-list").children[1].children[0];
+  assert.equal(pat.open, true);
+  assert.equal(page.context.document.activeElement, pat.children[0], "focus is on their row");
+
+  /* Once they can listen, and only then, the server is ready. */
+  mock.setMusic("set");
+  page.flip("accounts-list", /^Let Pat .* request music$/, true);
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  await settle();
+  page.go("guide");
+  assert.deepEqual(standing(), ["done", "current", "done", "done"]);
+  assert.equal(page.from("guide-title").textContent, "Your server is ready");
+  assert.equal(page.from("step-people-blocked").children.length, 0);
+  assert.equal(page.from("step-people-done").textContent, "1 person added.");
+  assert.equal(page.from("guide-finish").hidden, false);
+});
+
+test("A2 review 2: an Add-account failure started from the guide is said beside the guide's own button", async () => {
+  const mock = adminStandIn();
+  const page = loadPage(withOwner(mock, () => "none_set"), { localStorage: memoryStorage() });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.equal(page.from("area-guide").hidden, false);
+  page.click("step-people-add");
+  assert.equal(page.from("add-account").open, true);
+  mock.refuseNext("denied");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("add-account").open, true, "the dialog comes back with what went wrong");
+  assert.match(page.from("create-error").textContent, /^You don’t have permission for this change/);
+  page.click("add-cancel");
+  assert.equal(page.from("area-guide").hidden, false);
+  assert.match(page.from("step-people-error").textContent, /^You don’t have permission for this change/, "beside the button that was used");
+  assert.equal(page.from("add-error").textContent, "", "not under Accounts, where the person never was");
+  assert.equal(page.from("change-status").textContent, "");
+
+  /* The same failure started from Accounts is said there, and trying again from the guide clears the guide's. */
+  page.go("accounts");
+  page.click("add-open");
+  mock.refuseNext("denied");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  page.click("add-cancel");
+  assert.match(page.from("add-error").textContent, /^You don’t have permission for this change/);
+  page.go("guide");
+  page.click("step-people-add");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  assert.equal(page.from("step-people-error").textContent, "", "trying again clears it");
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("new-code").open, true);
+  assert.equal(page.from("step-people-error").textContent, "");
+  page.click("code-done");
+
+  /* An email that already has an account here (the server's "conflict") is said as that. */
+  mock.refuseNext("conflict");
+  page.click("step-people-add");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("create-error").textContent, "That email already has an account on this server. Use another email, or find them under Accounts.");
+  page.click("add-cancel");
+  assert.equal(page.from("step-people-error").textContent, page.from("create-error").textContent || "That email already has an account on this server. Use another email, or find them under Accounts.");
+});
+
+test("A2 review 3: nothing is toasted over a dialog; a retry's words are in it, and cancelling leaves no toast", async () => {
+  const mock = adminStandIn();
+  mock.setMusic("managed");
+  mock.navidromeJobs([{ account: 44, name: "pat", waiting: true, cutoff: true, retained: false, trying_minutes: 3, problem: "unreachable" }]);
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+
+  /* A wrong Nexus password: under its box. */
+  page.click("diagnostics-toggle");
+  await page.submit("grant-form", { "grant-password": "not my password" });
+  assert.equal(page.from("grant").open, true);
+  assert.match(page.from("grant-error").textContent, /^That isn’t your Nexus password/);
+  assert.equal(page.from("change-status").textContent, "");
+  page.click("grant-cancel");
+  assert.equal(page.from("change-status").textContent, "");
+
+  /* A refused change that comes back in its dialog: in the dialog, then (cancelled) by its opener. */
+  mock.refuseNext("denied");
+  page.click("add-open");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("add-account").open, true);
+  assert.match(page.from("create-error").textContent, /^You don’t have permission/);
+  assert.equal(page.from("change-status").textContent, "", "no toast whose Close could not be reached");
+
+  /* News from elsewhere while a dialog is open (a waiting change settling) is held, then shown. */
+  mock.navidromeJobs([{ account: 44, name: "pat", waiting: false, cutoff: true, retained: false, trying_minutes: 0, problem: null }]);
+  await page.fire(2500);
+  await settle();
+  assert.equal(page.from("change-status").textContent, "", "not over the dialog");
+  page.click("add-cancel");
+  assert.match(page.from("change-status").textContent, /^Navidrome user pat: the old Navidrome sign-in has been cut off\./, "shown when the dialog has closed");
+  assert.match(page.from("add-error").textContent, /^You don’t have permission/, "and the refusal stays by Add an account");
+});
+
+test("A2 review 4: finishing a guide step moves focus to what comes next, and a wait ending moves no focus", async () => {
+  const mock = adminStandIn();
+  const page = loadPage(withOwner(mock, () => mock.calls.some(call => call.phase === "change" && call.action === "set_music_login") ? "set" : "none_set"),
+    { localStorage: memoryStorage() });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.equal(page.from("area-guide").hidden, false);
+  page.focusOn(page.from("step-own-existing"));
+  page.click("step-own-existing");
+  page.submit("music-login-form", { "music-user": "owner-music", "music-password": typedMusicPassword });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  await settle();
+  assert.equal(page.from("step-own-existing").hidden, true, "the step is done: its button has gone");
+  const focused = page.context.document.activeElement;
+  assert.notEqual(focused.hidden, true, "focus is not left on a control that has gone");
+  assert.equal(focused, page.from("guide-finish"), "it is on what comes next");
+
+  /* A back-off in a confirmation: the person tabs to Cancel while waiting, and the wait ending leaves them there. */
+  let busy = { retry_after_seconds: 2, too_many_tries: true };
+  const held = loadPage((path, options) => path === "/nexus/api/admin/grant" && busy
+    ? Promise.resolve(new Response(JSON.stringify({ refused: { busy } }), { status: 429 })) : mock.fetch(path, options));
+  await held.signIn("owner@example.test", adminPassword);
+  await settle();
+  held.click("diagnostics-toggle");
+  held.focusOn(held.from("grant-commit"));
+  await held.submit("grant-form", { "grant-password": "a wrong guess" });
+  assert.equal(held.context.document.activeElement, held.from("grant-password"), "the pressed button went dead: focus goes to the box");
+  held.context.document.activeElement = held.from("grant-cancel");
+  held.advance(2000);
+  held.fire(1000);
+  assert.equal(held.from("grant-commit").disabled, false);
+  assert.equal(held.context.document.activeElement, held.from("grant-cancel"), "Enter still means Cancel");
+
+  /* The same at sign-in. */
+  busy = null;
+  const signin = { retry_after_seconds: 1, too_many_tries: true };
+  const front = loadPage((path, options) => path === "/nexus/api/signin"
+    ? Promise.resolve(new Response(JSON.stringify({ refused: { busy: signin } }), { status: 429 })) : mock.fetch(path, options));
+  await front.signIn("owner@example.test", "a wrong guess");
+  front.context.document.activeElement = front.from("setup-open");
+  front.advance(1000);
+  front.fire(1000);
+  assert.equal(front.from("submit").disabled, false);
+  assert.equal(front.context.document.activeElement, front.from("setup-open"));
+});
+
+test("A2 review 5: a waiting cut-off says one true thing about playing, and how long from the start", async () => {
+  const mock = adminStandIn();
+  const jo = { id: 44, email: "jo@example.test", name: "Jo", enabled: false, admin: false, requests_enabled: true, music: "managed" };
+  mock.navidromeJobs([{ account: 44, name: "jo", waiting: true, cutoff: true, retained: false, trying_minutes: 0, problem: "unreachable" }]);
+  const page = loadPage(async (path, options) => path === "/nexus/api/admin/accounts"
+    ? new Response(JSON.stringify({ done: { rows: [{ ...ownerRow, music: "set" }, jo], more: false } })) : mock.fetch(path, options));
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  const words = page.from("navidrome-jobs").textContent;
+  assert.match(words, /^JoNavidrome user jo is waiting\. Their devices can still play music from Navidrome until the cut-off finishes\. This server retries automatically\. Waiting less than a minute\./,
+    "the wait is said from the start, not only after its first whole minute");
+  const [server, waiting] = page.from("attention").children;
+  assert.equal(server.textContent, "This server can’t reach NavidromeUntil it can, it can’t make, check or cut off anyone’s Navidrome account. " +
+    "The apps reach Navidrome at their own address, so music may still be playing.Open Navidrome");
+  assert.equal(waiting.textContent, "A Navidrome change hasn’t finishedJo’s devices can still play music from Navidrome until the cut-off goes through.See what’s waiting");
+  const row = page.from("accounts-list").children[1].children[0];
+  assert.equal(row.children[0].children[2].textContent, "Navidrome change waitingCan’t sign in, but their devices can still play",
+    "signing in to Nexus and playing from Navidrome are told apart");
+  const everything = page.from("attention").textContent + row.textContent + words;
+  assert.doesNotMatch(everything, /Nobody can play|may still (play|be able to play)/, "no advice that contradicts it");
+  mock.navidromeJobs([{ account: 44, name: "jo", waiting: true, cutoff: true, retained: false, trying_minutes: 1, problem: "unreachable" }]);
+  await page.fire(2500);
+  await settle();
+  assert.match(page.from("navidrome-jobs").textContent, /Waiting for 1 minute\./);
+});
+
+test("A2 review 6: nothing of the shell before the server confirms the session, and a self-reset code has the screen to itself", async () => {
+  const mock = adminStandIn();
+  const sessionStorage = memoryStorage();
+  const first = loadPage(mock.fetch, { sessionStorage });
+  await first.signIn("owner@example.test", adminPassword);
+  await settle();
+  first.windowEvents.get("pagehide")();
+  const gate = deferred();
+  let held = true;
+  const page = loadPage(async (path, options) => {
+    if (path === "/nexus/api/admin/diagnostics-default" && held) {
+      held = false;
+      await gate.promise;
+    }
+    return mock.fetch(path, options);
+  }, { sessionStorage });
+  assert.equal(page.from("admin").hidden, true);
+  /* The tab is hidden and shown again while the server's answer is still out. */
+  page.setHidden(true);
+  page.setHidden(false);
+  assert.equal(page.from("admin").hidden, true, "the shell does not appear before the session is confirmed");
+  assert.equal(page.from("resume-view").hidden, false);
+  gate.release();
+  await settle();
+  await settle();
+  assert.equal(page.from("admin").hidden, false);
+  page.setHidden(true);
+  assert.equal(page.from("admin").hidden, true);
+  page.setHidden(false);
+  assert.equal(page.from("admin").hidden, false, "once confirmed, coming back to the tab shows it");
+
+  /* Resetting your own password: the session is over, so the admin page goes, and the code stands alone. */
+  let ended = false;
+  const own = loadPage(async (path, options) => {
+    if (ended && path.startsWith("/nexus/api/admin/")) return new Response('{"refused":{"not_signed_in":"session_ended"}}', { status: 401 });
+    if (path === "/nexus/api/admin/accounts") return new Response(JSON.stringify({ done: { rows: [{ ...ownerRow, music: "set" }], more: false } }));
+    if (path === "/nexus/api/admin/reset-password") ended = true;
+    return mock.fetch(path, options);
+  });
+  await own.signIn("owner@example.test", adminPassword);
+  await settle();
+  own.press("accounts-list", "Reset password");
+  await own.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(own.from("new-code").open, true);
+  assert.equal(own.from("code-value").textContent, code);
+  assert.equal(own.from("admin").hidden, true, "nothing of the admin page behind the code");
+  assert.equal(own.from("reset-view").hidden, false);
+  assert.equal(own.from("signin-view").hidden, true);
+  assert.equal(own.from("accounts-list").children.length, 0);
+  assert.equal(own.from("identity").textContent, "");
+  own.setHidden(true);
+  own.setHidden(false);
+  assert.equal(own.from("admin").hidden, true);
+  own.click("code-done");
+  assert.equal(own.from("reset-view").hidden, true);
+  assert.equal(own.from("signin-view").hidden, false);
+  assert.match(own.from("status").textContent, /^Your password was reset/);
+  assert.equal(own.context.document.activeElement, own.from("email"));
+});
+
+test("A2 fonts: the apps' two typefaces are subsets inside the hashed stylesheet, and the policy allows fonts from data: and nothing else new", () => {
+  /* The whole policy, directive by directive: anything added to it fails here. */
+  const policy = route.match(/const CSP: &str = concat!\(([\s\S]*?)\);/)[1]
+    .split("\n").map(line => line.trim()).filter(line => line.startsWith('"'))
+    .map(line => line.replace(/^"|",?$/g, "")).join("");
+  const directives = policy.split(";").map(each => each.trim()).filter(Boolean);
+  assert.equal(directives.length, 10, policy);
+  assert.equal(directives[0], "default-src 'none'");
+  assert.match(directives[1], /^script-src 'sha256-[A-Za-z0-9+/]{43}='$/);
+  assert.match(directives[2], /^style-src 'sha256-[A-Za-z0-9+/]{43}='$/);
+  assert.deepEqual(directives.slice(3), ["font-src data:", "connect-src 'self'", "base-uri 'none'", "form-action 'none'",
+    "frame-ancestors 'none'", "require-trusted-types-for 'script'", "trusted-types 'none'"]);
+  assert.equal(policy.match(/data:/g).length, 1, "data: is for fonts alone");
+  assert.doesNotMatch(policy, /\*|https?:|blob:|unsafe-|strict-dynamic/);
+
+  /* Three faces, each a WOFF2 subset written into the stylesheet; no font, image or sheet comes from anywhere else. */
+  const faces = [...style.matchAll(/@font-face \{ font-family: "([^"]+)"; font-weight: ([0-9 ]+); font-style: normal; font-display: swap; src: url\(data:font\/woff2;base64,([^)]*)\) format\("woff2"\); unicode-range: ([^;]+); \}/g)];
+  assert.deepEqual(faces.map(face => face[1] + " " + face[2]), ["Hanken Grotesk 400 500", "Hanken Grotesk 600 700", "Bricolage Grotesque 600 800"]);
+  let bytes = 0;
+  for (const [, , , payload] of faces) {
+    assert.match(payload, /^(?:[A-Za-z0-9+=]|\/(?!\/)|%2F)+$/, "base64, with no two slashes in a row");
+    const font = Buffer.from(decodeURIComponent(payload), "base64");
+    assert.equal(font.subarray(0, 4).toString("latin1"), "wOF2");
+    bytes += font.length;
+  }
+  assert.ok(bytes > 20_000 && bytes < 45_000, "the fonts' weight stays sensible: " + bytes);
+  assert.equal([...html.matchAll(/url\(/g)].length, 3, "the three faces are the page's only url()");
+  assert.doesNotMatch(html, /@import|<link\b|<img\b|\ssrc=/i);
+  assert.match(style, /font: 400 15px\/1\.5 "Hanken Grotesk", "Segoe UI Variable Text", "Segoe UI", system-ui/, "the system's faces stay, for characters outside the subsets");
+  assert.match(style, /--display: "Bricolage Grotesque", "Segoe UI Variable Display", "Segoe UI", system-ui/);
+  /* The licence's notices: in the stylesheet, and its text beside the page. */
+  assert.match(style, /Copyright 2022 The Bricolage Grotesque Project Authors/);
+  assert.match(style, /Copyright 2023 The Hanken Grotesk Project Authors/);
+  assert.match(style, /licensed under the SIL Open Font License, Version 1\.1/);
+  for (const licence of ["OFL-BricolageGrotesque.txt", "OFL-HankenGrotesk.txt"]) {
+    assert.match(readFileSync(new URL("./" + licence, import.meta.url), "utf8"), /SIL OPEN FONT LICENSE Version 1\.1/);
+  }
 });
