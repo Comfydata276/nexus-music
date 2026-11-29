@@ -523,20 +523,21 @@ impl Controller {
     fn read_released_recent(self: &Rc<Self>) {
         let Some(client) = self.client() else { return };
         let generation = self.session.load(Ordering::SeqCst);
+        let live = self.session.clone();
         let permit = self.legacy_sharing.permit();
         let device = self.device();
         let cleared_at = self.history_cleared_at.get();
         self.api_pool.spawn(move || {
-            let Ok(answers) = read_legacy(&client, |_| {}, || permit.load(Ordering::Acquire)) else { return };
+            let active = || permit.load(Ordering::Acquire) && live.load(Ordering::SeqCst) == generation;
+            if !active() {
+                return;
+            }
+            let Ok(answers) = read_legacy(&client, |_| {}, active) else { return };
             let Outcome::Go(plan) = settle(&device, &answers) else { return };
             let mut take = plan.take;
             take.history.retain(|(_, at)| *at > cleared_at);
-            let songs = take.history.iter().take(HISTORY_LENGTH).filter_map(|(id, _)| {
-                if !permit.load(Ordering::Acquire) {
-                    return None;
-                }
-                Some((id.clone(), looked(id, client.song(id))))
-            }).collect();
+            let songs = take.history.iter().take(HISTORY_LENGTH).take_while(|_| active())
+                .map(|(id, _)| (id.clone(), looked(id, client.song(id)))).collect();
             post(move |ctl| ctl.receive_history(generation, take, songs));
         });
     }

@@ -37,14 +37,15 @@ impl SharingWorkers {
     fn new() -> Self {
         Self {
             reads: crate::pool::Pool::new("nexus-share-read", 1, false),
-            recent: crate::pool::Pool::new("nexus-recent-read", 1, false),
+            recent: crate::pool::Pool::new("nexus-recent-read", 2, false),
             writes: crate::pool::Pool::new("nexus-share-write", 1, false),
         }
     }
 }
 
-// Serial record/queue reads, one independent Recent read and one write leave
-// a feature slot free. The separate account-call reserve stays untouched.
+// Serial record/queue reads and one write use two feature slots. Two Recent
+// readers let the new session proceed while an outgoing read drains. The
+// separate account-call reserve stays untouched.
 static HTTP: std::sync::LazyLock<SharingWorkers> = std::sync::LazyLock::new(SharingWorkers::new);
 
 pub(crate) type Opened = Option<(Entry, io::Result<Projection>, Option<(String, bool)>)>;
@@ -988,16 +989,19 @@ mod tests {
     use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
 
     #[test]
-    fn recent_can_start_while_record_and_queue_work_is_pending() {
+    fn recent_can_start_while_other_reads_and_a_previous_recent_are_pending() {
         use std::sync::mpsc;
         let workers = SharingWorkers::new();
         let (started, observed) = mpsc::channel();
         let (release_read, wait_read) = mpsc::channel();
         let (release_write, wait_write) = mpsc::channel();
+        let (release_recent, wait_recent) = mpsc::channel();
         let read = started.clone();
         workers.reads.spawn(move || { read.send("read").unwrap(); let _ = wait_read.recv(); });
         let write = started.clone();
         workers.writes.spawn(move || { write.send("write").unwrap(); let _ = wait_write.recv(); });
+        let previous_recent = started.clone();
+        workers.recent.spawn(move || { previous_recent.send("previous recent").unwrap(); let _ = wait_recent.recv(); });
         let recent = started.clone();
         workers.recent.spawn(move || { recent.send("recent").unwrap(); });
         let read = started.clone();
@@ -1005,12 +1009,13 @@ mod tests {
         workers.reads.spawn(move || { let _ = started.send("third read"); });
         let mut occupied = std::array::from_fn(|_| observed.recv_timeout(Duration::from_secs(2)).unwrap());
         occupied.sort();
-        assert_eq!(occupied, ["read", "recent", "write"]);
+        assert_eq!(occupied, ["previous recent", "read", "recent", "write"]);
         assert!(observed.recv_timeout(Duration::from_millis(35)).is_err());
         release_read.send(()).unwrap();
         assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), "second read");
         assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), "third read");
         release_write.send(()).unwrap();
+        release_recent.send(()).unwrap();
     }
 
     #[test]
