@@ -541,6 +541,47 @@ fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
 }
 
 #[test]
+fn a_running_session_can_gain_lose_and_regain_linking() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, false);
+    let initial = configure(&mut client, scope, true, u64::MAX);
+    assert!(!opens(&initial) && fetches(&initial).is_empty());
+
+    fn hello_ask(update: LineUpdate) -> u64 {
+        let [Do::Ask(ask)] = update.things.as_slice() else { panic!("one verification ask") };
+        assert!(ask.url.ends_with(proto::HELLO) && ask.authorization.is_none());
+        ask.id
+    }
+    let answer = |client: &mut Client, ask, at, has_live| {
+        let mut has = vec![proto::HAS_ACCOUNTS];
+        if has_live { has.push(proto::HAS_LIVE); }
+        let hello = proto::Hello::new(Version::parse("0.1.0").unwrap(), scope.backend, SPEAKS, &has).unwrap();
+        client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, at, &given())
+    };
+
+    let ask = hello_ask(drive(&mut client, 1, LineEvent::CheckHello { scope }));
+    assert!(drive(&mut client, 2, LineEvent::CheckHello { scope }).things.is_empty());
+    let gained = answer(&mut client, ask, 3, true);
+    let permit = opening(&gained);
+    assert_eq!(fetches(&gained).len(), 3);
+    assert!(matches!(client.waits_for_line(permit, 4), Some(LineSend::Upgrade(_))));
+
+    let refused = drive(&mut client, 5, LineEvent::Rejected { line: permit.line, status: 404, body: AnswerBody::new(Vec::new()) });
+    assert!(cancelled(&refused, permit.line));
+    let lost = answer(&mut client, hello_ask(refused), 6, false);
+    assert!(lost.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unsupported, .. })));
+    assert_eq!(lost.next_ms, None);
+    let retry = drive(&mut client, line::RECONCILE_MS, LineEvent::Refresh { scope });
+    assert!(!opens(&retry) && fetches(&retry).is_empty());
+
+    let ask = hello_ask(drive(&mut client, line::RECONCILE_MS + 1, LineEvent::CheckHello { scope }));
+    let regained = answer(&mut client, ask, line::RECONCILE_MS + 2, true);
+    assert_ne!(opening(&regained).line, permit.line);
+    assert_eq!(fetches(&regained).len(), 3);
+    assert_eq!(client.app_session().unwrap().scope, scope);
+}
+
+#[test]
 fn ordinary_hello_offline_and_network_calls_drive_status_and_the_next_wake() {
     let mut client = Client::default();
     let start = start_saved(&mut client, 10);

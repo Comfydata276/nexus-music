@@ -89,7 +89,7 @@ impl Entry {
         let path = profile::path(settings, scope);
         let kept = !matches!(std::fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound);
         let draft = || std::fs::symlink_metadata(path.with_extension("local.json")).is_ok();
-        (kept || crate::nexus::shared_state_test() || draft()).then_some(Self { scope, life, path, legacy, kept })
+        (kept || crate::nexus::shared_state_enabled() || draft()).then_some(Self { scope, life, path, legacy, kept })
     }
 
     fn adopted(&self, folder: &str, settings: &config::Settings, notes: &Path, replace: bool) -> io::Result<Profile> {
@@ -266,7 +266,7 @@ impl Controller {
         self.end_shared_profile();
         let serial = self.sharing.serial.get();
         let entry = entry.filter(|entry| {
-            if entry.kept || crate::nexus::shared_state_test() {
+            if entry.kept || crate::nexus::shared_state_enabled() {
                 return true;
             }
             let draft = entry.draft();
@@ -403,7 +403,7 @@ impl Controller {
         self.shared_recent_life(&entry, current.map(|now| now.life).unwrap_or(entry.life));
         let cap = current.filter(|now| now.verified).map(|now| crate::nexus::sharing_supported(now.scope()));
         let phase = self.sharing.phase.get();
-        let mode = profile::mode(entry.kept, crate::nexus::shared_state_test(), cap);
+        let mode = profile::mode(entry.kept, crate::nexus::shared_state_enabled(), cap);
         self.ui.global::<crate::ui::Settings>().set_nexus_shared(entry.kept);
         match phase {
             Phase::Blocked => self.sync_says("This account's shared choices couldn't be opened on this PC."),
@@ -430,9 +430,8 @@ impl Controller {
                     self.fence_legacy_sharing();
                     use nexus_core::nexus::client::LineStatus;
                     self.sync_says(match cap {
-                        Some(false) => LineStatus::Unsupported.sharing_words(),
                         Some(true) => LineStatus::Disabled.sharing_words(),
-                        None => LineStatus::Unavailable.sharing_words(),
+                        _ => LineStatus::Unavailable.sharing_words(),
                     });
                 }
                 Mode::Shared if phase != Phase::Kept => self.begin_shared_cutover(entry),

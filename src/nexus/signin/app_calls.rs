@@ -13,7 +13,7 @@ use crate::nexus::clock::Observation;
 
 use crate::app_nexus_calls::{self, Context, Driver, TimedReply};
 
-static PUBLISHED: Mutex<Option<AppSession>> = Mutex::new(None);
+static PUBLISHED: Mutex<(Option<AppSession>, bool)> = Mutex::new((None, false));
 static PENDING: LazyLock<Mutex<HashMap<u64, Pending>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 
@@ -39,7 +39,7 @@ fn context() -> Option<Context> {
         return None;
     }
     let live = machine().client.app_session()?;
-    let kept = (*PUBLISHED.lock().ok()?)?;
+    let kept = PUBLISHED.lock().ok()?.0?;
     if live.scope != kept.scope {
         return None;
     }
@@ -49,7 +49,8 @@ fn context() -> Option<Context> {
 // Publish after the worker has applied the session's keep and journal effects. Compare
 // with the persisted view because the reducer may already have taken another step.
 pub(super) fn publish() {
-    let state = machine().client.app_session().filter(|app| {
+    let machine = machine();
+    let state = machine.client.app_session().filter(|app| {
         let view = view();
         let Some(saved) = view.record.saved.as_ref() else { return false };
         let scope = app.scope;
@@ -59,21 +60,26 @@ pub(super) fn publish() {
             && saved.get("life").and_then(|life| life.as_u64()) == Some(scope.life)
             && saved.get("restore").and_then(|restore| restore.as_u64()) == Some(scope.restore)
     });
+    let supported = state.is_some() && machine.client.line_supported();
+    drop(machine);
     let changed = {
         let mut prior = PUBLISHED.lock().unwrap_or_else(|poison| poison.into_inner());
-        if *prior == state {
+        if *prior == (state, supported) {
             return;
         }
-        let changed = match (*prior, state) {
+        let changed = match (prior.0, state) {
             (Some(before), Some(now)) => !before.scope.same_session(now.scope)
                 || before.offline != now.offline || before.verified != now.verified,
             _ => true,
         };
-        *prior = state;
+        *prior = (state, supported);
         changed
     };
     crate::listening::session_changed();
-    crate::controller::post(|ctl| ctl.shared_session_changed());
+    crate::controller::post(|ctl| {
+        ctl.link_account();
+        ctl.shared_session_changed();
+    });
     if changed {
         crate::requests::refresh();
     }

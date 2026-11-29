@@ -40,6 +40,8 @@ pub enum LineEvent {
         cursors: LineCursors,
     },
     Reconnect { scope: AppScope },
+    /// Recheck capability on the signed-in origin without restarting the account.
+    CheckHello { scope: AppScope },
     /// A fresh HTTP read opportunity, on foreground entry or after an accepted write.
     Refresh { scope: AppScope },
     Tick { scope: AppScope },
@@ -450,6 +452,15 @@ impl Client {
         }
     }
 
+    pub(super) fn check_line_hello(&mut self, scope: AppScope, out: &mut Vec<Do>) {
+        if self.app_session().is_none_or(|session| session.scope != scope || session.offline) {
+            return;
+        }
+        if let Some(origin) = self.live.as_ref().and_then(|live| live.saved.as_ref()).map(|saved| saved.nexus.clone()) {
+            self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out);
+        }
+    }
+
     fn same_line_scope(&self, scope: AppScope) -> bool {
         self.app_session().is_some_and(|session| session.scope == scope)
     }
@@ -539,7 +550,8 @@ impl Client {
         self.fence_line();
         let current = match &event {
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
-            | LineEvent::Refresh { scope } | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
+            | LineEvent::CheckHello { scope } | LineEvent::Refresh { scope }
+            | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
             LineEvent::Upgraded { line } | LineEvent::Rejected { line, .. } | LineEvent::Closed { line }
             | LineEvent::Text { line, .. } | LineEvent::Malformed { line } | LineEvent::Peer { line, .. } => self.line.accepts(*line),
         };
@@ -558,6 +570,7 @@ impl Client {
                     }
                 }
                 LineEvent::Tick { .. } => {}
+                LineEvent::CheckHello { scope } => self.check_line_hello(scope, &mut update.things),
                 LineEvent::Refresh { .. } => self.line.fetch_all(),
                 LineEvent::Fetched { fetch, page, .. } => {
                     for kind in Kind::ALL {
@@ -619,6 +632,8 @@ impl Client {
         self.line.cancel();
         if matches!(answer, Outcome::Refused(Why::SessionEnded | Why::DataPutBack | Why::Incompatible { .. }, _)) {
             self.apply_line_outcome(answer, given, things);
+        } else if matches!(status, 404 | 405) && let Some(scope) = self.line.policy.as_ref().map(|policy| policy.scope) {
+            self.check_line_hello(scope, things);
         }
     }
 

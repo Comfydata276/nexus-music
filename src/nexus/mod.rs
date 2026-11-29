@@ -204,7 +204,7 @@ pub(crate) fn send_link(event: nexus_core::nexus::client::LineEvent) {
     signin::line_event(event);
 }
 
-pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, bool)> {
+pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, Option<bool>)> {
     signin::link_account()
 }
 
@@ -220,12 +220,9 @@ pub(crate) fn link_now_ms() -> u64 {
     live::now_ms()
 }
 
-pub(crate) fn steering_test() -> Option<bool> {
-    match test_var("NEXUS_TEST_LIVE_LINE").as_deref() {
-        Some("1") => Some(true),
-        Some("off") => Some(false),
-        _ => None,
-    }
+pub(crate) fn live_line_enabled() -> bool {
+    // Debug builds can switch off live lines with NEXUS_TEST_LIVE_LINE=0.
+    !matches!(test_var("NEXUS_TEST_LIVE_LINE").as_deref(), Some("0" | "off"))
 }
 
 pub(crate) fn set_sharing(scope: nexus_core::nexus::client::AppScope, sharing: bool) {
@@ -252,10 +249,9 @@ pub(crate) fn sharing_line_place(scope: nexus_core::nexus::client::AppScope) -> 
     signin::sharing_line_place(scope)
 }
 
-/// Development builds opt into the new record and queue together. The W11
-/// line setting remains independent, including its explicit Off value.
-pub(crate) fn shared_state_test() -> bool {
-    test_var("NEXUS_TEST_SHARED_STATE").as_deref() == Some("1")
+pub(crate) fn shared_state_enabled() -> bool {
+    // Debug builds can switch off shared state with NEXUS_TEST_SHARED_STATE=0.
+    test_var("NEXUS_TEST_SHARED_STATE").as_deref() != Some("0")
 }
 
 pub(crate) fn sharing_supported(scope: nexus_core::nexus::client::AppScope) -> bool {
