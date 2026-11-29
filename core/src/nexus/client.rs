@@ -973,6 +973,7 @@ pub struct Client {
     line: live_line::LiveLine,
     line_network_down: bool,
     line_hello: Vec<(String, BackendId)>,
+    overview_hello: Vec<(String, BackendId)>,
 }
 
 /// A sign-out told across the fence, with where it goes and for which backend.

@@ -1,0 +1,388 @@
+//! The account's listening overview. The server supplies checked records from
+//! every device. Both apps use the same periods, meanings and display words.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Datelike, Days, Months, NaiveDate, TimeDelta, TimeZone};
+use serde::Serialize;
+use serde_json::value::RawValue;
+
+use super::{Kind, PLAY_MAX_MS, PlayedFrom, Record, TEXT_CHARS, TIME_MAX_MS, clean_display_text};
+use crate::nexus::account::{self, Reply, ReplyResult, RequestHead};
+use crate::nexus::wire::{self, BadMessage, Fields, Value};
+
+pub const PATH: &str = "/nexus/api/events/overview";
+pub const REPLY_BYTES: usize = 128 * 1024;
+pub const TOP_SONGS: usize = 25;
+pub const TOP_GROUPS: usize = 10;
+pub const START_LIMIT: u64 = 32_000;
+
+pub const PERIODS: [&str; 4] = ["Today", "This week", "This month", "All time"];
+pub const ALL: usize = 3;
+const FIRST_YEAR: usize = 1000;
+const LAST_YEAR: usize = 9999;
+
+pub const TITLE: &str = "Your stats";
+pub const TOP_ARTISTS_TITLE: &str = "Top artists";
+pub const TOP_ALBUMS_TITLE: &str = "Top albums";
+pub const TOP_PLAYLISTS_TITLE: &str = "Top playlists";
+pub const TOP_SONGS_TITLE: &str = "Top songs";
+pub const UNNAMED_PLAYLIST: &str = "Playlist name unavailable";
+pub const UPDATE_SERVER: &str = "Update your Nexus server to see account-wide stats.";
+pub const CAPABILITY: &str = "stats_overview";
+pub const RECORDING_COPIES: &str = "Your server's admin can see what you listened to and keep a copy. You can delete your listening history from Your stats. The server keeps its nightly backups for seven nights. Copies already taken stay with whoever took them.";
+pub const CHECKING: &str = "Getting your stats from your Nexus server…";
+pub const UNREACHABLE: &str = "Couldn't reach your Nexus server. Try again when it's available.";
+pub const OFFLINE: &str = "Turn off Offline mode to see your stats.";
+pub const SIGN_IN: &str = "Sign in to Nexus Music to see your stats.";
+pub const UNAVAILABLE: &str = "Your Nexus server couldn't provide your stats. Try again.";
+pub const REFRESH: &str = "Refresh";
+pub const DELETE_HISTORY: &str = "Delete history…";
+pub const DELETED: &str = "Your listening history was deleted.";
+pub const ABOUT: &str = "These are song starts your Nexus server recorded across your devices. Listening time uses the time heard when a device records the end of a song. Genre isn't recorded.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Span {
+    pub from_ms: u64,
+    pub before_ms: u64,
+}
+
+impl Value for Span {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        let span = Self { from_ms: fields.get("from_ms")?, before_ms: fields.get("before_ms")? };
+        span.check()?;
+        Ok(span)
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        if self.from_ms >= self.before_ms || self.before_ms > TIME_MAX_MS + 1 {
+            return Err(BadMessage::Form);
+        }
+        Ok(())
+    }
+}
+
+fn midnight<T: TimeZone>(day: NaiveDate, zone: &T) -> u64 {
+    let Some(midnight) = day.and_hms_opt(0, 0, 0) else { return 0 };
+    // Offset changes at midnight can skip part of a day, or a whole date.
+    (0..=1_440).find_map(|minute| {
+        let local = midnight.checked_add_signed(TimeDelta::minutes(minute))?;
+        zone.from_local_datetime(&local).earliest()
+    }).map_or(0, |at| at.timestamp_millis().max(0) as u64)
+}
+
+/// Use the viewer's local calendar, including its offset at each boundary.
+pub fn span<T: TimeZone>(period: usize, now: &DateTime<T>) -> Span {
+    let today = now.date_naive();
+    let zone = now.timezone();
+    let began = |day| midnight(day, &zone);
+    let months_back = |count| today.checked_sub_months(Months::new(count)).map_or(0, began);
+    let year_began = |year| NaiveDate::from_ymd_opt(year, 1, 1).map_or(0, began);
+    let tomorrow = today.succ_opt().map_or(TIME_MAX_MS + 1, began).clamp(1, TIME_MAX_MS + 1);
+    let (from_ms, before_ms) = match period {
+        0 => (began(today).min(tomorrow - 1), tomorrow),
+        1 => (began(today - Days::new(today.weekday().num_days_from_monday().into())), tomorrow),
+        2 => (began(today.with_day(1).unwrap_or(today)), tomorrow),
+        4 => (months_back(3), tomorrow),
+        5 => (months_back(6), tomorrow),
+        6 => (months_back(12), tomorrow),
+        FIRST_YEAR..=LAST_YEAR => {
+            let end = if period == LAST_YEAR { TIME_MAX_MS + 1 } else { year_began(period as i32 + 1).max(1) };
+            (year_began(period as i32).min(end - 1), end)
+        }
+        _ => (0, TIME_MAX_MS + 1),
+    };
+    Span { from_ms, before_ms }
+}
+
+pub fn filters<T: TimeZone>(first_ms: Option<u64>, now: &DateTime<T>) -> Vec<(String, usize)> {
+    let mut filters = vec![
+        ("Everything".into(), ALL),
+        ("Last 3 months".into(), 4),
+        ("Last 6 months".into(), 5),
+        ("Last 12 months".into(), 6),
+    ];
+    let first = first_ms.and_then(|ms| DateTime::from_timestamp_millis(ms as i64))
+        .map(|at| at.with_timezone(&now.timezone()).year().max(1970));
+    if let Some(first) = first.filter(|first| *first < now.year()) {
+        filters.extend((first..=now.year()).rev().map(|year| (year.to_string(), year as usize)));
+    }
+    filters
+}
+
+pub fn empty(period: usize) -> &'static str {
+    match period {
+        0 => "No song starts recorded today.",
+        1 => "No song starts recorded this week.",
+        2 => "No song starts recorded this month.",
+        ALL => "No song starts recorded yet.",
+        _ => "No song starts recorded in this period.",
+    }
+}
+
+pub fn partial() -> String {
+    format!("Showing the latest {} song starts in this period.", grouped(START_LIMIT))
+}
+
+fn grouped(number: u64) -> String {
+    let digits = number.to_string();
+    let mut grouped = String::new();
+    for (position, digit) in digits.chars().enumerate() {
+        if position > 0 && (digits.len() - position) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+pub fn starts(count: u64) -> String {
+    format!("{} {}", grouped(count), if count == 1 { "start" } else { "starts" })
+}
+
+wire::object! {
+    Request { head: RequestHead, span: Span }
+    check(request) { request.span.check() }
+}
+
+impl wire::Message for Request {
+    const MAX_BYTES: usize = account::SMALL_REQUEST_MAX_BYTES;
+}
+
+/// A ranked group. For songs key is the recorded ID, name the title, detail
+/// the displayed artist and album the displayed album. For an album, name
+/// and detail hold the title and artist. A playlist uses just its recorded ID.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct Rank {
+    pub key: String,
+    pub name: String,
+    pub detail: String,
+    pub album: String,
+    pub starts: u64,
+}
+
+impl std::fmt::Debug for Rank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Rank(..)")
+    }
+}
+
+impl Value for Rank {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        let text = |name| {
+            wire::read_text(fields.0.get(name)?, |value| {
+                (value.chars().take(TEXT_CHARS + 1).count() <= TEXT_CHARS
+                    && !value.chars().any(super::disallowed_display_char)).then(|| value.to_string())
+            }).ok()
+        };
+        Ok(Self {
+            key: text("key").ok_or(BadMessage::Form)?,
+            name: text("name").ok_or(BadMessage::Form)?,
+            detail: text("detail").ok_or(BadMessage::Form)?,
+            album: text("album").ok_or(BadMessage::Form)?,
+            starts: fields.get("starts")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Overview {
+    pub first_ms: Option<u64>,
+    pub starts: u64,
+    pub heard_ms: u64,
+    pub unique_songs: u64,
+    pub unique_artists: u64,
+    pub partial: bool,
+    pub songs: Vec<Rank>,
+    pub artists: Vec<Rank>,
+    pub albums: Vec<Rank>,
+    pub playlists: Vec<Rank>,
+}
+
+impl Value for Overview {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        let list = |name, limit| {
+            let raw = fields.0.get(name).ok_or(BadMessage::Form)?;
+            let rows: Vec<&RawValue> = wire::plain_json(raw.get())?;
+            if rows.len() > limit {
+                return Err(BadMessage::Form);
+            }
+            rows.into_iter().map(Rank::read).collect()
+        };
+        let overview = Self {
+            first_ms: fields.get("first_ms")?,
+            starts: fields.get("starts")?,
+            heard_ms: fields.get("heard_ms")?,
+            unique_songs: fields.get("unique_songs")?,
+            unique_artists: fields.get("unique_artists")?,
+            partial: fields.get("partial")?,
+            songs: list("songs", TOP_SONGS)?,
+            artists: list("artists", TOP_GROUPS)?,
+            albums: list("albums", TOP_GROUPS)?,
+            playlists: list("playlists", TOP_GROUPS)?,
+        };
+        overview.check()?;
+        Ok(overview)
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        if self.first_ms.is_some_and(|ms| ms > TIME_MAX_MS)
+            || self.starts > START_LIMIT
+            || self.heard_ms > self.starts * u64::from(PLAY_MAX_MS)
+            || self.unique_songs > self.starts
+            || self.unique_artists > self.starts
+            || self.songs.len() > TOP_SONGS
+            || [self.artists.len(), self.albums.len(), self.playlists.len()].into_iter().any(|len| len > TOP_GROUPS)
+            || [&self.songs, &self.artists, &self.albums, &self.playlists].into_iter().any(|ranks| {
+                ranks.iter().any(|row| row.starts == 0 || row.starts > self.starts)
+                    || ranks.windows(2).any(|rows| rows[0].starts < rows[1].starts)
+            })
+        {
+            return Err(BadMessage::Form);
+        }
+        Ok(())
+    }
+}
+
+impl ReplyResult for Overview {
+    const MAX_DONE_BYTES: usize = REPLY_BYTES;
+}
+
+pub fn read_reply(status: u16, body: &[u8]) -> Result<Reply<Overview>, BadMessage> {
+    account::read_reply(status, body)
+}
+
+impl Overview {
+    pub fn figures(&self) -> Vec<(String, String)> {
+        fn figure(n: u64, one: &str, many: &str) -> (String, String) {
+            (grouped(n), if n == 1 { one } else { many }.into())
+        }
+        let minutes = self.heard_ms / 60_000;
+        vec![
+            if minutes >= 6_000 { figure(minutes / 60, "hour listened", "hours listened") }
+            else { figure(minutes, "minute listened", "minutes listened") },
+            figure(self.starts, "song start", "song starts"),
+            figure(self.unique_songs, "different song", "different songs"),
+            figure(self.unique_artists, "artist", "artists"),
+        ]
+    }
+}
+
+#[derive(Default)]
+pub struct Tally {
+    starts: u64,
+    heard_ms: u64,
+    partial: bool,
+    songs: HashMap<String, Rank>,
+    artists: HashMap<String, u64>,
+    albums: HashMap<(String, String), u64>,
+    playlists: HashMap<String, u64>,
+}
+
+impl Tally {
+    /// Feed newest starts first so a song's newest recorded tags win. The
+    /// caller joins at most one recorded stop to the start on its own device.
+    pub fn observe(&mut self, record: &Record, heard_ms: Option<u32>) {
+        let Kind::Start { song_id, title, artist, album, from, .. } = record.kind() else { return };
+        if self.starts == START_LIMIT {
+            self.partial = true;
+            return;
+        }
+        self.starts += 1;
+        self.heard_ms += u64::from(heard_ms.unwrap_or_default().min(PLAY_MAX_MS));
+        let artist = clean_display_text(artist);
+        let album = clean_display_text(album);
+        self.songs.entry(song_id.clone()).or_insert_with(|| Rank {
+            key: song_id.clone(), name: clean_display_text(title), detail: artist.clone(), album: album.clone(), starts: 0,
+        }).starts += 1;
+
+        if !artist.is_empty() {
+            *self.artists.entry(artist.clone()).or_default() += 1;
+        }
+        if !album.is_empty() {
+            *self.albums.entry((album, artist)).or_default() += 1;
+        }
+        if let PlayedFrom::Playlist { id } = from {
+            *self.playlists.entry(id.clone()).or_default() += 1;
+        }
+    }
+
+    pub fn finish(self, first_ms: Option<u64>) -> Overview {
+        let unique_songs = self.songs.len() as u64;
+        let unique_artists = self.artists.len() as u64;
+        let rank = |key, name, detail, starts| Rank { key, name, detail, album: String::new(), starts };
+        Overview {
+            first_ms, starts: self.starts, heard_ms: self.heard_ms,
+            unique_songs, unique_artists, partial: self.partial,
+            songs: top(self.songs.into_values(), TOP_SONGS),
+            artists: top(self.artists.into_iter().map(|(name, n)| rank(String::new(), name, String::new(), n)), TOP_GROUPS),
+            albums: top(self.albums.into_iter().map(|((name, artist), n)| rank(String::new(), name, artist, n)), TOP_GROUPS),
+            playlists: top(self.playlists.into_iter().map(|(key, n)| rank(key, String::new(), String::new(), n)), TOP_GROUPS),
+        }
+    }
+}
+
+fn top(rows: impl Iterator<Item = Rank>, limit: usize) -> Vec<Rank> {
+    let mut rows: Vec<_> = rows.collect();
+    rows.sort_unstable_by(|a, b| b.starts.cmp(&a.starts).then((&a.name, &a.detail, &a.key).cmp(&(&b.name, &b.detail, &b.key))));
+    rows.truncate(limit);
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nexus::events::{Began, EventId, Sound};
+
+    #[test]
+    fn periods_use_local_calendar_and_monday() {
+        let zone = chrono::FixedOffset::east_opt(10 * 3600).unwrap();
+        let at = |month, day, hour| zone.with_ymd_and_hms(2026, month, day, hour, 0, 0).unwrap();
+        let now = at(11, 18, 15);
+        assert_eq!(span(0, &now).from_ms, at(11, 18, 0).timestamp_millis() as u64);
+        assert_eq!(span(1, &now).from_ms, at(11, 16, 0).timestamp_millis() as u64);
+        assert_eq!(span(2, &now).from_ms, at(11, 1, 0).timestamp_millis() as u64);
+        assert_eq!(span(4, &now).from_ms, at(8, 18, 0).timestamp_millis() as u64);
+        assert_eq!(span(2026, &now).from_ms, at(1, 1, 0).timestamp_millis() as u64);
+        assert_eq!(span(ALL, &now).from_ms, 0);
+        assert_eq!(filters(Some(1), &now).last().unwrap().1, 1970);
+    }
+
+    #[test]
+    fn figures_and_rankings_come_from_the_recorded_starts_and_duration() {
+        let start = |id: u8, song_id: &str, album: &str, artist: &str, from| Record::new(
+            EventId::from_bytes([id; 16]), u64::from(id),
+            Kind::Start {
+                song_id: song_id.into(), title: "Recorded song".into(), artist: artist.into(), album: album.into(),
+                from, began: Began::PressedHere, sound: Sound::Streamed, position_ms: 0,
+            },
+        ).unwrap();
+        let playlist = || PlayedFrom::Playlist { id: "a-playlist".into() };
+        let mut tally = Tally::default();
+        tally.observe(&start(3, "song-a", "Blue", "Sample Artist", playlist()), Some(30_001));
+        tally.observe(&start(2, "song-a", "Blue", "Sample Artist", PlayedFrom::Queue), None);
+        tally.observe(&start(1, "song-b", "Blue", "Other Artist", playlist()), Some(30_000));
+        let stats = tally.finish(Some(1));
+        assert_eq!(stats.figures(), [
+            ("1".into(), "minute listened".into()), ("3".into(), "song starts".into()),
+            ("2".into(), "different songs".into()), ("2".into(), "artists".into()),
+        ]);
+        assert_eq!(stats.heard_ms, 60_001);
+        assert_eq!(stats.songs[0].key, "song-a");
+        assert_eq!(stats.artists[0].name, "Sample Artist");
+        assert_eq!(stats.albums.len(), 2);
+        assert_eq!(stats.playlists[0].starts, 2);
+    }
+
+    #[test]
+    fn bad_spans_and_oversized_ranks_are_refused() {
+        assert!(wire::read_value::<Span>(br#"{"from_ms":9,"before_ms":9}"#, 64).is_err());
+        let over = Overview { starts: START_LIMIT + 1, ..Overview::default() };
+        assert!(over.check().is_err());
+        let inconsistent = Overview { starts: 1, unique_songs: 2, ..Overview::default() };
+        assert!(inconsistent.check().is_err());
+    }
+}

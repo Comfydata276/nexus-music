@@ -430,6 +430,7 @@ mod tests {
             nexus_core::nexus::events::SEND_PATH,
             nexus_core::nexus::events::DELETE_PATH,
             crate::events::STATS_PATH,
+            nexus_core::nexus::events::stats::PATH,
             crate::diag::SEND_PATH,
             crate::diag::LIST_PATH,
         ] {

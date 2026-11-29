@@ -36,5 +36,8 @@ pub fn version() -> Version {
 /// The `hello` of a backend with this id: it has accounts (S8), so `has` names them (design
 /// 18; an app refuses to sign in to a backend that does not).
 pub fn hello(id: nexus_core::nexus::proto::BackendId) -> Hello {
-    Hello::for_accounts(version(), id, SPEAKS)
+    Hello::new(version(), id, SPEAKS, &[
+        nexus_core::nexus::proto::HAS_ACCOUNTS,
+        nexus_core::nexus::events::stats::CAPABILITY,
+    ]).expect("valid backend capabilities")
 }

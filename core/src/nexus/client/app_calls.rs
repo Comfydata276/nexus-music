@@ -59,6 +59,7 @@ pub enum AppResult {
 #[derive(Clone, Copy)]
 pub(super) enum Endpoint {
     Stats,
+    StatsOverview,
     Grant,
     Delete,
     Requests,
@@ -69,6 +70,7 @@ impl Endpoint {
     fn at(path: &str) -> Option<Self> {
         Some(match path {
             events::STATS_PATH => Self::Stats,
+            events::stats::PATH => Self::StatsOverview,
             account::GRANT => Self::Grant,
             account::DELETE_LISTENING_DATA => Self::Delete,
             requests::REQUESTS => Self::Requests,
@@ -83,6 +85,7 @@ impl Endpoint {
     fn path(self) -> &'static str {
         match self {
             Self::Stats => events::STATS_PATH,
+            Self::StatsOverview => events::stats::PATH,
             Self::Grant => account::GRANT,
             Self::Delete => account::DELETE_LISTENING_DATA,
             Self::Requests => requests::REQUESTS,
@@ -93,6 +96,7 @@ impl Endpoint {
     pub(super) fn limits(self) -> (u64, usize) {
         match self {
             Self::Stats => (CALL_WITHIN_MS, events::STATS_REPLY_BYTES),
+            Self::StatsOverview => (CALL_WITHIN_MS, events::stats::REPLY_BYTES),
             Self::Grant | Self::Delete => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
             Self::Requests => (35_000, requests::LIST_REPLY_MAX_BYTES),
             Self::Sharing(SharingPost::Read(_)) => (CALL_WITHIN_MS, account::LIST_REPLY_MAX_BYTES),
@@ -104,6 +108,7 @@ impl Endpoint {
     fn read(self, scope: AppScope, device: u64, bytes: &[u8]) -> Result<Option<write::Identity>, account::BadMessage> {
         let head = match self {
             Self::Stats => account::read::<events::StatsRequest>(bytes)?.head,
+            Self::StatsOverview => account::read::<events::stats::Request>(bytes)?.head,
             Self::Grant => {
                 let ask = account::read::<account::GrantRequest>(bytes)?;
                 let account::GrantChange::DeleteListeningData { account, .. } = ask.change;
@@ -142,6 +147,7 @@ impl Endpoint {
         let scope = self.sharing().then_some(scope);
         match self {
             Self::Stats => app_answer(events::read_stats_reply(status, body), scope, |_| None),
+            Self::StatsOverview => app_answer(events::stats::read_reply(status, body), scope, |_| None),
             Self::Grant => app_answer(account::read_reply::<account::GrantIssued>(status, body), scope, |_| None),
             Self::Delete => app_answer(account::read_reply::<SignedOut>(status, body), scope, |_| None),
             Self::Requests => app_answer(requests::read_reply(status, body).map_err(account::BadMessage::from), scope, |_| None),
@@ -216,6 +222,21 @@ impl Client {
             offline: live.offline,
             verified,
         })
+    }
+
+    /// Whether the current, verified server offers the account stats overview.
+    pub fn stats_overview_supported(&self) -> bool {
+        let Some(session) = self.app_session().filter(|session| session.verified) else { return false };
+        self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
+            self.overview_hello.iter().any(|(origin, backend)| *origin == saved.nexus && *backend == session.scope.backend)
+        )
+    }
+
+    pub(super) fn heard_overview_hello(&mut self, origin: &str, hello: &super::proto::Hello) {
+        self.overview_hello.retain(|(at, _)| at != origin);
+        if hello.does(events::stats::CAPABILITY) {
+            self.overview_hello.push((origin.to_owned(), hello.id));
+        }
     }
 
     pub(super) fn post_for_app(&mut self, request: u64, scope: AppScope, path: &str, body: Typed, out: &mut Vec<Do>) -> AppResult {

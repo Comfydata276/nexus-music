@@ -897,6 +897,7 @@ impl Client {
         };
         self.saw(&origin, hello.id);
         self.heard_line_hello(&origin, &hello);
+        self.heard_overview_hello(&origin, &hello);
         self.heard_default(&origin, hello.diagnostics_default());
         self.fence_diagnostics();
         let Some(live) = self.live.as_mut() else { return };
@@ -939,6 +940,7 @@ impl Client {
         let at = pending.origin.origin().to_string();
         self.saw(&at, hello.id);
         self.heard_line_hello(&at, &hello);
+        self.heard_overview_hello(&at, &hello);
         self.heard_default(&at, hello.diagnostics_default());
         self.fence_diagnostics();
         let ours: Speaks = SPEAKS;

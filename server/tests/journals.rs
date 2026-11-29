@@ -389,6 +389,79 @@ fn live_stats_refresh_the_revision_for_a_kept_sessions_delete_grant() {
     assert_eq!(grant(current), 200);
 }
 
+fn overview(fixture: &Fixture, who: &SignedIn, stamp: &Stamp, from_ms: u64, before_ms: u64) -> (events::stats::Overview, Stamp) {
+    let ask = account::encode(&events::stats::Request {
+        head: head(stamp), span: events::stats::Span { from_ms, before_ms },
+    }).unwrap();
+    let (status, body) = fixture.post(events::stats::PATH, Some(who), ask.bytes());
+    let Reply::Done { result, receipt } = events::stats::read_reply(status, &body).expect("well-formed overview") else {
+        panic!("overview refused: {status}");
+    };
+    (result, receipt.stamp)
+}
+
+#[test]
+fn overview_reads_two_devices_and_only_the_sessions_account() {
+    let mut fixture = Fixture::new("overview-account");
+    let code = fixture.set_up();
+    let other_code = fixture.other();
+    fixture.start();
+    let (first, stamp) = fixture.sign_in(with_code(code), 1);
+    let (second, second_stamp) = fixture.sign_in(with_password(), 2);
+    let (other, other_stamp) = fixture.sign_in(with_code(other_code), 3);
+    let (page, page_stamp) = fixture.sign_in_with(with_password(), 4, BROWSER);
+    let stop = |n, playing, heard_ms| Record::new(id(n), 500, Kind::Stop {
+        start: id(playing), position_ms: Some(heard_ms), duration_ms: Some(90_000),
+        heard_ms: Some(heard_ms), why: Stopped::Next,
+    }).unwrap().place(n).unwrap();
+    let playlist_start = Record::new(id(2), 200, Kind::Start {
+        song_id: "test-1".into(), title: "Same song via a playlist".into(), artist: "A private artist".into(),
+        album: "A private album".into(), from: PlayedFrom::Playlist { id: "playlist-1".into() },
+        began: Began::PressedHere, sound: Sound::KeptCopy, position_ms: 0,
+    }).unwrap().place(2).unwrap();
+    for (who, stamp, rows) in [
+        (&first, &stamp, vec![start(1, 100, 0), stop(4, 1, 45_000)]),
+        (&second, &second_stamp, vec![playlist_start, start(3, 300, 0), stop(5, 2, 21_000), stop(6, 1, 90_000)]),
+        (&other, &other_stamp, vec![start(1, 100, 0), stop(8, 1, 90_000)]),
+    ] {
+        let in_flight = batch(stamp, &rows);
+        assert_outcomes(send(&fixture, who, &in_flight), &in_flight, &vec![Outcome::Taken; rows.len()]);
+    }
+    let (stats, receipt) = overview(&fixture, &first, &stamp, 100, 300);
+    assert_eq!(receipt.account, first.person.id);
+    assert_eq!(stats.starts, 2, "a start on the exclusive upper edge is outside the period");
+    assert_eq!(stats.unique_songs, 1, "the same song ID on both devices is one distinct song");
+    assert_eq!(stats.heard_ms, 66_000, "stops after the period count, but only with the original start's device");
+    assert_eq!(stats.songs[0].name, "Same song via a playlist");
+    assert_eq!(stats.playlists[0].key, "playlist-1");
+    assert_eq!(stats.first_ms, Some(100));
+    assert_eq!(overview(&fixture, &second, &second_stamp, 100, 300).0, stats);
+    assert_eq!(overview(&fixture, &other, &other_stamp, 100, 300).0.starts, 1);
+    let ask = account::encode(&events::stats::Request {
+        head: head(&page_stamp), span: events::stats::Span { from_ms: 0, before_ms: 1_000 },
+    }).unwrap();
+    assert_eq!(fixture.post(events::stats::PATH, None, ask.bytes()).0, 401);
+    assert_eq!(fixture.post_with(events::stats::PATH, Some(&page), BROWSER, ask.bytes()).0, 403);
+    assert_eq!(fixture.post(events::stats::PATH, Some(&first), br#"{
+        "head":{"speaks":[1,1],"restore":0},"span":{"from_ms":10,"before_ms":10}
+    }"#).0, 400);
+
+    let latest = fixture.stats(&first, &stamp, None);
+    let Reply::Done { result, receipt } = events::read_stats_reply(200, &latest).unwrap() else {
+        panic!("stats refused");
+    };
+    let erase = events::HistoryDeletion::new(head(&stamp), &receipt.stamp, &result, RequestId::new(128).unwrap()).unwrap();
+    let grant = erase.grant(Password::presented(PASSWORD).unwrap()).unwrap();
+    let (status, body) = fixture.post(account::GRANT, Some(&first), grant.bytes());
+    let change = erase.spend(status, &body).unwrap();
+    let (status, body) = fixture.post(account::DELETE_LISTENING_DATA, Some(&first), change.bytes());
+    assert_eq!(erase.confirmed_life(status, &body).unwrap(), stamp.life + 1);
+    let (empty, after) = overview(&fixture, &second, &second_stamp, 0, 1_000);
+    assert_eq!(after.life, stamp.life + 1);
+    assert_eq!(empty, events::stats::Overview::default());
+    assert_eq!(overview(&fixture, &other, &other_stamp, 0, 1_000).0.starts, 1);
+}
+
 #[test]
 fn a_password_grant_erases_only_its_owners_history_and_fences_old_life() {
     let mut fixture = Fixture::new("life");
@@ -452,6 +525,7 @@ fn a_password_grant_erases_only_its_owners_history_and_fences_old_life() {
         else { panic!("deletion refused") };
     assert_eq!(receipt.stamp.life, stamp.life + 1);
     assert_eq!(count(&fixture, "listening_events"), 0);
+    assert_eq!(overview(&fixture, &who, &stamp, 0, 1_000).0, events::stats::Overview::default());
     assert_eq!(fixture.post(account::DELETE_LISTENING_DATA, Some(&who), delete.bytes()).0, 403);
     let (status, body) = send(&fixture, &who, &old);
     let Reply::Done { result, .. } = account::read_reply::<events::BatchAnswer>(status, &body).unwrap()

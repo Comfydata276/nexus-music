@@ -27,6 +27,8 @@ use crate::accounts::{check::Checked, rows, setup};
 use crate::accounts::session::{Accounts, Answer, refused};
 use crate::store::keeper::Keeper;
 
+mod overview;
+
 pub use events::{STATS_PAGE, STATS_PATH};
 
 #[derive(Clone)]
@@ -35,6 +37,7 @@ pub(crate) struct Calls {
     pub public_origin: Option<Arc<str>>,
     event_slots: Arc<Mutex<HashSet<u64>>>,
     report_slots: Arc<Mutex<HashSet<u64>>>,
+    overview_slots: Arc<tokio::sync::Semaphore>,
     pub budget: u64,
 }
 
@@ -46,6 +49,7 @@ pub(crate) fn router(
         public_origin,
         event_slots: Arc::default(),
         report_slots: Arc::default(),
+        overview_slots: Arc::new(tokio::sync::Semaphore::new(1)),
         budget,
     };
     let routes = Router::new()
@@ -54,6 +58,7 @@ pub(crate) fn router(
         .route(account::DELETE_LISTENING_DATA, post(delete))
         .route(account::GRANT, post(grant))
         .route(STATS_PATH, post(stats))
+        .route(events::stats::PATH, post(overview::overview))
         .route(crate::diag::SEND_PATH, post(crate::diag::send))
         .route(crate::diag::LIST_PATH, post(crate::diag::list))
         .route(crate::diag::ADMIN_PATH, post(crate::diag::admin));
