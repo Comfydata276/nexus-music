@@ -9,7 +9,7 @@ WORKDIR /src
 COPY core core
 COPY server server
 RUN cargo build --release --locked --manifest-path server/Cargo.toml \
-    && mkdir -p /out/data /out/state
+    && mkdir -p /out/data /out/state /out/tmp && chmod 700 /out/tmp
 
 FROM scratch
 COPY --from=build /src/server/target/release/nexus-music-server /nexus-music-server
@@ -17,6 +17,10 @@ COPY --from=build /src/server/target/release/nexus-music-server /nexus-music-ser
 # on each. They are made here only so that the program finds them if none is mounted.
 COPY --from=build --chown=65532:65532 /out/data /data
 COPY --from=build --chown=65532:65532 /out/state /state
+# A temporary folder of its own (S22), the server's user's alone. The program needs none:
+# SQLite keeps its temporary storage in memory (`store::data::connect`). It is here so that
+# nothing in the program, or in a library it uses, ever finds the machine without one.
+COPY --from=build --chown=65532:65532 /out/tmp /tmp
 # Runs as nobody in particular, owning only its two folders.
 USER 65532:65532
 EXPOSE 8080
