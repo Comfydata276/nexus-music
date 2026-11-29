@@ -153,7 +153,7 @@ impl SharingClock {
     }
 }
 
-fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
+pub(super) fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     let mut bytes = [0u8; N];
     getrandom::fill(&mut bytes).map_err(|why| format!("No randomness to make a key with ({why})."))?;
     Ok(bytes)
@@ -657,6 +657,17 @@ impl Keeper {
         Ok(Decided::load(&record, rows.as_ref()))
     }
 
+    pub(crate) fn navidrome(&self) -> &super::navidrome::Settings {
+        &self.store.navidrome
+    }
+
+    pub(crate) fn keep_navidrome(&mut self, settings: super::navidrome::Settings) -> Result<(), Failed> {
+        self.heal()?;
+        let mut next = self.store.clone();
+        next.navidrome = settings;
+        self.write_store(next)
+    }
+
     /// A device id never given before, for a sign-in that may make a device (C3r's `vacant`).
     /// It is made lasting with the store's next write.
     pub fn vacant_device(&mut self) -> u64 {
@@ -769,6 +780,13 @@ impl Keeper {
                     _ if any_code => return refuse("A code was given for an account that was not reset"),
                     _ => {}
                 },
+                Change::ManagedMusicOwner { account, id, .. } => {
+                    if !crate::music::navidrome::valid_id(id) || !update_of(account).is_some_and(|update|
+                        update.data.account.music_managed && matches!(&update.change, DataChange::InstallMusicLogin(_))) {
+                        return refuse("A Navidrome user ID was given without a managed music login");
+                    }
+                    kept.push(change.clone());
+                }
                 Change::Describe { device, .. } => {
                     let fresh = DeviceId::new(device).is_some_and(|id| {
                         effects.updates.iter().zip(numbers).any(|(update, number)| {
@@ -792,6 +810,32 @@ impl Keeper {
             }
         }
         Ok(kept)
+    }
+
+    /// The single-device cutoff is deferred in S20. Keep the session revocation
+    /// and preserve any recovery already required by a restore or switch-off.
+    pub(crate) fn persist_device_revocation(
+        &mut self, effects: &Effects, extra: &[Change<'_>], now: u64,
+    ) -> Result<(), Failed> {
+        if !effects.updates.iter().any(|update| update.music == Some(nexus_core::nexus::kept::MusicRecovery::RotateManaged)) {
+            return self.persist(effects, extra, now);
+        }
+        let updates = effects.updates.iter().map(|update| {
+            let mut kept = nexus_core::nexus::kept::Update {
+                apart_first: update.apart_first.clone(), data: update.data.clone(),
+                change: update.change.clone(), music: update.music, apart_last: update.apart_last.clone(),
+            };
+            if kept.music == Some(nexus_core::nexus::kept::MusicRecovery::RotateManaged) {
+                let prior = self.store.accounts.get(&kept.data.account.id.get())
+                    .and_then(|account| account.apart.account.music_recovery);
+                kept.apart_first.account.music_recovery = prior;
+                kept.apart_last.account.music_recovery = prior;
+                kept.data.account.music_recovery = prior;
+                kept.music = None;
+            }
+            kept
+        }).collect();
+        self.persist(&Effects { high_water: effects.high_water, updates }, extra, now)
     }
 
     /// Keeps what a decision says is to be kept (C3r's `Effects`), **whatever it answered**,
@@ -1421,6 +1465,7 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
         // What only this store knows of requests: each account's switch, and the Lidarr key.
         store.requests = old.requests.clone();
         store.lidarr = old.lidarr.clone();
+        store.navidrome = old.navidrome.clone();
         for (&number, account) in &old.accounts {
             if !view.accounts.contains_key(&number) {
                 let mut tombstone = account.clone();

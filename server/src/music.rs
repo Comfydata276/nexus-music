@@ -82,6 +82,22 @@ impl MusicClient {
 
     /// The same, from its parts (the tests' way in: only the library makes a [`Post`]).
     pub(crate) async fn ask_at(&self, address: &str, path: &str, form: &str) -> Answered {
+        self.request(address, path, Method::POST, None, "application/x-www-form-urlencoded",
+            form.as_bytes(), music::ANSWER_MAX_BYTES, self.within).await
+    }
+
+    pub(crate) async fn native(
+        &self, address: &str, path: &str, method: Method, token: Option<&str>, body: &[u8],
+    ) -> Answered {
+        self.request(address, path, method, token, "application/json", body, 256 * 1024,
+            self.within.min(Duration::from_secs(2))).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request(
+        &self, address: &str, path: &str, method: Method, token: Option<&str>,
+        content_type: &'static str, body: &[u8], ceiling: usize, within: Duration,
+    ) -> Answered {
         let url = url::Url::parse(address).ok()?;
         let port = url.port_or_known_default()?;
         let (connect, name) = match url.host()? {
@@ -91,14 +107,25 @@ impl MusicClient {
         };
         let authority = url[url::Position::BeforeHost..url::Position::AfterPort].to_string();
         let target = format!("{}{}", url.path().trim_end_matches('/'), path);
-        let mut form = Bytes::from(form.as_bytes().to_vec());
-        let answered = tokio::time::timeout(self.within, async {
+        let mut form = Bytes::from(body.to_vec());
+        let mut request = Request::builder()
+            .method(method)
+            .uri(target)
+            .header(HOST, authority)
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_LENGTH, form.len())
+            .header(CONNECTION, "close");
+        if let Some(token) = token {
+            request = request.header("X-ND-Authorization", format!("Bearer {token}"));
+        }
+        let request = request.body(Full::new(form.clone())).ok()?;
+        let answered = tokio::time::timeout(within, async {
             let tcp = TcpStream::connect((connect.as_str(), port)).await.ok()?;
             match url.scheme() {
-                "http" => exchange(tcp, &authority, &target, form.clone()).await,
+                "http" => exchange(tcp, request, ceiling).await,
                 "https" => {
                     let tls = TlsConnector::from(self.tls.clone()).connect(name, tcp).await.ok()?;
-                    exchange(tls, &authority, &target, form.clone()).await
+                    exchange(tls, request, ceiling).await
                 }
                 _ => None,
             }
@@ -115,26 +142,19 @@ impl MusicClient {
 }
 
 /// One request on its own connection, and its answer.
-async fn exchange(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, authority: &str, target: &str, form: Bytes) -> Answered {
+async fn exchange(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, request: Request<Full<Bytes>>, ceiling: usize,
+) -> Answered {
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new().max_buf_size(ANSWER_HEAD_MAX_BYTES).handshake(TokioIo::new(io)).await.ok()?;
     // The connection's driver ends with this exchange however it ends: answered, failed, or
     // dropped part-way by a deadline (the review of S9, S9-3), so no socket outlives it.
     let driving = Driving(tokio::spawn(async move {
         let _ = connection.await;
     }));
-    let request = Request::builder()
-        .method(Method::POST)
-        .uri(target)
-        .header(HOST, authority)
-        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
-        .header(CONTENT_LENGTH, form.len())
-        .header(CONNECTION, "close")
-        .body(Full::new(form))
-        .ok()?;
     let answered = async {
         let response = sender.send_request(request).await.ok()?;
         let status = response.status().as_u16();
-        let body = Limited::new(response.into_body(), music::ANSWER_MAX_BYTES).collect().await.ok()?.to_bytes();
+        let body = Limited::new(response.into_body(), ceiling).collect().await.ok()?.to_bytes();
         Some((status, body.to_vec()))
     }
     .await;
@@ -151,6 +171,8 @@ impl Drop for Driving {
         self.0.abort();
     }
 }
+
+pub(crate) mod navidrome;
 
 #[cfg(test)]
 mod tests;

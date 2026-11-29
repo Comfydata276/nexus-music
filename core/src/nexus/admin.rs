@@ -39,6 +39,8 @@ pub const SET_DIAGNOSTICS_DEFAULT: &str = "/nexus/api/admin/set-diagnostics-defa
 pub const SET_LIDARR: &str = "/nexus/api/admin/set-lidarr";
 pub const GET_LIDARR_SETTING: &str = "/nexus/api/admin/lidarr";
 pub const SET_REQUESTS_ENABLED: &str = "/nexus/api/admin/set-requests-enabled";
+pub const GET_NAVIDROME: &str = "/nexus/api/admin/navidrome";
+pub const CHANGE_NAVIDROME: &str = "/nexus/api/admin/change-navidrome";
 pub const REQUEST_GRANT: &str = "/nexus/api/admin/grant";
 
 // the design does not say the POST spellings. The document alone takes GET.
@@ -47,6 +49,7 @@ pub const POST_PATHS: &[&str] = &[
     RESET_PASSWORD, GET_MUSIC_SERVER, SET_MUSIC_SERVER, SET_MUSIC_LOGIN, LIST_DEVICES,
     FORCE_OUT, GET_DIAGNOSTICS_DEFAULT, SET_DIAGNOSTICS_DEFAULT, SET_REQUESTS_ENABLED,
     GET_LIDARR_SETTING, SET_LIDARR, REQUEST_GRANT, listening::PATH,
+    GET_NAVIDROME, CHANGE_NAVIDROME,
 ];
 
 // §7.2 bounds password-bearing calls at 4 KiB. Use that ceiling for all admin
@@ -143,6 +146,8 @@ pub enum MusicState {
     NoneSet,
     Set,
     TypeAgain,
+    Managed,
+    ManagedUnavailable,
 }
 
 impl wire::Value for MusicState {
@@ -151,6 +156,8 @@ impl wire::Value for MusicState {
             "none_set" => Some(Self::NoneSet),
             "set" => Some(Self::Set),
             "type_again" => Some(Self::TypeAgain),
+            "managed" => Some(Self::Managed),
+            "managed_unavailable" => Some(Self::ManagedUnavailable),
             _ => None,
         })
     }
@@ -302,6 +309,93 @@ impl wire::Value for LidarrSetting {
 object! { DiagnosticsDefault { enabled: bool } }
 
 object! { NewAccount { email: Email, name: Name } }
+object! { GetNavidrome { head: RequestHead } }
+object! { NavidromeSetting { name: Option<Name>, pending: Option<AccountId>, available: bool } }
+object! { NavidromeAdmin { name: Name, password: MusicPassword } }
+object! { NavidromeNewAccount { email: Email, name: Name, username: Name } }
+object! { NavidromeNewUser { account: AccountId, username: Name } }
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavidromeChange {
+    Save(NavidromeAdmin),
+    Forget(()),
+    Add(NavidromeNewAccount),
+    Create(NavidromeNewUser),
+    Renew(AccountId),
+    Remove(AccountId),
+    Resume(AccountId),
+}
+
+impl wire::Value for NavidromeChange {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let (tag, value) = Fields::read(raw)?.select(&[
+            "save", "forget", "add", "create", "renew", "remove", "resume",
+        ])?;
+        match tag {
+            "save" => NavidromeAdmin::read(value).map(Self::Save),
+            "forget" => plain_json::<()>(value.get()).map(Self::Forget),
+            "add" => NavidromeNewAccount::read(value).map(Self::Add),
+            "create" => NavidromeNewUser::read(value).map(Self::Create),
+            "renew" => AccountId::read(value).map(Self::Renew),
+            "remove" => AccountId::read(value).map(Self::Remove),
+            "resume" => AccountId::read(value).map(Self::Resume),
+            _ => Err(BadMessage::Form),
+        }
+    }
+}
+
+impl NavidromeChange {
+    pub fn account(&self) -> Option<AccountId> {
+        match self {
+            Self::Create(user) => Some(user.account),
+            Self::Renew(account) | Self::Remove(account) | Self::Resume(account) => Some(*account),
+            _ => None,
+        }
+    }
+}
+
+pub type ChangeNavidrome = GrantedChange<NavidromeChange>;
+
+// A combined add always returns the Nexus account and its one-time code.
+object! { NavidromeAdded { account: AccountId, code: CodeDelivery, navidrome: Option<NavidromeProblem> } }
+object! { NavidromeApplied { navidrome: Option<NavidromeProblem>, nexus_changed: bool } }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavidromeProblem {
+    LoginRefused,
+    AdminRequired,
+    Unreachable,
+    Incompatible,
+    NameTaken,
+    InvalidName,
+    NeedsAdmin,
+    UserChanged,
+    Pending,
+    SaveFailed,
+    Busy,
+}
+
+impl wire::Value for NavidromeProblem {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        read_text(raw, |tag| match tag {
+            "login_refused" => Some(Self::LoginRefused),
+            "admin_required" => Some(Self::AdminRequired),
+            "unreachable" => Some(Self::Unreachable),
+            "incompatible" => Some(Self::Incompatible),
+            "name_taken" => Some(Self::NameTaken),
+            "invalid_name" => Some(Self::InvalidName),
+            "needs_admin" => Some(Self::NeedsAdmin),
+            "user_changed" => Some(Self::UserChanged),
+            "pending" => Some(Self::Pending),
+            "save_failed" => Some(Self::SaveFailed),
+            "busy" => Some(Self::Busy),
+            _ => None,
+        })
+    }
+}
+
 object! { AccountEnabled { account: AccountId, enabled: bool } }
 object! { AdminRole { account: AccountId, admin: bool } }
 object! { AccountTarget { account: AccountId } }
@@ -399,6 +493,7 @@ pub enum Action {
     SetDiagnosticsDefault(DiagnosticsDefault),
     SetRequestsEnabled(RequestsEnabled),
     SetLidarr(LidarrKeyChange),
+    Navidrome(NavidromeChange),
 }
 
 impl Action {
@@ -413,6 +508,7 @@ impl Action {
             Self::SetRequestsEnabled(change) => Some(change.account),
             Self::CreateAccount(_) | Self::SetMusicServer(_) | Self::SetDiagnosticsDefault(_) |
             Self::SetLidarr(_) => None,
+            Self::Navidrome(change) => change.account(),
         }
     }
 
@@ -429,7 +525,7 @@ impl Action {
                 device: change.device, session: change.session,
             }),
             Self::SetDiagnosticsDefault(change) => AdminAction::SetDiagnosticsDefault(change.enabled),
-            Self::SetRequestsEnabled(_) | Self::SetLidarr(_) => return None,
+            Self::SetRequestsEnabled(_) | Self::SetLidarr(_) | Self::Navidrome(_) => return None,
         })
     }
 }
@@ -439,7 +535,7 @@ impl wire::Value for Action {
         let (action, value) = Fields::read(raw)?.select(&[
             "create_account", "set_account_enabled", "set_admin", "delete_account",
             "reset_password", "set_music_server", "set_music_login", "force_out",
-            "set_diagnostics_default", "set_requests_enabled", "set_lidarr",
+            "set_diagnostics_default", "set_requests_enabled", "set_lidarr", "navidrome",
         ])?;
         match action {
             "create_account" => Email::read(value).map(Self::CreateAccount),
@@ -453,6 +549,7 @@ impl wire::Value for Action {
             "set_diagnostics_default" => DiagnosticsDefault::read(value).map(Self::SetDiagnosticsDefault),
             "set_requests_enabled" => RequestsEnabled::read(value).map(Self::SetRequestsEnabled),
             "set_lidarr" => LidarrKeyChange::read(value).map(Self::SetLidarr),
+            "navidrome" => NavidromeChange::read(value).map(Self::Navidrome),
             _ => Err(BadMessage::Form),
         }
     }
@@ -678,7 +775,7 @@ macro_rules! read_requests {
     };
 }
 
-read_requests!(ListAccounts, ListDevices, GetMusicServer, GetDiagnosticsDefault, GetLidarrSetting);
+read_requests!(ListAccounts, ListDevices, GetMusicServer, GetDiagnosticsDefault, GetLidarrSetting, GetNavidrome);
 
 pub trait ResultBody: wire::Value + Serialize {
     const MAX_BYTES: usize = REPLY_MAX_BYTES;
@@ -693,6 +790,9 @@ impl ResultBody for Devices {
     const MAX_BYTES: usize = LIST_REPLY_MAX_BYTES;
 }
 impl ResultBody for MusicServer {}
+impl ResultBody for NavidromeSetting {}
+impl ResultBody for NavidromeAdded {}
+impl ResultBody for NavidromeApplied {}
 impl ResultBody for LidarrSetting {}
 impl ResultBody for LidarrKeySaved {}
 impl ResultBody for DiagnosticsDefault {}

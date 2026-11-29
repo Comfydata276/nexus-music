@@ -1,0 +1,384 @@
+use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
+
+use axum::{Router, body::Bytes, extract::State, http::{Method, StatusCode, Uri}, response::{IntoResponse, Response}};
+use nexus_core::nexus::{
+    account::{self, AccountId, Name, RequestId, Session},
+    admin::{self, Action, CodeDelivery, MusicPassword, NavidromeChange, NavidromeProblem, Reply},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+use super::{bench::{self, Bench}, music::MusicSide, navidrome::password};
+use crate::music::MusicClient;
+
+#[derive(Default)]
+struct Upstream {
+    users: Vec<Remote>,
+    refused: bool,
+    slow: bool,
+    incompatible: bool,
+    drop_create_reply: bool,
+    writes: usize,
+    logins: usize,
+}
+
+struct Remote {
+    id: String,
+    username: String,
+    password: zeroize::Zeroizing<String>,
+    name: String,
+    email: String,
+    admin: bool,
+}
+
+impl Remote {
+    fn record(&self) -> Value {
+        json!({"id": self.id, "userName": self.username, "name": self.name, "email": self.email,
+            "isAdmin": self.admin, "scrobbleFilter": "", "libraries": [{"id": 1}]})
+    }
+}
+
+fn reply(status: StatusCode, body: Value) -> Response { (status, body.to_string()).into_response() }
+
+async fn handle(State(upstream): State<Arc<Mutex<Upstream>>>, method: Method, uri: Uri, bytes: Bytes) -> Response {
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let slow = upstream.lock().unwrap().slow;
+    if slow {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+    let mut server = upstream.lock().unwrap();
+    let path = uri.path();
+    if path == "/rest/getUser" {
+        let fields: std::collections::HashMap<_, _> = url::form_urlencoded::parse(&bytes).collect();
+        if let Some(user) = server.users.iter().find(|user| fields["u"] == user.username) {
+            let salt = account::MusicSalt::new(&fields["s"]).unwrap();
+            let expected = nexus_core::nexus::music::SaltedToken::from_password(user.password.as_bytes(), salt);
+            assert!(fields["t"] == expected.token().expose_hex().as_str());
+            return reply(StatusCode::OK, json!({"subsonic-response":{"status":"ok","user":{"username":user.username}}}));
+        }
+        return reply(StatusCode::OK, json!({"subsonic-response":{"status":"failed","error":{"code":40}}}));
+    }
+    if path == "/auth/login" {
+        server.logins += 1;
+        if server.incompatible {
+            return reply(StatusCode::OK, json!({"different": true}));
+        }
+        if !server.refused && let Some(user) = server.users.iter().find(|user|
+            body["username"].as_str() == Some(&user.username) && body["password"].as_str() == Some(&user.password))
+        {
+            let token = format!("stub.{}.test", user.id);
+            return reply(StatusCode::OK, json!({"id": user.id, "username": user.username,
+                "isAdmin": user.admin, "token": token}));
+        }
+        return reply(StatusCode::UNAUTHORIZED, json!({"error": "login failed"}));
+    }
+    if path == "/api/user" && method == Method::GET {
+        return reply(StatusCode::OK, json!(server.users.iter().map(Remote::record).collect::<Vec<_>>()));
+    }
+    if path == "/api/user" && method == Method::POST {
+        let name = body["userName"].as_str().unwrap();
+        if server.users.iter().any(|user| user.username.eq_ignore_ascii_case(name)) {
+            return reply(StatusCode::BAD_REQUEST, json!({"errors":{"userName":"ra.validation.unique"}}));
+        }
+        let id = format!("remote-{}", server.writes + 1);
+        let candidate = body["password"].as_str().unwrap();
+        assert_eq!(candidate.len(), 48);
+        assert!(candidate.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(body["isAdmin"], false);
+        server.users.push(Remote { id: id.clone(), username: name.into(), password: zeroize::Zeroizing::new(candidate.into()),
+            name: body["name"].as_str().unwrap().into(), email: body["email"].as_str().unwrap().into(), admin: false });
+        server.writes += 1;
+        if server.drop_create_reply {
+            return reply(StatusCode::OK, json!({"unexpected": true}));
+        }
+        return reply(StatusCode::OK, json!({"id": id}));
+    }
+    if let Some(id) = path.strip_prefix("/api/user/")
+        && let Some(at) = server.users.iter().position(|user| user.id == id) {
+        if method == Method::DELETE {
+            server.users.remove(at);
+            server.writes += 1;
+            return reply(StatusCode::OK, json!({}));
+        }
+        if method == Method::PUT {
+            let user = &mut server.users[at];
+            assert_eq!(body["name"], user.name);
+            assert_eq!(body["email"], user.email);
+            assert_eq!(body["libraries"], user.record()["libraries"]);
+            user.password = zeroize::Zeroizing::new(body["password"].as_str().unwrap().into());
+            server.writes += 1;
+        }
+        return reply(StatusCode::OK, server.users[at].record());
+    }
+    reply(StatusCode::NOT_FOUND, json!({"error":"not found"}))
+}
+
+struct Rig {
+    bench: Bench,
+    staff: account::SignedIn,
+    nexus_password: String,
+    admin_password: zeroize::Zeroizing<String>,
+    member_password: zeroize::Zeroizing<String>,
+    server: Arc<Mutex<Upstream>>,
+    number: u64,
+}
+
+impl Rig {
+    fn new(test: &str, available: bool) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let music = MusicSide::new(MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()).within(Duration::from_millis(250)), address);
+        let (bench, made) = Bench::with_music(test, &[("operator@example.test", true)], music);
+        let nexus_password = password().unwrap().to_string();
+        let admin_password = password().unwrap();
+        let member_password = password().unwrap();
+        let remote = |id: &str, username: &str, password: &str, admin| Remote {
+            id: id.into(), username: username.into(), password: zeroize::Zeroizing::new(password.into()),
+            name: "Sample Music Listener".into(), email: "music@example.test".into(), admin,
+        };
+        let server = Arc::new(Mutex::new(Upstream {
+            users: vec![remote("admin-1", "operator", &admin_password, true),
+                        remote("member-1", "already-there", &member_password, false)],
+            ..Default::default()
+        }));
+        if available {
+            let state = server.clone();
+            bench.runtime.spawn(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let app = Router::new().fallback(handle).with_state(state);
+                while let Ok((socket, _)) = listener.accept().await {
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        let service = hyper::service::service_fn(move |request: hyper::Request<hyper::body::Incoming>| {
+                            app.clone().oneshot(request.map(axum::body::Body::new))
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(hyper_util::rt::TokioIo::new(socket), service).await;
+                    });
+                }
+            });
+        }
+        bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, &nexus_password), 1));
+        let staff = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, &nexus_password), 2));
+        Self { bench, staff, nexus_password, admin_password, member_password, server, number: 10 }
+    }
+
+    fn session(&self) -> Session { Session::from_bytes(*self.staff.session.expose_bytes()) }
+
+    fn grant(&mut self, action: Action) -> (RequestId, account::GrantSecret) {
+        self.number += 1;
+        let request_id = RequestId::new(self.number).unwrap();
+        let request = admin::RequestGrant {
+            head: bench::head(self.staff.restore), change: admin::NamedChange { request_id, action },
+            password: account::Password::presented(&self.nexus_password).unwrap(),
+        };
+        let answer = self.bench.runtime.block_on(self.bench.accounts.admin_grant(self.session(), request));
+        let Reply::Done(account::GrantIssued { grant }) = admin::read_reply(answer.status, answer.body.bytes()).unwrap() else {
+            panic!("no confirmed grant");
+        };
+        (request_id, grant)
+    }
+
+    fn change<T: admin::ResultBody>(&mut self, change: NavidromeChange) -> T {
+        let encoded = zeroize::Zeroizing::new(serde_json::to_vec(&change).unwrap());
+        let (request_id, grant) = self.grant(Action::Navidrome(change));
+        let change = read_change(&encoded, self.staff.restore, request_id, grant);
+        let answer = self.bench.runtime.block_on(self.bench.accounts.change_navidrome(self.session(), change));
+        decode(answer)
+    }
+
+    fn save(&mut self, username: &str, pass: &str) -> Option<NavidromeProblem> {
+        self.change::<admin::NavidromeApplied>(NavidromeChange::Save(admin::NavidromeAdmin {
+            name: Name::new(username).unwrap(), password: MusicPassword::new(pass).unwrap(),
+        })).navidrome
+    }
+
+    fn save_admin(&mut self) { assert_eq!(self.save("operator", &self.admin_password.clone()), None); }
+
+    fn add(&mut self, user: &str, email: &str) -> admin::NavidromeAdded {
+        self.change(NavidromeChange::Add(admin::NavidromeNewAccount {
+            email: account::Email::new(email).unwrap(),
+            name: Name::new("Sample Nexus Listener").unwrap(),
+            username: Name::new(user).unwrap(),
+        }))
+    }
+
+    fn setting(&self) -> admin::NavidromeSetting {
+        decode(self.bench.runtime.block_on(self.bench.accounts.get_navidrome(
+            self.session(), admin::GetNavidrome { head: bench::head(self.staff.restore) },
+        )))
+    }
+
+    fn switch(&mut self, account: AccountId, enabled: bool) -> admin::NavidromeApplied {
+        let (request_id, grant) = self.grant(Action::SetAccountEnabled(admin::AccountEnabled { account, enabled }));
+        let request = admin::SetAccountEnabled { request_id, grant, head: bench::head(self.staff.restore),
+            change: admin::AccountEnabled { account, enabled } };
+        decode(self.bench.runtime.block_on(self.bench.accounts.set_enabled_with_navidrome(self.session(), request)))
+    }
+
+    fn owns(&self, id: AccountId) -> bool {
+        let internal = self.bench.accounts.music.internal.clone();
+        self.bench.runtime.block_on(self.bench.accounts.desk.ask(move |keeper|
+            crate::store::navidrome::owner(keeper, id, &internal).unwrap().is_some())).unwrap()
+    }
+}
+
+fn decode<T: admin::ResultBody>(answer: super::session::Answer) -> T {
+    let Reply::Done(result) = admin::read_reply(answer.status, answer.body.bytes()).unwrap() else {
+        panic!("unexpected refusal (HTTP {})", answer.status);
+    };
+    result
+}
+
+fn read_change(encoded: &[u8], restore: u64, request_id: RequestId, grant: account::GrantSecret) -> admin::ChangeNavidrome {
+    let envelope = zeroize::Zeroizing::new(serde_json::to_vec(&json!({
+        "head": bench::head(restore), "grant": grant, "request_id": request_id,
+        "change": serde_json::from_slice::<Value>(encoded).unwrap(),
+    })).unwrap());
+    admin::read(&envelope).unwrap()
+}
+
+#[test]
+fn admin_login_checked_saved_and_forgotten_without_touching_managed_login() {
+    let mut rig = Rig::new("nav-admin", true);
+    assert_eq!(rig.save("operator", &password().unwrap()), Some(NavidromeProblem::LoginRefused));
+    assert_eq!(rig.save("already-there", &rig.member_password.clone()), Some(NavidromeProblem::AdminRequired));
+    assert!(rig.setting().name.is_none());
+    rig.save_admin();
+    assert_eq!(rig.setting().name.unwrap().as_str(), "operator");
+    let added = rig.add("fan", "fan@example.test");
+    assert!(added.navidrome.is_none() && rig.owns(added.account));
+    let reply: admin::NavidromeApplied = rig.change(NavidromeChange::Forget(()));
+    assert_eq!(reply.navidrome, None);
+    assert!(!rig.setting().available);
+    assert!(rig.owns(added.account));
+    assert_eq!(rig.add("another", "another@example.test").navidrome, Some(NavidromeProblem::NeedsAdmin));
+}
+
+#[test]
+fn dead_or_slow_navidrome_has_a_deadline_and_keeps_no_admin_login() {
+    let mut dead = Rig::new("nav-dead", false);
+    assert_eq!(dead.save("operator", &dead.admin_password.clone()), Some(NavidromeProblem::Unreachable));
+    let mut slow = Rig::new("nav-slow", true);
+    slow.server.lock().unwrap().slow = true;
+    let started = Instant::now();
+    assert_eq!(slow.save("operator", &slow.admin_password.clone()), Some(NavidromeProblem::Unreachable));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(slow.setting().name.is_none());
+}
+
+#[test]
+fn different_api_shape_is_refused_before_any_user_write() {
+    let mut rig = Rig::new("nav-shape", true);
+    rig.server.lock().unwrap().incompatible = true;
+    assert_eq!(rig.save("operator", &rig.admin_password.clone()), Some(NavidromeProblem::Incompatible));
+    assert!(!rig.setting().available);
+    assert_eq!(rig.server.lock().unwrap().writes, 0);
+}
+
+#[test]
+fn duplicate_and_invalid_name_still_issue_nexus_code_and_allow_retry() {
+    let mut rig = Rig::new("nav-duplicate", true);
+    rig.save_admin();
+    let duplicate = rig.add("ALREADY-THERE", "duplicate@example.test");
+    assert_eq!(duplicate.navidrome, Some(NavidromeProblem::NameTaken));
+    assert!(matches!(duplicate.code, CodeDelivery::Issued(_)));
+    assert!(!rig.owns(duplicate.account));
+    assert!(rig.setting().pending.is_none());
+    let invalid = rig.add("not usable / here", "invalid@example.test");
+    assert_eq!(invalid.navidrome, Some(NavidromeProblem::InvalidName));
+    assert!(matches!(invalid.code, CodeDelivery::Issued(_)));
+    let created: admin::NavidromeApplied = rig.change(NavidromeChange::Create(admin::NavidromeNewUser {
+        account: duplicate.account, username: Name::new("unused").unwrap(),
+    }));
+    assert!(created.navidrome.is_none() && rig.owns(duplicate.account));
+    assert_eq!(rig.server.lock().unwrap().writes, 1);
+}
+
+#[test]
+fn an_unusable_create_reply_retains_the_password_and_resume_proves_ownership() {
+    let mut rig = Rig::new("nav-uncertain", true);
+    rig.save_admin();
+    rig.server.lock().unwrap().drop_create_reply = true;
+    let added = rig.add("interrupted", "interrupted@example.test");
+    assert_eq!(added.navidrome, Some(NavidromeProblem::Incompatible));
+    assert_eq!(rig.setting().pending, Some(added.account));
+    assert!(!rig.owns(added.account));
+    let resumed: admin::NavidromeApplied = rig.change(NavidromeChange::Resume(added.account));
+    assert!(resumed.navidrome.is_none() && rig.owns(added.account));
+    assert_eq!(rig.server.lock().unwrap().writes, 1);
+    assert_eq!(rig.setting().pending, None);
+}
+
+#[test]
+fn a_failed_install_is_retried_from_the_durable_candidate_and_exact_user_id() {
+    let mut rig = Rig::new("nav-save-failed", true);
+    rig.save_admin();
+    rig.bench.runtime.block_on(rig.bench.accounts.desk.ask(|keeper| keeper.data().connection()
+        .execute_batch("CREATE TRIGGER reject_music BEFORE INSERT ON music_logins BEGIN SELECT RAISE(ABORT, 'test cut'); END;").unwrap())).unwrap();
+    let added = rig.add("recover", "recover@example.test");
+    assert_eq!(added.navidrome, Some(NavidromeProblem::SaveFailed));
+    assert_eq!(rig.setting().pending, Some(added.account));
+    rig.bench.runtime.block_on(rig.bench.accounts.desk.ask(|keeper| keeper.data().connection()
+        .execute_batch("DROP TRIGGER reject_music").unwrap())).unwrap();
+    let resumed: admin::NavidromeApplied = rig.change(NavidromeChange::Resume(added.account));
+    assert_eq!(resumed.navidrome, None);
+    assert!(rig.owns(added.account));
+    assert_eq!(rig.server.lock().unwrap().writes, 1);
+}
+
+#[test]
+fn renew_and_switch_off_both_replace_the_password_and_switch_on_needs_no_call() {
+    let mut rig = Rig::new("nav-renew", true);
+    rig.save_admin();
+    let added = rig.add("switchable", "switchable@example.test");
+    let fingerprint = |rig: &Rig| {
+        let server = rig.server.lock().unwrap();
+        Sha256::digest(server.users.iter().find(|user| user.username == "switchable").unwrap().password.as_bytes())
+    };
+    let initial = fingerprint(&rig);
+    let renewed: admin::NavidromeApplied = rig.change(NavidromeChange::Renew(added.account));
+    assert_eq!(renewed.navidrome, None);
+    let second = fingerprint(&rig);
+    assert_ne!(initial, second);
+    assert_eq!(rig.switch(added.account, false).navidrome, None);
+    assert_ne!(second, fingerprint(&rig));
+    let writes = rig.server.lock().unwrap().writes;
+    assert_eq!(rig.switch(added.account, true).navidrome, None);
+    assert_eq!(rig.server.lock().unwrap().writes, writes);
+    assert_eq!(rig.server.lock().unwrap().logins, 1);
+}
+
+#[test]
+fn destructive_opt_in_removes_only_owned_users_and_plain_remove_leaves_the_remote_user() {
+    let mut rig = Rig::new("nav-delete", true);
+    rig.save_admin();
+    let kept = rig.add("left-behind", "left@example.test").account;
+    let removed = rig.add("removed", "removed@example.test").account;
+    let (request_id, grant) = rig.grant(Action::DeleteAccount(kept));
+    let request = admin::DeleteAccount { request_id, grant, head: bench::head(rig.staff.restore),
+        change: admin::DeleteTarget { account: kept } };
+    let _: admin::Applied = decode(rig.bench.runtime.block_on(rig.bench.accounts.delete_without_navidrome(rig.session(), request)));
+    let reply: admin::NavidromeApplied = rig.change(NavidromeChange::Remove(removed));
+    assert_eq!(reply.navidrome, None);
+    let server = rig.server.lock().unwrap();
+    assert!(server.users.iter().any(|user| user.username == "left-behind"));
+    assert!(server.users.iter().any(|user| user.username == "already-there"));
+    assert!(!server.users.iter().any(|user| user.username == "removed"));
+}
+
+#[test]
+fn plain_delete_grant_cannot_be_promoted_to_remote_delete() {
+    let mut rig = Rig::new("nav-grant-fence", true);
+    rig.save_admin();
+    let account = rig.add("fenced", "fenced@example.test").account;
+    let (request_id, grant) = rig.grant(Action::DeleteAccount(account));
+    let request = admin::ChangeNavidrome { request_id, grant, head: bench::head(rig.staff.restore),
+        change: NavidromeChange::Remove(account) };
+    let reply = rig.bench.runtime.block_on(rig.bench.accounts.change_navidrome(rig.session(), request));
+    assert!(matches!(admin::read_reply::<admin::NavidromeApplied>(reply.status, reply.body.bytes()).unwrap(),
+        Reply::Refused(admin::Refusal::NotAllowed(admin::Denial::GrantRequired))));
+    assert!(rig.owns(account));
+    assert_eq!(rig.server.lock().unwrap().writes, 1);
+}

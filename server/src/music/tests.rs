@@ -212,7 +212,10 @@ fn a_connection_whose_closing_never_ends_is_let_go_when_the_question_is_given_up
             tokio::time::sleep(Duration::from_secs(30)).await;
             drop(theirs);
         });
-        let asked = tokio::time::timeout(Duration::from_millis(300), exchange(stuck, "music.example.test", "/rest/ping", Bytes::from_static(b"f=json"))).await;
+        let post = Request::builder().method(Method::POST).uri("/rest/ping")
+            .header(HOST, "music.example.test").header(CONTENT_LENGTH, 6)
+            .body(Full::new(Bytes::from_static(b"f=json"))).unwrap();
+        let asked = tokio::time::timeout(Duration::from_millis(300), exchange(stuck, post, music::ANSWER_MAX_BYTES)).await;
         assert!(asked.is_err(), "answered: {asked:?}");
         let started = std::time::Instant::now();
         while !let_go.load(std::sync::atomic::Ordering::SeqCst) && started.elapsed() < Duration::from_secs(2) {

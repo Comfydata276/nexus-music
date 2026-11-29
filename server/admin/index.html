@@ -145,6 +145,11 @@ dd, li { overflow-wrap: anywhere; }
   #listening-people { display: grid; grid-template-columns: 1fr 1fr; column-gap: 1.75rem; }
   #listening-people li:nth-child(2) { border-top: 0; }
 }
+.navidrome-checkbox { display: flex; gap: .55rem; align-items: baseline; }
+.navidrome-checkbox input { width: 1.1rem; height: 1.1rem; min-height: 0; flex: none; accent-color: var(--accent); }
+.navidrome-settings { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: .85rem; }
+.navidrome-settings h3 { margin-top: 0; }
+#change-status.change-error { color: #ffd2d5; font-weight: 650; }
 </style>
 </head>
 <body>
@@ -190,6 +195,12 @@ dd, li { overflow-wrap: anywhere; }
             <label>Name <input id="create-name" autocomplete="off" maxlength="128" required></label>
             <label>Email <input id="create-email" autocomplete="off" type="text" inputmode="email" autocapitalize="none"
               spellcheck="false" maxlength="254" required></label>
+            <div id="create-navidrome" hidden>
+              <label class="navidrome-checkbox"><input id="create-navidrome-check" type="checkbox" autocomplete="off" checked> Create their Navidrome account too</label>
+              <label id="create-navidrome-field">Navidrome username
+                <input id="create-navidrome-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64">
+              </label>
+            </div>
             <button type="submit">Add account</button>
           </form>
         </details>
@@ -211,6 +222,24 @@ dd, li { overflow-wrap: anywhere; }
           <p>Nexus doesn’t test this address. Check it by signing in on a phone or PC.</p>
           <button type="submit">Review new address</button>
         </form>
+        <section class="navidrome-settings" aria-labelledby="navidrome-title">
+          <h3 id="navidrome-title">Navidrome administrator login</h3>
+          <p id="navidrome-status" role="status"></p>
+          <details id="navidrome-details">
+            <summary id="navidrome-save-label">Set Navidrome administrator login</summary>
+            <p>Use an administrator username and password from Navidrome. This lets Nexus create accounts and renew their passwords.</p>
+            <form id="navidrome-form" method="post" autocomplete="off">
+              <label>Navidrome administrator username <input id="navidrome-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required></label>
+              <label>Navidrome administrator password <input id="navidrome-password" type="password" autocomplete="new-password" maxlength="512" required></label>
+              <button type="submit">Review administrator login</button>
+            </form>
+          </details>
+          <button id="navidrome-forget" type="button" class="secondary" hidden>Forget it</button>
+          <div id="navidrome-pending" hidden>
+            <p>Nexus has an unfinished Navidrome change. Resume it to check what happened and finish saving.</p>
+            <button id="navidrome-resume" type="button">Resume Navidrome change</button>
+          </div>
+        </section>
       </article>
       <article>
         <h2>Devices</h2>
@@ -311,13 +340,13 @@ dd, li { overflow-wrap: anywhere; }
       </div>
     </dialog>
     <dialog id="music-login" aria-labelledby="music-login-title">
-      <h2 id="music-login-title">Set music sign-in</h2>
+      <h2 id="music-login-title">Set their Navidrome login</h2>
       <p id="music-login-account"></p>
       <form id="music-login-form" method="post" autocomplete="off">
-        <label>Music server username <input id="music-user" name="music-service-value" autocomplete="off" maxlength="128" required></label>
-        <label>Music server password <input id="music-password" type="password" autocomplete="new-password" maxlength="512" required></label>
+        <label>Navidrome username <input id="music-user" name="music-service-value" autocomplete="off" maxlength="128" required></label>
+        <label id="music-password-field">Navidrome password <input id="music-password" type="password" autocomplete="new-password" maxlength="512" required></label>
         <div class="dialog-actions">
-          <button type="submit">Review music sign-in</button>
+          <button id="music-login-review" type="submit">Review Navidrome login</button>
           <button id="music-login-cancel" type="button" class="secondary">Cancel</button>
         </div>
       </form>
@@ -327,6 +356,10 @@ dd, li { overflow-wrap: anywhere; }
       <p id="grant-summary"></p>
       <p id="grant-note"></p>
       <form id="grant-form" method="post" autocomplete="off">
+        <label id="delete-navidrome-field" class="navidrome-checkbox" hidden>
+          <input id="delete-navidrome" type="checkbox" autocomplete="off">
+          <span>Also delete their Navidrome account. Their playlists, favourites and play history in Navidrome are deleted with it.</span>
+        </label>
         <label id="grant-label">Your Nexus password
           <input id="grant-password" type="password" autocomplete="off" maxlength="256" required>
         </label>
@@ -338,6 +371,7 @@ dd, li { overflow-wrap: anywhere; }
     </dialog>
     <dialog id="new-code" aria-labelledby="code-title" aria-describedby="code-person code-server code-instructions code-expiry">
       <h2 id="code-title">One-time sign-in code</h2>
+      <p id="code-result" role="status"></p>
       <p id="code-person"></p>
       <p id="code-server">Nexus server <strong id="code-origin"></strong></p>
       <p id="code-instructions">Pass the address and code to them privately. In Nexus Music, they choose “I have a one-time code” on the sign-in screen, enter the Nexus server address and this code, then enter a password of their own at least 8 characters long, twice.</p>
@@ -396,6 +430,9 @@ dd, li { overflow-wrap: anywhere; }
   const loginDialog = byId("music-login");
   const createForm = byId("create-form");
   const addressForm = byId("address-form");
+  const navidromeForm = byId("navidrome-form");
+  const createNavidrome = byId("create-navidrome-check");
+  let navidrome = null;
   const lidarrForm = byId("lidarr-form");
   const lidarrDetails = byId("lidarr-details");
   const lidarrSettings = byId("lidarr-settings");
@@ -543,7 +580,7 @@ dd, li { overflow-wrap: anywhere; }
     grant_required: "Your confirmation has expired. Review the change and try again.",
     no_such_account: "That account is no longer here. Refresh the accounts and try again.",
     no_such_session: "That device has signed out or signed in again. Refresh the devices first.",
-    music_login_refused: "That music server username or password is not right. Check both and try again.",
+    music_login_refused: "Navidrome refused that username and password. Check both and try again.",
     lidarr_login_refused: "Lidarr refused that key, so it wasn’t saved. Any previous key is still in use.",
     conflict: "Someone changed these settings already. Refresh them and try again.",
   };
@@ -617,14 +654,20 @@ dd, li { overflow-wrap: anywhere; }
     if (typeof row.name !== "string" || typeof row.email !== "string" ||
         typeof row.enabled !== "boolean" || typeof row.admin !== "boolean" ||
         typeof row.requests_enabled !== "boolean" ||
-        !["none_set", "set", "type_again"].includes(row.music)) throw new Error();
+        !["none_set", "set", "type_again", "managed", "managed_unavailable"].includes(row.music)) throw new Error();
     return {
       after: id(row.id), name: row.name, email: row.email, enabled: row.enabled,
-      admin: row.admin, requestsEnabled: row.requests_enabled,
+      admin: row.admin, requestsEnabled: row.requests_enabled, music: row.music,
+      managed: row.music === "managed" || row.music === "managed_unavailable",
       label: [outside(row.name), " · ", outside(row.email), (row.admin ? " · Administrator" : "") +
         (row.enabled ? "" : " · Switched off") +
-        (row.music === "type_again" ? " · Enter their music sign-in again" :
-          row.music === "none_set" ? " · Music sign-in not set" : " · Music sign-in set")],
+        ({
+          none_set: " · No Navidrome login",
+          set: " · Navidrome login typed in",
+          type_again: " · Enter their Navidrome username and password again",
+          managed: " · Navidrome account made by this server",
+          managed_unavailable: " · Navidrome account made by this server · Login unavailable",
+        }[row.music])],
     };
   }
 
@@ -1044,13 +1087,31 @@ dd, li { overflow-wrap: anywhere; }
         const body = { account, enabled };
         reviewChange("set-account-enabled", body, body, switchLabel,
           [enabled ? "Let " : "Sign out ", ...personParts(row),
-            enabled ? " sign in again." : " on all devices and stop them signing in."],
-          { saved: enabled ? "Account switched on. They can sign in again." : "Account switched off.",
+            enabled ? " sign in again." : " on all devices and stop them signing in.",
+            !enabled && row.managed ? " Nexus will also renew their Navidrome password." : ""],
+          { saved: result => result.navidrome ?
+              (result.nexus_changed ? "Nexus account switched off. " : "") + navidromeProblem(result) :
+              enabled ? "Account switched on. They can sign in again." : "Account switched off.",
             refresh: "accounts-and-devices" });
       }));
     }
+    if (navidrome?.pending === account) {
+      buttons.append(makeButton("Resume Navidrome change", () => resumeNavidrome(account)));
+    } else {
+      if (row.music === "none_set" && navidrome?.available) {
+        buttons.append(makeButton("Create their Navidrome account", () => openLogin(account, row, true)));
+      }
+      if (row.managed) {
+        buttons.append(makeButton("Renew their Navidrome password", () => reviewNavidrome(
+          { renew: account }, "Renew their Navidrome password",
+          ["Give ", ...personParts(row), " a new Navidrome password. Their devices will get the new login when they reconnect."],
+          { saved: result => navidromeResult(result, "Navidrome password renewed."), refresh: "accounts" },
+        )));
+      } else {
+        buttons.append(makeButton("Set their Navidrome login", () => openLogin(account, row)));
+      }
+    }
     buttons.append(
-      makeButton("Set music sign-in", () => openLogin(account, row)),
       makeButton("Reset password", () => reviewChange("reset-password", { account }, account, "Reset password",
         ["Reset the password for ", ...personParts(row), ". They’ll need the new code to sign in again."],
         { codeFor: row, saved: "Password reset.", refresh: "accounts" })),
@@ -1068,7 +1129,8 @@ dd, li { overflow-wrap: anywhere; }
         makeButton("Remove account", () => reviewChange("delete-account", { account }, account, "Remove account",
           ["Remove ", ...personParts(row), " and their listening history from Nexus."],
           { note: "Any copy already downloaded stays where it was saved. You can’t undo this here.",
-            saved: "Account removed.", refresh: "accounts-and-devices" }), true),
+            deleteNavidrome: row.managed ? account : null,
+            saved: result => navidromeResult(result, "Account removed."), refresh: "accounts-and-devices" }), true),
       );
     }
     menu.append(summary, buttons);
@@ -1124,17 +1186,23 @@ dd, li { overflow-wrap: anywhere; }
     if (loginDialog.open) loginDialog.close();
   }
 
-  function openLogin(account, person) {
+  function openLogin(account, person, create = false) {
     if (!session || changing || draft || codeDialog.open) return;
     loginForm.reset();
-    loginAccount = { account, person };
+    loginAccount = { account, person, create };
+    byId("music-password-field").hidden = create;
+    byId("music-password").disabled = create;
+    writeText(byId("music-login-title"), create ? "Create their Navidrome account" : "Set their Navidrome login");
+    writeText(byId("music-login-review"), create ? "Review new Navidrome account" : "Review Navidrome login");
+    if (create) byId("music-user").value = suggestedUsername(person.email);
     writeText(byId("music-login-account"), ...personParts(person));
     loginDialog.showModal();
     byId("music-user").focus();
   }
 
-  function message(text, focus = false) {
+  function message(text, focus = false, error = false) {
     writeText(changeStatus, text);
+    changeStatus.className = error ? "change-error" : "";
     if (focus) changeStatus.focus();
   }
 
@@ -1160,6 +1228,8 @@ dd, li { overflow-wrap: anywhere; }
   function cancelChange() {
     draft = null;
     grantPassword.value = "";
+    byId("delete-navidrome").checked = false;
+    byId("delete-navidrome-field").hidden = true;
     writeText(byId("grant-summary"), "");
     writeText(byId("grant-note"), "");
     if (grantDialog.open) grantDialog.close();
@@ -1167,7 +1237,9 @@ dd, li { overflow-wrap: anywhere; }
 
   function reviewChange(path, change, target, label, summary, options) {
     if (!session || changing || draft || codeDialog.open) return;
-    draft = { path, change, action: { [path.replaceAll("-", "_")]: target }, options };
+    const action = path === "change-navidrome" ? { navidrome: target } : { [path.replaceAll("-", "_")]: target };
+    draft = { path, change, action, options };
+    byId("delete-navidrome-field").hidden = !options.deleteNavidrome;
     writeText(byId("grant-title"), label);
     writeText(byId("grant-commit"), label);
     writeText(byId("grant-summary"), ...[summary].flat());
@@ -1180,6 +1252,7 @@ dd, li { overflow-wrap: anywhere; }
   }
 
   function clearCode() {
+    writeText(byId("code-result"), "");
     writeText(codeValue, "");
     writeText(codePerson, "");
     writeText(codeOrigin, "");
@@ -1207,7 +1280,12 @@ dd, li { overflow-wrap: anywhere; }
       resetPage(accountPage);
       requests.replaceChildren();
       accountNames.clear();
-      void loadAccounts();
+      void loadNavidrome(current).then(() => { if (session === current) void loadAccounts(); });
+    }
+    if (view === "navidrome") {
+      resetPage(accountPage);
+      requests.replaceChildren();
+      void loadNavidrome(current).then(() => { if (session === current) void loadAccounts(); });
     }
     if (view === "accounts-and-devices") {
       const listeningOpen = !listeningPanel.hidden;
@@ -1233,7 +1311,13 @@ dd, li { overflow-wrap: anywhere; }
   byId("grant-form").addEventListener("submit", async event => {
     event.preventDefault();
     const current = session;
-    const proposed = draft;
+    let proposed = draft;
+    if (proposed?.options.deleteNavidrome && byId("delete-navidrome").checked) {
+      const change = { remove: proposed.options.deleteNavidrome };
+      proposed = { ...proposed, path: "change-navidrome", change, action: { navidrome: change },
+        options: { ...proposed.options, saved: result => result.navidrome ?
+          (result.nexus_changed ? "Nexus account removed. " : "") + navidromeProblem(result) : "Nexus and Navidrome accounts removed." } };
+    }
     const typed = grantPassword.value;
     grantPassword.value = "";
     if (!current || !proposed || changing) return;
@@ -1270,14 +1354,21 @@ dd, li { overflow-wrap: anywhere; }
       }, 4096);
       if (session !== current) return;
       const confirmation = proposed.options.saved;
-      message(typeof confirmation === "function" ? confirmation(saved) : confirmation, !proposed.options.codeFor);
-      if (proposed.options.codeFor) showCode(saved.code, proposed.options.codeFor);
+      const feedback = typeof confirmation === "function" ? confirmation(saved) : confirmation;
+      message(feedback, !proposed.options.codeFor, Boolean(saved.navidrome));
+      if (proposed.options.codeFor) {
+        writeText(byId("code-result"), feedback);
+        showCode(saved.code, proposed.options.codeFor);
+      }
       if (proposed.options.done) proposed.options.done();
       refreshAfter(current, proposed.options.refresh);
     } catch (error) {
       if (session !== current) return;
       if (!sentChange || error.reason === "grant_required") clearApproval();
       if (proposed.path === "set-lidarr") refreshAfter(current, "lidarr");
+      if (["change-navidrome", "set-account-enabled"].includes(proposed.path) && sentChange) {
+        refreshAfter(current, "accounts-and-devices");
+      }
       if (proposed.path === "set-requests-enabled" && sentChange) {
         refreshAfter(current, "accounts");
         if (error.reason === "grant_required" || error.reason === "conflict") {
@@ -1312,6 +1403,103 @@ dd, li { overflow-wrap: anywhere; }
   const bytes = text => new TextEncoder().encode(text).length;
   const validName = value => value.trim() && bytes(value) <= 128 && !/\p{Cc}/u.test(value);
 
+  const validUsername = value => /^[a-zA-Z0-9._+-]{1,64}$/.test(value);
+  function suggestedUsername(email) {
+    return email.trim().split("@")[0].replace(/[^a-zA-Z0-9._+-]/g, "-").slice(0, 64);
+  }
+
+  function createFields() {
+    const show = Boolean(navidrome?.available);
+    byId("create-navidrome").hidden = !show;
+    byId("create-navidrome-field").hidden = !createNavidrome.checked;
+    const username = byId("create-navidrome-user");
+    username.required = show && createNavidrome.checked;
+  }
+
+  let usernameEdited = false;
+  byId("create-email").addEventListener("input", () => {
+    if (!usernameEdited) byId("create-navidrome-user").value = suggestedUsername(field("create-email"));
+  });
+  byId("create-navidrome-user").addEventListener("input", () => { usernameEdited = true; });
+  createNavidrome.addEventListener("change", createFields);
+
+  const navidromeProblems = {
+    login_refused: "Navidrome refused that username and password.",
+    admin_required: "That sign-in works but is not a Navidrome admin.",
+    unreachable: "Can’t reach Navidrome. Check the address Nexus uses and try again.",
+    incompatible: "Navidrome gave an unexpected answer. Check its version and look for an unfinished change.",
+    name_taken: "That Navidrome username already exists. Choose another username.",
+    invalid_name: "Use 1 to 64 letters, numbers, dots, underscores, plus signs or hyphens for the Navidrome username.",
+    needs_admin: "Set the Navidrome administrator login in Music server to continue.",
+    user_changed: "Nexus couldn’t confirm that it manages this Navidrome user. Check the user in Navidrome.",
+    pending: "An unfinished Navidrome change needs attention. Open Music server to resume it.",
+    save_failed: "Nexus couldn’t finish saving the Navidrome change. Open Music server to resume it.",
+    busy: "Navidrome is limiting requests. Wait a moment and try again.",
+  };
+
+  function navidromeProblem(result) {
+    return navidromeProblems[result.navidrome] ?? "Could not confirm the Navidrome change.";
+  }
+
+  function navidromeResult(result, success) {
+    return result.navidrome ? navidromeProblem(result) : success;
+  }
+
+  function reviewNavidrome(change, label, summary, options) {
+    reviewChange("change-navidrome", change, change, label, summary, options);
+  }
+
+  async function loadNavidrome(current) {
+    const status = byId("navidrome-status");
+    try {
+      const result = await readAdmin(current, "/nexus/api/admin/navidrome", {}, 4096);
+      if (session !== current) return;
+      if (typeof result.available !== "boolean" || (result.name !== null && typeof result.name !== "string")) throw new Error();
+      if (result.pending !== null) id(result.pending);
+      navidrome = result;
+      writeText(status, ...(result.name === null ? ["Administrator login is not set."] :
+        [result.available ? "Set for " : "Set at a previous address for ", outside(result.name), "."]));
+    } catch {
+      if (session !== current) return;
+      navidrome = null;
+      writeText(status, "Could not load the Navidrome administrator setting.");
+    }
+    byId("navidrome-forget").hidden = !navidrome?.name;
+    byId("navidrome-pending").hidden = !navidrome?.pending;
+    writeText(byId("navidrome-save-label"), navidrome?.name ? "Change Navidrome administrator login" : "Set Navidrome administrator login");
+    createFields();
+  }
+
+  navidromeForm.addEventListener("submit", event => {
+    event.preventDefault();
+    const name = field("navidrome-user");
+    const password = field("navidrome-password");
+    navidromeForm.reset();
+    if (!validName(name) || !password || bytes(password) > 512 || /\p{Cc}/u.test(password)) {
+      return message("Enter the Navidrome administrator username and password.", true, true);
+    }
+    reviewNavidrome({ save: { name, password } }, "Save Navidrome administrator login",
+      ["Check ", outside(name), " at the address Nexus uses and save the login if it belongs to an administrator."],
+      { saved: result => navidromeResult(result, "Navidrome administrator login saved."), refresh: "navidrome",
+        done: () => { byId("navidrome-details").open = false; } });
+  });
+
+  byId("navidrome-forget").addEventListener("click", () => reviewNavidrome(
+    { forget: null }, "Forget Navidrome administrator login",
+    "People keep their Navidrome logins. To create more Navidrome users or renew their passwords, set an administrator login again.",
+    { saved: result => navidromeResult(result, "Navidrome administrator login forgotten."), refresh: "navidrome" },
+  ));
+
+  function resumeNavidrome(account) {
+    reviewNavidrome({ resume: account }, "Resume Navidrome change",
+      "Check the unfinished change in Navidrome and finish it.",
+      { saved: result => navidromeResult(result, "Navidrome change finished."), refresh: "accounts-and-devices" });
+  }
+
+  byId("navidrome-resume").addEventListener("click", () => {
+    if (navidrome?.pending) resumeNavidrome(navidrome.pending);
+  });
+
   createForm.addEventListener("submit", event => {
     event.preventDefault();
     const name = field("create-name");
@@ -1321,9 +1509,20 @@ dd, li { overflow-wrap: anywhere; }
     if (bytes(email) > 254 || !/^[^\s@\p{Cc}]+@[^\s@\p{Cc}]+$/u.test(email)) {
       return message("Check the email address and try again.", true);
     }
-    reviewChange("create-account", { name, email }, email, "Add account",
-      ["Add ", ...personParts({ name, email }), ". They’ll be able to request music."],
-      { codeFor: { name, email }, saved: "Account added.", refresh: "accounts", done: () => createForm.reset() });
+    const options = { codeFor: { name, email }, saved: "Account added.", refresh: "accounts",
+      done: () => { createForm.reset(); usernameEdited = false; createFields(); } };
+    if (navidrome?.available && createNavidrome.checked) {
+      const username = field("create-navidrome-user") || suggestedUsername(email);
+      if (!validUsername(username)) return message(navidromeProblems.invalid_name, true, true);
+      reviewNavidrome({ add: { name, email, username } }, "Add account",
+        ["Add ", ...personParts({ name, email }), " and create their Navidrome account as ", outside(username), "."],
+        { ...options, saved: result => result.navidrome ?
+          "Nexus account added. Could not finish creating their Navidrome account. " + navidromeProblem(result) :
+          "Nexus and Navidrome accounts added." });
+    } else {
+      reviewChange("create-account", { name, email }, email, "Add account",
+        ["Add ", ...personParts({ name, email }), ". They’ll be able to request music."], options);
+    }
   });
 
   function addressInput(value) {
@@ -1358,14 +1557,25 @@ dd, li { overflow-wrap: anywhere; }
     const password = field("music-password");
     loginForm.reset();
     if (!selected) return;
+    if (selected.create) {
+      if (!validUsername(name)) {
+        closeLogin();
+        return message(navidromeProblems.invalid_name, true, true);
+      }
+      closeLogin();
+      reviewNavidrome({ create: { account: selected.account, username: name } }, "Create their Navidrome account",
+        ["Create the Navidrome account ", outside(name), " for ", ...personParts(selected.person), "."],
+        { saved: result => navidromeResult(result, "Navidrome account created."), refresh: "accounts" });
+      return;
+    }
     if (!validName(name) || !password || bytes(password) > 512 || /\p{Cc}/u.test(password)) {
       closeLogin();
-      return message("Check the music server username and password, then enter both again.", true);
+      return message("Check the Navidrome username and password, then enter both again.", true);
     }
     closeLogin();
     reviewChange("set-music-login", { account: selected.account, name, password }, selected.account,
-      "Check music sign-in", ["Check and save the music sign-in you entered for ", ...personParts(selected.person), "."],
-      { saved: "The music sign-in works.", refresh: "accounts" });
+      "Check Navidrome login", ["Check and save the Navidrome username and password for ", ...personParts(selected.person), "."],
+      { saved: "The Navidrome login works.", refresh: "accounts" });
   });
 
   function showLidarrKeyStatus(configured) {
@@ -1534,7 +1744,7 @@ dd, li { overflow-wrap: anywhere; }
     clearCode();
     closeReports();
     resetListening();
-    for (const form of [createForm, addressForm, lidarrForm]) form.reset();
+    for (const form of [createForm, addressForm, lidarrForm, navidromeForm]) form.reset();
     byId("new-account-details").open = false;
     lidarrDetails.open = false;
     lidarrSettings.hidden = true;
@@ -1542,6 +1752,10 @@ dd, li { overflow-wrap: anywhere; }
     for (const pager of [accountPage, devicePage, requestHistoryPage]) resetPage(pager);
     accountNames.clear();
     musicAddress = null;
+    navidrome = null;
+    usernameEdited = false;
+    byId("navidrome-details").open = false;
+    createFields();
     diagnosticsEnabled = null;
     lidarrAddress = null;
     uncheckedLidarrAddress = null;
@@ -1736,7 +1950,8 @@ dd, li { overflow-wrap: anywhere; }
       setupDetails.hidden = true;
       setupForm.reset();
       armIdleTimer();
-      void loadAccounts();
+      const current = session;
+      void loadNavidrome(current).then(() => { if (session === current) void loadAccounts(); });
       void loadDevices();
       void loadMusic(session);
       void loadDiagnostics(session);

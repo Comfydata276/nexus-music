@@ -2464,3 +2464,38 @@ fn a_copy_of_the_deployed_form_put_back_is_brought_forward_and_a_newer_one_refus
     assert_eq!((fs::read(data::place(&root.data())).unwrap(), fs::read(apart::place(&root.state())).unwrap()), (live, store));
     let _ = ids;
 }
+
+#[test]
+fn form_5_music_login_survives_form_6_and_form_5_cannot_open_the_new_store() {
+    let root = Root::new("navidrome-form");
+    let backend = BackendId::from_bytes([12; 16]);
+    let old = &data::MIGRATIONS[..5];
+    Data::create_with(&root.data(), &backend, T0, old).unwrap().close();
+    let path = data::place(&root.data());
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection.execute_batch(
+        "INSERT INTO accounts (number, email, shown, life, status, password_changes, reset_required,
+            code_used, admin, music_login, music_managed, history_held, revision)
+         VALUES (1, 'listener@example.test', 'Listener', 0, 'on', 0, 0, 0, 0, 1, 0, 0, 0);
+         INSERT INTO music_logins (account, count, name, sealed, internal)
+         VALUES (1, 1, 'listener', x'012345', 'http://music.example.test');",
+    ).unwrap();
+    drop(connection);
+    let data::Opened::Open(upgraded) = Data::open(&root.data(), T0 + MINUTE).unwrap() else { panic!("missing data"); };
+    assert_eq!(upgraded.form().unwrap(), 6);
+    let retained: (String, Vec<u8>, Option<String>, Option<Vec<u8>>) = upgraded.connection().query_row(
+        "SELECT name, sealed, navidrome_id, navidrome_owner FROM music_logins WHERE account = 1",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).unwrap();
+    assert_eq!(retained, ("listener".into(), vec![1, 35, 69], None, None));
+    upgraded.close();
+    assert_eq!(before_form_copies(&root), 1);
+    let bytes = fs::read(&path).unwrap();
+    assert!(Data::open_with(&root.data(), T0 + 2 * MINUTE, old).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let data::Opened::Open(again) = Data::open(&root.data(), T0 + 3 * MINUTE).unwrap() else { panic!("missing data"); };
+    again.close();
+    assert_eq!(before_form_copies(&root), 1);
+    let compact = |sql: &str| sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(compact(data::MIGRATIONS[5].sql), compact(include_str!("fixtures/form-6-navidrome.sql")));
+}

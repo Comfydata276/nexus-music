@@ -1381,6 +1381,7 @@ mod listening {
         keeper.close();
         // The store must index existing starts when it upgrades form 2.
         let db = fixture.db();
+        db.execute_batch(include_str!("fixtures/remove-form-6-test-columns.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-5-test-tables.sql")).unwrap();
         db.execute_batch(
             "ALTER TABLE meta DROP COLUMN lidarr_checked_seal;

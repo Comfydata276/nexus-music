@@ -18,3 +18,5 @@ pub mod keeper;
 pub mod lock;
 pub mod private;
 pub mod sharing;
+
+pub(crate) mod navidrome;

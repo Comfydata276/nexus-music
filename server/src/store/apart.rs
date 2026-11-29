@@ -98,6 +98,7 @@ pub struct Store {
     /// Each account's switch for requests, if it was ever set.
     pub requests: BTreeMap<u64, RequestsSwitch>,
     pub lidarr: LidarrKept,
+    pub(crate) navidrome: super::navidrome::Settings,
     pub pending: Option<Pending>,
 }
 
@@ -147,6 +148,7 @@ impl Store {
             accounts: BTreeMap::new(),
             requests: BTreeMap::new(),
             lidarr: LidarrKept::default(),
+            navidrome: super::navidrome::Settings::default(),
             pending: None,
         }
     }
@@ -221,6 +223,10 @@ impl Store {
             self.lidarr.address.as_deref().map_or_else(|| "-".to_string(), text_word),
             self.lidarr.sealed.as_deref().map_or_else(|| "-".to_string(), hex)
         ));
+        if self.navidrome != super::navidrome::Settings::default() {
+            let value = serde_json::to_vec(&self.navidrome).expect("Navidrome settings serialize");
+            line(format!("navidrome {}", hex(&value)));
+        }
         for (number, switch) in &self.requests {
             line(format!("requests {number} {} {}", u8::from(switch.enabled), switch.revision));
         }
@@ -305,6 +311,10 @@ impl Store {
         drop(next);
         let mut store = Store { restore, high_water, mark, mark_at, set_up, data_made, next_account, next_device, next_session, lidarr, ..Store::new(backend, key, seal, 0) };
         let mut line = lines.next()?;
+        if let Some(value) = line.strip_prefix("navidrome ") {
+            store.navidrome = serde_json::from_slice(&unhex_any(value)?).ok()?;
+            line = lines.next()?;
+        }
         while let Some(rest) = line.strip_prefix("requests ") {
             let [n, enabled, revision] = rest.split(' ').collect::<Vec<_>>()[..] else { return None };
             let n = number(n)?;

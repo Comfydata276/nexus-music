@@ -16,7 +16,8 @@ function loadPage(fetch, { origin = "https://owner.example.test:8443" } = {}) {
   const timers = [];
   const fields = {
     signin: ["email", "password"], "grant-form": ["grant-password"],
-    "create-form": ["create-email", "create-name"], "address-form": ["new-address"],
+    "create-form": ["create-email", "create-name", "create-navidrome-user"],
+    "navidrome-form": ["navidrome-user", "navidrome-password"], "address-form": ["new-address"],
     "lidarr-form": ["lidarr-key"], "setup-form": ["setup-code", "setup-name", "setup-email", "setup-password"], "music-login-form": ["music-user", "music-password"],
   };
   const node = (tag, id) => ({
@@ -29,6 +30,7 @@ function loadPage(fetch, { origin = "https://owner.example.test:8443" } = {}) {
     replaceChildren(...children) { this.childNodes = children; },
     addEventListener(name, handler) { this.events.set(name, handler); },
     reset() {
+      if (id === "create-form") elements.get("create-navidrome-check").checked = true;
       for (const key of fields[id] ?? []) {
         if (elements.has(key)) elements.get(key).value = "";
       }
@@ -75,6 +77,8 @@ function loadPage(fetch, { origin = "https://owner.example.test:8443" } = {}) {
     fetch,
   };
   const instrumentation = "globalThis.forTest = { parseReply, typedCode, hasApproval: () => approval !== null, hasDraft: () => draft !== null };";
+  from("create-navidrome-check").checked = true;
+  from("delete-navidrome").checked = false;
   from("listening-days").value = "30";
   from("listening-top").value = "artists";
   runInNewContext(script.replace(/\}\)\(\);\s*$/, instrumentation + "})();"), context);
@@ -110,6 +114,10 @@ function loadPage(fetch, { origin = "https://owner.example.test:8443" } = {}) {
       return from(id).events.get("submit")({ preventDefault() {} });
     },
     click(id) { return from(id).events.get("click")(); },
+    input(id, value) {
+      from(id).value = value;
+      return from(id).events.get("input")();
+    },
     change(id, value) {
       from(id).value = value;
       return from(id).events.get("change")();
@@ -230,7 +238,7 @@ test("authorized reads render text and paginate losslessly", async () => {
 
   await page.signIn("owner@example.test", "example admin password");
   await new Promise(setImmediate);
-  assert.equal(requests.length, 5);
+  assert.equal(requests.length, 6);
   for (const [, options] of requests) {
     assert.equal(options.headers.Authorization, "Bearer " + token);
     assert.deepEqual(JSON.parse(options.body).head, { speaks: [1, 1], restore: 2 });
@@ -278,6 +286,9 @@ function adminStandIn() {
   let publicAddress = testAddress;
   let diagnostics = true;
   let hasSession = true;
+  let navidromeName = null;
+  let music = "set";
+  let navidromeFailure = null;
   const id = "18446744073709551615";
   const answer = (result, status = 200) => new Response(JSON.stringify(result), { status });
   const done = result => answer({ done: result });
@@ -301,7 +312,7 @@ function adminStandIn() {
     if (path === "/nexus/api/admin/accounts") {
       const row = JSON.stringify({
         name: "Pat <script>sample()</script>", email: "pat@example.test", enabled,
-        admin: isAdmin, requests_enabled: canRequest, music: "set",
+        admin: isAdmin, requests_enabled: canRequest, music,
       });
       return new Response('{"done":{"rows":' + (hasAccount ? '[{"id":' + id + ',' + row.slice(1) + ']' : "[]") + ',"more":false}}');
     }
@@ -311,6 +322,7 @@ function adminStandIn() {
         (hasSession ? "23" : "null") + '}],"more":false}}');
     }
     if (path === "/nexus/api/admin/music-server") return done({ internal: internalAddress, public: publicAddress });
+    if (path === "/nexus/api/admin/navidrome") return done({ name: navidromeName, pending: null, available: Boolean(navidromeName) });
     if (path === "/nexus/api/admin/diagnostics-default") return done({ enabled: diagnostics });
     if (path === "/nexus/api/admin/lidarr") return done({ address: lidarrAddress, configured: lidarrConfigured });
     if (path === "/nexus/api/admin/grant") {
@@ -325,7 +337,8 @@ function adminStandIn() {
       pendingGrant = { secret, ...data.change };
       return done({ grant: secret });
     }
-    const action = path.split("/").at(-1).replaceAll("-", "_");
+    let action = path.split("/").at(-1).replaceAll("-", "_");
+    if (action === "change_navidrome") action = "navidrome";
     const target = {
       create_account: () => data.change.email,
       delete_account: () => data.change.account,
@@ -354,6 +367,17 @@ function adminStandIn() {
     if (action === "set_music_login" && data.change.password !== typedMusicPassword) {
       return answer({ refused: { not_allowed: "music_login_refused" } }, 403);
     }
+    if (action === "navidrome") {
+      const change = data.change;
+      const problem = navidromeFailure;
+      navidromeFailure = null;
+      if (!problem && change.save) navidromeName = change.save.name;
+      if (Object.hasOwn(change, "forget")) navidromeName = null;
+      if (!problem && (change.add || change.create)) music = "managed";
+      if (!problem && change.remove) hasAccount = false;
+      if (change.add) return done({ account: 4, code: { issued: nextCode }, navidrome: problem });
+      return done({ navidrome: problem });
+    }
     if (action === "create_account" || action === "reset_password") {
       const result = { code: nextCode === null ? "already_shown" : { issued: nextCode } };
       if (action === "create_account") result.account = 4;
@@ -361,7 +385,11 @@ function adminStandIn() {
     }
     return done({});
   };
-  return { fetch, calls, id, refuseNext(reason) { nextRefusal = reason; }, code(value) { nextCode = value; } };
+  return { fetch, calls, id, refuseNext(reason) { nextRefusal = reason; }, code(value) { nextCode = value; },
+    setNavidrome(name) { navidromeName = name; },
+    setMusic(state) { music = state; },
+    failNavidrome(reason) { navidromeFailure = reason; },
+  };
 }
 
 test("all changes show a confirmation and spend one grant on the exact wire target", async () => {
@@ -417,13 +445,13 @@ test("all changes show a confirmation and spend one grant on the exact wire targ
   page.press("devices-list", "Sign this device out");
   assert.match(page.from("grant-note").textContent, /Downloaded music stays/);
   await confirm();
-  page.press("accounts-list", "Set music sign-in");
+  page.press("accounts-list", "Set their Navidrome login");
   page.submit("music-login-form", { "music-user": "Pat", "music-password": typedMusicPassword });
   assert.equal(page.from("music-password").value, "");
   assert.equal(page.from("music-user").value, "");
   assert.equal(page.from("grant-summary").textContent.includes(typedMusicPassword), false);
   await confirm();
-  assert.equal(page.from("change-status").textContent, "The music sign-in works.");
+  assert.equal(page.from("change-status").textContent, "The Navidrome login works.");
 
   page.submit("address-form", { "new-address": "https:miswritten.example.test" });
   assert.equal(page.from("grant").open, false);
@@ -506,10 +534,10 @@ test("refusals give a next step, cancel does not spend, and expired password ask
   assert.equal(page.from("code-value").textContent, "");
   assert.match(page.from("change-status").textContent, /already shown/);
   await settle();
-  page.press("accounts-list", "Set music sign-in");
+  page.press("accounts-list", "Set their Navidrome login");
   page.submit("music-login-form", { "music-user": "Pat", "music-password": "wrong music password" });
   await page.submit("grant-form");
-  assert.match(page.from("change-status").textContent, /username or password is not right/);
+  assert.match(page.from("change-status").textContent, /Navidrome refused that username and password/);
   mock.code(code);
   page.submit("create-form", { "create-name": "Example", "create-email": "one@example.test" });
   await page.submit("grant-form");
@@ -666,7 +694,7 @@ test("the own row hides lockout controls and the current tab stays signed in", a
   for (const control of ["Switch account off", "Remove account", "Remove administrator access"]) {
     assert.equal(page.button("accounts-list", control), undefined);
   }
-  assert.ok(page.button("accounts-list", "Set music sign-in"));
+  assert.ok(page.button("accounts-list", "Set their Navidrome login"));
   const [current, other] = page.from("devices-list").children;
   assert.match(current.textContent, /Admin page · This tab · Last used/);
   assert.match(other.textContent, /Admin page · Signed in · Last used/);
@@ -1064,4 +1092,88 @@ test("listening explains sampled totals and a closed paging limit", async () => 
   await page.change("listening-days", "7");
   assert.equal(page.from("listening-limit").textContent, "");
   assert.equal(page.from("listening-recent-status").textContent, "No recent plays in this period.");
+});
+
+
+test("administrator setup reports refusal, saves the name and forgets without showing its password", async () => {
+  const mock = adminStandIn();
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.equal(page.from("create-navidrome").hidden, true);
+  const typeLogin = () => page.submit("navidrome-form", {
+    "navidrome-user": "music-administrator", "navidrome-password": typedMusicPassword,
+  });
+  mock.failNavidrome("admin_required");
+  typeLogin();
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.match(page.from("change-status").textContent, /works but is not a Navidrome admin/);
+  assert.equal(page.containsInDom(typedMusicPassword), false);
+  typeLogin();
+  await page.submit("grant-form");
+  await settle();
+  assert.equal(page.from("navidrome-status").textContent, "Set for music-administrator.");
+  assert.equal(page.from("create-navidrome").hidden, false);
+  page.click("navidrome-forget");
+  await page.submit("grant-form");
+  await settle();
+  assert.equal(page.from("navidrome-status").textContent, "Administrator login is not set.");
+  assert.equal(page.from("create-navidrome").hidden, true);
+});
+
+test("combined add suggests the email username, accepts an edit and shows failure with the Nexus code", async () => {
+  const mock = adminStandIn();
+  mock.setNavidrome("music-administrator");
+  mock.setMusic("none_set");
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.equal(page.from("create-navidrome-check").checked, true);
+  page.input("create-email", "test.person@example.test");
+  assert.equal(page.from("create-navidrome-user").value, "test.person");
+  page.input("create-navidrome-user", "preferred");
+  page.input("create-email", "test-alias@example.test");
+  assert.equal(page.from("create-navidrome-user").value, "preferred");
+  mock.failNavidrome("name_taken");
+  page.submit("create-form", { "create-name": "Sample Listener" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("code-value").textContent, code);
+  assert.match(page.from("code-result").textContent, /already exists/);
+  assert.equal(mock.calls.at(-1).payload.add.username, "preferred");
+  page.click("code-done");
+  page.press("accounts-list", "Create their Navidrome account");
+  assert.equal(page.from("music-password").disabled, true);
+  assert.equal(page.from("music-user").value, "pat");
+  page.submit("music-login-form", { "music-user": "another" });
+  await page.submit("grant-form");
+  await settle();
+  assert.match(page.from("accounts-list").textContent, /Navidrome account made by this server/);
+  assert.ok(page.button("accounts-list", "Renew their Navidrome password"));
+});
+
+test("delete checkbox is limited to managed accounts and the choice changes the grant", async () => {
+  const instance = async managed => {
+    const mock = adminStandIn();
+    mock.setMusic(managed ? "managed" : "set");
+    const page = loadPage(mock.fetch);
+    await page.signIn("owner@example.test", adminPassword);
+    await settle();
+    page.press("accounts-list", "Remove account");
+    return { mock, page };
+  };
+  const unchecked = await instance(true);
+  assert.equal(unchecked.page.from("delete-navidrome-field").hidden, false);
+  assert.equal(unchecked.page.from("delete-navidrome").checked, false);
+  await unchecked.page.submit("grant-form", { "grant-password": adminPassword });
+  assert.equal(unchecked.mock.calls.at(-1).action, "delete_account");
+  const checked = await instance(true);
+  checked.page.from("delete-navidrome").checked = true;
+  await checked.page.submit("grant-form", { "grant-password": adminPassword });
+  assert.deepEqual(checked.mock.calls.at(-1).payload, { remove: checked.mock.id });
+  const typed = await instance(false);
+  assert.equal(typed.page.from("delete-navidrome-field").hidden, true);
+  assert.match(typed.page.from("accounts-list").textContent, /Navidrome login typed in/);
+  assert.match(html, /Their playlists, favourites and play history in Navidrome are deleted with it/);
 });

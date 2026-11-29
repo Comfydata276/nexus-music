@@ -96,13 +96,14 @@ fn list_devices(keeper: &Keeper, after: Option<admin::DeviceCursor>, now: u64) -
     Devices::new(rows, more).ok_or(Refusal::NotDealtWith)
 }
 
-fn spend<T: admin::Change>(
+pub(super) fn spend<T: admin::Change>(
     keeper: &mut Keeper,
     request: &admin::Granted<T>,
     hash: &Fingerprint,
     now: u64,
     reset_print: Option<&[u8; 32]>,
     seen: &Seen,
+    work: Option<crate::store::navidrome::Work>,
 ) -> Result<(), Refusal> {
     let (number, device, mut actor) = caller(keeper, &request.head, hash)?;
     live_admin(keeper, &mut actor, request.head.restore, device, hash, now)?;
@@ -126,6 +127,17 @@ fn spend<T: admin::Change>(
     let bearer = Bearer { device, hash, grant: Some(GrantUse { request_id: intent.request_id, secret: &request.grant }) };
     actor.request(request.head.restore, keeper.clock(now), |turn| turn.administer(bearer, action, named, other.as_mut()))
         .apply(|effects| {
+            if let Some(work) = work
+                && effects.updates.iter().any(|update| {
+                    update.data.account.id.get() == work.account
+                        && (update.data.account.status == Status::Off
+                            || update.data.account.status == Status::Deleted)
+                })
+            {
+                let mut settings = keeper.navidrome().clone();
+                settings.work = Some(work);
+                keeper.keep_navidrome(settings)?;
+            }
             let extra = reset_print.and_then(|print| {
                 let reset = effects.updates.iter().find(|update| update.change == DataChange::ResetPassword)?;
                 let code = reset.data.account.code?;
@@ -134,7 +146,11 @@ fn spend<T: admin::Change>(
                     made_at: effects.high_water, until: code.expires,
                 })
             });
-            keeper.persist(effects, extra.as_slice(), now)
+            if forced.is_some() || reset_print.is_some() {
+                keeper.persist_device_revocation(effects, extra.as_slice(), now)
+            } else {
+                keeper.persist(effects, extra.as_slice(), now)
+            }
         })
         .map_err(not_dealt_with)?
         .map_err(said)?;
@@ -149,14 +165,30 @@ fn spend<T: admin::Change>(
     Ok(())
 }
 
+pub(super) fn make_account(
+    keeper: &mut Keeper, change: &admin::NewAccount, now: u64,
+) -> Result<(AccountId, account::OneTimeCode), Refusal> {
+    let email = change.email.as_str();
+    if keeper.account_named(email).map_err(not_dealt_with)?.is_some() {
+        return Err(Refusal::NotAllowed(Denial::Conflict));
+    }
+    let (code, print) = setup::make_code(&setup::CodeKey::of(keeper)).ok_or(Refusal::NotDealtWith)?;
+    let at = keeper.clock(now).effective();
+    let until = at.saturating_add(account::CODE_LIFETIME_MS);
+    let number = keeper.make_account(email, change.name.as_str(), false, First::Code(&print, until), at)
+        .map_err(not_dealt_with)?;
+    let account = AccountId::new(number).ok_or(Refusal::NotDealtWith)?;
+    Ok((account, code))
+}
+
 impl Accounts {
-    fn admin_hash(&self, session: &account::Session, head: &RequestHead) -> Result<Fingerprint, Refusal> {
+    pub(super) fn admin_hash(&self, session: &account::Session, head: &RequestHead) -> Result<Fingerprint, Refusal> {
         let hash = Fingerprint::of(session.expose_bytes());
         self.admin_live(&head.speaks, head.restore, &hash)?;
         Ok(hash)
     }
 
-    async fn read_admin<T: admin::ResultBody + Send + 'static>(
+    pub(super) async fn read_admin<T: admin::ResultBody + Send + 'static>(
         &self, session: account::Session, head: RequestHead,
         read: impl FnOnce(&mut Keeper) -> Result<T, Refusal> + Send + 'static,
     ) -> Answer {
@@ -200,7 +232,7 @@ impl Accounts {
         let admission = self.admission.clone();
         let clock = self.clock.clone();
         flatten(self.desk.ask(move |keeper| {
-            spend(keeper, &request, &hash, clock(), None, &admission.seen)?;
+            spend(keeper, &request, &hash, clock(), None, &admission.seen, None)?;
             Ok(answer(Reply::Done(Applied {})))
         }).await)
     }
@@ -216,7 +248,7 @@ impl Accounts {
         let clock = self.clock.clone();
         let diagnostics = self.desk.diagnostics.clone();
         flatten(self.desk.ask(move |keeper| {
-            spend(keeper, &request, &hash, clock(), None, &admission.seen)?;
+            spend(keeper, &request, &hash, clock(), None, &admission.seen, None)?;
             diagnostics.set(request.change.enabled);
             Ok(answer(Reply::Done(Applied {})))
         }).await)
@@ -232,17 +264,8 @@ impl Accounts {
         flatten(self.desk.ask(move |keeper| {
             let now = clock();
             // Persist the grant spend first. A crash between writes only loses a grant.
-            spend(keeper, &request, &hash, now, None, &admission.seen)?;
-            let email = request.change.email.as_str();
-            if keeper.account_named(email).map_err(not_dealt_with)?.is_some() {
-                return Err(Refusal::NotAllowed(Denial::Conflict));
-            }
-            let (code, print) = setup::make_code(&setup::CodeKey::of(keeper)).ok_or(Refusal::NotDealtWith)?;
-            let at = keeper.clock(now).effective();
-            let until = at.saturating_add(account::CODE_LIFETIME_MS);
-            let number = keeper.make_account(email, request.change.name.as_str(), false, First::Code(&print, until), at)
-                .map_err(not_dealt_with)?;
-            let account = AccountId::new(number).ok_or(Refusal::NotDealtWith)?;
+            spend(keeper, &request, &hash, now, None, &admission.seen, None)?;
+            let (account, code) = make_account(keeper, &request.change, now)?;
             Ok(answer(Reply::Done(AccountCreated { account, code: CodeDelivery::Issued(code) })))
         }).await)
     }
@@ -256,7 +279,7 @@ impl Accounts {
         let clock = self.clock.clone();
         flatten(self.desk.ask(move |keeper| {
             let (code, print) = setup::make_code(&setup::CodeKey::of(keeper)).ok_or(Refusal::NotDealtWith)?;
-            spend(keeper, &request, &hash, clock(), Some(&print), &admission.seen)?;
+            spend(keeper, &request, &hash, clock(), Some(&print), &admission.seen, None)?;
             Ok(answer(Reply::Done(PasswordReset { code: CodeDelivery::Issued(code) })))
         }).await)
     }

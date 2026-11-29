@@ -56,11 +56,13 @@ pub struct MusicSide {
     pub internal: String,
     checks: std::sync::Arc<tokio::sync::Semaphore>,
     within: std::time::Duration,
+    pub(super) mutations: tokio::sync::RwLock<()>,
+    pub(super) managed: tokio::sync::Mutex<crate::music::navidrome::SessionCache>,
 }
 
 impl MusicSide {
     pub fn new(client: MusicClient, internal: String) -> MusicSide {
-        MusicSide { client, internal, checks: std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)), within: CHECK_WITHIN }
+        MusicSide { client, internal, checks: std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)), within: CHECK_WITHIN, mutations: Default::default(), managed: Default::default() }
     }
 
     /// The same, with its own time for a check (the tests').
@@ -90,7 +92,7 @@ pub(super) fn not_dealt_with<E>(_: E) -> Refusal {
     Refusal::NotDealtWith
 }
 
-fn busy() -> Refusal {
+pub(super) fn busy() -> Refusal {
     Refusal::Busy { retry_after_seconds: account::Wait::new(1) }
 }
 
@@ -169,7 +171,9 @@ pub(super) fn live_admin(keeper: &mut Keeper, account: &mut nexus_core::nexus::k
 /// kept binds the request's number too, and checks all of it again when the grant is spent.
 pub fn grant_intent(keeper: &mut Keeper, caller: &Account, change: &NamedChange, lidarr: Option<&InternalAddress>) -> Result<GrantIntent, Refusal> {
     let number = caller.state().id.get();
+    let change_request_id = change.request_id;
     match &change.action {
+        Action::Navidrome(change) => super::navidrome::intent(keeper, caller, change, change_request_id),
         Action::SetLidarr(_) => {
             // Requests are not set up here: there is nothing to bind a key to.
             let configured = lidarr.ok_or(Refusal::NotAllowed(Denial::Denied))?;
@@ -230,7 +234,9 @@ pub use nexus_core::nexus::admin::MusicState;
 pub fn music_state(keeper: &Keeper, number: u64, state: &AccountState, internal: &str) -> MusicState {
     match hand(keeper, number, state, SessionKind::App, internal) {
         MusicLoginResult::NoneSetYet => MusicState::NoneSet,
+        MusicLoginResult::Login(_) if state.music_managed => MusicState::Managed,
         MusicLoginResult::Login(_) => MusicState::Set,
+        MusicLoginResult::UnusableNow if state.music_managed => MusicState::ManagedUnavailable,
         MusicLoginResult::UnusableNow => MusicState::TypeAgain,
     }
 }
@@ -285,15 +291,20 @@ impl Accounts {
         let hash = Fingerprint::of(bearer.expose_bytes());
         self.admin_live(&head.speaks, head.restore, &hash)?;
         let clock = self.clock.clone();
-        let (number, device, email, check, stored) = {
+        let internal = self.music.internal.clone();
+        let (number, device, email, check, stored, binding) = {
             let hash = hash.clone();
             let head = RequestHead { speaks: head.speaks, restore: head.restore };
             self.desk
-                .ask(move |keeper| -> Result<(u64, account::DeviceId, account::Email, PasswordCheck, _), Refusal> {
+                .ask(move |keeper| -> Result<(u64, account::DeviceId, account::Email, PasswordCheck, _, _), Refusal> {
                     let now = clock();
                     let (number, device, mut account) = caller(keeper, &head, &hash)?;
                     live_admin(keeper, &mut account, head.restore, device, &hash, now)?;
                     let intent = resolve(keeper, &account, &change)?;
+                    let binding = match &change.action {
+                        Action::Navidrome(change) => Some(super::navidrome::binding(keeper, &account, &internal, change)?),
+                        _ => None,
+                    };
                     let stored = keeper.data().password(number).map_err(not_dealt_with)?;
                     let expected = stored.as_ref().map_or_else(|| Fingerprint::from_bytes([0; 32]), |kept| Fingerprint::from_bytes(kept.hash));
                     let email = account.state().email.clone();
@@ -302,7 +313,7 @@ impl Accounts {
                         .apply(|effects| keeper.persist(effects, &[], now))
                         .map_err(not_dealt_with)?
                         .map_err(said)?;
-                    Ok((number, device, email, check, stored))
+                    Ok((number, device, email, check, stored, binding))
                 })
                 .await
                 .map_err(|_| busy())??
@@ -317,8 +328,9 @@ impl Accounts {
                     let receipt = check.check(derived, keeper.clock(now)).map_err(said)?;
                     let mut account = keeper.load(number).map_err(not_dealt_with)?;
                     let grant = account::GrantSecret::from_bytes(*random::<32>().ok_or(Refusal::NotDealtWith)?);
+                    let stored_grant = binding.as_ref().map(|binding| super::navidrome::bound_secret(binding, &grant));
                     account
-                        .request(head.restore, keeper.clock(now), |turn| turn.grant_leave(receipt, &grant))
+                        .request(head.restore, keeper.clock(now), |turn| turn.grant_leave(receipt, stored_grant.as_ref().unwrap_or(&grant)))
                         .apply(|effects| keeper.persist(effects, &[], now))
                         .map_err(not_dealt_with)?
                         .map_err(said)?;
@@ -343,6 +355,7 @@ impl Accounts {
         let account::GrantedChange { head, request_id, change, grant } = request;
         let hash = Fingerprint::of(bearer.expose_bytes());
         self.admin_live(&head.speaks, head.restore, &hash)?;
+        let _managed = self.music.mutations.try_read().map_err(|_| busy())?;
         // S9-3: at most CHECKS_AT_ONCE under way; one more is "busy" at once, its grant unspent.
         let _checking = self.music.checks.clone().try_acquire_owned().map_err(|_| busy())?;
         let again = RequestHead { speaks: head.speaks, restore: head.restore };
@@ -358,6 +371,9 @@ impl Accounts {
                     let now = clock();
                     let (number, device, mut account) = caller(keeper, &head, &hash)?;
                     live_admin(keeper, &mut account, head.restore, device, &hash, now)?;
+                    if super::navidrome::pending_for(keeper, target_id) {
+                        return Err(Refusal::NotAllowed(Denial::Conflict));
+                    }
                     let other = target(keeper, number, target_id)?;
                     let bearer = Bearer { device, hash: &hash, grant: Some(GrantUse { request_id, secret: &grant }) };
                     let authorized = account

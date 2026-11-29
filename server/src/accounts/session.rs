@@ -592,7 +592,7 @@ impl Accounts {
                 let target = SessionTarget { device: request.device, session: request.session };
                 account
                     .request(request.head.restore, keeper.clock(now), |turn| turn.force_out(Bearer { device, hash: &hash, grant: None }, target))
-                    .apply(|effects| keeper.persist(effects, &[], now))
+                    .apply(|effects| keeper.persist_device_revocation(effects, &[], now))
                     .map_err(not_dealt_with)?
                     .map_err(said)?;
                 // A device forced out is not known to its account until it signs in again (kept's

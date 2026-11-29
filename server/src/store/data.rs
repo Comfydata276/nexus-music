@@ -246,7 +246,28 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: "ALTER TABLE meta ADD COLUMN lidarr_checked_seal BLOB CHECK (length(lidarr_checked_seal) = 32);",
     },
     Migration { form: 5, sql: FORM_5 },
+    Migration {
+        form: 6,
+        sql: FORM_6,
+    },
 ];
+
+// Form 6 keeps managed ownership, sealed admin logins, and one half of the recovery key.
+const FORM_6: &str = "
+ALTER TABLE music_logins ADD COLUMN navidrome_id TEXT;
+ALTER TABLE music_logins ADD COLUMN navidrome_owner BLOB CHECK (length(navidrome_owner) = 32);
+CREATE TABLE navidrome_admin (
+    revision INTEGER PRIMARY KEY CHECK (revision > 0),
+    internal TEXT NOT NULL,
+    name TEXT NOT NULL,
+    sealed BLOB NOT NULL
+) STRICT;
+CREATE TABLE navidrome_work_key (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    part BLOB NOT NULL CHECK (length(part) = 32)
+) STRICT;
+INSERT INTO navidrome_work_key VALUES (1, randomblob(32));
+";
 
 /// Form 2 (S13, for the audit's B-M1): the asked history keeps what it shows of each release
 /// (`metadata`) and whether this person's ask put it on the list (`placed`, once set never
@@ -839,6 +860,7 @@ pub enum Change<'a> {
     /// bytes and the internal address (`NEXUS_MUSIC_SERVER`) it was checked at and sealed to
     /// (core-fu2: the public address is in no binding). Made by
     /// [`crate::store::keeper::Keeper::persist`] only.
+    ManagedMusicOwner { account: u64, id: &'a str, proof: [u8; 32] },
     MusicLogin { account: u64, install: &'a MusicInstallation },
     /// The music server's address people use (9.3), backend-wide. Made by `persist` only.
     MusicPublic { address: &'a str },
@@ -862,6 +884,7 @@ impl std::fmt::Debug for Change<'_> {
             Change::Code { account, number, made_at, until, .. } => f.debug_struct("Code").field("account", account).field("number", number).field("made_at", made_at).field("until", until).finish_non_exhaustive(),
             Change::Codes { account, keep } => f.debug_struct("Codes").field("account", account).field("keep", keep).finish(),
             Change::Restore { restore, at, from } => f.debug_struct("Restore").field("restore", restore).field("at", at).field("from", from).finish(),
+            Change::ManagedMusicOwner { account, .. } => f.debug_struct("ManagedMusicOwner").field("account", account).finish_non_exhaustive(),
             Change::MusicLogin { account, install, .. } => f.debug_struct("MusicLogin").field("account", account).field("count", &install.binding.count).finish_non_exhaustive(),
             Change::MusicPublic { .. } => f.debug_struct("MusicPublic").finish_non_exhaustive(),
             Change::DiagnosticsDefault { on } => f.debug_struct("DiagnosticsDefault").field("on", on).finish(),
@@ -1017,11 +1040,14 @@ impl Change<'_> {
             Change::Codes { account, keep } => {
                 step.execute("DELETE FROM codes WHERE account = ?1 AND (?2 IS NULL OR number != ?2)", params![number(account)?, keep.map(number).transpose()?])?;
             }
+            Change::ManagedMusicOwner { account, id, proof } => {
+                step.execute("UPDATE music_logins SET navidrome_id = ?2, navidrome_owner = ?3 WHERE account = ?1", params![number(account)?, id, proof.as_slice()])?;
+            }
             Change::MusicLogin { account, install } => {
                 let binding = &install.binding;
                 step.execute(
                     "INSERT INTO music_logins (account, count, name, sealed, internal) VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (account) DO UPDATE SET count = excluded.count, name = excluded.name, sealed = excluded.sealed, internal = excluded.internal",
+                     ON CONFLICT (account) DO UPDATE SET count = excluded.count, name = excluded.name, sealed = excluded.sealed, internal = excluded.internal, navidrome_id = NULL, navidrome_owner = NULL",
                     params![number(account)?, number(binding.count)?, binding.name.as_str(), install.sealed.as_bytes(), binding.internal.as_str()],
                 )?;
             }

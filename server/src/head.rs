@@ -313,6 +313,8 @@ pub const ROUTES: &[Route] = &[
     Route::new(admin::SET_REQUESTS_ENABLED, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::SET_MUSIC_SERVER, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::GET_MUSIC_SERVER, "POST", account::SMALL_REQUEST_MAX_BYTES),
+    Route::new(admin::GET_NAVIDROME, "POST", account::SMALL_REQUEST_MAX_BYTES),
+    Route::new(admin::CHANGE_NAVIDROME, "POST", account::PASSWORD_REQUEST_MAX_BYTES),
     Route::new(admin::LIST_ACCOUNTS, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(admin::LIST_DEVICES, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(admin::GET_DIAGNOSTICS_DEFAULT, "POST", account::SMALL_REQUEST_MAX_BYTES),

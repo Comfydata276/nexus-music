@@ -11,6 +11,7 @@
 //! - [`rows`]: what they read from the data.
 
 mod admin;
+mod navidrome;
 pub mod admit;
 pub mod check;
 pub mod desk;
@@ -25,3 +26,6 @@ pub mod setup;
 mod bench;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod navidrome_tests;
