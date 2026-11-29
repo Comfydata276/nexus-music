@@ -27,7 +27,7 @@
 //! it, and is in no log line, error or `Debug`.
 
 use nexus_core::nexus::account::{self, AccountId, MusicLoginResult, MusicSalt, PasswordDoor, RequestHead, SALT_BYTES};
-use nexus_core::nexus::admin::{self, Action, Applied, Denial, GetMusicServer, InternalAddress, MusicServer, NamedChange, Refusal, Reply, RequestGrant, SetMusicLogin, SetMusicServer};
+use nexus_core::nexus::admin::{self, Action, Applied, CheckMusicServer, Denial, GetMusicServer, InternalAddress, MusicCheckTarget, MusicReach, MusicServer, MusicServerChecked, NamedChange, Refusal, Reply, RequestGrant, SetMusicLogin, SetMusicServer};
 use nexus_core::nexus::kept::{Account, AccountState, AdminAction, AdminTarget, Bearer, Denied, Fingerprint, GrantIntent, GrantUse, PasswordCheck, SessionKind};
 use nexus_core::nexus::music::{self, NONCE_BYTES, Outcome, Ping, Provisioning, SealingKey};
 use zeroize::Zeroizing;
@@ -59,16 +59,25 @@ pub struct MusicSide {
     pub(super) running: super::navidrome::Running,
     pub(super) native_slots: tokio::sync::Semaphore,
     pub(super) managed: tokio::sync::Mutex<crate::music::navidrome::SessionCache>,
+    /// A1: one look at an address at a time, for the whole server; another is "busy" at once.
+    looks: tokio::sync::Semaphore,
+    look_within: std::time::Duration,
 }
 
 impl MusicSide {
     pub fn new(client: MusicClient, internal: String) -> MusicSide {
-        MusicSide { client, internal, checks: std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)), within: CHECK_WITHIN, running: Default::default(), native_slots: tokio::sync::Semaphore::new(4), managed: Default::default() }
+        MusicSide { client, internal, checks: std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)), within: CHECK_WITHIN, running: Default::default(), native_slots: tokio::sync::Semaphore::new(4), managed: Default::default(), looks: tokio::sync::Semaphore::new(1), look_within: std::time::Duration::from_millis(admin::MUSIC_CHECK_WITHIN_MS) }
     }
 
     /// The same, with its own time for a check (the tests').
     pub fn within(mut self, within: std::time::Duration) -> MusicSide {
         self.within = within;
+        self
+    }
+
+    /// The same, with its own time for a look at an address (the tests').
+    pub fn look_within(mut self, within: std::time::Duration) -> MusicSide {
+        self.look_within = within;
         self
     }
 }
@@ -497,6 +506,60 @@ impl Accounts {
             })
             .await;
         flatten(done)
+    }
+}
+
+impl Accounts {
+    /// A1 (the lead's ruling for the redesigned page): one bounded look at one of the music
+    /// server's addresses, for a signed-in admin's "Check now" (and after the address the apps
+    /// use is saved). The address is never the page's: the container's `NEXUS_MUSIC_SERVER`,
+    /// or the address the apps use as saved. One unsigned GET of the Subsonic ping
+    /// ([`admin::MUSIC_CHECK_PATH`]), `http` or `https` only, no redirect followed, within
+    /// [`admin::MUSIC_CHECK_WITHIN_MS`], the answer held to [`admin::MUSIC_CHECK_MAX_BYTES`];
+    /// one look at a time for the whole server, another "busy". Only the outcome is told:
+    /// nothing of the answer is shown, kept or logged.
+    pub async fn check_music_server(&self, bearer: account::Session, request: CheckMusicServer) -> Answer {
+        match self.checking_music_server(bearer, request).await {
+            Ok(answer) => answer,
+            Err(refusal) => refused(refusal),
+        }
+    }
+
+    async fn checking_music_server(&self, bearer: account::Session, request: CheckMusicServer) -> Result<Answer, Refusal> {
+        let CheckMusicServer { head, target } = request;
+        let hash = Fingerprint::of(bearer.expose_bytes());
+        self.admin_live(&head.speaks, head.restore, &hash)?;
+        let clock = self.clock.clone();
+        let public = self
+            .desk
+            .ask(move |keeper| -> Result<Option<String>, Refusal> {
+                let now = clock();
+                let (_, device, mut account) = caller(keeper, &head, &hash)?;
+                account
+                    .request(head.restore, keeper.clock(now), |turn| turn.admin_read(Bearer { device, hash: &hash, grant: None }))
+                    .apply(|effects| keeper.persist(effects, &[], now))
+                    .map_err(not_dealt_with)?
+                    .map_err(said)?;
+                let public = rows::music_public(keeper.data().connection()).map_err(not_dealt_with)?;
+                Ok(public.map(|address| address.as_str().to_owned()))
+            })
+            .await
+            .map_err(|_| busy())??;
+        let address = match target {
+            MusicCheckTarget::Server => self.music.internal.clone(),
+            MusicCheckTarget::Apps => match public {
+                Some(address) => address,
+                None => return Ok(answer(Reply::Done(MusicServerChecked { target, reach: MusicReach::NotSet }))),
+            },
+        };
+        let _looking = self.music.looks.try_acquire().map_err(|_| busy())?;
+        let looked = self.music.client.look(&address, admin::MUSIC_CHECK_PATH, admin::MUSIC_CHECK_MAX_BYTES, self.music.look_within).await;
+        let reach = match looked {
+            crate::music::Looked::NoAnswer => MusicReach::Unreachable,
+            crate::music::Looked::TooLarge => MusicReach::NotMusicServer,
+            crate::music::Looked::Answer(status, body) => admin::music_answer(status, &body),
+        };
+        Ok(answer(Reply::Done(MusicServerChecked { target, reach })))
     }
 }
 

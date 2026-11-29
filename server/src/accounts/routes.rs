@@ -48,6 +48,7 @@ pub fn router(base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<s
         .route(admin::SET_MUSIC_SERVER, post(set_music_server))
         .route(admin::GET_MUSIC_SERVER, post(get_music_server))
         .route(admin::GET_NAVIDROME, post(get_navidrome))
+        .route(admin::CHECK_MUSIC_SERVER, post(check_music_server))
         .route(admin::CHANGE_NAVIDROME, post(change_navidrome))
         .route(admin::LIST_ACCOUNTS, post(admin_accounts))
         .route(admin::LIST_DEVICES, post(admin_devices))
@@ -211,6 +212,7 @@ admin_call!(set_music_login, SetMusicLogin, set_music_login);
 admin_call!(set_music_server, SetMusicServer, set_music_server);
 admin_call!(get_music_server, GetMusicServer, get_music_server);
 admin_call!(get_navidrome, admin::GetNavidrome, get_navidrome);
+admin_call!(check_music_server, admin::CheckMusicServer, check_music_server);
 admin_call!(change_navidrome, admin::ChangeNavidrome, change_navidrome);
 
 admin_call!(admin_accounts, admin::ListAccounts, admin_accounts);

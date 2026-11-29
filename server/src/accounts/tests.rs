@@ -688,3 +688,63 @@ mod requests_grants {
         assert!(matches!(admin::read_reply::<GrantIssued>(issued.status, issued.body.bytes()).unwrap(), admin::Reply::Done(_)));
     }
 }
+
+/// A1: "Check now" for the music server's two addresses: an admin at the page only; the
+/// address is the container's or the one saved, never the page's; only the outcome comes back.
+mod music_check {
+    use super::*;
+    use nexus_core::nexus::admin::{CheckMusicServer, MusicCheckTarget, MusicReach, MusicServerChecked};
+    use std::io::{Read, Write};
+
+    /// A plain stand-in Navidrome on loopback, answering every request with an unsigned ping's
+    /// refusal, which is a Subsonic answer.
+    fn navidrome() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let body = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":10,"message":"missing"}}}"#;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        format!("http://{at}")
+    }
+
+    fn check(bench: &Bench, who: &account::SignedIn, target: MusicCheckTarget) -> Result<MusicReach, admin::Refusal> {
+        let session = account::Session::from_bytes(*who.session.expose_bytes());
+        let request = CheckMusicServer { head: bench::head(who.restore), target };
+        let answer = bench.runtime.block_on(bench.accounts.check_music_server(session, request));
+        match admin::read_reply::<MusicServerChecked>(answer.status, answer.body.bytes()).unwrap() {
+            admin::Reply::Done(checked) => {
+                assert_eq!(checked.target, target);
+                Ok(checked.reach)
+            }
+            admin::Reply::Refused(refusal) => Err(refusal),
+        }
+    }
+
+    #[test]
+    fn an_admin_at_the_page_checks_both_addresses_and_learns_only_the_outcome() {
+        let client = crate::music::MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty());
+        let music = super::super::music::MusicSide::new(client, navidrome()).look_within(std::time::Duration::from_secs(2));
+        let (bench, made) = Bench::with_music("music-check", &[("admin@example.test", true), ("person@example.test", false)], music);
+        let app = bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, PASSWORD), 1));
+        let page = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, PASSWORD), 2));
+        let person = bench::signed_in(&bench.sign_in(bench::with_code(&made[1].code, PASSWORD), 3));
+
+        assert_eq!(check(&bench, &page, MusicCheckTarget::Server), Ok(MusicReach::MusicServer));
+        assert_eq!(check(&bench, &page, MusicCheckTarget::Apps), Ok(MusicReach::NotSet));
+        set_test_music_server(&bench, &page);
+        // music.example.test is a reserved name: nothing answers it from here.
+        assert_eq!(check(&bench, &page, MusicCheckTarget::Apps), Ok(MusicReach::Unreachable));
+
+        for other in [&app, &person] {
+            assert_eq!(check(&bench, other, MusicCheckTarget::Server), Err(admin::Refusal::NotAllowed(admin::Denial::Denied)));
+        }
+        let ended = account::SignedIn { session: account::Session::from_bytes([9; 32]), ..bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, PASSWORD), 4)) };
+        assert_eq!(check(&bench, &ended, MusicCheckTarget::Server), Err(admin::Refusal::NotSignedIn(NotSignedIn::SessionEnded)));
+    }
+}
