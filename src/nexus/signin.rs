@@ -1538,6 +1538,10 @@ fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Ent
             let folder = record.folder.clone();
             let legacy = uses_released_folder(&folder);
             note(format_args!("music login handed, number {}", music.count));
+            // The player can restore a local queue as soon as it receives this login.
+            // Publish the kept account first so the queue can retain its interrupted play.
+            let saved = record.saved.as_ref().and_then(read_saved);
+            crate::journal::publish_account(saved.as_ref());
             crate::controller::with(|ctl| {
                 if ctl.client().is_some() && ctl.account() == folder {
                     ctl.music_login_renewed(&music, (music.count, generation));
