@@ -1624,12 +1624,8 @@ impl Controller {
             journal::checkpoint();
         }
         if let Some((id, from)) = submit {
-            self.play_log.borrow_mut().add(&id, chrono::Utc::now().timestamp(), &from);
-            // The figures on "Your stats" have moved on.
-            self.invalidate("stats");
-            if let Some(route @ Route::Stats(_)) = self.current_route() {
-                let scroll = self.ui.global::<ui::View>().get_scroll_y();
-                self.show(route, scroll, true, None);
+            if let Some(log) = self.play_log.borrow_mut().as_mut() {
+                log.add(&id, chrono::Utc::now().timestamp(), &from);
             }
             if self.settings.borrow().scrobble {
                 // Sent now, or kept with its time and sent when the server is next reachable.

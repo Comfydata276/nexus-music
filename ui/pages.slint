@@ -891,6 +891,22 @@ export component StackPage inherits Rectangle {
                     overflow: elide;
                 }
 
+                if App.route == "stats": VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        TextButton {
+                            text: Listening.refresh-label;
+                            clicked => { Listening.refresh(); }
+                        }
+                        if App.nexus-signed-in: TextButton {
+                            text: Listening.delete-label;
+                            enabled: Listening.can-delete;
+                            clicked => { Listening.show-delete(); }
+                        }
+                    }
+                }
+
                 if View.action != "": VerticalLayout {
                     alignment: center;
                     TextButton {
@@ -1829,15 +1845,6 @@ component NexusAccount inherits VerticalLayout {
             primary: true;
             text: "Sign in";
             clicked => { App.show-sign-in = true; }
-        }
-    }
-
-    if App.nexus-signed-in: SettingRow {
-        title: "Your stats";
-        detail: "Recent plays and listening counts from your Nexus account on every device.";
-        TextButton {
-            text: "Show stats";
-            clicked => { Listening.show-stats(); }
         }
     }
 

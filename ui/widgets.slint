@@ -980,9 +980,10 @@ export component MediaCard inherits Rectangle {
 
     accessible-role: button;
     accessible-label: self.card.title;
-    accessible-action-default => { root.activated(); }
+    accessible-action-default => { if (root.card.id != "") { root.activated(); } }
 
     touch := TouchArea {
+        enabled: root.card.id != "";
         mouse-cursor: pointer;
         clicked => { root.activated(); }
         pointer-event(event) => {
@@ -1023,7 +1024,7 @@ export component MediaCard inherits Rectangle {
                 clicked => { root.play(); }
             }
 
-            if root.card.kind != CardKind.artist && root.card.kind != CardKind.outside-artist && root.card.kind != CardKind.request: PlayButton {
+            if root.card.id != "" && root.card.kind != CardKind.artist && root.card.kind != CardKind.outside-artist && root.card.kind != CardKind.request: PlayButton {
                 x: parent.width - self.width - 8px;
                 y: touch.has-hover ? parent.height - self.height - 8px : parent.height - self.height;
                 size: 44px;

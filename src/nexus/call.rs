@@ -106,7 +106,7 @@ pub fn allowed(get: bool, url: &str, authorization: Option<&str>) -> bool {
     let path = address.path();
     // The account calls, and what the sending half sends (design 13.3, 14.4).
     let sending = [nexus_core::nexus::events::SEND_PATH, nexus_core::nexus::diag::SEND_PATH];
-    let feature = [nexus_core::nexus::events::STATS_PATH, account::GRANT, account::DELETE_LISTENING_DATA,
+    let feature = [nexus_core::nexus::events::STATS_PATH, nexus_core::nexus::events::stats::PATH, account::GRANT, account::DELETE_LISTENING_DATA,
         nexus_core::nexus::requests::REQUESTS].contains(&path)
         || [line::SharingPost::Read(line::Kind::Record), line::SharingPost::RecordWrite,
             line::SharingPost::Read(line::Kind::Queue), line::SharingPost::QueueSave,

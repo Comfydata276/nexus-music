@@ -1,29 +1,17 @@
-//! Account listening screens. Stats are kept for the current account and life
-//! while the app runs. The sign-in driver owns transport and receipt decisions.
+//! The sidebar listening overview and the recording and deletion dialogs.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{self, NotAllowed, Password, Reply, Stamp};
-use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, Kind, StatsPage, StatsRequest};
+use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, stats};
 use nexus_core::nexus::requests::TransportError;
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::ComponentHandle;
 
 use crate::app_nexus_calls::{self as calls, Context};
+use crate::controller::{Controller, Route, post, with};
 use crate::ui;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Play {
-    title: String,
-    artist: String,
-    album: String,
-    when: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Stats {
-    starts: u64,
-    recent: Vec<Play>,
-}
 
 #[derive(Debug)]
 enum Error {
@@ -69,143 +57,204 @@ impl Error {
     }
 }
 
+const REFRESH_EVERY: Duration = Duration::from_secs(20);
+const REUSE_FOR: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReadKey {
+    context: Context,
+    period: usize,
+    span: stats::Span,
+}
+
+struct Read {
+    key: ReadKey,
+    began: Instant,
+    result: Option<Result<stats::Overview, &'static str>>,
+}
+
 thread_local! {
-    static CACHE: RefCell<Option<(Context, Stats)>> = const { RefCell::new(None) };
-    static TURN: Cell<u64> = const { Cell::new(0) };
-}
-
-fn cached(context: Context) -> Option<Stats> {
-    CACHE.with_borrow(|cache| cache.as_ref()
-        .filter(|(owner, _)| owner.same_session(context) && owner.life == context.life)
-        .map(|(_, stats)| stats.clone()))
-}
-
-fn save_stats(context: Context, stats: Stats) {
-    CACHE.with_borrow_mut(|cache| *cache = Some((context, stats)));
-}
-
-fn new_turn() -> u64 {
-    TURN.with(|turn| {
-        let next = turn.get().wrapping_add(1);
-        turn.set(next);
-        next
-    })
-}
-
-fn current_turn(turn: u64) -> bool {
-    TURN.with(|latest| latest.get() == turn)
+    static READ: RefCell<Option<Read>> = const { RefCell::new(None) };
+    static DELETE_OWNER: RefCell<Option<Context>> = const { RefCell::new(None) };
+    static TIMER: slint::Timer = slint::Timer::default();
 }
 
 pub(crate) fn install(window: &ui::MainWindow) {
     let pane = window.global::<ui::Listening>();
-    pane.on_show_stats(|| crate::controller::with(|ctl| {
+    pane.set_recording_copies(stats::RECORDING_COPIES.into());
+    pane.set_refresh_label(stats::REFRESH.into());
+    pane.set_delete_label(stats::DELETE_HISTORY.into());
+    pane.on_show_recording(|| with(|ctl| {
+        ctl.ui.global::<ui::Listening>().set_page("recording".into());
+    }).unwrap_or(()));
+    pane.on_show_delete(|| with(|ctl| {
+        let Some(context) = online() else { return };
+        DELETE_OWNER.with_borrow_mut(|owner| *owner = Some(context));
         let pane = ctl.ui.global::<ui::Listening>();
-        pane.set_page("stats".into());
         pane.set_result("".into());
-        refresh(&ctl.ui);
+        pane.set_page("delete".into());
     }).unwrap_or(()));
-    pane.on_show_recording(|| crate::controller::with(|ctl| {
-        let pane = ctl.ui.global::<ui::Listening>();
-        pane.set_page("recording".into());
+    pane.on_dismiss(|| with(|ctl| dismiss(&ctl.ui)).unwrap_or(()));
+    pane.on_refresh(|| with(|ctl| {
+        if let Some(Route::Stats(period)) = ctl.current_route() {
+            let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
+            show(ctl, period, scroll, true);
+        }
     }).unwrap_or(()));
-    pane.on_dismiss(|| crate::controller::with(|ctl| {
-        let pane = ctl.ui.global::<ui::Listening>();
-        new_turn();
-        pane.set_page("".into());
-        pane.set_busy(false);
-        pane.set_result("".into());
-    }).unwrap_or(()));
-    pane.on_refresh(|| crate::controller::with(|ctl| refresh(&ctl.ui)).unwrap_or(()));
-    pane.on_delete(move |password| crate::controller::with(|ctl| {
+    pane.on_delete(move |password| with(|ctl| {
         if let Some(password) = Password::presented(&password) {
             start_delete(&ctl.ui, password);
         } else {
             ctl.ui.global::<ui::Listening>().set_result("Enter your current Nexus password.".into());
         }
     }).unwrap_or(()));
+
+    // An open page follows plays from other devices and does not retain figures
+    // across a failed read. A hidden app makes no recurring stats requests.
+    TIMER.with(|timer| timer.start(slint::TimerMode::Repeated, REFRESH_EVERY, || {
+        with(|ctl| {
+            if !ctl.ui.window().is_visible() {
+                return;
+            }
+            let Some(Route::Stats(period)) = ctl.current_route() else { return };
+            if let Some(context) = online().filter(|_| crate::nexus::stats_overview_supported()) {
+                let key = key(context, period);
+                let ready = READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key && read.result.is_some()));
+                if ready {
+                    start(key);
+                    return;
+                }
+            }
+            show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
+        });
+    }));
+}
+
+fn dismiss(window: &ui::MainWindow) {
+    DELETE_OWNER.with_borrow_mut(|owner| *owner = None);
+    let pane = window.global::<ui::Listening>();
+    pane.set_page("".into());
+    pane.set_busy(false);
+    pane.set_result("".into());
+}
+
+fn online() -> Option<Context> {
+    calls::current().filter(|now| now.verified && !now.offline)
+}
+
+fn read_is_current(key: ReadKey, current: Option<Context>) -> bool {
+    current == Some(key.context) && key.context.verified && !key.context.offline
+}
+
+fn key(context: Context, period: usize) -> ReadKey {
+    ReadKey { context, period, span: stats::span(period, &chrono::Local::now()) }
 }
 
 pub(crate) fn session_changed() {
-    crate::controller::post(|ctl| {
-        let context = calls::current();
-        CACHE.with_borrow_mut(|cache| {
-            if cache.as_ref().is_some_and(|(owner, _)| !context.is_some_and(|now| now.same_session(*owner) && now.life == owner.life)) {
-                *cache = None;
+    post(|ctl| {
+        let current = calls::current();
+        READ.with_borrow_mut(|read| {
+            if read.as_ref().is_some_and(|read| !read_is_current(read.key, current)) {
+                *read = None;
             }
         });
+        let close = DELETE_OWNER.with_borrow(|owner| {
+            owner.is_some_and(|owner| !current.is_some_and(|now| now.same_session(owner) && !now.offline))
+        });
+        if close {
+            dismiss(&ctl.ui);
+        }
         let pane = ctl.ui.global::<ui::Listening>();
-        if pane.get_page() == "stats" {
-            refresh(&ctl.ui);
-        } else if pane.get_page() == "delete" && !pane.get_busy() {
-            pane.set_page("stats".into());
-            refresh(&ctl.ui);
+        pane.set_can_delete(online().is_some());
+        if let Some(Route::Stats(period)) = ctl.current_route() {
+            show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
+        } else if let Some(context) = online().filter(|_| crate::nexus::stats_overview_supported())
+            && READ.with_borrow(Option::is_none)
+        {
+            start(key(context, 0));
         }
     });
 }
 
-fn show(window: &ui::MainWindow, stats: Option<Stats>, status: &str) {
-    let pane = window.global::<ui::Listening>();
-    pane.set_status(status.into());
-    pane.set_summary(stats.as_ref().map_or_else(String::new, |stats| {
-        match stats.starts {
-            1 => "1 song start across your devices".into(),
-            count => format!("{count} song starts across your devices"),
+pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, force: bool) {
+    let view = ctl.ui.global::<ui::View>();
+    view.set_error("".into());
+    view.set_loading(false);
+    let pane = ctl.ui.global::<ui::Listening>();
+    let context = calls::current();
+    pane.set_can_delete(online().is_some());
+    let status = match context {
+        None if ctl.ui.global::<ui::App>().get_nexus_signed_in() => stats::UNREACHABLE,
+        None => stats::SIGN_IN,
+        Some(now) if now.offline => stats::OFFLINE,
+        Some(now) if !now.verified => stats::UNREACHABLE,
+        Some(_) if !crate::nexus::stats_overview_supported() => stats::UPDATE_SERVER,
+        Some(now) => {
+            let key = key(now, period);
+            let (used, first) = READ.with_borrow(|read| {
+                let read = read.as_ref().filter(|read| read.key.context == now);
+                let first = read.and_then(|read| read.result.as_ref()?.as_ref().ok()?.first_ms);
+                let Some(read) = read.filter(|read| read.key == key) else { return (false, first) };
+                if read.result.is_none() {
+                    ctl.render_stats(period, scroll, first, stats::CHECKING, None);
+                    return (true, first);
+                }
+                if !force && read.began.elapsed() < REUSE_FOR {
+                    if let Some(result) = &read.result {
+                        paint(ctl, key, scroll, result);
+                    }
+                    return (true, first);
+                }
+                (false, first)
+            });
+            if !used {
+                ctl.render_stats(period, scroll, first, stats::CHECKING, None);
+                start(key);
+            }
+            return;
         }
-    }).into());
-    let recent = stats.map_or_else(Vec::new, |stats| stats.recent);
-    let rows = recent.into_iter().map(|row| ui::RecentListen {
-        title: row.title.into(), artist: row.artist.into(), album: row.album.into(), when: row.when.into(),
-    }).collect::<Vec<_>>();
-    pane.set_recent(ModelRc::new(VecModel::from(rows)));
+    };
+    ctl.render_stats(period, scroll, None, status, None);
 }
 
-fn refresh(window: &ui::MainWindow) {
-    let pane = window.global::<ui::Listening>();
-    let turn = new_turn();
-    let context = calls::current();
-    pane.set_busy(false);
-    pane.set_can_delete(false);
-    let Some(context) = context else {
-        let status = if window.global::<ui::App>().get_nexus_signed_in() {
-            "Your stats are unavailable right now."
-        } else {
-            "Sign in to Nexus Music to see your stats."
-        };
-        return show(window, None, status);
-    };
-    if context.offline {
-        return show(window, cached(context), "You're offline. Turn off Offline mode to refresh your stats.");
-    }
-    if !context.verified {
-        return show(window, cached(context), "Waiting to check your Nexus server…");
-    }
-    pane.set_busy(true);
-    show(window, cached(context), "Getting your stats…");
+fn start(key: ReadKey) {
+    let began = Instant::now();
+    READ.with_borrow_mut(|read| *read = Some(Read { key, began, result: None }));
     std::thread::spawn(move || {
-        let result = read_stats(context);
-        crate::controller::post(move |ctl| {
-            if !current_turn(turn) {
+        let result = fetch(key);
+        post(move |ctl| {
+            if !read_is_current(key, calls::current()) {
                 return;
             }
-            let pane = ctl.ui.global::<ui::Listening>();
-            pane.set_busy(false);
-            let Some(now) = calls::current().filter(|now| !now.offline && now.same_session(context)) else {
-                show(&ctl.ui, None, "Your account or Offline mode changed. Refresh to see your stats.");
-                return;
-            };
-            match result {
-                Ok((stamp, page)) if stamp.life == now.life => {
-                    pane.set_can_delete(page.account_revision.is_some());
-                    let stats = project(page);
-                    let status = if stats.recent.is_empty() { "No recent plays yet." } else { "" };
-                    save_stats(now, stats.clone());
-                    show(&ctl.ui, Some(stats), status);
+            READ.with_borrow_mut(|read| {
+                let Some(read) = read.as_mut().filter(|read| read.key == key && read.began == began) else { return };
+                if ctl.current_route() == Some(Route::Stats(key.period)) {
+                    let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
+                    paint(ctl, key, scroll, &result);
                 }
-                Ok(_) => show(&ctl.ui, cached(now), "Your listening history changed. Refresh to see the latest counts."),
-                Err(error) => show(&ctl.ui, cached(now), &error.words()),
-            }
+                read.result = Some(result);
+            });
         });
     });
+}
+
+fn paint(ctl: &Rc<Controller>, key: ReadKey, scroll: f32, result: &Result<stats::Overview, &'static str>) {
+    match result {
+        Ok(overview) => ctl.render_stats(key.period, scroll, overview.first_ms, "", Some(overview)),
+        Err(status) => ctl.render_stats(key.period, scroll, None, status, None),
+    }
+}
+
+fn fetch(key: ReadKey) -> Result<stats::Overview, &'static str> {
+    let context = key.context;
+    let ask = account::encode(&stats::Request { head: context.head(), span: key.span }).map_err(|_| stats::UNAVAILABLE)?;
+    let answer = calls::post(context, stats::PATH, ask.bytes()).map_err(|_| stats::UNREACHABLE)?;
+    match stats::read_reply(answer.status, &answer.body).map_err(|_| stats::UNAVAILABLE)? {
+        Reply::Done { result, receipt } if receipt.stamp.account == context.account
+            && receipt.stamp.backend == context.backend && receipt.stamp.restore == context.restore
+            && receipt.stamp.life == context.life => Ok(result),
+        _ => Err(stats::UNAVAILABLE),
+    }
 }
 
 fn read_stats(context: Context) -> Result<(Stamp, StatsPage), Error> {
@@ -221,55 +270,41 @@ fn read_stats(context: Context) -> Result<(Stamp, StatsPage), Error> {
     }
 }
 
-fn project(page: StatsPage) -> Stats {
-    let recent = page.recent.into_iter().filter_map(|play| {
-        let record = play.event.record();
-        let Kind::Start { title, artist, album, .. } = record.kind() else { return None };
-        let when = chrono::DateTime::from_timestamp_millis(record.at_ms() as i64)
-            .map(|date| date.with_timezone(&chrono::Local).format("%-d %b %Y, %-I:%M %p").to_string()).unwrap_or_default();
-        Some(Play { title: events::clean_display_text(title), artist: events::clean_display_text(artist),
-            album: events::clean_display_text(album), when })
-    }).collect();
-    Stats { starts: page.starts, recent }
-}
-
 fn start_delete(window: &ui::MainWindow, password: Password) {
     let pane = window.global::<ui::Listening>();
     if pane.get_busy() || pane.get_page() != "delete" {
         return;
     }
-    let Some(context) = calls::current().filter(|context| !context.offline) else {
-        pane.set_result("Turn off Offline mode and sign in to delete your history.".into());
+    let Some(context) = online().filter(|now| DELETE_OWNER.with_borrow(|owner| *owner == Some(*now))) else {
+        dismiss(window);
         return;
     };
-    let turn = new_turn();
     pane.set_result("".into());
     pane.set_busy(true);
     std::thread::spawn(move || {
         let result = delete(context, password);
-        crate::controller::post(move |ctl| {
+        post(move |ctl| {
             let now = calls::current().filter(|now| now.same_session(context));
             let confirmed = matches!((&result, now), (Ok(life), Some(now)) if now.life == *life);
             if confirmed {
                 ctl.clear_listening_history();
+                READ.with_borrow_mut(|read| *read = None);
+                if let Some(Route::Stats(period)) = ctl.current_route() {
+                    ctl.render_stats(period, 0.0, None, stats::empty(period), None);
+                }
+                ctl.toast(stats::DELETED);
+                dismiss(&ctl.ui);
+                return;
             }
-            if !current_turn(turn) {
+            if !DELETE_OWNER.with_borrow(|owner| *owner == Some(context)) {
                 return;
             }
             let pane = ctl.ui.global::<ui::Listening>();
             pane.set_busy(false);
-            if let Some(now) = now.filter(|_| confirmed) {
-                let empty = Stats::default();
-                save_stats(now, empty.clone());
-                pane.set_can_delete(!now.offline && now.verified);
-                pane.set_page("stats".into());
-                pane.set_result("Your listening history was deleted.".into());
-                show(&ctl.ui, Some(empty), "No recent plays yet.");
-            } else if now.is_none() || result.is_ok() {
-                pane.set_page("stats".into());
-                refresh(&ctl.ui);
-            } else if let Err(error) = result {
+            if let Err(error) = result {
                 pane.set_result(error.words().into());
+            } else {
+                dismiss(&ctl.ui);
             }
         });
     });
@@ -336,19 +371,19 @@ mod tests {
     }
 
     #[test]
-    fn cached_plays_match_account_session_restore_and_life_even_when_offline() {
+    fn an_overview_is_fenced_by_account_session_backend_restore_and_life() {
         let session = context();
-        assert!(cached(session).is_none());
-        let stats = Stats {
-            starts: 1,
-            recent: vec![Play { title: "Fixture song".into(), artist: "Artist".into(), album: "Album".into(), when: "Today".into() }],
-        };
-        save_stats(session, stats.clone());
-        assert_eq!(cached(Context { offline: true, ..session }), Some(stats));
-        assert!(cached(Context { life: session.life + 1, ..session }).is_none());
-        assert!(cached(Context { restore: session.restore + 1, ..session }).is_none());
-        assert!(cached(Context { generation: session.generation + 1, ..session }).is_none());
-        save_stats(session, Stats::default());
-        assert_eq!(cached(session), Some(Stats::default()));
+        let key = ReadKey { context: session, period: 0, span: stats::span(0, &chrono::Local::now()) };
+        let accepts = |now| read_is_current(key, Some(now));
+        assert!(accepts(session));
+        assert!(!accepts(Context { offline: true, ..session }));
+        assert!(!accepts(Context { verified: false, ..session }));
+        assert!(!accepts(Context { life: session.life + 1, ..session }));
+        assert!(!accepts(Context { restore: session.restore + 1, ..session }));
+        assert!(!accepts(Context { generation: session.generation + 1, ..session }));
+        assert!(!accepts(Context { account: account::AccountId::new(3).unwrap(), ..session }));
+        assert!(!accepts(Context { session: account::SessionId::new(3).unwrap(), ..session }));
+        assert!(!accepts(Context { backend: BackendId::from_bytes([8; 16]), ..session }));
+        assert!(!read_is_current(key, None));
     }
 }

@@ -78,6 +78,7 @@ mod call;
 pub(crate) mod clock;
 mod live;
 mod signin;
+pub(crate) use signin::stats_overview_supported;
 pub mod vault;
 
 /// How the program is told it is a look, and at what.

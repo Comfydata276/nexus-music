@@ -173,6 +173,10 @@ pub(super) fn sharing_line_place(scope: core::AppScope) -> Option<nexus_core::ne
     machine().client.line_place(scope, live::now_ms())
 }
 
+pub(crate) fn stats_overview_supported() -> bool {
+    machine().client.stats_overview_supported()
+}
+
 pub(super) fn sharing_supported(scope: core::AppScope) -> bool {
     let machine = machine();
     machine.client.app_session().is_some_and(|now| now.scope == scope)

@@ -345,8 +345,8 @@ pub struct Controller {
     /// Songs that have been played, newest first, including the one playing now.
     pub history: RefCell<Vec<config::Played>>,
     pub(crate) history_cleared_at: Cell<i64>,
-    /// Every play and when, for "Your stats".
-    pub play_log: RefCell<crate::plays::PlayLog>,
+    /// Plays kept for legacy device sync while the owner is signed in.
+    pub play_log: RefCell<Option<crate::plays::PlayLog>>,
     pub history_model: Rc<VecModel<ui::Track>>,
     pub grid_model: Rc<VecModel<ui::CardRow>>,
     pub grid_columns: Cell<usize>,
@@ -524,15 +524,7 @@ impl Controller {
                 config::clear_data_leftovers(dir);
             }
         }
-        let play_log = {
-            let recent: Vec<(String, i64)> = config::load_history(&paths.history).into_iter().map(|played| (played.song.id, played.at)).collect();
-            crate::plays::PlayLog::load(&paths.plays, &recent)
-        };
-        // (Both, if both: each is said once, when the app has started.)
-        let startup_note = match (settings_note, play_log.note()) {
-            (Some(settings), Some(plays)) => Some(format!("{settings} {plays}")),
-            (settings, plays) => settings.or(plays.map(str::to_string)),
-        };
+        let startup_note = settings_note;
         let settings_songs_dir = settings.songs_dir.clone();
         crate::mixes::set_rules(settings.rule_mixes.clone());
         crate::audio::source::clean_stale(&paths.buffers);
@@ -576,7 +568,7 @@ impl Controller {
             said: RefCell::default(),
             startup_note: RefCell::new(startup_note),
             elsewhere: RefCell::default(),
-            play_log: RefCell::new(play_log),
+            play_log: RefCell::new(None),
             history: RefCell::new(config::load_history(&paths.history)),
             history_cleared_at: Cell::new(0),
             history_model: Rc::new(VecModel::default()),
@@ -1506,6 +1498,16 @@ impl Controller {
         if let Some(context) = crate::app_nexus_calls::current() {
             crate::sync::shared::expire_recent_cache(&self.paths.settings, context.scope());
         }
+        if let Some(path) = self.legacy_play_log() {
+            let recent = self.history.borrow().iter().map(|play| (play.song.id.clone(), play.at)).collect::<Vec<_>>();
+            let log = crate::plays::PlayLog::load(&path, &recent);
+            if let Some(note) = log.note() {
+                self.toast(note);
+            }
+            self.play_log.replace(Some(log));
+        }
+        // Earlier versions put sidebar stats containing local history in the page cache.
+        self.invalidate("stats");
         self.sync_history();
         app.set_signed_in(true);
         *self.nav.borrow_mut() = Nav::default();
@@ -1552,6 +1554,11 @@ impl Controller {
             return None;
         }
         Some(play_files(&self.paths, &folder, self.legacy_folder.get()))
+    }
+
+    fn legacy_play_log(&self) -> Option<PathBuf> {
+        let folder = self.folder.borrow();
+        (!folder.is_empty()).then(|| legacy_play_log_path(&self.paths, &folder, self.legacy_folder.get()))
     }
 
     /// Where this person's downloads are (`downloads::account_dir`): always a folder of their
@@ -2856,6 +2863,8 @@ impl Controller {
         self.pending.borrow_mut().clear();
         self.sending.borrow_mut().clear();
         self.stop_sync();
+        self.play_log.replace(None);
+        crate::plays::release();
         self.library_timer.stop();
         self.close_preview();
         crate::search::set_current(None);
@@ -2876,11 +2885,19 @@ impl Controller {
     ) {
         if let Some((owner, carried)) = owner {
             remove_account_plays(&self.saver, &self.paths, owner, carried, None);
-        } else if let Some((queue, place, history)) = self.queue_files() {
-            for path in [queue, place, history] {
-                self.saver.remove(path);
+        } else {
+            if let Some((queue, place, history)) = self.queue_files() {
+                for path in [queue, place, history] {
+                    self.saver.remove(path);
+                }
+            }
+            if let Some(log) = self.legacy_play_log() {
+                for path in crate::plays::files(&log) {
+                    self.saver.remove(path);
+                }
             }
         }
+        self.invalidate("stats");
         self.history.borrow_mut().clear();
         self.discard_shared_recent();
         self.sync_history();
@@ -2901,6 +2918,25 @@ impl Controller {
         self.let_go();
         self.history.borrow_mut().clear();
         self.history_missing.borrow_mut().clear();
+        self.play_log.replace(None);
+        crate::plays::release();
+        // The log is written on this thread. Forget it before reopening the
+        // path, so no queued delete can remove a new play.
+        if let Some(log) = self.legacy_play_log() {
+            let mut cleared_log = true;
+            for path in crate::plays::files(&log) {
+                if let Err(error) = std::fs::remove_file(&path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    cleared_log = false;
+                    self.saver.remove(path);
+                }
+            }
+            if cleared_log {
+                self.play_log.replace(Some(crate::plays::PlayLog::load(&log, &[])));
+            }
+        }
+        self.invalidate("stats");
         self.discard_shared_recent();
         remove_account_plays(&self.saver, &self.paths, owner, carried, Some(cleared));
         self.sync_history();
@@ -3099,6 +3135,14 @@ impl Controller {
         });
     }
 
+    pub(crate) fn render_stats(
+        self: &Rc<Self>, period: usize, scroll: f32, first: Option<u64>, status: &str,
+        overview: Option<&pages::StatsOverview>,
+    ) {
+        let data = pages::stats_page(period, first, status, overview, &self.playlists.borrow());
+        self.apply_page(data, scroll);
+    }
+
     pub(crate) fn show(self: &Rc<Self>, route: Route, scroll: f32, force: bool, hint: Option<PageData>) {
         let generation = {
             let mut nav = self.nav.borrow_mut();
@@ -3131,6 +3175,10 @@ impl Controller {
 
         let view = self.ui.global::<ui::View>();
         match route {
+            Route::Stats(period) => {
+                crate::listening::show(self, period, scroll, force);
+                return;
+            }
             Route::Requests if !force => {
                 view.set_error("".into());
                 view.set_loading(true);
@@ -3409,6 +3457,7 @@ impl Controller {
             (
                 same_view
                     && old.songs == data.songs
+                    && old.song_notes == data.song_notes
                     && old.album_numbers == data.album_numbers
                     && old.disc_sections == data.disc_sections
                     && self.tracks_model.row_count() == self.track_view.borrow().map.len(),
@@ -5038,6 +5087,10 @@ fn play_files(paths: &config::Paths, folder: &str, carried: bool) -> (PathBuf, P
     (at("queue"), at("queue-place"), at("history"))
 }
 
+fn legacy_play_log_path(paths: &config::Paths, folder: &str, carried: bool) -> PathBuf {
+    if carried { paths.plays.clone() } else { paths.settings.with_file_name(format!("plays-{folder}.json")) }
+}
+
 /// Delete history keeps the queue and records a tombstone for the released
 /// server's legacy playlist. Sign-out removes the queue and its saved position too.
 fn remove_account_plays(
@@ -5053,6 +5106,9 @@ fn remove_account_plays(
     } else {
         saver.remove(queue);
         saver.remove(place);
+        for path in crate::plays::files(&legacy_play_log_path(paths, &folder, carried)) {
+            saver.remove(path);
+        }
     }
     saver.remove(history);
 }
@@ -5077,7 +5133,15 @@ mod account_play_tests {
             };
             let own = file_set(owner, carried);
             let another = file_set(other, false);
-            for path in own.iter().chain(&another) { std::fs::write(path, b"fixture").unwrap(); }
+            let log_files = |who: JournalAccount, legacy| {
+                let folder = config::person_folder(&who.backend_id.to_hex(), who.account.get());
+                crate::plays::files(&legacy_play_log_path(&paths, &folder, legacy))
+            };
+            let own_log = log_files(owner, carried);
+            let another_log = log_files(other, false);
+            for path in own.iter().chain(&another).chain(&own_log).chain(&another_log) {
+                std::fs::write(path, b"fixture").unwrap();
+            }
             remove_account_plays(&saver, &paths, owner, carried, Some(12));
             assert!(saver.flush());
             assert!(own[..2].iter().all(|path| path.exists()));
@@ -5087,7 +5151,8 @@ mod account_play_tests {
             remove_account_plays(&saver, &paths, owner, carried, None);
             assert!(saver.flush());
             assert!(own.iter().all(|path| !path.exists()));
-            assert!(another.iter().all(|path| path.exists()));
+            assert!(another.iter().chain(&another_log).all(|path| path.exists()));
+            assert!(own_log.iter().all(|path| !path.exists()));
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

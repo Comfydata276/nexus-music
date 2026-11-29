@@ -818,15 +818,15 @@ impl Controller {
             }
             Outcome::Go(plan) => *plan,
         };
-        // Step 5: plays counted on other devices go into this one's log, so the stats cover
-        // them all; and before anything is written back that no longer has room for them.
-        match self.play_log.borrow_mut().keep(&plan.keep.plays, &plan.keep.sources) {
-            Ok(new) if new > 0 => self.invalidate("stats"),
-            Ok(_) => {}
-            Err(_) => {
-                self.sync_says("What other devices shared couldn't be kept on this PC, so nothing was written. It will be asked for again.");
-                return self.exchange_over();
-            }
+        // Step 5: keep the plays before sending a new version of the legacy
+        // sync record. A confirmed history deletion fences its older plays.
+        let cleared_at = self.history_cleared_at.get();
+        plan.keep.plays.retain(|(_, at)| *at > cleared_at);
+        plan.keep.sources.retain(|(_, at, _)| *at > cleared_at);
+        let kept = self.play_log.borrow_mut().as_mut().map(|log| log.keep(&plan.keep.plays, &plan.keep.sources));
+        if !matches!(kept, Some(Ok(_))) {
+            self.sync_says("What other devices shared couldn't be kept on this PC, so nothing was written. It will be asked for again.");
+            return self.exchange_over();
         }
         self.sync_says(plan.held.map(|held| held.words()).unwrap_or(""));
         // Step 6.

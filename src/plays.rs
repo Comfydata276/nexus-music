@@ -1,9 +1,8 @@
 //! Every play, with when it happened, kept on this PC.
 //!
-//! The server counts how often each song has been played but not when, and Recently played
-//! only goes back a hundred songs. Neither can say what was played most this month. This
-//! log can, from the day it starts: one line per play that counted (the same rule as for
-//! reporting plays: half the song, or four minutes).
+//! Legacy device sync uses this log. The sidebar stats come from the Nexus
+//! server's separate listening journal. Each play that counted has one line
+//! (the same rule as scrobbling: half the song, or four minutes).
 //!
 //! It is a file that is only ever added to, a line at a time, so noting a play costs the
 //! same however long the log has grown.
@@ -51,6 +50,7 @@ pub struct PlayLog {
 /// what has been played since, and nothing says the rest is gone.
 static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
 pub fn unread() -> bool {
     UNREAD.load(std::sync::atomic::Ordering::SeqCst)
 }
@@ -148,11 +148,13 @@ static SHARED: RwLock<Vec<(String, i64)>> = RwLock::new(Vec::new());
 /// ("playlist:abc"), by the play.
 static SOURCES: RwLock<Option<HashMap<(String, i64), String>>> = RwLock::new(None);
 
+#[cfg(test)]
 pub fn shared() -> Vec<(String, i64)> {
     SHARED.read().map(|plays| plays.clone()).unwrap_or_default()
 }
 
 /// The plays that were made from a playlist, each with that playlist's route key.
+#[cfg(test)]
 pub fn sources() -> Vec<(String, i64, String)> {
     let Ok(sources) = SOURCES.read() else { return Vec::new() };
     sources.iter().flatten().map(|((song, at), from)| (song.clone(), *at, from.clone())).collect()
@@ -192,6 +194,21 @@ pub fn log_file(old: &Path) -> PathBuf {
 
 pub fn side_file(log: &Path) -> PathBuf {
     log.with_extension("log.new")
+}
+
+pub(crate) fn release() {
+    if let Ok(mut shared) = SHARED.write() {
+        shared.clear();
+    }
+    if let Ok(mut sources) = SOURCES.write() {
+        *sources = None;
+    }
+}
+
+pub(crate) fn files(old: &Path) -> [PathBuf; 3] {
+    let log = log_file(old);
+    let side = side_file(&log);
+    [old.to_owned(), log, side]
 }
 
 impl PlayLog {
@@ -284,11 +301,11 @@ impl PlayLog {
     pub fn note(&self) -> Option<&'static str> {
         if self.unread {
             return Some(
-                "The plays kept on this PC couldn't be read when the app started, so they have been left exactly as they are. “Your stats” counts only what's played from now until the app next starts; those plays are kept, and added to the rest then.",
+                "The plays kept on this PC for device sync couldn't be read. New plays are kept beside them until the app can read both.",
             );
         }
         (self.unstarted && !self.no_links).then_some(
-            "The record of your plays on this PC couldn't be started, so “Your stats” counts only what's played from now on. Those plays are kept beside it, and starting it is tried again when the app next starts.",
+            "The local record of plays for device sync couldn't be started. New plays are kept beside it until the app tries again.",
         )
     }
 
