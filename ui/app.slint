@@ -76,6 +76,8 @@ export component MiniPlayer inherits Window {
     in property <string> song;
     in property <string> artist;
     in property <string> steering;
+    in property <bool> awaiting-full;
+    in property <string> transport-waiting;
     in property <image> picture;
     in property <bool> has-track;
     in property <bool> playing;
@@ -164,7 +166,8 @@ export component MiniPlayer inherits Window {
                 }
 
                 Text {
-                    text: root.steering != "" ? "Steering " + root.steering : root.artist;
+                    text: root.transport-waiting != "" ? root.transport-waiting
+                        : root.steering != "" ? "Steering " + root.steering : root.artist;
                     color: Theme.muted;
                     font-size: 13px;
                     overflow: elide;
@@ -225,7 +228,7 @@ export component MiniPlayer inherits Window {
                 IconButton {
                     icon: Icons.prev-fill;
                     icon-size: 16px;
-                    enabled: root.has-track;
+                    enabled: root.has-track || root.awaiting-full;
                     label: "Previous";
                     clicked => { root.previous(); }
                 }
@@ -234,7 +237,7 @@ export component MiniPlayer inherits Window {
                     icon: root.playing ? Icons.pause-fill : Icons.play-fill;
                     icon-size: 20px;
                     tint: Theme.text;
-                    enabled: root.has-track;
+                    enabled: root.has-track || root.awaiting-full;
                     label: root.playing ? "Pause" : "Play";
                     clicked => { root.toggle(); }
                 }
@@ -242,7 +245,7 @@ export component MiniPlayer inherits Window {
                 IconButton {
                     icon: Icons.next-fill;
                     icon-size: 16px;
-                    enabled: root.has-track;
+                    enabled: root.has-track || root.awaiting-full;
                     label: "Next";
                     clicked => { root.next(); }
                 }
