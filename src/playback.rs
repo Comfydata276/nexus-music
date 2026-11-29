@@ -2195,7 +2195,9 @@ impl Controller {
         if pb.queue.is_empty() {
             // Nothing to come back to, unless the saved copy is being held on to (see `leave`).
             if !self.keep_saved_queue.get() {
-                self.queue_saved.set(0);
+                if self.queue_saved.replace(0) != 0 {
+                    self.update_sharing_waiting();
+                }
                 self.saver.remove(queue_file);
                 self.saver.remove(place_file);
             }
@@ -2209,7 +2211,11 @@ impl Controller {
         self.shared_queue_progress(shape, pb.cursor);
         let stamp = self.queue_stamp.get();
         let durable = self.shared_queue_needs_keep();
-        if self.queue_saved.replace(shape) != shape || durable {
+        let changed = self.queue_saved.replace(shape) != shape;
+        if changed {
+            self.update_sharing_waiting();
+        }
+        if changed || durable {
             let saved = SavedQueue {
                 songs: pb.queue.clone(),
                 order: pb.order.clone(),

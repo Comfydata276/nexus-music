@@ -940,7 +940,7 @@ impl Controller {
         self.update_sharing_waiting();
     }
 
-    fn update_sharing_waiting(&self) {
+    pub(crate) fn update_sharing_waiting(&self) {
         let Some(current) = crate::app_nexus_calls::current() else { return };
         let scope = current.scope();
         let waiting = self.sharing.phase.get() == Phase::Kept
