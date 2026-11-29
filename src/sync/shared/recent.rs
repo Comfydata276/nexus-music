@@ -141,11 +141,16 @@ impl Controller {
 
     fn read_recent(self: &Rc<Self>, network: Session) {
         let recent = &self.sharing.recent;
+        let Some(music) = self.client() else {
+            if let Some(fetch) = recent.pending.take() {
+                fetch.done(None);
+            }
+            return;
+        };
         let serial = recent.serial.get();
         recent.loading.set(true);
         let previous = recent.remote.borrow().clone();
         let revision = previous.as_ref().map(|(revision, _)| *revision);
-        let music = self.client();
         // Account entry must not wait for an outgoing account's reads, the shared profile's
         // cutover, or the current account's long queue/record catch-up.
         HTTP.recent.spawn(move || {
@@ -165,7 +170,9 @@ impl Controller {
                 ctl.api_pool.spawn(move || {
                     let mut reached = true;
                     let played = resolve_recent(page.starts, &previous, local, |id| {
-                        let Some(music) = music.as_ref().filter(|_| reached && network.active()) else { return None };
+                        if !reached || !network.active() {
+                            return None;
+                        }
                         match music.song(id) {
                             Ok(song) => Some(song),
                             Err(error) => {

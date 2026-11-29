@@ -412,7 +412,9 @@ impl Controller {
         let cap = current.filter(|now| now.verified).map(|now| crate::nexus::sharing_supported(now.scope()));
         let phase = self.sharing.phase.get();
         let mode = profile::mode(entry.kept, crate::nexus::shared_state_enabled(), cap);
-        if mode == Mode::Shared && !matches!(phase, Phase::Refused | Phase::Blocked)
+        // An account notice can arrive while the profile is still opening. Wait
+        // for its music login before a Recent page can be resolved into songs.
+        if mode == Mode::Shared && !matches!(phase, Phase::Opening | Phase::Refused | Phase::Blocked)
             && self.shared_enabled() == Some(true) && !self.sharing.wanted_off.get()
             && let Some(context) = current.filter(|context| context.verified && !context.offline)
         {
