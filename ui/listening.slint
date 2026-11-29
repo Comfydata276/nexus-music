@@ -154,6 +154,7 @@ export component ListeningOverlay inherits Rectangle {
                 }
                 if Listening.page == "delete": TextButton {
                     text: "Cancel";
+                    keyboard: true;
                     enabled: !Listening.busy;
                     clicked => {
                         sheet.password = "";
@@ -164,6 +165,8 @@ export component ListeningOverlay inherits Rectangle {
                 if Listening.page == "delete": TextButton {
                     text: Listening.busy ? "Deleting…" : "Delete history";
                     danger: true;
+                    busy: Listening.busy;
+                    keyboard: true;
                     enabled: !Listening.busy && sheet.password != "";
                     clicked => { sheet.submit(); }
                 }

@@ -2851,26 +2851,23 @@ impl Controller {
         app.set_signed_in(false);
     }
 
-    /// Signs out on this PC: the music login is let go of, with the saved queue and Recently
-    /// played. Downloads, settings and the play log stay, for the next sign-in of the same
-    /// person. Called by the Nexus server's component, which has already forgotten what the
-    /// sign-in left (`config::save_sign_in`), when the person signs out or the Nexus server
-    /// says this PC's session has ended (design 11). `message` is said on the sign-in screen.
+    /// Releases the music login and removes the saved queue after a sign-out.
+    /// The person's Recently played, downloads and settings stay in their folder.
+    /// The Nexus component has already forgotten the session when it calls this.
     pub fn sign_out(self: &Rc<Self>, message: &str) {
         // Nobody's in the player (a cold start, a hand-over not taken): nothing of anyone's
         // on disk is touched (W7c item 6).
-        let Some((queue, place, history)) = self.queue_files() else {
+        let Some((queue, place, _)) = self.queue_files() else {
             return self.leave_player(message);
         };
         self.saver.remove(queue);
         self.saver.remove(place);
-        self.saver.remove(history);
         self.history.borrow_mut().clear();
         self.sync_history();
         self.leave(message);
         self.folder.borrow_mut().clear();
         self.legacy_folder.set(false);
-        // Signing in again starts from whatever the server has.
+        // The queue starts from whatever the server has.
         self.queue_stamp.set(0);
         self.settings.borrow_mut().sync_playlist.clear();
         self.save_settings();

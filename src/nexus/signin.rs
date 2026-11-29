@@ -42,6 +42,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use nexus_core::nexus::client::words;
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Name, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalDo, Keep, Kept, LineEffect,
@@ -574,10 +575,21 @@ pub fn install(ui: &ui::MainWindow) {
     app_calls::attach();
     let app_global = ui.global::<ui::App>();
     app_global.set_nexus_starting(true);
+    app_global.set_show_password_words(words::password_visibility(false).into());
+    app_global.set_hide_password_words(words::password_visibility(true).into());
+    app_global.set_show_key_words(words::api_key_visibility(false).into());
+    app_global.set_hide_key_words(words::api_key_visibility(true).into());
+    app_global.set_login_slow_words(words::SIGN_IN_SLOW.into());
+    app_global.set_login_slow_ms(words::SIGN_IN_SLOW_MS as i32);
+    app_global.on_sign_in_button(|working, wait| words::sign_in_button(working, wait.max(0) as u64).into());
+    app_global.on_confirm_password(|first, again| {
+        let confirmation = words::PasswordConfirmation::compare(&first, &again);
+        ui::PasswordMatch { matches: confirmation.can_submit(), words: confirmation.words().into() }
+    });
     let weak = ui.as_weak();
     app_global.on_sign_in(move |address, email, password| {
         let press = Press::SignIn { address: address.to_string(), email: email.to_string(), password: Typed::new(&password), look: Look::default() };
-        press_on(&weak, press);
+        submit_sign_in(&weak, press);
     });
     let weak = ui.as_weak();
     app_global.on_sign_in_code(move |address, code, password, again| {
@@ -588,7 +600,7 @@ pub fn install(ui: &ui::MainWindow) {
             again: Typed::new(&again),
             look: Look::default(),
         };
-        press_on(&weak, press);
+        submit_sign_in(&weak, press);
     });
     let weak = ui.as_weak();
     app_global.on_form_closed(move || press_on(&weak, Press::FormClosed));
@@ -602,7 +614,13 @@ pub fn install(ui: &ui::MainWindow) {
         press_on(&weak, Press::NoticeSeen);
     });
     let weak = ui.as_weak();
-    app_global.on_sign_out(move || press_on(&weak, Press::SignOut));
+    app_global.on_sign_out(move || {
+        let left_offline = crate::controller::with(|ctl| ctl.leave_offline_for_sign_out()).unwrap_or(false);
+        press_on(&weak, Press::SignOut);
+        if left_offline {
+            crate::diagnostics::offline_changed(false);
+        }
+    });
     let settings = ui.global::<ui::Settings>();
     let weak = ui.as_weak();
     settings.on_load_devices(move || press_on(&weak, Press::OpenDevices));
@@ -668,6 +686,22 @@ fn stop_machine(machine: &mut Machine) {
         LINE_WAKE.notify_one();
     } else {
         machine.client.stop();
+    }
+}
+
+fn submit_sign_in(weak: &slint::Weak<ui::MainWindow>, press: Press) {
+    let Some(window) = weak.upgrade() else { return };
+    let app = window.global::<ui::App>();
+    if app.get_login_busy() || app.get_login_wait() > 0 {
+        return;
+    }
+    press_on(weak, press);
+    // The machine's Show is delivered by the effects worker. Lock the form now
+    // if this press is working so a second input cannot replace its hello.
+    if machine().client.is_signing_in() {
+        app.set_login_error("".into());
+        app.set_login_note("".into());
+        app.set_login_busy(true);
     }
 }
 
@@ -1491,6 +1525,15 @@ fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Ent
 thread_local! {
     /// The countdown the form shows for the core's "come back in N seconds".
     static WAIT: std::cell::RefCell<Option<slint::Timer>> = const { std::cell::RefCell::new(None) };
+    static PASSWORD_RESULT: std::cell::Cell<(u64, PasswordState)> = const { std::cell::Cell::new((0, PasswordState::Idle)) };
+}
+
+fn login_lines(form: &core::SignInShown) -> (&str, &str) {
+    if form.state.is_error() {
+        (&form.words, "")
+    } else {
+        ("", &form.words)
+    }
 }
 
 /// Shows what the machine says is to be shown (on the window's thread).
@@ -1501,7 +1544,9 @@ fn show(shown: Shown) {
     app.set_nexus_starting(false);
     let form = &shown.sign_in;
     app.set_login_busy(form.state == SignInState::Working);
-    app.set_login_error(form.words.as_str().into());
+    let (error, note) = login_lines(form);
+    app.set_login_error(error.into());
+    app.set_login_note(note.into());
     if !form.address.is_empty() {
         app.set_nexus_address(form.address.as_str().into());
     }
@@ -1566,7 +1611,10 @@ fn show(shown: Shown) {
     }
     settings.set_password_busy(shown.password.state == PasswordState::Working);
     settings.set_password_changed(shown.password.state == PasswordState::Changed);
-    settings.set_password_note(shown.password.words.as_str().into());
+    let result = (shown.password.attempt, shown.password.state);
+    if PASSWORD_RESULT.with(|last| last.replace(result)) != result && !shown.password.words.is_empty() {
+        crate::controller::with(|ctl| ctl.toast(shown.password.words.as_str()));
+    }
     // What this server records (13.6): shown whole, in a surface of its own that scrolls,
     // for as long as the machine holds it as not seen; seen only by the person's press (W7c
     // item 10). Whatever sign-in it comes with, the same words included.
@@ -1685,6 +1733,22 @@ mod tests {
     /// review kept (Offline, Back, Check now), and every one of them is there; the hint is
     /// directly under "Choose a password".
     #[test]
+    fn working_uses_the_spinner_and_slow_helper_without_an_error_line() {
+        let mut form = core::SignInShown {
+            state: SignInState::Working, words: String::new(), address: String::new(),
+            email: String::new(), ask_permission: false, wait_s: None,
+        };
+        assert_eq!(login_lines(&form), ("", ""));
+        let source = include_str!("../../ui/pages.slint");
+        let login = source.split_once("export component LoginPage").unwrap().1.split_once("export component NoMusicPage").unwrap().0;
+        assert!(login.contains("busy: App.login-busy"));
+        assert!(login.contains("text: root.slow ? App.login-slow-words : App.login-note"));
+        form.state = SignInState::WrongLogin;
+        form.words = "Wrong email or password.".into();
+        assert_eq!(login_lines(&form), ("Wrong email or password.", ""));
+    }
+
+    #[test]
     fn the_sign_in_screens_say_the_words_both_apps_use() {
         let source = include_str!("../../ui/pages.slint");
         let part = |from: &str, to: Option<&str>| {
@@ -1711,8 +1775,6 @@ mod tests {
             "nexus.example.org",
             "Email",
             "Password",
-            "Sign in",
-            "Signing in…",
             "I have a one-time code",
             "Your first sign-in",
             "Type your Nexus server's address, the one-time code its admin gave you, and the password you'll sign in with from now on.",
@@ -1722,8 +1784,6 @@ mod tests {
             "At least 8 characters, and not your email.",
             "The same again",
             "Sign in with my password instead",
-            "Try again in ",
-            " s",
             "Your password goes only to your Nexus server, and is never kept on this PC.",
         ];
         let kept = ["", "Offline mode is on.", "Turn off Offline mode", "Back"];

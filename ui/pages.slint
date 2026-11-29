@@ -4,8 +4,8 @@ import { ScrollView, ListView, AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Listening } from "listening.slint";
 import { Icons } from "icons.slint";
-import { App, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow } from "types.slint";
-import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb } from "widgets.slint";
+import { App, PasswordMatch, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow } from "types.slint";
+import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb } from "widgets.slint";
 
 // Cover, title and summary at the top of an album, playlist or artist.
 component Hero inherits Rectangle {
@@ -1846,6 +1846,7 @@ component NexusAccount inherits VerticalLayout {
         detail: Settings.devices-note != "" ? Settings.devices-note : "The PCs and phones signed in to your account. Signing one out ends its sign-in at once.";
         TextButton {
             text: Settings.devices-busy ? "Looking…" : (Settings.devices.length > 0 ? "Refresh" : "Show");
+            busy: Settings.devices-busy;
             enabled: !Settings.devices-busy;
             clicked => { Settings.load-devices(); }
         }
@@ -1875,9 +1876,10 @@ component NexusAccount inherits VerticalLayout {
         }
         property <bool> showing: self.open && (!Settings.password-changed || self.again);
         title: "Change password";
-        detail: Settings.password-note != "" && !(password-row.again && Settings.password-changed) ? Settings.password-note : "Your other devices are signed out when you change it.";
+        detail: "Your other devices are signed out when you change it.";
         TextButton {
             text: password-row.showing ? "Cancel" : "Change";
+            keyboard: true;
             clicked => {
                 // (The form is made afresh, empty, each time it opens.)
                 if password-row.showing {
@@ -1895,8 +1897,10 @@ component NexusAccount inherits VerticalLayout {
             in-out property <string> current;
             in-out property <string> new;
             in-out property <string> again;
+            property <PasswordMatch> match: App.confirm-password(self.new, self.again);
+            property <bool> can-save: !Settings.password-busy && self.match.matches;
             function save() {
-                if Settings.password-busy { return; }
+                if !self.can-save { return; }
                 Settings.change-password(self.current, self.new, self.again);
                 self.current = "";
                 self.new = "";
@@ -1939,14 +1943,19 @@ component NexusAccount inherits VerticalLayout {
                 label: "The new one again";
                 accepted => { password-form.save(); }
             }
+            if password-form.match.words != "": PasswordConfirmation {
+                feedback: password-form.match;
+            }
             HorizontalLayout {
                 alignment: start;
                 padding-top: 6px;
                 TextButton {
                     primary: true;
+                    keyboard: true;
                     height: 36px;
                     text: Settings.password-busy ? "Saving…" : "Save password";
-                    enabled: !Settings.password-busy;
+                    busy: Settings.password-busy;
+                    enabled: password-form.can-save;
                     clicked => { password-form.save(); }
                 }
             }
@@ -2717,6 +2726,8 @@ export component SettingsPage inherits Rectangle {
 
                                         lidarr-key := Field {
                                             input-type: InputType.password;
+                                            show-secret-label: App.show-key-words;
+                                            hide-secret-label: App.hide-key-words;
                                             placeholder: Settings.lidarr-key-hint != "" ? Settings.lidarr-key-hint : "In Lidarr: Settings, General";
                                             placeholder-ink: Settings.lidarr-key-hint != "" ? Theme.muted : Theme.faint;
                                             label: "Lidarr API key";
@@ -3048,6 +3059,14 @@ export component LoginPage inherits Rectangle {
     property <string> password-in;
     property <string> code-in;
     property <string> again-in;
+    property <PasswordMatch> match: root.code ? App.confirm-password(root.password-in, root.again-in) : { matches: true, words: "" };
+    property <bool> can-submit: !App.login-busy && App.login-wait <= 0 && root.match.matches;
+    property <bool> slow;
+    Timer {
+        interval: App.login-slow-ms * 1ms;
+        running: root.busy && !root.slow;
+        triggered => { root.slow = true; }
+    }
 
     // The window went (to the tray too): what was typed and not sent goes.
     property <int> wipe: App.form-wipe;
@@ -3061,6 +3080,7 @@ export component LoginPage inherits Rectangle {
     property <bool> busy: App.login-busy;
     changed busy => {
         if !self.busy {
+            root.slow = false;
             root.password-in = "";
             root.code-in = "";
             root.again-in = "";
@@ -3209,6 +3229,17 @@ export component LoginPage inherits Rectangle {
                         accepted => { root.go(); }
                     }
 
+                    if root.code && root.match.words != "": PasswordConfirmation {
+                        feedback: root.match;
+                    }
+
+                    if App.login-note != "" || root.slow: Text {
+                        text: root.slow ? App.login-slow-words : App.login-note;
+                        color: Theme.muted;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+
                     if App.login-error != "": Text {
                         text: App.login-error;
                         color: Theme.danger;
@@ -3239,9 +3270,11 @@ export component LoginPage inherits Rectangle {
                     }
 
                     TextButton {
-                        text: App.login-busy ? "Signing in…" : App.login-wait > 0 ? "Try again in " + App.login-wait + " s" : "Sign in";
+                        text: App.sign-in-button(App.login-busy, App.login-wait);
                         primary: true;
-                        enabled: !App.login-busy && App.login-wait <= 0;
+                        keyboard: true;
+                        busy: App.login-busy;
+                        enabled: root.can-submit;
                         height: root.short ? 42px : 46px;
                         clicked => { root.go(); }
                     }
@@ -3252,6 +3285,7 @@ export component LoginPage inherits Rectangle {
 
                         LinkText {
                             text: root.code ? "Sign in with my password instead" : "I have a one-time code";
+                            keyboard: true;
                             enabled: !App.login-busy;
                             clicked => {
                                 root.code = !root.code;
@@ -3259,11 +3293,13 @@ export component LoginPage inherits Rectangle {
                                 root.code-in = "";
                                 root.again-in = "";
                                 App.login-error = "";
+                                App.login-note = "";
                                 App.form-closed();
                             }
                         }
                         if App.signed-in: LinkText {
                             text: "Back";
+                            keyboard: true;
                             clicked => {
                                 App.show-sign-in = false;
                                 App.form-closed();
@@ -3285,7 +3321,7 @@ export component LoginPage inherits Rectangle {
     // What the button does. What was typed as a password or a code is let go of here, as
     // soon as it is handed over, whatever comes of it (SHOULD 17).
     function go() {
-        if App.login-busy || App.login-wait > 0 { return; }
+        if !root.can-submit { return; }
         if root.code {
             App.sign-in-code(root.address-in, root.code-in, root.password-in, root.again-in);
         } else {
@@ -3352,6 +3388,7 @@ export component NoMusicPage inherits Rectangle {
                         TextButton {
                             text: Settings.devices-busy ? "Checking…" : "Check now";
                             primary: true;
+                            busy: Settings.devices-busy;
                             enabled: !Settings.devices-busy && !Settings.offline;
                             clicked => { Settings.load-devices(); }
                         }

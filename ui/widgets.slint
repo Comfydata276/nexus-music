@@ -1,8 +1,9 @@
 // Small building blocks shared by every screen.
 
+import { Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { App, Covers, Card, CardKind, Track, Player, View, Drag } from "types.slint";
+import { App, PasswordMatch, Covers, Card, CardKind, Track, Player, View, Drag } from "types.slint";
 
 export component Icon inherits Image {
     in property <length> size: 18px;
@@ -106,13 +107,15 @@ export component TextButton inherits Rectangle {
     in property <bool> danger;
     in property <bool> compact;
     in property <bool> enabled: true;
+    in property <bool> busy;
+    in property <bool> keyboard;
     callback clicked;
 
     height: 40px;
-    min-width: label.preferred-width + (self.compact ? 28px : 40px);
+    min-width: label.preferred-width + (self.compact ? 28px : 40px) + (self.busy ? 25px : 0px);
     border-radius: self.height / 2;
-    border-width: self.primary || self.danger ? 0px : 1px;
-    border-color: touch.has-hover ? Theme.text : Theme.faint;
+    border-width: keys.has-focus ? 2px : self.primary || self.danger ? 0px : 1px;
+    border-color: keys.has-focus || touch.has-hover ? Theme.text : Theme.faint;
     background: self.danger ? (touch.has-hover ? Theme.danger.brighter(0.1) : Theme.danger)
         : self.primary ? (touch.has-hover ? Theme.accent-bright.brighter(0.12) : Theme.accent-bright)
         : transparent;
@@ -121,7 +124,21 @@ export component TextButton inherits Rectangle {
 
     accessible-role: button;
     accessible-label: self.text;
-    accessible-action-default => { touch.clicked(); }
+    accessible-enabled: self.enabled;
+    accessible-action-default => {
+        if self.enabled { self.clicked(); }
+    }
+
+    keys := FocusScope {
+        enabled: root.keyboard && root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     touch := TouchArea {
         enabled: root.enabled;
@@ -129,8 +146,17 @@ export component TextButton inherits Rectangle {
         clicked => { root.clicked(); }
     }
 
+    if root.busy: Spinner {
+        width: 17px;
+        height: 17px;
+        x: label.x - 25px;
+        indeterminate: true;
+        accessible-role: none;
+    }
+
     label := Text {
-        width: min(self.preferred-width, root.width - (root.compact ? 20px : 32px));
+        width: min(self.preferred-width, root.width - (root.compact ? 20px : 32px) - (root.busy ? 25px : 0px));
+        x: (root.width - self.width) / 2 + (root.busy ? 12.5px : 0px);
         text: root.text;
         color: root.primary || root.danger ? Theme.on-accent : Theme.text;
         font-size: 14px;
@@ -146,6 +172,7 @@ export component LinkText inherits Rectangle {
     in property <length> font-size: 13px;
     in property <int> font-weight: 400;
     in property <bool> enabled: true;
+    in property <bool> keyboard;
     callback clicked;
 
     height: label.preferred-height;
@@ -174,7 +201,18 @@ export component LinkText inherits Rectangle {
         overflow: elide;
     }
 
-    if touch.has-hover && root.enabled: Rectangle {
+    keys := FocusScope {
+        enabled: root.enabled && root.keyboard;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if (keys.has-focus || touch.has-hover) && root.enabled: Rectangle {
         x: 0;
         y: parent.height - 1px;
         width: label.width;
@@ -454,6 +492,24 @@ export component Field inherits Rectangle {
     in property <brush> placeholder-ink: Theme.faint;
     in property <InputType> input-type: InputType.text;
     in property <string> label;
+    in property <string> show-secret-label: App.show-password-words;
+    in property <string> hide-secret-label: App.hide-password-words;
+    property <bool> secret: self.input-type == InputType.password;
+    property <bool> revealed;
+    property <bool> has-secret-focus: input.has-focus || eye.has-focus;
+    property <int> wipe: App.form-wipe;
+    changed has-secret-focus => {
+        if !self.has-secret-focus { self.revealed = false; }
+    }
+    changed text => {
+        if self.text == "" { self.revealed = false; }
+    }
+    changed wipe => {
+        if self.secret {
+            self.text = "";
+            self.revealed = false;
+        }
+    }
     callback accepted;
     callback edited;
 
@@ -467,7 +523,8 @@ export component Field inherits Rectangle {
 
     HorizontalLayout {
         padding-left: 14px;
-        padding-right: 14px;
+        padding-right: root.secret ? 5px : 14px;
+        spacing: root.secret ? 6px : 0px;
 
         // A field is as wide as its place in the layout, whatever is typed in it: long
         // text scrolls inside the field and never pushes the layout wider.
@@ -491,19 +548,77 @@ export component Field inherits Rectangle {
             input := TextInput {
                 width: parent.width;
                 height: parent.height;
-                color: Theme.text;
+                color: root.revealed ? transparent : Theme.text;
                 font-size: 14px;
                 vertical-alignment: center;
                 single-line: true;
                 input-type: root.input-type;
-                selection-background-color: Theme.accent;
-                selection-foreground-color: white;
+                selection-background-color: root.revealed ? transparent : Theme.accent;
+                selection-foreground-color: root.revealed ? transparent : white;
                 accessible-label: root.label;
                 accepted => { root.accepted(); }
                 edited => { root.edited(); }
             }
+
+            // Keep the editable input in Slint's protected password mode, which also
+            // suppresses primary selection and clipboard copy. This preview is plain paint.
+            if root.revealed: Text {
+                width: parent.width;
+                height: parent.height;
+                text: input.text;
+                color: Theme.text;
+                font-size: 14px;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+        }
+
+        eye := FocusScope {
+            visible: root.secret;
+            enabled: root.secret;
+            width: root.secret ? 34px : 0px;
+            height: 34px;
+            focus-on-click: false;
+            accessible-role: button;
+            accessible-label: root.revealed ? root.hide-secret-label : root.show-secret-label;
+            accessible-action-default => { self.toggle(); }
+            function toggle() {
+                self.focus();
+                if root.text != "" { root.revealed = !root.revealed; }
+            }
+            key-pressed(event) => {
+                if event.text == " " || event.text == Key.Return {
+                    self.toggle();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                border-radius: 6px;
+                border-width: eye.has-focus ? 1px : 0px;
+                border-color: Theme.accent-bright;
+                background: peek.has-hover ? Theme.hover : transparent;
+                Icon {
+                    source: root.revealed ? Icons.eye-off : Icons.eye;
+                    tint: eye.has-focus || peek.has-hover ? Theme.text : Theme.muted;
+                }
+                peek := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { eye.toggle(); }
+                }
+            }
         }
     }
+}
+
+export component PasswordConfirmation inherits Text {
+    in property <PasswordMatch> feedback;
+    text: self.feedback.words;
+    color: self.feedback.matches ? Theme.muted : Theme.danger;
+    font-size: 13px;
+    wrap: word-wrap;
 }
 
 // A switch for a setting that takes effect immediately.

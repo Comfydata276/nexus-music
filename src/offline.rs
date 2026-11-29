@@ -228,6 +228,19 @@ impl Controller {
         }
     }
 
+    /// Save Offline off before the sign-out is sent. The outgoing music client
+    /// stays fenced until the player releases it, so nothing resumes on its behalf.
+    pub(crate) fn leave_offline_for_sign_out(self: &Rc<Self>) -> bool {
+        if !self.settings.borrow().offline {
+            return false;
+        }
+        self.settings.borrow_mut().offline = false;
+        self.save_settings();
+        crate::nexus::offline_is(false);
+        self.sync_offline();
+        true
+    }
+
     /// Notes that the server has stopped, or started, answering.
     pub fn set_unreachable(self: &Rc<Self>, unreachable: bool) {
         if self.unreachable.replace(unreachable) == unreachable {

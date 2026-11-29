@@ -129,7 +129,21 @@ export global Covers {
     pure callback tint(id: string, rev: int) -> color;
 }
 
+export struct PasswordMatch {
+    matches: bool,
+    words: string,
+}
+
 export global App {
+    pure callback confirm-password(string, string) -> PasswordMatch;
+    in property <string> show-password-words;
+    in property <string> hide-password-words;
+    in property <string> show-key-words;
+    in property <string> hide-key-words;
+    pure callback sign-in-button(bool, int) -> string;
+    in property <string> login-slow-words;
+    in property <int> login-slow-ms;
+    in-out property <string> login-note;
     in property <bool> signed-in;
     in property <string> server;
     in property <string> username;
@@ -605,7 +619,6 @@ export global Settings {
     // Changing the password.
     in property <bool> password-busy;
     in property <bool> password-changed;
-    in property <string> password-note;
     callback change-password(current: string, new: string, again: string);
     in property <[QualityOption]> qualities;
     // Their names alone, for the control that chooses between them.
