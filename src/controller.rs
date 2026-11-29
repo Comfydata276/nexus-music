@@ -491,7 +491,7 @@ impl Controller {
         config::mark_window_thread();
         let (upgrade_notice, upgrade_note) = match requests_upgrade {
             Ok(notice) => (notice, None),
-            Err(_) => (None, Some(nexus_core::nexus::requests::APP_REMOVAL_RETRY.to_owned())),
+            Err(_) => (None, Some(crate::requests::wire::APP_REMOVAL_RETRY.to_owned())),
         };
         let (settings, settings_note) = Settings::load_checked(&paths.settings);
         crate::requests::set_singles(settings.request_singles);
@@ -1614,8 +1614,8 @@ impl Controller {
             }
         }
         self.show(Route::Home, 0.0, false, None);
-        let note = if crate::requests::account_status() == nexus_core::nexus::requests::APP_DISABLED {
-            nexus_core::nexus::requests::APP_REVOKED
+        let note = if crate::requests::account_status() == crate::requests::wire::APP_DISABLED {
+            crate::requests::wire::APP_REVOKED
         } else {
             crate::requests::status_text()
         };
@@ -1635,8 +1635,8 @@ impl Controller {
         view.set_server_batch_lines(ModelRc::new(VecModel::from(lines)));
     }
 
-    fn request_error(self: &Rc<Self>, context: crate::app_nexus_calls::Context, reason: nexus_core::nexus::requests::RequestError) {
-        use nexus_core::nexus::requests::{Refusal, RequestError};
+    fn request_error(self: &Rc<Self>, context: crate::app_nexus_calls::Context, reason: crate::requests::wire::RequestError) {
+        use crate::requests::wire::{Refusal, RequestError};
         if reason == RequestError::Refused(Refusal::SwitchedOff) {
             crate::requests::switched_off(context);
         }
@@ -1669,7 +1669,7 @@ impl Controller {
     }
 
     pub(crate) fn request_album(self: &Rc<Self>, connection: crate::requests::Connection, album: String, title: String) {
-        use nexus_core::nexus::requests::{Change, MusicBrainzId, OfferName};
+        use crate::requests::wire::{Change, MusicBrainzId, OfferName};
         if !connection.still_selected() { return; }
         let Some(release) = MusicBrainzId::new(&album) else { return; };
         self.toast(nexus_core::requests::asking_for(&title));
@@ -1744,7 +1744,7 @@ impl Controller {
 
     pub(crate) fn add_artist(self: &Rc<Self>, connection: crate::requests::Connection, artist: String, name: String) {
         if !connection.still_selected() { return; }
-        use nexus_core::nexus::requests::{Change, MusicBrainzId};
+        use crate::requests::wire::{Change, MusicBrainzId};
         let Some(artist_id) = MusicBrainzId::new(&artist) else { return };
         self.toast(nexus_core::requests::adding_now(&name));
         self.requests_pool.spawn(move || {
@@ -1798,7 +1798,7 @@ impl Controller {
         if let Some(message) = crate::requests::batch::busy_message() {
             return self.toast(message);
         }
-        let (heading, text) = nexus_core::nexus::requests::app_batch_prompt(
+        let (heading, text) = crate::requests::wire::app_batch_prompt(
             self.import_missing.borrow().len(), albums, crate::requests::singles(),
         );
         *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::RequestMissing(connection));
@@ -1814,7 +1814,7 @@ impl Controller {
             return self.toast(message);
         }
         if !connection.still_selected() { return; }
-        self.toast(nexus_core::nexus::requests::app_batch_starting(wants.len()));
+        self.toast(crate::requests::wire::app_batch_starting(wants.len()));
         crate::requests::batch::run(connection, self.requests_folder(), Some((wants, crate::requests::singles())));
         self.invalidate("requests");
         self.navigate(Route::Requests);
@@ -2644,7 +2644,7 @@ impl Controller {
                     ..Default::default()
                 });
                 page.action = if crate::requests::current().is_some() && !self.missing_wants().is_empty() {
-                    nexus_core::nexus::requests::APP_IMPORT_ACTION.into()
+                    crate::requests::wire::APP_IMPORT_ACTION.into()
                 } else {
                     String::new()
                 };
@@ -3686,8 +3686,8 @@ impl Controller {
         page.set_cache_limit(config::CACHE_LIMITS.iter().position(|limit| limit.1 == settings.cache_limit_mb).unwrap_or(0) as i32);
         page.set_cache_ahead(config::CACHE_AHEAD.iter().position(|songs| *songs == settings.cache_ahead).unwrap_or(0) as i32);
         page.set_request_singles(settings.request_singles);
-        page.set_request_singles_title(nexus_core::nexus::requests::APP_SINGLES_TITLE.into());
-        page.set_request_singles_detail(nexus_core::nexus::requests::APP_SINGLES_DETAIL.into());
+        page.set_request_singles_title(crate::requests::wire::APP_SINGLES_TITLE.into());
+        page.set_request_singles_detail(crate::requests::wire::APP_SINGLES_DETAIL.into());
         drop(settings);
     }
 
@@ -4116,7 +4116,7 @@ impl Controller {
                 }
             });
         });
-        self.ui.global::<ui::App>().set_requests_upgrade_title(nexus_core::nexus::requests::APP_DROPPED_BATCH_TITLE.into());
+        self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_DROPPED_BATCH_TITLE.into());
         view.on_action_clicked(|| {
             with(|ctl| match ctl.current_route() {
                 Some(Route::Import) => ctl.prompt_request_missing(),

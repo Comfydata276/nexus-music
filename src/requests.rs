@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use nexus_core::lidarr::{Offers, RequestLidarr};
-use nexus_core::nexus::requests::{self as wire, AppRoute, BackendLidarr, LidarrNumber, MusicBrainzId, PendingView, Refusal, RequestError, TransportError};
+pub(crate) use nexus_core::nexus::requests as wire;
+use wire::{AppRoute, BackendLidarr, LidarrNumber, MusicBrainzId, PendingView, Refusal, RequestError, TransportError};
 
 use crate::app_nexus_calls::{self as calls, Context};
 
