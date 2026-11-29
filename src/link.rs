@@ -172,7 +172,7 @@ impl Controller {
     }
 
     pub(crate) fn link_tick(self: &Rc<Self>) {
-        if !enabled() || !self.settings.borrow().link_devices {
+        if !enabled() || !self.settings.borrow().link_my_devices {
             return;
         }
         self.link_account();
@@ -324,7 +324,7 @@ impl Controller {
 
     pub(crate) fn link_choice(&self) -> LinkChoice {
         let Some(device) = &self.link.device else { return LinkChoice::Local(None) };
-        if !self.settings.borrow().link_devices {
+        if !self.settings.borrow().link_my_devices {
             return LinkChoice::Local(None);
         }
         let mut device = device.borrow_mut();
@@ -355,7 +355,7 @@ impl Controller {
     }
 
     pub(crate) fn link_audio_started(self: &Rc<Self>) {
-        if !enabled() || !self.settings.borrow().link_devices
+        if !enabled() || !self.settings.borrow().link_my_devices
             || self.link.device.as_ref().is_none_or(|device| device.try_borrow().is_err())
         {
             return;
@@ -443,8 +443,8 @@ impl Controller {
         let global = self.ui.global::<ui::Linked>();
         let available = account.is_some_and(|(_, available)| available);
         global.set_available(available);
-        global.set_on(available && self.settings.borrow().link_devices);
-        self.ui.global::<ui::Settings>().set_link_devices(self.settings.borrow().link_devices);
+        global.set_on(available && self.settings.borrow().link_my_devices);
+        self.ui.global::<ui::Settings>().set_link_devices(self.settings.borrow().link_my_devices);
         if !available {
             global.set_open(false);
         }
@@ -460,7 +460,7 @@ impl Controller {
 
     fn set_link_devices(self: &Rc<Self>, enabled: bool) {
         let Some((scope, true)) = crate::nexus::link_account() else { return };
-        self.settings.borrow_mut().link_devices = enabled;
+        self.settings.borrow_mut().link_my_devices = enabled;
         crate::nexus::set_steering(scope, enabled);
         if !enabled {
             self.ui.global::<ui::Linked>().set_open(false);

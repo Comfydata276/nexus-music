@@ -627,7 +627,7 @@ pub fn install(ui: &ui::MainWindow) {
     let steering = super::steering_test();
     if steering.is_some() || super::shared_state_test() {
         let steering = if crate::link::enabled() {
-            crate::controller::with(|ctl| ctl.settings.borrow().link_devices).unwrap_or_default()
+            crate::controller::with(|ctl| ctl.settings.borrow().link_my_devices).unwrap_or_default()
         } else {
             steering.unwrap_or(false)
         };
