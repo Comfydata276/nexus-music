@@ -11,8 +11,11 @@ pub(crate) use nexus_core::nexus::{
 const DOCUMENT: &str = include_str!("../admin/index.html");
 const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-r5qK5xzOAgxmAipBsYMZTEXt4XrplnZqy9SHiKBBp9g='; ",
-    "style-src 'sha256-67DdFCCSA1gGIpCRhkZo4ujI5qq5teKXngH37IfwfLY='; ",
+    "script-src 'sha256-Ja7x2tS2nRaOifiQKR5Q6EVtJJzCkGfAT+3irrVo/X8='; ",
+    "style-src 'sha256-6zEO5dUhwczPR/uibqBGCpsFeh+hgQh9+o6mgjNLr2k='; ",
+    // The page's two typefaces are subsets written into its hashed stylesheet: fonts may come
+    // from data: and from nowhere else.
+    "font-src data:; ",
     "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; ",
     "require-trusted-types-for 'script'; trusted-types 'none'",
 );
@@ -167,6 +170,28 @@ mod tests {
         assert_eq!(head.status, status, "{path}");
         assert!(body.is_empty(), "{path}");
         assert_protected_headers(&head);
+    }
+
+    /// The whole policy, directive by directive: nothing may be added to it unnoticed. Scripts
+    /// and styles are the two hashed blocks, fonts are data: only (the subsets in the hashed
+    /// stylesheet), connections go to this origin, and everything else is refused.
+    #[test]
+    fn the_policy_allows_exactly_the_page_s_own_blocks_its_embedded_fonts_and_this_origin() {
+        let directives: Vec<&str> = CSP.split(';').map(str::trim).filter(|each| !each.is_empty()).collect();
+        let hashed = |directive: &str, name: &str| {
+            let value = directive.strip_prefix(name).and_then(|rest| rest.strip_prefix(" 'sha256-")).and_then(|rest| rest.strip_suffix("='"));
+            value.is_some_and(|hash| hash.len() == 43 && hash.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/'))
+        };
+        assert_eq!(directives.len(), 10, "{directives:?}");
+        assert_eq!(directives[0], "default-src 'none'");
+        assert!(hashed(directives[1], "script-src"), "{}", directives[1]);
+        assert!(hashed(directives[2], "style-src"), "{}", directives[2]);
+        assert_eq!(&directives[3..], ["font-src data:", "connect-src 'self'", "base-uri 'none'", "form-action 'none'",
+            "frame-ancestors 'none'", "require-trusted-types-for 'script'", "trusted-types 'none'"]);
+        for loose in ["*", "http:", "https:", "blob:", "unsafe-", "'self' data:", "strict-dynamic"] {
+            assert!(!CSP.contains(loose), "{loose}");
+        }
+        assert_eq!(CSP.matches("data:").count(), 1, "data: is for fonts alone");
     }
 
     #[test]

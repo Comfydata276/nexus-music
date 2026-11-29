@@ -571,8 +571,9 @@ test("refusals give a next step, cancel does not spend, and expired password ask
 
   page.click("diagnostics-toggle");
   await page.submit("grant-form", { "grant-password": "wrong" });
-  assert.match(page.from("change-status").textContent, /^That isn’t your Nexus password\./);
+  assert.match(page.from("grant-error").textContent, /^That isn’t your Nexus password\./);
   assert.equal(mock.calls.filter(call => call.phase === "change").length, 0);
+  page.click("grant-cancel");
 
   mock.refuseNext("grant_required");
   page.click("diagnostics-toggle");
@@ -597,7 +598,8 @@ test("refusals give a next step, cancel does not spend, and expired password ask
   page.press("accounts-list", "Update their Navidrome sign-in");
   page.submit("music-login-form", { "music-user": "Pat", "music-password": "wrong music password" });
   await page.submit("grant-form", { "grant-password": adminPassword });
-  assert.match(page.from("change-status").textContent, /Navidrome didn’t accept that user name and password/);
+  assert.match(page.from("music-login-error").textContent, /Navidrome didn’t accept that user name and password/);
+  page.click("music-login-cancel");
   mock.code(code);
   page.submit("create-form", { "create-name": "Example", "create-email": "one@example.test" });
   await page.submit("grant-form", { "grant-password": adminPassword });
@@ -1400,8 +1402,7 @@ test("errors stay by what caused them and raise a toast; successes raise one tha
   await page.submit("grant-form", { "grant-password": "not my password" });
   assert.equal(page.from("grant").open, true, "the dialog stays for another try");
   assert.equal(page.from("grant-error").textContent, "That isn’t your Nexus password. Type it again.");
-  assert.equal(page.from("change-status").textContent, page.from("grant-error").textContent);
-  assert.equal(page.from("toast").className, "toast failed");
+  assert.equal(page.from("change-status").textContent, "", "said in the dialog: a toast over a dialog could not be closed");
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
   assert.equal(page.from("grant").open, false);
@@ -1421,8 +1422,9 @@ test("errors stay by what caused them and raise a toast; successes raise one tha
   assert.match(page.from("music-login-error").textContent, /not their Nexus email and password/);
   assert.equal(page.from("music-user").value, "pat-navidrome");
   assert.equal(page.from("music-password").value, "");
-  assert.match(page.from("change-status").textContent, /Navidrome didn’t accept/);
+  assert.equal(page.from("change-status").textContent, "");
   page.click("music-login-cancel");
+  assert.match(page.from("accounts-list").children[0].textContent, /Navidrome didn’t accept/, "cancelled: the words stay on the person's row");
 
   mock.refuseNext("denied");
   page.flip("accounts-list", /is an administrator$/, false);
@@ -1534,9 +1536,10 @@ test("the set-up guide does each step where it stands, ticks itself off, and can
   await settle();
   assert.equal(page.from("music-login").open, true, "refused: the dialog is back, with the name kept");
   assert.equal(page.from("music-user").value, "owner@example.test");
-  for (const place of ["music-login-error", "change-status", "step-own-error"]) {
+  for (const place of ["music-login-error", "step-own-error"]) {
     assert.match(page.from(place).textContent, /Use your Navidrome details, not your Nexus email and password/, place);
   }
+  assert.equal(page.from("change-status").textContent, "", "in the dialog and by the step, not in a toast over the dialog");
   assert.deepEqual(standing(), ["done", "done", "current", "done"]);
   page.submit("music-login-form", { "music-user": "owner-music", "music-password": typedMusicPassword });
   await page.submit("grant-form", { "grant-password": adminPassword });
@@ -1599,7 +1602,7 @@ test("the address this server uses and the address the apps use are each checked
   assert.equal(page.from("toast").className, "toast failed");
   /* What stops everyone listening is also said at the top of Accounts, with the way to it. */
   assert.equal(page.from("attention").hidden, false);
-  assert.match(page.from("attention").textContent, /^This server can’t reach NavidromeNobody can play music until it can/, "the worst first");
+  assert.match(page.from("attention").textContent, /^This server can’t reach NavidromeUntil it can, it can’t make, check or cut off anyone’s Navidrome account\./, "the worst first");
   assert.equal(page.from("attention").children[0].className, "bad");
   page.go("accounts");
   page.press("attention", "Open Navidrome");
@@ -1664,7 +1667,8 @@ test("a new account with an existing Navidrome account is checked under the same
   await settle();
   assert.match(page.from("code-result").textContent, /Their Navidrome sign-in wasn’t saved: Navidrome didn’t accept.*Set it from their row/);
   assert.equal(page.from("code-value").textContent, code, "the code is still shown once");
-  assert.equal(page.from("toast").className, "toast failed");
+  assert.equal(page.from("change-status").textContent, "", "said with the code, not in a toast over it");
+  assert.match(page.from("add-error").textContent, /Their Navidrome sign-in wasn’t saved/, "and kept beside Add an account");
 });
 
 test("a refresh keeps this tab signed in until it is idle or signed out", async () => {
@@ -2227,54 +2231,6 @@ test("A2: a person's row says at a glance whether they can listen, and the rail 
   assert.match(ready.children[1].children[0].children[2].textContent, /PixelPhone, app 0\.8\.0\. Last heard .*Sign this device out.*DeskPC, app 0\.8\.0\./);
 });
 
-test("A2: one press copies everything the person needs, and a toast stays above a dialog opened after it", async () => {
-  const mock = adminStandIn();
-  const page = loadPage(mock.fetch);
-  await page.signIn("owner@example.test", adminPassword);
-  await settle();
-  const layers = [];
-  let shown = false;
-  Object.assign(page.from("toast"), {
-    matches: () => shown,
-    showPopover() { shown = true; layers.push("toast"); },
-    hidePopover() { shown = false; },
-  });
-  for (const dialog of ["new-code", "music-login", "grant"]) {
-    const node = page.from(dialog);
-    const open = node.showModal;
-    node.showModal = function () { layers.push(dialog); return open.call(this); };
-  }
-  page.submit("create-form", { "create-name": "Example", "create-email": "one@example.test" });
-  await page.submit("grant-form", { "grant-password": adminPassword });
-  await settle();
-  assert.equal(page.from("new-code").open, true);
-  assert.equal(layers.at(-1), "new-code");
-  assert.equal(page.from("change-status").textContent, "", "a toast that only confirmed makes way for the dialog");
-  assert.equal(page.from("code-result").textContent, "Account added.", "which says the same itself");
-  await page.click("code-copy-all");
-  assert.equal(layers.at(-1), "toast", "a toast raised while a dialog is open is above it");
-  assert.equal(page.copied.at(-1), "Nexus Music: your sign-in\nNexus server: https://owner.example.test:8443\nOne-time code: " + code +
-    "\nIn the app, choose “I have a one-time code”, enter the server and the code, then choose a password of your own. " +
-    "The code works once and expires in 7 days.");
-  assert.equal(page.from("change-status").textContent, "Message copied. Paste it to them privately.");
-  await page.click("code-copy");
-  assert.equal(page.copied.at(-1), code);
-  page.click("code-done");
-  await page.click("code-copy-all");
-  assert.equal(page.copied.length, 2, "a closed code can't be copied");
-
-  /* A refused Navidrome sign-in: the dialog comes back first, then the toast, so the toast is on top. */
-  page.press("accounts-list", "Update their Navidrome sign-in");
-  page.submit("music-login-form", { "music-user": "pat", "music-password": "wrong music password" });
-  await page.submit("grant-form", { "grant-password": adminPassword });
-  await settle();
-  assert.equal(page.from("music-login").open, true);
-  assert.equal(layers.at(-1), "toast");
-  assert.deepEqual(layers.slice(layers.lastIndexOf("music-login")).filter(layer => layer !== "toast"), ["music-login"],
-    "no dialog opens after the last toast");
-  assert.equal(page.from("toast").className, "toast failed");
-});
-
 test("A2: an email typed where a Navidrome user name goes is questioned before anything is sent", async () => {
   const page = loadPage(adminStandIn().fetch);
   await page.signIn("owner@example.test", adminPassword);
@@ -2298,30 +2254,372 @@ test("A2: an email typed where a Navidrome user name goes is questioned before a
   made.click("music-login-cancel");
 });
 
+test("A2: one press copies everything the person needs, and it is confirmed inside the code's own dialog", async () => {
+  const mock = adminStandIn();
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  page.submit("create-form", { "create-name": "Example", "create-email": "one@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("new-code").open, true);
+  assert.equal(page.from("change-status").textContent, "", "a toast that only confirmed makes way for the dialog");
+  assert.equal(page.from("code-result").textContent, "Account added.", "which says the same itself");
+  await page.click("code-copy-all");
+  assert.equal(page.copied.at(-1), "Nexus Music: your sign-in\nNexus server: https://owner.example.test:8443\nOne-time code: " + code +
+    "\nIn the app, choose “I have a one-time code”, enter the server and the code, then choose a password of your own. " +
+    "The code works once and expires in 7 days.");
+  assert.equal(page.from("code-copied").textContent, "Message copied. Paste it to them privately.");
+  assert.equal(page.from("change-status").textContent, "");
+  await page.click("code-copy");
+  assert.equal(page.copied.at(-1), code);
+  assert.equal(page.from("code-copied").textContent, "Code copied. Paste it to them privately.");
+  page.click("code-done");
+  assert.equal(page.from("code-copied").textContent, "");
+  await page.click("code-copy-all");
+  assert.equal(page.copied.length, 2, "a closed code can't be copied");
+});
+
 test("A2: a failure's toast goes when the person moves on, and its words stay by what caused it", async () => {
   const mock = adminStandIn();
   const page = loadPage(mock.fetch);
   await page.signIn("owner@example.test", adminPassword);
   await settle();
   page.go("accounts");
-  page.press("accounts-list", "Update their Navidrome sign-in");
-  page.submit("music-login-form", { "music-user": "pat", "music-password": "wrong music password" });
+  mock.refuseNext("denied");
+  page.flip("accounts-list", /is an administrator$/, false);
   await page.submit("grant-form", { "grant-password": adminPassword });
   await settle();
-  page.click("music-login-cancel");
+  assert.equal(page.from("grant").open, false);
   assert.equal(page.from("toast").className, "toast failed");
   assert.equal(page.from("toast").hidden, false, "it stays while the person is still there");
   assert.ok(!page.pendingTimers().includes(7000));
   page.go("listening");
   assert.equal(page.from("toast").hidden, true, "another area: the toast does not follow");
-  assert.match(page.from("accounts-list").textContent, /Navidrome didn’t accept that user name and password/, "the words are still on the person's row");
+  assert.match(page.from("accounts-list").textContent, /You don’t have permission for this change/, "the words are still on the person's row");
+});
 
-  /* A wrong Nexus password, then Cancel: the toast about it goes with the dialog. */
-  page.go("diagnostics");
+/* The review of f29989d (A2, last round): one test per finding, driving the script. */
+
+const ownerRow = { id: 1, email: "owner@example.test", name: "Owner", enabled: true, admin: true, requests_enabled: true };
+
+/* The stand-in's accounts with the owner's own row before them (its ids are too large to pass through JSON.parse). */
+function withOwner(mock, music) {
+  return async (path, options) => {
+    if (path !== "/nexus/api/admin/accounts") return mock.fetch(path, options);
+    const others = await (await mock.fetch(path, options)).text();
+    return new Response(others.replace('"rows":[', '"rows":[' + JSON.stringify({ ...ownerRow, music: music() }) + ","));
+  };
+}
+
+test("A2 review 1: the guide says the server is ready only when people can listen, and says what stops them", async () => {
+  const mock = adminStandIn();
+  mock.setMusic("none_set");
+  const answers = ["not_music_server", "unreachable"];
+  const accounts = withOwner(mock, () => "set");
+  const fetch = async (path, options) => {
+    if (path !== "/nexus/api/admin/check-music-server") return accounts(path, options);
+    const { target } = JSON.parse(options.body);
+    return new Response(JSON.stringify({ done: { target, reach: target === "apps" ? answers.shift() : "music_server" } }));
+  };
+  const page = loadPage(fetch, { localStorage: memoryStorage() });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.equal(page.from("area-accounts").hidden, false, "every step was done once, so a visit lands on Accounts");
+  page.go("guide");
+  const standing = () => ["address", "admin", "own", "people"].map(step => page.from("step-" + step).className);
+
+  /* A listener whose Navidrome sign-in was put off: added, but not able to listen. */
+  assert.deepEqual(standing(), ["done", "current", "done", "later"]);
+  assert.equal(page.from("guide-title").textContent, "Get started", "not 'Your server is ready'");
+  assert.match(page.from("guide-lede").textContent, /^Not ready yet: what still stops people listening is marked below/);
+  assert.equal(page.from("guide-finish").hidden, true);
+  assert.equal(page.from("nav-guide").hidden, false);
+  assert.equal(page.from("nav-guide-count").textContent, "1 step to do");
+  assert.equal(page.from("step-people-done").textContent, "1 person added. One of them can’t listen yet:");
+  const blocked = page.from("step-people-blocked").children;
+  assert.equal(blocked.length, 1);
+  assert.equal(blocked[0].textContent, "Pat <script>sample()</script> can’t play music yet: no Navidrome sign-in.Give them a Navidrome sign-in");
+  assert.equal(page.button("step-people-blocked", "Give them a Navidrome sign-in").ariaLabel, "Give a Navidrome sign-in to Pat <script>sample()</script>");
+  assert.notEqual(page.from("step-people-add").hidden, true, "adding people, and so their codes, stays available");
+
+  /* An address known not to be a music server unticks its step; one this server can't reach is only unverified. */
+  await page.click("check-apps");
+  assert.deepEqual(standing(), ["current", "later", "done", "later"]);
+  assert.match(page.from("step-address-done").textContent, /Something answers, but not a music serverThe apps can’t play music from this address\. Check it, then change it\.$/);
+  assert.equal(page.from("step-address-go").textContent, "Change the address");
+  assert.equal(page.from("step-address-go").className, "primary");
+  assert.equal(page.from("nav-guide-count").textContent, "2 steps to do");
+  await page.click("check-apps");
+  assert.equal(page.from("step-address").className, "done");
+  assert.match(page.from("step-address-done").textContent, /This server couldn’t reach itThat can be normal if the address only works from outside your home network\. Try it on a phone using mobile data\.$/);
+
+  /* The way to put the person right opens their row. */
+  page.press("step-people-blocked", "Give them a Navidrome sign-in");
+  assert.equal(page.from("area-accounts").hidden, false);
+  const pat = page.from("accounts-list").children[1].children[0];
+  assert.equal(pat.open, true);
+  assert.equal(page.context.document.activeElement, pat.children[0], "focus is on their row");
+
+  /* Once they can listen, and only then, the server is ready. */
+  mock.setMusic("set");
+  page.flip("accounts-list", /^Let Pat .* request music$/, true);
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  await settle();
+  page.go("guide");
+  assert.deepEqual(standing(), ["done", "current", "done", "done"]);
+  assert.equal(page.from("guide-title").textContent, "Your server is ready");
+  assert.equal(page.from("step-people-blocked").children.length, 0);
+  assert.equal(page.from("step-people-done").textContent, "1 person added.");
+  assert.equal(page.from("guide-finish").hidden, false);
+});
+
+test("A2 review 2: an Add-account failure started from the guide is said beside the guide's own button", async () => {
+  const mock = adminStandIn();
+  const page = loadPage(withOwner(mock, () => "none_set"), { localStorage: memoryStorage() });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.equal(page.from("area-guide").hidden, false);
+  page.click("step-people-add");
+  assert.equal(page.from("add-account").open, true);
+  mock.refuseNext("denied");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("add-account").open, true, "the dialog comes back with what went wrong");
+  assert.match(page.from("create-error").textContent, /^You don’t have permission for this change/);
+  page.click("add-cancel");
+  assert.equal(page.from("area-guide").hidden, false);
+  assert.match(page.from("step-people-error").textContent, /^You don’t have permission for this change/, "beside the button that was used");
+  assert.equal(page.from("add-error").textContent, "", "not under Accounts, where the person never was");
+  assert.equal(page.from("change-status").textContent, "");
+
+  /* The same failure started from Accounts is said there, and trying again from the guide clears the guide's. */
+  page.go("accounts");
+  page.click("add-open");
+  mock.refuseNext("denied");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  page.click("add-cancel");
+  assert.match(page.from("add-error").textContent, /^You don’t have permission for this change/);
+  page.go("guide");
+  page.click("step-people-add");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  assert.equal(page.from("step-people-error").textContent, "", "trying again clears it");
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("new-code").open, true);
+  assert.equal(page.from("step-people-error").textContent, "");
+});
+
+test("A2 review 3: nothing is toasted over a dialog; a retry's words are in it, and cancelling leaves no toast", async () => {
+  const mock = adminStandIn();
+  mock.setMusic("managed");
+  mock.navidromeJobs([{ account: 44, name: "pat", waiting: true, cutoff: true, retained: false, trying_minutes: 3, problem: "unreachable" }]);
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+
+  /* A wrong Nexus password: under its box. */
   page.click("diagnostics-toggle");
-  await page.submit("grant-form", { "grant-password": "wrong" });
-  assert.equal(page.from("toast").hidden, false);
+  await page.submit("grant-form", { "grant-password": "not my password" });
+  assert.equal(page.from("grant").open, true);
   assert.match(page.from("grant-error").textContent, /^That isn’t your Nexus password/);
+  assert.equal(page.from("change-status").textContent, "");
   page.click("grant-cancel");
-  assert.equal(page.from("toast").hidden, true);
+  assert.equal(page.from("change-status").textContent, "");
+
+  /* A refused change that comes back in its dialog: in the dialog, then (cancelled) by its opener. */
+  mock.refuseNext("denied");
+  page.click("add-open");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("add-account").open, true);
+  assert.match(page.from("create-error").textContent, /^You don’t have permission/);
+  assert.equal(page.from("change-status").textContent, "", "no toast whose Close could not be reached");
+
+  /* News from elsewhere while a dialog is open (a waiting change settling) is held, then shown. */
+  mock.navidromeJobs([{ account: 44, name: "pat", waiting: false, cutoff: true, retained: false, trying_minutes: 0, problem: null }]);
+  await page.fire(2500);
+  await settle();
+  assert.equal(page.from("change-status").textContent, "", "not over the dialog");
+  page.click("add-cancel");
+  assert.match(page.from("change-status").textContent, /^Navidrome user pat: the old Navidrome sign-in has been cut off\./, "shown when the dialog has closed");
+  assert.match(page.from("add-error").textContent, /^You don’t have permission/, "and the refusal stays by Add an account");
+});
+
+test("A2 review 4: finishing a guide step moves focus to what comes next, and a wait ending moves no focus", async () => {
+  const mock = adminStandIn();
+  const page = loadPage(withOwner(mock, () => mock.calls.some(call => call.phase === "change" && call.action === "set_music_login") ? "set" : "none_set"),
+    { localStorage: memoryStorage() });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.equal(page.from("area-guide").hidden, false);
+  page.focusOn(page.from("step-own-existing"));
+  page.click("step-own-existing");
+  page.submit("music-login-form", { "music-user": "owner-music", "music-password": typedMusicPassword });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  await settle();
+  assert.equal(page.from("step-own-existing").hidden, true, "the step is done: its button has gone");
+  const focused = page.context.document.activeElement;
+  assert.notEqual(focused.hidden, true, "focus is not left on a control that has gone");
+  assert.equal(focused, page.from("guide-finish"), "it is on what comes next");
+
+  /* A back-off in a confirmation: the person tabs to Cancel while waiting, and the wait ending leaves them there. */
+  let busy = { retry_after_seconds: 2, too_many_tries: true };
+  const held = loadPage((path, options) => path === "/nexus/api/admin/grant" && busy
+    ? Promise.resolve(new Response(JSON.stringify({ refused: { busy } }), { status: 429 })) : mock.fetch(path, options));
+  await held.signIn("owner@example.test", adminPassword);
+  await settle();
+  held.click("diagnostics-toggle");
+  held.focusOn(held.from("grant-commit"));
+  await held.submit("grant-form", { "grant-password": "a wrong guess" });
+  assert.equal(held.context.document.activeElement, held.from("grant-password"), "the pressed button went dead: focus goes to the box");
+  held.context.document.activeElement = held.from("grant-cancel");
+  held.advance(2000);
+  held.fire(1000);
+  assert.equal(held.from("grant-commit").disabled, false);
+  assert.equal(held.context.document.activeElement, held.from("grant-cancel"), "Enter still means Cancel");
+
+  /* The same at sign-in. */
+  busy = null;
+  const signin = { retry_after_seconds: 1, too_many_tries: true };
+  const front = loadPage((path, options) => path === "/nexus/api/signin"
+    ? Promise.resolve(new Response(JSON.stringify({ refused: { busy: signin } }), { status: 429 })) : mock.fetch(path, options));
+  await front.signIn("owner@example.test", "a wrong guess");
+  front.context.document.activeElement = front.from("setup-open");
+  front.advance(1000);
+  front.fire(1000);
+  assert.equal(front.from("submit").disabled, false);
+  assert.equal(front.context.document.activeElement, front.from("setup-open"));
+});
+
+test("A2 review 5: a waiting cut-off says one true thing about playing, and how long from the start", async () => {
+  const mock = adminStandIn();
+  const jo = { id: 44, email: "jo@example.test", name: "Jo", enabled: false, admin: false, requests_enabled: true, music: "managed" };
+  mock.navidromeJobs([{ account: 44, name: "jo", waiting: true, cutoff: true, retained: false, trying_minutes: 0, problem: "unreachable" }]);
+  const page = loadPage(async (path, options) => path === "/nexus/api/admin/accounts"
+    ? new Response(JSON.stringify({ done: { rows: [{ ...ownerRow, music: "set" }, jo], more: false } })) : mock.fetch(path, options));
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  const words = page.from("navidrome-jobs").textContent;
+  assert.match(words, /^JoNavidrome user jo is waiting\. Their devices can still play music from Navidrome until the cut-off finishes\. This server retries automatically\. Waiting less than a minute\./,
+    "the wait is said from the start, not only after its first whole minute");
+  const [server, waiting] = page.from("attention").children;
+  assert.equal(server.textContent, "This server can’t reach NavidromeUntil it can, it can’t make, check or cut off anyone’s Navidrome account. " +
+    "The apps reach Navidrome at their own address, so music may still be playing.Open Navidrome");
+  assert.equal(waiting.textContent, "A Navidrome change hasn’t finishedJo’s devices can still play music from Navidrome until the cut-off goes through.See what’s waiting");
+  const row = page.from("accounts-list").children[1].children[0];
+  assert.equal(row.children[0].children[2].textContent, "Navidrome change waitingCan’t sign in, but their devices can still play",
+    "signing in to Nexus and playing from Navidrome are told apart");
+  const everything = page.from("attention").textContent + row.textContent + words;
+  assert.doesNotMatch(everything, /Nobody can play|may still (play|be able to play)/, "no advice that contradicts it");
+  mock.navidromeJobs([{ account: 44, name: "jo", waiting: true, cutoff: true, retained: false, trying_minutes: 1, problem: "unreachable" }]);
+  await page.fire(2500);
+  await settle();
+  assert.match(page.from("navidrome-jobs").textContent, /Waiting for 1 minute\./);
+});
+
+test("A2 review 6: nothing of the shell before the server confirms the session, and a self-reset code has the screen to itself", async () => {
+  const mock = adminStandIn();
+  const sessionStorage = memoryStorage();
+  const first = loadPage(mock.fetch, { sessionStorage });
+  await first.signIn("owner@example.test", adminPassword);
+  await settle();
+  first.windowEvents.get("pagehide")();
+  const gate = deferred();
+  let held = true;
+  const page = loadPage(async (path, options) => {
+    if (path === "/nexus/api/admin/diagnostics-default" && held) {
+      held = false;
+      await gate.promise;
+    }
+    return mock.fetch(path, options);
+  }, { sessionStorage });
+  assert.equal(page.from("admin").hidden, true);
+  /* The tab is hidden and shown again while the server's answer is still out. */
+  page.setHidden(true);
+  page.setHidden(false);
+  assert.equal(page.from("admin").hidden, true, "the shell does not appear before the session is confirmed");
+  assert.equal(page.from("resume-view").hidden, false);
+  gate.release();
+  await settle();
+  await settle();
+  assert.equal(page.from("admin").hidden, false);
+  page.setHidden(true);
+  assert.equal(page.from("admin").hidden, true);
+  page.setHidden(false);
+  assert.equal(page.from("admin").hidden, false, "once confirmed, coming back to the tab shows it");
+
+  /* Resetting your own password: the session is over, so the admin page goes, and the code stands alone. */
+  let ended = false;
+  const own = loadPage(async (path, options) => {
+    if (ended && path.startsWith("/nexus/api/admin/")) return new Response('{"refused":{"not_signed_in":"session_ended"}}', { status: 401 });
+    if (path === "/nexus/api/admin/accounts") return new Response(JSON.stringify({ done: { rows: [{ ...ownerRow, music: "set" }], more: false } }));
+    if (path === "/nexus/api/admin/reset-password") ended = true;
+    return mock.fetch(path, options);
+  });
+  await own.signIn("owner@example.test", adminPassword);
+  await settle();
+  own.press("accounts-list", "Reset password");
+  await own.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(own.from("new-code").open, true);
+  assert.equal(own.from("code-value").textContent, code);
+  assert.equal(own.from("admin").hidden, true, "nothing of the admin page behind the code");
+  assert.equal(own.from("reset-view").hidden, false);
+  assert.equal(own.from("signin-view").hidden, true);
+  assert.equal(own.from("accounts-list").children.length, 0);
+  assert.equal(own.from("identity").textContent, "");
+  own.setHidden(true);
+  own.setHidden(false);
+  assert.equal(own.from("admin").hidden, true);
+  own.click("code-done");
+  assert.equal(own.from("reset-view").hidden, true);
+  assert.equal(own.from("signin-view").hidden, false);
+  assert.match(own.from("status").textContent, /^Your password was reset/);
+  assert.equal(own.context.document.activeElement, own.from("email"));
+});
+
+test("A2 fonts: the apps' two typefaces are subsets inside the hashed stylesheet, and the policy allows fonts from data: and nothing else new", () => {
+  /* The whole policy, directive by directive: anything added to it fails here. */
+  const policy = route.match(/const CSP: &str = concat!\(([\s\S]*?)\);/)[1]
+    .split("\n").map(line => line.trim()).filter(line => line.startsWith('"'))
+    .map(line => line.replace(/^"|",?$/g, "")).join("");
+  const directives = policy.split(";").map(each => each.trim()).filter(Boolean);
+  assert.equal(directives.length, 10, policy);
+  assert.equal(directives[0], "default-src 'none'");
+  assert.match(directives[1], /^script-src 'sha256-[A-Za-z0-9+/]{43}='$/);
+  assert.match(directives[2], /^style-src 'sha256-[A-Za-z0-9+/]{43}='$/);
+  assert.deepEqual(directives.slice(3), ["font-src data:", "connect-src 'self'", "base-uri 'none'", "form-action 'none'",
+    "frame-ancestors 'none'", "require-trusted-types-for 'script'", "trusted-types 'none'"]);
+  assert.equal(policy.match(/data:/g).length, 1, "data: is for fonts alone");
+  assert.doesNotMatch(policy, /\*|https?:|blob:|unsafe-|strict-dynamic/);
+
+  /* Three faces, each a WOFF2 subset written into the stylesheet; no font, image or sheet comes from anywhere else. */
+  const faces = [...style.matchAll(/@font-face \{ font-family: "([^"]+)"; font-weight: ([0-9 ]+); font-style: normal; font-display: swap; src: url\(data:font\/woff2;base64,([^)]*)\) format\("woff2"\); unicode-range: ([^;]+); \}/g)];
+  assert.deepEqual(faces.map(face => face[1] + " " + face[2]), ["Hanken Grotesk 400 500", "Hanken Grotesk 600 700", "Bricolage Grotesque 600 800"]);
+  let bytes = 0;
+  for (const [, , , payload] of faces) {
+    assert.match(payload, /^(?:[A-Za-z0-9+=]|\/(?!\/)|%2F)+$/, "base64, with no two slashes in a row");
+    const font = Buffer.from(decodeURIComponent(payload), "base64");
+    assert.equal(font.subarray(0, 4).toString("latin1"), "wOF2");
+    bytes += font.length;
+  }
+  assert.ok(bytes > 20_000 && bytes < 45_000, "the fonts' weight stays sensible: " + bytes);
+  assert.equal([...html.matchAll(/url\(/g)].length, 3, "the three faces are the page's only url()");
+  assert.doesNotMatch(html, /@import|<link\b|<img\b|\ssrc=/i);
+  assert.match(style, /font: 400 15px\/1\.5 "Hanken Grotesk", "Segoe UI Variable Text", "Segoe UI", system-ui/, "the system's faces stay, for characters outside the subsets");
+  assert.match(style, /--display: "Bricolage Grotesque", "Segoe UI Variable Display", "Segoe UI", system-ui/);
+  /* The licence's notices: in the stylesheet, and its text beside the page. */
+  assert.match(style, /Copyright 2022 The Bricolage Grotesque Project Authors/);
+  assert.match(style, /Copyright 2023 The Hanken Grotesk Project Authors/);
+  assert.match(style, /licensed under the SIL Open Font License, Version 1\.1/);
+  for (const licence of ["OFL-BricolageGrotesque.txt", "OFL-HankenGrotesk.txt"]) {
+    assert.match(readFileSync(new URL("./" + licence, import.meta.url), "utf8"), /SIL OPEN FONT LICENSE Version 1\.1/);
+  }
 });
