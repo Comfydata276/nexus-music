@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use nexus_core::musicbrainz::{MusicBrainz, THEIR_IDLE};
 pub use nexus_core::musicbrainz::{SongOffer, base, cover, same_words, words};
 
-use crate::lidarr::Offer;
+use nexus_core::offer::Offer;
 
 pub(crate) fn service() -> &'static MusicBrainz {
     static SERVICE: OnceLock<MusicBrainz> = OnceLock::new();
@@ -35,7 +35,7 @@ pub fn warm() {
 /// An artist's studio albums, newest first, and what the artist is called.
 pub fn artist_albums(artist: &str) -> Result<(String, Vec<Offer>), String> {
     // Asked for as their page asks, so the one answer serves both.
-    service().artist_albums(artist, crate::lidarr::singles())
+    service().artist_albums(artist, crate::requests::singles())
 }
 
 pub fn artist_releases(artist: &str, singles: bool) -> Result<(String, Vec<Offer>), String> {
@@ -50,7 +50,7 @@ mod live {
     #[ignore]
     fn song_search() {
         let term = std::env::var("TERM_TYPED").unwrap_or_else(|_| "somebody that i used to know".into());
-        let mut found = super::service().find_songs(&term, crate::lidarr::singles).unwrap();
+        let mut found = super::service().find_songs(&term, crate::requests::singles).unwrap();
         let recordings: Vec<String> = found.iter().flat_map(|song| song.recordings.iter().cloned()).collect();
         let counts = crate::listenbrainz::service().listens(&recordings);
         println!("{} songs, {} recordings, listens {:?}", found.len(), recordings.len(), counts.as_ref().map(|c| c.len()));

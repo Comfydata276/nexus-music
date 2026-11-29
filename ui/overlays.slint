@@ -236,6 +236,9 @@ export component PromptOverlay inherits Rectangle {
 // told: the whole of it, scrolling if it is long, until the person presses OK. Nothing else
 // (a click outside, a time) marks it seen (W7c item 10).
 export component NoticeOverlay inherits Rectangle {
+    in property <string> heading;
+    in property <string> message;
+    callback seen();
     background: #000000a6;
 
     // Taken here: nothing behind it is pressed, and a click outside does not close it.
@@ -257,7 +260,7 @@ export component NoticeOverlay inherits Rectangle {
             spacing: 16px;
 
             Text {
-                text: "What your Nexus server records";
+                text: root.heading;
                 color: Theme.text;
                 font-family: Theme.display;
                 font-size: 22px;
@@ -274,7 +277,7 @@ export component NoticeOverlay inherits Rectangle {
 
                 words := Text {
                     width: notice-scroll.visible-width - 12px;
-                    text: App.nexus-notice;
+                    text: root.message;
                     color: Theme.muted;
                     font-size: 14px;
                     wrap: word-wrap;
@@ -286,7 +289,7 @@ export component NoticeOverlay inherits Rectangle {
                 TextButton {
                     text: "OK";
                     primary: true;
-                    clicked => { App.notice-seen(); }
+                    clicked => { root.seen(); }
                 }
             }
         }

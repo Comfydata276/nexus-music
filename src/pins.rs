@@ -159,21 +159,12 @@ impl Scene {
         *HOOKS.lock().unwrap() = self.hooks;
         ASKED.lock().unwrap().clear();
         crate::lidarr::forget_offers();
-        crate::lidarr::set_singles(self.singles);
+        crate::requests::set_singles(self.singles);
         crate::lidarr::set_current(self.lidarr.then(|| crate::lidarr::Lidarr::new("http://lidarr.test", "key", None, world())));
         crate::search::set_current(Some(Index::new(self.library)));
-        let path = std::env::temp_dir().join(format!("nexus-pins-asked-{}.json", std::process::id()));
-        let _ = std::fs::write(&path, serde_json::to_vec(&self.asked).unwrap());
-        let _ = crate::asked::AskedList::load(&path);
-        let _ = std::fs::remove_file(&path);
+        crate::asked::set_shared(self.asked);
         guard
     }
-}
-
-/// Keeps a test that changes what's shared of the list of what was asked for apart from the
-/// scenes, which read it.
-pub fn apart() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|stuck| stuck.into_inner())
 }
 
 /// From now on, every request and wait says "stopped".
@@ -622,57 +613,6 @@ fn an_album_beyond_the_library() {
     let _ = crate::lidarr::set_current(None);
     stages.extend(walk(Route::OutsideAlbum("rg-b1".into()), None));
     pinned("album", &stages, false);
-}
-
-#[test]
-fn the_requests_page() {
-    // Nothing; arrived and on their way; arrived only; Lidarr failing; switched off.
-    let pending = |records: Value| json!({ "page": 1, "pageSize": 500, "totalRecords": records.as_array().unwrap().len(), "records": records }).to_string();
-    let (mut stages, mut log) = (Vec::new(), Vec::new());
-    {
-        let _scene = Scene::new()
-            .answer("GET lidarr.test/api/v1/wanted/missing", pending(json!([])))
-            .answer("GET lidarr.test/api/v1/queue", pending(json!([])))
-            .enter();
-        stages.extend(walk(Route::Requests, None));
-        log.extend(asked());
-    }
-    {
-        let _scene = Scene::new()
-            .answer("GET lidarr.test/api/v1/wanted/missing", pending(json!([
-                { "id": 1, "title": "Slow One", "artist": { "artistName": "Zed" } },
-                { "id": 2, "title": "Coming One", "artist": { "artistName": "Abe" } },
-                { "id": 3, "title": "Another", "artist": { "artistName": "abe" } },
-            ])))
-            .answer("GET lidarr.test/api/v1/queue", pending(json!([{ "albumId": 2, "size": 100.0, "sizeleft": 60.0 }, { "albumId": 2, "size": 100.0, "sizeleft": 20.0 }])))
-            .asked(asked_for("rg-r1", "Old Arrival", "Zed", 10, "", 100, "lib-r1"))
-            .asked(asked_for("rg-r2", "New Arrival", "Abe", 20, "A Song", 200, "lib-r2"))
-            .asked(asked_for("rg-r3", "Still Coming", "Abe", 30, "", 0, ""))
-            .asked(asked_for("rg-r4", "Arrived Without Its Id", "Abe", 30, "", 300, ""))
-            .enter();
-        stages.extend(walk(Route::Requests, None));
-        log.extend(asked());
-    }
-    {
-        let _scene = Scene::new()
-            .answer("GET lidarr.test/api/v1/wanted/missing", pending(json!([])))
-            .answer("GET lidarr.test/api/v1/queue", pending(json!([])))
-            .asked(asked_for("rg-r1", "Old Arrival", "Zed", 10, "", 100, "lib-r1"))
-            .enter();
-        stages.extend(walk(Route::Requests, None));
-        log.extend(asked());
-    }
-    {
-        let _scene = Scene::new()
-            .answer("GET lidarr.test/api/v1/wanted/missing", "@500 {}")
-            .asked(asked_for("rg-r1", "Old Arrival", "Zed", 10, "", 100, "lib-r1"))
-            .enter();
-        stages.extend(walk(Route::Requests, None));
-        log.extend(asked());
-    }
-    let _scene = Scene::new().without_lidarr().enter();
-    stages.extend(walk(Route::Requests, None));
-    pinned_with("requests", &stages, log, false);
 }
 
 /// What the stand-in music server was asked, in "Artists you might like".

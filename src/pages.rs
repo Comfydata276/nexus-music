@@ -227,12 +227,11 @@ pub struct PageData {
     /// recorded them had no such thing.)
     #[serde(skip)]
     pub request_albums: Vec<(String, String)>,
-    /// And the number of the Lidarr connection they were drawn under (see
-    /// `lidarr::for_connection`).
+    /// The number of the verified Requests connection that supplied the rows.
     #[serde(skip)]
     pub request_connection: u64,
     #[serde(skip)]
-    pub request_server: bool,
+    pub request_page: bool,
     /// Music that isn't in the library: the section's heading, songs that could be asked
     /// for, and the shelves beneath them.
     pub offers_title: String,
@@ -476,18 +475,18 @@ fn library() -> std::sync::Arc<dyn nexus_core::requests::Library> {
 fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData)) -> Option<PageData> {
     let connection = crate::requests::current()?;
     let history = std::cell::OnceCell::new();
-    let asked = || if connection.server() {
+    let asked = || if connection.server().is_some() {
         history.get_or_init(|| connection.asked()).clone()
     } else {
-        crate::asked::shared()
+        connection.asked()
     };
     let mut base = page.clone();
-    base.local |= connection.server();
+    base.local |= connection.server().is_some();
     let found = nexus_core::requests::search(
         services(connection.lidarr()),
         &library,
         connection.offers(),
-        &crate::lidarr::singles,
+        &crate::requests::singles,
         &asked,
         query,
         &mut |found| {
@@ -499,7 +498,7 @@ fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData)
     found.ok().filter(|_| connection.still_selected()).map(|found| with_outside(&base, &found))
 }
 
-fn outside_artist_card(artist: &crate::lidarr::ArtistOffer) -> CardData {
+fn outside_artist_card(artist: &nexus_core::lidarr::ArtistOffer) -> CardData {
     CardData {
         kind: Kind::OutsideArtist,
         id: artist.id.clone(),
@@ -510,7 +509,7 @@ fn outside_artist_card(artist: &crate::lidarr::ArtistOffer) -> CardData {
 }
 
 fn requests_off(title: &str) -> PageData {
-    PageData { title: title.into(), empty: crate::requests::status_text(), ..Default::default() }
+    PageData { title: title.into(), empty: crate::requests::status_text().into(), ..Default::default() }
 }
 
 /// An artist as the wider world knows them: every studio album they've made, with the ones
@@ -519,11 +518,11 @@ fn requests_off(title: &str) -> PageData {
 fn outside_artist(id: &str) -> PageData {
     let Some(connection) = crate::requests::current() else { return requests_off("Artist") };
     // (Nothing on Windows stops a request, so "stopped" can't come of it.)
-    let Ok(found) = nexus_core::requests::artist(services(connection.lidarr()), &library, connection.offers(), &crate::lidarr::singles, id) else {
+    let Ok(found) = nexus_core::requests::artist(services(connection.lidarr()), &library, connection.offers(), &crate::requests::singles, id) else {
         return PageData { label: "Artist".into(), cover_round: true, ..Default::default() };
     };
     if found.failed {
-        return PageData { label: "Artist".into(), title: found.name, cover_round: true, empty: found.empty, local: connection.server(), ..Default::default() };
+        return PageData { label: "Artist".into(), title: found.name, cover_round: true, empty: found.empty, local: connection.server().is_some(), ..Default::default() };
     }
     let card = |release: &nexus_core::requests::Release| -> CardData {
         match &release.library {
@@ -549,7 +548,7 @@ fn outside_artist(id: &str) -> PageData {
             .map(|(title, cards)| ShelfData { title: title.into(), route: String::new(), wrap: true, cards })
             .collect(),
         artist_id: id.to_string(),
-        local: connection.server(),
+        local: connection.server().is_some(),
         ..Default::default()
     }
 }
@@ -565,14 +564,14 @@ fn outside_artist_extras(id: &str, page: &PageData) -> Option<PageData> {
         services(connection.lidarr()),
         &library,
         connection.offers(),
-        &crate::lidarr::singles,
+        &crate::requests::singles,
         &|| connection.asked(),
         id,
         &page.title,
     )
     .ok()??;
     let mut page = page.clone();
-    page.local |= connection.server();
+    page.local |= connection.server().is_some();
     page.offers_heading = popular.heading;
     page.offers = popular.songs.iter().map(|(song, requested)| offer_data(song, *requested)).collect();
     Some(page)
@@ -615,12 +614,12 @@ fn outside_album(id: &str) -> PageData {
         disc_sections: discs > 1,
         empty: found.tracks_failed,
         artist_id: offer.artist_id,
-        local: connection.server(),
+        local: connection.server().is_some(),
         ..Default::default()
     }
 }
 
-pub fn request_card(offer: &crate::lidarr::Offer) -> CardData {
+pub fn request_card(offer: &nexus_core::offer::Offer) -> CardData {
     CardData {
         kind: Kind::Request,
         id: offer.album.clone(),
@@ -637,104 +636,40 @@ pub fn request_card(offer: &crate::lidarr::Offer) -> CardData {
 /// What the Requests page says at its top: what was found wrong with the files what's asked
 /// for is kept in, when the app started, and after that how a batch stands. A batch's
 /// progress, drawn as it changes, never takes the place of the first.
-pub fn requests_notice(batch: &str) -> String {
-    [crate::asked::trouble(), crate::bulk::trouble(), batch.to_string()].into_iter().filter(|said| !said.is_empty()).collect::<Vec<_>>().join(" ")
-}
-
-/// The albums that have been asked for: those that have arrived lately, then those still on
-/// their way (see `nexus_core::requests::on_their_way`).
 fn requests() -> PageData {
-    if let Some(crate::requests::Connection::Server { client, number, .. }) = crate::requests::current() {
-        return server_requests(&client, number);
-    }
-    if !crate::requests::direct_selected() {
-        return requests_off("Requests");
-    }
-    let title = "Requests".to_string();
-    let (lidarr, connection) = crate::lidarr::current_numbered();
-    let Some(lidarr) = lidarr else {
-        return PageData { title, empty: "Requests are switched off. Turn them on in Settings.".into(), ..Default::default() };
-    };
-    // (Nothing on Windows stops a request, so "stopped" can't come of it.)
-    let waiting = nexus_core::requests::on_their_way(&lidarr, &crate::asked::shared()).unwrap_or_default();
-    let lead: Vec<ShelfData> = if waiting.arrived.is_empty() {
-        Vec::new()
-    } else {
-        vec![ShelfData {
-            title: "Arrived".into(),
-            route: String::new(),
-            wrap: true,
-            cards: waiting
-                .arrived
-                .iter()
-                .map(|(asked, line)| CardData { kind: Kind::Album, id: asked.library_album.clone(), title: asked.title.clone(), subtitle: line.clone(), cover: asked.cover.clone() })
-                .collect(),
-        }]
-    };
-    let mut page = PageData {
-        title,
-        lead,
-        tracks_title: waiting.heading,
-        request_ids: waiting.pending.iter().map(|(album, _)| album.id).collect(),
-        request_albums: waiting.pending.iter().map(|(album, _)| (album.album.clone(), album.artist.clone())).collect(),
-        request_connection: connection,
-        // Rows that name an album, not songs that can be played.
-        songs: waiting.pending.into_iter().map(|(album, line)| Song { title: album.title, artist: line, ..Default::default() }).collect(),
-        empty: waiting.empty,
-        ..Default::default()
-    };
-    // A batch of albums being asked for (see `bulk`): how it stands, and what it couldn't ask for.
-    let (notice, action, other) = crate::bulk::summary().notice();
-    page.notice = requests_notice(&notice);
-    page.notice_action = action.to_string();
-    page.notice_other = other.to_string();
-    let missed = crate::bulk::missed();
-    if !missed.is_empty() {
-        if !crate::bulk::running() && page.tracks_title.is_empty() {
-            page.empty = String::new();
-        }
-        page.offers_first = true;
-        page.offers_title = "Couldn't be asked for".into();
-        page.offers_note = "Lidarr was asked for these by the names your playlists give them, and by their songs. Pick one to search for it yourself.".into();
-        page.offers_heading = if missed.len() == 1 { "1 album".into() } else { format!("{} albums", missed.len()) };
-        page.offers = missed
-            .into_iter()
-            .map(|want| {
-                let song = want.songs.first().cloned().unwrap_or_default();
-                OfferData {
-                    title: if want.album.is_empty() { song.clone() } else { want.album.clone() },
-                    artist: want.artist.clone(),
-                    artist_name: want.artist,
-                    about: if want.album.is_empty() || song.is_empty() { want.reason } else { format!("{}, for “{song}”", want.reason) },
-                    ..Default::default()
-                }
-            })
-            .collect();
-    }
-    page
+    crate::requests::current().and_then(|connection| connection.server()
+        .map(|(context, client, number)| server_requests(context, client, number)))
+        .unwrap_or_else(|| requests_off("Requests"))
 }
 
 /// History is authoritative on the server. Pending adds progress and removal
 /// authority, and library matches let an arrived album open in the player.
-fn server_requests(client: &nexus_core::nexus::requests::BackendLidarr<'_>, connection: u64) -> PageData {
+fn server_requests(context: crate::app_nexus_calls::Context, client: &nexus_core::nexus::requests::BackendLidarr<'_>, connection: u64) -> PageData {
     let mut page = PageData {
         title: "Requests".into(),
         request_connection: connection,
-        request_server: true,
+        request_page: true,
         local: true,
         ..Default::default()
+    };
+    let show_error = |reason: nexus_core::nexus::requests::RequestError| {
+        use nexus_core::nexus::requests::{Refusal, RequestError};
+        if reason == RequestError::Refused(Refusal::SwitchedOff) {
+            crate::requests::switched_off(context);
+        }
+        reason.to_string()
     };
     let history = match client.asked_history() {
         Ok(rows) => crate::requests::project_history(rows),
         Err(reason) => {
-            page.empty = reason.to_string();
+            page.empty = show_error(reason);
             return page;
         }
     };
     let pending = match client.pending_rows() {
         Ok(rows) => rows,
         Err(reason) => {
-            page.empty = reason.to_string();
+            page.empty = show_error(reason);
             Vec::new()
         }
     };
@@ -763,7 +698,7 @@ fn server_requests(client: &nexus_core::nexus::requests::BackendLidarr<'_>, conn
     if !page.songs.is_empty() {
         page.tracks_title = "Asked for".into();
     } else if page.lead.is_empty() && page.empty.is_empty() {
-        page.empty = "You haven't asked for any music yet. Search for something that isn't in your library to make a request.".into();
+        page.empty = nexus_core::nexus::requests::APP_EMPTY.into();
     }
     page
 }
@@ -885,14 +820,14 @@ fn home(client: &Client) -> ApiResult<PageData> {
 const DISCOVER: &str = "Artists you might like";
 
 /// The row of artists that aren't in the library but are like the ones played most.
-fn discover_shelf(artists: &[crate::discover::Suggestion], remembered: &crate::lidarr::Offers) -> Option<ShelfData> {
+fn discover_shelf(artists: &[crate::discover::Suggestion], remembered: &nexus_core::lidarr::Offers) -> Option<ShelfData> {
     if artists.is_empty() {
         return None;
     }
     // Their pages are opened by Lidarr's name for them, and want their name and picture.
-    let offers: Vec<crate::lidarr::ArtistOffer> = artists
+    let offers: Vec<nexus_core::lidarr::ArtistOffer> = artists
         .iter()
-        .map(|artist| crate::lidarr::ArtistOffer { id: artist.id.clone(), name: artist.name.clone(), cover: artist.cover.clone(), ..Default::default() })
+        .map(|artist| nexus_core::lidarr::ArtistOffer { id: artist.id.clone(), name: artist.name.clone(), cover: artist.cover.clone(), ..Default::default() })
         .collect();
     remembered.remember_artists(&offers);
     Some(ShelfData {
@@ -1301,16 +1236,16 @@ fn missing_albums(name: &str, mbid: &str, page: &PageData) -> Option<ShelfData> 
         let first = same.next()?;
         if first.cover.is_empty() { same.find(|artist| !artist.cover.is_empty()).unwrap_or(first) } else { first }
     } else {
-        crate::lidarr::ArtistOffer { id: mbid.to_string(), name: name.to_string(), ..Default::default() }
+        nexus_core::lidarr::ArtistOffer { id: mbid.to_string(), name: name.to_string(), ..Default::default() }
     };
     connection.offers().remember_artists(std::slice::from_ref(&artist));
-    let albums: Vec<(crate::lidarr::Offer, bool)> = match lidarr.known_artist(&artist.id).ok().flatten() {
+    let albums: Vec<(nexus_core::offer::Offer, bool)> = match lidarr.known_artist(&artist.id).ok().flatten() {
         Some((number, known)) => lidarr.albums_of(number, &known).ok()?,
         None => crate::musicbrainz::artist_albums(&artist.id).ok()?.1.into_iter().map(|album| (album, false)).collect(),
     };
     // What the page already lists is what the library has.
     let have: Vec<&str> = page.shelves.iter().flat_map(|shelf| &shelf.cards).filter(|card| card.kind == Kind::Album).map(|card| card.title.as_str()).collect();
-    let missing: Vec<crate::lidarr::Offer> = albums
+    let missing: Vec<nexus_core::offer::Offer> = albums
         .into_iter()
         .filter(|(offer, arrived)| !arrived && !have.iter().any(|title| crate::musicbrainz::same_words(title, &offer.title)))
         .map(|(offer, _)| offer)
@@ -1341,7 +1276,7 @@ fn missing_albums(name: &str, mbid: &str, page: &PageData) -> Option<ShelfData> 
 /// The songs by an artist that the library has, most played in the world first.
 fn library_top(name: &str, mbid: &str) -> Vec<Song> {
     let Some(index) = crate::search::current() else { return Vec::new() };
-    let Ok((_, releases)) = crate::musicbrainz::artist_releases(mbid, crate::lidarr::singles()) else { return Vec::new() };
+    let Ok((_, releases)) = crate::musicbrainz::artist_releases(mbid, crate::requests::singles()) else { return Vec::new() };
     // (Nothing on Windows stops a request, so "stopped" can't come of it.)
     let top = nexus_core::requests::top_of(crate::musicbrainz::service(), crate::listenbrainz::service(), mbid, &releases).unwrap_or_default();
     let theirs: Vec<&Song> = index.library.songs.iter().filter(|song| plain(song.artist_label()) == plain(name)).collect();
@@ -1488,7 +1423,7 @@ mod tests {
             lead: vec![shelf("Artists", 2, Kind::Artist)],
             shelves: vec![shelf("Albums", 8, Kind::Album)],
             offers_title: "Not in your library".into(),
-            offers_note: "Ask Lidarr for any of these.".into(),
+            offers_note: nexus_core::nexus::requests::APP_REQUEST_ANY.into(),
             offers: (0..6).map(|n| OfferData { title: format!("Offer {n}"), ..Default::default() }).collect(),
             tail: vec![shelf("Artists", 7, Kind::OutsideArtist)],
             context: "“words”".into(),

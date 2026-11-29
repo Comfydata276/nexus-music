@@ -257,7 +257,7 @@ pub fn search(
     query: &str,
     publish: &mut dyn FnMut(Outside),
 ) -> Result<Outside, Stopped> {
-    const ASK: &str = "Ask Lidarr for any of these. A song comes with the album it's on, or as its single if it isn't on one.";
+    const ASK: &str = "Request any of these. A song comes with the album it's on, or as its single if it isn't on one.";
     let lidarr = services.lidarr;
     // What's been found so far, with whether each song's album has been asked for.
     let outside = |note: &str, songs: &[SongOffer], artists: &[ArtistOffer], albums: &[Offer]| -> Outside {
@@ -386,9 +386,9 @@ pub fn search(
                 songs = popular_songs(&top_of(services.musicbrainz, services.listenbrainz, &artist.id, &releases)?, library, &artist.id, &artist.name, &releases).0;
             }
             let note = if songs.is_empty() {
-                "Ask Lidarr for any of these albums, or open the artist for everything they've made."
+                "Request any of these albums, or open the artist for everything they've made."
             } else {
-                "Their most played songs come first. Ask Lidarr for any of these, or open the artist for everything they've made."
+                "Their most played songs come first. Request any of these, or open the artist for everything they've made."
             };
             return Ok(outside(note, &songs, &artists, &albums));
         }
@@ -633,7 +633,7 @@ pub fn artist_popular(
 // ---- an album beyond the library -------------------------------------------------------------------
 
 /// Said of an album Lidarr has no record of.
-pub const NOT_LISTED: &str = "Lidarr doesn't list that one, so it can't be asked for.";
+pub const NOT_LISTED: &str = "That release isn't listed, so it can't be requested.";
 
 /// An album that isn't in the library, as its page shows it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -718,25 +718,25 @@ pub fn asking(offers: &Offers, album: &str, title: &str, by: &str, song: &str, k
     let by = if by.is_empty() { String::new() } else { format!(" by {by}") };
     let text = match (kind.as_str(), song.is_empty()) {
         ("Single", _) => format!(
-            "“{title}”{by} came out as a single. It will go on Lidarr's list, and Lidarr will start looking for it. If Lidarr only lists {whose}'s albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are."
+            "“{title}”{by} came out as a single. The Nexus server will look for it. If the server only lists {whose}'s albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are."
         ),
         ("EP", true) => format!(
-            "“{title}”{by} is an EP. It will go on Lidarr's list, and Lidarr will start looking for it. If Lidarr only lists {whose}'s albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are."
+            "“{title}”{by} is an EP. The Nexus server will look for it. If the server only lists {whose}'s albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are."
         ),
         ("EP", false) => format!(
-            "“{song}” is on the EP “{title}”{by}. That EP will go on Lidarr's list, and Lidarr will start looking for it. If Lidarr only lists {whose}'s albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are."
+            "“{song}” is on the EP “{title}”{by}. The Nexus server will look for that EP. If the server only lists {whose}'s albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are."
         ),
-        (_, true) => format!("“{title}”{by} will go on Lidarr's list, and Lidarr will start looking for it. The whole album is fetched."),
-        (_, false) => format!("“{song}” is on “{title}”{by}. That album will go on Lidarr's list, and Lidarr will start looking for it. The whole album is fetched."),
+        (_, true) => format!("“{title}”{by} will be requested. The whole album is fetched."),
+        (_, false) => format!("“{song}” is on “{title}”{by}. The whole album will be requested."),
     };
     // A soundtrack is another kind of release Lidarr has to be set to list.
     let soundtrack = offered.as_ref().is_some_and(|offer| offer.soundtrack);
     let text = if !soundtrack {
         text
     } else if offered.as_ref().is_some_and(|offer| offer.artist_id == crate::offer::VARIOUS) {
-        format!("{text} It's a soundtrack credited to various artists, so it goes on Lidarr's list under “Various Artists”.")
+        format!("{text} It's a soundtrack credited to various artists, so it will be listed under “Various Artists”.")
     } else if kind == "Album" || kind.is_empty() {
-        format!("{text} It's a soundtrack. If Lidarr doesn't list {whose}'s soundtracks so far, it will be set to. None but this one is fetched.")
+        format!("{text} It's a soundtrack. If the server doesn't list {whose}'s soundtracks so far, it will be set to. None but this one is fetched.")
     } else {
         text.replace("their singles and EPs too", "their singles, EPs and soundtracks too")
     };
@@ -824,7 +824,7 @@ pub fn adding(name: &str, open: usize) -> (String, String) {
     (
         format!("Add {name}?"),
         format!(
-            "Lidarr will look for {} by {name} that you don't have, and for new ones as they come out. That can be a lot to fetch.",
+            "The Nexus server will look for {} by {name} that you don't have, and for new ones as they come out. That can be a lot to fetch.",
             if open == 1 { "the 1 album".to_string() } else { format!("all {open} albums") }
         ),
     )
@@ -838,7 +838,7 @@ pub fn adding_now(name: &str) -> String {
 /// What's said once they have been. It ends before where to see them, which each app adds
 /// (the Windows app: "; see Requests in the sidebar.").
 pub fn added(name: &str) -> String {
-    format!("Added {name}. Their albums are on Lidarr's list")
+    format!("Added {name}. Their albums have been requested")
 }
 
 // ---- what is on its way --------------------------------------------------------------------------
@@ -1026,7 +1026,7 @@ mod tests {
     fn a_search_that_runs_its_course_finds_what_there_is() {
         let (found, published, _) = searching(quiet_band(), usize::MAX, "quiet band");
         let found = found.unwrap();
-        assert_eq!(found.note, "Ask Lidarr for any of these. A song comes with the album it's on, or as its single if it isn't on one.");
+        assert_eq!(found.note, "Request any of these. A song comes with the album it's on, or as its single if it isn't on one.");
         assert_eq!((found.songs.len(), found.artists.len(), found.albums.len()), (1, 1, 1));
         // The artist found has no picture yet: what's found is shown while one is looked for.
         assert_eq!(published.iter().map(|stage| stage.note.as_str()).collect::<Vec<_>>(), ["Looking for songs beyond your library…", found.note.as_str()]);
@@ -1131,20 +1131,20 @@ mod tests {
             Asking::Ask { heading, text } => format!("{heading} | {text}"),
             Asking::Already(said) => said,
         };
-        let more = "If Lidarr only lists Them's albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are.";
+        let more = "If the server only lists Them's albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are.";
         assert_eq!(ask("asked", "Them", "", ""), "That one has already been asked for.");
-        assert_eq!(ask("x", "Them", "", "Single"), format!("Ask for this single? | “Title” by Them came out as a single. It will go on Lidarr's list, and Lidarr will start looking for it. {more}"));
-        assert_eq!(ask("x", "Them", "A Song", "Single"), format!("Ask for this single? | “Title” by Them came out as a single. It will go on Lidarr's list, and Lidarr will start looking for it. {more}"));
-        assert_eq!(ask("x", "Them", "", "EP"), format!("Ask for this EP? | “Title” by Them is an EP. It will go on Lidarr's list, and Lidarr will start looking for it. {more}"));
-        assert_eq!(ask("x", "Them", "A Song", "EP"), format!("Ask for this EP? | “A Song” is on the EP “Title” by Them. That EP will go on Lidarr's list, and Lidarr will start looking for it. {more}"));
-        assert_eq!(ask("x", "Them", "", ""), "Ask for this album? | “Title” by Them will go on Lidarr's list, and Lidarr will start looking for it. The whole album is fetched.");
-        assert_eq!(ask("x", "", "A Song", "Album"), "Ask for this album? | “A Song” is on “Title”. That album will go on Lidarr's list, and Lidarr will start looking for it. The whole album is fetched.");
+        assert_eq!(ask("x", "Them", "", "Single"), format!("Ask for this single? | “Title” by Them came out as a single. The Nexus server will look for it. {more}"));
+        assert_eq!(ask("x", "Them", "A Song", "Single"), format!("Ask for this single? | “Title” by Them came out as a single. The Nexus server will look for it. {more}"));
+        assert_eq!(ask("x", "Them", "", "EP"), format!("Ask for this EP? | “Title” by Them is an EP. The Nexus server will look for it. {more}"));
+        assert_eq!(ask("x", "Them", "A Song", "EP"), format!("Ask for this EP? | “A Song” is on the EP “Title” by Them. The Nexus server will look for that EP. {more}"));
+        assert_eq!(ask("x", "Them", "", ""), "Ask for this album? | “Title” by Them will be requested. The whole album is fetched.");
+        assert_eq!(ask("x", "", "A Song", "Album"), "Ask for this album? | “A Song” is on “Title”. The whole album will be requested.");
         // What kind it is, when the caller doesn't say: what Lidarr said.
-        assert_eq!(ask("lidarr-ep", "", "", ""), "Ask for this EP? | “Title” is an EP. It will go on Lidarr's list, and Lidarr will start looking for it. If Lidarr only lists the artist's albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are.");
+        assert_eq!(ask("lidarr-ep", "", "", ""), "Ask for this EP? | “Title” is an EP. The Nexus server will look for it. If the server only lists the artist's albums so far, it will be set to list their singles and EPs too. None but this one is fetched, though ones they release from now on are treated as their new albums are.");
         // Soundtracks.
-        assert_eq!(ask("ost", "Them", "", ""), "Ask for this album? | “Title” by Them will go on Lidarr's list, and Lidarr will start looking for it. The whole album is fetched. It's a soundtrack. If Lidarr doesn't list Them's soundtracks so far, it will be set to. None but this one is fetched.");
-        assert_eq!(ask("ost-various", "Various Artists", "", ""), "Ask for this album? | “Title” by Various Artists will go on Lidarr's list, and Lidarr will start looking for it. The whole album is fetched. It's a soundtrack credited to various artists, so it goes on Lidarr's list under “Various Artists”.");
-        assert_eq!(ask("ost-ep", "Them", "", ""), "Ask for this EP? | “Title” by Them is an EP. It will go on Lidarr's list, and Lidarr will start looking for it. If Lidarr only lists Them's albums so far, it will be set to list their singles, EPs and soundtracks too. None but this one is fetched, though ones they release from now on are treated as their new albums are.");
+        assert_eq!(ask("ost", "Them", "", ""), "Ask for this album? | “Title” by Them will be requested. The whole album is fetched. It's a soundtrack. If the server doesn't list Them's soundtracks so far, it will be set to. None but this one is fetched.");
+        assert_eq!(ask("ost-various", "Various Artists", "", ""), "Ask for this album? | “Title” by Various Artists will be requested. The whole album is fetched. It's a soundtrack credited to various artists, so it will be listed under “Various Artists”.");
+        assert_eq!(ask("ost-ep", "Them", "", ""), "Ask for this EP? | “Title” by Them is an EP. The Nexus server will look for it. If the server only lists Them's albums so far, it will be set to list their singles, EPs and soundtracks too. None but this one is fetched, though ones they release from now on are treated as their new albums are.");
         assert_eq!(asking_for("Title"), "Asking for “Title”…");
         assert_eq!(asked_sentence("Title"), "Asked for “Title”. It'll be in your library once it arrives.");
         assert_eq!(asked_unnoted("Title", "computer"), "Asked for “Title”, but this computer couldn't note it to say when it arrives.");
@@ -1171,10 +1171,10 @@ mod tests {
 
     #[test]
     fn adds_an_artist_in_the_words_it_always_has() {
-        assert_eq!(adding("Marrow Lake", 1), ("Add Marrow Lake?".to_string(), "Lidarr will look for the 1 album by Marrow Lake that you don't have, and for new ones as they come out. That can be a lot to fetch.".to_string()));
-        assert_eq!(adding("Marrow Lake", 3).1, "Lidarr will look for all 3 albums by Marrow Lake that you don't have, and for new ones as they come out. That can be a lot to fetch.");
+        assert_eq!(adding("Marrow Lake", 1), ("Add Marrow Lake?".to_string(), "The Nexus server will look for the 1 album by Marrow Lake that you don't have, and for new ones as they come out. That can be a lot to fetch.".to_string()));
+        assert_eq!(adding("Marrow Lake", 3).1, "The Nexus server will look for all 3 albums by Marrow Lake that you don't have, and for new ones as they come out. That can be a lot to fetch.");
         assert_eq!(adding_now("Marrow Lake"), "Adding Marrow Lake…");
-        assert_eq!(format!("{}; see Requests in the sidebar.", added("Marrow Lake")), "Added Marrow Lake. Their albums are on Lidarr's list; see Requests in the sidebar.");
+        assert_eq!(format!("{}; see Requests in the sidebar.", added("Marrow Lake")), "Added Marrow Lake. Their albums have been requested; see Requests in the sidebar.");
     }
 
     #[test]

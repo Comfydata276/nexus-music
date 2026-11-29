@@ -49,16 +49,8 @@ pub(crate) fn view(context: Context) -> View {
     VIEW.lock().ok().and_then(|view| view.as_ref().filter(|(owner, _)| owner.same_session(context)).map(|(_, view)| view.clone())).unwrap_or_default()
 }
 
-pub(crate) fn running() -> bool {
-    RUNNING.load(Ordering::Acquire)
-}
-
 pub(crate) fn busy_message() -> Option<&'static str> {
-    running_batch_message(crate::bulk::running(), running())
-}
-
-fn running_batch_message(direct: bool, server: bool) -> Option<&'static str> {
-    (direct || server).then_some("Wait for the current Requests batch to finish before starting another.")
+    RUNNING.load(Ordering::Acquire).then_some(nexus_core::nexus::requests::APP_BATCH_BUSY)
 }
 
 fn path(folder: &Path, context: Context) -> PathBuf {
@@ -92,11 +84,10 @@ fn show(context: Context, view: View) {
 /// A new batch is stored before begin. Retrying that begin uses the same request
 /// ID and body. A restart may also pick up a batch whose begin already answered.
 pub(crate) fn run(connection: Connection, folder: PathBuf, input: Option<(Vec<Want>, bool)>) {
-    let Connection::Server { context, client, .. } = &connection else { return };
-    if crate::bulk::running() || RUNNING.swap(true, Ordering::AcqRel) {
+    let Some((context, client, _)) = connection.server() else { return };
+    if RUNNING.swap(true, Ordering::AcqRel) {
         return;
     }
-    let context = *context;
     let client = client.clone();
     std::thread::spawn(move || {
         let file = path(&folder, context);
@@ -188,12 +179,22 @@ fn run_batch(
 
     while connection.still_selected() {
         let rows = client.batch_lines(job).map_err(|error| error.to_string())?;
-        let progress = client.after(job).map_err(|error| error.to_string())?;
+        let progress = client.after(job).map_err(|error| {
+            if error == RequestError::Refused(Refusal::SwitchedOff) {
+                super::switched_off(context);
+            }
+            error.to_string()
+        })?;
         export_fills(file, fill_file, &mut saved, &rows)?;
         let notice = match &progress {
             Progress::Working => "Your Nexus server is working through this batch.".into(),
             Progress::Done(result) => result.sentence().into(),
-            Progress::Failed(reason) => reason.sentence(None).into_owned(),
+            Progress::Failed(reason) => {
+                if *reason == Refusal::SwitchedOff {
+                    super::switched_off(context);
+                }
+                reason.app_sentence().into_owned()
+            },
         };
         let lines = rows.iter().filter_map(|row| {
             let input = saved.lines.get(usize::from(row.index))?;
@@ -204,7 +205,7 @@ fn run_batch(
                 BatchLineProgress::Asked { .. } => "Asked".into(),
                 BatchLineProgress::Done { .. } => "On the list".into(),
                 BatchLineProgress::NotFound => "Couldn't find a release".into(),
-                BatchLineProgress::Failed { reason, .. } => reason.sentence(None).into_owned(),
+                BatchLineProgress::Failed { reason, .. } => reason.app_sentence().into_owned(),
             };
             Some(Line { title: input.song.clone(), detail: format!("{} · {detail}", input.artist) })
         }).collect();
@@ -286,15 +287,6 @@ fn settle(
 mod tests {
     use super::*;
     use nexus_core::nexus::requests::TransportError;
-
-    #[test]
-    fn either_batches_worker_blocks_a_new_batch() {
-        let wait = Some("Wait for the current Requests batch to finish before starting another.");
-        assert_eq!(running_batch_message(false, false), None);
-        assert_eq!(running_batch_message(true, false), wait);
-        assert_eq!(running_batch_message(false, true), wait);
-        assert_eq!(running_batch_message(true, true), wait);
-    }
 
     #[test]
     fn interrupted_batch_replays_a_saved_resolution_at_most_once() {

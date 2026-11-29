@@ -54,9 +54,6 @@ fn preview_save_and_c6_upload_have_the_same_clean_text() -> std::io::Result<()> 
         songs_dir: folder.into(),
         device_name: text.clone(),
         pinned_playlists: vec![playlist.into()],
-        lidarr_address: server.into(),
-        lidarr_gate_client: key.into(),
-        lidarr_signed_in: email.into(),
         ..config::Settings::default()
     };
     let messages = [

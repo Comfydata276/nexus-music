@@ -1,36 +1,31 @@
-//! Choose the Requests connection once for each action. Only the Nexus server's
-//! status answer can make the released direct connection available.
+//! Requests are available through the current verified Nexus session.
 
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nexus_core::lidarr::{Offers, RequestLidarr};
-use nexus_core::nexus::requests::{self as wire, AppRoute, Availability, BackendLidarr, LidarrNumber, MusicBrainzId, PendingView, Refusal, RequestError, TransportError};
+use nexus_core::nexus::requests::{self as wire, AppRoute, BackendLidarr, LidarrNumber, MusicBrainzId, PendingView, Refusal, RequestError, TransportError};
 
 use crate::app_nexus_calls::{self as calls, Context};
 
 pub(crate) mod batch;
 pub(crate) mod fill;
+pub(crate) mod upgrade;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Route {
-    Checking,
-    Direct,
-    Server,
-    Unavailable(String),
+static SINGLES: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_singles(on: bool) {
+    SINGLES.store(on, Ordering::Relaxed);
 }
 
-fn choose(status: Result<Availability, RequestError>) -> Route {
-    match wire::app_route(&status) {
-        AppRoute::Server => Route::Server,
-        AppRoute::Direct => Route::Direct,
-        AppRoute::Unavailable => Route::Unavailable(status.unwrap_err().to_string()),
-    }
+pub(crate) fn singles() -> bool {
+    SINGLES.load(Ordering::Relaxed)
 }
 
 #[derive(Clone)]
 struct Selection {
     session: Context,
-    route: Route,
+    route: Option<AppRoute>,
     number: u64,
     offers: Arc<Offers>,
 }
@@ -39,59 +34,66 @@ static SELECTED: Mutex<(Option<Selection>, u64)> = Mutex::new((None, 0));
 
 #[derive(Clone)]
 pub(crate) enum Connection {
-    Direct { lidarr: crate::lidarr::Lidarr, number: u64 },
     Server { context: Context, client: Arc<BackendLidarr<'static>>, number: u64, offers: Arc<Offers> },
+    // The legacy wire-order fixtures exercise the shared page projection.
+    #[cfg(test)]
+    Fixture(crate::lidarr::Lidarr),
 }
 
 impl Connection {
     pub(crate) fn lidarr(&self) -> &dyn RequestLidarr {
         match self {
-            Self::Direct { lidarr, .. } => lidarr,
             Self::Server { client, .. } => client.as_ref(),
+            #[cfg(test)]
+            Self::Fixture(lidarr) => lidarr,
         }
     }
 
     pub(crate) fn offers(&self) -> &Offers {
         match self {
-            Self::Direct { .. } => crate::lidarr::offers(),
             Self::Server { offers, .. } => offers,
+            #[cfg(test)]
+            Self::Fixture(_) => crate::lidarr::offers(),
         }
     }
 
-    pub(crate) fn server(&self) -> bool {
-        matches!(self, Self::Server { .. })
-    }
-
-    /// History is read from the server for this operation. The library can
-    /// identify arrivals using the same title-and-artist match as direct mode.
-    pub(crate) fn asked(&self) -> Vec<crate::asked::Asked> {
-        let Self::Server { client, .. } = self else { return crate::asked::shared() };
-        client.asked_history().map(project_history).unwrap_or_default()
-    }
-
-    /// Ignore old worker results after the selected session or route changes.
-    pub(crate) fn still_selected(&self) -> bool {
+    pub(crate) fn server(&self) -> Option<(Context, &Arc<BackendLidarr<'static>>, u64)> {
         match self {
-            Self::Direct { number, .. } => direct_selected() && crate::lidarr::for_connection(*number).is_some(),
-            Self::Server { context, number, .. } => selected()
-                .is_some_and(|selected| selected.number == *number && selected.session.same_session(*context) && selected.route == Route::Server),
+            Self::Server { context, client, number, .. } => Some((*context, client, *number)),
+            #[cfg(test)]
+            Self::Fixture(_) => None,
         }
     }
-}
 
-pub(crate) fn switched_off(words: &str) -> bool {
-    words == Refusal::SwitchedOff.sentence(None)
+    /// The library identifies arrivals by matching the account's request history.
+    pub(crate) fn asked(&self) -> Vec<crate::asked::Asked> {
+        match self {
+            Self::Server { client, .. } => client.asked_history().map(project_history).unwrap_or_default(),
+            #[cfg(test)]
+            Self::Fixture(_) => crate::asked::shared(),
+        }
+    }
+
+    /// Ignore old worker results after the selected session or its access changes.
+    pub(crate) fn still_selected(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self, Self::Fixture(_)) {
+            return crate::lidarr::current().is_some();
+        }
+        self.server().is_some_and(|(context, _, number)| selected()
+            .is_some_and(|choice| choice.number == number && choice.session.same_session(context) && choice.route == Some(AppRoute::Server)))
+    }
 }
 
 pub(crate) fn removal_id(row: &PendingView) -> i64 {
     if row.removable { row.id.get() } else { 0 }
 }
 
-pub(crate) fn cancel(client: &BackendLidarr<'_>, id: i64, album: &str) -> Result<(), String> {
+pub(crate) fn cancel(client: &BackendLidarr<'_>, id: i64, album: &str) -> Result<(), RequestError> {
     let (Some(id), Some(release)) = (LidarrNumber::new(id), MusicBrainzId::new(album)) else {
-        return Err(Refusal::NoLongerListed.sentence(None).into_owned());
+        return Err(RequestError::Refused(Refusal::NoLongerListed));
     };
-    client.cancel_release(id, release).map_err(|error| error.to_string())
+    client.cancel_release(id, release)
 }
 
 pub(crate) fn backend(context: Context) -> BackendLidarr<'static> {
@@ -143,82 +145,89 @@ fn usable(choice: &Selection, session: Option<Context>) -> bool {
     session.is_some_and(|session| !session.offline && session.verified && choice.session.same_session(session))
 }
 
-pub(crate) fn direct_selected() -> bool {
-    // The recorded released request-order tests install a direct connection
-    // without a sign-in driver and exercise the same direct code as before.
+pub(crate) fn current() -> Option<Connection> {
     #[cfg(test)]
     if crate::pins::entered() {
-        return true;
+        return crate::lidarr::current().map(Connection::Fixture);
     }
-    selected().is_some_and(|choice| choice.route == Route::Direct)
-}
 
-pub(crate) fn current() -> Option<Connection> {
-    if direct_selected() {
-        let (lidarr, number) = crate::lidarr::current_numbered();
-        return lidarr.map(|lidarr| Connection::Direct { lidarr, number });
-    }
-    let selected = selected().filter(|choice| choice.route == Route::Server)?;
+    let selected = selected().filter(|choice| choice.route == Some(AppRoute::Server))?;
     let context = selected.session;
     Some(Connection::Server { context, client: Arc::new(backend(context)), number: selected.number, offers: selected.offers })
 }
 
-pub(crate) fn status_text() -> String {
-    if direct_selected() {
-        return "Requests are switched off. Turn them on in Settings.".into();
-    }
-    match (calls::current(), selected().map(|choice| choice.route)) {
-        (Some(session), _) if session.offline => "Turn off Offline mode to see Requests.".into(),
-        (_, Some(Route::Unavailable(words))) => words,
-        (_, Some(Route::Direct)) => "Requests are switched off. Turn them on in Settings.".into(),
-        (Some(_), _) => "Checking whether Requests are set up on your Nexus server…".into(),
-        (None, _) => "Sign in to Nexus Music to see Requests.".into(),
+pub(crate) fn account_status() -> &'static str {
+    match selected().and_then(|choice| choice.route) {
+        Some(AppRoute::Disabled) => wire::APP_DISABLED,
+        Some(AppRoute::Unavailable) => wire::APP_UNAVAILABLE,
+        _ => "",
     }
 }
 
-pub(crate) fn settings_text() -> String {
-    if direct_selected() {
-        String::new()
-    } else if matches!(selected().map(|choice| choice.route), Some(Route::Server)) {
-        "Your Nexus server handles requests for music.".into()
-    } else {
-        status_text()
+pub(crate) fn status_text() -> &'static str {
+    match (calls::current(), selected().and_then(|choice| choice.route)) {
+        (Some(session), _) if session.offline => wire::APP_OFFLINE,
+        (_, Some(AppRoute::Disabled)) => wire::APP_DISABLED,
+        (_, Some(AppRoute::Unavailable)) => wire::APP_UNAVAILABLE,
+        (Some(_), _) => wire::APP_CHECKING,
+        (None, _) => wire::APP_SIGN_IN,
     }
 }
 
-/// Call at account changes and when the Requests page is opened. The pin on the
-/// queued probe rules out an older answer after a second open or account switch.
+pub(crate) fn switched_off(context: Context) {
+    if !calls::active(context) { return; }
+    let Ok(mut state) = SELECTED.lock() else { return };
+    if !state.0.as_ref().is_some_and(|choice| choice.session.same_session(context)) { return; }
+    state.1 = state.1.wrapping_add(1);
+    state.0 = Some(Selection { session: context, route: Some(AppRoute::Disabled), number: state.1, offers: Arc::new(Offers::new()) });
+    drop(state);
+    crate::controller::post(|controller| controller.requests_source_changed(true));
+}
+
+/// Check at account changes, when opening Requests, and at the ordinary refresh interval.
+/// A newer probe or a definitive refusal fences an older answer.
 pub(crate) fn refresh() {
     let Some(session) = calls::current().filter(|session| !session.offline && session.verified) else {
         if let Ok(mut state) = SELECTED.lock() {
-            state.0 = None;
+            state.1 = state.1.wrapping_add(1);
+            if state.0.take().is_some() {
+                crate::controller::post(|controller| controller.requests_source_changed(true));
+            }
         }
-        crate::controller::post(|controller| controller.requests_source_changed());
         return;
     };
     let probe = {
         let Ok(mut state) = SELECTED.lock() else { return };
         state.1 = state.1.wrapping_add(1);
         if !state.0.as_ref().is_some_and(|choice| choice.session.same_session(session)) {
-            state.0 = Some(Selection { session, route: Route::Checking, number: state.1, offers: Arc::new(Offers::new()) });
+            state.0 = Some(Selection { session, route: None, number: state.1, offers: Arc::new(Offers::new()) });
+            crate::controller::post(|controller| controller.requests_source_changed(true));
         }
         state.1
     };
     std::thread::spawn(move || {
-        let route = choose(backend(session).status());
-        if !calls::active(session) {
-            return;
-        }
+        let route = wire::app_route(&backend(session).status());
+        if !calls::active(session) { return; }
         let Ok(mut state) = SELECTED.lock() else { return };
-        if state.1 != probe {
-            return;
+        if state.1 != probe { return; }
+        let previous = state.0.as_ref().and_then(|choice| choice.route);
+        let route = checked_route(previous, route);
+        let changed = previous != Some(route);
+        if changed {
+            state.0 = Some(Selection { session, route: Some(route), number: probe, offers: Arc::new(Offers::new()) });
         }
-        let (number, offers) = state.0.as_ref().filter(|choice| choice.route == route)
-            .map_or_else(|| (probe, Arc::new(Offers::new())), |choice| (choice.number, choice.offers.clone()));
-        state.0 = Some(Selection { session, route, number, offers });
         drop(state);
-        crate::controller::post(|controller| controller.requests_source_changed());
+        crate::controller::post(move |controller| controller.requests_source_changed(changed));
     });
+}
+
+fn checked_route(previous: Option<AppRoute>, status: AppRoute) -> AppRoute {
+    // A failed status call doesn't override a checked decision for this session.
+    if status == AppRoute::Unavailable {
+        previous.unwrap_or(status)
+    } else {
+        status
+    }
 }
 
 #[cfg(test)]
@@ -226,15 +235,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_an_unconfigured_status_chooses_the_released_connection() {
-        assert_eq!(choose(Ok(Availability::Ready)), Route::Server);
-        assert_eq!(choose(Ok(Availability::Unconfigured)), Route::Direct);
-        assert_eq!(choose(Err(RequestError::Refused(Refusal::LidarrNotSetUp))), Route::Direct);
-        assert_eq!(choose(Ok(Availability::Unavailable)), Route::Server);
-        for reason in [Refusal::SwitchedOff, Refusal::NotSignedIn, Refusal::Busy, Refusal::LidarrKeyRefused] {
-            assert_eq!(choose(Err(RequestError::Refused(reason))), Route::Unavailable(reason.sentence(None).into_owned()));
+    fn unavailable_checks_do_not_restore_or_revoke_access() {
+        for route in [AppRoute::Server, AppRoute::Disabled] {
+            assert_eq!(checked_route(Some(route), AppRoute::Unavailable), route);
         }
-        assert!(matches!(choose(Err(TransportError::Unreachable.into())), Route::Unavailable(_)));
+        assert_eq!(checked_route(None, AppRoute::Unavailable), AppRoute::Unavailable);
+        assert_eq!(checked_route(Some(AppRoute::Server), AppRoute::Disabled), AppRoute::Disabled);
+        assert_eq!(checked_route(Some(AppRoute::Disabled), AppRoute::Server), AppRoute::Server);
     }
 
     #[test]
@@ -245,7 +252,7 @@ mod tests {
             session: SessionId::new(8).unwrap(),
             restore: 0, life: 8, offline: false, verified: true,
         };
-        let choice = Selection { session, route: Route::Direct, number: 5, offers: Arc::new(Offers::new()) };
+        let choice = Selection { session, route: Some(AppRoute::Server), number: 5, offers: Arc::new(Offers::new()) };
         assert!(usable(&choice, Some(session)));
         assert!(!usable(&choice, None));
         assert!(!usable(&choice, Some(Context { offline: true, ..session })));
@@ -263,7 +270,8 @@ mod tests {
             LidarrKeyRefused, LidarrUnrecognized, LidarrCouldNotRestore, JobNotFound, NotDealtWith,
         ];
         for reason in reasons {
-            assert_eq!(RequestError::Refused(reason).to_string(), reason.sentence(None));
+            assert_eq!(RequestError::Refused(reason).to_string(), reason.app_sentence());
+            assert!(!reason.app_sentence().to_lowercase().contains("lidarr"));
         }
     }
 

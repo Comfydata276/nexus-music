@@ -12,7 +12,7 @@ fn an_artists_page_goes_by_the_setting_as_it_is_once_lidarr_has_answered() {
     let mc = ("mc1", "Setting Band");
     let _scene = Scene::new()
         .singles(true)
-        .meanwhile("GET lidarr.test/api/v1/artist", || crate::lidarr::set_singles(false))
+        .meanwhile("GET lidarr.test/api/v1/artist", || crate::requests::set_singles(false))
         .answer("GET lidarr.test/api/v1/artist", "[]")
         .answer("GET musicbrainz.org/ws/2/release-group?artist=mc1&type=album&", groups(&[group("rg-mc1-a", "Albums Only", "Album", &[], "2015-01-01", mc)]))
         .answer("GET musicbrainz.org/ws/2/release-group?artist=mc1&type=album%7Cep%7Csingle", groups(&[
@@ -30,7 +30,7 @@ fn an_artist_lidarr_keeps_goes_by_the_setting_as_it_is_once_lidarr_has_answered(
     // The same for an artist Lidarr keeps: no singles and EPs are brought in from MusicBrainz.
     let _scene = Scene::new()
         .singles(true)
-        .meanwhile("GET lidarr.test/api/v1/artist", || crate::lidarr::set_singles(false))
+        .meanwhile("GET lidarr.test/api/v1/artist", || crate::requests::set_singles(false))
         .answer("GET lidarr.test/api/v1/artist", r#"[{"id":8,"artistName":"Kept Setting","foreignArtistId":"mc2"}]"#)
         .answer("GET lidarr.test/api/v1/album?artistId=8", list(&[json!({ "id": 81, "title": "Kept Album", "foreignAlbumId": "rg-mc2-a", "albumType": "Album", "secondaryTypes": [], "releaseDate": "2015-01-01T00:00:00Z", "monitored": false, "artist": { "artistName": "Kept Setting", "foreignArtistId": "mc2" } })]))
         .answer("GET musicbrainz.org/ws/2/release-group?artist=mc2", groups(&[

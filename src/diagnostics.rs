@@ -241,7 +241,7 @@ impl Session {
                 mono: settings.mono,
                 cache_limit_mb: settings.cache_limit_mb,
                 sharing: settings.sync,
-                requests: settings.requests,
+                requests: crate::requests::current().is_some(),
                 ..diag::PcDetails::default()
             }),
         }

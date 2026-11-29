@@ -664,8 +664,25 @@ pub enum Refusal {
 }
 
 impl Refusal {
-    /// Both apps render the same code. For an album request they already have
-    /// the display title and artist. Neither value has to come from an error reply.
+    /// Render a refusal for someone making a request in the app.
+    pub fn app_sentence(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            Self::SwitchedOff => APP_DISABLED,
+            Self::LidarrUnavailable => APP_UNAVAILABLE,
+            Self::LidarrRefused => "The request could not be completed. Try again in a moment.",
+            Self::NotAmongReleases => "That album isn’t listed among the artist’s releases.",
+            Self::WouldNotKeep => "The album couldn’t be added to Requests. Try again in a moment.",
+            Self::NoLongerListed => "That album is no longer listed.",
+            Self::LidarrNotSetUp | Self::LidarrNoProfiles | Self::LidarrSinglesProfileNoNumber
+            | Self::LidarrSoundtracksProfileNoNumber | Self::LidarrBehindSignIn
+            | Self::LidarrSignInRejected | Self::LidarrKeyRefused | Self::LidarrUnrecognized =>
+                "The server couldn’t process this request. Ask the Nexus server admin to check Requests.",
+            Self::LidarrCouldNotRestore => "The album was requested. The server couldn’t restore one of its request settings.",
+            other => return other.sentence(None),
+        })
+    }
+
+    /// Server-side wording, including details of the request service and its configuration.
     pub fn sentence(self, wanted: Option<&Offer>) -> Cow<'static, str> {
         match (self, wanted) {
             (Self::NotAmongReleases, Some(offer)) => return lidarr::not_among_releases(offer).into(),
@@ -743,12 +760,12 @@ pub enum Completed {
 impl Completed {
     pub fn sentence(&self) -> &'static str {
         match self {
-            Self::Requested { .. } => "The album is on Lidarr's list.",
-            Self::ArtistAdded { .. } => "Lidarr is keeping track of the artist.",
-            Self::AddedWanting { .. } | Self::Wanted => "The releases are on Lidarr's list.",
-            Self::ListedSingles => "Lidarr has been asked to list the artist's singles.",
-            Self::Cancelled => "The album is off Lidarr's list.",
-            Self::Batch => "Lidarr has dealt with the batch.",
+            Self::Requested { .. } => "The album has been requested.",
+            Self::ArtistAdded { .. } => "The artist is being followed for requests.",
+            Self::AddedWanting { .. } | Self::Wanted => "The releases have been requested.",
+            Self::ListedSingles => "The artist's singles will be listed.",
+            Self::Cancelled => "The request has been removed.",
+            Self::Batch => "The request batch has finished.",
         }
     }
 }
@@ -1647,20 +1664,81 @@ impl From<WireError> for RequestError {
     fn from(error: WireError) -> Self { Self::Wire(error) }
 }
 
-/// Whether an app may use its released direct connection after checking Nexus status.
+/// What a checked status says about the account's access to Requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppRoute {
-    Direct,
     Server,
+    Disabled,
     Unavailable,
 }
 
+pub const APP_DISABLED: &str = "Requests aren’t switched on for this account. The Nexus server admin decides who can make requests.";
+pub const APP_CHECKING: &str = "Checking whether requests are available…";
+pub const APP_OFFLINE: &str = "Turn off Offline mode to use Requests.";
+pub const APP_SIGN_IN: &str = "Sign in to Nexus Music to use Requests.";
+pub const APP_UNAVAILABLE: &str = "Requests are unavailable right now. Try again later.";
+pub const APP_REVOKED: &str = "Requests are no longer available for this account. The Nexus server admin manages access.";
+pub const APP_SINGLES_TITLE: &str = "Include singles and EPs";
+pub const APP_SINGLES_DETAIL: &str = "Show singles and EPs in search and include them when asking for music missing from an imported playlist.";
+pub const APP_EMPTY: &str = "You haven't asked for any music yet. Search for something that isn't in your library to make a request.";
+pub const APP_IMPORT_ACTION: &str = "Request the missing albums";
+pub const APP_REQUEST_ANY: &str = "Request any of these.";
+pub const APP_BATCH_BUSY: &str = "Wait for the current Requests batch to finish before starting another.";
+pub const APP_DROPPED_BATCH_TITLE: &str = "An earlier request batch was left unfinished";
+pub const APP_DROPPED_BATCH_RETRY: &str = "You can ask for these again in Requests when it’s available.";
+pub const APP_DROPPED_BATCH_NO_ITEMS: &str = "There were no remaining items to list.";
+pub const APP_DROPPED_BATCH_UNREADABLE: &str = "The list of items still to request couldn’t be recovered.";
+pub const APP_REMOVAL_RETRY: &str = "Some old request settings couldn’t be removed. Nexus Music will try again the next time it starts.";
+
 pub fn app_route(status: &Result<Availability, RequestError>) -> AppRoute {
     match status {
-        Ok(Availability::Ready | Availability::Unavailable) => AppRoute::Server,
-        Ok(Availability::Unconfigured) | Err(RequestError::Refused(Refusal::LidarrNotSetUp)) => AppRoute::Direct,
+        Ok(Availability::Ready) => AppRoute::Server,
+        Ok(Availability::Unconfigured | Availability::Unavailable)
+        | Err(RequestError::Refused(
+            Refusal::SwitchedOff | Refusal::LidarrNotSetUp | Refusal::LidarrKeyRefused | Refusal::LidarrUnavailable,
+        )) => AppRoute::Disabled,
         Err(_) => AppRoute::Unavailable,
     }
+}
+
+pub fn app_batch_prompt(songs: usize, albums: usize, singles: bool) -> (String, String) {
+    let songs = crate::requests::count(songs, "song");
+    let albums = crate::requests::count(albums, "album");
+    if singles {
+        (
+            format!("Ask for {albums} and singles?"),
+            format!("The {songs} missing from the import will be requested by album, single or EP. The whole release is requested."),
+        )
+    } else {
+        (
+            format!("Ask for {albums}?"),
+            format!("The {songs} missing from the import will be requested by album. Songs available only on singles or EPs are left out."),
+        )
+    }
+}
+
+pub fn app_batch_starting(albums: usize) -> String {
+    format!("Asking for {}. You can follow the batch in Requests.", crate::requests::count(albums, "album"))
+}
+
+pub fn app_dropped_batch(written: &[u8]) -> Result<Option<Vec<String>>, serde_json::Error> {
+    let batch: LegacyBatch = serde_json::from_slice(written)?;
+    use crate::bulk::State;
+    let waiting = batch.wants.iter().any(|want| matches!(want.state, State::Waiting | State::Found | State::Asked));
+    if !waiting {
+        return Ok(None);
+    }
+    Ok(Some(batch.wants.into_iter().filter(|want| {
+        !want.placed && matches!(want.state, State::Waiting | State::Found | State::Unknown | State::Failed)
+    }).flat_map(|want| {
+        let titles = if want.album.is_empty() { want.songs } else { vec![want.album] };
+        titles.into_iter().map(move |title| if want.artist.is_empty() { title } else { format!("{title} · {}", want.artist) })
+    }).collect()))
+}
+
+#[derive(Deserialize)]
+struct LegacyBatch {
+    wants: Vec<crate::bulk::Want>,
 }
 
 /// What the app has durably recorded for one songs-only batch lookup.
@@ -1698,7 +1776,7 @@ impl fmt::Display for RequestError {
             Self::Wire(error) => error.fmt(f),
             Self::Transport(TransportError::Stopped) => f.write_str(crate::http::STOPPED),
             Self::Transport(TransportError::Unreachable) => f.write_str("Couldn't reach the Nexus server."),
-            Self::Refused(reason) => f.write_str(&reason.sentence(None)),
+            Self::Refused(reason) => f.write_str(&reason.app_sentence()),
             Self::StillWorking(_) => f.write_str("The Nexus server is still working on the request."),
             Self::UnexpectedAnswer => f.write_str("The Nexus server answered a different request."),
         }
@@ -2087,10 +2165,7 @@ impl RequestLidarr for BackendLidarr<'_> {
         let request_id = (self.new_id)().map_err(|error| RequestError::from(error).to_string())?;
         // The backend resolves the name and owns the write-ahead recovery. None of
         // the local offer description or WayBack leaves this device.
-        let result = self.change(request_id, Change::Request { offer }).map_err(|error| match error {
-            RequestError::Refused(reason) => reason.sentence(Some(wanted)).into_owned(),
-            _ => error.to_string(),
-        })?;
+        let result = self.change(request_id, Change::Request { offer }).map_err(|error| error.to_string())?;
         match result {
             Completed::Requested { placed } => Ok(placed),
             _ => Err(RequestError::UnexpectedAnswer.to_string()),
@@ -2105,7 +2180,7 @@ impl RequestLidarr for BackendLidarr<'_> {
         let id = LidarrNumber::try_from(id).map_err(|error| error.to_string())?;
         let row = self.pending_rows().map_err(|error| error.to_string())?
             .into_iter().find(|row| row.id == id)
-            .ok_or_else(|| Refusal::NoLongerListed.sentence(None).into_owned())?;
+            .ok_or_else(|| Refusal::NoLongerListed.app_sentence().into_owned())?;
         self.cancel_release(row.id, row.album).map_err(|error| error.to_string())
     }
 }
@@ -3183,16 +3258,34 @@ mod app_policy_tests {
     use super::*;
 
     #[test]
-    fn only_explicitly_unconfigured_requests_allow_the_direct_route() {
+    fn only_ready_status_enables_requests() {
         use AppRoute::*;
         assert_eq!(app_route(&Ok(Availability::Ready)), Server);
-        assert_eq!(app_route(&Ok(Availability::Unavailable)), Server);
-        assert_eq!(app_route(&Ok(Availability::Unconfigured)), Direct);
-        assert_eq!(app_route(&Err(RequestError::Refused(Refusal::LidarrNotSetUp))), Direct);
-        for reason in [Refusal::SwitchedOff, Refusal::NotSignedIn, Refusal::StartAgain, Refusal::Busy] {
-            assert_eq!(app_route(&Err(RequestError::Refused(reason))), Unavailable);
+        for status in [Availability::Unconfigured, Availability::Unavailable] {
+            assert_eq!(app_route(&Ok(status)), Disabled);
         }
+        for reason in [Refusal::SwitchedOff, Refusal::LidarrNotSetUp, Refusal::LidarrKeyRefused, Refusal::LidarrUnavailable] {
+            assert_eq!(app_route(&Err(RequestError::Refused(reason))), Disabled);
+            assert!(!reason.app_sentence().to_lowercase().contains("lidarr"));
+        }
+        assert_eq!(app_route(&Err(RequestError::Refused(Refusal::Busy))), Unavailable);
         assert_eq!(app_route(&Err(TransportError::Unreachable.into())), Unavailable);
+    }
+
+    #[test]
+    fn the_discarded_batch_lists_only_unplaced_releases_and_songs() {
+        let written = br#"{"wants":[
+            {"state":"Done","album":"Already Placed"},
+            {"state":"Asked","album":"Being Read"},
+            {"state":"Found","placed":true,"album":"Confirmed"},
+            {"state":"Waiting","album":"Glass Orchard","artist":"Kite Harbour"},
+            {"state":"Found","songs":["Half Light","Turn"],"artist":"River Road"}
+        ]}"#;
+        assert_eq!(app_dropped_batch(written).unwrap().unwrap(), [
+            "Glass Orchard · Kite Harbour", "Half Light · River Road", "Turn · River Road"
+        ]);
+        assert!(app_dropped_batch(br#"{"wants":[{"state":"Done"},{"state":"Failed"}]}"#).unwrap().is_none());
+        assert!(app_dropped_batch(b"broken").is_err());
     }
 
     #[test]

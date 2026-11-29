@@ -6,7 +6,6 @@ mod app_nexus_calls;
 mod asked;
 mod added;
 mod audio;
-mod bulk;
 mod config;
 mod controller;
 mod corehttp;
@@ -18,12 +17,11 @@ mod downloads;
 mod import;
 #[cfg(windows)]
 mod frame;
-mod gate;
 #[cfg(windows)]
 mod instance;
-mod keep;
 #[cfg(windows)]
 mod media;
+#[cfg(test)]
 mod lidarr;
 mod lyrics;
 mod listenbrainz;
@@ -64,8 +62,7 @@ use slint::ComponentHandle;
 
 /// Applies the "Interface size" setting. The toolkit reads its scale once, before the first
 /// window exists, which is why changing the setting takes a restart.
-fn apply_interface_size() {
-    let paths = config::Paths::new();
+fn apply_interface_size(paths: &config::Paths) {
     let scale = config::Settings::load(&paths.settings).ui_scale;
     if (scale - 1.0).abs() < 0.01 || std::env::var_os("SLINT_SCALE_FACTOR").is_some() {
         return;
@@ -90,9 +87,11 @@ fn main() -> Result<(), slint::PlatformError> {
     if !instance::claim() {
         return Ok(());
     }
-    apply_interface_size();
+    let paths = config::Paths::new();
+    let requests_upgrade = requests::upgrade::run(&paths);
+    apply_interface_size(&paths);
     let window = ui::MainWindow::new()?;
-    let controller = controller::Controller::install(window);
+    let controller = controller::Controller::install(window, paths, requests_upgrade);
     diagnostics::install(&controller);
     journal::install(controller.paths.crash_log.with_file_name("listening-journal"));
     #[cfg(debug_assertions)]

@@ -32,9 +32,7 @@ pub struct Paths {
     pub downloads: PathBuf,
     /// When songs were added to playlists, as far as this app has seen.
     pub added: PathBuf,
-    /// What's been asked for through this app and is being watched for.
-    pub asked: PathBuf,
-    /// A batch of albums being asked for, so it can be carried on after a restart (see `bulk`).
+    /// The retired direct batch, used only during upgrade.
     pub asking: PathBuf,
     /// Artists worth a look, as last worked out (see `discover`).
     pub discover: PathBuf,
@@ -99,7 +97,6 @@ impl Paths {
             history: config.join("history.json"),
             pending: config.join("pending.json"),
             added: config.join("playlist-added.json"),
-            asked: config.join("asked.json"),
             asking: config.join("asking.json"),
             discover: cache.join("discover.json"),
             covers: cache.join("covers"),
@@ -179,27 +176,12 @@ pub struct Settings {
     pub pinned_playlists: Vec<String>,
     /// Choices remembered for individual playlists, albums and so on, by route key.
     pub lists: std::collections::HashMap<String, ListPrefs>,
-    /// Offer to ask a Lidarr server for albums that aren't in the library; where it is, and
-    /// the name for a sign-in in front of it, if any. (Its key and that sign-in's password
-    /// are kept with the account password, not here.)
     /// Space allowed for songs kept as they're played, in megabytes; 0 keeps none. And how
     /// many songs past the one playing are fetched ahead of time.
     pub cache_limit_mb: u32,
     pub cache_ahead: u32,
-    pub requests: bool,
     /// Songs that never came out on an album are offered too, on their EP or single.
     pub request_singles: bool,
-    pub lidarr_address: String,
-    /// The sign-in service in front of Lidarr, if there is one: where it is and the name it
-    /// knows Lidarr's sign-in by. Found by asking, not typed in.
-    pub lidarr_gate: String,
-    pub lidarr_gate_client: String,
-    /// Who is signed in there, for showing. The token itself is kept with the passwords.
-    pub lidarr_signed_in: String,
-    /// A token kept by 0.40.10, never bound, was to be deleted and couldn't be: it's spent,
-    /// neither used nor bound (see `keep::take_token_telling`), until a token is next kept
-    /// bound.
-    pub lidarr_token_spent: bool,
     /// What this device is called in the person's list of devices at the Nexus server; empty
     /// for the computer's name.
     pub device_name: String,
@@ -286,13 +268,7 @@ impl Default for Settings {
             lists: std::collections::HashMap::new(),
             cache_limit_mb: 2048,
             cache_ahead: 3,
-            requests: false,
             request_singles: true,
-            lidarr_address: String::new(),
-            lidarr_gate: String::new(),
-            lidarr_gate_client: String::new(),
-            lidarr_signed_in: String::new(),
-            lidarr_token_spent: false,
             device_name: String::new(),
             link_my_devices: false,
             sync: true,
@@ -1233,126 +1209,18 @@ pub fn person_folder(backend: &str, account: u64) -> String {
     format!("nexus-{account}-{hash}")
 }
 
-/// Keeps a secret by name: in the Windows credential store, or elsewhere a file only this
-/// user can read. An empty value
-/// forgets it. Says whether that was done (forgetting one that isn't there is done).
+/// Delete the retired request credential by target name without opening it.
 #[cfg(windows)]
-pub fn save_secret(_paths: &Paths, name: &str, value: &str) -> bool {
-    let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &format!("secret:{name}")) else { return false };
-    if value.is_empty() {
-        matches!(entry.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry))
-    } else {
-        entry.set_password(value).is_ok()
+pub fn forget_request_credential(name: &str) -> std::io::Result<()> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &format!("secret:{name}"))
+        .map_err(|_| std::io::Error::other("Could not open request credential slot"))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err(std::io::Error::other("Could not delete request credential slot")),
     }
 }
 
-#[cfg(windows)]
-pub fn load_secret(_paths: &Paths, name: &str) -> Option<String> {
-    keyring::Entry::new(KEYRING_SERVICE, &format!("secret:{name}")).ok()?.get_password().ok()
-}
-
-#[cfg(not(windows))]
-pub fn save_secret(paths: &Paths, name: &str, value: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let file = paths.secret.with_file_name(format!("secret-{name}"));
-    if value.is_empty() {
-        match fs::remove_file(file) {
-            Ok(()) => true,
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-        }
-    } else {
-        fs::write(&file, value).is_ok() && fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).is_ok()
-    }
-}
-
-// ---- what's kept for Lidarr (see `keep`): written as bytes ------------------------------------
-
-/// The first bytes of what `keep` binds to a place: what tells this version's entries, written
-/// as UTF-8 bytes, from 0.40.10's, written on Windows as UTF-16 text.
-#[cfg_attr(not(windows), allow(dead_code))]
-const KEPT_MARK: &[u8] = b"nexus-bound-1\n";
-
-/// What's written for a value `keep` keeps: its UTF-8 bytes. (Windows allows a credential
-/// 2,560 bytes: as UTF-16 text that's 1,280 characters; as these, 2,560 of plain ASCII.)
-pub fn kept_bytes(value: &str) -> Vec<u8> {
-    value.as_bytes().to_vec()
-}
-
-/// What `kept_bytes` wrote, read back; `None` if it isn't text.
-pub fn kept_text(bytes: &[u8]) -> Option<String> {
-    String::from_utf8(bytes.to_vec()).ok()
-}
-
-/// On Windows: what this version wrote (`KEPT_MARK` first, UTF-8), or what 0.40.10 wrote
-/// (UTF-16 text, little-endian, as the credential store's password).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn kept_text_windows(bytes: &[u8]) -> Option<String> {
-    if bytes.starts_with(KEPT_MARK) {
-        return kept_text(bytes);
-    }
-    if bytes.len() % 2 != 0 {
-        return None;
-    }
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
-    String::from_utf16(&units).ok()
-}
-
-/// What `keep` keeps under `name`: there, not there (`Ok(None)`), or couldn't be read (`Err`,
-/// which is not the same as not there).
-#[cfg(windows)]
-pub fn read_kept(_paths: &Paths, name: &str) -> Result<Option<String>, ()> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, &format!("secret:{name}")).map_err(drop)?;
-    match entry.get_secret() {
-        Ok(bytes) => kept_text_windows(&bytes).map(Some).ok_or(()),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Err(()),
-    }
-}
-
-/// Writes what `keep` keeps under `name` as bytes (`kept_bytes`); empty forgets it. Says
-/// whether that was done.
-#[cfg(windows)]
-pub fn write_kept(_paths: &Paths, name: &str, value: &str) -> bool {
-    let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &format!("secret:{name}")) else { return false };
-    if value.is_empty() {
-        matches!(entry.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry))
-    } else {
-        entry.set_secret(&kept_bytes(value)).is_ok()
-    }
-}
-
-#[cfg(not(windows))]
-pub fn read_kept(paths: &Paths, name: &str) -> Result<Option<String>, ()> {
-    match fs::read(paths.secret.with_file_name(format!("secret-{name}"))) {
-        Ok(bytes) => kept_text(&bytes).map(Some).ok_or(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(()),
-    }
-}
-
-#[cfg(not(windows))]
-pub fn write_kept(paths: &Paths, name: &str, value: &str) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    let file = paths.secret.with_file_name(format!("secret-{name}"));
-    if value.is_empty() {
-        return save_secret(paths, name, "");
-    }
-    // Whole or not at all, as the credential store writes it: a file only this user can
-    // read, renamed into place.
-    let temp = temp_for(&file);
-    let written = fs::write(&temp, kept_bytes(value)).is_ok() && fs::set_permissions(&temp, fs::Permissions::from_mode(0o600)).is_ok() && fs::rename(&temp, &file).is_ok();
-    if !written {
-        let _ = fs::remove_file(&temp);
-    }
-    written
-}
-
-#[cfg(not(windows))]
-pub fn load_secret(paths: &Paths, name: &str) -> Option<String> {
-    fs::read_to_string(paths.secret.with_file_name(format!("secret-{name}"))).ok().filter(|value| !value.is_empty())
-}
-
-/// Total size of the files directly inside `dir`, in bytes.
+/// Total size of the files directly inside the folder, in bytes.
 pub fn dir_size(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else { return 0 };
     entries.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
@@ -1797,8 +1665,6 @@ mod tests {
             "settings.damaged-<date and time>.json".into(),
             // Moved aside under a name of its own (`set_aside`), and a write's own file
             // beside its place (`temp_for`).
-            "asked.damaged-<date and time>.json".into(),
-            "asking.damaged-<date and time>.json".into(),
             "<file>.<process>.<count>.tmp".into(),
         ];
         let temp = name(&temp_for(Path::new("<file>")));
@@ -1821,7 +1687,6 @@ mod tests {
             songs,
             downloads,
             added,
-            asked,
             asking,
             discover,
             old_lyrics,
@@ -1829,7 +1694,7 @@ mod tests {
             #[cfg(not(windows))]
             secret,
         } = paths;
-        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history, &added, &asked, &asking, &discover, &plays].map(|path| name(path)));
+        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history, &added, &asking, &discover, &plays].map(|path| name(path)));
         named.extend([&exports, &covers, &buffers, &songs, &downloads, &old_lyrics].map(|path| folder(path)));
         named.push("pages\\".into());
         #[cfg(not(windows))]

@@ -305,7 +305,7 @@ export component MainWindow inherits Window {
 
     keys := FocusScope {
         key-pressed(event) => {
-            if Listening.page != "" || App.nexus-notice != "" || Prompt.open || !App.signed-in || App.show-sign-in {
+            if Listening.page != "" || App.nexus-notice != "" || App.requests-upgrade != "" || Prompt.open || !App.signed-in || App.show-sign-in {
                 return reject;
             }
             if Linked.open && event.text == Key.Escape {
@@ -650,6 +650,15 @@ export component MainWindow inherits Window {
         }
 
         if Listening.page != "": ListeningOverlay { }
-        if App.nexus-notice != "": NoticeOverlay { }
+        if App.nexus-notice != "": NoticeOverlay {
+            heading: "What your Nexus server records";
+            message: App.nexus-notice;
+            seen => { App.notice-seen(); }
+        }
+        if App.requests-upgrade != "": NoticeOverlay {
+            heading: App.requests-upgrade-title;
+            message: App.requests-upgrade;
+            seen => { App.requests-upgrade-seen(); }
+        }
     }
 }

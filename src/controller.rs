@@ -31,9 +31,6 @@ pub fn with<R>(f: impl FnOnce(&Rc<Controller>) -> R) -> Option<R> {
 }
 
 /// Queues `f` to run on the UI thread, from any thread.
-/// Said when the sign-in's token couldn't be kept (written down) on this PC.
-const SIGN_IN_NOT_SAVED: &str = "Couldn't save your sign-in; you'll need to sign in next time.";
-
 pub fn post(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || {
         with(f);
@@ -401,14 +398,9 @@ pub struct Controller {
     import_missing: RefCell<Vec<crate::import::Wanted>>,
     /// The same songs with the playlist each belongs in: (album, the song for that playlist).
     import_fills: RefCell<Vec<(String, crate::asked::Fill)>>,
-    /// What's been asked for and is being watched for, and a count that paces the watching.
-    pub asked: RefCell<crate::asked::AskedList>,
-    asked_ticks: Cell<u32>,
-    /// A note of the batch being asked for couldn't be written down; and whether that has
-    /// been said (once per batch: see `bulk_event`).
-    bulk_unnoted: Cell<(bool, bool)>,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
+    requests_check_ticks: Cell<u32>,
     /// The search on screen: everything it found, which kind of result it's narrowed to
     /// (see `pages::SEARCH_FILTERS`), and the words that choice belongs to.
     search_whole: RefCell<Option<PageData>>,
@@ -420,20 +412,6 @@ pub struct Controller {
     pub fetch_ahead: crate::songcache::Ahead,
     pub keep_ticks: Cell<u32>,
     pub keep_rounds: Cell<u32>,
-    /// Counts checks of the connection to Lidarr, to tell a late answer from the current one.
-    requests_check: Cell<u64>,
-    /// The sign-in in front of Lidarr, once signed in to. The one copy is kept for as long
-    /// as it's good, so its token is only ever renewed in one place.
-    gate: RefCell<Option<std::sync::Arc<crate::gate::Session>>>,
-    /// How many sign-in sessions have been begun: part of what a Lidarr connection is made of.
-    sign_ins: Cell<u64>,
-    /// Whether the key kept by 0.40.10 has been looked at, at this start; and the address it
-    /// belongs to if it couldn't be bound then (see `keep::bind_old_key`).
-    keys_looked_at: Cell<bool>,
-    key_old_for: RefCell<Option<String>>,
-    /// The same for the sign-in's token, and the service it belongs to.
-    tokens_looked_at: Cell<bool>,
-    token_old_for: RefCell<Option<String>>,
     suggestions: RefCell<Vec<Suggestion>>,
     preview_count: Cell<u64>,
     /// The same count, where the search thread can see it: a search that is no longer the
@@ -508,11 +486,15 @@ fn note_search_results(ticket: Option<crate::journal::SearchTicket>, page: &Page
 }
 
 impl Controller {
-    pub fn install(ui: ui::MainWindow) -> Rc<Controller> {
+    pub fn install(ui: ui::MainWindow, paths: Paths, requests_upgrade: std::io::Result<Option<String>>) -> Rc<Controller> {
         // Files flushed on this thread are counted and, with NEXUS_TRACE, printed.
         config::mark_window_thread();
-        let paths = Paths::new();
+        let (upgrade_notice, upgrade_note) = match requests_upgrade {
+            Ok(notice) => (notice, None),
+            Err(_) => (None, Some(nexus_core::nexus::requests::APP_REMOVAL_RETRY.to_owned())),
+        };
         let (settings, settings_note) = Settings::load_checked(&paths.settings);
+        crate::requests::set_singles(settings.request_singles);
         // What writes killed part-way left beside the app's files: cleared now, once, before
         // anything is written (`config::clear_leftovers`). An account's own are cleared when
         // it is entered, before anything of it is written (`load_account`).
@@ -524,7 +506,7 @@ impl Controller {
                 config::clear_data_leftovers(dir);
             }
         }
-        let startup_note = settings_note;
+        let startup_note = upgrade_note.or(settings_note);
         let settings_songs_dir = settings.songs_dir.clone();
         crate::mixes::set_rules(settings.rule_mixes.clone());
         crate::audio::source::clean_stale(&paths.buffers);
@@ -603,16 +585,8 @@ impl Controller {
             import_report: RefCell::new(None),
             import_missing: RefCell::default(),
             import_fills: RefCell::default(),
-            asked: RefCell::new({
-                crate::discover::set_place(paths.discover.clone());
-                // Lyrics the app once fetched for itself; the server provides them now.
-                let _ = std::fs::remove_dir_all(&paths.old_lyrics);
-                crate::bulk::load(&paths.asking);
-                crate::asked::AskedList::load(&paths.asked)
-            }),
-            asked_ticks: Cell::new(0),
-            bulk_unnoted: Cell::new((false, false)),
             requests_ticks: Cell::new(0),
+            requests_check_ticks: Cell::new(0),
             search_whole: RefCell::new(None),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
@@ -632,13 +606,6 @@ impl Controller {
             fetch_ahead: crate::songcache::Ahead::new(),
             keep_ticks: Cell::new(0),
             keep_rounds: Cell::new(0),
-            requests_check: Cell::new(0),
-            gate: RefCell::new(None),
-            sign_ins: Cell::new(0),
-            keys_looked_at: Cell::new(false),
-            key_old_for: RefCell::new(None),
-            tokens_looked_at: Cell::new(false),
-            token_old_for: RefCell::new(None),
             suggestions: RefCell::default(),
             preview_count: Cell::new(0),
             preview_latest: Default::default(),
@@ -674,10 +641,16 @@ impl Controller {
             paths,
             ui,
         });
+        crate::discover::set_place(ctl.paths.discover.clone());
+        // Lyrics the app once fetched for itself; the server provides them now.
+        let _ = std::fs::remove_dir_all(&ctl.paths.old_lyrics);
         CONTROLLER.with(|slot| *slot.borrow_mut() = Some(ctl.clone()));
         ctl.wire();
         ctl.start();
         ctl.say_startup_notes();
+        if let Some(notice) = upgrade_notice {
+            ctl.ui.global::<ui::App>().set_requests_upgrade(notice.into());
+        }
         ctl
     }
 
@@ -941,9 +914,6 @@ impl Controller {
         });
 
         self.sync_downloads();
-        self.connect_requests();
-        // Albums that were being asked for when the app last closed.
-        self.run_bulk();
         self.apply_theme();
         // For looking at the window buttons on a development build, where there's no frame
         // to replace.
@@ -1516,7 +1486,6 @@ impl Controller {
         self.reload_playlists();
         self.navigate(Route::Home);
         self.start_sync();
-        self.asked.borrow_mut().tidy(chrono::Utc::now().timestamp());
         self.load_library();
         self.library_timer.start(slint::TimerMode::Repeated, Duration::from_secs(5 * 60), || {
             with(|ctl| ctl.load_library());
@@ -1608,74 +1577,56 @@ impl Controller {
 
     // ---- asking for albums that aren't in the library -------------------------------------------
 
-    /// Sets up (or drops) the connection to Lidarr from what's in Settings.
-    pub fn connect_requests(&self) {
-        let routed = self.ui.global::<ui::Settings>();
-        let direct = crate::requests::direct_selected();
-        routed.set_direct_requests(direct);
-        routed.set_nexus_requests_detail(crate::requests::settings_text().into());
-        crate::lidarr::set_singles(self.settings.borrow().request_singles);
-        if !direct {
-            crate::lidarr::set_current_made_of(None, String::new());
-            self.ui.global::<ui::App>().set_requests(crate::app_nexus_calls::current().is_some());
-            return;
-        }
-        // Versions before 0.13.1 could keep a password for a sign-in in front of Lidarr.
-        if config::load_secret(&self.paths, "lidarr-password").is_some() {
-            config::save_secret(&self.paths, "lidarr-password", "");
-        }
-        let lidarr = {
-            let settings = self.settings.borrow();
-            let vault = self.vault();
-            // At the start, a key kept by 0.40.10 is bound to the address configured then. If
-            // that can't be done (its write failed, or the store couldn't be read), it's used,
-            // unbound, for that address only, and tried again at the next start.
-            if !self.keys_looked_at.replace(true) && crate::keep::bind_old_key(&*vault, &settings.lidarr_address) == crate::keep::Bind::NotYet {
-                self.key_old_for.replace(Some(settings.lidarr_address.clone()));
-            }
-            let key = crate::keep::key(&*vault, &settings.lidarr_address, self.key_old_for.borrow().as_deref());
-            // An address the app can't be sure of reaching as written isn't connected to.
-            // (Read as 0.40.10 used it: a saved address isn't held to what's asked of a typed one.)
-            let usable = nexus_core::lidarr::origin_saved(&settings.lidarr_address).is_ok();
-            match (settings.requests && !settings.lidarr_address.trim().is_empty() && usable, key) {
-                (true, Some(key)) => {
-                    let gate = self.gate_session(&settings);
-                    // What the connection is made of: when it changes, so does its number, and
-                    // what was begun under the old one does nothing (see `lidarr::for_connection`).
-                    let made_of = format!("{}\n{key}\n{}", crate::lidarr::tidy(&settings.lidarr_address), gate.as_ref().map_or(0, |_| self.sign_ins.get()));
-                    Some((crate::lidarr::open(&settings.lidarr_address, &key, gate), made_of))
-                }
-                _ => None,
-            }
-        };
-        self.ui.global::<ui::App>().set_requests(lidarr.is_some());
-        let (lidarr, made_of) = lidarr.map_or((None, String::new()), |(lidarr, made_of)| (Some(lidarr), made_of));
-        crate::lidarr::set_current_made_of(lidarr, made_of);
-    }
-
     fn requests_folder(&self) -> PathBuf {
         self.paths.settings.parent().unwrap_or(&self.paths.pages).to_path_buf()
     }
 
-    pub(crate) fn requests_source_changed(self: &Rc<Self>) {
-        self.connect_requests();
-        if crate::requests::direct_selected() {
-            self.push_settings();
-            self.run_bulk();
-        } else if let Some(connection) = crate::requests::current() {
+    pub(crate) fn requests_source_changed(self: &Rc<Self>, changed: bool) {
+        let connection = crate::requests::current();
+        let app = self.ui.global::<ui::App>();
+        app.set_requests(connection.is_some());
+        self.ui.global::<ui::Settings>().set_requests_account_note(crate::requests::account_status().into());
+        if changed {
+            for key in ["home", "artist:", "search:", "outside-", "requests"] {
+                self.invalidate(key);
+            }
+        }
+        if let Some(connection) = connection {
             crate::requests::batch::run(connection, self.requests_folder(), None);
+        } else if self.current_route() == Some(Route::Requests) {
+            return self.leave_requests();
         }
         self.server_batch_changed();
-        self.refresh_outside();
+        if changed && let Some(route @ (Route::Home | Route::Artist(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_) | Route::Import)) = self.current_route() {
+            let scroll = self.ui.global::<ui::View>().get_scroll_y();
+            self.show(route, scroll, true, None);
+        }
         self.reload_requests();
+    }
+
+    fn leave_requests(self: &Rc<Self>) {
+        {
+            let mut nav = self.nav.borrow_mut();
+            let index = nav.index;
+            if let Some(entry) = nav.history.get_mut(index).filter(|entry| entry.route == Route::Requests) {
+                entry.route = Route::Home;
+                entry.scroll = 0.0;
+            }
+        }
+        self.show(Route::Home, 0.0, false, None);
+        let note = if crate::requests::account_status() == nexus_core::nexus::requests::APP_DISABLED {
+            nexus_core::nexus::requests::APP_REVOKED
+        } else {
+            crate::requests::status_text()
+        };
+        self.show_toast(note.into(), "", Duration::from_secs(8), false);
     }
 
     pub(crate) fn server_batch_changed(&self) {
         let view = self.ui.global::<ui::View>();
-        let batch = match crate::requests::current() {
-            Some(crate::requests::Connection::Server { context, .. }) => crate::requests::batch::view(context),
-            _ => crate::requests::batch::View::default(),
-        };
+        let batch = crate::requests::current()
+            .and_then(|connection| connection.server().map(|(context, _, _)| crate::requests::batch::view(context)))
+            .unwrap_or_default();
         view.set_server_batch_notice(batch.notice.into());
         let lines = batch.lines.into_iter().map(|line| ui::BatchRequestLine {
             title: line.title.into(),
@@ -1684,310 +1635,12 @@ impl Controller {
         view.set_server_batch_lines(ModelRc::new(VecModel::from(lines)));
     }
 
-    fn request_error(self: &Rc<Self>, reason: String, via_server: bool) {
-        if via_server && crate::requests::switched_off(&reason) {
-            crate::requests::refresh();
-            self.navigate(Route::Requests);
-        } else {
-            self.toast(reason);
+    fn request_error(self: &Rc<Self>, context: crate::app_nexus_calls::Context, reason: nexus_core::nexus::requests::RequestError) {
+        use nexus_core::nexus::requests::{Refusal, RequestError};
+        if reason == RequestError::Refused(Refusal::SwitchedOff) {
+            crate::requests::switched_off(context);
         }
-    }
-
-    /// The credential store, where Lidarr's key and the sign-in's token are kept (see `keep`).
-    fn vault(&self) -> std::sync::Arc<dyn crate::keep::Vault> {
-        std::sync::Arc::new(crate::keep::Store(self.paths.clone()))
-    }
-
-    /// The sign-in in front of Lidarr, picked up from what's on file if it isn't in use yet.
-    fn gate_session(&self, settings: &config::Settings) -> Option<std::sync::Arc<crate::gate::Session>> {
-        let found = crate::gate::Found { service: settings.lidarr_gate.clone(), client: settings.lidarr_gate_client.clone() };
-        let trusted = !found.service.is_empty() && found.trusted(&settings.lidarr_address).is_ok();
-        // At the start, and then only, a token kept by 0.40.10 is bound to the service saved
-        // with it if that one is believed, and is otherwise left unused (see `keep`). If that
-        // can't be done it's used, unbound, for that service only, tried again next start, and
-        // said.
-        if !self.tokens_looked_at.replace(true) && crate::keep::bind_old_token(&*self.vault(), &found.service, trusted, settings.lidarr_token_spent) == crate::keep::Bind::NotYet {
-            self.token_old_for.replace(Some(found.service.clone()));
-            self.toast(SIGN_IN_NOT_SAVED);
-        }
-        // One kept by an older version that isn't believed now is not used (see `Found::trusted`).
-        if !trusted {
-            self.gate.replace(None);
-            return None;
-        }
-        if let Some(session) = self.gate.borrow().as_ref().filter(|session| *session.found() == found) {
-            return Some(session.clone());
-        }
-        let token = crate::keep::token(&*self.vault(), &found.service, self.token_old_for.borrow().as_deref())?;
-        let session = std::sync::Arc::new(self.new_gate(found, token));
-        self.gate.replace(Some(session.clone()));
-        Some(session)
-    }
-
-    /// A session for the sign-in at `found`, begun with `token`: its renewals are written only
-    /// while the token kept is still the one it renewed (see `keep::renewals`).
-    fn new_gate(&self, found: crate::gate::Found, token: String) -> crate::gate::Session {
-        self.sign_ins.set(self.sign_ins.get() + 1);
-        let keep = crate::keep::renewals(self.vault(), found.service.clone(), token.clone(), || post(|ctl| ctl.toast(SIGN_IN_NOT_SAVED)));
-        crate::gate::session(found, token, keep)
-    }
-
-    /// Shows where the connection to Lidarr stands: `state` picks the marker and the one
-    /// action on offer ("none", "checking", "connected", "sign-in", "waiting" or "error"),
-    /// `text` says it in words.
-    fn requests_state(&self, state: &str, text: &str) {
-        let page = self.ui.global::<ui::Settings>();
-        page.set_requests_state(state.into());
-        page.set_requests_status(text.into());
-    }
-
-    /// "Lidarr is behind the sign-in at auth.example.org."
-    fn behind_sign_in(&self) -> String {
-        let gate = crate::gate::Found { service: self.settings.borrow().lidarr_gate.clone(), client: String::new() };
-        nexus_core::gate::behind_sign_in(gate.host())
-    }
-
-    /// Saves where Lidarr is and its key, then connects: checks that it answers and, if a
-    /// sign-in answers instead, goes on to that.
-    fn save_requests(&self, address: &str, key: &str) {
-        if !crate::requests::direct_selected() { return; }
-        // An address with a name and password in it, or one the app might read otherwise than
-        // its connections would, isn't kept: nor is the key typed with it.
-        // (The address already saved, submitted with only a new key, is judged as it was saved.)
-        if !address.trim().is_empty() {
-            let saved = self.settings.borrow().lidarr_address.clone();
-            if let Err(why) = nexus_core::lidarr::origin_entered(address, &saved) {
-                self.push_settings();
-                return self.requests_state("error", &why);
-            }
-        }
-        let moved = crate::lidarr::tidy(&self.settings.borrow().lidarr_address) != crate::lidarr::tidy(address);
-        // The key is kept with the origin it was typed for, before the address is saved: blank
-        // leaves the key that's on file, unless the address now leads somewhere else (another
-        // scheme, host or port). See `keep::change`.
-        let old = self.settings.borrow().lidarr_address.clone();
-        // A sign-in belongs to the address it was found in front of: let go of only once the
-        // change is going through, and while that's still the address, so it's handed back
-        // only where it was believed. A change that's refused keeps it.
-        let mut let_go = || {
-            if moved {
-                self.drop_sign_in();
-                let mut settings = self.settings.borrow_mut();
-                settings.lidarr_gate.clear();
-                settings.lidarr_gate_client.clear();
-            }
-        };
-        let changed = crate::keep::change(&*self.vault(), &old, address.trim(), key.trim(), &mut let_go, &mut || {
-            let mut settings = self.settings.borrow_mut();
-            settings.lidarr_address = address.trim().to_string();
-            settings.save_surely(&self.paths.settings)
-        });
-        let forgotten = match changed {
-            crate::keep::Changed::Made { forgotten } => forgotten,
-            crate::keep::Changed::Not(why) => {
-                self.settings.borrow_mut().lidarr_address = old;
-                self.connect_requests();
-                self.push_settings();
-                return self.requests_state("error", why);
-            }
-        };
-        self.connect_requests();
-        self.push_settings();
-        if forgotten {
-            return self.requests_state("none", nexus_core::lidarr::KEY_FORGOTTEN);
-        }
-        self.check_requests(true);
-    }
-
-    /// Asks Lidarr whether it's there and, if a sign-in answers instead, which one.
-    /// `by_hand` when someone pressed Connect: then a sign-in that's needed is started
-    /// straight away, not just offered.
-    pub fn check_requests(&self, by_hand: bool) {
-        if !crate::requests::direct_selected() { return; }
-        let Some(lidarr) = crate::lidarr::current() else {
-            // One kept by an older version that this one won't use says why.
-            let address = self.settings.borrow().lidarr_address.clone();
-            if let (false, Err(why)) = (address.trim().is_empty(), nexus_core::lidarr::origin_saved(&address)) {
-                return self.requests_state("error", &why);
-            }
-            return self.requests_state("none", nexus_core::lidarr::NOT_CONNECTED);
-        };
-        let check = self.requests_check.get() + 1;
-        self.requests_check.set(check);
-        self.requests_state("checking", nexus_core::lidarr::CHECKING);
-        let address = crate::lidarr::tidy(&self.settings.borrow().lidarr_address);
-        self.api_pool.spawn(move || {
-            let answer = lidarr.version();
-            let gate = match &answer {
-                Err(reason) if reason == crate::gate::NEEDED => {
-                    Some(crate::gate::find(&crate::subsonic::make_agent_without_redirects(), &address))
-                }
-                _ => None,
-            };
-            post(move |ctl| {
-                // Only the newest check counts.
-                if crate::requests::direct_selected() && ctl.requests_check.get() == check {
-                    ctl.requests_checked(by_hand, answer, gate);
-                }
-            });
-        });
-    }
-
-    fn requests_checked(&self, by_hand: bool, answer: Result<String, String>, gate: Option<Result<Option<crate::gate::Found>, String>>) {
-        if let Some(Ok(Some(found))) = &gate {
-            let known = {
-                let settings = self.settings.borrow();
-                settings.lidarr_gate == found.service && settings.lidarr_gate_client == found.client
-            };
-            if !known {
-                self.drop_sign_in();
-                {
-                    let mut settings = self.settings.borrow_mut();
-                    settings.lidarr_gate = found.service.clone();
-                    settings.lidarr_gate_client = found.client.clone();
-                }
-                self.save_settings_in_passing();
-                self.connect_requests();
-            }
-        }
-        self.push_settings();
-        let service = self.settings.borrow().lidarr_gate.clone();
-        let signed_out = !service.is_empty() && crate::keep::token(&*self.vault(), &service, self.token_old_for.borrow().as_deref()).is_none();
-        match (answer, gate) {
-            (Ok(version), _) => self.requests_state("connected", &nexus_core::lidarr::connected(&version)),
-            (Err(_), Some(Ok(Some(_)))) if by_hand => self.sign_in_requests(),
-            (Err(_), Some(Ok(Some(_)))) => self.requests_state("sign-in", &self.behind_sign_in()),
-            (Err(_), Some(Err(why))) => self.requests_state("error", &why),
-            (Err(reason), _) => self.requests_state(if signed_out { "sign-in" } else { "error" }, &reason),
-        }
-    }
-
-    /// Starts a sign-in to what's in front of Lidarr: opens it in the browser and waits.
-    fn sign_in_requests(&self) {
-        if !crate::requests::direct_selected() { return; }
-        let found = {
-            let settings = self.settings.borrow();
-            crate::gate::Found { service: settings.lidarr_gate.clone(), client: settings.lidarr_gate_client.clone() }
-        };
-        if found.service.is_empty() {
-            return;
-        }
-        if let Err(why) = found.trusted(&self.settings.borrow().lidarr_address) {
-            return self.requests_state("error", &why);
-        }
-        let round = crate::gate::new_round();
-        self.requests_check.set(self.requests_check.get() + 1);
-        self.requests_state("waiting", &nexus_core::gate::finish_in_browser(found.host()));
-        std::thread::spawn(move || {
-            let agent = crate::subsonic::make_agent_without_redirects();
-            let (result, browser) = match crate::gate::begin(&found) {
-                Ok(attempt) => {
-                    let link = attempt.link.clone();
-                    post(move |_| crate::gate::open_link(&link));
-                    attempt.finish(&agent, || !crate::gate::is_current(round))
-                }
-                Err(why) => (Err(why), None),
-            };
-            post(move |ctl| ctl.signed_in(round, found, result, browser));
-        });
-    }
-
-    /// What a sign-in came to. `browser`, if it came back with a code, is told what the app
-    /// decided: "You're signed in" only once the token is kept for the round still under way
-    /// (a cancelled or replaced round, or a failed exchange, is told it didn't go through).
-    fn signed_in(&self, round: u64, found: crate::gate::Found, result: Result<crate::gate::SignedIn, String>, browser: Option<crate::gate::Browser>) {
-        use nexus_core::gate::Page;
-        let tell = |page: Page| {
-            if let Some(browser) = &browser {
-                browser.answer(page);
-            }
-        };
-        if !crate::gate::is_current(round) {
-            return tell(Page::NotThrough);
-        }
-        match result {
-            Ok(done) => {
-                // From here this sign-in owns the token kept: whatever an earlier one still has
-                // on its way writes nothing.
-                if crate::keep::keep_token(&*self.vault(), &found.service, &done.token) {
-                    // Whatever 0.40.10 kept is gone now (written over): nothing is spent.
-                    self.settings.borrow_mut().lidarr_token_spent = false;
-                    tell(Page::SignedIn);
-                } else {
-                    tell(Page::StillSigningIn);
-                    self.toast(SIGN_IN_NOT_SAVED);
-                }
-                self.settings.borrow_mut().lidarr_signed_in = done.name;
-                self.save_settings_in_passing();
-                self.gate.replace(Some(std::sync::Arc::new(self.new_gate(found, done.token))));
-                self.connect_requests();
-                self.push_settings();
-                self.check_requests(false);
-            }
-            Err(why) => {
-                self.push_settings();
-                self.requests_state("sign-in", &why);
-            }
-        }
-    }
-
-    /// Stops waiting for a sign-in that was started.
-    fn cancel_sign_in(&self) {
-        crate::gate::new_round();
-        self.requests_state("sign-in", &self.behind_sign_in());
-    }
-
-    /// Forgets the sign-in in front of Lidarr and hands its token back to the service.
-    fn drop_sign_in(&self) {
-        crate::gate::new_round();
-        let session = self.gate.replace(None);
-        let service = self.settings.borrow().lidarr_gate.clone();
-        // Whatever is kept goes; it's handed back only if it was made at this service, and that
-        // one is believed (see `Found::trusted`): otherwise it's sent nowhere.
-        let vault = self.vault();
-        let (on_file, spent) = crate::keep::take_token_telling(&*vault, &service);
-        // A token from 0.40.10, unbound, is never used again from here: not this run (it was
-        // only ever used for the service saved at the start), nor after a restart, if it
-        // couldn't be deleted (written down in the settings, at once).
-        self.token_old_for.replace(None);
-        if spent {
-            self.settings.borrow_mut().lidarr_token_spent = true;
-            self.save_settings();
-        }
-        let believed = crate::gate::Found { service: service.clone(), client: String::new() }.trusted(&self.settings.borrow().lidarr_address).is_ok();
-        self.settings.borrow_mut().lidarr_signed_in.clear();
-        if session.is_none() && on_file.is_none() {
-            return;
-        }
-        self.api_pool.spawn(move || {
-            // Closing waits out a renewal that's under way, so the token handed back is the
-            // one that's good now.
-            let token = session.map(|session| session.close()).filter(|token| !token.is_empty()).or(on_file);
-            let Some(token) = token else { return };
-            if believed {
-                crate::gate::give_up_token(&crate::subsonic::make_agent_without_redirects(), &service, &token);
-            }
-            // Cleared again only if it's still this very token (its first clearing failed):
-            // anything else there by now is a sign-in made meanwhile.
-            crate::keep::clear_token_if(&*vault, &token);
-        });
-    }
-
-    fn sign_out_requests(&self) {
-        if !crate::requests::direct_selected() { return; }
-        self.drop_sign_in();
-        self.save_settings();
-        self.connect_requests();
-        self.push_settings();
-        // Signed out of one that's refused, it's still said why: there's nothing to sign in to.
-        let refused = {
-            let settings = self.settings.borrow();
-            crate::gate::Found { service: settings.lidarr_gate.clone(), client: String::new() }.trusted(&settings.lidarr_address).err()
-        };
-        match refused {
-            Some(why) => self.requests_state("error", &why),
-            None => self.requests_state("sign-in", &nexus_core::gate::signed_out(&self.behind_sign_in())),
-        }
+        self.toast(reason.to_string());
     }
 
     /// Asks whether to request an album that isn't in the library. `song` is the song that
@@ -1999,7 +1652,7 @@ impl Controller {
             nexus_core::requests::Asking::Ask { heading, text } => (heading, text),
         };
         *self.prompt.borrow_mut() =
-            Some(crate::actions::PromptAction::RequestAlbum { connection, album: album.to_string(), title: title.to_string(), song: song.to_string() });
+            Some(crate::actions::PromptAction::RequestAlbum { connection, album: album.to_string(), title: title.to_string() });
         self.open_prompt(&heading, &text, "Request", None, false);
     }
 
@@ -2015,31 +1668,25 @@ impl Controller {
         }
     }
 
-    pub(crate) fn request_album(self: &Rc<Self>, connection: crate::requests::Connection, album: String, title: String, song: String) {
+    pub(crate) fn request_album(self: &Rc<Self>, connection: crate::requests::Connection, album: String, title: String) {
+        use nexus_core::nexus::requests::{Change, MusicBrainzId, OfferName};
         if !connection.still_selected() { return; }
+        let Some(release) = MusicBrainzId::new(&album) else { return; };
         self.toast(nexus_core::requests::asking_for(&title));
         self.requests_pool.spawn(move || {
-            // (Nothing on Windows stops a request, so "stopped" can't come of it.)
-            let result = nexus_core::requests::request(connection.lidarr(), connection.offers(), &album, crate::bulk::way_back()).unwrap_or_else(|_| Err(nexus_core::http::STOPPED.into()));
+            let Some((context, client, _)) = connection.server() else { return };
+            let result = crate::app_nexus_calls::new_id().map_err(Into::into)
+                .and_then(|request| client.change(request, Change::Request { offer: OfferName(release) }));
             post(move |ctl| {
                 if !connection.still_selected() { return; }
                 match result {
-                    Ok(_) if connection.server() => {
+                    Ok(_) => {
                         connection.offers().mark(&album, true);
                         ctl.refresh_outside();
                         ctl.reload_requests();
                         ctl.toast(nexus_core::requests::asked_sentence(&title));
                     }
-                    Ok(artist) => {
-                        // Noted, so it can be followed up when it arrives.
-                        let now = chrono::Utc::now().timestamp();
-                        let noted = ctl.asked.borrow_mut().add(nexus_core::requests::asked_for(&album, &title, &artist, &song, now));
-                        // Marked once the note is kept and shared (see `asked_for`).
-                        crate::lidarr::mark(&album, true);
-                        ctl.refresh_outside();
-                        ctl.toast(if noted { nexus_core::requests::asked_sentence(&title) } else { nexus_core::requests::asked_unnoted(&title, "computer") });
-                    }
-                    Err(reason) => ctl.request_error(reason, connection.server()),
+                    Err(reason) => ctl.request_error(context, reason),
                 }
             });
         });
@@ -2072,7 +1719,7 @@ impl Controller {
         self.add_to_playlist(playlist, vec![found]);
     }
 
-    /// Asks whether to have Lidarr keep track of the artist whose page this is.
+    /// Asks whether to follow the artist whose page this is.
     fn prompt_add_artist(self: &Rc<Self>, artist: String) {
         let (name, albums) = {
             let page = self.page.borrow();
@@ -2097,9 +1744,13 @@ impl Controller {
 
     pub(crate) fn add_artist(self: &Rc<Self>, connection: crate::requests::Connection, artist: String, name: String) {
         if !connection.still_selected() { return; }
+        use nexus_core::nexus::requests::{Change, MusicBrainzId};
+        let Some(artist_id) = MusicBrainzId::new(&artist) else { return };
         self.toast(nexus_core::requests::adding_now(&name));
         self.requests_pool.spawn(move || {
-            let result = connection.lidarr().add_artist(&artist, &name, crate::bulk::way_back());
+            let Some((context, client, _)) = connection.server() else { return };
+            let result = crate::app_nexus_calls::new_id().map_err(Into::into)
+                .and_then(|request| client.change(request, Change::AddArtist { artist: artist_id }));
             post(move |ctl| {
                 if !connection.still_selected() { return; }
                 match result {
@@ -2108,7 +1759,7 @@ impl Controller {
                         crate::discover::forget(&artist);
                         ctl.toast(format!("{}; see Requests in the sidebar.", nexus_core::requests::added(&name)));
                     }
-                    Err(reason) => ctl.request_error(reason, connection.server()),
+                    Err(reason) => ctl.request_error(context, reason),
                 }
             });
         });
@@ -2116,9 +1767,9 @@ impl Controller {
 
     /// What to ask for to get the songs an import couldn't find: the album each is on, once,
     /// with the songs wanted from it and the playlists they go into.
-    fn missing_wants(&self) -> Vec<crate::bulk::Want> {
+    fn missing_wants(&self) -> Vec<nexus_core::bulk::Want> {
         let name = |text: &str| crate::search::fold(text).split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut wants: Vec<crate::bulk::Want> = Vec::new();
+        let mut wants: Vec<nexus_core::bulk::Want> = Vec::new();
         let mut places: HashMap<(String, String), usize> = HashMap::new();
         // The two lists run side by side: a song, and where it goes when it arrives.
         for (song, (_, fill)) in self.import_missing.borrow().iter().zip(self.import_fills.borrow().iter()) {
@@ -2127,7 +1778,7 @@ impl Controller {
             // A song whose album the file doesn't name is found by the song itself.
             let key = (name(artist), if album.is_empty() { format!("\u{1}{}", name(&song.title)) } else { name(album) });
             let at = *places.entry(key).or_insert_with(|| {
-                wants.push(crate::bulk::Want { artist: artist.clone(), album: album.to_string(), ..Default::default() });
+                wants.push(nexus_core::bulk::Want { artist: artist.clone(), album: album.to_string(), ..Default::default() });
                 wants.len() - 1
             });
             if !wants[at].songs.contains(&song.title) {
@@ -2147,29 +1798,15 @@ impl Controller {
         if let Some(message) = crate::requests::batch::busy_message() {
             return self.toast(message);
         }
-        let songs = count(self.import_missing.borrow().len() as u32, "song");
-        let many = count(albums as u32, "album");
-        let (heading, text) = if crate::lidarr::singles() {
-            (
-                format!("Ask for {many} and singles?"),
-                format!(
-                    "The {songs} that weren't found came out on {albums} albums, EPs and singles. Each goes on Lidarr's list whole, as the playlist names it: a song listed by its single is asked for as that single. For that, an artist Lidarr only lists albums of is set to list their singles and EPs too. Nothing but what's asked for is fetched."
-                ),
-            )
-        } else {
-            (
-                format!("Ask for {many}?"),
-                format!(
-                    "The {songs} that weren't found are on {many}. Each goes on Lidarr's list as a whole album. A song that only came out on a single or an EP is left out, because those are switched off in Settings."
-                ),
-            )
-        };
+        let (heading, text) = nexus_core::nexus::requests::app_batch_prompt(
+            self.import_missing.borrow().len(), albums, crate::requests::singles(),
+        );
         *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::RequestMissing(connection));
         self.open_prompt(&heading, &text, "Request them", None, false);
     }
 
     /// Asks for everything the last import didn't find. It's handed over as one batch, which
-    /// is worked through in the background and shown on the Requests page (see `bulk`).
+    /// is worked through in the background and shown on the Requests page.
     pub(crate) fn request_missing(self: &Rc<Self>, connection: crate::requests::Connection) {
         let wants = self.missing_wants();
         if wants.is_empty() { return; }
@@ -2177,105 +1814,10 @@ impl Controller {
             return self.toast(message);
         }
         if !connection.still_selected() { return; }
-        self.toast(format!("Asking Lidarr for {}. How it's going is shown here.", count(wants.len() as u32, "album")));
-        if connection.server() {
-            let folder = self.requests_folder();
-            crate::requests::batch::run(connection, folder, Some((wants, crate::lidarr::singles())));
-        } else {
-            crate::bulk::start(wants);
-            self.run_bulk();
-        }
+        self.toast(nexus_core::nexus::requests::app_batch_starting(wants.len()));
+        crate::requests::batch::run(connection, self.requests_folder(), Some((wants, crate::requests::singles())));
         self.invalidate("requests");
         self.navigate(Route::Requests);
-    }
-
-    /// Carries on with a batch of albums being asked for, if there is one and Lidarr is set up.
-    pub fn run_bulk(self: &Rc<Self>) {
-        if !crate::requests::direct_selected() || crate::requests::batch::running() { return; }
-        let Some(lidarr) = crate::lidarr::current() else { return };
-        if !crate::bulk::unfinished() {
-            return;
-        }
-        self.bulk_unnoted.set((false, false));
-        crate::bulk::run(lidarr, |event| post(move |ctl| ctl.bulk_event(event)));
-    }
-
-    fn bulk_event(self: &Rc<Self>, event: crate::bulk::Event) {
-        if !crate::requests::direct_selected() { return; }
-        use crate::bulk::Event;
-        match event {
-            Event::Changed => self.show_bulk_notice(),
-            Event::Noted(notes) => {
-                for note in &notes {
-                    crate::lidarr::mark(&note.album, true);
-                }
-                if !self.asked.borrow_mut().add_all(notes) {
-                    self.bulk_unnoted.set((true, self.bulk_unnoted.get().1));
-                }
-                self.invalidate("requests");
-            }
-            Event::Forgot(gone) => {
-                let mut asked = self.asked.borrow_mut();
-                for album in gone {
-                    if !asked.forget(&album.album, &album.title, &album.artist, config::Durable::InPassing) {
-                        self.bulk_unnoted.set((true, self.bulk_unnoted.get().1));
-                    }
-                    crate::lidarr::mark(&album.album, false);
-                }
-            }
-            // Notes that couldn't be written down are said once for the batch, in place of its
-            // summary (the Requests page has the counts).
-            Event::Asked if self.bulk_unnoted.get() == (true, false) => {
-                self.bulk_unnoted.set((true, true));
-                self.toast(nexus_core::requests::asked_unnoted_batch("computer"));
-                self.reload_requests();
-            }
-            Event::Asked => {
-                let summary = crate::bulk::summary();
-                if summary.listed > 0 {
-                    let missed = summary.unknown + summary.failed;
-                    let rest = if missed == 0 { String::new() } else { format!(" {missed} couldn't be asked for; see Requests.") };
-                    self.toast(format!("{} on Lidarr's list.{rest}", if summary.listed == 1 { "1 album is".to_string() } else { format!("{} albums are", summary.listed) }));
-                }
-                self.reload_requests();
-            }
-            Event::Ended => {
-                let summary = crate::bulk::summary();
-                if !summary.stopped.is_empty() {
-                    self.toast(format!("Stopped asking Lidarr. {}", summary.stopped));
-                } else if summary.unknown + summary.failed == 0 {
-                    // Nothing left to say about it.
-                    crate::bulk::clear();
-                }
-                // The batch's notes, written in passing while it ran: flushed once, now.
-                if !self.asked.borrow_mut().flush() {
-                    self.bulk_unnoted.set((true, self.bulk_unnoted.get().1));
-                }
-                if self.bulk_unnoted.get() == (true, false) {
-                    self.bulk_unnoted.set((true, true));
-                    self.toast(nexus_core::requests::asked_unnoted_batch("computer"));
-                }
-                self.refresh_outside();
-                self.reload_requests();
-            }
-        }
-    }
-
-    /// Shows how the batch stands, if the Requests page is the one on screen.
-    fn show_bulk_notice(&self) {
-        if self.current_route() != Some(Route::Requests) {
-            return;
-        }
-        let (notice, action, other) = crate::bulk::summary().notice();
-        let notice = pages::requests_notice(&notice);
-        let view = self.ui.global::<ui::View>();
-        view.set_notice(notice.as_str().into());
-        view.set_notice_action(action.into());
-        view.set_notice_other(other.into());
-        let mut page = self.page.borrow_mut();
-        page.notice = notice;
-        page.notice_action = action.to_string();
-        page.notice_other = other.to_string();
     }
 
     /// Draws the Requests page afresh if it's the one on screen.
@@ -2285,74 +1827,6 @@ impl Controller {
             let scroll = self.ui.global::<ui::View>().get_scroll_y();
             self.show(Route::Requests, scroll, true, None);
         }
-    }
-
-    /// A button beside what the Requests page says of a batch: stop it, carry on with it,
-    /// have another go at what it couldn't ask for, or clear away what's left of it.
-    fn bulk_action(self: &Rc<Self>, other: bool) {
-        if !crate::requests::direct_selected() { return; }
-        let action = {
-            let page = self.page.borrow();
-            if other { page.notice_other.clone() } else { page.notice_action.clone() }
-        };
-        if matches!(action.as_str(), "Carry on" | "Try again")
-            && let Some(message) = crate::requests::batch::busy_message()
-        {
-            return self.toast(message);
-        }
-        match action.as_str() {
-            "Stop" => {
-                crate::bulk::stop();
-                return self.toast("Stopping. What's already been asked for stays on Lidarr's list.");
-            }
-            "Carry on" => {
-                if crate::lidarr::current().is_none() {
-                    return self.toast("Requests are switched off. Turn them on in Settings.");
-                }
-                self.run_bulk();
-            }
-            "Try again" => {
-                if crate::lidarr::current().is_none() {
-                    return self.toast("Requests are switched off. Turn them on in Settings.");
-                }
-                if crate::bulk::again() {
-                    self.run_bulk();
-                }
-            }
-            _ => crate::bulk::clear(),
-        }
-        self.reload_requests();
-    }
-
-    /// Albums that were asked for have turned up in the library: says so, and puts the songs
-    /// their playlists were missing into those playlists.
-    fn requests_arrived(self: &Rc<Self>, arrivals: Vec<crate::asked::Arrival>) {
-        let now = chrono::Utc::now().timestamp();
-        let told: Vec<crate::asked::Asked> = {
-            let mut asked = self.asked.borrow_mut();
-            // By the note each was found for, as it's marked (see `asked::is_note`).
-            let fresh = nexus_core::asked::news(&asked.items, &arrivals);
-            asked.mark(&arrivals, now);
-            fresh
-        };
-        // Arrivals that are news; the rest arrived before and are here to have their
-        // playlists seen to again.
-        let news = nexus_core::requests::arrived_news(&told);
-        if !told.is_empty() {
-            self.toast(format!("{news} See Requests."));
-            self.refresh_outside();
-            if self.current_route() == Some(Route::Requests) {
-                self.show(Route::Requests, 0.0, true, None);
-            }
-        }
-        // What to note once each one's songs are in their playlists.
-        let settle: Vec<(i64, String, usize)> =
-            arrivals.iter().filter(|arrival| !arrival.fills.is_empty()).map(|arrival| (arrival.at, arrival.title.clone(), arrival.missing)).collect();
-        self.fill_requested_playlists(arrivals, &news, now, move |ctl| {
-            for (at, title, missing) in &settle {
-                ctl.asked.borrow_mut().filled(*at, title, *missing);
-            }
-        });
     }
 
     fn fill_requested_playlists(
@@ -2433,60 +1907,24 @@ impl Controller {
         );
     }
 
-    /// Takes an album off Lidarr's list (its number there), and forgets the note of it: the
-    /// one with its MusicBrainz id, or its title and artist both (see `asked::forget`). It's
-    /// no longer shown as asked for where it's offered.
-    /// `connection` is the number of the connection the row was drawn under: if it's changed
-    /// since, the row is another Lidarr's, nothing is sent, and the page is drawn afresh.
-    pub fn cancel_request(self: &Rc<Self>, connection: u64, id: i64, album: String, title: String, artist: String, via_server: bool) {
-        if via_server {
-            let Some(active @ crate::requests::Connection::Server { number, .. }) = crate::requests::current() else { return };
-            if number != connection { return; }
-            self.requests_pool.spawn(move || {
-                let crate::requests::Connection::Server { context, client, .. } = &active else { return };
-                let context = *context;
-                let result = crate::requests::cancel(client, id, &album);
-                post(move |ctl| {
-                    if !active.still_selected() { return; }
-                    match result {
-                        Ok(()) => {
-                            active.offers().mark(&album, false);
-                            crate::requests::fill::cancel(ctl.requests_folder(), context, album, title.clone(), artist);
-                            ctl.refresh_outside();
-                            ctl.reload_requests();
-                            ctl.toast(nexus_core::requests::off_the_list(&title));
-                        }
-                        Err(reason) => ctl.request_error(reason, true),
-                    }
-                });
-            });
-            return;
-        }
-        if !crate::requests::direct_selected() { return; }
-        let Some(lidarr) = crate::lidarr::for_connection(connection) else {
-            self.invalidate("requests");
-            if self.current_route() == Some(Route::Requests) {
-                self.show(Route::Requests, 0.0, true, None);
-            }
-            return;
-        };
-        self.api_pool.spawn(move || {
-            let result = lidarr.cancel(id);
+    /// Remove an album that was drawn as removable under the current session.
+    pub fn cancel_request(self: &Rc<Self>, connection: u64, id: i64, album: String, title: String, artist: String) {
+        let Some(active) = crate::requests::current() else { return };
+        if !active.server().is_some_and(|(_, _, number)| number == connection) { return; }
+        self.requests_pool.spawn(move || {
+            let Some((context, client, _)) = active.server() else { return };
+            let result = crate::requests::cancel(client, id, &album);
             post(move |ctl| {
+                if !active.still_selected() { return; }
                 match result {
                     Ok(()) => {
-                        let noted = ctl.asked.borrow_mut().forget(&album, &title, &artist, config::Durable::Flushed);
-                        crate::lidarr::mark(&album, false);
-                        ctl.toast(if noted { nexus_core::requests::off_the_list(&title) } else { nexus_core::requests::off_the_list_unnoted(&title, "computer") });
+                        active.offers().mark(&album, false);
+                        crate::requests::fill::cancel(ctl.requests_folder(), context, album, title.clone(), artist);
+                        ctl.refresh_outside();
+                        ctl.reload_requests();
+                        ctl.toast(nexus_core::requests::off_the_list(&title));
                     }
-                    Err(reason) => ctl.toast(reason),
-                }
-                ctl.invalidate("requests");
-                ctl.invalidate("search:");
-                // Its page and its artist's, kept from before, would still say "Requested".
-                ctl.invalidate("outside-");
-                if ctl.current_route() == Some(Route::Requests) {
-                    ctl.show(Route::Requests, 0.0, true, None);
+                    Err(reason) => ctl.request_error(context, reason),
                 }
             });
         });
@@ -2494,24 +1932,27 @@ impl Controller {
 
     /// Keeps the Requests page current while it's open. Called four times a second.
     pub fn tick_requests(self: &Rc<Self>) {
-        // While something asked for is on its way, look for it in the library every minute
-        // (a quick question to the server; the library is only read again if it has grown).
-        let waited = self.asked_ticks.get() + 1;
-        self.asked_ticks.set(waited);
-        if waited % 240 == 0 && (crate::requests::current().is_some_and(|connection| connection.server())
-            || (crate::requests::direct_selected() && self.asked.borrow().waiting() && crate::lidarr::current().is_some()))
-        {
-            self.load_library();
+        // Refresh availability once a minute anywhere and every 30 seconds in Requests.
+        let on_requests = self.current_route() == Some(Route::Requests);
+        let waited = self.requests_check_ticks.get() + 1;
+        if waited >= 240 {
+            self.requests_check_ticks.set(0);
+            if !on_requests {
+                crate::requests::refresh();
+            }
+            if crate::requests::current().is_some() {
+                self.load_library();
+            }
+        } else {
+            self.requests_check_ticks.set(waited);
         }
-        if self.current_route() != Some(Route::Requests) {
+        if !on_requests {
             return self.requests_ticks.set(0);
         }
         let ticks = self.requests_ticks.get() + 1;
-        // Every half minute.
         if ticks >= 120 {
             self.requests_ticks.set(0);
-            let scroll = self.ui.global::<ui::View>().get_scroll_y();
-            self.show(Route::Requests, scroll, true, None);
+            crate::requests::refresh();
         } else {
             self.requests_ticks.set(ticks);
         }
@@ -2628,9 +2069,7 @@ impl Controller {
                 })
             })
             .collect();
-        let askable = crate::requests::current().is_some() && !self.missing_wants().is_empty();
         let page = PageData {
-            action: if askable { "Request the missing albums".into() } else { String::new() },
             title: "Imported from Spotify".into(),
             lead: vec![pages::ShelfData {
                 title: format!("{} of {} found in your library", found, count(total as u32, "song")),
@@ -2670,11 +2109,8 @@ impl Controller {
         }
         // Offline, the copy on disk still serves; there's just no asking for a newer one.
         let online = !self.is_offline();
-        let direct_requests = crate::requests::direct_selected();
-        let nexus_requests = crate::requests::current().and_then(|connection| match connection {
-            crate::requests::Connection::Server { context, .. } => Some(context),
-            _ => None,
-        });
+        let nexus_requests = crate::requests::current()
+            .and_then(|connection| connection.server().map(|(context, _, _)| context));
         let requests_folder = self.requests_folder();
         self.api_pool.spawn(move || {
             let _ = std::fs::create_dir_all(&dir);
@@ -2703,8 +2139,6 @@ impl Controller {
             let arrived = crate::search::current().map(|index| {
                 if let Some(context) = nexus_requests {
                     crate::requests::fill::arrivals(&requests_folder, context, &index, now)
-                } else if direct_requests {
-                    crate::asked::arrivals(&index, &crate::asked::shared(), now)
                 } else {
                     Vec::new()
                 }
@@ -2721,8 +2155,6 @@ impl Controller {
                             crate::requests::fill::settled(requests_folder, context, done, now);
                         });
                     }
-                } else if crate::requests::direct_selected() {
-                    ctl.requests_arrived(arrived);
                 }
             });
         });
@@ -3144,6 +2576,9 @@ impl Controller {
     }
 
     pub(crate) fn show(self: &Rc<Self>, route: Route, scroll: f32, force: bool, hint: Option<PageData>) {
+        if route == Route::Requests && crate::requests::current().is_none() {
+            return self.leave_requests();
+        }
         let generation = {
             let mut nav = self.nav.borrow_mut();
             nav.generation += 1;
@@ -3189,13 +2624,7 @@ impl Controller {
                 view.set_loading(false);
                 view.set_error("".into());
                 self.refresh_cache_size();
-                if self.ui.global::<ui::Settings>().get_tab() == 4 {
-                    crate::requests::refresh();
-                }
-                // Show how the connection to Lidarr stands now, unless a sign-in is under way.
-                if self.ui.global::<ui::Settings>().get_requests_state() != "waiting" {
-                    self.check_requests(false);
-                }
+                crate::requests::refresh();
                 return;
             }
             Route::Lyrics | Route::NowPlaying => {
@@ -3209,11 +2638,16 @@ impl Controller {
                 return;
             }
             Route::Import => {
-                let page = self.import_report.borrow().clone().unwrap_or_else(|| PageData {
+                let mut page = self.import_report.borrow().clone().unwrap_or_else(|| PageData {
                     title: "Import from Spotify".into(),
                     empty: "Nothing has been imported yet. Use the + beside Playlists in the sidebar.".into(),
                     ..Default::default()
                 });
+                page.action = if crate::requests::current().is_some() && !self.missing_wants().is_empty() {
+                    nexus_core::nexus::requests::APP_IMPORT_ACTION.into()
+                } else {
+                    String::new()
+                };
                 self.apply_page(page, scroll);
                 return;
             }
@@ -4251,22 +3685,9 @@ impl Controller {
         page.set_sync_note(self.sync_note.borrow().as_str().into());
         page.set_cache_limit(config::CACHE_LIMITS.iter().position(|limit| limit.1 == settings.cache_limit_mb).unwrap_or(0) as i32);
         page.set_cache_ahead(config::CACHE_AHEAD.iter().position(|songs| *songs == settings.cache_ahead).unwrap_or(0) as i32);
-        page.set_requests(settings.requests);
         page.set_request_singles(settings.request_singles);
-        if crate::requests::direct_selected() {
-            page.set_lidarr_address(settings.lidarr_address.as_str().into());
-            page.set_lidarr_key_hint(crate::keep::key(&*self.vault(), &settings.lidarr_address, self.key_old_for.borrow().as_deref()).map(|key| crate::lidarr::mask(&key)).unwrap_or_default().into());
-            let gate = crate::gate::Found { service: settings.lidarr_gate.clone(), client: String::new() };
-            page.set_lidarr_gate(gate.host().into());
-            page.set_lidarr_signed_in(settings.lidarr_signed_in.as_str().into());
-            // "Signed in" only at a service that's believed (see `Found::trusted`); a token kept for
-            // one that's refused is offered only to be signed out of, which sends it nowhere.
-            let trusted = gate.trusted(&settings.lidarr_address).is_ok();
-            let vault = self.vault();
-            let usable = !settings.lidarr_gate.is_empty() && trusted && crate::keep::token(&*vault, &settings.lidarr_gate, self.token_old_for.borrow().as_deref()).is_some();
-            page.set_lidarr_has_token(usable);
-            page.set_lidarr_token_unused(!settings.lidarr_gate.is_empty() && !usable && crate::keep::any_kept(&*vault));
-        }
+        page.set_request_singles_title(nexus_core::nexus::requests::APP_SINGLES_TITLE.into());
+        page.set_request_singles_detail(nexus_core::nexus::requests::APP_SINGLES_DETAIL.into());
         drop(settings);
     }
 
@@ -4462,16 +3883,7 @@ impl Controller {
                 match ctl.current_route() {
                     // Downloads that failed.
                     Some(Route::Downloads) => ctl.retry_downloads(),
-                    // A batch of albums being asked for.
-                    Some(Route::Requests) => ctl.bulk_action(false),
                     _ => {}
-                }
-            });
-        });
-        view.on_notice_other_acted(|| {
-            with(|ctl| {
-                if ctl.current_route() == Some(Route::Requests) {
-                    ctl.bulk_action(true);
                 }
             });
         });
@@ -4688,39 +4100,23 @@ impl Controller {
                 ctl.sync_tray();
             });
         });
-        settings.on_set_requests(|on| {
-            with(|ctl| {
-                ctl.change_setting(true, |s| s.requests = on);
-                ctl.connect_requests();
-                if on {
-                    ctl.check_requests(false);
-                }
-            });
-        });
         settings.on_set_request_singles(|on| {
             with(|ctl| {
                 ctl.change_setting(true, |s| s.request_singles = on);
-                crate::lidarr::set_singles(on);
+                crate::requests::set_singles(on);
                 ctl.invalidate("search:");
                 ctl.invalidate("outside-");
             });
         });
-        settings.on_save_requests(|address, key| {
-            with(|ctl| ctl.save_requests(&address, &key));
-        });
-        settings.on_check_requests(|| {
-            with(|ctl| ctl.check_requests(false));
-        });
         settings.on_check_requests_source(crate::requests::refresh);
-        settings.on_sign_in_requests(|| {
-            with(|ctl| ctl.sign_in_requests());
+        self.ui.global::<ui::App>().on_requests_upgrade_seen(|| {
+            with(|ctl| {
+                if crate::requests::upgrade::acknowledge(&ctl.paths).is_ok() {
+                    ctl.ui.global::<ui::App>().set_requests_upgrade("".into());
+                }
+            });
         });
-        settings.on_cancel_sign_in(|| {
-            with(|ctl| ctl.cancel_sign_in());
-        });
-        settings.on_sign_out_requests(|| {
-            with(|ctl| ctl.sign_out_requests());
-        });
+        self.ui.global::<ui::App>().set_requests_upgrade_title(nexus_core::nexus::requests::APP_DROPPED_BATCH_TITLE.into());
         view.on_action_clicked(|| {
             with(|ctl| match ctl.current_route() {
                 Some(Route::Import) => ctl.prompt_request_missing(),

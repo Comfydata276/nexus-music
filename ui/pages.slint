@@ -2249,7 +2249,7 @@ export component SettingsPage inherits Rectangle {
         y: root.short ? 10px : 66px;
         width: root.column;
         spacing: 6px;
-        names: ["Appearance", "Playback", "Sound", "Storage", "Requests", "Account", "About"];
+        names: ["Appearance", "Playback", "Sound", "Storage", "Account", "About"];
         selected: Settings.tab;
         chosen(index) => {
             Settings.tab = index;
@@ -2656,193 +2656,26 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
 
-                    // ---- Requests ----
+                    // ---- Account ----
                     if Settings.tab == 4: VerticalLayout {
-                        if !Settings.direct-requests: SettingRow {
-                            title: "Requests on your Nexus server";
-                            detail: Settings.nexus-requests-detail;
+                        NexusAccount { }
+
+                        if Settings.requests-account-note != "": Text {
+                            text: Settings.requests-account-note;
+                            color: Theme.muted;
+                            wrap: word-wrap;
+                            font-size: 14px;
                         }
 
-                        if Settings.direct-requests: SettingRow {
-                            title: "Ask for music that isn't in your library";
-                            detail: "For people who run Lidarr beside their music server. Search gains a “Not in your library” section; asking for something there puts it on Lidarr's list, and the Requests page shows what's on its way. Songs and track lists are looked up at MusicBrainz, which is sent what you search for. How much each is played comes from ListenBrainz, which is told which artists and songs came up.";
-                            Toggle {
-                                on: Settings.requests;
-                                label: "Ask for music that isn't in your library";
-                                toggled(on) => { Settings.set-requests(on); }
-                            }
-                        }
-
-                        if Settings.requests || !Settings.direct-requests: SettingRow {
-                            nested: Settings.direct-requests;
-                            title: "Singles and EPs too";
-                            detail: "A song that never came out on an album is offered on its single or EP, and artists' pages list those as well. Asking for one has Lidarr list that artist's singles and EPs alongside their albums; only what you ask for is fetched.";
+                        if App.requests: SettingRow {
+                            title: Settings.request-singles-title;
+                            detail: Settings.request-singles-detail;
                             Toggle {
                                 on: Settings.request-singles;
-                                label: "Singles and EPs too";
+                                label: Settings.request-singles-title;
                                 toggled(on) => { Settings.set-request-singles(on); }
                             }
                         }
-
-                        if Settings.direct-requests && Settings.requests: SettingNest {
-                            lidarr-box := VerticalLayout {
-                                // Something typed that hasn't been saved.
-                                property <bool> edited: lidarr-address.text != Settings.lidarr-address || lidarr-key.text != "";
-                                property <bool> can-connect: lidarr-address.text != "" && (lidarr-key.text != "" || Settings.lidarr-key-hint != "");
-                                function connect() {
-                                    if self.can-connect {
-                                        Settings.save-requests(lidarr-address.text, lidarr-key.text);
-                                        lidarr-key.text = "";
-                                        lidarr-address.text = Settings.lidarr-address;
-                                    }
-                                }
-                                spacing: 12px;
-
-                                HorizontalLayout {
-                                    spacing: 12px;
-
-                                    VerticalLayout {
-                                        spacing: 6px;
-                                        horizontal-stretch: 3;
-
-                                        Text {
-                                            text: "Lidarr's address";
-                                            color: Theme.text;
-                                            font-size: 13px;
-                                            font-weight: 600;
-                                        }
-
-                                        lidarr-address := Field {
-                                            text: Settings.lidarr-address;
-                                            placeholder: "https://lidarr.example.org";
-                                            label: "Lidarr's address";
-                                            accepted => { lidarr-box.connect(); }
-                                        }
-                                    }
-
-                                    VerticalLayout {
-                                        spacing: 6px;
-                                        horizontal-stretch: 2;
-
-                                        Text {
-                                            text: "API key";
-                                            color: Theme.text;
-                                            font-size: 13px;
-                                            font-weight: 600;
-                                        }
-
-                                        lidarr-key := Field {
-                                            input-type: InputType.password;
-                                            show-secret-label: App.show-key-words;
-                                            hide-secret-label: App.hide-key-words;
-                                            placeholder: Settings.lidarr-key-hint != "" ? Settings.lidarr-key-hint : "In Lidarr: Settings, General";
-                                            placeholder-ink: Settings.lidarr-key-hint != "" ? Theme.muted : Theme.faint;
-                                            label: "Lidarr API key";
-                                            accepted => { lidarr-box.connect(); }
-                                        }
-                                    }
-                                }
-
-                                // Where things stand, and the one thing to do next.
-                                Rectangle {
-                                    background: Theme.raised;
-                                    border-radius: 10px;
-                                    border-width: 1px;
-                                    border-color: Theme.line;
-
-                                    HorizontalLayout {
-                                        padding: 14px;
-                                        padding-left: 16px;
-                                        spacing: 12px;
-
-                                        VerticalLayout {
-                                            alignment: center;
-
-                                            Rectangle {
-                                                width: 10px;
-                                                height: 10px;
-                                                border-radius: 5px;
-                                                background: Settings.requests-state == "connected" ? #4cc38a
-                                                    : Settings.requests-state == "error" ? Theme.danger
-                                                    : Settings.requests-state == "none" ? Theme.faint
-                                                    : Theme.warm;
-                                                animate background { duration: 150ms; }
-                                            }
-                                        }
-
-                                        VerticalLayout {
-                                            alignment: center;
-                                            spacing: 4px;
-                                            horizontal-stretch: 1;
-
-                                            Text {
-                                                text: Settings.requests-status;
-                                                color: Theme.text;
-                                                font-size: 14px;
-                                                font-weight: 500;
-                                                wrap: word-wrap;
-                                            }
-
-                                            if Settings.lidarr-has-token: Text {
-                                                text: (Settings.lidarr-signed-in != "" ? "Signed in as " + Settings.lidarr-signed-in : "Signed in") + " at " + Settings.lidarr-gate + ". This PC keeps a token from that sign-in, not your password.";
-                                                color: Theme.muted;
-                                                font-size: 13px;
-                                                wrap: word-wrap;
-                                            }
-
-                                            if !Settings.lidarr-has-token && (Settings.requests-state == "sign-in" || Settings.requests-state == "waiting"): Text {
-                                                text: "You sign in on its own page, in your browser. Your password isn't typed into this app or kept by it.";
-                                                color: Theme.muted;
-                                                font-size: 13px;
-                                                wrap: word-wrap;
-                                            }
-
-                                            if (Settings.lidarr-has-token || Settings.lidarr-token-unused) && Settings.requests-state != "waiting": HorizontalLayout {
-                                                alignment: start;
-
-                                                LinkText {
-                                                    text: "Sign out";
-                                                    ink: Theme.accent-bright;
-                                                    clicked => { Settings.sign-out-requests(); }
-                                                }
-                                            }
-                                        }
-
-                                        VerticalLayout {
-                                            alignment: center;
-
-                                            if Settings.requests-state == "waiting": TextButton {
-                                                text: "Cancel";
-                                                clicked => { Settings.cancel-sign-in(); }
-                                            }
-
-                                            if Settings.requests-state != "waiting" && (lidarr-box.edited || Settings.requests-state == "none"): TextButton {
-                                                text: "Connect";
-                                                primary: true;
-                                                enabled: lidarr-box.can-connect;
-                                                clicked => { lidarr-box.connect(); }
-                                            }
-
-                                            if !lidarr-box.edited && Settings.requests-state == "sign-in": TextButton {
-                                                text: "Sign in with browser";
-                                                primary: true;
-                                                clicked => { Settings.sign-in-requests(); }
-                                            }
-
-                                            if !lidarr-box.edited && Settings.requests-state == "error": TextButton {
-                                                text: "Try again";
-                                                clicked => { Settings.check-requests(); }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // ---- Account ----
-                    if Settings.tab == 5: VerticalLayout {
-                        NexusAccount { }
 
                         if Settings.nexus-server != "" && Settings.nexus-for == (App.signed-in ? App.server + "\n" + App.username : ""): SettingRow {
                             nested: true;
@@ -2903,7 +2736,7 @@ export component SettingsPage inherits Rectangle {
                     }
 
                     // ---- About ----
-                    if Settings.tab == 6 && !root.show-report: VerticalLayout {
+                    if Settings.tab == 5 && !root.show-report: VerticalLayout {
                         SettingRow {
                             title: "Nexus Music " + App.app-version;
                             detail: Settings.update-status;
