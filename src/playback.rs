@@ -362,7 +362,7 @@ impl Controller {
             Some(from) => (from.key, vec![None; songs.len()], Vec::new()),
             None => (String::new(), vec![None; songs.len()], Vec::new()),
         };
-        let selected = if any_start && self.link_steering() && self.ui.global::<ui::Player>().get_shuffle() && !songs.is_empty() {
+        let selected = if any_start && self.link_controls_remote() && self.ui.global::<ui::Player>().get_shuffle() && !songs.is_empty() {
             fastrand::usize(..songs.len())
         } else {
             start
@@ -2581,7 +2581,7 @@ impl Controller {
         player.on_seek_by(|seconds| {
             with(|ctl| {
                 let (position, duration) = {
-                    if ctl.link_steering() {
+                    if ctl.link_controls_remote() {
                         let player = ctl.ui.global::<ui::Player>();
                         (f64::from(player.get_position()), f64::from(player.get_duration()))
                     } else {

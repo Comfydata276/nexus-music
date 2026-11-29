@@ -63,7 +63,7 @@ impl Controller {
     }
 
     fn media_seek_position(&self) -> f64 {
-        if self.link_steering() {
+        if self.link_controls_remote() {
             return f64::from(self.ui.global::<crate::ui::Player>().get_position());
         }
         self.playback.borrow().position

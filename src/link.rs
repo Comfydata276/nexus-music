@@ -284,6 +284,33 @@ impl Controller {
         self.link.steering.get()
     }
 
+    pub(crate) fn link_controls_remote(&self) -> bool {
+        self.link.device.as_ref()
+            .and_then(|device| device.borrow().selected_peer())
+            .is_some_and(|peer| authorized(peer, crate::nexus::link_now_ms()))
+    }
+
+    fn link_route_press(self: &Rc<Self>) -> bool {
+        // A local choice after a drop ends the remembered selection. If C12
+        // is ahead of the window, leave retirement of pending asks to ingress.
+        if self.ways.whose().is_some() {
+            return false;
+        }
+        if self.link_controls_remote() {
+            return true;
+        }
+        if let Some(device) = &self.link.device {
+            let mut device = device.borrow_mut();
+            if device.selected_peer().is_none() {
+                device.let_go();
+            }
+        }
+        if self.link_steering() {
+            self.show_link();
+        }
+        false
+    }
+
     pub(crate) fn link_song(&self, row: i32) -> Option<Song> {
         let view = self.link.shown.borrow();
         let queue = &view.as_ref()?.player.full;
@@ -293,7 +320,7 @@ impl Controller {
 
     pub(crate) fn link_press(self: &Rc<Self>, press: Press) -> bool {
         // Programmatic local actions run with an explicit outer Ways origin.
-        if !self.link_steering() || self.ways.whose().is_some() {
+        if !self.link_route_press() {
             return false;
         }
         let view = self.link.shown.borrow().clone();
@@ -314,7 +341,7 @@ impl Controller {
 
     pub(crate) fn link_remove_from_menu(self: &Rc<Self>, offset: usize) -> bool {
         let Some(view) = self.link.queue_menu.borrow_mut().take() else { return false };
-        if self.link_steering() {
+        if self.link_controls_remote() {
             self.link_press_view(Some(&view), Press::Remove(offset));
         } else {
             self.toast(words::STEERING_VIEW_CHANGED);
@@ -328,9 +355,12 @@ impl Controller {
             return LinkChoice::Local(None);
         }
         let mut device = device.borrow_mut();
-        if device.steering().is_some() {
-            LinkChoice::Remote(device.selected_peer())
+        if let Some(peer) = device.selected_peer().filter(|peer| authorized(*peer, crate::nexus::link_now_ms())) {
+            LinkChoice::Remote(peer)
         } else {
+            if device.selected_peer().is_none() {
+                device.let_go();
+            }
             LinkChoice::Local(Some(device.local_wait(crate::nexus::link_now_ms(), 60_000)))
         }
     }
@@ -342,10 +372,9 @@ impl Controller {
             LinkChoice::Local(None) => true,
             LinkChoice::Local(Some(waiting)) => {
                 device.local_done(waiting);
-                device.steering().is_none()
+                device.selected_peer().is_none_or(|peer| !authorized(peer, crate::nexus::link_now_ms()))
             }
-            LinkChoice::Remote(Some(peer)) => device.selected_peer() == Some(peer) && authorized(peer, crate::nexus::link_now_ms()),
-            LinkChoice::Remote(None) => false,
+            LinkChoice::Remote(peer) => device.selected_peer() == Some(peer) && authorized(peer, crate::nexus::link_now_ms()),
         };
         drop(device);
         if !still {
@@ -370,7 +399,7 @@ impl Controller {
     }
 
     pub(crate) fn link_mute(self: &Rc<Self>) -> bool {
-        if !self.link_steering() {
+        if !self.link_route_press() {
             return false;
         }
         let volume = self.link.shown.borrow().as_ref().map_or(0.0, |view| view.player.full.volume);
@@ -384,7 +413,7 @@ impl Controller {
     }
 
     pub(crate) fn link_add(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
-        if !self.link_steering() || self.ways.whose().is_some() {
+        if !self.link_route_press() {
             return false;
         }
         let ids: Vec<_> = songs.iter().filter(|song| song.radio_url.is_empty()).map(|song| song.id.clone()).collect();
@@ -396,7 +425,7 @@ impl Controller {
     }
 
     pub(crate) fn link_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str) -> bool {
-        if !self.link_steering() || self.ways.whose().is_some() {
+        if !self.link_route_press() {
             return false;
         }
         let ids: Vec<_> = songs.iter().map(|song| {
@@ -515,7 +544,10 @@ impl Controller {
                 name.to_owned()
             }
         };
-        let device_name = selection.as_ref().map(|selection| {
+        // The core can retain the last view through its grace period.
+        // On the PC the player and queue immediately show the local controls.
+        let steering = selected.is_some_and(|peer| authorized(peer, now_ms));
+        let device_name = selection.as_ref().filter(|_| steering).map(|selection| {
             selected.or_else(|| view.as_ref().map(|view| view.peer))
                 .map_or_else(|| selection.clone(), |peer| name(peer.device.get(), selection))
         });
@@ -527,7 +559,7 @@ impl Controller {
             list.push(ui::LinkedDevice {
                 place: key.into(), name: name(row.peer.device.get(), &row.name).into(),
                 about: row.about.as_str().into(), ready: row.ready, playing: row.playing,
-                update: row.update.as_str().into(), selected: selected == Some(row.peer),
+                update: row.update.as_str().into(), selected: steering && selected == Some(row.peer),
             });
         }
         list.extend(roster.iter().filter(|row| !row.this_one && !rows.iter().any(|live| live.peer.device.get() == row.id))
@@ -540,7 +572,6 @@ impl Controller {
         if !global.get_devices().iter().eq(list.iter().cloned()) {
             global.set_devices(ModelRc::new(VecModel::from(list)));
         }
-        let steering = selection.is_some();
         let before = self.link.steering.replace(steering);
         global.set_steering(device_name.unwrap_or_default().into());
         let stale = steering && view.as_ref().is_none_or(|view| view.stale);
@@ -637,7 +668,7 @@ impl Controller {
 #[derive(Clone, Copy)]
 pub(crate) enum LinkChoice {
     Local(Option<Waiting>),
-    Remote(Option<LivePeer>),
+    Remote(LivePeer),
 }
 
 fn song_of(entry: &Entry) -> Song {
