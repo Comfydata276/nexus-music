@@ -657,6 +657,18 @@ impl Client {
             return;
         };
         let Some(conn) = self.line.connection.as_mut() else { return };
+        // The server may retire the authenticated session between the upgrade and Ready.
+        if let ServerFrame::End(ending) = frame
+            && matches!(conn.state, ConnState::Opening { upgraded: true, .. } | ConnState::Ready { .. })
+        {
+            self.line.cancel();
+            let why = match ending {
+                line::End::SessionEnded => Why::SessionEnded,
+                line::End::DataPutBack => Why::DataPutBack,
+            };
+            self.apply_line_outcome(Outcome::Refused(why, None), given, &mut update.things);
+            return;
+        }
         let id = conn.id;
         let at = self.line.at_ms;
         if let ConnState::Opening { upgraded, .. } = conn.state {
@@ -713,15 +725,7 @@ impl Client {
                 }
             }
             ServerFrame::Reply(reply) => update.effects.push(LineEffect::Delivery { line: id, reply }),
-            ServerFrame::End(ending) => {
-                self.line.cancel();
-                let why = match ending {
-                    line::End::SessionEnded => Why::SessionEnded,
-                    line::End::DataPutBack => Why::DataPutBack,
-                };
-                self.apply_line_outcome(Outcome::Refused(why, None), given, &mut update.things);
-            }
-            ServerFrame::Heartbeat {} => {}
+            ServerFrame::End(_) | ServerFrame::Heartbeat {} => {}
         }
     }
 

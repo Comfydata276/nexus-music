@@ -149,7 +149,7 @@ mod live_line;
 pub use live_line::{LineCursors, LineEffect, LineEvent, LineId, LineOpening, LinePage, LinePermit, LineSend, LineStatus, LineUpdate};
 mod machine;
 mod sending;
-mod words;
+pub mod words;
 
 #[cfg(test)]
 mod tests;
@@ -845,6 +845,7 @@ pub enum SignInState {
     NeedsPermission,
     AccountOff,
     Busy,
+    TooManyTries,
     AppTooOld,
     ServerTooOld,
     Offline,
@@ -858,6 +859,12 @@ pub enum SignInState {
     ForcedOut,
     /// The backend's data was put back from a copy (12.4).
     StartAgain,
+}
+
+impl SignInState {
+    pub fn is_error(self) -> bool {
+        !matches!(self, Self::Idle | Self::Working | Self::SignedOut | Self::ForcedOut | Self::StartAgain)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -894,6 +901,7 @@ pub struct DeviceRow {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PasswordShown {
+    pub attempt: u64,
     pub state: PasswordState,
     pub words: String,
 }
@@ -908,6 +916,7 @@ pub enum PasswordState {
     NotAllowed,
     Differ,
     Busy,
+    TooManyTries,
     CantReach,
 }
 
@@ -1156,6 +1165,7 @@ enum Why {
     Incompatible { low: u32, high: u32 },
     /// "Busy, come back", in this many seconds if it said.
     Busy { seconds: Option<u64> },
+    TooManyTries { seconds: u64 },
     Malformed,
     /// "Not dealt with": nothing was done, and it may be asked again.
     NotDealtWith,
@@ -1174,6 +1184,7 @@ impl Why {
             Refusal::NotAllowed(NotAllowed::PasswordNotAllowed) => Why::PasswordNotAllowed,
             Refusal::NotAllowed(NotAllowed::Incompatible { speaks }) => Why::Incompatible { low: speaks.low(), high: speaks.high() },
             Refusal::Busy { retry_after_seconds } => Why::Busy { seconds: retry_after_seconds.map(account::Wait::seconds) },
+            Refusal::TooManyTries(wait) => Why::TooManyTries { seconds: wait.seconds() },
             Refusal::NotDealtWith => Why::NotDealtWith,
         }
     }
@@ -1510,6 +1521,10 @@ impl Client {
         out
     }
 
+    pub fn is_signing_in(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| live.form.state == SignInState::Working)
+    }
+
     /// The most the answer to this ask may be, while it is waited for: what the binding
     /// checks an answer against before handing it in.
     pub fn max_body_for(&self, ask: u64) -> Option<usize> {
@@ -1543,6 +1558,6 @@ impl Devices {
 
 impl PasswordShown {
     fn idle() -> PasswordShown {
-        PasswordShown { state: PasswordState::Idle, words: String::new() }
+        PasswordShown { attempt: 0, state: PasswordState::Idle, words: String::new() }
     }
 }

@@ -442,7 +442,7 @@ fn a_guess_inside_the_wait_is_told_to_come_back_and_a_changed_password_ends_the_
     assert_eq!(status, 403);
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(with_password(EMAIL, PASSWORD), 2, "Robin's phone", DeviceKind::Phone));
     assert_eq!(status, 429);
-    assert!(matches!(refusal(account::read_reply::<SignedIn>(status, &body).unwrap()), Refusal::Busy { retry_after_seconds: Some(_) }));
+    assert!(matches!(refusal(account::read_reply::<SignedIn>(status, &body).unwrap()), Refusal::TooManyTries(_)));
     // The device the account knows is not slowed by it.
     let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(with_password(EMAIL, PASSWORD), 1, "Robin's PC", DeviceKind::Pc));
     let pc_again = signed_in(status, &body);

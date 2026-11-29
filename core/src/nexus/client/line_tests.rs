@@ -745,3 +745,21 @@ fn recent_reads_and_accepts_replacements_at_lower_watermarks() {
     assert!(fetches(&fetched(&mut client, scope, 7, fetch, 6)).is_empty());
     assert!(fetches(&text(&mut client, open.line, 8, lower)).is_empty());
 }
+
+#[test]
+fn authenticated_session_end_before_ready_signs_out_only_the_current_line() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let permit = opening(&configure(&mut client, scope, true, 9_000));
+
+    let premature = text(&mut client, permit.line, 1_000, END);
+    assert!(premature.things.is_empty());
+    assert!(client.app_session().is_some());
+
+    upgrade(&mut client, permit, 1_001);
+    let ended = text(&mut client, permit.line, 1_002, END);
+    assert!(ended.things.iter().any(|step| matches!(step, Do::Forget(Forget::Saved))));
+    assert!(ended.things.iter().any(|step| matches!(step, Do::Show(shown) if shown.sign_in.state == SignInState::ForcedOut)));
+    assert!(client.app_session().is_none());
+    assert!(text(&mut client, permit.line, 1_003, END).things.is_empty());
+}

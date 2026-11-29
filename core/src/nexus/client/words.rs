@@ -4,6 +4,68 @@
 
 use super::{DeviceKind, PasswordState, SignInState};
 
+/// The live feedback and submit decision shared by both password-choosing forms.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PasswordConfirmation {
+    Empty,
+    Mismatch,
+    Match,
+}
+
+impl PasswordConfirmation {
+    pub fn compare(password: &str, confirmation: &str) -> Self {
+        if confirmation.is_empty() {
+            Self::Empty
+        } else if confirmation == password {
+            Self::Match
+        } else {
+            Self::Mismatch
+        }
+    }
+
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Empty => "",
+            Self::Mismatch => "Passwords don’t match.",
+            Self::Match => "Passwords match.",
+        }
+    }
+
+    pub fn can_submit(self) -> bool {
+        self == Self::Match
+    }
+}
+
+/// Label the action that the eye button will take.
+pub fn password_visibility(visible: bool) -> &'static str {
+    if visible { "Hide password" } else { "Show password" }
+}
+
+pub fn api_key_visibility(visible: bool) -> &'static str {
+    if visible { "Hide API key" } else { "Show API key" }
+}
+
+/// Button text for sign-in, including a manual retry countdown.
+pub fn sign_in_button(working: bool, wait_s: u64) -> String {
+    if working {
+        "Signing in…".to_owned()
+    } else if wait_s > 0 {
+        format!("Try again in {wait_s} s")
+    } else {
+        "Sign in".to_owned()
+    }
+}
+
+pub const SIGN_IN_SLOW_MS: u64 = 5_000;
+pub const SIGN_IN_SLOW: &str = "Still trying to sign in…";
+
+fn too_many_tries(seconds: u64) -> String {
+    match seconds {
+        1 => "Too many password attempts. Try again in 1 second.".to_owned(),
+        n => format!("Too many password attempts. Try again in {n} seconds."),
+    }
+}
+
 /// "this PC" or "this phone".
 fn this(kind: DeviceKind) -> &'static str {
     match kind {
@@ -25,8 +87,7 @@ fn busy(seconds: u64) -> String {
 pub(super) fn sign_in(state: SignInState, kind: DeviceKind, wait_s: u64) -> String {
     match state {
         SignInState::Idle => String::new(),
-        // 8.3: a password may wait its turn, up to a minute after a wrong one.
-        SignInState::Working => "Signing in. When your Nexus server is busy this can take up to a minute.".to_owned(),
+        SignInState::Working => String::new(),
         SignInState::WrongLogin => "Wrong email or password.".to_owned(),
         SignInState::NeedsHttps => "Your Nexus server's address must start with https://.".to_owned(),
         SignInState::BadAddress => "That doesn't look like a server's address. Check it and try again.".to_owned(),
@@ -40,6 +101,7 @@ pub(super) fn sign_in(state: SignInState, kind: DeviceKind, wait_s: u64) -> Stri
         }
         SignInState::AccountOff => "This account is switched off. Ask whoever runs your Nexus server.".to_owned(),
         SignInState::Busy => busy(wait_s),
+        SignInState::TooManyTries => too_many_tries(wait_s),
         SignInState::AppTooOld => "This copy of Nexus Music is too old for your Nexus server. Update it. Your music plays as usual.".to_owned(),
         SignInState::ServerTooOld => "Your Nexus server is too old for this copy of Nexus Music. Ask whoever runs it to update it.".to_owned(),
         SignInState::Offline => "Offline mode is on. Turn it off to sign in.".to_owned(),
@@ -78,6 +140,7 @@ pub(super) fn password(state: PasswordState, wait_s: u64, offline: bool) -> Stri
         PasswordState::NotAllowed => password_rule(),
         PasswordState::Differ => "The two new passwords are not the same.".to_owned(),
         PasswordState::Busy => busy(wait_s),
+        PasswordState::TooManyTries => too_many_tries(wait_s),
         PasswordState::CantReach if offline => "Offline mode is on. Turn it off to change your password.".to_owned(),
         PasswordState::CantReach => "Your Nexus server can't be reached. Try again when it can.".to_owned(),
     }

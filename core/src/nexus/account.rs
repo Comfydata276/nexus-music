@@ -895,7 +895,19 @@ pub enum Refusal {
     NotSignedIn(NotSignedIn),
     NotAllowed(NotAllowed),
     Busy { retry_after_seconds: Option<Wait> },
+    #[serde(rename = "busy", serialize_with = "write_password_backoff")]
+    TooManyTries(Wait),
     NotDealtWith,
+}
+
+// An additive member of the original busy object. Old readers still get the wait.
+fn write_password_backoff<S: Serializer>(wait: &Wait, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Backoff<'a> {
+        retry_after_seconds: &'a Wait,
+        too_many_tries: bool,
+    }
+    Backoff { retry_after_seconds: wait, too_many_tries: true }.serialize(serializer)
 }
 
 impl Refusal {
@@ -905,7 +917,7 @@ impl Refusal {
             Self::Malformed => 400,
             Self::NotSignedIn(_) => 401,
             Self::NotAllowed(_) => 403,
-            Self::Busy { .. } => 429,
+            Self::Busy { .. } | Self::TooManyTries(_) => 429,
             Self::NotDealtWith => 503,
         }
     }
@@ -1210,7 +1222,15 @@ impl wire::Value for Refusal {
         match Fields::read(raw)?.select(&["not_signed_in", "not_allowed", "busy"])? {
             ("not_signed_in", raw) => Ok(Self::NotSignedIn(NotSignedIn::read(raw)?)),
             ("not_allowed", raw) => Ok(Self::NotAllowed(NotAllowed::read(raw)?)),
-            ("busy", raw) => Ok(Self::Busy { retry_after_seconds: Fields::read(raw)?.get("retry_after_seconds")? }),
+            ("busy", raw) => {
+                let fields = Fields::read(raw)?;
+                let retry_after_seconds = fields.get("retry_after_seconds")?;
+                match (fields.0.get("too_many_tries").map(|value| bool::read(value)).transpose()?, retry_after_seconds) {
+                    (Some(true), Some(wait)) => Ok(Self::TooManyTries(wait)),
+                    (Some(true), None) => Err(BadMessage::Form),
+                    _ => Ok(Self::Busy { retry_after_seconds }),
+                }
+            }
             _ => Err(BadMessage::Form),
         }
     }
@@ -1366,7 +1386,7 @@ impl PasswordAdmission {
     pub fn refusal(self) -> Option<Refusal> {
         match self {
             Self::Check | Self::WaitForWorker => None,
-            Self::ComeBack(wait) => Some(Refusal::Busy { retry_after_seconds: Some(wait) }),
+            Self::ComeBack(wait) => Some(Refusal::TooManyTries(wait)),
             Self::Busy => Some(Refusal::Busy { retry_after_seconds: None }),
         }
     }

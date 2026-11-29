@@ -617,11 +617,13 @@ fn each_refusal_of_a_sign_in_is_its_own_sentence() {
 }
 
 #[test]
-fn a_sign_in_that_waits_its_turn_says_so() {
+fn a_sign_in_that_waits_its_turn_does_not_show_an_error() {
     let mut rig = Rig::new(DeviceKind::Pc);
     rig.start(Kept::default());
     rig.sign_in_press();
-    assert!(rig.shown().sign_in.words.contains("up to a minute"));
+    assert!(rig.client.is_signing_in());
+    assert!(rig.shown().sign_in.words.is_empty());
+    assert!(!rig.shown().sign_in.state.is_error());
 }
 
 #[test]
@@ -1099,7 +1101,7 @@ fn signing_out_offline_leaves_a_note_told_when_it_can_be() {
     rig.start(kept);
     let out = rig.press(Press::SignOut);
     assert!(forgets(&out).contains(&Forget::Saved));
-    assert!(asks(&out).is_empty());
+    assert!(only_ask(&out).url.ends_with(proto::HELLO));
     let note = kept_note(&out).unwrap();
     let mut rig = Rig::new(DeviceKind::Phone);
     let out = rig.start(Kept { notes: vec![note.copy()], offline: true, ..Kept::default() });
@@ -3161,3 +3163,43 @@ fn feature_post_and_completion_use_the_existing_json_entry() {
 
 #[path = "sharing_tests.rs"]
 mod sharing;
+
+#[test]
+fn password_confirmation_is_live_and_requires_a_nonempty_exact_match() {
+    use words::PasswordConfirmation as Confirmation;
+    for (two, choice, words, can_submit) in [
+        ("", Confirmation::Empty, "", false),
+        ("chosen", Confirmation::Mismatch, "Passwords don’t match.", false),
+        ("Chosen ", Confirmation::Mismatch, "Passwords don’t match.", false),
+        ("Chosen", Confirmation::Match, "Passwords match.", true),
+    ] {
+        let result = Confirmation::compare("Chosen", two);
+        assert_eq!((result, result.words(), result.can_submit()), (choice, words, can_submit));
+    }
+    assert!(!Confirmation::compare("", "").can_submit());
+    assert_eq!(words::password_visibility(false), "Show password");
+    assert_eq!(words::password_visibility(true), "Hide password");
+}
+
+#[test]
+fn marked_backoff_and_legacy_busy_have_distinct_messages_and_the_same_countdown() {
+    for (body, state, line) in [
+        (br#"{"refused":{"busy":{"retry_after_seconds":12,"too_many_tries":true}}}"#.as_slice(),
+            SignInState::TooManyTries, "Too many password attempts. Try again in 12 seconds."),
+        (br#"{"refused":{"busy":{"retry_after_seconds":12}}}"#.as_slice(),
+            SignInState::Busy, "Your Nexus server is busy. Try again in 12 seconds."),
+    ] {
+        let mut rig = Rig::new(DeviceKind::Pc);
+        rig.start(Kept::default());
+        let check = only_ask(&rig.sign_in_press()).id;
+        let signin = only_ask(&rig.reply(check, hello())).id;
+        assert_eq!(rig.shown().sign_in.state, SignInState::Working);
+        assert!(rig.shown().sign_in.words.is_empty());
+        rig.happen(Happened::Answered { ask: signin, status: 429, body: AnswerBody::new(body.to_vec()) });
+        assert_eq!(rig.shown().sign_in.state, state);
+        assert_eq!(rig.shown().sign_in.words, line);
+        assert_eq!(rig.shown().sign_in.wait_s, Some(12));
+    }
+    assert_eq!(words::sign_in_button(false, 12), "Try again in 12 s");
+    assert_eq!(words::sign_in_button(false, 0), "Sign in");
+}

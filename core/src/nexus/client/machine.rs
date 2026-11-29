@@ -305,7 +305,7 @@ impl Client {
                 if !self.sign_in_gate() {
                     return;
                 }
-                if password.expose() != again.expose() {
+                if !words::PasswordConfirmation::compare(password.expose(), again.expose()).can_submit() {
                     return self.set_form(SignInState::PasswordsDiffer, 0);
                 }
                 self.press_sign_in(address, None, code, Some(password), look, given, out)
@@ -354,7 +354,7 @@ impl Client {
     fn set_form(&mut self, state: SignInState, wait_s: u64) {
         if let Some(live) = self.live.as_mut() {
             live.form.words = words::sign_in(state, live.app.kind, wait_s);
-            live.form.wait_s = (state == SignInState::Busy && wait_s > 0).then_some(wait_s);
+            live.form.wait_s = (matches!(state, SignInState::Busy | SignInState::TooManyTries) && wait_s > 0).then_some(wait_s);
             live.form.state = state;
             live.form.ask_permission = state == SignInState::NeedsPermission && live.app.kind == DeviceKind::Phone;
         }
@@ -471,6 +471,8 @@ impl Client {
     fn sign_out(&mut self, given: &Given, out: &mut Vec<Do>) {
         let Some(live) = self.live.as_mut() else { return };
         let Some(saved) = live.saved.take() else { return };
+        // A deliberate sign-out leaves Offline mode without resuming this session's work.
+        live.offline = false;
         if let (Some(_), Some(revoke)) = (&saved.session, saved.sign_out.as_ref()) {
             // One number for this sign-out, the same for every telling of it (12.2). With
             // no random bytes, the session's own number, which is never given again.
@@ -597,18 +599,21 @@ impl Client {
 
     fn set_password(&mut self, state: PasswordState, wait_s: u64) {
         if let Some(live) = self.live.as_mut() {
-            live.password = PasswordShown { state, words: words::password(state, wait_s, live.offline) };
+            live.password.state = state;
+            live.password.words = words::password(state, wait_s, live.offline);
         }
     }
 
     fn press_change(&mut self, current: Typed, new: Typed, again: Typed, given: &Given, out: &mut Vec<Do>) {
         let (Some(session), Some(head)) = (self.session(), self.head()) else { return };
-        let Some(live) = self.live.as_ref() else { return };
+        let Some(live) = self.live.as_mut() else { return };
         let Some(saved) = &live.saved else { return };
         if live.stranger || live.waiting(|what| matches!(what, Purpose::ChangePassword)) {
             return;
         }
-        if new.expose() != again.expose() {
+        let offline = live.offline;
+        live.password.attempt = live.password.attempt.wrapping_add(1);
+        if !words::PasswordConfirmation::compare(new.expose(), again.expose()).can_submit() {
             return self.set_password(PasswordState::Differ, 0);
         }
         let Some(email) = Email::new(&saved.email) else { return self.set_password(PasswordState::NotAllowed, 0) };
@@ -619,7 +624,7 @@ impl Client {
         };
         // The present password is presented as typed, of any length.
         let Some(current) = Password::presented(current.expose()) else { return self.set_password(PasswordState::WrongCurrent, 0) };
-        if live.offline {
+        if offline {
             return self.set_password(PasswordState::CantReach, 0);
         }
         let Some(request_id) = request_id(given) else { return self.set_password(PasswordState::CantReach, 0) };
@@ -966,6 +971,7 @@ impl Client {
                     // 8.3: a right password is never refused; it may wait. The exact seconds
                     // are shown, every time; the form counts down and the person presses.
                     Why::Busy { seconds } => (SignInState::Busy, seconds.unwrap_or(0)),
+                    Why::TooManyTries { seconds } => (SignInState::TooManyTries, seconds),
                     Why::Incompatible { low, .. } if low > SPEAKS.high() => (SignInState::AppTooOld, 0),
                     Why::Incompatible { .. } => (SignInState::ServerTooOld, 0),
                     Why::PasswordNotAllowed => (SignInState::PasswordNotAllowed, 0),
@@ -1182,6 +1188,7 @@ impl Client {
             Outcome::Refused(Why::WrongLogin | Why::Denied, _) => self.set_password(PasswordState::WrongCurrent, 0),
             Outcome::Refused(Why::PasswordNotAllowed, _) => self.set_password(PasswordState::NotAllowed, 0),
             Outcome::Refused(Why::Busy { seconds }, _) => self.set_password(PasswordState::Busy, seconds.unwrap_or(0)),
+            Outcome::Refused(Why::TooManyTries { seconds }, _) => self.set_password(PasswordState::TooManyTries, seconds),
             Outcome::Refused(..) | Outcome::Nothing => self.set_password(PasswordState::CantReach, 0),
         }
     }
@@ -1299,7 +1306,8 @@ impl Client {
                     live.devices.words = words::devices(words::Devices::Offline);
                 }
                 Purpose::ChangePassword => {
-                    live.password = PasswordShown { state: PasswordState::CantReach, words: words::password(PasswordState::CantReach, 0, true) };
+                    live.password.state = PasswordState::CantReach;
+                    live.password.words = words::password(PasswordState::CantReach, 0, true);
                 }
                 Purpose::Tell { .. } => live.flight.push(flight),
                 Purpose::App { request, .. } => out.push(Do::AppResult { request, result: AppResult::Stopped }),

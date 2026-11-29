@@ -111,6 +111,11 @@ fn busy(seconds: Option<u64>) -> Refusal {
     Refusal::Busy { retry_after_seconds: seconds.map(|seconds| account::Wait::new(seconds).unwrap()) }
 }
 
+fn backoff(seconds: u64) -> Refusal {
+    Refusal::TooManyTries(account::Wait::new(seconds).unwrap())
+}
+
+
 fn matched(outcome: Answer) {
     assert!(matches!(outcome, Ok(Completed::Checked(Checked::Match { replacement: None, .. }))));
 }
@@ -185,7 +190,7 @@ fn dropping_active_and_queued_callers_neither_frees_nor_leaks_the_worker() {
     other.wait();
     other.release();
     matched(rt.block_on(next.finish()));
-    assert_eq!(submit(&workers, Other, "active", GOOD, true).err(), Some(busy(Some(1))));
+    assert_eq!(submit(&workers, Other, "active", GOOD, true).err(), Some(backoff(1)));
     assert!(workers.other.state.lock().unwrap().running.is_none());
 }
 
@@ -202,10 +207,10 @@ fn backoff_doubles_to_one_minute_and_correct_input_can_retry_after_it() {
         let right = submit(&workers, Other, "owner", GOOD, true).err();
         let wrong = submit(&workers, Other, "owner", BAD, true).err();
         assert_eq!(right, wrong);
-        assert_eq!(right, Some(busy(Some(seconds))));
+        assert_eq!(right, Some(backoff(seconds)));
         assert!(workers.other.state.lock().unwrap().waiting.is_empty());
         clock.fetch_add(seconds * 1000 - 1, Relaxed);
-        assert_eq!(submit(&workers, Other, "owner", GOOD, true).err(), Some(busy(Some(1))));
+        assert_eq!(submit(&workers, Other, "owner", GOOD, true).err(), Some(backoff(1)));
         clock.fetch_add(1, Relaxed);
     }
     assert!(matches!(rt.block_on(workers.check(&who, Other, None, password(GOOD), Some(stored(CURRENT)))),
@@ -253,7 +258,7 @@ fn known_backoff_is_keyed_by_account_and_verified_device_and_resets_on_restart()
     assert_eq!(check(&workers, &who, KnownDevice, None, GOOD).err(), Some(busy(None)));
     for seconds in [1, 2, 4, 8, 16, 32, 60] {
         assert!(matches!(check(&workers, &who, KnownDevice, device(), BAD), Ok(Checked::Wrong)));
-        assert_eq!(check(&workers, &who, KnownDevice, device(), GOOD).err(), Some(busy(Some(seconds))));
+        assert_eq!(check(&workers, &who, KnownDevice, device(), GOOD).err(), Some(backoff(seconds)));
         assert!(matches!(check(&workers, &who, KnownDevice, second_device, GOOD), Ok(Checked::Match { .. })));
         assert!(matches!(check(&workers, &another, KnownDevice, device(), GOOD), Ok(Checked::Match { .. })));
         assert!(matches!(check(&workers, &who, Other, None, GOOD), Ok(Checked::Match { .. })));
@@ -277,7 +282,7 @@ fn a_queued_duplicate_comes_back_as_soon_as_the_in_flight_check_fails() {
     other.release();
     other.wait();
     let rt = runtime();
-    assert_eq!(rt.block_on(duplicate.finish()).unwrap_err(), busy(Some(1)));
+    assert_eq!(rt.block_on(duplicate.finish()).unwrap_err(), backoff(1));
     assert!(matches!(rt.block_on(first.finish()), Ok(Completed::Checked(Checked::Wrong))));
     other.release();
     matched(rt.block_on(ahead.finish()));
@@ -299,7 +304,7 @@ fn wait_memory_evicts_the_oldest_after_ten_thousand_and_expires_at_one_hour() {
     let wrong_again = |door, name, seconds| {
         let attempt = submit(&workers, door, name, BAD, false).unwrap();
         assert!(matches!(rt.block_on(attempt.finish()), Ok(Completed::Checked(Checked::Wrong))));
-        assert_eq!(submit(&workers, door, name, GOOD, true).err(), Some(busy(Some(seconds))));
+        assert_eq!(submit(&workers, door, name, GOOD, true).err(), Some(backoff(seconds)));
     };
     // An older entry retained in the same table still doubles. The known
     // device's older entry was evicted by the other door and starts over.
@@ -325,7 +330,7 @@ fn rollback_cannot_shorten_backoff_and_u64_edges_do_not_overflow() {
     assert!(matches!(rt.block_on(attempt.finish()), Ok(Completed::Checked(Checked::Wrong))));
     for now in [u64::MAX, 0, u64::MAX] {
         clock.store(now, Relaxed);
-        assert_eq!(submit(&workers, Other, "edge", GOOD, true).err(), Some(busy(Some(1))));
+        assert_eq!(submit(&workers, Other, "edge", GOOD, true).err(), Some(backoff(1)));
     }
     assert!(workers.admit_code().is_ok());
     assert!(workers.admit_code().is_ok());
@@ -387,7 +392,7 @@ fn a_verified_code_can_redeem_while_the_other_door_is_full_and_waiting_on_its_em
         .map(|n| submit(&workers, Other, &format!("queued{n}"), BAD, false).unwrap())
         .collect();
     assert_eq!(submit(&workers, Other, "extra", GOOD, true).err(), Some(busy(None)));
-    assert_eq!(submit(&workers, Other, "owner", GOOD, true).err(), Some(busy(Some(1))));
+    assert_eq!(submit(&workers, Other, "owner", GOOD, true).err(), Some(backoff(1)));
 
     assert_eq!(workers.admit_code(), Ok(()));
     let mut redeemed = Box::pin(workers.fingerprint(&owner, RedeemedCode, None, password(GOOD)));
@@ -400,7 +405,7 @@ fn a_verified_code_can_redeem_while_the_other_door_is_full_and_waiting_on_its_em
     assert_eq!(submit(&workers, KnownDevice, "owner", GOOD, true).err(), Some(busy(None)));
     known.release();
     assert!(rt.block_on(redeemed).is_ok());
-    assert_eq!(submit(&workers, Other, "owner", GOOD, true).err(), Some(busy(Some(1))));
+    assert_eq!(submit(&workers, Other, "owner", GOOD, true).err(), Some(backoff(1)));
     assert_eq!(lock(&workers.other.state).waiting.len(), OTHER_PASSWORDS_WAITING);
 
     drop(waiting);
@@ -520,7 +525,7 @@ fn all_wrong_inputs_share_the_wire_answer_and_same_profile() {
     for (name, verifier) in profiles {
         let who = email(name);
         assert_eq!(wrong_reply(rt.block_on(workers.check(&who, Other, None, password(BAD), verifier.clone())).unwrap()), expected);
-        assert_eq!(submit(&workers, Other, name, BAD, verifier.is_some()).err(), Some(busy(Some(1))));
+        assert_eq!(submit(&workers, Other, name, BAD, verifier.is_some()).err(), Some(backoff(1)));
     }
     let calls = calls.lock().unwrap();
     assert_eq!(calls.len(), 3);

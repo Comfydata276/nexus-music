@@ -773,7 +773,7 @@ fn a_stolen_known_device_slows_only_itself() {
     for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
         waits.record_wrong(known, &email, stolen, now);
         let decision = admit_password_check(known, available, &waits, &email, stolen, now);
-        assert_eq!(decision.refusal(), Some(Refusal::Busy { retry_after_seconds: Wait::new(seconds) }));
+        assert_eq!(decision.refusal(), Some(Refusal::TooManyTries(Wait::new(seconds).unwrap())));
         assert_eq!(admit_password_check(known, load(false, false, usize::MAX), &waits, &email, owner, now), PasswordAdmission::Check);
         assert_eq!(admit_password_check(other, available, &waits, &email, stolen, now), PasswordAdmission::Check);
         let another_account = Email::new("other@example.org").unwrap();
@@ -842,7 +842,7 @@ fn wrong_password_waits_double_to_a_minute_without_preventing_the_next_check() {
         assert_eq!(admit_password_check(door, available, &waits, &email, None, now), PasswordAdmission::Check);
         waits.record_wrong(door, &email, None, now);
         let outcome = admit_password_check(door, load(true, false, 8), &waits, &email, None, now);
-        assert_eq!(outcome.refusal(), Some(Refusal::Busy { retry_after_seconds: Wait::new(seconds) }));
+        assert_eq!(outcome.refusal(), Some(Refusal::TooManyTries(Wait::new(seconds).unwrap())));
         assert_eq!(resume_password_check(now, false, false, &waits, &email, now), outcome);
         let until = now + seconds * 1000;
         assert_eq!(waits.retry_after(door, &email, None, until - 1).map(Wait::seconds), Some(1));

@@ -1989,7 +1989,7 @@ impl Completed {
 
 fn account_refusal(reason: &account::Refusal) -> RequestError {
     let reason = match reason {
-        account::Refusal::Busy { .. } => Refusal::Busy,
+        account::Refusal::Busy { .. } | account::Refusal::TooManyTries(_) => Refusal::Busy,
         account::Refusal::NotSignedIn(account::NotSignedIn::DataPutBack) => Refusal::StartAgain,
         account::Refusal::NotSignedIn(account::NotSignedIn::SessionEnded) => Refusal::NotSignedIn,
         account::Refusal::Malformed => Refusal::Malformed,
