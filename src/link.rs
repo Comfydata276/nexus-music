@@ -622,6 +622,8 @@ impl Controller {
         let view = shown.as_ref().map(|view| &view.player);
         let player = self.ui.global::<ui::Player>();
         let playing = view.is_some_and(|view| view.playing);
+        #[cfg(windows)]
+        let confirmed_playing = shown.as_ref().is_some_and(|view| view.confirmed_playing);
         let position = view.map_or(0.0, |view| view.position(now_ms));
         let full = view.map(|view| &view.full);
         player.set_playing(playing);
@@ -652,7 +654,7 @@ impl Controller {
             self.media_track(song.as_ref());
         }
         #[cfg(windows)]
-        self.media_playing(playing, position);
+        self.media_playing(confirmed_playing, position);
     }
 
     fn bump_link_queue_revision(&self) {
