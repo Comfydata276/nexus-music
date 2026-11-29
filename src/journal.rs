@@ -238,28 +238,6 @@ pub(crate) fn handle_client(
 
 /// The client adapter drains this outside playback. The writer coalesces notices and
 /// publishes only immutable counts. A previous sign-in's notice cannot start a round.
-#[allow(dead_code)] // The live caller belongs to W7 and the sending slice.
-/// Runs on a sharing worker and reads the current-life journal, including
-/// already delivered starts that are still retained on this PC.
-pub(crate) fn recent_at(
-    root: &std::path::Path,
-    backend_id: BackendId,
-    account: nexus_core::nexus::account::AccountId,
-    life: u64,
-) -> Vec<nexus_core::nexus::record::Start> {
-    let scope = Scope::new(JournalAccount { backend_id, account }, life);
-    let dir = writer::JournalDirectory::new(root, scope.account);
-    let mut rows = Vec::new();
-    for number in dir.numbers().unwrap_or_default().into_iter().rev() {
-        if let Ok((_, Some(file))) = dir.read(number)
-            && file.life == life
-        {
-            rows.extend(file.events);
-        }
-    }
-    nexus_core::nexus::record::recent_starts(rows.iter().map(|event| event.record()))
-}
-
 pub(crate) fn take_waiting() -> Option<Happened> {
     let scope = SCOPE.get()?;
     let waiting = SERVICE.get()?.waiting.try_lock().ok()?.take()?;

@@ -528,11 +528,14 @@ export component Field inherits Rectangle {
 
         // A field is as wide as its place in the layout, whatever is typed in it: long
         // text scrolls inside the field and never pushes the layout wider.
-        Rectangle {
+        viewport := Rectangle {
             min-width: 0px;
             preferred-width: 0px;
             horizontal-stretch: 1;
             clip: true;
+            property <length> masked-x;
+            property <length> caret-x: prefix.preferred-width;
+            property <length> reveal-x: min(0px, self.width - max(self.caret-x + 4px, min(clear-text.preferred-width, self.width)));
 
             if input.text == "": Text {
                 x: 0;
@@ -546,9 +549,16 @@ export component Field inherits Rectangle {
             }
 
             input := TextInput {
-                width: parent.width;
+                x: root.secret ? viewport.masked-x : 0px;
+                width: root.secret ? max(parent.width, self.preferred-width + 4px) : parent.width;
                 height: parent.height;
                 color: root.revealed ? transparent : Theme.text;
+                text-cursor-width: root.revealed ? 0px : 1px;
+                cursor-position-changed(position) => {
+                    if root.secret {
+                        viewport.masked-x = min(0px, clamp(viewport.masked-x, 2px - position.x, max(2px - position.x, viewport.width - position.x - 4px)));
+                    }
+                }
                 font-size: 14px;
                 vertical-alignment: center;
                 single-line: true;
@@ -562,15 +572,30 @@ export component Field inherits Rectangle {
 
             // Keep the editable input in Slint's protected password mode, which also
             // suppresses primary selection and clipboard copy. This preview is plain paint.
-            if root.revealed: Text {
-                width: parent.width;
+            prefix := Text {
+                visible: false;
+                text: root.revealed ? App.password-prefix(input.text, input.cursor-position-byte-offset) : "";
+                font-size: 14px;
+                accessible-role: none;
+            }
+
+            clear-text := Text {
+                visible: root.revealed;
+                x: viewport.reveal-x;
+                width: self.preferred-width;
                 height: parent.height;
-                text: input.text;
+                text: root.revealed ? input.text : "";
                 color: Theme.text;
                 font-size: 14px;
                 vertical-alignment: center;
-                overflow: elide;
                 accessible-role: none;
+            }
+
+            if root.revealed && input.has-focus: Rectangle {
+                x: viewport.caret-x + viewport.reveal-x;
+                width: 1px;
+                height: 18px;
+                background: Theme.text;
             }
         }
 

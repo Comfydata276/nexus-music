@@ -1583,7 +1583,11 @@ fn changing_the_password() {
     assert_eq!(rig.shown().password.state, PasswordState::WrongCurrent);
     let ask = only_ask(&rig.press(change(PASSWORD, "another long password", "another long password"))).id;
     rig.reply(ask, refused(Refusal::Busy { retry_after_seconds: Wait::new(30) }));
-    assert!(rig.shown().password.words.contains("30 seconds"));
+    assert_eq!(rig.shown().password.words, "Your Nexus server is busy. Try again in 30 seconds.");
+    let ask = only_ask(&rig.press(change(PASSWORD, "another long password", "another long password"))).id;
+    rig.reply(ask, refused(Refusal::TooManyTries(Wait::new(30).unwrap())));
+    assert_eq!(rig.shown().password.state, PasswordState::TooManyTries);
+    assert_eq!(rig.shown().password.words, "Too many password attempts. Try again in 30 seconds.");
     let ask = only_ask(&rig.press(change(PASSWORD, "another long password", "another long password"))).id;
     rig.reply(ask, done(PasswordChanged {}, receipt(4)));
     assert_eq!(rig.shown().password.state, PasswordState::Changed);

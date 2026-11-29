@@ -54,6 +54,7 @@ impl Error {
     fn words(&self) -> String {
         match self {
             Self::Refused(account::Refusal::NotAllowed(NotAllowed::WrongLogin)) => "That password didn't match. Try again.".into(),
+            Self::Refused(account::Refusal::TooManyTries(wait)) => nexus_core::nexus::client::words::too_many_tries(wait.seconds()),
             Self::Refused(account::Refusal::Busy { retry_after_seconds: Some(seconds) }) => {
                 format!("Try again in {} seconds.", seconds.seconds())
             }
@@ -247,15 +248,17 @@ fn start_delete(window: &ui::MainWindow, password: Password) {
     std::thread::spawn(move || {
         let result = delete(context, password);
         crate::controller::post(move |ctl| {
+            let now = calls::current().filter(|now| now.same_session(context));
+            let confirmed = matches!((&result, now), (Ok(life), Some(now)) if now.life == *life);
+            if confirmed {
+                ctl.clear_listening_history();
+            }
             if !current_turn(turn) {
                 return;
             }
             let pane = ctl.ui.global::<ui::Listening>();
             pane.set_busy(false);
-            let now = calls::current().filter(|now| now.same_session(context));
-            if let (Ok(life), Some(now)) = (&result, now)
-                && now.life == *life
-            {
+            if let Some(now) = now.filter(|_| confirmed) {
                 let empty = Stats::default();
                 save_stats(now, empty.clone());
                 pane.set_can_delete(!now.offline && now.verified);
@@ -310,6 +313,17 @@ mod tests {
             offline: false,
             verified: true,
         }
+    }
+
+    #[test]
+    fn password_grant_keeps_the_wait_and_distinguishes_server_load() {
+        use account::{Refusal, Wait};
+        assert_eq!(Error::Refused(Refusal::TooManyTries(Wait::new(1).unwrap())).words(),
+            "Too many password attempts. Try again in 1 second.");
+        assert_eq!(Error::Refused(Refusal::TooManyTries(Wait::new(12).unwrap())).words(),
+            "Too many password attempts. Try again in 12 seconds.");
+        assert_eq!(Error::Refused(Refusal::Busy { retry_after_seconds: Wait::new(12) }).words(),
+            "Try again in 12 seconds.");
     }
 
     #[test]

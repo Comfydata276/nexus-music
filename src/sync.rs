@@ -509,9 +509,35 @@ impl Controller {
         self.queue_owner.looks_forgotten();
         // (What is shown is the choices as this sign-in has them.)
         self.settings.borrow_mut().show();
+        if self.sync_on() && self.exchange.busy() {
+            // A read-only projection for this account can proceed while an old
+            // exchange finishes. Keep the existing fence around server writes.
+            self.read_released_recent();
+        }
         self.look_elsewhere();
         self.sync_look_timer.start(slint::TimerMode::Repeated, LOOK, || {
             with(|ctl| ctl.look_is_due());
+        });
+    }
+
+    fn read_released_recent(self: &Rc<Self>) {
+        let Some(client) = self.client() else { return };
+        let generation = self.session.load(Ordering::SeqCst);
+        let permit = self.legacy_sharing.permit();
+        let device = self.device();
+        let cleared_at = self.history_cleared_at.get();
+        self.api_pool.spawn(move || {
+            let Ok(answers) = read_legacy(&client, |_| {}, || permit.load(Ordering::Acquire)) else { return };
+            let Outcome::Go(plan) = settle(&device, &answers) else { return };
+            let mut take = plan.take;
+            take.history.retain(|(_, at)| *at > cleared_at);
+            let songs = take.history.iter().take(HISTORY_LENGTH).filter_map(|(id, _)| {
+                if !permit.load(Ordering::Acquire) {
+                    return None;
+                }
+                Some((id.clone(), looked(id, client.song(id))))
+            }).collect();
+            post(move |ctl| ctl.receive_history(generation, take, songs));
         });
     }
 
@@ -772,7 +798,7 @@ impl Controller {
         let Ok(answers) = answers else { return self.exchange_over() };
         self.clock.set(nexus_core::step::clock(&answers));
         // Step 3: decided from what this PC holds now.
-        let plan = match settle(&self.device(), &answers) {
+        let mut plan = match settle(&self.device(), &answers) {
             // Step 4.
             Outcome::Stop(Stop::Disagree) if !again => {
                 // (Still this exchange: nothing else begins until it is back.)
@@ -812,6 +838,7 @@ impl Controller {
         // Recently played: songs played elsewhere that this PC hasn't met are asked for
         // (one the server says it doesn't have, once in a run), and the list is put
         // together when they are back.
+        plan.take.history.retain(|(_, at)| *at > self.history_cleared_at.get());
         let wanted: Vec<String> = {
             let (history, missing) = (self.history.borrow(), self.history_missing.borrow());
             let known: HashSet<&str> = history.iter().map(|played| played.song.id.as_str()).collect();
@@ -849,15 +876,17 @@ impl Controller {
         let live = self.session.clone();
         let take = plan.take;
         self.api_pool.spawn(move || {
-            // 7.3: still the same sign-in, with sharing on, immediately before each request
-            // that changes the server. And the server's answer to the write is taken note
-            // of as soon as it has come, not after the songs below have been asked for.
+            if !wanted.is_empty() {
+                let songs = wanted.into_iter().take_while(|_| live.load(Ordering::SeqCst) == session)
+                    .map(|id| (id.clone(), looked(&id, client.song(&id)))).collect();
+                post(move |ctl| ctl.receive_history(session, take, songs));
+            }
+            // 7.3: check the sign-in again immediately before each server write.
             if let Some(write) = write {
                 let went = send(&client, &write, &|| live.load(Ordering::SeqCst) == session).ok().flatten();
                 post(move |ctl| ctl.wrote(session, &write, went));
             }
-            let songs: Vec<(String, Looked)> = wanted.into_iter().map(|id| (id.clone(), looked(&id, client.song(&id)))).collect();
-            post(move |ctl| ctl.finished(session, take, songs));
+            post(move |ctl| ctl.exchange_over());
         });
     }
 
@@ -873,10 +902,10 @@ impl Controller {
         }
     }
 
-    /// The end of an exchange that had something to send or to ask for.
-    fn finished(self: &Rc<Self>, session: u64, take: Take, songs: Vec<(String, Looked)>) {
-        if session != self.session.load(Ordering::SeqCst) {
-            return self.exchange_over();
+    /// Apply only the history from the still-current released exchange.
+    fn receive_history(self: &Rc<Self>, session: u64, take: Take, songs: Vec<(String, Looked)>) {
+        if session != self.session.load(Ordering::SeqCst) || !self.sync_on() {
+            return;
         }
         let mut found = HashMap::new();
         for (id, song) in songs {
@@ -887,7 +916,6 @@ impl Controller {
             }
         }
         self.take_history(&take, &found);
-        self.exchange_over();
     }
 
     /// Recently played, with what other devices played: put together with what is here at

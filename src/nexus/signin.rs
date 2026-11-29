@@ -590,6 +590,9 @@ pub fn install(ui: &ui::MainWindow) {
     app_global.set_login_slow_words(words::SIGN_IN_SLOW.into());
     app_global.set_login_slow_ms(words::SIGN_IN_SLOW_MS as i32);
     app_global.on_sign_in_button(|working, wait| words::sign_in_button(working, wait.max(0) as u64).into());
+    app_global.on_password_prefix(|text, offset| {
+        text.get(..offset.max(0) as usize).unwrap_or(&text).into()
+    });
     app_global.on_confirm_password(|first, again| {
         let confirmation = words::PasswordConfirmation::compare(&first, &again);
         ui::PasswordMatch { matches: confirmation.can_submit(), words: confirmation.words().into() }
@@ -1071,13 +1074,16 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
             Do::Forget(Forget::Saved) => {
                 let forgotten = vault::forget(paths, SIGNED_IN);
                 if forgotten {
-                    view().record = SignedIn::default();
-                    on_window(epoch, || {
+                    let previous = std::mem::take(&mut view().record);
+                    let owner = previous.saved.as_ref().and_then(read_saved).and_then(|saved| {
+                        let owner = JournalAccount { backend_id: proto::BackendId::from_hex(&saved.backend_id)?, account: saved.account };
+                        Some((owner, uses_released_folder(&previous.folder)))
+                    });
+                    on_window(epoch, move || {
                         *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                         crate::journal::publish_account(None);
                         note(format_args!("sign-in forgotten"));
-                        // From the player too: what is on this PC is not touched.
-                        crate::controller::with(|ctl| ctl.sign_out(""));
+                        crate::controller::with(|ctl| ctl.sign_out("", owner));
                     });
                 }
                 forgotten
@@ -1248,9 +1254,7 @@ fn keep_saved(paths: &config::Paths, epoch: u64, saved: Saved, cause: &Cause) ->
         let mut seen = read_notices(paths);
         if !seen.contains(&account) {
             seen.push(account);
-            if !keep_notices(paths, &seen) {
-                return false;
-            }
+            let _ = keep_notices(paths, &seen);
         }
     }
     if !vault::write(paths, SIGNED_IN, &text) {
@@ -1534,7 +1538,8 @@ fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Ent
                 if ctl.client().is_some() && ctl.account() == folder {
                     ctl.music_login_renewed(&music, (music.count, generation));
                 } else {
-                    ctl.hand_profile(sharing, music, handed, folder, legacy, nexus, email);
+                    let fresh_sign_in = matches!(cause, Cause::Answer(url) if url.ends_with(account::SIGN_IN));
+                    ctl.hand_profile(sharing, music, handed, folder, legacy, nexus, email, fresh_sign_in);
                 }
             });
         }
@@ -1704,6 +1709,20 @@ mod tests {
             sign_out: Some(SignOutNote { session: SessionId::new(4).unwrap(), secret: SignOutSecret::from_hex(&"cd".repeat(32)).unwrap() }),
             music: Some(music),
         }
+    }
+
+    #[test]
+    fn an_unwritable_notice_acknowledgement_does_not_lose_the_sign_in() {
+        let (_one, dir, paths) = profile("notice-write");
+        std::fs::create_dir_all(notice_path(&paths)).unwrap();
+        let mut signed_in = saved();
+        signed_in.notice = None;
+        assert!(signed_in.recording_notice_acknowledged().is_some());
+        assert!(keep_saved(&paths, epoch_now(), signed_in, &Cause::Other));
+        let (kept, _) = read_kept(&paths).unwrap();
+        assert!(kept.saved.unwrap().session.is_some());
+        assert!(read_notices(&paths).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What the core gave to keep reads back as it was, through the bytes the store keeps,

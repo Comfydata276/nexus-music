@@ -344,6 +344,7 @@ pub struct Controller {
     pub elsewhere: RefCell<Option<(crate::subsonic::PlayQueue, nexus_core::time::Clock)>>,
     /// Songs that have been played, newest first, including the one playing now.
     pub history: RefCell<Vec<config::Played>>,
+    pub(crate) history_cleared_at: Cell<i64>,
     /// Every play and when, for "Your stats".
     pub play_log: RefCell<crate::plays::PlayLog>,
     pub history_model: Rc<VecModel<ui::Track>>,
@@ -577,6 +578,7 @@ impl Controller {
             elsewhere: RefCell::default(),
             play_log: RefCell::new(play_log),
             history: RefCell::new(config::load_history(&paths.history)),
+            history_cleared_at: Cell::new(0),
             history_model: Rc::new(VecModel::default()),
             grid_model: Rc::new(VecModel::default()),
             grid_columns: Cell::new(5),
@@ -1366,6 +1368,7 @@ impl Controller {
         nexus: &str,
         email: &str,
         profile: crate::sync::shared::Opened,
+        fresh_sign_in: bool,
     ) {
         let client = Client::from_pair(&music.server, &music.username, &music.salt, &music.token);
         client.handed_as(handed);
@@ -1384,7 +1387,15 @@ impl Controller {
         self.legacy_folder.set(legacy);
         self.covers.reset();
         self.install_shared_profile(profile);
-        self.enter(client, None);
+        if fresh_sign_in {
+            // A failed check for the outgoing music account is not a check for this one.
+            self.unreachable.set(false);
+            self.reconnect_timer.stop();
+        }
+        self.enter(client, None, fresh_sign_in);
+        if fresh_sign_in {
+            self.sync_offline();
+        }
         // The server is plainly worth asking: stop treating it as out of reach, and send
         // whatever was being held for it.
         self.check_connection();
@@ -1454,7 +1465,7 @@ impl Controller {
             *self.folder.borrow_mut() = folder;
             self.legacy_folder.set(legacy);
             self.covers.reset();
-            self.enter(client, None);
+            self.enter(client, None, false);
         } else {
             client.set_offline(self.settings.borrow().offline);
             self.replace_client(Some(client));
@@ -1465,7 +1476,7 @@ impl Controller {
     }
 
     /// Switches from the sign-in screen to the app proper.
-    fn enter(self: &Rc<Self>, client: Client, version: Option<String>) {
+    fn enter(self: &Rc<Self>, client: Client, version: Option<String>, fresh_sign_in: bool) {
         let app = self.ui.global::<ui::App>();
         app.set_server(client.server().into());
         app.set_username(client.username().into());
@@ -1482,8 +1493,19 @@ impl Controller {
         // The songs kept from streaming are this person's and this music server's alone.
         self.song_cache.scope(&format!("{}\n{}\n{}", self.folder.borrow(), self.client().map(|c| c.server().to_string()).unwrap_or_default(), self.client().map(|c| c.username().to_string()).unwrap_or_default()));
         self.load_account();
-        // Recently played is this person's.
-        *self.history.borrow_mut() = self.queue_files().map(|(_, _, path)| config::load_history(&path)).unwrap_or_default();
+        // Recently played is this person's. A legacy record predating a confirmed
+        // listening deletion must not repopulate this device.
+        let history = self.queue_files().map(|(_, _, path)| path);
+        let cleared = history.as_ref().and_then(|path| {
+            std::fs::read_to_string(path.with_extension("cleared")).ok()?.parse().ok()
+        }).unwrap_or_default();
+        self.history_cleared_at.set(cleared);
+        *self.history.borrow_mut() = history.filter(|_| !fresh_sign_in)
+            .map(|path| config::load_history(&path)).unwrap_or_default();
+        self.history.borrow_mut().retain(|play| play.at > cleared);
+        if let Some(context) = crate::app_nexus_calls::current() {
+            crate::sync::shared::expire_recent_cache(&self.paths.settings, context.scope());
+        }
         self.sync_history();
         app.set_signed_in(true);
         *self.nav.borrow_mut() = Nav::default();
@@ -1529,11 +1551,7 @@ impl Controller {
         if folder.is_empty() {
             return None;
         }
-        if self.legacy_folder.get() {
-            return Some((self.paths.queue.clone(), self.paths.queue_place.clone(), self.paths.history.clone()));
-        }
-        let at = |name: &str| self.paths.settings.with_file_name(format!("{name}-{folder}.json"));
-        Some((at("queue"), at("queue-place"), at("history")))
+        Some(play_files(&self.paths, &folder, self.legacy_folder.get()))
     }
 
     /// Where this person's downloads are (`downloads::account_dir`): always a folder of their
@@ -2851,26 +2869,42 @@ impl Controller {
         app.set_signed_in(false);
     }
 
-    /// Releases the music login and removes the saved queue after a sign-out.
-    /// The person's Recently played, downloads and settings stay in their folder.
-    /// The Nexus component has already forgotten the session when it calls this.
-    pub fn sign_out(self: &Rc<Self>, message: &str) {
-        // Nobody's in the player (a cold start, a hand-over not taken): nothing of anyone's
-        // on disk is touched (W7c item 6).
-        let Some((queue, place, _)) = self.queue_files() else {
-            return self.leave_player(message);
-        };
-        self.saver.remove(queue);
-        self.saver.remove(place);
+    /// Releases the music login and removes the signed-out account's queue and recents.
+    pub fn sign_out(
+        self: &Rc<Self>, message: &str,
+        owner: Option<(nexus_core::nexus::client::JournalAccount, bool)>,
+    ) {
+        if let Some((owner, carried)) = owner {
+            remove_account_plays(&self.saver, &self.paths, owner, carried, None);
+        } else if let Some((queue, place, history)) = self.queue_files() {
+            for path in [queue, place, history] {
+                self.saver.remove(path);
+            }
+        }
         self.history.borrow_mut().clear();
+        self.discard_shared_recent();
         self.sync_history();
-        self.leave(message);
-        self.folder.borrow_mut().clear();
-        self.legacy_folder.set(false);
+        self.leave_player(message);
         // The queue starts from whatever the server has.
         self.queue_stamp.set(0);
         self.settings.borrow_mut().sync_playlist.clear();
         self.save_settings();
+    }
+
+    pub(crate) fn clear_listening_history(self: &Rc<Self>) {
+        let Some(context) = crate::app_nexus_calls::current() else { return };
+        let owner = nexus_core::nexus::client::JournalAccount { backend_id: context.backend, account: context.account };
+        let carried = self.legacy_folder();
+        let cleared = chrono::Utc::now().timestamp();
+        self.history_cleared_at.set(cleared);
+        // Fence released exchanges already on their way before clearing the local copy.
+        self.let_go();
+        self.history.borrow_mut().clear();
+        self.history_missing.borrow_mut().clear();
+        self.discard_shared_recent();
+        remove_account_plays(&self.saver, &self.paths, owner, carried, Some(cleared));
+        self.sync_history();
+        self.shared_session_changed();
     }
 
     /// The player lets go of the music login and the person's things in hand, **touching
@@ -4993,5 +5027,68 @@ mod tests {
             assert!(super::read_page(&path).is_none(), "{}", String::from_utf8_lossy(cut));
         }
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+fn play_files(paths: &config::Paths, folder: &str, carried: bool) -> (PathBuf, PathBuf, PathBuf) {
+    if carried {
+        return (paths.queue.clone(), paths.queue_place.clone(), paths.history.clone());
+    }
+    let at = |kind| paths.settings.with_file_name(format!("{kind}-{folder}.json"));
+    (at("queue"), at("queue-place"), at("history"))
+}
+
+/// Delete history keeps the queue and records a tombstone for the released
+/// server's legacy playlist. Sign-out removes the queue and its saved position too.
+fn remove_account_plays(
+    saver: &crate::saver::Saver, paths: &config::Paths, owner: nexus_core::nexus::client::JournalAccount,
+    carried: bool, history_cleared_at: Option<i64>,
+) {
+    let folder = config::person_folder(&owner.backend_id.to_hex(), owner.account.get());
+    let (queue, place, history) = play_files(paths, &folder, carried);
+    saver.remove(crate::sync::shared::recent_cache_path(&paths.settings, owner));
+    if let Some(cleared) = history_cleared_at {
+        let cutoff = history.with_extension("cleared");
+        saver.write_durable(cutoff, move || Some(cleared.to_string().into_bytes()));
+    } else {
+        saver.remove(queue);
+        saver.remove(place);
+    }
+    saver.remove(history);
+}
+
+#[cfg(test)]
+mod account_play_tests {
+    use super::*;
+    use nexus_core::nexus::{account::AccountId, client::JournalAccount, proto::BackendId};
+
+    #[test]
+    fn sign_out_and_delete_history_touch_only_the_owning_accounts_play_files() {
+        for carried in [false, true] {
+            let dir = std::env::temp_dir().join(format!("nexus-play-files-{}", fastrand::u64(..)));
+            let paths = config::Paths::in_dir(&dir);
+            let saver = crate::saver::Saver::new();
+            let owner = JournalAccount { backend_id: BackendId::from_bytes([5; 16]), account: AccountId::new(7).unwrap() };
+            let other = JournalAccount { account: AccountId::new(8).unwrap(), ..owner };
+            let file_set = |who: JournalAccount, legacy| {
+                let folder = config::person_folder(&who.backend_id.to_hex(), who.account.get());
+                let (queue, place, history) = play_files(&paths, &folder, legacy);
+                [queue, place, history, crate::sync::shared::recent_cache_path(&paths.settings, who)]
+            };
+            let own = file_set(owner, carried);
+            let another = file_set(other, false);
+            for path in own.iter().chain(&another) { std::fs::write(path, b"fixture").unwrap(); }
+            remove_account_plays(&saver, &paths, owner, carried, Some(12));
+            assert!(saver.flush());
+            assert!(own[..2].iter().all(|path| path.exists()));
+            assert!(own[2..].iter().all(|path| !path.exists()));
+            assert_eq!(std::fs::read_to_string(own[2].with_extension("cleared")).unwrap(), "12");
+            for path in &own[2..] { std::fs::write(path, b"fixture").unwrap(); }
+            remove_account_plays(&saver, &paths, owner, carried, None);
+            assert!(saver.flush());
+            assert!(own.iter().all(|path| !path.exists()));
+            assert!(another.iter().all(|path| path.exists()));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

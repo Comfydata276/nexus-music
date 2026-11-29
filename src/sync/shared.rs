@@ -12,6 +12,7 @@ use slint::ComponentHandle as _;
 
 mod player;
 mod recent;
+pub(crate) use recent::{cache_path as recent_cache_path, expire_cache as expire_recent_cache};
 
 use nexus_core::nexus::{
     client::{AppScope, LinePage},
@@ -28,6 +29,7 @@ use super::profile::{self, Mode, Profile, Projection, Store, Writer};
 
 struct SharingWorkers {
     reads: crate::pool::Pool,
+    recent: crate::pool::Pool,
     writes: crate::pool::Pool,
 }
 
@@ -35,13 +37,14 @@ impl SharingWorkers {
     fn new() -> Self {
         Self {
             reads: crate::pool::Pool::new("nexus-share-read", 1, false),
+            recent: crate::pool::Pool::new("nexus-recent-read", 1, false),
             writes: crate::pool::Pool::new("nexus-share-write", 1, false),
         }
     }
 }
 
-// Keep two C16 feature slots for the account's other features. In particular,
-// the three reads from one refresh can never occupy three slots together.
+// Serial record/queue reads, one independent Recent read and one write leave
+// a feature slot free. The separate account-call reserve stays untouched.
 static HTTP: std::sync::LazyLock<SharingWorkers> = std::sync::LazyLock::new(SharingWorkers::new);
 
 pub(crate) type Opened = Option<(Entry, io::Result<Projection>, Option<(String, bool)>)>;
@@ -263,6 +266,7 @@ impl Controller {
         legacy: bool,
         nexus: String,
         email: String,
+        fresh_sign_in: bool,
     ) {
         self.end_shared_profile();
         let serial = self.sharing.serial.get();
@@ -276,7 +280,7 @@ impl Controller {
         });
         let Some(entry) = entry else {
             self.legacy_sharing.open();
-            return self.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, None);
+            return self.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, None, fresh_sign_in);
         };
         self.fence_legacy_sharing();
         self.sharing.phase.set(Phase::Opening);
@@ -316,7 +320,7 @@ impl Controller {
                 // signed_in_with may leave the previous player and clears its
                 // schedules. Publish the new projection in enter, before it draws.
                 if crate::nexus::music_hand_is_current(handed) {
-                    ctl.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, Some((entry, opened, refusal)));
+                    ctl.signed_in_with_profile(&music, handed, &folder, legacy, &nexus, &email, Some((entry, opened, refusal)), fresh_sign_in);
                 }
             });
         });
@@ -407,6 +411,12 @@ impl Controller {
         let cap = current.filter(|now| now.verified).map(|now| crate::nexus::sharing_supported(now.scope()));
         let phase = self.sharing.phase.get();
         let mode = profile::mode(entry.kept, crate::nexus::shared_state_enabled(), cap);
+        if mode == Mode::Shared && !matches!(phase, Phase::Refused | Phase::Blocked)
+            && self.shared_enabled() == Some(true) && !self.sharing.wanted_off.get()
+            && let Some(context) = current.filter(|context| context.verified && !context.offline)
+        {
+            self.start_shared_recent(context.scope());
+        }
         self.ui.global::<crate::ui::Settings>().set_nexus_shared(entry.kept);
         match phase {
             Phase::Blocked => self.sync_says("This account's shared choices couldn't be opened on this PC."),
@@ -754,7 +764,6 @@ impl Controller {
             crate::nexus::set_sharing(network.scope(), false);
             self.sharing.network_serial.set(self.sharing.network_serial.get().wrapping_add(1));
             self.clear_shared_queue_network();
-            self.clear_shared_recent_network();
         }
         self.sharing.record_writing.set(false);
     }
@@ -979,7 +988,7 @@ mod tests {
     use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
 
     #[test]
-    fn a_slow_refresh_leaves_two_feature_slots_free() {
+    fn recent_can_start_while_record_and_queue_work_is_pending() {
         use std::sync::mpsc;
         let workers = SharingWorkers::new();
         let (started, observed) = mpsc::channel();
@@ -989,12 +998,14 @@ mod tests {
         workers.reads.spawn(move || { read.send("read").unwrap(); let _ = wait_read.recv(); });
         let write = started.clone();
         workers.writes.spawn(move || { write.send("write").unwrap(); let _ = wait_write.recv(); });
+        let recent = started.clone();
+        workers.recent.spawn(move || { recent.send("recent").unwrap(); });
         let read = started.clone();
         workers.reads.spawn(move || { let _ = read.send("second read"); });
         workers.reads.spawn(move || { let _ = started.send("third read"); });
-        let mut occupied = [observed.recv_timeout(Duration::from_secs(2)).unwrap(), observed.recv_timeout(Duration::from_secs(2)).unwrap()];
+        let mut occupied = std::array::from_fn(|_| observed.recv_timeout(Duration::from_secs(2)).unwrap());
         occupied.sort();
-        assert_eq!(occupied, ["read", "write"]);
+        assert_eq!(occupied, ["read", "recent", "write"]);
         assert!(observed.recv_timeout(Duration::from_millis(35)).is_err());
         release_read.send(()).unwrap();
         assert_eq!(observed.recv_timeout(Duration::from_secs(2)).unwrap(), "second read");

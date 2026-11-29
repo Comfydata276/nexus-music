@@ -135,6 +135,7 @@ export struct PasswordMatch {
 }
 
 export global App {
+    pure callback password-prefix(string, int) -> string;
     pure callback confirm-password(string, string) -> PasswordMatch;
     in property <string> show-password-words;
     in property <string> hide-password-words;

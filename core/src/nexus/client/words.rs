@@ -59,7 +59,8 @@ pub fn sign_in_button(working: bool, wait_s: u64) -> String {
 pub const SIGN_IN_SLOW_MS: u64 = 5_000;
 pub const SIGN_IN_SLOW: &str = "Still trying to sign in…";
 
-fn too_many_tries(seconds: u64) -> String {
+/// The same explanation for a password backoff, including every password grant.
+pub fn too_many_tries(seconds: u64) -> String {
     match seconds {
         1 => "Too many password attempts. Try again in 1 second.".to_owned(),
         n => format!("Too many password attempts. Try again in {n} seconds."),
