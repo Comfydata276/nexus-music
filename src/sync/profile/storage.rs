@@ -167,6 +167,24 @@ impl Store {
         Ok(result)
     }
 
+    /// Forget the captured queue, including a copy in the record snapshot.
+    /// The same transaction keeps the stream floor and pending record edits.
+    pub(in crate::sync) fn forget_queue(path: &Path) -> io::Result<()> {
+        if path.try_exists()? {
+            Self::with(path, |store| {
+                store.profile.writer.clear_queue_choice();
+                store.keep()
+            })?;
+        }
+        let draft = path.with_extension("local.json");
+        if draft.try_exists()? {
+            let mut profile = Profile::read(&draft)?;
+            profile.writer.clear_queue_choice();
+            profile.keep(&draft)?;
+        }
+        Ok(())
+    }
+
     fn replay(writer: &Writer) -> io::Result<Profile> {
         let mut profile = Profile::read(&writer.snapshot())?;
         if writer.split_rows {

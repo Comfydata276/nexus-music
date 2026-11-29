@@ -421,6 +421,53 @@ fn restart_keeps_a_queue_choice_and_replays_the_same_capture() {
 }
 
 #[test]
+fn forgetting_the_queue_preserves_the_accounts_pending_record_and_write_floor() {
+    let path = temp();
+    let another = temp();
+    let mut profile = draft(true);
+    let (generation, claim) = claim(&mut profile, 15, 3, 100);
+    let queue = profile.writer.reserve_queue(generation, captured(claim, 103, 250)).unwrap();
+    let items = [Item::Pin { key: "playlist:lantern".into(), rank: None }, Item::Theme { name: "Fern".into() }];
+    for (i, item) in items.into_iter().enumerate() {
+        profile.outbox.push(Edit::new(110 + i as i64, item).unwrap());
+    }
+    let pending = profile.outbox.pending().clone();
+    profile.keep(&path.with_extension("local.json")).unwrap();
+    Store::initialize(&path, profile).unwrap();
+    let snapshot = Writer::open(&path).unwrap().test_files().0;
+
+    let other_scope = Scope { account: AccountId::new(8).unwrap(), ..scope() };
+    let mut other = Profile::new(other_scope, step::Choices::default(), notes::Kept::default(), true);
+    other.writer.reserve_queue(generation, captured(claim, 103, 250)).unwrap();
+    Store::initialize(&another, other).unwrap();
+    Store::forget_queue(&path).unwrap();
+    Store::forget();
+
+    assert!(!snapshot.exists());
+    let draft = Profile::read(&path.with_extension("local.json")).unwrap();
+    assert!(draft.writer.resume_queue(15).is_none());
+    assert!(draft.writer.prepared_queue(generation).is_none());
+    assert_eq!(draft.outbox.pending(), &pending);
+    assert!(Writer::open(&another).unwrap().queue.prepared_queue(generation).is_some());
+    let record_write = Store::with(&path, |store| {
+        let writer = &store.profile.writer;
+        assert!(writer.resume_queue(15).is_none());
+        assert!(writer.prepared_queue(generation).is_none());
+        assert_eq!(store.profile.outbox.pending(), &pending);
+        store.reserve_record()
+    }).unwrap().unwrap();
+    assert!(record_write.number > queue.number);
+    assert_eq!(record_write.payload, pending[0]);
+    Store::forget_queue(&path).unwrap();
+    Store::forget();
+    let retried = Store::with(&path, Store::reserve_record).unwrap().unwrap();
+    assert_eq!(retried, record_write);
+    Store::remove_test_files(&path);
+    Store::remove_test_files(&another);
+    std::fs::remove_file(path.with_extension("local.json")).unwrap();
+}
+
+#[test]
 fn a_losing_save_clears_only_its_own_choice_and_requests_a_read_once() {
     let mut live = draft(true);
     let (generation, choice) = claim(&mut live, 15, 3, 100);

@@ -1076,13 +1076,23 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
             Do::Forget(Forget::DeviceSecret) => vault::forget(paths, DEVICE),
             Do::Keep(Keep::Saved(saved)) => keep_saved(paths, epoch, saved, &cause),
             Do::Forget(Forget::Saved) => {
+                let owner = {
+                    let view = view();
+                    view.record.saved.as_ref().and_then(read_saved).and_then(|saved| {
+                        let owner = JournalAccount { backend_id: proto::BackendId::from_hex(&saved.backend_id)?, account: saved.account };
+                        Some((owner, uses_released_folder(&view.record.folder)))
+                    })
+                };
+                // The sign-out note is already durable. A crash before the
+                // scrub finishes leaves the account identity for its retry.
+                if let Some((owner, _)) = owner
+                    && on_window_settled(epoch, move || crate::controller::with(|ctl| ctl.forget_shared_queue(owner))) != Done::All
+                {
+                    return Done::NotKept;
+                }
                 let forgotten = vault::forget(paths, SIGNED_IN);
                 if forgotten {
-                    let previous = std::mem::take(&mut view().record);
-                    let owner = previous.saved.as_ref().and_then(read_saved).and_then(|saved| {
-                        let owner = JournalAccount { backend_id: proto::BackendId::from_hex(&saved.backend_id)?, account: saved.account };
-                        Some((owner, uses_released_folder(&previous.folder)))
-                    });
+                    view().record = SignedIn::default();
                     on_window(epoch, move || {
                         *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                         crate::journal::publish_account(None);

@@ -23,7 +23,13 @@ mod storage;
 pub(super) use storage::{Store, Writer};
 
 pub(super) fn path(settings: &Path, scope: Scope) -> PathBuf {
-    let person = crate::config::person_folder(&scope.backend.to_hex(), scope.account.get());
+    account_path(settings, scope.backend, scope.account)
+}
+
+pub(super) fn account_path(
+    settings: &Path, backend: crate::app_nexus_calls::BackendId, account: crate::app_nexus_calls::AccountId,
+) -> PathBuf {
+    let person = crate::config::person_folder(&backend.to_hex(), account.get());
     settings.with_file_name(format!("sharing-{person}.json"))
 }
 

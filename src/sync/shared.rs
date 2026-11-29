@@ -336,6 +336,20 @@ impl Controller {
         self.withdraw_offer();
     }
 
+    pub(crate) fn forget_shared_queue(
+        &self, owner: crate::app_nexus_calls::JournalAccount,
+    ) -> std::sync::mpsc::Receiver<bool> {
+        // Fence the outgoing profile before scheduling the scrub behind
+        // any queue writes the Saver has already accepted.
+        self.end_shared_profile();
+        let path = profile::account_path(&self.paths.settings, owner.backend_id, owner.account);
+        let (done, receipt) = std::sync::mpsc::channel();
+        self.saver.transaction(move || {
+            let _ = done.send(Store::forget_queue(&path).is_ok());
+        });
+        receipt
+    }
+
     pub(crate) fn end_shared_profile(&self) {
         self.sharing.serial.set(self.sharing.serial.get().wrapping_add(1));
         self.suspend_shared_network();
