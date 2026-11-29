@@ -252,6 +252,40 @@ fn an_account_not_an_admin_s_learns_nothing_of_accounts_or_settings_from_an_admi
     assert_eq!((there.status, there.body.bytes()), (not_there.status, not_there.body.bytes()));
 }
 
+/// A2 (the admin page's confirmation box): the admin's own password, typed wrong, makes the
+/// next try wait, and the answer says so the way the account calls do: `busy` with the real
+/// wait and `too_many_tries`, not a bare "busy, one second". The right password during the
+/// wait is told the same, and works once the wait is over.
+#[test]
+fn a_wrong_password_for_a_grant_makes_the_next_wait_and_says_it_is_a_password_back_off() {
+    use nexus_core::nexus::admin::{self, Action, Applied, Denial, NamedChange};
+    let (bench, made) = Bench::new("grant-back-off", &[("admin@example.test", true)]);
+    bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, PASSWORD), 1));
+    let signed = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, PASSWORD), 2));
+    let ask = |request: u64, password: &str| {
+        let change = NamedChange { request_id: RequestId::new(request).unwrap(), action: Action::SetDiagnosticsDefault(admin::DiagnosticsDefault { enabled: false }) };
+        let request = account::GrantRequest { head: bench::head(signed.restore), change, password: account::Password::presented(password).unwrap() };
+        bench.runtime.block_on(bench.accounts.admin_grant(account::Session::from_bytes(*signed.session.expose_bytes()), request))
+    };
+    let refused = |answer: &super::session::Answer| match admin::read_reply::<Applied>(answer.status, answer.body.bytes()).unwrap() {
+        admin::Reply::Refused(refusal) => refusal,
+        other => panic!("not refused: {other:?}"),
+    };
+    assert_eq!(refused(&ask(1, "not the password at all, a guess")), admin::Refusal::NotAllowed(Denial::WrongPassword));
+    let held = ask(2, PASSWORD);
+    let admin::Refusal::TooManyTries(wait) = refused(&held) else { panic!("not a password back-off: {:?}", refused(&held)) };
+    assert_eq!(held.status, 429);
+    let said = std::str::from_utf8(held.body.bytes()).unwrap();
+    assert_eq!(said, format!(r#"{{"refused":{{"busy":{{"retry_after_seconds":{},"too_many_tries":true}}}}}}"#, wait.seconds()));
+    // Once the wait is over, the right password is given its grant. (The password workers keep
+    // real time, not the bench's clock, so the wait is really waited: a second, the first time.)
+    assert!(wait.seconds() <= 2, "the first back-off is short: {}", wait.seconds());
+    std::thread::sleep(std::time::Duration::from_millis(wait.seconds() * 1000 + 250));
+    let granted = ask(3, PASSWORD);
+    assert_eq!(granted.status, 200, "the right password after the wait was refused: {}", String::from_utf8_lossy(granted.body.bytes()));
+    assert!(matches!(admin::read_reply::<account::GrantIssued>(granted.status, granted.body.bytes()).unwrap(), admin::Reply::Done(_)));
+}
+
 fn grant_music_change(bench: &Bench, who: &account::SignedIn, request_id: RequestId, action: admin::Action) -> account::GrantSecret {
     let change = admin::NamedChange { request_id, action };
     let request = account::GrantRequest { head: bench::head(who.restore), change, password: account::Password::presented(PASSWORD).unwrap() };

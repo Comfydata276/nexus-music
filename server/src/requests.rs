@@ -2889,7 +2889,7 @@ fn admin_from_account(why: account::Refusal) -> admin::Refusal {
         account::Refusal::NotSignedIn(reason) => admin::Refusal::NotSignedIn(reason),
         account::Refusal::NotAllowed(_) => admin_denied(),
         account::Refusal::Busy { retry_after_seconds } => admin::Refusal::Busy { retry_after_seconds },
-        account::Refusal::TooManyTries(wait) => admin::Refusal::Busy { retry_after_seconds: Some(wait) },
+        account::Refusal::TooManyTries(wait) => admin::Refusal::TooManyTries(wait),
         account::Refusal::NotDealtWith => admin::Refusal::NotDealtWith,
     }
 }

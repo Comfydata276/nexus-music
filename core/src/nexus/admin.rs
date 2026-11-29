@@ -828,7 +828,22 @@ pub enum Refusal {
     NotSignedIn(NotSignedIn),
     NotAllowed(Denial),
     Busy { retry_after_seconds: Option<Wait> },
+    /// The admin's own password was typed wrong too often to confirm a change: the same
+    /// `busy` object with its wait, and the additive mark the account calls carry
+    /// (`account::Refusal::TooManyTries`), so the page can say what it is and count the wait
+    /// down. A reader that does not know the mark still reads a busy answer and its wait.
+    #[serde(rename = "busy", serialize_with = "write_password_backoff")]
+    TooManyTries(Wait),
     NotDealtWith,
+}
+
+fn write_password_backoff<S: Serializer>(wait: &Wait, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Backoff<'a> {
+        retry_after_seconds: &'a Wait,
+        too_many_tries: bool,
+    }
+    Backoff { retry_after_seconds: wait, too_many_tries: true }.serialize(serializer)
 }
 
 impl Refusal {
@@ -837,7 +852,7 @@ impl Refusal {
             Self::Malformed => 400,
             Self::NotSignedIn(_) => 401,
             Self::NotAllowed(_) => 403,
-            Self::Busy { .. } => 429,
+            Self::Busy { .. } | Self::TooManyTries(_) => 429,
             Self::NotDealtWith => 503,
         }
     }
@@ -855,7 +870,15 @@ impl wire::Value for Refusal {
         match Fields::read(raw)?.select(&["not_signed_in", "not_allowed", "busy"])? {
             ("not_signed_in", raw) => NotSignedIn::read(raw).map(Self::NotSignedIn),
             ("not_allowed", raw) => Denial::read(raw).map(Self::NotAllowed),
-            ("busy", raw) => Ok(Self::Busy { retry_after_seconds: Fields::read(raw)?.get("retry_after_seconds")? }),
+            ("busy", raw) => {
+                let fields = Fields::read(raw)?;
+                let retry_after_seconds = fields.get("retry_after_seconds")?;
+                match (fields.0.get("too_many_tries").map(|value| bool::read(value)).transpose()?, retry_after_seconds) {
+                    (Some(true), Some(wait)) => Ok(Self::TooManyTries(wait)),
+                    (Some(true), None) => Err(BadMessage::Form),
+                    _ => Ok(Self::Busy { retry_after_seconds }),
+                }
+            }
             _ => Err(BadMessage::Form),
         }
     }
@@ -1113,6 +1136,7 @@ mod tests {
             Refusal::NotAllowed(Denial::Conflict),
             Refusal::Busy { retry_after_seconds: Wait::new(1) },
             Refusal::Busy { retry_after_seconds: None },
+            Refusal::TooManyTries(Wait::new(12).unwrap()),
             Refusal::NotDealtWith,
         ] {
             let reply = Reply::<Applied>::Refused(reason);
@@ -1120,6 +1144,16 @@ mod tests {
             assert_eq!(read_reply(reply.status(), bytes.bytes()), Ok(reply));
             assert_eq!(read_reply::<Applied>(200, bytes.bytes()), Err(BadMessage::Status(200)));
         }
+
+        // A password back-off is the busy answer with one member more, exactly as the account
+        // calls write it: a page that does not know the mark still reads the wait.
+        let backoff = Reply::<Applied>::Refused(Refusal::TooManyTries(Wait::new(12).unwrap()));
+        assert_eq!(backoff.status(), 429);
+        assert_eq!(encode(&backoff).unwrap().bytes(), br#"{"refused":{"busy":{"retry_after_seconds":12,"too_many_tries":true}}}"#);
+        assert_eq!(read_reply::<Applied>(429, br#"{"refused":{"busy":{"retry_after_seconds":12,"too_many_tries":false}}}"#),
+            Ok(Reply::Refused(Refusal::Busy { retry_after_seconds: Wait::new(12) })));
+        assert_eq!(read_reply::<Applied>(429, br#"{"refused":{"busy":{"retry_after_seconds":null,"too_many_tries":true}}}"#),
+            Err(BadMessage::Form), "a mark with no wait says nothing a page could count down");
     }
 
     fn account_row(id: usize) -> Account {

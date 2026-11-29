@@ -106,6 +106,16 @@ pub(super) fn busy() -> Refusal {
     Refusal::Busy { retry_after_seconds: account::Wait::new(1) }
 }
 
+/// What the password workers' refusal is said as, to an admin asking for a grant: a password
+/// back-off keeps its wait and its mark, so the page can say "too many password attempts" and
+/// count the wait down; anything else is busy, as before.
+fn password_refusal(why: account::Refusal) -> Refusal {
+    match why {
+        account::Refusal::TooManyTries(wait) => Refusal::TooManyTries(wait),
+        _ => busy(),
+    }
+}
+
 /// What a refusal of kept's is said as, to an admin's call.
 pub(super) fn said(denied: Denied) -> Refusal {
     match denied {
@@ -337,7 +347,7 @@ impl Accounts {
                 .await
                 .map_err(|_| busy())??
         };
-        let checked = self.workers.check(&email, PasswordDoor::KnownDevice, Some(device), password, stored).await.map_err(|_| busy())?;
+        let checked = self.workers.check(&email, PasswordDoor::KnownDevice, Some(device), password, stored).await.map_err(password_refusal)?;
         let Password::Match { derived, .. } = checked else { return Err(Refusal::NotAllowed(Denial::WrongPassword)) };
         let clock = self.clock.clone();
         flatten_into(
