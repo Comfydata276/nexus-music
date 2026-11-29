@@ -86,6 +86,8 @@ pub(crate) struct Projection {
     pub(super) choices: step::Shown,
     pub(super) added: notes::Kept,
     pub(super) enabled: bool,
+    pub(super) record_waiting: bool,
+    pub(super) queue_choice: Option<Choice>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -422,6 +424,8 @@ impl Profile {
             choices: self.shown(),
             added: self.visible_added(),
             enabled: self.enabled,
+            record_waiting: !self.outbox.pending().is_empty(),
+            queue_choice: self.writer.waiting_choice(),
         }
     }
 
@@ -555,6 +559,10 @@ impl QueueWriter {
     pub(super) fn resume_queue(&self, shape: u64) -> Option<(u64, QueueClaim)> {
         let choice = self.queue.choice.filter(|choice| choice.shape == shape)?;
         Some((choice.generation, QueueClaim::resume(choice.claim)))
+    }
+
+    pub(super) fn waiting_choice(&self) -> Option<Choice> {
+        self.queue.choice
     }
 
     pub(super) fn clear_queue_choice(&mut self) {

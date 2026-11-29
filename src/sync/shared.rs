@@ -207,6 +207,7 @@ pub(crate) struct Sharing {
     network: RefCell<Option<Session>>,
     network_serial: Cell<u64>,
     record_writing: Cell<bool>,
+    record_waiting: Cell<bool>,
     wanted_off: Cell<bool>,
     released_theme: RefCell<Option<String>>,
     carrying: Cell<bool>,
@@ -337,6 +338,7 @@ impl Controller {
         self.end_shared_queue();
         self.sharing.recent.clear();
         self.sharing.wanted_off.set(false);
+        self.sharing.record_waiting.set(false);
         self.sharing.seed_refusal.borrow_mut().take();
         self.ui.global::<crate::ui::Settings>().set_nexus_refusal(false);
         self.sharing.carrying.set(false);
@@ -400,6 +402,7 @@ impl Controller {
             return self.carry_shared_profile(entry, context.scope());
         }
         let current = current.filter(|now| entry.matches(now.scope()));
+        self.update_sharing_waiting();
         self.shared_recent_life(&entry, current.map(|now| now.life).unwrap_or(entry.life));
         let cap = current.filter(|now| now.verified).map(|now| crate::nexus::sharing_supported(now.scope()));
         let phase = self.sharing.phase.get();
@@ -639,6 +642,7 @@ impl Controller {
         }
         self.ui.global::<crate::ui::Settings>().set_sync(self.sharing.enabled.get());
         self.sharing.wanted_off.set(!on);
+        self.update_sharing_waiting();
         if !on {
             self.suspend_shared_network();
         }
@@ -904,6 +908,8 @@ impl Controller {
     }
 
     fn draw_shared_profile(&self, profile: Projection) {
+        self.sharing.record_waiting.set(profile.record_waiting);
+        self.sharing.player.keep_choice(profile.queue_choice);
         let before = super::shown(&self.settings.borrow());
         let shown = profile.choices;
         {
@@ -931,6 +937,17 @@ impl Controller {
             self.rebuild_tracks();
         }
         self.ui.global::<crate::ui::Settings>().set_sync(profile.enabled);
+        self.update_sharing_waiting();
+    }
+
+    fn update_sharing_waiting(&self) {
+        let Some(current) = crate::app_nexus_calls::current() else { return };
+        let scope = current.scope();
+        let waiting = self.sharing.phase.get() == Phase::Kept
+            && self.sharing.enabled.get() && !self.sharing.wanted_off.get()
+            && self.sharing.entry.borrow().as_ref().is_some_and(|entry| entry.matches(scope))
+            && (self.sharing.record_waiting.get() || self.shared_queue_waiting());
+        crate::nexus::sharing_waiting(scope, waiting);
     }
 }
 

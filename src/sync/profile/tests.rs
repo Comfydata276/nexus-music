@@ -45,6 +45,48 @@ fn temp() -> PathBuf {
 }
 
 #[test]
+fn kept_edits_wait_and_resume_in_order() {
+    let path = temp();
+    let mut profile = draft(true);
+    profile.plan(100).unwrap();
+    Store::initialize(&path, profile).unwrap();
+    let seed = Store::with(&path, Store::reserve_record).unwrap().unwrap();
+    Store::with(&path, |store| store.finish_record(answer(&seed))).unwrap();
+
+    Store::with(&path, |store| {
+        assert!(!store.profile.projection().record_waiting);
+        for (key, at) in [("first", 110), ("second", 111)] {
+            let prior = store.profile.outbox.pending().len();
+            store.profile.choose(step::Change::Pin(key.into()), at).unwrap();
+            store.keep_local(prior)?;
+        }
+        Ok(())
+    }).unwrap();
+    Store::forget();
+    let mut prior_number = seed.number;
+    for (key, revision) in [("first", 2), ("second", 3)] {
+        Store::with(&path, |store| {
+            assert!(store.profile.projection().record_waiting);
+            let write = store.reserve_record()?.unwrap();
+            assert!(matches!(write.payload.item(), Item::Pin { key: found, .. } if found == key));
+            assert!(write.number > prior_number);
+            prior_number = write.number;
+            let reply = record::WriteAnswer { revision, ..answer(&write) };
+            assert_eq!(store.finish_record(reply)?, record::Disposition::Confirmed);
+            Ok(())
+        }).unwrap();
+    }
+    Store::forget();
+    Store::with(&path, |store| {
+        assert!(!store.profile.projection().record_waiting);
+        assert_eq!(store.reserve_record()?, None);
+        Ok(())
+    }).unwrap();
+    Store::forget();
+    Store::remove_test_files(&path);
+}
+
+#[test]
 fn committed_seed_progress_and_playback_keep_the_record_separate() {
     let path = temp();
     let mut profile = draft(true);

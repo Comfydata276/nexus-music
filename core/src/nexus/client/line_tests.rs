@@ -573,9 +573,25 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
     assert_eq!(lost.next_ms, None);
     let retry = drive(&mut client, line::RECONCILE_MS, LineEvent::Refresh { scope });
     assert!(!opens(&retry) && fetches(&retry).is_empty());
+    let idle = drive(&mut client, 2 * line::RECONCILE_MS, LineEvent::Tick { scope });
+    assert!(idle.things.is_empty());
+    assert_eq!(idle.next_ms, None);
 
-    let ask = hello_ask(drive(&mut client, line::RECONCILE_MS + 1, LineEvent::CheckHello { scope }));
-    let regained = answer(&mut client, ask, line::RECONCILE_MS + 2, true);
+    let waiting_at = 2 * line::RECONCILE_MS + 1;
+    let waiting = LineEvent::SharingWaiting { scope, waiting: true };
+    let started = drive(&mut client, waiting_at, waiting);
+    let first_due = waiting_at + line::RECONCILE_MS;
+    assert!(started.things.is_empty());
+    assert_eq!(started.next_ms, Some(first_due));
+    assert!(drive(&mut client, first_due - 1, LineEvent::Refresh { scope }).things.is_empty());
+    let first_check = drive(&mut client, first_due, LineEvent::Tick { scope });
+    let second_due = first_due + line::RECONCILE_MS;
+    assert_eq!(first_check.next_ms, Some(second_due));
+    let still_missing = answer(&mut client, hello_ask(first_check), first_due + 1, false);
+    assert_eq!(still_missing.next_ms, Some(second_due));
+    assert!(drive(&mut client, second_due - 1, LineEvent::Tick { scope }).things.is_empty());
+    let ask = hello_ask(drive(&mut client, second_due, LineEvent::Tick { scope }));
+    let regained = answer(&mut client, ask, second_due + 1, true);
     assert_ne!(opening(&regained).line, permit.line);
     assert_eq!(fetches(&regained).len(), 3);
     assert_eq!(client.app_session().unwrap().scope, scope);

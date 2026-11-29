@@ -233,6 +233,10 @@ pub(crate) fn refresh_sharing(scope: nexus_core::nexus::client::AppScope) {
     signin::line_configuration(nexus_core::nexus::client::LineEvent::Refresh { scope });
 }
 
+pub(crate) fn sharing_waiting(scope: nexus_core::nexus::client::AppScope, waiting: bool) {
+    signin::line_configuration(nexus_core::nexus::client::LineEvent::SharingWaiting { scope, waiting });
+}
+
 pub(crate) fn sharing_fetched(scope: nexus_core::nexus::client::AppScope, fetch: u64, page: Option<nexus_core::nexus::client::LinePage>) {
     signin::line_configuration(nexus_core::nexus::client::LineEvent::Fetched { scope, fetch, page });
 }
