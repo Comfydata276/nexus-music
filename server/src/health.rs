@@ -56,7 +56,7 @@ fn stores(settings: &Settings, kept: &nexus_core::nexus::proto::BackendId) -> Re
         apart::Reading::Unreadable(why) => return Err(format!("The store kept apart can't be read: {why}.")),
     }
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let connection = rusqlite::Connection::open_with_flags(data::place(&settings.data), flags).map_err(|error| format!("The data can't be opened: {}.", data::why(&error)))?;
+    let connection = data::connect(&data::place(&settings.data), flags).map_err(|error| format!("The data can't be opened: {}.", data::why(&error)))?;
     connection.busy_timeout(WAIT).map_err(|error| format!("The data can't be opened: {}.", data::why(&error)))?;
     let mark: i64 = connection.query_row("PRAGMA application_id", [], |row| row.get(0)).map_err(|error| format!("The data can't be read: {}.", data::why(&error)))?;
     if mark != data::APPLICATION_ID {

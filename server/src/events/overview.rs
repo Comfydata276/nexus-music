@@ -124,7 +124,7 @@ pub(super) async fn overview(State(calls): State<Calls>, headers: HeaderMap, bod
 impl Snapshot {
     fn read(self, span: stats::Span) -> Result<stats::Overview, Refusal> {
         let deadline = Instant::now() + READ_TIME;
-        let mut db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        let mut db = data::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .map_err(unavailable)?;
         db.busy_timeout(Duration::from_millis(100)).map_err(unavailable)?;
         db.progress_handler(1_000, Some(move || Instant::now() >= deadline)).map_err(unavailable)?;
