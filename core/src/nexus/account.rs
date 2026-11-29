@@ -32,7 +32,7 @@ pub const PATHS: &[&str] = &[
 ];
 
 pub const EMAIL_MAX_BYTES: usize = 254;
-pub const PASSWORD_MIN_CHARS: usize = 15;
+pub const PASSWORD_MIN_CHARS: usize = 8;
 pub const PASSWORD_MAX_CHARS: usize = 128;
 const PASSWORD_MAX_BYTES: usize = 4 * PASSWORD_MAX_CHARS;
 pub const SECRET_BYTES: usize = 32;

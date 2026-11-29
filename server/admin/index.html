@@ -168,7 +168,7 @@ dd, li { overflow-wrap: anywhere; }
       <label>Setup code <input id="setup-code" inputmode="text" autocomplete="one-time-code" spellcheck="false" required></label>
       <label>Your name <input id="setup-name" autocomplete="off" maxlength="128" required></label>
       <label>Email <input id="setup-email" autocomplete="off" inputmode="email" autocapitalize="none" spellcheck="false" maxlength="254" required></label>
-      <label>New password <input id="setup-password" type="password" autocomplete="new-password" minlength="15" maxlength="256" required></label>
+      <label>New password <input id="setup-password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required></label>
       <button id="setup-submit" type="submit">Create my administrator account</button>
     </form>
   </details>
@@ -340,7 +340,7 @@ dd, li { overflow-wrap: anywhere; }
       <h2 id="code-title">One-time sign-in code</h2>
       <p id="code-person"></p>
       <p id="code-server">Nexus server <strong id="code-origin"></strong></p>
-      <p id="code-instructions">Pass the address and code to them privately. In Nexus Music, they choose “I have a one-time code” on the sign-in screen, enter the Nexus server address and this code, then enter a password of their own at least 15 characters long, twice.</p>
+      <p id="code-instructions">Pass the address and code to them privately. In Nexus Music, they choose “I have a one-time code” on the sign-in screen, enter the Nexus server address and this code, then enter a password of their own at least 8 characters long, twice.</p>
       <p id="code-expiry">The code works once and expires in 7 days. You can see it here just once.</p>
       <p id="code-value"></p>
       <button id="code-done" type="button">Done</button>
@@ -1580,8 +1580,8 @@ dd, li { overflow-wrap: anywhere; }
     byId("setup-code").value = "";
     if (!code || !validName(name) || bytes(address) > 254 ||
         !/^[^\s@\p{Cc}]+@[^\s@\p{Cc}]+$/u.test(address) ||
-        Array.from(password).length < 15 || Array.from(password).length > 128) {
-      writeText(status, "Check the setup code, name and email. Choose a password of at least 15 characters.");
+        Array.from(password).length < 8 || Array.from(password).length > 128) {
+      writeText(status, "Check the setup code, name and email. Choose a password of at least 8 characters.");
       return;
     }
     const request = new AbortController();

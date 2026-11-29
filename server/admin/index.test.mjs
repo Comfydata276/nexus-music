@@ -696,7 +696,7 @@ test("the code instructions match the app fields and preserve the lifetime", () 
   const instructions = html.match(/<p id="code-instructions">([^<]+)<\/p>/)[1];
   assert.match(instructions, /I have a one-time code/);
   assert.match(instructions, /Nexus server address and this code/);
-  assert.match(instructions, /15 characters long, twice/);
+  assert.match(instructions, /8 characters long, twice/);
   assert.doesNotMatch(instructions, /email/);
   assert.match(html, /works once and expires in 7 days/);
 });

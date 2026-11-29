@@ -1425,7 +1425,7 @@ mod tests {
             "One-time code",
             "ABCD EFGH JKMN",
             "Choose a password",
-            "At least 15 characters, and not your email.",
+            "At least 8 characters, and not your email.",
             "The same again",
             "Sign in with my password instead",
             "Try again in ",
@@ -1442,7 +1442,7 @@ mod tests {
         }
         // The hint, directly under the field "Choose a password" (and before "The same again").
         let field = login.find("label: root.code ? \"Choose a password\"").unwrap();
-        let hint = login.find("At least 15 characters").unwrap();
+        let hint = login.find("At least 8 characters").unwrap();
         let again = login.find("text: \"The same again\"").unwrap();
         assert!(field < hint && hint < again);
         assert!(!login[field..hint].contains("Field {"), "nothing between the field and its hint");
