@@ -233,7 +233,7 @@ admin_call!(admin_grant, RequestGrant, admin_grant);
 admin_call!(set_music_login, SetMusicLogin, set_music_login);
 admin_call!(set_music_server, SetMusicServer, set_music_server);
 admin_read_call!(get_music_server, GetMusicServer, get_music_server_as);
-admin_call!(get_navidrome, admin::GetNavidrome, get_navidrome);
+admin_read_call!(get_navidrome, admin::GetNavidrome, get_navidrome);
 admin_read_call!(check_music_server, admin::CheckMusicServer, check_music_server_as);
 admin_call!(change_navidrome, admin::ChangeNavidrome, change_navidrome);
 

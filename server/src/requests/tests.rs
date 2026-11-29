@@ -1276,6 +1276,34 @@ fn an_unreadable_saved_key_never_enables_direct_fallback() {
 }
 
 #[test]
+fn passive_reads_do_not_renew_the_admin_page_session() {
+    let minute = 60_000;
+    for (path, passive) in [admin::GET_NAVIDROME, admin::GET_LIDARR_SETTING, wire::ADMIN_ATTRIBUTION]
+        .into_iter().flat_map(|path| [(path, true), (path, false)])
+    {
+        let offset = Arc::new(AtomicU64::new(0));
+        let clock = {
+            let offset = offset.clone();
+            Arc::new(move || now() + offset.load(Ordering::Relaxed))
+        };
+        let name = path.rsplit('/').next().unwrap();
+        let (server, [code, _, _]) = TestServer::start_with_clock(&format!("passive-{name}-{passive}"), None, clock);
+        let page = server.redeem(code, 1, TEST_PAGE);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "head": { "speaks": [1, 1], "restore": page.restore },
+            "after": null,
+        })).unwrap();
+        let headers = format!("{TEST_PAGE}X-Nexus-Passive: 1\r\n");
+        offset.store(20 * minute, Ordering::Relaxed);
+        let first = server.post(path, Some(&page.signed_in), if passive { &headers } else { TEST_PAGE }, &body);
+        assert_eq!(first.0, 200, "{path}: a live page can read");
+        offset.store(45 * minute, Ordering::Relaxed);
+        let after = server.post(path, Some(&page.signed_in), &headers, &body);
+        assert_eq!(after.0, if passive { 401 } else { 200 }, "{path}: passive={passive}");
+    }
+}
+
+#[test]
 fn attribution_marks_the_exact_release_arrived_only_after_positive_lidarr_evidence() {
     let lidarr = MockLidarr::start();
     let (server, [admin, member, _]) = TestServer::start("attribution-arrival", Some(endpoint(lidarr.address)));

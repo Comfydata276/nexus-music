@@ -248,10 +248,10 @@ enum Plan {
 }
 
 impl Accounts {
-    pub async fn get_navidrome(&self, session: account::Session, request: admin::GetNavidrome) -> Answer {
+    pub async fn get_navidrome(&self, session: account::Session, request: admin::GetNavidrome, passive: bool) -> Answer {
         let internal = self.music.internal.clone();
         let now = (self.clock)();
-        self.read_admin(session, request.head, move |keeper| {
+        self.read_admin_as(session, request.head, passive, move |keeper| {
             let saved = keeper.navidrome();
             let name = Admin::saved(keeper).map_err(not_dealt_with)?.and_then(|admin| Name::new(&admin.name));
             let available = saved_admin(keeper, &internal).is_ok();

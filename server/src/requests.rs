@@ -2872,11 +2872,23 @@ async fn set_requests_enabled(
 }
 
 fn admin_actor(keeper: &mut Keeper, head: &RequestHead, ingress: &Ingress, now: u64) -> Result<(DeviceId, Account), admin::Refusal> {
-    let (_, device, mut actor, kind) = events::authenticated(keeper, head, &ingress.hash, Access::Read, now)
-        .map_err(admin_from_account)?;
+    admin_actor_as(keeper, head, ingress, now, false)
+}
+
+fn admin_actor_as(
+    keeper: &mut Keeper, head: &RequestHead, ingress: &Ingress, now: u64, passive: bool,
+) -> Result<(DeviceId, Account), admin::Refusal> {
+    let (_, device, mut actor, kind) = if passive {
+        // Access::Read in authenticated would already renew the session.
+        let (number, device, actor) = events::signed_in(keeper, head, &ingress.hash).map_err(admin_from_account)?;
+        (number, device, actor, SessionKind::AdminPage)
+    } else {
+        events::authenticated(keeper, head, &ingress.hash, Access::Read, now).map_err(admin_from_account)?
+    };
     ingress.check(&actor, device, kind).map_err(admin_from_account)?;
     actor.request(head.restore, keeper.clock(now), |turn| {
-        turn.admin_read(Bearer { device, hash: &ingress.hash, grant: None })
+        let bearer = Bearer { device, hash: &ingress.hash, grant: None };
+        if passive { turn.admin_peek(bearer) } else { turn.admin_read(bearer) }
     }).apply(|effects| keeper.persist(effects, &[], now))
         .map_err(|_| admin::Refusal::NotDealtWith)?
         .map_err(admin_said)?;
@@ -2917,11 +2929,12 @@ async fn get_lidarr(
         Ok(input) => input,
         Err(why) => return admin_reply::<admin::LidarrSetting>(Err(why)),
     };
+    let passive = crate::admin::is_passive(&headers);
     let clock = service.accounts.clock.clone();
     let endpoint = service.endpoint.clone();
     let address = service.accounts.lidarr.clone();
     let configured = service.accounts.desk.ask(move |keeper| {
-        admin_actor(keeper, &request.head, &ingress, clock())?;
+        admin_actor_as(keeper, &request.head, &ingress, clock(), passive)?;
         let (configured, checked) = match endpoint.as_ref().map(|endpoint| credential(keeper, endpoint)) {
             Some(Ok(Some(key))) => {
                 let checked = keeper.data().lidarr_checked(&key.check_stamp).map_err(|_| admin::Refusal::NotDealtWith)?;
@@ -3016,7 +3029,7 @@ async fn attribution(
 ) -> Response<Body> {
     let finished = async {
         let (request, ingress) = admin_input(&service, caller, &headers, body, wire::read_attribution, |ask| &ask.head)?;
-        read_attributed(&service, request, ingress).await
+        read_attributed(&service, request, ingress, crate::admin::is_passive(&headers)).await
     }.await;
     let reply = match finished {
         Ok(page) => admin::Reply::Done(page),
@@ -3029,7 +3042,7 @@ async fn attribution(
 }
 
 async fn read_attributed(
-    service: &Arc<Requests>, request: wire::AttributionRead, ingress: Ingress,
+    service: &Arc<Requests>, request: wire::AttributionRead, ingress: Ingress, passive: bool,
 ) -> Result<AttributionPage, admin::Refusal> {
     let account = ingress.caller.account;
     let session = ingress.caller.session;
@@ -3037,7 +3050,7 @@ async fn read_attributed(
     let state = service.clone();
     if let Some(after) = request.after {
         return service.accounts.desk.ask(move |keeper| {
-            admin_actor(keeper, &request.head, &ingress, clock())?;
+            admin_actor_as(keeper, &request.head, &ingress, clock(), passive)?;
             lock(&state.books).attribution_next(session, after).map_err(|why| match why {
                 Refusal::SearchAgain => admin::Refusal::NotAllowed(admin::Denial::Conflict),
                 _ => admin::Refusal::NotDealtWith,
@@ -3046,7 +3059,7 @@ async fn read_attributed(
     }
 
     let (mut rows, key, request, ingress) = service.accounts.desk.ask(move |keeper| {
-        admin_actor(keeper, &request.head, &ingress, clock())?;
+        admin_actor_as(keeper, &request.head, &ingress, clock(), passive)?;
         let (rows, key) = if let Some(endpoint) = &state.endpoint {
             let rows = attributed_requests(keeper.data().connection(), &binding(endpoint))
                 .map_err(|_| admin::Refusal::NotDealtWith)?;
@@ -3077,7 +3090,7 @@ async fn read_attributed(
     let clock = service.accounts.clock.clone();
     let state = service.clone();
     service.accounts.desk.ask(move |keeper| {
-        admin_actor(keeper, &request.head, &ingress, clock())?;
+        admin_actor_as(keeper, &request.head, &ingress, clock(), passive)?;
         lock(&state.books).attribution_first(account, session, rows).map_err(|_| admin::Refusal::NotDealtWith)
     }).await.map_err(|_| admin_busy())?
 }

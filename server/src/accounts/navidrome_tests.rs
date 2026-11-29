@@ -254,7 +254,7 @@ impl Rig {
 
     fn setting(&self) -> admin::NavidromeSetting {
         decode(self.bench.runtime.block_on(self.bench.accounts.get_navidrome(
-            self.session(), admin::GetNavidrome { head: bench::head(self.staff.restore) },
+            self.session(), admin::GetNavidrome { head: bench::head(self.staff.restore) }, false,
         )))
     }
 

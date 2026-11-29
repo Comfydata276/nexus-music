@@ -197,14 +197,7 @@ impl Accounts {
         Ok(hash)
     }
 
-    pub(super) async fn read_admin<T: admin::ResultBody + Send + 'static>(
-        &self, session: account::Session, head: RequestHead,
-        read: impl FnOnce(&mut Keeper) -> Result<T, Refusal> + Send + 'static,
-    ) -> Answer {
-        self.read_admin_as(session, head, false, read).await
-    }
-
-    /// The same, checked without renewing the session when the page marks the read passive (A1).
+    /// A checked admin read. Passive reads do not renew the page session.
     pub(super) async fn read_admin_as<T: admin::ResultBody + Send + 'static>(
         &self, session: account::Session, head: RequestHead, passive: bool,
         read: impl FnOnce(&mut Keeper) -> Result<T, Refusal> + Send + 'static,
