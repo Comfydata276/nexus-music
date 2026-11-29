@@ -1234,7 +1234,7 @@ fn lidarr_check_status_survives_restart_and_updates_when_the_same_key_is_checked
 }
 
 #[test]
-fn an_unreadable_saved_key_never_enables_direct_fallback() {
+fn an_unreadable_saved_key_disables_requests_until_replaced() {
     use crate::store::apart::{self, Reading};
     use wire::{AppRoute, RequestError};
 
@@ -1261,7 +1261,7 @@ fn an_unreadable_saved_key_never_enables_direct_fallback() {
             panic!("expected a refusal for the saved key")
         };
         assert_eq!(reason, Refusal::LidarrUnavailable);
-        assert_eq!(wire::app_route(&Err(RequestError::Refused(reason))), AppRoute::Unavailable);
+        assert_eq!(wire::app_route(&Err(RequestError::Refused(reason))), AppRoute::Disabled);
         assert_eq!(server.lidarr_setting(&page), admin::LidarrSetting {
             address: Some(endpoint(lidarr.address).address), configured: true, checked: false,
         });
