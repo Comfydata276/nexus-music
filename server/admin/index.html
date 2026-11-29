@@ -14,6 +14,8 @@
   --overlay: #251e35;
   --line: #2b2338;
   --line-strong: #3d3350;
+  /* A field's edge: at least 4:1 against every surface a field sits on (A1 ruling 9). */
+  --field-line: #857a9c;
   --text: #f3effa;
   --muted: #a89fbb;
   --faint: #8a81a0;
@@ -79,7 +81,7 @@ select { font-weight: 400; }
 input, select {
   font: inherit; color: var(--text); width: 100%;
   min-height: 2.75rem; margin-top: .35rem; padding: .55rem .8rem;
-  background: var(--ink); border: 1px solid var(--line-strong); border-radius: 10px;
+  background: var(--ink); border: 1px solid var(--field-line); border-radius: 10px;
 }
 input:focus-visible, select:focus-visible { outline: 2px solid var(--violet-bright); outline-offset: 0; border-color: transparent; }
 input[aria-invalid="true"] { border-color: var(--red); }
@@ -336,6 +338,15 @@ dialog input, dialog select { background: var(--ink); }
   .area-head > button { width: 100%; }
 }
 
+@media (max-width: 40rem) {
+  /* On a phone the toast is short; the full words stay by the action that caused them. */
+  .toast { inset: auto .75rem .75rem .75rem; width: auto; padding: .5rem .5rem .5rem .8rem; gap: .5rem; }
+  .toast p {
+    font-size: .86rem; font-weight: 600; padding-top: .45rem;
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
@@ -418,6 +429,16 @@ dialog input, dialog select { background: var(--ink); }
   </div>
 </div>
 
+<div id="resume-view" class="gate" hidden>
+  <div class="gate-card">
+    <div class="brand">
+      <span class="mark" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M7 17V10M12 17V6M17 17v-4"/></svg></span>
+      <span><span class="brand-name">Nexus Music</span><br><span class="brand-sub">Server admin</span></span>
+    </div>
+    <p class="lede center" role="status">Checking your sign-in…</p>
+  </div>
+</div>
+
 <div id="admin" class="shell" hidden>
   <aside class="rail">
     <div class="rail-top">
@@ -467,6 +488,7 @@ dialog input, dialog select { background: var(--ink); }
         </div>
         <button id="add-open" type="button">Add an account</button>
       </div>
+      <p class="error" id="add-error" role="alert"></p>
       <p id="accounts-status" class="note" role="status"></p>
       <ul id="accounts-list" class="people"></ul>
       <div class="list-foot">
@@ -536,6 +558,7 @@ dialog input, dialog select { background: var(--ink); }
           <button id="navidrome-open" class="quiet" type="button">Add the admin sign-in</button>
           <button id="navidrome-forget" class="quiet danger" type="button" hidden>Remove the admin sign-in</button>
         </div>
+        <p class="error" id="navidrome-forget-error" role="alert"></p>
         <form id="navidrome-form" method="post" autocomplete="off" novalidate hidden>
           <div class="field">
             <label for="navidrome-user">Navidrome admin user name</label>
@@ -610,7 +633,7 @@ dialog input, dialog select { background: var(--ink); }
       <div class="area-head">
         <div>
           <h1 id="listening-title" tabindex="-1">Listening</h1>
-          <p>What people have played. It updates by itself every 20 seconds while you’re here.</p>
+          <p>What people have played, newest first.</p>
         </div>
       </div>
       <div class="panel">
@@ -627,7 +650,11 @@ dialog input, dialog select { background: var(--ink); }
           </label>
         </div>
         <p id="listening-status" class="note" role="status"></p>
-        <div class="actions"><button id="listening-retry" type="button" class="quiet" hidden>Try again</button></div>
+        <p id="listening-live" class="note live" aria-live="polite"></p>
+        <div class="actions">
+          <button id="listening-retry" type="button" class="quiet" hidden>Try again</button>
+          <button id="listening-resume" type="button" class="quiet" hidden>Back to the newest, updating live</button>
+        </div>
       </div>
       <div id="listening-results" hidden>
         <div class="panel">
@@ -693,7 +720,10 @@ dialog input, dialog select { background: var(--ink); }
         <h2 id="you-name"></h2>
         <p id="you-email" class="note"></p>
         <p class="note">This page signs you out after 30 minutes without use, or when you sign out.</p>
-        <div class="actions"><button id="signout-you" class="quiet" type="button">Sign out</button></div>
+        <div class="actions">
+          <button id="signout-you" class="quiet" type="button">Sign out</button>
+          <a class="button quiet" id="you-guide" href="#guide">Open the setup guide</a>
+        </div>
       </section>
       <section class="panel" aria-labelledby="you-music-title">
         <h2 id="you-music-title">Your Navidrome sign-in</h2>
@@ -802,6 +832,7 @@ dialog input, dialog select { background: var(--ink); }
     <p id="code-server">Nexus server <strong id="code-origin"></strong></p>
     <p id="code-instructions">Pass the address and code to them privately. In Nexus Music, they choose “I have a one-time code” on the sign-in screen, enter the Nexus server address and this code, then enter a password of their own at least 8 characters long, twice.</p>
     <p id="code-expiry" class="note">The code works once and expires in 7 days. You can see it here just once.</p>
+    <p class="error" id="code-copy-error" role="alert"></p>
     <div class="actions">
       <button id="code-copy" type="button" class="quiet">Copy code</button>
       <button id="code-done" type="button">Done</button>
@@ -898,8 +929,6 @@ dialog input, dialog select { background: var(--ink); }
   let loginAccount = null;
   let draft = null;
   let changing = false;
-  let approval = null;
-  let approvalTimer;
   let area = null;
   let serverChecked = false;
   const areas = ["guide", "accounts", "navidrome", "requests", "listening", "diagnostics", "you"];
@@ -944,9 +973,11 @@ dialog input, dialog select { background: var(--ink); }
     }
   }
 
-  function post(path, body, signal, bearer) {
+  function post(path, body, signal, bearer, passive = false) {
     const headers = { "Content-Type": "application/json", "X-Nexus-Admin": "1" };
     if (bearer) headers.Authorization = "Bearer " + bearer;
+    /* A read nobody asked for: the server checks the session without renewing it. */
+    if (passive) headers["X-Nexus-Passive"] = "1";
     return fetch(path, {
       method: "POST", headers, body, signal,
       mode: "cors", credentials: "omit", redirect: "error",
@@ -1071,7 +1102,9 @@ dialog input, dialog select { background: var(--ink); }
     if (!session) return false;
     const elapsed = Date.now() - session.lastUse;
     if (elapsed >= 0 && elapsed < idleLimit) return true;
+    const ended = session;
     endSession("Your session has ended. Sign in again.");
+    revoke(ended);
     return false;
   }
 
@@ -1097,6 +1130,16 @@ dialog input, dialog select { background: var(--ink); }
     keepSession();
     const remaining = idleLimit - (Date.now() - session.lastUse);
     idleTimer = setTimeout(armIdleTimer, Math.min(30_000, remaining));
+  }
+
+  /* 30 minutes after the last real use the session ends on the server too, not only here. */
+  function revoke(ended) {
+    if (!ended) return;
+    const requestId = crypto.getRandomValues(new BigUint64Array(1))[0] || 1n;
+    const body = '{"head":{"speaks":[1,1],"restore":' + ended.restore + '},"request_id":' + requestId + ',"revoke":null}';
+    try {
+      post("/nexus/api/signout", body, undefined, ended.bearer).catch(() => {});
+    } catch {}
   }
 
   function endSession(text) {
@@ -1130,7 +1173,7 @@ dialog input, dialog select { background: var(--ink); }
     const started = Date.now();
     const response = await post(path, json({
       head: { speaks: [1, 1], restore: current.restore }, ...fields,
-    }), current.controller.signal, current.bearer);
+    }), current.controller.signal, current.bearer, passive);
     if (session !== current || !checkIdle()) throw new Error();
     const reply = response.body && await readReply(response, response.status === 200 ? max : 4096).catch(error => {
       if (response.status === 401) return null;
@@ -1273,7 +1316,7 @@ dialog input, dialog select { background: var(--ink); }
     };
   }
 
-  async function loadPage(pager, path, decode, section) {
+  async function loadPage(pager, path, decode, section, passive = false) {
     const current = session;
     if (!current || pager.more.disabled) return;
     pager.more.disabled = true;
@@ -1282,7 +1325,7 @@ dialog input, dialog select { background: var(--ink); }
     const currentPage = () => session === current && pager.generation === generation;
     writeText(pager.status, "Loading " + section + "…");
     try {
-      const result = await readAdmin(current, path, { after: pager.after }, 1024 * 1024);
+      const result = await readAdmin(current, path, { after: pager.after }, 1024 * 1024, passive);
       if (!currentPage()) return;
       if (!Array.isArray(result.rows) || result.rows.length > 500 ||
           typeof result.more !== "boolean" || (result.more && result.rows.length === 0)) throw new Error();
@@ -1301,6 +1344,7 @@ dialog input, dialog select { background: var(--ink); }
         if (pager === accountPage) renderAccount(row);
         else renderDevice(row);
       }
+      refocus();
       pager.after = after;
       pager.more.hidden = !result.more;
       writeText(pager.more, "Load more " + section);
@@ -1373,6 +1417,8 @@ dialog input, dialog select { background: var(--ink); }
   function clearListeningResults() {
     byId("listening-results").hidden = true;
     byId("listening-retry").hidden = true;
+    byId("listening-resume").hidden = true;
+    writeText(byId("listening-live"), "");
     writeText(byId("listening-total"), "");
     writeText(byId("listening-limit"), "");
     writeText(byId("listening-status"), "");
@@ -1498,6 +1544,17 @@ dialog input, dialog select { background: var(--ink); }
       kind === "recent" ? "No recent plays in this period." : "Nobody has started a song in this period.");
   }
 
+  /* Live updates and older plays (A1 ruling 7): while older plays or more people are shown the
+     list holds still, and the page says so, with one press back to the newest. */
+  function showLive() {
+    const paused = Boolean(listening?.paged);
+    writeText(byId("listening-live"), !listening?.top ? "" : paused
+      ? "Updates are paused while older plays or more people are shown."
+      : "Updates by itself every 20 seconds.");
+    byId("listening-live").className = "note live" + (paused ? " warn" : "");
+    byId("listening-resume").hidden = !paused;
+  }
+
   function armListening() {
     clearTimeout(listeningTimer);
     if (!session || area !== "listening") return;
@@ -1550,6 +1607,7 @@ dialog input, dialog select { background: var(--ink); }
       writeText(byId("listening-status"), "");
       byId("listening-retry").hidden = true;
       byId("listening-results").hidden = false;
+      showLive();
       armListening();
     } catch (error) {
       if (session !== current) return;
@@ -1573,6 +1631,7 @@ dialog input, dialog select { background: var(--ink); }
     if (!current || !view || next === null || more.disabled) return;
     more.disabled = true;
     view.paged = true;
+    showLive();
     writeText(status, "Loading…");
     try {
       const reply = await readAdmin(current, "/nexus/api/admin/listening", {
@@ -1600,16 +1659,21 @@ dialog input, dialog select { background: var(--ink); }
   listeningDays.addEventListener("change", () => loadListening());
   listeningTop.addEventListener("change", renderListeningTop);
   byId("listening-retry").addEventListener("click", () => loadListening());
+  byId("listening-resume").addEventListener("click", () => {
+    void loadListening();
+    byId("listening-title").focus();
+  });
   for (const kind of Object.keys(listeningLists)) {
     byId("listening-" + kind + "-more").addEventListener("click", () => moreListening(kind));
   }
 
-  function loadAccounts() {
-    return loadPage(accountPage, "/nexus/api/admin/accounts", accountRow, "accounts");
+  /* Loads nobody asked for (start, a refresh after a change, a background poll) are passive. */
+  function loadAccounts(passive = true) {
+    return loadPage(accountPage, "/nexus/api/admin/accounts", accountRow, "accounts", passive);
   }
 
-  function loadDevices() {
-    return loadPage(devicePage, "/nexus/api/admin/devices", deviceRow, "devices");
+  function loadDevices(passive = true) {
+    return loadPage(devicePage, "/nexus/api/admin/devices", deviceRow, "devices", passive);
   }
 
   /* The music server's two addresses and their checks. */
@@ -1627,15 +1691,33 @@ dialog input, dialog select { background: var(--ink); }
     if (detail) box.append(element("p", "", detail));
   }
 
+  /* A verdict is shown only beside the address it was made for (A1 ruling 4): a new address
+     makes any check still running obsolete, and a fresh one runs once the old one is done. */
+  const checkRuns = { server: 0, apps: 0 };
+  const checkBusy = { server: false, apps: false };
+  const checkAgain = { server: null, apps: null };
+
+  function forgetCheck(target) {
+    checkRuns[target]++;
+    byId("check-" + target + "-result").replaceChildren();
+  }
+
   async function checkMusic(target, passive = false) {
     const current = session;
     const button = byId("check-" + target);
-    if (!current || button.disabled) return;
-    button.disabled = true;
+    if (!current) return;
     showCheck(target, "Checking…", "none", "");
+    if (checkBusy[target]) {
+      checkRuns[target]++;
+      checkAgain[target] = { passive: passive && (checkAgain[target]?.passive ?? true) };
+      return;
+    }
+    checkBusy[target] = true;
+    button.disabled = true;
+    const run = ++checkRuns[target];
     try {
       const reply = await readAdmin(current, "/nexus/api/admin/check-music-server", { target }, 4096, passive);
-      if (session !== current) return;
+      if (session !== current || run !== checkRuns[target]) return;
       if (reply.target !== target || !Object.hasOwn(reachWords, reply.reach)) throw new Error();
       const [kind, text, detail] = reachWords[reply.reach];
       const unreachable = target === "server"
@@ -1650,10 +1732,16 @@ dialog input, dialog select { background: var(--ink); }
           reply.reach === "music_server" ? false : shown === "bad" ? true : "warn");
       }
     } catch (error) {
-      if (session !== current) return;
+      if (session !== current || run !== checkRuns[target]) return;
       showCheck(target, "Couldn’t check", "bad", error instanceof AdminProblem ? error.message : "Check your connection and try again.");
     } finally {
-      if (session === current) button.disabled = false;
+      if (session === current) {
+        checkBusy[target] = false;
+        button.disabled = false;
+        const again = checkAgain[target];
+        checkAgain[target] = null;
+        if (again) void checkMusic(target, again.passive);
+      }
     }
   }
 
@@ -1663,10 +1751,11 @@ dialog input, dialog select { background: var(--ink); }
   async function loadMusic(current) {
     writeText(musicStatus, "Loading…");
     try {
-      const result = await readAdmin(current, "/nexus/api/admin/music-server", {}, 4096);
+      const result = await readAdmin(current, "/nexus/api/admin/music-server", {}, 4096, true);
       if (session !== current) return;
       if (typeof result.internal !== "string" ||
           (result.public !== null && typeof result.public !== "string")) throw new Error();
+      if (musicAddress && musicAddress.public !== result.public && !checkBusy.apps) forgetCheck("apps");
       musicAddress = result;
       byId("address-open").hidden = false;
       writeText(byId("address-open"), result.public === null ? "Set address" : "Change");
@@ -1683,7 +1772,7 @@ dialog input, dialog select { background: var(--ink); }
   async function loadDiagnostics(current) {
     writeText(diagnostics, "Loading…");
     try {
-      const result = await readAdmin(current, "/nexus/api/admin/diagnostics-default", {}, 4096);
+      const result = await readAdmin(current, "/nexus/api/admin/diagnostics-default", {}, 4096, true);
       if (session !== current) return;
       if (typeof result.enabled !== "boolean") throw new Error();
       diagnosticsEnabled = result.enabled;
@@ -1695,9 +1784,9 @@ dialog input, dialog select { background: var(--ink); }
     }
   }
 
-  accountPage.more.addEventListener("click", loadAccounts);
-  requestsMore.addEventListener("click", loadAccounts);
-  devicePage.more.addEventListener("click", loadDevices);
+  accountPage.more.addEventListener("click", () => loadAccounts(false));
+  requestsMore.addEventListener("click", () => loadAccounts(false));
+  devicePage.more.addEventListener("click", () => loadDevices(false));
 
   function makeButton(label, click, kind = "") {
     const button = document.createElement("button");
@@ -1708,6 +1797,45 @@ dialog input, dialog select { background: var(--ink); }
     return button;
   }
 
+  /* Focus is never dropped (A1 ruling 6): a control drawn again keeps its key, and focus goes
+     back to the control with that key, or to its nearest surviving neighbour. */
+  const controls = new Map();
+  let lastFocus = null;
+
+  function remember(key, node) {
+    node.nexusKey = key;
+    controls.set(key, node);
+    return node;
+  }
+
+  function keyedButton(key, label, click, kind = "") {
+    return remember(key, makeButton(label, click, kind));
+  }
+
+  document.addEventListener("focusin", event => {
+    const target = event.target;
+    if (!target || target.closest?.("dialog")) return;
+    const key = target.nexusKey ?? (target.id ? "#" + target.id : null);
+    if (key) lastFocus = key;
+  });
+
+  function refocus() {
+    if (!lastFocus || !session || [grantDialog, codeDialog, loginDialog, addDialog, reportsDialog].some(each => each.open)) return;
+    const active = document.activeElement;
+    const lost = !active || active === document.body || active.isConnected === false ||
+      (active.nexusKey === lastFocus && controls.get(lastFocus) !== active);
+    if (!lost) return;
+    let target = lastFocus.startsWith("#") ? byId(lastFocus.slice(1)) : controls.get(lastFocus);
+    if (!target || target.isConnected === false || target.hidden) {
+      const [kind, id] = lastFocus.split(":");
+      target = kind === "account" ? controls.get("account:" + id + ":summary") : null;
+      if (!target || target.isConnected === false) {
+        target = byId(area === "navidrome" ? "navidrome-area-title" : (area ?? "accounts") + "-title");
+      }
+    }
+    target?.focus();
+  }
+
   function musicChip(row, job) {
     if (job?.waiting) return element("span", "state warn", "Navidrome change waiting");
     const [text, kind] = musicStates[row.music];
@@ -1715,7 +1843,7 @@ dialog input, dialog select { background: var(--ink); }
   }
 
   /* The Navidrome group of a person: their state in a sentence and the two ways to set it. */
-  function musicGroup(row, own, where) {
+  function musicGroup(row, own, where, prefix) {
     const account = row.after;
     const job = navidrome?.pending.find(item => item.account === account);
     const group = element("section", "group");
@@ -1726,23 +1854,23 @@ dialog input, dialog select { background: var(--ink); }
     }
     const buttons = element("div", "actions");
     if (job?.waiting) {
-      navidromeActions(buttons, job, where);
+      navidromeActions(buttons, job, where, prefix);
     } else {
       if (row.music === "none_set" || row.music === "type_again") {
         if (navidrome?.available) {
-          buttons.append(makeButton(own ? "Make my Navidrome account" : "Make their Navidrome account",
+          buttons.append(keyedButton(prefix + ":make", own ? "Make my Navidrome account" : "Make their Navidrome account",
             () => openLogin(account, row, true, where)));
         }
       }
       if (row.managed) {
-        buttons.append(makeButton(own ? "Give me a new Navidrome password" : "Give them a new Navidrome password", () => reviewNavidrome(
+        buttons.append(keyedButton(prefix + ":renew", own ? "Give me a new Navidrome password" : "Give them a new Navidrome password", () => reviewNavidrome(
           { renew: account }, "Give a new Navidrome password",
           ["Give ", ...personParts(row), " a new Navidrome password. Their devices get it the next time they connect."],
           { saved: result => navidromeResult(result, "New Navidrome password given."), refresh: "accounts", where },
         )));
       }
       if (!row.managed || row.music === "managed_unavailable") {
-        buttons.append(makeButton(own ? "Use my existing Navidrome account" : "Use their existing Navidrome account", () => openLogin(account, row, false, where)));
+        buttons.append(keyedButton(prefix + ":use", own ? "Use my existing Navidrome account" : "Use their existing Navidrome account", () => openLogin(account, row, false, where)));
       }
     }
     group.append(buttons);
@@ -1758,7 +1886,7 @@ dialog input, dialog select { background: var(--ink); }
 
     const item = document.createElement("li");
     const card = element("details", "person");
-    const summary = document.createElement("summary");
+    const summary = remember("account:" + account + ":summary", document.createElement("summary"));
     const who = element("div", "who");
     const name = element("span", "name", outside(row.name));
     const tags = element("span", "tags");
@@ -1771,15 +1899,11 @@ dialog input, dialog select { background: var(--ink); }
     chevron.ariaHidden = "true";
     const right = element("div", "head-right", musicChip(row, job), chevron);
     summary.append(who, right);
-    const error = element("p", "error");
-    error.role = "alert";
-    const where = () => {
-      card.open = true;
-      return error;
-    };
+    const error = errorBox("account:" + account);
+    const where = keyed("account:" + account, () => { card.open = true; });
 
     const body = element("div", "person-body");
-    body.append(musicGroup(row, own, where));
+    body.append(musicGroup(row, own, where, "account:" + account));
 
     const devices = element("section", "group");
     const deviceList = element("ul", "devices");
@@ -1793,12 +1917,12 @@ dialog input, dialog select { background: var(--ink); }
     manage.append(element("h3", "", "Account"));
     const buttons = element("div", "actions");
     buttons.append(
-      makeButton("Reset password", () => reviewChange("reset-password", { account }, account, "Reset password",
+      keyedButton("account:" + account + ":reset", "Reset password", () => reviewChange("reset-password", { account }, account, "Reset password",
         ["Sign ", ...personParts(row), " out everywhere and make a new one-time code for them.",
           row.managed ? " This server also gives them a new Navidrome password." : ""],
-        { codeFor: row, where, saved: result => result.navidrome ?
+        { codeFor: row, where, selfReset: own, saved: result => result.navidrome ?
           "Password reset. " + cutoffFeedback(result) + " " + navidromeProblem(result) : "Password reset.",
-          refresh: "accounts" })),
+          refresh: "accounts-and-devices" })),
     );
     if (own) {
       manage.append(element("p", "note",
@@ -1806,7 +1930,7 @@ dialog input, dialog select { background: var(--ink); }
     } else {
       const admin = !row.admin;
       const roleLabel = admin ? "Make administrator" : "Remove administrator access";
-      buttons.append(makeButton(roleLabel, () => {
+      buttons.append(keyedButton("account:" + account + ":admin", roleLabel, () => {
         const body = { account, admin };
         reviewChange("set-admin", body, body, roleLabel,
           [admin ? "Let " : "Stop ", ...personParts(row), admin ? " manage this server." : " from managing this server."],
@@ -1818,7 +1942,7 @@ dialog input, dialog select { background: var(--ink); }
       const danger = element("div", "actions danger-zone");
       const enabled = !row.enabled;
       const switchLabel = enabled ? "Switch account on" : "Switch account off";
-      danger.append(makeButton(switchLabel, () => {
+      danger.append(keyedButton("account:" + account + ":switch", switchLabel, () => {
         const body = { account, enabled };
         reviewChange("set-account-enabled", body, body, switchLabel,
           [enabled ? "Let " : "Sign out ", ...personParts(row),
@@ -1829,7 +1953,7 @@ dialog input, dialog select { background: var(--ink); }
               enabled ? "Account switched on. They can sign in again." : "Account switched off.",
             refresh: "accounts-and-devices", where });
       }, enabled ? "" : "danger"));
-      danger.append(makeButton("Remove account", () => reviewChange("delete-account", { account }, account, "Remove account",
+      danger.append(keyedButton("account:" + account + ":remove", "Remove account", () => reviewChange("delete-account", { account }, account, "Remove account",
         ["Remove ", ...personParts(row), " and their listening history from this server."],
         { note: row.managed ?
             "Leave the box clear to keep their Navidrome account. This server gives it a new password so their devices stop playing. You can’t undo removing the Nexus account." :
@@ -1848,11 +1972,7 @@ dialog input, dialog select { background: var(--ink); }
 
     if (own) {
       const self = byId("you-music");
-      self.replaceChildren(musicGroup(row, true, () => byId("you-music-error")));
-      const selfError = element("p", "error");
-      selfError.id = "you-music-error";
-      selfError.role = "alert";
-      self.append(selfError);
+      self.replaceChildren(musicGroup(row, true, keyed("you"), "you"), errorBox("you"));
       writeText(byId("you-name"), outside(row.name));
     }
 
@@ -1861,12 +1981,12 @@ dialog input, dialog select { background: var(--ink); }
     const requestButtons = element("div", "actions");
     const mayRequest = !row.requestsEnabled;
     const requestLabel = mayRequest ? "Allow requests" : "Turn requests off";
-    const requestError = element("p", "error");
-    requestButtons.append(makeButton(requestLabel, () => {
+    const requestError = errorBox("requests:" + account);
+    requestButtons.append(keyedButton("requests:" + account, requestLabel, () => {
       const body = { account, enabled: mayRequest };
       reviewChange("set-requests-enabled", body, body, requestLabel,
         [mayRequest ? "Let " : "Stop ", ...personParts(row), mayRequest ? " request music." : " from requesting music."],
-        { saved: mayRequest ? "Requests turned on." : "Requests turned off.", refresh: "accounts", where: () => requestError });
+        { saved: mayRequest ? "Requests turned on." : "Requests turned off.", refresh: "accounts", where: keyed("requests:" + account) });
     }));
     requestRow.append(said, requestButtons, requestError);
     requests.append(requestRow);
@@ -1882,7 +2002,7 @@ dialog input, dialog select { background: var(--ink); }
     if (row.session === null || row.session === session.id) return;
     const buttons = element("div", "actions");
     const label = row.page ? "Sign this admin page out" : "Sign this device out";
-    buttons.append(makeButton(label, () => {
+    buttons.append(keyedButton("account:" + row.after.account + ":device:" + row.after.device, label, () => {
       const body = { ...row.after, session: row.session };
       const owner = accountNames.get(row.after.account);
       const person = owner ? [" (", outside(owner), ")"] : [];
@@ -1892,7 +2012,7 @@ dialog input, dialog select { background: var(--ink); }
         "It can still reach Navidrome until that person’s Navidrome password changes. Downloaded music stays on the device.";
       reviewChange("force-out", body, body, label, summary,
         { note, saved: row.page ? "Other admin page signed out." : "Device signed out of Nexus Music.", refresh: "devices",
-          where: () => byId("devices-status") });
+          where: keyed("account:" + row.after.account) });
     }));
     entry.append(buttons);
   }
@@ -1912,6 +2032,7 @@ dialog input, dialog select { background: var(--ink); }
     writeText(byId("music-login-account"), "");
     writeText(byId("music-login-error"), "");
     if (loginDialog.open) loginDialog.close();
+    refocus();
   }
 
   function openLogin(account, person, create = false, where = null, problem = "", name = null) {
@@ -1937,24 +2058,6 @@ dialog input, dialog select { background: var(--ink); }
     (problem && !create ? byId("music-password") : byId("music-user")).focus();
   }
 
-  function clearApproval() {
-    clearTimeout(approvalTimer);
-    approval = null;
-  }
-
-  function approvedPassword() {
-    if (approval) {
-      const age = Date.now() - approval.typed;
-      if (age >= 0 && age < 10 * 60 * 1000) return approval.password;
-      clearApproval();
-    }
-    return null;
-  }
-
-  function togglePasswordPrompt(show) {
-    grantLabel.hidden = !show;
-    grantPassword.disabled = !show;
-  }
 
   function grantBusy(text) {
     byId("grant-commit").disabled = Boolean(text);
@@ -1974,6 +2077,7 @@ dialog input, dialog select { background: var(--ink); }
     writeText(byId("grant-note"), "");
     writeText(grantError, "");
     if (grantDialog.open) grantDialog.close();
+    refocus();
   }
 
   function reviewChange(path, change, target, label, summary, options) {
@@ -1993,18 +2097,39 @@ dialog input, dialog select { background: var(--ink); }
     writeText(grantError, "");
     const where = options.where?.();
     if (where) writeText(where, "");
-    const ask = !approvedPassword();
-    togglePasswordPrompt(ask);
+    if (options.where?.key) clearKept(options.where.key);
     grantDialog.showModal();
-    (ask ? grantPassword : byId("grant-commit")).focus();
+    grantPassword.focus();
+  }
+
+  /* Resetting your own password ends this session on the server. */
+  let resetEnding = null;
+
+  function endAfterOwnReset() {
+    session?.controller.abort();
+    session = null;
+    dropKeptSession();
+    for (const timer of [idleTimer, navidromeTimer, listeningTimer]) clearTimeout(timer);
+    resetEnding = setTimeout(finishOwnReset, idleLimit);
+  }
+
+  function finishOwnReset() {
+    if (!resetEnding) return;
+    clearTimeout(resetEnding);
+    resetEnding = null;
+    forgetSession();
+    signinStatus("Your password was reset. In Nexus Music, use the one-time code to choose a new password, then sign in here with it.");
   }
 
   function clearCode() {
+    writeText(byId("code-copy-error"), "");
     writeText(byId("code-result"), "");
     writeText(codeValue, "");
     writeText(codePerson, "");
     writeText(codeOrigin, "");
     if (codeDialog.open) codeDialog.close();
+    if (resetEnding) finishOwnReset();
+    refocus();
   }
 
   function showCode(code, person) {
@@ -2028,9 +2153,12 @@ dialog input, dialog select { background: var(--ink); }
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
+      writeText(byId("code-copy-error"), "");
       message("Code copied. Paste it to them privately.");
     } catch {
-      message("Couldn’t copy. Select the code and copy it yourself.", false, true);
+      const said = "This browser didn’t allow copying. Select the code and copy it yourself.";
+      writeText(byId("code-copy-error"), said);
+      message(said, false, true);
     }
   });
 
@@ -2040,7 +2168,7 @@ dialog input, dialog select { background: var(--ink); }
     accountNames.clear();
     accountRows.clear();
     deviceHomes.clear();
-    void loadNavidrome(current).then(() => { if (session === current) void loadAccounts(); });
+    void loadNavidrome(current, true).then(() => { if (session === current) void loadAccounts(); });
   }
 
   function refreshAfter(current, view) {
@@ -2093,10 +2221,44 @@ dialog input, dialog select { background: var(--ink); }
     return error instanceof AdminProblem ? error.message : fallback;
   }
 
+  /* A failure stays by its action until it is fixed or the action is tried again (A1 ruling 5). */
+  const keptErrors = new Map();
+  const errorBoxes = new Map();
+
+  function errorBox(key) {
+    const box = element("p", "error");
+    box.role = "alert";
+    errorBoxes.set(key, box);
+    writeText(box, keptErrors.get(key) ?? "");
+    return box;
+  }
+
+  /* Where a failure is written: the box of `key`, which survives the row being drawn again. */
+  function keyed(key, reveal = () => {}) {
+    const where = () => {
+      reveal();
+      return errorBoxes.get(key);
+    };
+    where.key = key;
+    return where;
+  }
+
+  function clearKept(key) {
+    keptErrors.delete(key);
+    const box = errorBoxes.get(key);
+    if (box) writeText(box, "");
+  }
+
+  function keepFailure(proposed, text) {
+    const key = proposed.options.where?.key;
+    if (key) keptErrors.set(key, text);
+    inline(proposed.options.where?.(), text);
+  }
+
   function fail(proposed, text) {
     message(text, true, true);
+    keepFailure(proposed, text);
     if (proposed.options.fix) proposed.options.fix(text);
-    else inline(proposed.options.where?.(), text);
   }
 
   byId("grant-form").addEventListener("submit", async event => {
@@ -2114,22 +2276,19 @@ dialog input, dialog select { background: var(--ink); }
     if (!current || !proposed || changing) return;
     proposed = { ...proposed, sent: false };
 
-    let confirmed = approvedPassword();
-    if (!confirmed) {
-      if (!typed || Array.from(typed).length > 128) {
-        togglePasswordPrompt(true);
-        grantPassword.focus();
-        writeText(grantError, "Type your Nexus password to confirm this change.");
-        return;
-      }
-      confirmed = typed;
-      approval = { password: confirmed, typed: Date.now() };
-      approvalTimer = setTimeout(clearApproval, 10 * 60 * 1000);
+    /* The admin's own password confirms this one change, then is dropped (A1 ruling 3). */
+    let confirmed = typed;
+    if (!confirmed || Array.from(confirmed).length > 128) {
+      grantPassword.focus();
+      writeText(grantError, "Type your Nexus password to confirm this change.");
+      return;
     }
 
     changing = true;
     writeText(grantError, "");
     grantBusy("Saving…");
+    const then = proposed.options.then;
+    const kept = then ? confirmed : null;
     try {
       const request = applyChange(current, proposed, confirmed);
       confirmed = null;
@@ -2140,8 +2299,8 @@ dialog input, dialog select { background: var(--ink); }
       /* The Nexus part done and the Navidrome part waiting is a warning, not a failure. */
       let failed = saved.navidrome && saved.navidrome !== "still_finishing" && saved.navidrome !== "abandoned"
         ? (saved.nexus_changed || saved.code ? "warn" : true) : false;
-      if (proposed.options.then) {
-        const more = await proposed.options.then(current, saved);
+      if (then) {
+        const more = await then(current, saved, kept);
         if (session !== current) return;
         if (more) {
           feedback += " " + more.text;
@@ -2151,18 +2310,21 @@ dialog input, dialog select { background: var(--ink); }
       cancelChange();
       if (proposed.options.done) proposed.options.done(saved);
       message(feedback, false, failed);
-      if (failed) inline(proposed.options.where?.(), feedback);
+      if (failed) keepFailure(proposed, feedback);
       if (proposed.options.codeFor) {
         writeText(byId("code-result"), feedback);
         showCode(saved.code, proposed.options.codeFor);
       }
+      if (proposed.options.selfReset) {
+        /* Resetting your own password ends this session: keep the code on screen until it is dismissed. */
+        endAfterOwnReset();
+        return;
+      }
       refreshAfter(current, proposed.options.refresh);
     } catch (error) {
       if (session !== current) return;
-      if (!proposed.sent || error.reason === "grant_required") clearApproval();
       if (error.reason === "wrong_password" && !proposed.sent) {
         grantBusy("");
-        togglePasswordPrompt(true);
         writeText(grantError, error.message);
         message(error.message, false, true);
         grantPassword.focus();
@@ -2181,12 +2343,13 @@ dialog input, dialog select { background: var(--ink); }
       if (proposed.path === "set-requests-enabled" && proposed.sent) {
         refreshAfter(current, "accounts");
         if (error.reason === "grant_required" || error.reason === "conflict") {
-          message("The setting may have changed in another tab. Check it under Requests.", true, true);
+          fail(proposed, "The setting may have changed in another tab. The list now shows the current setting; change it again if needed.");
           return;
         }
       }
       fail(proposed, failure(proposed, error));
     } finally {
+      confirmed = null;
       if (session === current) {
         changing = false;
         grantBusy("");
@@ -2339,10 +2502,10 @@ dialog input, dialog select { background: var(--ink); }
       " Their devices may still be able to play. Check their access in Navidrome." : ""];
   }
 
-  function navidromeActions(container, job, where = () => byId("navidrome-jobs-error")) {
+  function navidromeActions(container, job, where = () => byId("navidrome-jobs-error"), prefix = "job:" + job.account) {
     container.append(
-      makeButton("Resume Navidrome change", () => resumeNavidrome(job.account, where)),
-      makeButton("Abandon this Navidrome change", () => reviewNavidrome(
+      keyedButton(prefix + ":resume", "Resume Navidrome change", () => resumeNavidrome(job.account, where)),
+      keyedButton(prefix + ":abandon", "Abandon this Navidrome change", () => reviewNavidrome(
         { abandon: job.account }, "Abandon this Navidrome change",
         ["You can manage the account again. The Navidrome user ", outside(job.name ?? "shown here"),
           " may still exist and nobody may hold its password. Set a password or delete the user in Navidrome."],
@@ -2405,8 +2568,13 @@ dialog input, dialog select { background: var(--ink); }
     }
   }
 
+  let drawnJobs = null;
+
   function renderJobs() {
     const list = byId("navidrome-jobs");
+    const drawing = json((navidrome?.pending ?? []).map(job => [job, accountNames.get(job.account) ?? null]));
+    if (drawing === drawnJobs) return;
+    drawnJobs = drawing;
     list.replaceChildren();
     let waiting = 0;
     for (const job of navidrome?.pending ?? []) {
@@ -2427,6 +2595,7 @@ dialog input, dialog select { background: var(--ink); }
       ? "Each belongs to a person’s account. Resume finishes it; Abandon lets you manage that account again."
       : "What happened, and anything left for you to do in Navidrome itself.");
     writeText(byId("nav-navidrome-count"), waiting ? waiting + " waiting" : "");
+    refocus();
   }
 
   function openPanelForm(formElement, focusId) {
@@ -2434,15 +2603,16 @@ dialog input, dialog select { background: var(--ink); }
     byId(focusId).focus();
   }
 
-  function closePanelForm(formElement, errorId) {
+  function closePanelForm(formElement, errorId, opener = null) {
     formElement.reset();
     formElement.hidden = true;
     if (errorId) writeText(byId(errorId), "");
+    if (opener) byId(opener).focus();
   }
 
   byId("navidrome-open").addEventListener("click", () => openPanelForm(navidromeForm, "navidrome-user"));
   byId("navidrome-cancel").addEventListener("click", () => {
-    closePanelForm(navidromeForm, "navidrome-error");
+    closePanelForm(navidromeForm, "navidrome-error", "navidrome-open");
     reveal("navidrome-password", false);
   });
 
@@ -2465,14 +2635,14 @@ dialog input, dialog select { background: var(--ink); }
           navidromeForm.hidden = false;
           return error;
         },
-        done: result => { if (!result.navidrome) closePanelForm(navidromeForm, "navidrome-error"); } });
+        done: result => { if (!result.navidrome) closePanelForm(navidromeForm, "navidrome-error", "navidrome-open"); } });
   });
 
   byId("navidrome-forget").addEventListener("click", () => reviewNavidrome(
     { forget: null }, "Remove the Navidrome admin sign-in",
     "People keep their Navidrome sign-ins. To make Navidrome accounts or give new Navidrome passwords again, add an admin sign-in again.",
     { saved: result => navidromeResult(result, "Navidrome admin sign-in removed."), refresh: "navidrome",
-      where: () => byId("navidrome-error") },
+      where: () => byId("navidrome-forget-error") },
   ));
 
   function resumeNavidrome(account, where) {
@@ -2483,13 +2653,12 @@ dialog input, dialog select { background: var(--ink); }
 
   /* After a new account exists, its existing Navidrome sign-in, under the same confirmation. */
   function thenMusicLogin(person, name, password) {
-    return async (current, saved) => {
+    return async (current, saved, confirmed) => {
       const proposed = { path: "set-music-login", sent: false, options: {} };
       try {
         const account = id(saved.account);
         proposed.change = { account, name, password };
         proposed.action = { set_music_login: account };
-        const confirmed = approvedPassword();
         if (!confirmed) throw new AdminProblem(refusalMessages.grant_required, "grant_required");
         await applyChange(current, proposed, confirmed);
         return { text: "Their Navidrome sign-in works and is saved.", failed: false };
@@ -2521,7 +2690,7 @@ dialog input, dialog select { background: var(--ink); }
     }
     const person = { name, email };
     const options = { codeFor: person, saved: "Account added.", refresh: "accounts",
-      fix: text => openAdd(text), done: resetCreate };
+      fix: text => openAdd(text), where: () => byId("add-error"), done: resetCreate };
     if (choice === "make" && navidrome?.available) {
       const username = field("create-navidrome-user") || suggestedUsername(email);
       if (!validUsername(username)) return writeText(error, navidromeProblems.invalid_name);
@@ -2562,7 +2731,7 @@ dialog input, dialog select { background: var(--ink); }
     openPanelForm(addressForm, "new-address");
     if (musicAddress?.public) byId("new-address").value = musicAddress.public;
   });
-  byId("address-cancel").addEventListener("click", () => closePanelForm(addressForm, "address-error"));
+  byId("address-cancel").addEventListener("click", () => closePanelForm(addressForm, "address-error", "address-open"));
 
   addressForm.addEventListener("submit", event => {
     event.preventDefault();
@@ -2582,7 +2751,10 @@ dialog input, dialog select { background: var(--ink); }
           return error;
         },
         done: () => {
-          closePanelForm(addressForm, "address-error");
+          closePanelForm(addressForm, "address-error", "address-open");
+          musicAddress = { ...musicAddress, public: address };
+          writeText(publicAddress, outside(address));
+          forgetCheck("apps");
           void checkMusic("apps");
         } });
   });
@@ -2611,7 +2783,7 @@ dialog input, dialog select { background: var(--ink); }
     reviewChange("set-music-login", { account: selected.account, name, password }, selected.account,
       "Check and save", ["Check the Navidrome user name and password for ", ...personParts(selected.person),
         " with Navidrome, and save them if they work."],
-      { saved: "Their Navidrome sign-in works and is saved.", refresh: "accounts",
+      { saved: "Their Navidrome sign-in works and is saved.", refresh: "accounts", where: selected.where,
         fix: text => openLogin(selected.account, selected.person, false, selected.where,
           selected.account === session?.account ? text.replace("the person’s Navidrome details, not their Nexus email and password",
             "your Navidrome details, not your Nexus email and password") : text, name) });
@@ -2628,7 +2800,7 @@ dialog input, dialog select { background: var(--ink); }
 
   async function loadLidarr(current) {
     try {
-      const result = await readAdmin(current, "/nexus/api/admin/lidarr", {}, 4096);
+      const result = await readAdmin(current, "/nexus/api/admin/lidarr", {}, 4096, true);
       if (session !== current) return;
       if (typeof result.configured !== "boolean" ||
           (result.address !== null && typeof result.address !== "string") ||
@@ -2730,7 +2902,7 @@ dialog input, dialog select { background: var(--ink); }
 
   byId("lidarr-setup-label").addEventListener("click", () => openPanelForm(lidarrForm, "lidarr-key"));
   byId("lidarr-cancel").addEventListener("click", () => {
-    closePanelForm(lidarrForm, "lidarr-error");
+    closePanelForm(lidarrForm, "lidarr-error", "lidarr-setup-label");
     reveal("lidarr-key", false);
   });
 
@@ -2753,7 +2925,7 @@ dialog input, dialog select { background: var(--ink); }
           lidarrForm.hidden = false;
           return error;
         },
-        done: () => closePanelForm(lidarrForm, "lidarr-error") });
+        done: () => closePanelForm(lidarrForm, "lidarr-error", "lidarr-setup-label") });
   });
 
   diagnosticsToggle.addEventListener("click", () => {
@@ -2826,12 +2998,14 @@ dialog input, dialog select { background: var(--ink); }
     go("accounts");
   });
 
-  byId("guide-link").addEventListener("click", () => {
-    try {
-      storage("localStorage")?.removeItem(guideKey);
-    } catch {}
-    renderGuide();
-  });
+  for (const each of ["guide-link", "you-guide"]) {
+    byId(each).addEventListener("click", () => {
+      try {
+        storage("localStorage")?.removeItem(guideKey);
+      } catch {}
+      renderGuide();
+    });
+  }
 
   function resetPage(pager) {
     if (pager === accountPage) {
@@ -2856,12 +3030,13 @@ dialog input, dialog select { background: var(--ink); }
   }
 
   function forgetSession(keepStored = false) {
+    clearTimeout(resetEnding);
+    resetEnding = null;
     session?.controller.abort();
     session = null;
     if (!keepStored) dropKeptSession();
     changing = false;
     area = null;
-    clearApproval();
     cancelChange();
     closeLogin();
     closeAdd(true);
@@ -2872,7 +3047,13 @@ dialog input, dialog select { background: var(--ink); }
     hideSecrets();
     for (const formElement of [addressForm, lidarrForm, navidromeForm]) formElement.reset();
     for (const formElement of [addressForm, lidarrForm, navidromeForm]) formElement.hidden = true;
-    for (const each of ["address-error", "lidarr-error", "navidrome-error", "diagnostics-error"]) writeText(byId(each), "");
+    for (const each of ["address-error", "lidarr-error", "navidrome-error", "diagnostics-error", "navidrome-forget-error",
+      "add-error", "code-copy-error"]) writeText(byId(each), "");
+    keptErrors.clear();
+    errorBoxes.clear();
+    controls.clear();
+    lastFocus = null;
+    drawnJobs = null;
     lidarrSettings.hidden = true;
     requestHistory.open = false;
     for (const pager of [accountPage, devicePage, requestHistoryPage]) resetPage(pager);
@@ -2886,6 +3067,9 @@ dialog input, dialog select { background: var(--ink); }
     navidromeRead++;
     serverChecked = false;
     for (const target of ["server", "apps"]) {
+      checkRuns[target]++;
+      checkBusy[target] = false;
+      checkAgain[target] = null;
       byId("check-" + target + "-result").replaceChildren();
       byId("check-" + target).disabled = false;
     }
@@ -2908,6 +3092,7 @@ dialog input, dialog select { background: var(--ink); }
     }
     clearTimeout(idleTimer);
     signinView.hidden = false;
+    byId("resume-view").hidden = true;
     showSetup(false);
     admin.hidden = true;
     writeText(identity, "");
@@ -3095,11 +3280,28 @@ dialog input, dialog select { background: var(--ink); }
   });
 
   /* Signed in: load everything and show the area named in the address, or the right first one. */
-  function startSession(person) {
+  function startSession(person, restored = false) {
     showSetup(false);
     armIdleTimer();
     const current = session;
-    void loadNavidrome(current).then(() => { if (session === current) void loadAccounts(); });
+    if (restored) {
+      /* A reload: show nothing of the signed-in page until the server confirms the session. */
+      signinView.hidden = true;
+      admin.hidden = true;
+      byId("resume-view").hidden = false;
+      void readAdmin(current, "/nexus/api/admin/diagnostics-default", {}, 4096, true).then(() => {
+        if (session !== current) return;
+        byId("resume-view").hidden = true;
+        startSession(person);
+      }, () => {
+        if (session !== current) return;
+        forgetSession();
+        signinStatus("Couldn’t confirm your sign-in with the Nexus server. Sign in again.", true);
+      });
+      return;
+    }
+    byId("resume-view").hidden = true;
+    void loadNavidrome(current, true).then(() => { if (session === current) void loadAccounts(); });
     void loadDevices();
     void loadMusic(current);
     void loadDiagnostics(current);
@@ -3125,6 +3327,15 @@ dialog input, dialog select { background: var(--ink); }
       kept = null;
     }
     if (!kept) return;
+    if (typeof kept.lastUse === "number" && !(Date.now() - kept.lastUse < idleLimit && Date.now() >= kept.lastUse)) {
+      /* Already past the 30 minutes: signed out, nothing shown, and ended on the server too. */
+      dropKeptSession();
+      if (typeof kept.bearer === "string" && /^[0-9a-f]{64}$/.test(kept.bearer) && /^\d{1,20}$/.test(kept.restore ?? "")) {
+        revoke({ bearer: kept.bearer, restore: kept.restore });
+      }
+      signinStatus("Your session has ended. Sign in again.", true);
+      return;
+    }
     try {
       if (typeof kept.bearer !== "string" || !/^[0-9a-f]{64}$/.test(kept.bearer) ||
           typeof kept.email !== "string" || typeof kept.lastUse !== "number" ||
@@ -3140,7 +3351,7 @@ dialog input, dialog select { background: var(--ink); }
       return;
     }
     if (!checkIdle()) return;
-    startSession(session.email);
+    startSession(session.email, true);
   }
 
   form.addEventListener("submit", async event => {
