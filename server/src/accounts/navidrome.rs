@@ -135,7 +135,7 @@ fn start_work(
     let kept = keeper.load(account.get()).map_err(|_| SaveFailed)?;
     let mut work = Work {
         account: account.get(), restore: keeper.restore(), count: kept.state().music_login,
-        internal: internal.to_owned(), username, kind, cutoff: false, retain_user: false, failures: 0, due: 0,
+        internal: internal.to_owned(), username, kind, cutoff: false, retain_user: false, failures: 0, due: 0, last_problem: None,
     };
     if matches!(work.kind, WorkKind::Create { .. } | WorkKind::Renew { .. }) {
         let sealed = work.seal(keeper, &password()?).ok_or(SaveFailed)?;
@@ -237,7 +237,7 @@ impl Accounts {
             let available = saved_admin(keeper, &internal).is_ok();
             let jobs = saved.jobs.iter().filter_map(|(&id, work)| Some(admin::NavidromeJob {
                 account: AccountId::new(id)?, name: Name::new(&work.username), waiting: true,
-                cutoff: work.closing(), retained: false, problem: None,
+                cutoff: work.closing(), retained: false, problem: work.last_problem,
             })).chain(saved.outcomes.iter().filter_map(|(&id, outcome)| Some(admin::NavidromeJob {
                 account: AccountId::new(id)?, name: outcome.username.as_deref().and_then(Name::new),
                 waiting: false, cutoff: outcome.cutoff, retained: outcome.retained, problem: outcome.problem,
@@ -462,11 +462,12 @@ impl Accounts {
             let mut finished = settings.jobs.get(&id.get()).cloned().ok_or(Refusal::NotDealtWith)?;
             finished.retain_user = true;
             let reason = remote.err();
-            if reason.is_none() || reason.is_some_and(terminal) {
-                settings.settle(&finished, reason, now);
-            } else {
-                retry(&mut finished, now);
-                settings.queue(finished);
+            match reason {
+                Some(reason) if !terminal(reason) => {
+                    retry(&mut finished, now, reason);
+                    settings.queue(finished);
+                }
+                _ => settings.settle(&finished, reason, now),
             }
             spend(keeper, &request, &hash, now, None, &admission.seen, Some((id, settings)))?;
             Ok(reason)
@@ -556,7 +557,7 @@ impl Accounts {
                         && navidrome::install(keeper, &current, &id, &password, now).is_err()
                     {
                         if current.closing() {
-                            retry(&mut current, now);
+                            retry(&mut current, now, SaveFailed);
                             let _ = replace(keeper, current);
                         }
                         return Err(SaveFailed);
@@ -565,11 +566,11 @@ impl Accounts {
                 }
                 Ok(None) => settle(keeper, &current, None, now)?,
                 Err(reason) if terminal(reason) => settle(keeper, &current, Some(reason), now)?,
-                Err(_) if current.closing() => {
-                    retry(&mut current, now);
+                Err(reason) => {
+                    if current.closing() { retry(&mut current, now, reason); }
+                    else { current.last_problem = Some(reason); }
                     replace(keeper, current)?;
                 }
-                Err(_) => {}
             }
             failure.map_or(Ok(()), Err)
         }).await.map_err(|_| SaveFailed)?
@@ -669,7 +670,8 @@ fn terminal(reason: NavidromeProblem) -> bool {
     matches!(reason, NameTaken | InvalidName | UserChanged | Rejected | Unrecoverable | Incompatible)
 }
 
-fn retry(work: &mut Work, now: u64) {
+fn retry(work: &mut Work, now: u64, reason: NavidromeProblem) {
+    work.last_problem = Some(reason);
     let index = usize::from(work.failures).min(RETRY_SECONDS.len() - 1);
     work.failures = work.failures.saturating_add(1);
     work.due = now.saturating_add(RETRY_SECONDS[index] * 1000);

@@ -1101,7 +1101,7 @@ dd, li { overflow-wrap: anywhere; }
       }));
     }
     const job = navidrome?.pending.find(item => item.account === account);
-    if (job?.waiting || job?.problem || job?.cutoff) {
+    if (job) {
       const note = document.createElement("p");
       note.className = "navidrome-job-note";
       writeText(note, ...jobWords(job));
@@ -1485,9 +1485,11 @@ dd, li { overflow-wrap: anywhere; }
   function jobWords(job) {
     const name = job.name === null ? ["This Navidrome user"] : ["Navidrome user ", outside(job.name)];
     if (job.waiting) return [...name, " is waiting. ", job.cutoff ?
-      cutoffWords + " Nexus retries automatically." : "Use Resume Navidrome change to finish it."];
+      cutoffWords + " Nexus retries automatically." : "Use Resume Navidrome change to finish it.",
+      job.problem ? " " + navidromeProblem({ navidrome: job.problem }) : ""];
     if (job.cutoff && !job.problem && !job.retained) return [...name, ". The previous Navidrome login has been cut off."];
     if (job.retained) return [...name, " stays in Navidrome. Nobody has its password now. Set one in Navidrome if the person should keep using it there."];
+    if (!job.problem) return [...name, ". Navidrome change complete."];
     if (job.problem === "abandoned" || job.problem === "unrecoverable") {
       return [...name, " may still exist. Nobody may hold its password. Set a password or delete the user in Navidrome. ",
         job.cutoff ? "Their devices may still be able to play." : ""];

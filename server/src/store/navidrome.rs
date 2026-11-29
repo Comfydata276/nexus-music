@@ -86,6 +86,8 @@ pub(crate) struct Work {
     pub failures: u8,
     #[serde(default)]
     pub due: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_problem: Option<NavidromeProblem>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,7 +339,7 @@ mod tests {
         let mut work = Work {
             account: account.get(), restore: keeper.restore(), count: 0,
             internal: INTERNAL.into(), username: "member".into(),
-            cutoff: false, retain_user: false, failures: 0, due: 0,
+            cutoff: false, retain_user: false, failures: 0, due: 0, last_problem: None,
             kind: WorkKind::Create { name: "Member".into(), email: "member@example.test".into(),
                 candidate: Vec::new(), user_id: user_id.map(str::to_owned) },
         };
