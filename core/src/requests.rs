@@ -754,7 +754,7 @@ pub fn asking_for(title: &str) -> String {
 }
 
 /// Said of an album Lidarr had a record of and no longer has.
-pub const NO_LONGER_LISTED: &str = "Lidarr no longer lists that one.";
+pub const NO_LONGER_LISTED: &str = "That one isn't listed any more.";
 
 /// Asks Lidarr for an album that's been offered: as remembered, or looked up afresh (from a
 /// page drawn in an earlier session). Gives who it's by, or why it couldn't be asked for.
@@ -1164,7 +1164,7 @@ mod tests {
             request(services.lidarr, &Offers::new(), "rg-9", &crate::lidarr::tests::Noted::default())
         }
         // Not offered, and Lidarr no longer has it.
-        assert_eq!(served(&[("album/lookup", "[]")], usize::MAX, ask).0, Ok(Err(NO_LONGER_LISTED.to_string())));
+        assert_eq!(served(&[("album/lookup", "[]")], usize::MAX, ask).0, Ok(Err("That one isn't listed any more.".to_string())));
         // Stopped while it's looked up.
         assert_eq!(served(&[("album/lookup", "[]")], 0, ask).0, Err(Stopped));
     }
