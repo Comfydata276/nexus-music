@@ -173,8 +173,25 @@ impl Controller {
         });
     }
 
+    pub(crate) fn fence_shared_queue_handoff(&self) {
+        let player = &self.sharing.player;
+        if let Some(permit) = player.sending.borrow_mut().take() {
+            permit.store(false, Ordering::Release);
+        }
+        player.settle.stop();
+    }
+
+    pub(crate) fn resume_shared_queue_handoff(&self) {
+        if self.sharing.player.claim.get().pending().is_some() {
+            self.settle_shared_queue();
+        }
+    }
+
     pub(super) fn resume_shared_queue(self: &Rc<Self>) {
         let player = &self.sharing.player;
+        if self.link_handed_queue() {
+            return;
+        }
         player.sounding.start(
             slint::TimerMode::Repeated, Duration::from_secs(queue::SOUND_SAVE_EVERY),
             || { with(|ctl| { if ctl.shared_sounding() { ctl.save_shared_queue(); } }); },
@@ -214,6 +231,9 @@ impl Controller {
     }
 
     fn save_shared_queue(self: &Rc<Self>) {
+        if self.link_handed_queue() {
+            return;
+        }
         let player = &self.sharing.player;
         let Some(network) = self.sharing.network.borrow().clone() else { return };
         let Some(clock) = self.queue_clock(network.scope()) else { return };

@@ -82,6 +82,10 @@ impl Choices {
         (WayIn { ways: &self.0 }, owed, ways.whose())
     }
 
+    pub(crate) fn taken(&self) -> bool {
+        self.0.borrow().taken()
+    }
+
     pub(crate) fn whose(&self) -> Option<Who> {
         self.0.borrow().whose()
     }
@@ -90,7 +94,6 @@ impl Choices {
 impl Controller {
     /// W13 brackets an inbound command with Elsewhere, or a handoff's
     /// internal apply with Nobody, before entering ordinary player functions.
-    #[allow(dead_code)]
     pub(crate) fn begin_player_action(&self, origin: Who, counted: bool) -> WayIn<'_> {
         self.ways.begin(origin, counted)
     }
@@ -112,7 +115,11 @@ impl Controller {
     }
 
     fn owe(&self, owed: Owed, press: PlayerPress) {
+        self.link.counted(owed);
         if owed.claim {
+            if press.claims_shared_queue() || self.shared_enabled().is_none() {
+                self.link_clear_mark();
+            }
             self.claim_queue(press);
         }
     }

@@ -57,6 +57,7 @@ pub const IN_A_JAM: &str = "Leave the jam before moving to another device";
 /// is still finding its own.
 pub const NOT_HERE: &str = "Not here just now";
 pub const LOOKING_FOR_IT: &str = "Looking for it…";
+pub const WAITING_FOR_DEVICE: &str = "Waiting for the device…";
 
 /// Why a look came to nothing.
 pub fn stopped(stop: Stop, here: Here) -> String {
@@ -125,6 +126,16 @@ pub fn sent_as_many_as_fit(name: &str, left: usize) -> String {
 
 pub fn cannot_play_there(name: &str) -> String {
     format!("That can't be played on {name} from here")
+}
+
+/// The qualifier used beside equal device names and in their results.
+pub fn device_detail(kind: crate::nexus::account::DeviceKind, id: u64) -> String {
+    use crate::nexus::account::DeviceKind;
+    let kind = match kind {
+        DeviceKind::Pc => "PC",
+        DeviceKind::Phone => "Phone",
+    };
+    format!("{kind} {id}")
 }
 
 pub fn moving(name: &str) -> String {

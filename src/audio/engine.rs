@@ -237,6 +237,16 @@ impl Shared {
         audible(&mut segments, played).map(|s| (s.token, s.offset + (played - s.start_frame) as f64 / rate))
     }
 
+    fn sounding(&self) -> Option<(u64, f64)> {
+        let segments = self.segments.try_lock().ok()?;
+        let read = self.ring.read.load(Ordering::Acquire) / 2;
+        let discarded = self.ring.void_before.load(Ordering::Acquire) / 2;
+        let segment = segments.iter().rev().find(|segment| segment.start_frame <= read)?;
+        let rate = self.out_rate.load(Ordering::Relaxed).max(1) as f64;
+        (read > discarded && read > segment.start_frame)
+            .then(|| (segment.token, segment.offset + (read - segment.start_frame) as f64 / rate))
+    }
+
     /// Throws away what's waiting to be played and starts counting a track from here.
     fn restart_at(&self, token: u64, offset: f64) {
         self.ring.clear();
@@ -429,6 +439,12 @@ impl Engine {
     /// The audible track and the position within it, in seconds.
     pub fn position(&self) -> Option<(u64, f64)> {
         self.shared.position()
+    }
+
+    /// Frames from this segment have made it through the output callback.
+    /// The ordinary position also counts frames discarded at a load/seek.
+    pub(crate) fn sounding(&self) -> Option<(u64, f64)> {
+        self.shared.sounding()
     }
 
     /// Token of the track the decoder has reached, which runs ahead of the audible one near
@@ -1959,4 +1975,25 @@ mod tests {
         assert_plays_on_from(landed, frames.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn link_sound_requires_a_consumed_frame_of_the_current_segment() {
+    let shared = Shared::new();
+    shared.restart_at(1, 42.0);
+    assert_eq!(shared.position(), Some((1, 42.0)));
+    assert_eq!(shared.sounding(), None);
+    shared.ring.push([0.1; 8].into_iter());
+    assert_eq!(shared.sounding(), None);
+    shared.ring.pop(&mut Vec::new(), 1);
+    assert!(shared.sounding().is_some_and(|(token, at)| token == 1 && at > 42.0));
+
+    shared.restart_at(2, 0.0);
+    assert_eq!(shared.position(), Some((2, 0.0)));
+    assert_eq!(shared.sounding(), None);
+    shared.ring.push([0.2; 2].into_iter());
+    shared.ring.pop(&mut Vec::new(), 1);
+    assert!(shared.sounding().is_some_and(|(token, at)| token == 2 && at > 0.0));
 }

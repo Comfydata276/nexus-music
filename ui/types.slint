@@ -410,6 +410,34 @@ export global Drag {
     in-out property <string> target;
 }
 
+export struct LinkedDevice {
+    place: string,
+    name: string,
+    detail: string,
+    about: string,
+    update: string,
+    ready: bool,
+    playing: bool,
+    selected: bool,
+}
+
+export global Linked {
+    in property <bool> available;
+    in property <bool> on;
+    in-out property <bool> open;
+    in property <string> steering;
+    in property <bool> stale;
+    in property <string> steering-status;
+    in property <bool> can-set-volume: true;
+    in property <string> note;
+    in property <[LinkedDevice]> devices;
+    callback opened();
+    callback choose(place: string);
+    callback pause(place: string);
+    callback play-here();
+    callback stop-steering();
+}
+
 export global Player {
     in property <bool> has-track;
     in property <Track> track;
@@ -472,6 +500,8 @@ export global Player {
     callback choose-sleep(x: length, y: length);
     // The queue row at `index` was dragged `delta` places down (or up, when negative).
     callback queue-moved(index: int, delta: int);
+    in property <int> queue-revision;
+    callback queue-dragged(index: int, delta: int, revision: int);
     callback history-activated(index: int);
     callback history-menu(index: int, x: length, y: length);
 
@@ -513,6 +543,7 @@ export global Prompt {
 
 export global Toast {
     in property <bool> visible;
+    in property <bool> wrap-note;
     in property <string> text;
     // Something that can be done about what the toast says ("Undo"); empty for nothing.
     in property <string> action;
@@ -556,6 +587,8 @@ export global Settings {
     // sentence about the music sign-in when there is one.
     in property <string> nexus-row;
     in property <string> nexus-live;
+    in property <bool> link-devices;
+    callback set-link-devices(on: bool);
     in property <string> nexus-who;
     in property <string> nexus-music;
     // The person's devices, and forcing one out.

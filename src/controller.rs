@@ -299,6 +299,7 @@ pub struct Controller {
     /// The choices under way in the player: who chose what is being done to it now, from
     /// which both that order and whose the queue is are worked out (see `ways`).
     pub ways: crate::ways::Choices,
+    pub(crate) link: crate::link::Link,
     pub downloads: RefCell<crate::downloads::Downloads>,
     pub covers: Covers,
     pub engine: Engine,
@@ -545,6 +546,7 @@ impl Controller {
             undo: RefCell::default(),
             quick_pool: Pool::new("quick", 1, true),
             ways: Default::default(),
+            link: crate::link::Link::new(),
             download_pool: Pool::new("download", 2, false),
             // Nobody is signed in yet: whose downloads to show is known in `enter`.
             downloads: RefCell::new(crate::downloads::Downloads::load(
@@ -713,7 +715,7 @@ impl Controller {
         };
         if let Some(note) = note {
             slint::Timer::single_shot(Duration::from_millis(1500), move || {
-                with(|ctl| ctl.show_toast(note.into(), "", Duration::from_secs(10)));
+                with(|ctl| ctl.show_toast(note.into(), "", Duration::from_secs(10), false));
             });
         }
     }
@@ -724,7 +726,7 @@ impl Controller {
         let note = config::no_links_note(&mut self.settings.borrow_mut().said_no_links);
         if let Some(note) = note {
             self.save_settings_in_passing();
-            self.show_toast(note.into(), "", Duration::from_secs(10));
+            self.show_toast(note.into(), "", Duration::from_secs(10), false);
         }
     }
 
@@ -759,17 +761,22 @@ impl Controller {
     }
 
     pub fn toast(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "", Duration::from_millis(3200));
+        self.show_toast(text.into(), "", Duration::from_millis(3200), false);
+    }
+
+    pub(crate) fn toast_link(&self, text: impl Into<SharedString>) {
+        self.show_toast(text.into(), "", Duration::from_millis(5200), true);
     }
 
     /// A toast with "Undo" on it, shown for longer so there's time to press it.
     pub fn toast_with_undo(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "Undo", Duration::from_secs(8));
+        self.show_toast(text.into(), "Undo", Duration::from_secs(8), false);
     }
 
-    fn show_toast(&self, text: SharedString, action: &str, shown_for: Duration) {
+    fn show_toast(&self, text: SharedString, action: &str, shown_for: Duration, wrap: bool) {
         diagnostics::observe(diagnostics::Line::Note(diagnostics::Note::AppMessage));
         let toast = self.ui.global::<ui::Toast>();
+        toast.set_wrap_note(wrap);
         toast.set_text(text);
         toast.set_action(action.into());
         toast.set_visible(true);
@@ -1127,6 +1134,24 @@ impl Controller {
     pub fn sync_mini(&self) {
         let mini = self.mini.borrow();
         let Some(mini) = mini.as_ref() else { return };
+        if self.link_steering() {
+            let player = self.ui.global::<ui::Player>();
+            let linked = self.ui.global::<ui::Linked>();
+            let track = player.get_track();
+            let (position, length) = (player.get_position(), player.get_duration());
+            mini.set_has_track(player.get_has_track());
+            mini.set_playing(player.get_playing());
+            mini.set_song(track.title);
+            mini.set_artist(track.artist);
+            mini.set_steering(linked.get_steering());
+            mini.set_starred(track.starred);
+            mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
+            mini.set_elapsed(if player.get_has_track() { clock(position as u32).into() } else { "".into() });
+            mini.set_total(if length > 0.0 { clock(length as u32).into() } else { "".into() });
+            mini.set_picture(if track.cover.is_empty() { slint::Image::default() } else { self.covers.get(self, &track.cover, 200) });
+            return;
+        }
+        mini.set_steering("".into());
         let pb = self.playback.borrow();
         let song = pb.current();
         mini.set_has_track(song.is_some());
@@ -2786,6 +2811,7 @@ impl Controller {
     }
 
     pub fn leave(self: &Rc<Self>, message: &str) {
+        self.link_let_go();
         // Stopping empties the queue, and an empty queue isn't kept. Being turned away by the
         // server is no reason to lose it, so the saved copy stays for the next sign-in.
         // (Signing out by choice removes it first.)
@@ -4776,6 +4802,7 @@ impl Controller {
         });
 
         self.wire_playback();
+        self.wire_link();
         self.wire_actions();
     }
 

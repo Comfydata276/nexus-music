@@ -191,10 +191,33 @@ pub fn offline_is(on: bool) {
     signin::offline_is(on);
 }
 
-/// W13's scoped steering preference, serialized with the sharing preference.
-#[allow(dead_code)]
+/// The scoped steering preference, serialized with the sharing preference.
 pub(crate) fn set_steering(scope: nexus_core::nexus::client::AppScope, steering: bool) {
     signin::line_preference(scope, live::Preference::Steering(steering));
+}
+
+pub(crate) fn link_has_peer(peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
+    signin::link_has_peer(peer, now_ms)
+}
+
+pub(crate) fn send_link(event: nexus_core::nexus::client::LineEvent) {
+    signin::line_event(event);
+}
+
+pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, bool)> {
+    signin::link_account()
+}
+
+pub(crate) fn request_link_devices() {
+    signin::tell(nexus_core::nexus::client::Happened::Pressed(nexus_core::nexus::client::Press::OpenDevices));
+}
+
+pub(crate) fn link_line_is_live(line: nexus_core::nexus::client::LineId) -> bool {
+    signin::link_line_is_live(line)
+}
+
+pub(crate) fn link_now_ms() -> u64 {
+    live::now_ms()
 }
 
 pub(crate) fn steering_test() -> Option<bool> {

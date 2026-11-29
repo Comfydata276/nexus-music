@@ -28,6 +28,7 @@ mod lidarr;
 mod lyrics;
 mod listenbrainz;
 mod listening;
+mod link;
 mod mixes;
 mod musicbrainz;
 // The Nexus server's component, which signs in: installed here, after the controller, and
