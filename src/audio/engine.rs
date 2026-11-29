@@ -848,8 +848,8 @@ impl Worker {
 
         // Announce track changes as playback crosses them, and the end of the queue.
         let drained = self.shared.ring.waiting_frames() == 0;
-        let audible = self.shared.position().map(|(token, _)| token);
-        if let Some(token) = audible {
+        // A prepared segment has a position before it has emitted any samples.
+        if let Some((token, _)) = self.shared.sounding() {
             if token != self.announced {
                 self.announced = token;
                 self.emit(Event::Started(token));

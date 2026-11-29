@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::config::clear_leftovers;
 
-use super::{Account, Counters, Message, Scope, events, new_id, now_ms, reader::{ChangeRequest, Update, Waiting}};
-use events::{EventId, FileTail, JournalFile, KeptFile, Loss, LossCounts, Record};
+use super::{Account, Counters, Message, Observed, Scope, events, new_id, now_ms, reader::{ChangeRequest, Update, Waiting}};
+use events::{EventId, FileTail, JournalFile, KeptFile, Kind, Loss, LossCounts, Record, Stopped, continuation::Continuation};
 
 const RESERVATION: u64 = 64;
 const POLL: Duration = Duration::from_millis(150);
@@ -101,6 +101,18 @@ struct Checkpoint {
     position: u32,
 }
 
+#[derive(Deserialize, Serialize)]
+struct KeptContinuation {
+    life: u64,
+    play: Continuation,
+}
+
+struct Resumed {
+    scope: Scope,
+    offered: EventId,
+    start: EventId,
+}
+
 struct Writer {
     root: PathBuf,
     state: State,
@@ -109,6 +121,7 @@ struct Writer {
     prior_line_full: u64,
     current: Option<Current>,
     recovered: HashSet<Scope>,
+    resumed: Option<Resumed>,
 }
 
 struct Current {
@@ -118,6 +131,7 @@ struct Current {
     files: Vec<KeptFile>,
     first_waiting: Vec<Option<u64>>,
     can_append: bool,
+    continuation: Continuation,
 }
 
 pub(super) struct JournalDirectory(PathBuf);
@@ -146,7 +160,7 @@ impl JournalDirectory {
 
     fn clear_leftovers(&self) {
         clear_leftovers(&self.0, |name| {
-            matches!(name, "position.json" | "life.json") ||
+            matches!(name, "position.json" | "life.json" | "last-play.json") ||
                 name.strip_suffix(".settled").or_else(|| name.strip_suffix(".journal"))
                     .is_some_and(|number| parse_number(number).is_some())
         }, &[]);
@@ -158,6 +172,21 @@ impl JournalDirectory {
 
     fn life(&self) -> PathBuf {
         self.0.join("life.json")
+    }
+
+    fn continuation(&self) -> PathBuf {
+        self.0.join("last-play.json")
+    }
+
+    fn read_continuation(&self) -> Option<KeptContinuation> {
+        read_json(&self.continuation()).ok().flatten()
+    }
+
+    fn keep_continuation(&self, life: u64, play: &Continuation) -> io::Result<()> {
+        if play.through() != 0 {
+            write_json(&self.continuation(), &KeptContinuation { life, play: play.clone() })?;
+        }
+        Ok(())
     }
 
     pub(super) fn numbers(&self) -> io::Result<Vec<u64>> {
@@ -249,6 +278,9 @@ fn kept_high_water(root: &Path) -> io::Result<u64> {
         let Some(backend) = entry.file_name().to_str().and_then(nexus_core::nexus::proto::BackendId::from_hex) else { continue };
         for account in account_folders(root, *backend.as_bytes())? {
             let directory = JournalDirectory::new(root, account);
+            if let Some(saved) = directory.read_continuation() {
+                high = high.max(saved.play.through());
+            }
             if let Some(last) = directory.numbers()?.last() {
                 high = high.max(*last);
                 if let Some(file) = directory.read(*last)?.1 {
@@ -299,7 +331,7 @@ impl Writer {
         }
         let mut writer = Self {
             root, sequence: state.reserved, prior_line_full: state.loss.line_full, state, persisted_drops: 0,
-            current: None, recovered: HashSet::new(),
+            current: None, recovered: HashSet::new(), resumed: None,
         };
         writer.complete_change()?;
         writer.complete_resend()?;
@@ -384,12 +416,15 @@ impl Writer {
         if prior_life != Some(scope.life) {
             if prior_life.is_some() {
                 remove(&directory.checkpoint())?;
+                remove(&directory.continuation())?;
             }
             write_json(&directory.life(), &scope.life)?;
         }
+        let continuation = directory.read_continuation().filter(|saved| saved.life == scope.life)
+            .map(|saved| saved.play).unwrap_or_default();
         let mut current = Current {
             scope, directory, numbers: Vec::new(), files: Vec::new(),
-            first_waiting: Vec::new(), can_append: false,
+            first_waiting: Vec::new(), can_append: false, continuation,
         };
         let recover = !self.recovered.contains(&scope);
         if recover {
@@ -417,13 +452,26 @@ impl Writer {
                 life: file.life, bytes: bytes as u64, events: file.events.len() as u64,
                 pending, final_at_ms,
             });
-            if recover && file.life == scope.life {
-                recover_files.push(file);
+            if file.life == scope.life {
+                for row in &file.events {
+                    current.continuation.observe(row);
+                }
+                if recover {
+                    recover_files.push(file);
+                }
             }
         }
         // Compute recovery before pruning, so removing an old file containing a stop
         // cannot turn a previously closed start into an open one.
-        let open = events::open_starts(recover_files.iter().flat_map(|file| &file.events));
+        let mut open = events::open_starts(recover_files.iter().flat_map(|file| &file.events));
+        if recover {
+            // The latest play can span several app runs or a pruned segment.
+            // Its ordered snapshot supplies the current open or closed state.
+            if let Some(last) = current.continuation.latest() {
+                open.retain(|start| *start != last);
+            }
+            open.extend(current.continuation.open());
+        }
         let position = read_json::<Checkpoint>(&current.directory.checkpoint()).ok().flatten()
             .filter(|saved| saved.life == scope.life)
             .map(|saved| (saved.start, saved.position));
@@ -487,12 +535,14 @@ impl Writer {
             file.pending += 1;
             file.final_at_ms = Some(at);
         }
+        current.continuation.observe(&event);
         Ok(true)
     }
 
     fn prune(&mut self, current: &mut Current) -> io::Result<()> {
         let plan = events::remove_files(&current.files, current.scope.life, now_ms());
         if !plan.remove.is_empty() {
+            current.directory.keep_continuation(current.scope.life, &current.continuation)?;
             let files = plan.remove.iter().map(|&index| current.numbers[index]).collect();
             self.change(current.scope.account, Change::Remove(files), Some((Loss::FilesFull, plan.dropped)), 0)?;
             for index in plan.remove.into_iter().rev() {
@@ -507,6 +557,34 @@ impl Writer {
         Ok(())
     }
 
+    fn resolved_start(&self, scope: Scope, offered: EventId) -> EventId {
+        self.resumed.as_ref().filter(|play| play.scope == scope && play.offered == offered)
+            .map_or(offered, |play| play.start)
+    }
+
+    fn event_kind(&mut self, current: &Current, id: EventId, observation: Observed) -> Option<Kind> {
+        match observation {
+            Observed::Event(mut kind) => {
+                match &mut kind {
+                    Kind::Stop { start, .. } | Kind::Pause { start, .. } | Kind::Resume { start, .. }
+                    | Kind::Seek { start, .. } => *start = self.resolved_start(current.scope, *start),
+                    _ => {}
+                }
+                Some(kind)
+            }
+            Observed::RestoredStart(kind) => {
+                let Kind::Start { song_id, position_ms, .. } = &kind else { return None };
+                let Some(start) = current.continuation.for_song(song_id) else { return Some(kind); };
+                self.resumed = Some(Resumed { scope: current.scope, offered: id, start });
+                Some(Kind::Resume { start, position_ms: *position_ms })
+            }
+            Observed::EndRestored(place) => current.continuation.for_song(&place.song_id).map(|start| Kind::Stop {
+                start, position_ms: Some(place.position_ms), duration_ms: Some(place.duration_ms),
+                heard_ms: Some(0), why: Stopped::Stopped,
+            }),
+        }
+    }
+
     fn handle(&mut self, message: Message) -> io::Result<()> {
         self.complete_change()?;
         self.complete_resend()?;
@@ -517,7 +595,11 @@ impl Writer {
                     return Ok(());
                 }
                 let Some(mut current) = self.current.take() else { return Err(invalid(())) };
-                let record = Record::new(observation.id, observation.at, observation.kind).map_err(invalid);
+                let Some(kind) = self.event_kind(&current, observation.id, observation.kind) else {
+                    self.current = Some(current);
+                    return Ok(());
+                };
+                let record = Record::new(observation.id, observation.at, kind).map_err(invalid);
                 let result = record.and_then(|record| self.append(&mut current, record));
                 // On an uncertain write, rescan rather than append after a torn line.
                 if matches!(result, Ok(true)) && self.prune(&mut current).is_ok() {
@@ -529,7 +611,7 @@ impl Writer {
             Message::Checkpoint(scope, start, position) => {
                 if let Some(current) = self.current.as_ref().filter(|current| current.scope == scope) {
                     write_json(&current.directory.checkpoint(), &Checkpoint {
-                        life: scope.life, start, position,
+                        life: scope.life, start: self.resolved_start(scope, start), position,
                     })?;
                 }
                 Ok(())
@@ -676,6 +758,16 @@ impl Writer {
     ) -> io::Result<()> {
         if !plan.remove.is_empty() {
             let numbers = directory.numbers()?;
+            let mut play = directory.read_continuation().filter(|saved| saved.life == scope.life)
+                .map(|saved| saved.play).unwrap_or_default();
+            for number in &numbers {
+                if let Some(file) = directory.read(*number)?.1.filter(|file| file.life == scope.life) {
+                    for row in &file.events {
+                        play.observe(row);
+                    }
+                }
+            }
+            directory.keep_continuation(scope.life, &play)?;
             let paths = plan.remove.iter().filter_map(|&index| numbers.get(index).copied()).collect();
             self.change(scope.account, Change::Remove(paths), Some((Loss::FilesFull, plan.dropped)), 0)?;
         }
@@ -936,7 +1028,14 @@ mod tests {
     }
 
     fn observation(id: u8, kind: Kind) -> Observation {
-        Observation { id: EventId::from_bytes([id; 16]), at: 100, kind }
+        Observation { id: EventId::from_bytes([id; 16]), at: 100, kind: Observed::Event(kind) }
+    }
+
+    fn recorded(observation: Observed) -> Kind {
+        match observation {
+            Observed::Event(kind) | Observed::RestoredStart(kind) => kind,
+            Observed::EndRestored(_) => panic!("expected an observation with a journal event"),
+        }
     }
 
     fn open(id: u8) -> Observation {
@@ -1063,7 +1162,7 @@ mod tests {
         // Even a correctly encoded record without the trailing LF is a torn write.
         let tail = open(3);
         let tail_id = tail.id;
-        let event = Record::new(tail.id, tail.at, tail.kind).unwrap().place(3).unwrap().line().unwrap();
+        let event = Record::new(tail.id, tail.at, recorded(tail.kind)).unwrap().place(3).unwrap().line().unwrap();
         OpenOptions::new().append(true).open(&path).unwrap().write_all(&event[..event.len() - 1]).unwrap();
 
         let mut writer = Writer::open(folder.0.clone()).unwrap();
@@ -1171,6 +1270,89 @@ mod tests {
         thread.join().unwrap();
         result.unwrap();
         assert_eq!(rows[0].record().id(), id);
+    }
+
+    fn restored_start(id: u8) -> Observation {
+        let mut observation = start(id);
+        observation.kind = Observed::RestoredStart(recorded(start(1).kind));
+        observation
+    }
+
+    #[test]
+    fn three_processes_reuse_the_start_for_sound_at_zero_and_at_a_saved_offset() {
+        let root = Folder::new();
+        let scope = scope(4, 1, 0);
+        let original = start(1).id;
+        {
+            let mut writer = Writer::open(root.0.clone()).unwrap();
+            writer.handle(Message::Event(scope, start(1))).unwrap();
+            writer.handle(Message::Checkpoint(scope, original, 7_500)).unwrap();
+        }
+
+        for (number, offset) in [(2, 0), (4, 32_000)] {
+            let mut writer = Writer::open(root.0.clone()).unwrap();
+            let mut heard = restored_start(number);
+            if let Observed::RestoredStart(Kind::Start { position_ms, .. }) = &mut heard.kind {
+                *position_ms = offset;
+            }
+            let offered = heard.id;
+            writer.handle(Message::Event(scope, heard)).unwrap();
+            writer.handle(Message::Checkpoint(scope, offered, offset + 1_000)).unwrap();
+            writer.handle(Message::Event(scope, observation(number + 1, Kind::Pause {
+                start: offered, position_ms: offset + 1_000,
+            }))).unwrap();
+        }
+
+        let mut reopened = Writer::open(root.0.clone()).unwrap();
+        reopened.activate(scope).unwrap();
+        let rows = read(&root.0, scope, 0, events::BATCH_EVENTS, events::BATCH_BYTES);
+        assert_eq!(rows.iter().filter(|row| matches!(row.record().kind(), Kind::Start { .. })).count(), 1);
+        let resumes: Vec<_> = rows.iter().filter_map(|row| match row.record().kind() {
+            Kind::Resume { start, position_ms } => Some((*start, *position_ms)),
+            _ => None,
+        }).collect();
+        assert_eq!(resumes, [(original, 0), (original, 32_000)]);
+        let stops: Vec<_> = rows.iter().filter_map(|row| match row.record().kind() {
+            Kind::Stop { start, why: Stopped::Unknown, position_ms, .. } => Some((*start, *position_ms)),
+            _ => None,
+        }).collect();
+        assert_eq!(stops, [(original, Some(7_500)), (original, Some(1_000)), (original, Some(33_000))]);
+        assert!(rows.iter().filter_map(|row| match row.record().kind() {
+            Kind::Pause { start, .. } => Some(*start),
+            _ => None,
+        }).all(|start| start == original));
+    }
+
+    #[test]
+    fn a_taken_start_can_resume_after_pruning_and_an_explicit_stop_ends_it() {
+        let root = Folder::new();
+        let scope = scope(5, 1, 2);
+        let original = start(1).id;
+        {
+            let mut writer = Writer::open(root.0.clone()).unwrap();
+            writer.handle(Message::Event(scope, start(1))).unwrap();
+            writer.settle(scope, &[original], Settlement::Taken(1)).unwrap();
+            assert!(JournalDirectory::new(&root.0, scope.account).numbers().unwrap().is_empty());
+        }
+
+        {
+            let mut writer = Writer::open(root.0.clone()).unwrap();
+            writer.handle(Message::Event(scope, restored_start(2))).unwrap();
+            let rows = read(&root.0, scope, 0, events::BATCH_EVENTS, events::BATCH_BYTES);
+            assert!(matches!(rows.last().unwrap().record().kind(), Kind::Resume { start, .. } if *start == original));
+        }
+        {
+            let mut writer = Writer::open(root.0.clone()).unwrap();
+            let mut stopped = open(3);
+            let Kind::Start { song_id, .. } = recorded(start(1).kind) else { panic!("expected a start") };
+            stopped.kind = Observed::EndRestored(super::super::RestorePlace { song_id, position_ms: 0, duration_ms: 185_000 });
+            writer.handle(Message::Event(scope, stopped)).unwrap();
+        }
+        let mut writer = Writer::open(root.0.clone()).unwrap();
+        writer.handle(Message::Event(scope, restored_start(4))).unwrap();
+        let rows = read(&root.0, scope, 0, events::BATCH_EVENTS, events::BATCH_BYTES);
+        assert!(matches!(rows.last().unwrap().record().kind(), Kind::Start { .. }));
+        assert_eq!(rows.last().unwrap().record().id(), restored_start(4).id);
     }
 
     #[test]
@@ -1296,7 +1478,7 @@ mod tests {
         fs::create_dir_all(directory.journal(1)).unwrap(); // fails if opened as a file
         let event = open(2);
         let mut contents = events::file_header(scope.life).unwrap();
-        contents.extend(Record::new(event.id, event.at, event.kind).unwrap().place(50).unwrap().line().unwrap());
+        contents.extend(Record::new(event.id, event.at, recorded(event.kind)).unwrap().place(50).unwrap().line().unwrap());
         fs::write(directory.journal(50), contents).unwrap();
         let rows = read(&folder.0, scope, 50, 5, usize::MAX);
         assert_eq!(rows.len(), 1);
@@ -1309,7 +1491,7 @@ mod tests {
         let scope = scope(7, 1, 1);
         let mut writer = Writer::open(folder.0.clone()).unwrap();
         let mut observation = start(1);
-        let Kind::Start { title, artist, album, .. } = &mut observation.kind else {
+        let Observed::Event(Kind::Start { title, artist, album, .. }) = &mut observation.kind else {
             panic!("expected a start");
         };
         for field in [title, artist, album] {

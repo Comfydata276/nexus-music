@@ -13,6 +13,7 @@ use nexus_core::nexus::{
     account::AccountId,
     client::{Happened, JournalAccount, JournalDo, Saved}, events::{self, DeviceKind, EventId, Kind, LossCounts}, proto::BackendId,
 };
+use nexus_core::nexus::events::continuation::RestoredPlay;
 use serde::{Deserialize, Serialize};
 use slint::ComponentHandle;
 
@@ -40,7 +41,19 @@ struct Scope {
 struct Observation {
     id: EventId,
     at: u64,
-    kind: Kind,
+    kind: Observed,
+}
+
+enum Observed {
+    Event(Kind),
+    RestoredStart(Kind),
+    EndRestored(RestorePlace),
+}
+
+struct RestorePlace {
+    song_id: String,
+    position_ms: u32,
+    duration_ms: u32,
 }
 
 enum Message {
@@ -293,7 +306,10 @@ fn try_observe(
 
 fn note(kind: impl FnOnce() -> Option<Kind>) -> Option<EventId> {
     let scope = SCOPE.get()?;
-    let kind = kind()?;
+    observe(scope, Observed::Event(kind()?))
+}
+
+fn observe(scope: Scope, kind: Observed) -> Option<EventId> {
     let Some(id) = new_id() else {
         COUNTERS.drop_event();
         return None;
@@ -381,15 +397,15 @@ fn finish_search(search: Search, library: usize, requests: Option<usize>) {
     let Some(scope) = SCOPE.get() else { return };
     let found = library.try_into().unwrap_or(u32::MAX);
     let outside = search.requests.map(|id| (id, search.words.clone()));
-    enqueue(scope, Observation { id: search.id, at: search.at, kind: Kind::Search {
+    enqueue(scope, Observation { id: search.id, at: search.at, kind: Observed::Event(Kind::Search {
         words: search.words,
         found, where_: events::SearchedIn::Library,
-    }});
+    }) });
     if let Some((id, words)) = outside {
-        enqueue(scope, Observation { id, at: search.at, kind: Kind::Search {
+        enqueue(scope, Observation { id, at: search.at, kind: Observed::Event(Kind::Search {
             words, found: requests.unwrap_or(0).try_into().unwrap_or(u32::MAX),
             where_: events::SearchedIn::Requests,
-        }});
+        }) });
     }
 }
 
@@ -408,13 +424,14 @@ struct Active {
 
 struct Play {
     active: Option<Active>,
+    restored: RestoredPlay<RestorePlace>,
     began: Began,
     sources: [(u64, Sound); 2],
 }
 
 impl Play {
     const fn new() -> Self {
-        Self { active: None, began: Began::PressedHere, sources: [(0, Sound::Streamed); 2] }
+        Self { active: None, restored: RestoredPlay::empty(), began: Began::PressedHere, sources: [(0, Sound::Streamed); 2] }
     }
 }
 
@@ -438,29 +455,35 @@ pub(crate) fn source(token: u64, sound: Sound, current: bool) {
     }
 }
 
+pub(crate) fn restore_local(song: &crate::subsonic::Song, position: f64) {
+    if recording() && let Some(song_id) = journal_id(&song.id) {
+        PLAY.with_borrow_mut(|play| play.restored.restored(RestorePlace {
+            song_id, position_ms: ms(position), duration_ms: ms(f64::from(song.duration)),
+        }));
+    }
+}
+
 pub(crate) fn started(
     token: u64, song: &crate::subsonic::Song, route: &str, origin: Option<&PlayedFrom>, position: f64,
     heard_at_start: f64,
 ) {
-    if SCOPE.get().is_none() {
-        return;
-    }
-    // A reload for a seek, retry or changed setting is still this same listen.
-    if PLAY.with_borrow(|play| play.active.is_some()) {
-        return;
-    }
-    let (began, sound) = PLAY.with_borrow(|play| {
+    let Some(scope) = SCOPE.get() else { return };
+    // A reload for a seek, retry or changed setting is still the current listen.
+    let Some((began, sound, restored)) = PLAY.with_borrow_mut(|play| {
+        if play.active.is_some() {
+            return None;
+        }
         let sound = play.sources.iter().find(|(saved, _)| *saved == token)
             .map_or(Sound::Streamed, |(_, sound)| *sound);
-        (play.began, sound)
-    });
+        Some((play.began, sound, play.restored.took_output()))
+    }) else { return };
     let position_ms = ms(position);
     let Some(song_id) = journal_id(&song.id) else {
         COUNTERS.drop_event();
         return;
     };
     let from = origin.cloned().unwrap_or_else(|| played_from(route, song));
-    if let Some(start) = note(|| Some(Kind::Start {
+    let start = Kind::Start {
         song_id,
         title: events::clean_text(&song.title),
         artist: events::clean_text(song.artist_label()),
@@ -469,7 +492,9 @@ pub(crate) fn started(
         began,
         sound,
         position_ms,
-    })) {
+    };
+    let heard = if restored.is_some() { Observed::RestoredStart(start) } else { Observed::Event(start) };
+    if let Some(start) = observe(scope, heard) {
         PLAY.with_borrow_mut(|play| play.active = Some(Active {
             start, position_ms, duration_ms: ms(f64::from(song.duration)), heard_ms: 0, heard_at_start, paused: false,
         }));
@@ -559,17 +584,24 @@ pub(crate) fn seek(from: f64, to: f64) {
 }
 
 pub(crate) fn stop(why: Stopped) {
-    if SCOPE.get().is_none() {
-        return;
+    let Some(scope) = SCOPE.get() else { return };
+    let (active, end_restore) = PLAY.with_borrow_mut(|play| {
+        // Unheard skips, selections and errors leave the restored play eligible.
+        let end_restore = play.restored.stopped(&why);
+        (play.active.take(), end_restore)
+    });
+    if let Some(place) = end_restore {
+        observe(scope, Observed::EndRestored(place));
     }
-    let active = PLAY.with_borrow_mut(|play| play.active.take());
-    note(|| active.map(|active| Kind::Stop {
-        start: active.start,
-        position_ms: Some(active.position_ms),
-        duration_ms: Some(active.duration_ms),
-        heard_ms: Some(active.heard_ms),
-        why,
-    }));
+    if let Some(active) = active {
+        observe(scope, Observed::Event(Kind::Stop {
+            start: active.start,
+            position_ms: Some(active.position_ms),
+            duration_ms: Some(active.duration_ms),
+            heard_ms: Some(active.heard_ms),
+            why,
+        }));
+    }
 }
 
 #[cfg(debug_assertions)]

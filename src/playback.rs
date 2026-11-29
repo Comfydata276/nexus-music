@@ -1220,18 +1220,20 @@ impl Controller {
                         return;
                     }
                 };
-                if journal::recording() {
+                {
                     let pb = self.playback.borrow();
-                    if pb.playing {
-                        if let Some(song) = pb.current() {
-                            if advanced {
-                                journal::beginning(pb.journal_next());
-                            }
-                            let from_source = pb.journal_generation == journal::generation()
-                                && !song.queued && !pb.journal_autoplay.contains(&song.id);
-                            let route = if from_source { &pb.source } else { "" };
-                            let origin = pb.journal_from.as_ref().filter(|_| from_source);
-                            journal::started(token, song, route, origin, pb.position, pb.listened);
+                    if let Some(song) = pb.current() {
+                        if advanced {
+                            journal::beginning(pb.journal_next());
+                        }
+                        let from_source = pb.journal_generation == journal::generation()
+                            && !song.queued && !pb.journal_autoplay.contains(&song.id);
+                        let route = if from_source { &pb.source } else { "" };
+                        let origin = pb.journal_from.as_ref().filter(|_| from_source);
+                        journal::started(token, song, route, origin, pb.position, pb.listened);
+                        if !pb.playing {
+                            // Output already advanced before this pause reached the window.
+                            journal::pause(true);
                         }
                     }
                 }
@@ -2258,6 +2260,7 @@ impl Controller {
         let kept_place = place.filter(|place| {
             place.shape == shape && place.cursor < saved.order.len() && place.sharing_generation == saved.sharing_generation
         });
+        let local = kept_place.as_ref().is_none_or(|place| place.taken.is_none());
         self.shared_queue_restored(kept_place.as_ref().and_then(|place| place.sharing_generation));
         if let Some(place) = kept_place {
             saved.cursor = place.cursor;
@@ -2288,6 +2291,9 @@ impl Controller {
             pb.resume_at = pb.position;
             pb.playing = false;
             pb.current_token = 0;
+            if local && let Some(song) = pb.current() {
+                journal::restore_local(song, pb.position);
+            }
         }
         self.whole_queue();
         // A queue saved before changes were timed: the file's own date says when it was.

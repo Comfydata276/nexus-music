@@ -13,6 +13,7 @@ pub use super::account::DeviceKind;
 use super::account::{self, AccountId, DeviceId, Reply, ReplyResult, RequestHead};
 use super::proto::{BackendId, Version};
 use super::wire::{self, BadMessage, Fields, WireBody};
+pub mod continuation;
 pub mod stats;
 
 pub const FILE_BYTES: usize = 1024 * 1024;
