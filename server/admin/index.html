@@ -381,8 +381,8 @@ dialog .actions { margin-top: 1.4rem; justify-content: flex-end; }
 #code-value + .actions { margin-top: .75rem; justify-content: flex-start; }
 dialog .choice { border-color: #ffffff24; }
 #code-value {
-  font-family: var(--display); font-size: clamp(1.5rem, 7vw, 2rem); font-weight: 700; letter-spacing: .14em;
-  user-select: all; padding: .8rem 1rem; margin-top: .9rem; text-align: center;
+  font-family: var(--display); font-size: clamp(1.1rem, 5.6vw, 2rem); font-weight: 700; letter-spacing: .12em; white-space: nowrap;
+  user-select: all; padding: .8rem .5rem; margin-top: .9rem; text-align: center;
   background: var(--ink); border-radius: 8px; overflow-wrap: anywhere;
 }
 #code-value:empty, #code-result:empty { display: none; }
@@ -2675,6 +2675,11 @@ dialog .choice { border-color: #ffffff24; }
     const fallback = sentChange
       ? "Couldn’t confirm the change. Check the current settings before trying again."
       : "Couldn’t confirm your password. Check your connection and try again.";
+    /* The server answers "conflict" to a new account whose email is already here, when the
+       confirmation is asked for or when the change is made. */
+    if (error.reason === "conflict" && (proposed.path === "create-account" || proposed.change?.add)) {
+      return "That email already has an account on this server. Use another email, or find them under Accounts.";
+    }
     if (proposed.path === "set-music-login" && sentChange && error.reason === "unavailable") {
       return "This server couldn’t reach Navidrome, so nothing was saved. Check Navidrome is running, then try again.";
     }

@@ -2412,6 +2412,17 @@ test("A2 review 2: an Add-account failure started from the guide is said beside 
   await settle();
   assert.equal(page.from("new-code").open, true);
   assert.equal(page.from("step-people-error").textContent, "");
+  page.click("code-done");
+
+  /* An email that already has an account here (the server's "conflict") is said as that. */
+  mock.refuseNext("conflict");
+  page.click("step-people-add");
+  page.submit("create-form", { "create-name": "Robin", "create-email": "robin@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("create-error").textContent, "That email already has an account on this server. Use another email, or find them under Accounts.");
+  page.click("add-cancel");
+  assert.equal(page.from("step-people-error").textContent, page.from("create-error").textContent || "That email already has an account on this server. Use another email, or find them under Accounts.");
 });
 
 test("A2 review 3: nothing is toasted over a dialog; a retry's words are in it, and cancelling leaves no toast", async () => {
