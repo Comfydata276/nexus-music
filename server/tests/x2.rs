@@ -377,6 +377,9 @@ fn x2_child() {
     let root = Root::at(PathBuf::from(std::env::var("X2_ROOT").unwrap()));
     let number = |name: &str| std::env::var(name).ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let (kill_at, fail_at) = (number("X2_KILL_AT"), number("X2_FAIL_AT"));
+    if std::env::var_os("X2_NO_TEMP").is_some() {
+        no_temp::install();
+    }
     let log = PathBuf::from(std::env::var("X2_POINTS").unwrap());
     crash::set(Box::new(move |name| {
         if !ARMED.load(Ordering::SeqCst) {
@@ -424,6 +427,39 @@ fn run(scenario: &str, root: &Root) -> Result<(), String> {
         "listening data deleted" => {
             let held = fp(1);
             decide(&mut keeper(), ALICE, now, &[], |turn| turn.delete_history(bearer(ids.a1, &held))).map_err(failed)?.map_err(|why| format!("{why:?}"))
+        }
+        // S22: the same, then what the same running backend says of the account at once
+        // (in the outcome, after a failure too): whether held, its life, its events.
+        "listening data deleted and looked at" => {
+            let held = fp(1);
+            let mut keeper = keeper();
+            let done = decide(&mut keeper, ALICE, now, &[], |turn| turn.delete_history(bearer(ids.a1, &held)));
+            let alice = state(&mut keeper, ALICE);
+            let records = alice.as_ref().is_some_and(|_| history_open(&mut keeper, ALICE, ids.a1, 1, now));
+            let seen = format!("held={:?} life={:?} events={} records={records}", alice.as_ref().map(|a| a.history_held), alice.as_ref().map(|a| a.life), events(&keeper, ALICE));
+            match done {
+                Ok(Ok(())) => Err(format!("done; {seen}")),
+                other => Err(format!("failed ({}); {seen}", if matches!(other, Ok(Err(_))) { "denied" } else { "not kept" })),
+            }
+        }
+        // S22: a change of form that builds an index over every event (as form 3 did): its
+        // sort is SQLite's largest use of temporary storage.
+        "an index made by a change of form" => {
+            const INDEXED: Migration = Migration { form: data::FORM + 1, sql: "CREATE INDEX s22_by_line ON listening_events (line, at_ms);" };
+            let known: Vec<Migration> = data::MIGRATIONS.iter().copied().chain([INDEXED]).collect();
+            Data::open_with(&root.data(), now, &known).map(|_| ())
+        }
+        // S22's control: the statement that failed before S22, on a connection as every one
+        // was opened before it (temporary storage in files): Alice's life moved on in one
+        // step of several, the form 3 trigger taking her events. Its statement's journal
+        // passes 64 KiB, and in a child without temporary storage it gets no file for it.
+        "temporary storage asked for" => {
+            let mut connection = rusqlite::Connection::open(data::place(&root.data())).map_err(|why| why.to_string())?;
+            connection.execute_batch("PRAGMA temp_store = FILE; PRAGMA secure_delete = ON;").map_err(|why| why.to_string())?;
+            let step = connection.transaction().map_err(|why| why.to_string())?;
+            step.execute("UPDATE meta SET changes = changes WHERE one = 1", []).map_err(|why| why.to_string())?;
+            step.execute("UPDATE accounts SET life = life + 1 WHERE number = ?1", [ALICE as i64]).map_err(|why| why.to_string())?;
+            step.commit().map_err(|why| why.to_string())
         }
         "an account switched off" => administer(&mut keeper(), &ids, AdminAction::SetOn(false), BOB, &[], now).map_err(failed),
         "an account deleted" => administer(&mut keeper(), &ids, AdminAction::DeleteAccount, BOB, &[], now).map_err(failed),
@@ -928,7 +964,11 @@ fn what_was_taken_away_since_a_copy_is_taken_away_again_when_it_is_put_back() {
                 assert!(stored_code(&keeper, carol, 44).is_none(), "the used code's fingerprint is back in the data");
                 assert!(first_password(&mut keeper, carol, 51, 44, 52, 53, now).is_err());
             }
-            _ => assert!(bob.unwrap().history_held, "listening data deleted since is held"),
+            // S22: deleted again, and Bob records from the start.
+            _ => {
+                assert!(!bob.unwrap().history_held, "listening data deleted since is held");
+                assert_eq!(events(&keeper, BOB), 0, "listening data deleted since came back");
+            }
         }
         // Alice is untouched but signs in again, as everyone does (12.4 step 2).
         sign_in(&mut keeper, ALICE, 11, 12, 8, now).unwrap();
@@ -1649,6 +1689,247 @@ fn events(keeper: &Keeper, account: u64) -> i64 {
     count(keeper, "SELECT count(*) FROM listening_events WHERE account = ?1", account)
 }
 
+// ---- S22: deleting a large history, with no temporary storage on the machine ----
+
+/// SQLite's own files for the program, and none of the temporary files it would make for a
+/// statement's journal, a sort or a temporary table: every one of those is refused, as on a
+/// machine with no temporary folder (the image's `scratch`), whatever this machine has. The
+/// default VFS of the process it is installed in (a child of these tests only).
+mod no_temp {
+    use rusqlite::ffi;
+    use std::ffi::c_int;
+    use std::sync::OnceLock;
+
+    static REAL: OnceLock<usize> = OnceLock::new();
+    const TEMPORARY: c_int = ffi::SQLITE_OPEN_TEMP_DB | ffi::SQLITE_OPEN_TEMP_JOURNAL | ffi::SQLITE_OPEN_TRANSIENT_DB | ffi::SQLITE_OPEN_SUBJOURNAL | ffi::SQLITE_OPEN_SUPER_JOURNAL;
+
+    unsafe extern "C" fn open(_: *mut ffi::sqlite3_vfs, name: ffi::sqlite3_filename, file: *mut ffi::sqlite3_file, flags: c_int, out: *mut c_int) -> c_int {
+        if name.is_null() || flags & TEMPORARY != 0 {
+            return ffi::SQLITE_IOERR_GETTEMPPATH;
+        }
+        let real = *REAL.get().unwrap() as *mut ffi::sqlite3_vfs;
+        // SAFETY: the VFS SQLite found as its default, alive for the program's life.
+        unsafe { ((*real).xOpen.unwrap())(real, name, file, flags, out) }
+    }
+
+    pub fn install() {
+        // SAFETY: SQLite's own default VFS, copied whole but for its name and its open; the
+        // copy is leaked, as SQLite keeps it for the program's life.
+        unsafe {
+            let real = ffi::sqlite3_vfs_find(std::ptr::null());
+            assert!(!real.is_null());
+            REAL.set(real as usize).unwrap();
+            let mut shim: ffi::sqlite3_vfs = *real;
+            shim.zName = c"x2-no-temporary-storage".as_ptr();
+            shim.xOpen = Some(open);
+            assert_eq!(ffi::sqlite3_vfs_register(Box::leak(Box::new(shim)), 1), ffi::SQLITE_OK);
+        }
+    }
+}
+
+/// `scenario` run once in a child whose SQLite has no temporary storage. Its outcome.
+fn without_temp(scenario: &str, root: &Root) -> String {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "x2_child", "--nocapture", "--test-threads=1"])
+        .env("X2_CHILD", scenario)
+        .env("X2_ROOT", &root.path)
+        .env("X2_POINTS", root.path.join("points-no-temp"))
+        .env("X2_NO_TEMP", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{scenario}: the child did not end by itself");
+    fs::read_to_string(root.path.join("outcome")).unwrap_or_else(|_| "(no outcome)".into())
+}
+
+/// `n` plays of `account` on `device` in one step, each a line about as long as a real
+/// start's (about 400 bytes).
+fn many_events(keeper: &mut Keeper, account: u64, device: u64, n: u32, now: u64) {
+    keeper
+        .write_data(now, |tx| {
+            let mut insert = tx.prepare("INSERT INTO listening_events (account, device, event_id, at_ms, is_start, line) VALUES (?1, ?2, ?3, ?4, 1, ?5)")?;
+            for i in 0..n {
+                let line = format!(r#"{{"kind":"start","song_id":"made-up-{i}","title":"A made-up song title {i}","artist":"A made-up artist {}","album":"A made-up album {}","from":{{"kind":"queue"}},"began":"pressed_here","sound":"streamed","position_ms":0,"note":"{}"}}"#, i % 97, i % 400, "x".repeat(180));
+                insert.execute(rusqlite::params![account as i64, device as i64, format!("{account:04x}{now:016x}{i:012x}"), (now - u64::from(n) + u64::from(i)) as i64, line])?;
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+}
+
+/// Whether `account` may read and record its listening on `device` (its history not held).
+fn history_open(keeper: &mut Keeper, account: u64, device: u64, session: u8, now: u64) -> bool {
+    let held = fp(session);
+    [Access::ReadHistory, Access::WriteHistory].into_iter().all(|access| {
+        let Ok(mut loaded) = keeper.load(account) else { return false };
+        let (restore, clock) = (keeper.restore(), keeper.clock(now));
+        matches!(loaded.request(restore, clock, |turn| turn.arrive(bearer(device, &held), access).map(|_| ())).apply(|_| Ok::<_, ()>(())), Ok(Ok(())))
+    })
+}
+
+/// A world where Alice has leave to delete her history and `n` plays, and Bob 3.
+fn world_with_plays(name: &str, n: u32) -> (Root, Ids) {
+    let root = Root::new(name);
+    let ids = world(&root);
+    let mut keeper = opened(&root, T0 + 4 * MINUTE);
+    leave(&mut keeper, ALICE, ids.a1, 1, 12, LeaveFor::DeleteHistory, T0 + 4 * MINUTE).unwrap();
+    many_events(&mut keeper, ALICE, ids.a1, n, T0 + 4 * MINUTE);
+    many_events(&mut keeper, BOB, ids.b1, 3, T0 + 4 * MINUTE);
+    keeper.close();
+    (root, ids)
+}
+
+#[test]
+fn every_connection_the_server_opens_keeps_sqlites_temporary_storage_in_memory() {
+    // The one way in (S22): nothing else in the program opens a connection of its own.
+    fn walk(dir: &Path, found: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                let text = fs::read_to_string(&path).unwrap();
+                // A file's own tests, after `#[cfg(test)]`, are not the program.
+                let program = text.split("#[cfg(test)]").next().unwrap();
+                for (n, line) in program.lines().enumerate() {
+                    if (line.contains("Connection::open") || line.contains("open_in_memory")) && !line.contains("Connection::open_with_flags(path, flags)?;") {
+                        found.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+    assert!(found.is_empty(), "opened other than by store::data::connect: {found:?}");
+    // And what it gives, on the data in use, a copy read and a copy made.
+    let root = Root::new("temp-store");
+    world(&root);
+    let keeper = opened(&root, T0 + MINUTE);
+    let temp_store = |connection: &rusqlite::Connection| connection.query_row("PRAGMA temp_store", [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(temp_store(keeper.data().connection()), 2, "MEMORY");
+    let read = data::open_to_read(&data::place(&root.data()), "The data").unwrap();
+    assert_eq!(temp_store(&read), 2);
+    drop(read);
+    keeper.close();
+    let copied = copies::nightly(&root.data(), T0 + 2 * MINUTE).unwrap();
+    let copy = data::open_to_read(&copied.path, "The copy").unwrap();
+    assert_eq!(temp_store(&copy), 2);
+}
+
+#[test]
+fn a_history_of_1000_or_20000_plays_is_deleted_with_no_temporary_storage_anywhere() {
+    // The control first: in such a child, SQLite asked for a temporary file gets none.
+    let (root, _) = world_with_plays("no-temp-control", 1000);
+    let refused = without_temp("temporary storage asked for", &root);
+    assert!(refused.starts_with("Err") && refused.contains("disk I/O error"), "the child had temporary storage: {refused}");
+    for n in [1000u32, 20_000] {
+        let (root, ids) = world_with_plays(&format!("no-temp-{n}"), n);
+        let outcome = without_temp("listening data deleted and looked at", &root);
+        assert!(outcome.contains("done; held=Some(false) life=Some(1) events=0 records=true"), "{n} plays: {outcome}");
+        let (mut keeper, _) = settled(&root, T0 + 20 * MINUTE);
+        assert_eq!((events(&keeper, ALICE), events(&keeper, BOB)), (0, 3), "{n} plays");
+        assert_eq!(count(&keeper, "SELECT count(*) FROM listening_totals WHERE account = ?1", ALICE), 0);
+        assert!(history_open(&mut keeper, ALICE, ids.a1, 1, T0 + 20 * MINUTE), "{n} plays: Alice can't record");
+        assert!(an_event(&mut keeper, ALICE, ids.a1, 1, T0 + 20 * MINUTE).unwrap());
+        assert_eq!(events(&keeper, ALICE), 1);
+        keeper.close();
+        // The admin deleting a whole account of that size needs none either.
+        let (root, ids) = world_with_plays(&format!("no-temp-account-{n}"), 3);
+        let mut keeper = opened(&root, T0 + 5 * MINUTE);
+        many_events(&mut keeper, BOB, ids.b1, n, T0 + 5 * MINUTE);
+        let purpose = admin_leave(&mut keeper, AdminAction::DeleteAccount, BOB);
+        leave(&mut keeper, ROOT, ids.root, 30, 32, purpose, T0 + 4 * MINUTE).unwrap();
+        keeper.close();
+        let outcome = without_temp("an account deleted", &root);
+        assert!(outcome.starts_with("Ok"), "{n} plays, the account deleted: {outcome}");
+        let (keeper, _) = settled(&root, T0 + 20 * MINUTE);
+        assert_eq!((keeper.account_named(email(BOB)).unwrap(), events(&keeper, BOB), events(&keeper, ALICE)), (None, 0, 3));
+        keeper.close();
+        // And a change of form that sorts every event to index them.
+        let (root, _) = world_with_plays(&format!("no-temp-index-{n}"), n);
+        let outcome = without_temp("an index made by a change of form", &root);
+        assert!(outcome.starts_with("Ok"), "{n} plays, an index made: {outcome}");
+    }
+}
+
+#[test]
+fn a_history_deletion_failing_at_any_point_is_done_whole_or_not_at_all_and_never_left_held() {
+    let (setup, ids) = world_with_plays("delete-fail", 300);
+    let scenario = "listening data deleted and looked at";
+    let dry = setup.copied("delete-fail-dry");
+    let (points, _) = child(scenario, &dry, 0, 0, None);
+    assert!(fs::read_to_string(dry.path.join("outcome")).unwrap().contains("done; held=Some(false) life=Some(1) events=0 records=true"));
+    let (mut undone, mut whole) = (0, 0);
+    for at in 1..=points.len() {
+        let root = setup.copied(&format!("delete-fail-{at}"));
+        let (_, ended) = child(scenario, &root, 0, at, None);
+        assert!(ended, "failing at {at} ({}) stopped the program", points[at - 1]);
+        // In the running backend at once: whole, or as it was; never held.
+        let outcome = fs::read_to_string(root.path.join("outcome")).unwrap();
+        let seen_whole = outcome.contains("held=Some(false) life=Some(1) events=0 records=true");
+        let seen_none = outcome.contains("held=Some(false) life=Some(0) events=300 records=true");
+        assert!(seen_whole || seen_none, "failing at {at} ({}): {outcome}", points[at - 1]);
+        if seen_none { undone += 1 } else { whole += 1 }
+        // And after a start.
+        let (mut keeper, _) = settled(&root, T0 + 20 * MINUTE);
+        let alice = state(&mut keeper, ALICE).unwrap();
+        assert!(!alice.history_held, "failing at {at}: held after a start");
+        assert_eq!((alice.life, events(&keeper, ALICE)), if seen_whole { (1, 0) } else { (0, 300) }, "failing at {at}: a start changed it");
+        assert!(history_open(&mut keeper, ALICE, ids.a1, 1, T0 + 20 * MINUTE), "failing at {at}: Alice can't record");
+        assert_eq!(events(&keeper, BOB), 3);
+        keeper.close();
+    }
+    eprintln!("S22 deletion failing at each of {} points: undone {undone}, done whole {whole}", points.len());
+    assert!(undone > 0, "no failure was undone");
+}
+
+#[test]
+fn a_history_deletion_cut_at_any_point_is_finished_or_not_begun_by_the_next_start() {
+    let (setup, ids) = world_with_plays("delete-cut", 300);
+    at_every_point("listening data deleted", &setup, |root, cut| {
+        let (mut keeper, started) = open(root, T0 + 20 * MINUTE);
+        let alice = state(&mut keeper, ALICE).unwrap();
+        assert!(!alice.history_held, "at {}: held after a start ({started:?})", cut.at);
+        let done = cut.took() || cut.whole();
+        assert_eq!((alice.life, events(&keeper, ALICE)), if done { (1, 0) } else { (0, 300) }, "at {}", cut.at);
+        assert!(history_open(&mut keeper, ALICE, ids.a1, 1, T0 + 20 * MINUTE), "at {}: Alice can't record", cut.at);
+        assert_eq!(events(&keeper, BOB), 3);
+        keeper.close();
+        let (keeper, again) = open(root, T0 + 21 * MINUTE);
+        assert_eq!(again, Started::Ready);
+        assert_eq!(keeper.finished_said(), None, "at {}: finished twice", cut.at);
+        keeper.close();
+    });
+}
+
+#[test]
+fn an_account_an_earlier_build_left_held_is_put_right_at_the_next_start() {
+    // As build 52185be left one: the store moved its life and held its history; the data
+    // took the life and the hold, and kept every event.
+    let (root, ids) = world_with_plays("held-by-old", 150);
+    let mut store = store_of(&root);
+    let alice = &mut store.accounts.get_mut(&ALICE).unwrap().apart.account;
+    alice.life += 1;
+    alice.history_held = true;
+    apart::write(&root.state(), &store).unwrap();
+    let data = rusqlite::Connection::open(data::place(&root.data())).unwrap();
+    data.execute("UPDATE accounts SET life = life + 1, history_held = 1 WHERE number = ?1", [ALICE as i64]).unwrap();
+    drop(data);
+    let (mut keeper, _) = open(&root, T0 + 20 * MINUTE);
+    assert_eq!(keeper.finished_said().as_deref(), Some("1 accounts' deletion of their listening history, left unfinished or held, was finished now: their events are gone and they record again."));
+    let alice = state(&mut keeper, ALICE).unwrap();
+    assert_eq!((alice.history_held, alice.life, events(&keeper, ALICE), events(&keeper, BOB)), (false, 1, 0, 3));
+    assert_eq!(count(&keeper, "SELECT history_held FROM accounts WHERE number = ?1", ALICE), 0);
+    assert!(history_open(&mut keeper, ALICE, ids.a1, 1, T0 + 20 * MINUTE));
+    assert!(an_event(&mut keeper, ALICE, ids.a1, 9, T0 + 20 * MINUTE).unwrap());
+    keeper.close();
+    let (keeper, again) = open(&root, T0 + 21 * MINUTE);
+    assert_eq!((again, keeper.finished_said()), (Started::Ready, None));
+    assert_eq!(events(&keeper, ALICE), 1);
+    keeper.close();
+}
+
 #[test]
 fn another_slices_step_through_the_one_writer_is_counted_or_kept_not_at_all() {
     let root = Root::new("write-data");
@@ -1713,7 +1994,7 @@ fn an_events_step_cut_at_any_point_is_kept_whole_or_not_at_all() {
 }
 
 #[test]
-fn deleting_listening_data_takes_the_events_in_its_own_step_and_a_put_back_holds_them() {
+fn deleting_listening_data_takes_the_events_in_its_own_step_and_a_put_back_deletes_them_again() {
     let root = Root::new("events-life");
     let ids = world(&root);
     let mut keeper = opened(&root, T0 + 2 * MINUTE);
@@ -1730,11 +2011,14 @@ fn deleting_listening_data_takes_the_events_in_its_own_step_and_a_put_back_holds
     assert_eq!((events(&keeper, BOB), events(&keeper, ALICE)), (0, 1), "the events and the life moved in one step");
     assert_eq!(count(&keeper, "SELECT count(*) FROM listening_totals WHERE account = ?1", BOB), 0);
     keeper.close();
-    // The copy from before holds them again: held, not served, until Bob answers (12.5).
+    // The copy from before has them again: deleted again at the start that finds it (12.4
+    // step 5; S22: no longer held until Bob deletes them himself, unable to record meanwhile).
     put_by_hand(&root, &copy);
-    let (mut keeper, _) = settled(&root, T0 + 4 * MINUTE);
-    assert!(state(&mut keeper, BOB).unwrap().history_held);
-    assert_eq!(events(&keeper, BOB), 3, "held, not deleted, by the restore");
+    let (mut keeper, started) = settled(&root, T0 + 4 * MINUTE);
+    assert!(matches!(started, Started::Restored { held: 1, .. }), "{started:?}");
+    assert!(!state(&mut keeper, BOB).unwrap().history_held);
+    assert_eq!((events(&keeper, BOB), events(&keeper, ALICE)), (0, 1), "deleted again by the restore, and only Bob's");
+    assert_eq!(count(&keeper, "SELECT count(*) FROM listening_totals WHERE account = ?1", BOB), 0);
 }
 
 #[test]

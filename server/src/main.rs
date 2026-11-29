@@ -99,6 +99,9 @@ fn with_keeper(settings: &Settings, run: impl FnOnce(&mut Keeper) -> Result<Vec<
         }
     };
     println!("{}", started.said());
+    if let Some(finished) = keeper.finished_said() {
+        println!("{finished}");
+    }
     let done = run(&mut keeper);
     keeper.close();
     match done {
@@ -160,6 +163,9 @@ fn run(settings: Settings) -> ExitCode {
         }
     };
     println!("{}", started.said());
+    if let Some(finished) = keeper.finished_said() {
+        println!("{finished}");
+    }
     let id = keeper.backend();
     // 8.4: while the backend is not set up, its set-up code for this start, printed once.
     let (set_up_code, code) = setup::SetUpCode::at_start(keeper.set_up(), now());

@@ -109,7 +109,7 @@ impl Started {
             }
             Started::Finished(_) => "The data and the store kept apart were compared: what the store had taken away and the data not yet, cut off as the program stopped, was finished in the data.".into(),
             Started::Restored { restore, accounts, held, from } => format!(
-                "The data was found to be older than the store kept apart (its last step was at {from} ms), or was put back. It now has restore number {restore}; every session of every account was ended ({accounts} accounts), and what the store says was taken away since was taken away again; {held} accounts' listening data is held until each person answers."
+                "The data was found to be older than the store kept apart (its last step was at {from} ms), or was put back. It now has restore number {restore}; every session of every account was ended ({accounts} accounts), and what the store says was taken away since was taken away again; {held} accounts' listening data deleted since was deleted again."
             ),
         }
     }
@@ -135,6 +135,9 @@ pub struct Keeper {
     /// may lag by, a floor kept in this process alone and never written back (core-fu's M1).
     loaded: Clock,
     broken: bool,
+    /// How many accounts' deletions of their listening history this start found left
+    /// unfinished, or held, and finished (S22).
+    finished: usize,
     pub(crate) live_registry: crate::live::RegistrySlot,
 }
 
@@ -302,7 +305,7 @@ impl Keeper {
         let changes = data.meta().map_err(|error| unreadable(&error))?.changes;
         let (high_water, loaded) = (store.high_water, Clock::after_load(store.high_water, store.high_water));
         let sharing_clock = SharingClock::new(high_water);
-        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, sharing_clock, loaded, broken: false, live_registry: Default::default() })
+        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, sharing_clock, loaded, broken: false, finished: 0, live_registry: Default::default() })
     }
 
     /// Opens both stores in `state` and `folder` (`NEXUS_STATE`, `NEXUS_DATA`) at `now`, and
@@ -390,6 +393,12 @@ impl Keeper {
     }
 
     fn compare_and_bring_together(&mut self, now: u64) -> Result<Started, Refused> {
+        let started = self.compared(now)?;
+        self.finish_held().map_err(|failed| Refused(failed.0))?;
+        Ok(started)
+    }
+
+    fn compared(&mut self, now: u64) -> Result<Started, Refused> {
         let names = self.names().map_err(|error| unreadable(&error))?;
         let view = self.data.view().map_err(|error| unreadable(&error))?;
         let found = compare::compare(&self.store.view(&names), &view);
@@ -539,6 +548,9 @@ impl Keeper {
         next.mark = self.changes;
         next.mark_at = at;
         self.write_store(next).map_err(refused)?;
+        // 12.4 step 5: what the person deleted since the copy is deleted again (S22: no longer
+        // held, which left them unable to record anything until they deleted it themselves).
+        self.finish_held().map_err(refused)?;
         Ok(Started::Restored { restore: new, accounts: installs.len(), held, from: meta.written_at })
     }
 
@@ -577,6 +589,7 @@ impl Keeper {
             Startup::Ready | Startup::FinishEnding | Startup::DiscardGrant => {
                 let now = self.store.high_water;
                 self.bring_up(now)?;
+                self.finish_held()?;
                 self.broken = false;
                 Ok(())
             }
@@ -590,6 +603,80 @@ impl Keeper {
         self.broken = true;
         let _ = self.heal();
         Err(failed)
+    }
+
+    /// S22 (the lead's ruling 3): a deletion of listening history whose first store write or
+    /// step in the data failed, while the backend runs, is undone: the store gets back what it had for the
+    /// account before (its life, and the grant, still unspent), so that the account is exactly
+    /// as it was: its events there, its stats readable, its devices recording under the life
+    /// they hold. Only if the data is known not to have kept the step (its count of changes
+    /// has not moved). Otherwise, or if the store cannot be written, the deletion is finished
+    /// instead, by `heal` now or by the next start (`finish_held`).
+    fn erase_undone<T>(&mut self, before: &Store, numbers: &[u64], failed: Failed) -> Result<T, Failed> {
+        if !matches!(self.data.meta().map(|meta| meta.changes == self.changes), Ok(true)) {
+            return self.broke(failed);
+        }
+        let mut next = self.store.clone();
+        for number in numbers {
+            if let (Some(entry), Some(old)) = (next.accounts.get_mut(number), before.accounts.get(number)) {
+                entry.apart = old.apart.clone();
+            }
+        }
+        next.pending = None;
+        next.mark = self.changes;
+        match self.write_store(next) {
+            Ok(()) => Err(failed),
+            Err(_) => self.broke(failed),
+        }
+    }
+
+    /// S22 (the lead's ruling 3): every account whose listening history is held, as both
+    /// stores have it, has its deletion finished: a deletion cut off between the store and
+    /// the data (the store had moved its life, the data not), one an earlier build left held
+    /// after failing in the data, or listening data a person deleted after the copy that was
+    /// put back (12.4 step 5). Its events and their count go, in the data first (it gives
+    /// back recording and reading), then the store says it is no longer held. Safe to do
+    /// twice; it touches nothing when nothing is held. How many it finished.
+    fn finish_held(&mut self) -> Result<usize, Failed> {
+        let names = self.names().map_err(|error| Failed(data_failed(&error)))?;
+        let meta = self.data.meta().map_err(|error| Failed(data_failed(&error)))?;
+        let mut finishing = Vec::new();
+        for (&number, account) in &self.store.accounts {
+            if account.apart.account.status == Status::Deleted {
+                continue;
+            }
+            let Some(rows) = self.data.rows(&meta, number).map_err(|error| Failed(data_failed(&error)))? else { continue };
+            let Some(record) = self.store.apart(number, names.get(&number)) else { continue };
+            let loaded = Decided::load(&record, Some(&rows));
+            if loaded.state().history_held || rows.account.history_held {
+                finishing.push((number, loaded.state().life));
+            }
+        }
+        if finishing.is_empty() {
+            return Ok(0);
+        }
+        let at = self.store.high_water;
+        let changes: Vec<Change<'_>> = finishing.iter().map(|&(account, life)| Change::FinishErase { account, life }).collect();
+        self.apply_changes(&changes, at).map_err(|error| Failed(data_failed(&error)))?;
+        let mut next = self.store.clone();
+        for (number, _) in &finishing {
+            if let Some(entry) = next.accounts.get_mut(number) {
+                entry.apart.account.history_held = false;
+            }
+        }
+        next.mark = self.changes;
+        next.mark_at = at;
+        self.write_store(next)?;
+        self.finished += finishing.len();
+        Ok(finishing.len())
+    }
+
+    /// What `finish_held` did at this start, for the log (no names: accounts are counted).
+    pub fn finished_said(&self) -> Option<String> {
+        (self.finished > 0).then(|| format!(
+            "{} accounts' deletion of their listening history, left unfinished or held, was finished now: their events are gone and they record again.",
+            self.finished
+        ))
     }
 
     // ---- What later slices call ----
@@ -943,7 +1030,13 @@ impl Keeper {
         }
         next.pending = Some(Pending::Change { accounts: numbers.clone() });
         let fence = self.live_registry.get().map(|lines| lines.fence(effects));
-        self.write_store(next)?;
+        let before = self.store.clone();
+        let erasing = effects.updates.iter().any(|update| update.change == DataChange::EraseHistory);
+        if let Err(failed) = self.write_store(next) {
+            // The store may be in place though its write failed (after its rename): a
+            // deletion is then undone at once, not left held until the next start.
+            return if erasing { self.erase_undone(&before, &numbers, failed) } else { Err(failed) };
+        }
         if let Some(fence) = fence {
             fence.confirm();
         }
@@ -999,7 +1092,11 @@ impl Keeper {
         }
         changes.extend(added);
         if let Err(error) = self.apply_changes(&changes, at) {
-            return self.broke(Failed(data_failed(&error)));
+            let failed = Failed(data_failed(&error));
+            if erasing {
+                return self.erase_undone(&before, &numbers, failed);
+            }
+            return self.broke(failed);
         }
         let mut next = self.store.clone();
         for (update, &number) in effects.updates.iter().zip(&numbers) {
