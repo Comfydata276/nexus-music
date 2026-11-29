@@ -28,6 +28,9 @@ pub struct Settings {
     /// How large the data may grow, in bytes, before new events wait (`NEXUS_DATA_BUDGET`,
     /// design 19.2; S12's intake). 4 GB unless given.
     pub data_budget: u64,
+    /// Advertise and serve device linking and its sharing routes (`NEXUS_LINKING`). Off
+    /// pauses server-backed settings and saved queue sync for devices that have switched to it.
+    pub linking: bool,
     /// The independent WebSocket budget (`NEXUS_LIVE_LINES`).
     pub live_lines: usize,
     /// Lidarr as this container reaches it (`NEXUS_LIDARR`, design 16; step 3), e.g.
@@ -46,7 +49,7 @@ pub const DATA_BUDGET_LEAST: u64 = 1_000_000;
 
 impl Settings {
     /// Reads the settings through `get` (the environment, or a test's table). A value that is
-    /// empty or only spaces counts as not given.
+    /// empty or only spaces counts as not given, except for the strict linking switch.
     pub fn read(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let setting = |name: &str| get(name).map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
 
@@ -105,13 +108,18 @@ impl Settings {
                 "NEXUS_LIDARR is wrong: give Lidarr as this container reaches it, http:// or https://, a host, and if need be a port and a path, with nothing else (no name, password, query or #), for example http://lidarr:8686".to_string()
             })?),
         };
+        let linking = match get("NEXUS_LINKING").as_deref() {
+            None | Some("on") => true,
+            Some("off") => false,
+            Some(_) => return Err("NEXUS_LINKING is wrong: give on or off (the default is on)".into()),
+        };
         let live_lines = match setting("NEXUS_LIVE_LINES") {
             None => crate::bounds::LIVE_LINES_DEFAULT,
             Some(value) => value.parse::<usize>().ok()
                 .filter(|cap| (1..=nexus_core::nexus::line::MAX_LINES).contains(cap))
                 .ok_or_else(|| "NEXUS_LIVE_LINES is wrong: give a whole number from 1 to 256".to_string())?,
         };
-        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, live_lines, lidarr })
+        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, linking, live_lines, lidarr })
     }
 
     /// Whether both folders are there, and apart on the disk as well as in their names: not
@@ -247,6 +255,7 @@ mod tests {
             listen: "0.0.0.0:8080".parse().unwrap(),
             public_origin: None,
             data_budget: DATA_BUDGET_DEFAULT,
+            linking: true,
             live_lines: crate::bounds::LIVE_LINES_DEFAULT,
             lidarr: None,
         };
@@ -391,6 +400,17 @@ mod tests {
             let why = read(&pairs).unwrap_err();
             assert!(why.starts_with("NEXUS_LIDARR is wrong"), "{value}: {why}");
             assert!(!why.contains("secret") && !why.contains("apikey"), "the value is not repeated: {why}");
+        }
+    }
+
+    #[test]
+    fn linking_defaults_on_and_takes_only_on_or_off() {
+        assert!(read(BOTH).unwrap().linking);
+        for (value, on) in [("on", true), ("off", false)] {
+            assert_eq!(read(&with(&[("NEXUS_LINKING", value)])).unwrap().linking, on);
+        }
+        for value in ["", " ", " off ", "ON", "true", "0"] {
+            assert!(read(&with(&[("NEXUS_LINKING", value)])).unwrap_err().starts_with("NEXUS_LINKING is wrong"));
         }
     }
 
