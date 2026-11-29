@@ -363,7 +363,9 @@ fn step_with_line(reduce: impl FnOnce(&mut Machine) -> Option<(LineUpdate, Cause
 }
 
 fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
-    if update.things.is_empty() && update.effects.is_empty() {
+    // Hello can change the published capability without producing an effect when Link is off.
+    let answered_hello = matches!(&cause, Cause::Answer(url) if url.ends_with(proto::HELLO));
+    if update.things.is_empty() && update.effects.is_empty() && !answered_hello {
         return;
     }
     machine.made += 1;
@@ -1887,6 +1889,12 @@ mod tests {
         let made: Vec<u64> = jobs.try_iter().map(|job| if let Job::Batch(batch) = job { batch.made } else { 0 }).collect();
         assert_eq!(made.len(), 1600);
         assert!(made.windows(2).all(|pair| pair[0] < pair[1]), "a later step's list overtook an earlier one's");
+
+        step(|_| Some((Vec::new(), Cause::Answer(format!("https://nexus.example.org{}", proto::HELLO)))));
+        let Job::Batch(hello) = jobs.try_recv().expect("hello still reaches the publication step with Link off") else {
+            panic!("expected a queued hello answer");
+        };
+        assert!(hello.dos.is_empty() && hello.line.is_empty() && hello.made > *made.last().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
