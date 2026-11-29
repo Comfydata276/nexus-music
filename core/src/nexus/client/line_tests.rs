@@ -230,8 +230,25 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
     let third = opening(&drive(&mut client, 3_004, LineEvent::Tick { scope }));
     assert!(matches!(client.waits_for_line(third, 3_004), Some(LineSend::Upgrade(_))));
     let busy = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::Busy { retry_after_seconds: account::Wait::new(9) })).unwrap();
-    assert!(cancelled(&drive(&mut client, 3_005, LineEvent::Rejected { line: third.line, status: 429, body: AnswerBody::new(busy) }), third.line));
-    assert!(!opens(&drive(&mut client, 90_000, LineEvent::Tick { scope })));
+    let throttled = drive(&mut client, 3_005, LineEvent::Rejected { line: third.line, status: 429, body: AnswerBody::new(busy) });
+    assert!(cancelled(&throttled, third.line));
+    assert_eq!(throttled.next_ms, Some(7_005));
+    let mut next = 7_005;
+    for (status, delay) in [(502, 8_000), (408, 16_000)] {
+        let retry = opening(&drive(&mut client, next, LineEvent::Tick { scope }));
+        assert!(matches!(client.waits_for_line(retry, next), Some(LineSend::Upgrade(_))));
+        let result = drive(&mut client, next + 1, LineEvent::Rejected { line: retry.line, status, body: AnswerBody::new(Vec::new()) });
+        assert!(cancelled(&result, retry.line));
+        assert!(result.things.is_empty());
+        next += 1 + delay;
+        assert_eq!(result.next_ms, Some(next));
+    }
+    let retry = opening(&drive(&mut client, next, LineEvent::Tick { scope }));
+    assert!(matches!(client.waits_for_line(retry, next), Some(LineSend::Upgrade(_))));
+    let unavailable = drive(&mut client, next + 1, LineEvent::Rejected { line: retry.line, status: 404, body: AnswerBody::new(Vec::new()) });
+    assert!(cancelled(&unavailable, retry.line));
+    assert!(matches!(unavailable.things.as_slice(), [Do::Ask(ask)] if ask.url.ends_with(proto::HELLO)));
+    assert_eq!(unavailable.next_ms, None);
 }
 
 #[test]
@@ -568,10 +585,15 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
 
     let refused = drive(&mut client, 5, LineEvent::Rejected { line: permit.line, status: 404, body: AnswerBody::new(Vec::new()) });
     assert!(cancelled(&refused, permit.line));
-    let lost = answer(&mut client, hello_ask(refused), 6, false);
+    assert!(refused.things.is_empty(), "an upgrade and sharing 404 share the phone's budget");
+    let next_check = 1 + line::RECONCILE_MS;
+    let retry = opening(&drive(&mut client, next_check, LineEvent::Reconnect { scope }));
+    assert!(matches!(client.waits_for_line(retry, next_check), Some(LineSend::Upgrade(_))));
+    let refused = drive(&mut client, next_check + 1, LineEvent::Rejected { line: retry.line, status: 404, body: AnswerBody::new(Vec::new()) });
+    let lost = answer(&mut client, hello_ask(refused), next_check + 2, false);
     assert!(lost.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unsupported, .. })));
     assert_eq!(lost.next_ms, None);
-    let retry = drive(&mut client, line::RECONCILE_MS, LineEvent::Refresh { scope });
+    let retry = drive(&mut client, next_check + 3, LineEvent::Refresh { scope });
     assert!(!opens(&retry) && fetches(&retry).is_empty());
     let idle = drive(&mut client, 2 * line::RECONCILE_MS, LineEvent::Tick { scope });
     assert!(idle.things.is_empty());

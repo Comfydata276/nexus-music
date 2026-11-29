@@ -230,6 +230,7 @@ pub(super) struct LiveLine {
     reconcile_at: Option<u64>,
     sharing_waiting: bool,
     sharing_check_at: Option<u64>,
+    sharing_hello_at: Option<(AppScope, u64)>,
     attempt: bool,
     at_ms: u64,
     reopen_at: Option<u64>,
@@ -254,6 +255,7 @@ impl LiveLine {
         self.reconcile_at = None;
         self.sharing_waiting = false;
         self.sharing_check_at = None;
+        self.sharing_hello_at = None;
         self.shown = None;
     }
 
@@ -464,8 +466,22 @@ impl Client {
         if self.app_session().is_none_or(|session| session.scope != scope || session.offline) {
             return;
         }
-        if let Some(origin) = self.live.as_ref().and_then(|live| live.saved.as_ref()).map(|saved| saved.nexus.clone()) {
-            self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out);
+        let Some(live) = self.live.as_ref() else { return };
+        let Some(origin) = live.saved.as_ref().map(|saved| saved.nexus.clone()) else { return };
+        // The phone can receive simultaneous 404s from the sharing routes and
+        // the live upgrade. Windows keeps its existing reachability check.
+        let bounded = live.app.kind == DeviceKind::Phone;
+        let at = self.line.at_ms;
+        if bounded && self.line.sharing_hello_at.is_some_and(|(checked, last)| {
+            checked == scope && at.saturating_sub(last) < line::RECONCILE_MS
+        }) {
+            return;
+        }
+        if self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out) && bounded {
+            self.line.sharing_hello_at = Some((scope, at));
+            if self.line.sharing_check_at.is_some() {
+                self.line.sharing_check_at = Some(at.saturating_add(line::RECONCILE_MS));
+            }
         }
     }
 
@@ -635,9 +651,11 @@ impl Client {
     }
 
     fn reject_line(&mut self, status: u16, body: AnswerBody, given: &Given, things: &mut Vec<Do>) {
+        if matches!(status, 408 | 429 | 500..=599) {
+            self.line.lost(given, true);
+            return;
+        }
         let answer = outcome(account::read_reply::<SignedOut>(status, &body.0));
-        // Unsuccessful upgrades do not establish a line. A network failure can
-        // continue an existing series; an HTTP response always ends that series.
         self.line.cancel();
         if matches!(answer, Outcome::Refused(Why::SessionEnded | Why::DataPutBack | Why::Incompatible { .. }, _)) {
             self.apply_line_outcome(answer, given, things);

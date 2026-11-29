@@ -1740,6 +1740,24 @@ fn json_sharing_waits_a_full_interval_before_a_scoped_hello() {
 }
 
 #[test]
+fn json_hello_recheck_without_steering_is_scoped_and_rate_limited() {
+    let mut rig = running(4);
+    let scope = rig.client.app_session().unwrap().scope;
+    let client = &mut rig.client;
+    let check = |client: &mut Client, at_ms, scope| call(client, &serde_json::json!({"line": {
+        "event": {"check_hello": {"scope": scope}}, "at_ms": at_ms, "given": {"now_ms": START_MS + at_ms}
+    }}));
+    let mut stale = scope;
+    stale.life += 1;
+    assert_eq!(check(client, 10, stale)["do"], serde_json::json!([]));
+    let out = check(client, 10, scope);
+    call(client, &answer_json(first_ask(&out), hello()));
+    assert_eq!(check(client, 10 + line::RECONCILE_MS - 1, scope)["do"], serde_json::json!([]));
+    let out = check(client, 10 + line::RECONCILE_MS, scope);
+    assert!(out["do"][0]["ask"]["url"].as_str().unwrap().ends_with(proto::HELLO));
+}
+
+#[test]
 fn input_the_entry_point_cannot_read_is_one_fixed_error_and_changes_nothing() {
     let mut client = Client::default();
     let started = call(&mut client, &start_json(serde_json::to_value(saved(4)).unwrap()));

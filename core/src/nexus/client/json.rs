@@ -164,6 +164,7 @@ enum LineIn {
         cursors: LineCursors,
     },
     Reconnect { scope: AppScopeIn },
+    CheckHello { scope: AppScopeIn },
     Refresh { scope: AppScopeIn },
     SharingWaiting { scope: AppScopeIn, waiting: bool },
     Tick { scope: AppScopeIn },
@@ -186,6 +187,7 @@ impl LineIn {
             Self::Configure { scope, steering, sharing, eligible_until_ms, cursors } =>
                 LineEvent::Configure { scope: scope.checked()?, steering, sharing, eligible_until_ms, cursors },
             Self::Reconnect { scope } => LineEvent::Reconnect { scope: scope.checked()? },
+            Self::CheckHello { scope } => LineEvent::CheckHello { scope: scope.checked()? },
             Self::Refresh { scope } => LineEvent::Refresh { scope: scope.checked()? },
             Self::SharingWaiting { scope, waiting } => LineEvent::SharingWaiting { scope: scope.checked()?, waiting },
             Self::Tick { scope } => LineEvent::Tick { scope: scope.checked()? },
