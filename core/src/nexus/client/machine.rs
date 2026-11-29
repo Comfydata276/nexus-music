@@ -834,6 +834,9 @@ impl Client {
             Purpose::Diagnostics => self.answered_diagnostics(status, bytes, given, out),
             Purpose::App { request, endpoint, scope, write } => {
                 let result = self.answer_for_app(endpoint, scope, write, status, bytes, given, out);
+                if endpoint.sharing() && matches!(status, 404 | 405) && self.line_supported() {
+                    self.check_line_hello(scope, out);
+                }
                 out.push(Do::AppResult { request, result });
             }
         }

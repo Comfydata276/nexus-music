@@ -40,6 +40,10 @@ pub enum LineEvent {
         cursors: LineCursors,
     },
     Reconnect { scope: AppScope },
+    /// Recheck capability on the signed-in origin without restarting the account.
+    CheckHello { scope: AppScope },
+    /// A cut-over app has a shared write waiting for the server.
+    SharingWaiting { scope: AppScope, waiting: bool },
     /// A fresh HTTP read opportunity, on foreground entry or after an accepted write.
     Refresh { scope: AppScope },
     Tick { scope: AppScope },
@@ -224,6 +228,8 @@ pub(super) struct LiveLine {
     deliveries: Vec<LineEffect>,
     reads: [Read; 3],
     reconcile_at: Option<u64>,
+    sharing_waiting: bool,
+    sharing_check_at: Option<u64>,
     attempt: bool,
     at_ms: u64,
     reopen_at: Option<u64>,
@@ -246,6 +252,8 @@ impl LiveLine {
         self.policy = None;
         self.reads = Default::default();
         self.reconcile_at = None;
+        self.sharing_waiting = false;
+        self.sharing_check_at = None;
         self.shown = None;
     }
 
@@ -371,6 +379,8 @@ impl Client {
         if life_moved {
             self.line.reads = Default::default();
             self.line.reconcile_at = None;
+            self.line.sharing_waiting = false;
+            self.line.sharing_check_at = None;
             if let Some(policy) = &mut self.line.policy {
                 policy.scope = session.scope;
             }
@@ -397,7 +407,7 @@ impl Client {
     pub fn happened_with_line(&mut self, event: Happened, at_ms: u64, given: &Given) -> LineUpdate {
         let configured = self.line.policy.is_some();
         let was_usable = configured && self.line_online() && self.line_supported();
-        let things = self.happened(event, given);
+        let mut things = self.happened(event, given);
         if self.line.policy.is_none() {
             return self.finish_account_line_update(things, configured);
         }
@@ -407,7 +417,7 @@ impl Client {
             self.line.attempt = true;
         }
         let mut effects = Vec::new();
-        self.drive_line(&mut effects);
+        self.drive_line(&mut effects, &mut things);
         self.drain_line_effects(&mut effects);
         LineUpdate { effects, things, next_ms: self.next_line_ms() }
     }
@@ -447,6 +457,15 @@ impl Client {
         self.line_hello.retain(|(at, _)| at != origin);
         if supports {
             self.line_hello.push((origin.to_owned(), hello.id));
+        }
+    }
+
+    pub(super) fn check_line_hello(&mut self, scope: AppScope, out: &mut Vec<Do>) {
+        if self.app_session().is_none_or(|session| session.scope != scope || session.offline) {
+            return;
+        }
+        if let Some(origin) = self.live.as_ref().and_then(|live| live.saved.as_ref()).map(|saved| saved.nexus.clone()) {
+            self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out);
         }
     }
 
@@ -539,7 +558,8 @@ impl Client {
         self.fence_line();
         let current = match &event {
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
-            | LineEvent::Refresh { scope } | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
+            | LineEvent::CheckHello { scope } | LineEvent::SharingWaiting { scope, .. } | LineEvent::Refresh { scope }
+            | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
             LineEvent::Upgraded { line } | LineEvent::Rejected { line, .. } | LineEvent::Closed { line }
             | LineEvent::Text { line, .. } | LineEvent::Malformed { line } | LineEvent::Peer { line, .. } => self.line.accepts(*line),
         };
@@ -558,6 +578,8 @@ impl Client {
                     }
                 }
                 LineEvent::Tick { .. } => {}
+                LineEvent::CheckHello { scope } => self.check_line_hello(scope, &mut update.things),
+                LineEvent::SharingWaiting { waiting, .. } => self.line.sharing_waiting = waiting,
                 LineEvent::Refresh { .. } => self.line.fetch_all(),
                 LineEvent::Fetched { fetch, page, .. } => {
                     for kind in Kind::ALL {
@@ -589,7 +611,7 @@ impl Client {
                 _ => {}
             }
             self.fence_line();
-            self.drive_line(&mut update.effects);
+            self.drive_line(&mut update.effects, &mut update.things);
         } else if let LineEvent::Peer { line, peer } = event {
             update.effects.push(not_delivered(line, peer.to, peer.nonce));
         }
@@ -619,6 +641,8 @@ impl Client {
         self.line.cancel();
         if matches!(answer, Outcome::Refused(Why::SessionEnded | Why::DataPutBack | Why::Incompatible { .. }, _)) {
             self.apply_line_outcome(answer, given, things);
+        } else if matches!(status, 404 | 405) && let Some(scope) = self.line.policy.as_ref().map(|policy| policy.scope) {
+            self.check_line_hello(scope, things);
         }
     }
 
@@ -736,7 +760,7 @@ impl Client {
         true
     }
 
-    fn drive_line(&mut self, effects: &mut Vec<LineEffect>) {
+    fn drive_line(&mut self, effects: &mut Vec<LineEffect>, things: &mut Vec<Do>) {
         let Some(policy) = &self.line.policy else { return };
         let at = self.line.at_ms;
         let scope = policy.scope;
@@ -772,6 +796,17 @@ impl Client {
             self.issue_fetches(scope, effects);
         } else {
             self.line.suspend_reads();
+        }
+        // Use the sharing clock while routes are absent only if a cut-over
+        // client has something to send. The first check waits a full interval.
+        if eligible && online && !capable && self.line.sharing_waiting {
+            if self.line.sharing_check_at.is_some_and(|due| at >= due) {
+                self.check_line_hello(scope, things);
+                self.line.sharing_check_at = None;
+            }
+            self.line.sharing_check_at.get_or_insert(at.saturating_add(line::RECONCILE_MS));
+        } else {
+            self.line.sharing_check_at = None;
         }
         let status = if !steering {
             LineStatus::Disabled
@@ -836,6 +871,7 @@ impl Client {
             }
         });
         let frame_expiry = self.line.frames.iter().map(|frame| frame.expires).min();
-        [deadline, connection, self.line.reopen_at, self.line.reconcile_at, frame_expiry].into_iter().flatten().min()
+        [deadline, connection, self.line.reopen_at, self.line.reconcile_at, self.line.sharing_check_at, frame_expiry]
+            .into_iter().flatten().min()
     }
 }

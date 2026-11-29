@@ -35,7 +35,7 @@ use crate::ui;
 
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::nexus::steering_test() == Some(true) && crate::nexus::shared_state_test())
+    *ENABLED.get_or_init(|| crate::nexus::live_line_enabled() && crate::nexus::shared_state_enabled())
 }
 
 fn nonce() -> Option<Nonce> {
@@ -473,10 +473,13 @@ impl Controller {
             self.link_let_go();
         }
         let global = self.ui.global::<ui::Linked>();
-        let available = account.is_some_and(|(_, available)| available);
+        let capability = account.and_then(|(_, capability)| capability);
+        let available = capability == Some(true);
         global.set_available(available);
         global.set_on(available && self.settings.borrow().link_my_devices);
-        self.ui.global::<ui::Settings>().set_link_devices(self.settings.borrow().link_my_devices);
+        let settings = self.ui.global::<ui::Settings>();
+        settings.set_link_devices(self.settings.borrow().link_my_devices);
+        settings.set_nexus_linking_unavailable(capability == Some(false));
         if !available {
             global.set_open(false);
         }
@@ -491,7 +494,7 @@ impl Controller {
     }
 
     fn set_link_devices(self: &Rc<Self>, enabled: bool) {
-        let Some((scope, true)) = crate::nexus::link_account() else { return };
+        let Some((scope, Some(true))) = crate::nexus::link_account() else { return };
         self.settings.borrow_mut().link_my_devices = enabled;
         crate::nexus::set_steering(scope, enabled);
         if !enabled {

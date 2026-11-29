@@ -29,7 +29,7 @@ impl Session {
     pub(super) fn new(scope: AppScope) -> Option<Self> {
         let context = app_nexus_calls::current()?;
         if context.scope() != scope || context.offline || !context.verified
-            || !crate::nexus::shared_state_test() || !crate::nexus::sharing_supported(scope)
+            || !crate::nexus::shared_state_enabled() || !crate::nexus::sharing_supported(scope)
         {
             return None;
         }
