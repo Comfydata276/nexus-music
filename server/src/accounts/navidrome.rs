@@ -82,8 +82,9 @@ pub(super) fn binding(
         if matches!(change, NavidromeChange::Resume(_) | NavidromeChange::Abandon(_)) {
             let current = keeper.navidrome().jobs.get(&id.get()).ok_or(Refusal::NotAllowed(Denial::Conflict))?;
             // Scheduling counters may move while a confirmation is open.
-            let pending = serde_json::to_vec(&current.kind).map_err(not_dealt_with)?;
-            mac.update(&pending);
+            let operation = serde_json::to_vec(&(&current.kind, &current.username, current.cutoff, current.retain_user))
+                .map_err(not_dealt_with)?;
+            mac.update(&operation);
         } else {
             let selected = target(keeper, actor.state().id.get(), id)?;
             let state = selected.as_ref().unwrap_or(actor).state();
