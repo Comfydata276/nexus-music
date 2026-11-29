@@ -69,8 +69,10 @@
 //! session end, data restore, incompatible version or foreign backend, it completes with "stopped"
 //! in that same turn.
 //! Out: `{"generation":N,"do":[…]}`, with app_session when present and each effect as
-//! [`Do`] serialises it; or
-//! `{"error":"input"}` for input this cannot read, which names no part of it and changes
+//! [`Do`] serialises it. State changes also report `is_signing_in`, and a Show includes
+//! the verdict in `sign_in_is_error`. At start or with Keep Saved, an acknowledged
+//! account is reported in `recording_notice_acknowledged` as `{backend_id, account}`.
+//! Input this cannot read gives `{"error":"input"}`, which names no part of it and changes
 //! nothing: an envelope that is not one of these, and an answer larger than its ask allows
 //! (the ask is still waited for). **What was kept never stops a start**: a part of it that
 //! is there and does not read (the music login with a member it does not know, a session
@@ -163,6 +165,7 @@ enum LineIn {
     },
     Reconnect { scope: AppScopeIn },
     Refresh { scope: AppScopeIn },
+    SharingWaiting { scope: AppScopeIn, waiting: bool },
     Tick { scope: AppScopeIn },
     Upgraded { line: LineId },
     Rejected { line: LineId, status: u16, body: BodyText },
@@ -184,6 +187,7 @@ impl LineIn {
                 LineEvent::Configure { scope: scope.checked()?, steering, sharing, eligible_until_ms, cursors },
             Self::Reconnect { scope } => LineEvent::Reconnect { scope: scope.checked()? },
             Self::Refresh { scope } => LineEvent::Refresh { scope: scope.checked()? },
+            Self::SharingWaiting { scope, waiting } => LineEvent::SharingWaiting { scope: scope.checked()?, waiting },
             Self::Tick { scope } => LineEvent::Tick { scope: scope.checked()? },
             Self::Upgraded { line } => LineEvent::Upgraded { line },
             Self::Rejected { line, status, body: text } => LineEvent::Rejected { line, status, body: body(text) },
@@ -621,6 +625,12 @@ struct Out<'a> {
     line_send: Option<LineSend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     live_supported: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    is_signing_in: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sign_in_is_error: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recording_notice_acknowledged: Option<JournalAccount>,
 }
 
 #[derive(Serialize)]
@@ -643,10 +653,13 @@ impl Client {
         let Ok(text) = std::str::from_utf8(input) else { return error() };
         let Ok(call) = serde_json::from_str::<Call<'_>>(text) else { return error() };
         let explicit_line = matches!(call, Call::Line { .. });
+        let mut restored_notice = None;
         let update = match call {
             Call::Start { app: app_in, kept: kept_in, given: given_in } => {
                 let (Ok(app), Ok(given)) = (app(app_in), given(given_in)) else { return error() };
-                self.start_with_line(app, kept(kept_in), &given)
+                let kept = kept(kept_in);
+                restored_notice = kept.saved.as_ref().and_then(Saved::recording_notice_acknowledged);
+                self.start_with_line(app, kept, &given)
             }
             Call::Happened { event: event_in, given: given_in, at_ms } => {
                 let (Ok(event), Ok(given)) = (event(event_in), given(given_in)) else { return error() };
@@ -679,14 +692,24 @@ impl Client {
                 };
                 return serde_json::to_vec(&Out {
                     generation: self.generation, things: &[], waits: Some(waits), app_session: None, line, line_send, live_supported: None,
+                    is_signing_in: None, sign_in_is_error: None, recording_notice_acknowledged: None,
                 }).unwrap_or_else(|_| error());
             }
         };
         let LineUpdate { effects, things, next_ms } = update;
         let line = (explicit_line || !effects.is_empty() || next_ms.is_some()).then_some(LineOut { effects, next_ms });
+        let sign_in_is_error = things.iter().rev().find_map(|thing| match thing {
+            Do::Show(shown) => Some(shown.sign_in.state.is_error()),
+            _ => None,
+        });
+        let recording_notice_acknowledged = things.iter().rev().find_map(|thing| match thing {
+            Do::Keep(Keep::Saved(saved)) => saved.recording_notice_acknowledged(),
+            _ => None,
+        }).or(restored_notice);
         serde_json::to_vec(&Out {
             generation: self.generation, things: &things, waits: None, app_session: self.app_session(), line, line_send: None,
-            live_supported: self.line_supported().then_some(true),
+            live_supported: self.line_supported().then_some(true), is_signing_in: Some(self.is_signing_in()),
+            sign_in_is_error, recording_notice_acknowledged,
         }).unwrap_or_else(|_| error())
     }
 }

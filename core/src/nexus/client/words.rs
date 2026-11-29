@@ -77,7 +77,7 @@ fn this(kind: DeviceKind) -> &'static str {
 
 /// "Busy, come back", with the seconds the backend said, if it said (8.3: a password may
 /// wait its turn; it is never refused for wrong ones before it).
-fn busy(seconds: u64) -> String {
+pub fn busy(seconds: u64) -> String {
     match seconds {
         0 => "Your Nexus server is busy. Try again in a moment.".to_owned(),
         1 => "Your Nexus server is busy. Try again in a second.".to_owned(),

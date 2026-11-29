@@ -927,6 +927,9 @@ pub struct PasswordShown {
     pub attempt: u64,
     pub state: PasswordState,
     pub words: String,
+    /// The retry wait sent by the server, when it gave one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_s: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1596,6 +1599,6 @@ impl Devices {
 
 impl PasswordShown {
     fn idle() -> PasswordShown {
-        PasswordShown { attempt: 0, state: PasswordState::Idle, words: String::new() }
+        PasswordShown { attempt: 0, state: PasswordState::Idle, words: String::new(), wait_s: None }
     }
 }
