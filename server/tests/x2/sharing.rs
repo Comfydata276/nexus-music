@@ -428,16 +428,18 @@ fn tables(db: &Connection) -> Vec<String> {
     query.query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
 }
 
-fn table_rows(db: &Connection, table: &str) -> Vec<Vec<Value>> {
-    let mut query = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
-    let columns = query.column_count();
-    query.query_map([], |row| (0..columns).map(|column| row.get(column)).collect())
+fn table_rows(db: &Connection, table: &str, fields: &[String]) -> Vec<Vec<Value>> {
+    let mut query = db.prepare(&format!("SELECT {} FROM {table}", fields.join(", "))).unwrap();
+    query.query_map([], |row| (0..fields.len()).map(|column| row.get(column)).collect())
         .unwrap().collect::<rusqlite::Result<_>>().unwrap()
 }
 
 fn equal_rows(expected: &Connection, found: &Connection, tables: impl IntoIterator<Item = String>) {
     for table in tables {
-        assert_eq!(table_rows(expected, &table), table_rows(found, &table), "changed bytes in {table}");
+        // Compare exactly the old columns after a form adds new columns.
+        let fields = expected.prepare(&format!("SELECT * FROM {table}")).unwrap()
+            .column_names().into_iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>();
+        assert_eq!(table_rows(expected, &table, &fields), table_rows(found, &table, &fields), "changed bytes in {table}");
     }
 }
 
@@ -462,7 +464,7 @@ fn sharing_migrates_the_deployed_form_four_and_keeps_every_existing_row_and_gran
     assert_eq!(form_of(&root), 4);
     let (mut keeper, started) = open(&root, FROM);
     assert_eq!(started, Started::Ready);
-    assert_eq!(form_of(&root), 5);
+    assert_eq!(form_of(&root), data::FORM);
     assert_eq!(before_form_copies(&root), 1);
     let original = Connection::open(copies::folder(&root.data()).join(format!("before-form-5-4-{FROM}.db"))).unwrap();
     assert_eq!(original.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 4);
@@ -479,7 +481,7 @@ fn sharing_migrates_the_deployed_form_four_and_keeps_every_existing_row_and_gran
     // also exercised against an upgraded copy in the S15 migration walk.
     let unchanged = fs::read(data::place(&root.data())).unwrap();
     let why = Data::open_with(&root.data(), FROM, &data::MIGRATIONS[..4]).err().unwrap();
-    assert!(why.contains("in form 5") && why.contains("knows form 4"), "{why}");
+    assert!(why.contains(&format!("in form {}", data::FORM)) && why.contains("knows form 4"), "{why}");
     assert_eq!(fs::read(data::place(&root.data())).unwrap(), unchanged);
     assert_eq!(before_form_copies(&root), 1);
 }
@@ -495,7 +497,7 @@ fn sharing_restores_a_deployed_form_four_copy_and_ends_the_old_sessions_and_gran
     unlocked(|| keeper::put_back(&root.state(), &root.data(), &backup, FROM + 1000)).unwrap();
     let mut keeper = opened(&root, FROM + 2000);
     assert_eq!(keeper.restore(), 1);
-    assert_eq!(form_of(&root), 5);
+    assert_eq!(form_of(&root), data::FORM);
     assert_eq!(fs::read(&backup).unwrap(), original_bytes);
     let old = Connection::open(&backup).unwrap();
     equal_rows(&old, keeper.data().connection(), [
@@ -528,7 +530,7 @@ fn sharing_populated_forms_two_and_three_also_migrate_through_the_whole_chain() 
         drop(db);
         let (mut keeper, started) = open(&root, FROM);
         assert_eq!(started, Started::Ready);
-        assert_eq!(form_of(&root), 5);
+        assert_eq!(form_of(&root), data::FORM);
         assert_eq!(readers(&mut keeper, &ids, FROM), [30, 1, 3, 5]);
         assert_eq!(grant_kept(&keeper, &root, ALICE, ids.a2), (true, true));
         verify_form_four_contents(&mut keeper);
@@ -543,10 +545,10 @@ fn sharing_form_four_migration_recovers_from_every_existing_fault_point() {
     let old = Connection::open_in_memory().unwrap();
     old.execute_batch(DEPLOYED_SQL).unwrap();
     at_every_point("the form 4 upgrade", &setup, |root, _| {
-        assert!(matches!(form_of(root), 4 | 5));
+        assert!((4..=data::FORM).contains(&form_of(root)));
         let (mut keeper, started) = open(root, FROM + 1000);
         assert_eq!(started, Started::Ready);
-        assert_eq!(form_of(root), 5);
+        assert_eq!(form_of(root), data::FORM);
         equal_rows(&old, keeper.data().connection(), tables(&old));
         assert_eq!(fs::read(apart::place(&root.state())).unwrap(), DEPLOYED_APART);
         verify_form_four_contents(&mut keeper);

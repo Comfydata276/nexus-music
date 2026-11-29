@@ -1360,7 +1360,7 @@ dd, li { overflow-wrap: anywhere; }
         writeText(byId("code-result"), feedback);
         showCode(saved.code, proposed.options.codeFor);
       }
-      if (proposed.options.done) proposed.options.done();
+      if (proposed.options.done) proposed.options.done(saved);
       refreshAfter(current, proposed.options.refresh);
     } catch (error) {
       if (session !== current) return;
@@ -1481,7 +1481,7 @@ dd, li { overflow-wrap: anywhere; }
     reviewNavidrome({ save: { name, password } }, "Save Navidrome administrator login",
       ["Check ", outside(name), " at the address Nexus uses and save the login if it belongs to an administrator."],
       { saved: result => navidromeResult(result, "Navidrome administrator login saved."), refresh: "navidrome",
-        done: () => { byId("navidrome-details").open = false; } });
+        done: result => { if (!result.navidrome) byId("navidrome-details").open = false; } });
   });
 
   byId("navidrome-forget").addEventListener("click", () => reviewNavidrome(
