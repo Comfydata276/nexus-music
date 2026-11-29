@@ -8,26 +8,29 @@
 <style>
 :root {
   color-scheme: dark;
+  /* The apps' own tokens (ui/theme.slint, Violet). */
   --ink: #0b0811;
   --panel: #14101d;
   --raised: #1e182b;
   --overlay: #251e35;
-  --line: #2b2338;
-  --line-strong: #3d3350;
-  /* A field's edge: at least 4:1 against every surface a field sits on (A1 ruling 9). */
+  --line: #2a2336;
+  --hover: #ffffff10;
+  --press: #ffffff1c;
+  /* A field's edge: at least 3:1 against every surface a field sits on (A1 ruling 9). */
   --field-line: #857a9c;
   --text: #f3effa;
   --muted: #a89fbb;
-  --faint: #8a81a0;
+  --faint: #8d84a3;
   --violet: #8b5cf6;
   --violet-bright: #a98bfb;
   --on-violet: #150c2b;
   --amber: #f5b85c;
   --red: #f47676;
   --mint: #7fd6a4;
-  --radius: 14px;
-  --display: "Segoe UI Variable Display", "SF Pro Display", ui-sans-serif, system-ui, sans-serif;
-  font: 400 15.5px/1.55 "Segoe UI Variable Text", "SF Pro Text", ui-sans-serif, system-ui, sans-serif;
+  --radius: 10px;
+  /* The apps' two faces where a device has them, then the system's own. */
+  --display: "Bricolage Grotesque", "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  font: 400 15px/1.5 "Hanken Grotesk", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
   color: var(--text);
   background: var(--ink);
 }
@@ -35,314 +38,409 @@
 [hidden] { display: none !important; }
 body { margin: 0; min-height: 100vh; background: var(--ink); }
 h1, h2, h3 { font-family: var(--display); margin: 0; line-height: 1.2; }
-h1 { font-size: clamp(1.75rem, 3.2vw, 2.35rem); font-weight: 800; letter-spacing: -.025em; }
-h2 { font-size: 1.15rem; font-weight: 700; letter-spacing: -.01em; }
-h3 { font-size: .98rem; font-weight: 700; }
+h1 { font-size: 2rem; font-weight: 700; letter-spacing: -.02em; }
+h2 { font-size: 1.2rem; font-weight: 700; letter-spacing: -.01em; }
+h3 { font-size: .94rem; font-weight: 600; font-family: inherit; }
 p { margin: 0; overflow-wrap: anywhere; }
 a { color: var(--violet-bright); }
 ul, ol { margin: 0; padding: 0; list-style: none; }
 :focus-visible { outline: 2px solid var(--violet-bright); outline-offset: 2px; }
 svg { flex: none; }
-.muted { color: var(--muted); }
+.muted, .note { color: var(--muted); }
+.note.warn { color: var(--amber); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* Buttons: pills, as in the app. */
+/* Buttons: the apps' pills. Outlined unless it is the one thing to do next. */
 button, .button {
-  font: inherit; font-weight: 650; font-size: .94rem;
-  min-height: 2.75rem; padding: .45rem 1.15rem;
-  border-radius: 999px; border: 1px solid transparent;
-  background: var(--violet-bright); color: var(--on-violet);
+  font: inherit; font-weight: 600; font-size: .93rem; line-height: 1.2;
+  min-height: 2.5rem; padding: .4rem 1.15rem;
+  border-radius: 999px; border: 1px solid var(--faint);
+  background: transparent; color: var(--text);
   cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: .45rem;
   text-decoration: none; text-align: center;
 }
-button:hover { filter: brightness(1.08); }
-button:disabled { opacity: .55; cursor: default; filter: none; }
-button.quiet, .button.quiet, .actions button, .person-body button, .jobs button, #requests-list button {
-  background: transparent; color: var(--text); border-color: var(--line-strong);
+button:hover, .button:hover { border-color: var(--text); background: var(--hover); }
+button:disabled { opacity: .5; cursor: default; background: transparent; border-color: var(--faint); }
+button.primary, .gate form button[type="submit"], dialog form button[type="submit"], .inline-form button[type="submit"] {
+  background: var(--violet-bright); color: var(--on-violet); border-color: transparent;
 }
-button.quiet:hover, .actions button:hover, .person-body button:hover, .jobs button:hover, #requests-list button:hover { background: var(--raised); filter: none; }
-button.danger, .person-body button.danger { color: #ffc2c2; border-color: #7d3b45; }
-button.danger:hover, .person-body button.danger:hover { background: #3a1820; }
-button.danger-solid { background: var(--red); color: #2a0b0f; }
-button.text {
-  background: none; border: 0; color: var(--violet-bright); padding: .3rem .2rem; min-height: 2.75rem;
+button.primary:hover, .gate form button[type="submit"]:hover, dialog form button[type="submit"]:hover, .inline-form button[type="submit"]:hover { background: #b9a1fc; }
+button.primary:disabled, .gate form button[type="submit"]:disabled, dialog form button[type="submit"]:disabled { background: var(--violet-bright); }
+button.danger { color: #ffb4b4; border-color: #8a4450; }
+button.danger:hover { background: #3a1820; border-color: var(--red); }
+dialog form button.danger-solid[type="submit"] { background: var(--red); color: #2a0b0f; }
+dialog form button.danger-solid[type="submit"]:hover { background: #f78e8e; }
+button.link {
+  background: none; border: 0; color: var(--violet-bright); padding: .3rem .15rem; min-height: 2.5rem; border-radius: 6px;
   text-decoration: underline; text-underline-offset: 3px; font-weight: 600;
 }
-button.text:hover { color: var(--text); background: none; }
-.actions { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; margin-top: .9rem; }
+button.link:hover { color: var(--text); background: none; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin-top: .9rem; }
 .actions:empty { display: none; }
 
-/* Fields. */
-label, .label { display: block; font-weight: 600; font-size: .93rem; }
+/* The apps' switch, for a setting that is on or off. */
+button.switch {
+  flex: none; width: 2.5rem; min-width: 2.5rem; height: 1.5rem; min-height: 1.5rem; padding: 0; border: 0;
+  border-radius: 999px; background: #ffffff2b; position: relative; margin: .5rem 0;
+}
+button.switch::before {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--text); transition: transform .14s ease-out;
+}
+button.switch::after { content: ""; position: absolute; inset: -.6rem -.4rem; }
+button.switch[aria-checked="true"] { background: var(--violet-bright); }
+button.switch[aria-checked="true"]::before { transform: translateX(16px); background: var(--on-violet); }
+button.switch:hover { background: #ffffff40; }
+button.switch[aria-checked="true"]:hover { background: #b9a1fc; }
+
+/* Fields: the apps' field, with an edge that can be seen before it has focus. */
+label, .label { display: block; font-weight: 600; font-size: .9rem; }
 .field { margin-top: 1rem; }
 .field:first-child { margin-top: 0; }
-.hint { color: var(--muted); font-size: .87rem; font-weight: 400; margin-top: .3rem; }
-select { font-weight: 400; }
+.hint { color: var(--muted); font-size: .85rem; font-weight: 400; margin-top: .35rem; }
 input, select {
   font: inherit; color: var(--text); width: 100%;
-  min-height: 2.75rem; margin-top: .35rem; padding: .55rem .8rem;
-  background: var(--ink); border: 1px solid var(--field-line); border-radius: 10px;
+  min-height: 2.75rem; margin-top: .4rem; padding: .5rem .85rem;
+  background: var(--raised); border: 1px solid var(--field-line); border-radius: 8px;
 }
+select { font-weight: 400; }
 input:focus-visible, select:focus-visible { outline: 2px solid var(--violet-bright); outline-offset: 0; border-color: transparent; }
 input[aria-invalid="true"] { border-color: var(--red); }
-.secret { display: flex; gap: .4rem; align-items: stretch; margin-top: .35rem; }
-.secret input { margin-top: 0; flex: 1; min-width: 0; }
-.secret .reveal { flex: none; min-width: 4.6rem; padding-inline: .8rem; background: var(--raised); color: var(--text); border: 1px solid var(--line-strong); border-radius: 10px; }
+/* A password box and its eye, as in the apps. */
+.secret { position: relative; margin-top: .4rem; }
+.secret input { margin-top: 0; padding-right: 3.1rem; }
+.secret .reveal {
+  position: absolute; top: 5px; right: 5px; width: 2.125rem; min-width: 0; height: 2.125rem; min-height: 0; padding: 0;
+  border: 0; border-radius: 6px; color: var(--muted); background: transparent;
+}
+.secret .reveal:hover, .secret .reveal:focus-visible { color: var(--text); background: var(--hover); }
+.secret .reveal .eye-off, .secret .reveal[aria-pressed="true"] .eye { display: none; }
+.secret .reveal[aria-pressed="true"] .eye-off { display: block; }
 #lidarr-key { -webkit-text-security: disc; }
 #lidarr-key.revealed { -webkit-text-security: none; }
-.choice { display: flex; gap: .65rem; align-items: flex-start; padding: .75rem .85rem; border: 1px solid var(--line-strong); border-radius: 12px; margin-top: .55rem; font-weight: 400; }
-.choice input { width: 1.15rem; height: 1.15rem; min-height: 0; margin: .2rem 0 0; flex: none; accent-color: var(--violet-bright); }
-.choice strong { display: block; font-weight: 650; }
-.choice:has(input:checked) { border-color: var(--violet-bright); background: #8b5cf614; }
-.choice:has(input:disabled) { opacity: .6; }
-.choice-more { margin: .2rem 0 .4rem 2.6rem; }
-fieldset { border: 0; margin: 1.1rem 0 0; padding: 0; min-width: 0; }
-legend { font-weight: 650; padding: 0; }
-.match { font-size: .87rem; margin-top: .35rem; min-height: 1.3em; }
+.choice { display: flex; gap: .7rem; align-items: flex-start; padding: .75rem .9rem; border: 1px solid var(--line); border-radius: var(--radius); margin-top: .5rem; font-weight: 400; cursor: pointer; }
+.choice input { width: 1.1rem; height: 1.1rem; min-height: 0; margin: .15rem 0 0; flex: none; accent-color: var(--violet-bright); }
+.choice strong { display: block; font-weight: 600; }
+.choice .hint { display: block; margin-top: .1rem; }
+.choice:has(input:checked) { border-color: var(--violet-bright); background: #8b5cf61a; }
+.choice:has(input:disabled) { opacity: .6; cursor: default; }
+.choice:has(input:focus-visible) { outline: 2px solid var(--violet-bright); outline-offset: 2px; }
+.choice-more { margin: .6rem 0 .6rem 2.7rem; }
+fieldset { border: 0; margin: 1.25rem 0 0; padding: 0; min-width: 0; }
+legend { font-weight: 600; padding: 0; }
+.match { font-size: .85rem; margin-top: .35rem; min-height: 1.3em; color: var(--muted); }
 .match.good { color: var(--mint); }
-.match.bad { color: var(--amber); }
+.match.bad { color: var(--red); }
 
-/* Errors by the thing that caused them. */
+/* An error sits by the thing that caused it and says what to do. */
 .error {
-  color: #ffd0d0; background: #3a1820; border: 1px solid #7d3b45; border-radius: 10px;
-  padding: .6rem .8rem; margin-top: .75rem; font-size: .92rem;
+  color: #ffd9d9; background: #3a1820; border: 1px solid #8a4450; border-radius: 8px;
+  padding: .6rem .8rem .6rem 2.4rem; margin-top: .75rem; font-size: .9rem; position: relative;
+}
+.error::before {
+  content: "!"; position: absolute; left: .75rem; top: .62rem; width: 1.15rem; height: 1.15rem; border-radius: 50%;
+  background: var(--red); color: #2a0b0f; font-weight: 800; font-size: .8rem; line-height: 1.15rem; text-align: center;
 }
 .error:empty { display: none; }
-.note { color: var(--muted); }
-.note.warn { color: var(--amber); }
+.error.warn { color: #ffe9c4; background: #f5b85c14; border-color: #6b5220; }
+.error.warn::before { background: var(--amber); color: #2b1d00; }
 
-/* Signed out: one centred card. */
-.gate { min-height: 100vh; display: grid; place-items: center; padding: 2rem 1rem; }
-.gate-card { width: min(100%, 26rem); }
-.gate-card.wide { width: min(100%, 31rem); }
-.gate .brand { margin-bottom: 1.5rem; justify-content: center; }
-.gate form, .gate .card {
-  background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 1.75rem;
+/* Signed out: the apps' sign-in screen. One centred column under the violet glow. */
+.gate {
+  min-height: 100vh; display: grid; place-items: center; padding: 2rem 1rem;
+  background: radial-gradient(60rem 26rem at 50% 0, #8b5cf638, transparent 70%), var(--ink);
 }
-.gate h1 { font-size: 1.7rem; text-align: center; }
-.gate .lede { color: var(--muted); text-align: center; margin: .4rem 0 1.4rem; }
-.gate form button[type="submit"] { width: 100%; margin-top: 1.4rem; }
-.gate .after { text-align: center; margin-top: 1rem; color: var(--muted); }
-#status { margin-top: 1rem; text-align: center; }
+.gate-col { width: min(100%, 25rem); }
+.gate .brand { margin-bottom: 1.75rem; }
+.gate h1 { font-size: 1.75rem; }
+.gate .lede { color: var(--muted); margin: .45rem 0 1.4rem; }
+.gate form button[type="submit"] { width: 100%; margin-top: 1.25rem; min-height: 2.75rem; }
+.gate .after { margin-top: .75rem; color: var(--muted); font-size: .93rem; }
+.gate details { margin-top: .5rem; }
+.gate summary { cursor: pointer; color: var(--violet-bright); font-size: .85rem; font-weight: 600; min-height: 2rem; display: inline-flex; align-items: center; border-radius: 6px; }
+.gate details p { color: var(--muted); font-size: .85rem; margin-top: .25rem; }
+.gate details p + p { margin-top: .5rem; }
+#status { margin-top: .9rem; color: var(--muted); font-size: .93rem; }
 #status:empty { display: none; }
-#status.error { text-align: left; }
+#resume-view .lede { text-align: center; }
 
 /* The brand mark: the app's violet tile with its bars. */
-.brand { display: flex; align-items: center; gap: .65rem; }
-.mark { width: 2.25rem; height: 2.25rem; border-radius: 9px; background: var(--violet); display: grid; place-items: center; color: #fff; }
-.brand-name { font-family: var(--display); font-weight: 800; font-size: 1.12rem; letter-spacing: -.015em; line-height: 1.15; }
-.brand-sub { color: var(--muted); font-size: .82rem; }
+.brand { display: flex; align-items: center; gap: .7rem; }
+.mark { width: 2rem; height: 2rem; border-radius: 8px; background: var(--violet); display: grid; place-items: center; color: #fff; }
+.brand-name { font-family: var(--display); font-weight: 700; font-size: 1.15rem; letter-spacing: -.01em; line-height: 1.15; }
+.brand-sub { color: var(--muted); font-size: .8rem; }
 
-/* Signed in: the app's shell, a rail and one area at a time. */
-.shell {
-  display: grid; grid-template-columns: 15.5rem minmax(0, 1fr); min-height: 100vh;
-  background: linear-gradient(90deg, var(--panel) calc(15.5rem - 1px), var(--line) calc(15.5rem - 1px) 15.5rem, var(--ink) 15.5rem);
-}
+/* Signed in: the apps' shell. A rail, and one area at a time on its own panel. */
+.shell { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 8px; padding: 8px; min-height: 100vh; align-items: start; }
 .rail {
-  position: sticky; top: 0; height: 100vh; overflow-y: auto;
-  display: flex; flex-direction: column; gap: 1.5rem;
-  padding: 1.4rem .85rem 1.1rem; background: var(--panel); border-right: 1px solid var(--line);
+  position: sticky; top: 8px; height: calc(100vh - 16px); overflow-y: auto;
+  display: flex; flex-direction: column; gap: 1.25rem;
+  padding: 1.25rem .5rem .9rem; background: var(--panel); border-radius: var(--radius);
 }
-.rail .brand { padding: 0 .45rem; }
-.nav { display: flex; flex-direction: column; gap: .15rem; }
+.rail .brand { padding: 0 .75rem; }
+.nav { display: flex; flex-direction: column; gap: 2px; }
 .nav a {
-  display: flex; align-items: center; gap: .75rem; min-height: 2.75rem; padding: .45rem .7rem;
-  border-radius: 10px; color: var(--muted); text-decoration: none; font-weight: 600;
+  display: flex; align-items: center; gap: .8rem; min-height: 2.5rem; padding: .4rem .75rem;
+  border-radius: 8px; color: var(--muted); text-decoration: none; font-weight: 500; font-size: .95rem;
 }
-.nav a:hover { color: var(--text); background: #ffffff0a; }
-.nav a[aria-current="page"] { color: var(--text); background: var(--raised); }
+.nav a:hover { color: var(--text); background: var(--hover); }
+.nav a[aria-current="page"] { color: var(--text); background: var(--raised); font-weight: 600; }
 .nav a[aria-current="page"] svg { color: var(--violet-bright); }
-.nav .count { margin-left: auto; font-size: .78rem; color: var(--amber); font-weight: 700; white-space: nowrap; }
-.rail-foot { margin-top: auto; border-top: 1px solid var(--line); padding: 1rem .45rem 0; display: grid; gap: .55rem; }
-.rail-foot #identity { color: var(--muted); font-size: .86rem; }
-.rail-foot .row { display: flex; gap: .4rem; flex-wrap: wrap; }
-.rail-foot button { min-height: 2.5rem; padding-inline: .9rem; }
-.content { padding: clamp(1.25rem, 4vw, 2.75rem) clamp(1rem, 4vw, 3rem) 6rem; max-width: 74rem; width: 100%; }
-.area-head { display: flex; flex-wrap: wrap; gap: 1rem; align-items: flex-end; justify-content: space-between; margin-bottom: 1.5rem; }
-.area-head p { color: var(--muted); margin-top: .45rem; max-width: 62ch; }
-.area > * + * { margin-top: 1rem; }
-.area > .area-head + * { margin-top: 0; }
-.panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.3rem 1.4rem; }
-.panel > h2 + * { margin-top: .5rem; }
-.panel .label { margin-top: .9rem; }
-#you-music .group > h3 { display: none; }
-#you-music { margin-top: .9rem; }
-.panel p + p { margin-top: .6rem; }
-.split { display: grid; gap: 1rem; }
-@media (min-width: 64rem) { .split { grid-template-columns: 1fr 1fr; align-items: start; } }
+.nav .count { margin-left: auto; font-size: .75rem; color: var(--on-violet); background: var(--amber); font-weight: 700; white-space: nowrap; border-radius: 999px; padding: .05rem .5rem; }
+.nav .count:empty { display: none; }
+.rail-foot { margin-top: auto; border-top: 1px solid var(--line); padding: .9rem .75rem 0; display: grid; gap: .5rem; justify-items: start; }
+.rail-foot #identity { color: var(--muted); font-size: .85rem; }
+.rail-foot .row { display: flex; gap: .25rem 1rem; flex-wrap: wrap; align-items: center; }
+.rail-foot a { font-size: .88rem; font-weight: 600; text-underline-offset: 3px; border-radius: 6px; }
+.rail-foot button { min-height: 2.25rem; padding-inline: 1rem; }
+.content {
+  min-height: calc(100vh - 16px); border-radius: var(--radius); min-width: 0;
+  background: linear-gradient(#8b5cf624, transparent 15rem), var(--panel);
+  padding: 2rem clamp(1rem, 3.2vw, 2.5rem) 6rem;
+}
+.area { max-width: 54rem; }
+.area-head { display: flex; flex-wrap: wrap; gap: 1rem; align-items: flex-end; justify-content: space-between; margin-bottom: 1.75rem; }
+.area-head p { color: var(--muted); margin-top: .5rem; max-width: 58ch; }
+.block { margin-top: 2.25rem; }
+.block:first-of-type { margin-top: 0; }
+.block > h2 + p { color: var(--muted); margin-top: .35rem; max-width: 62ch; }
+.block p + p { margin-top: .5rem; }
 
-/* Status words with a dot. */
-.state { display: inline-flex; align-items: center; gap: .45rem; font-weight: 600; font-size: .9rem; }
-.state::before { content: ""; width: .6rem; height: .6rem; border-radius: 50%; background: currentColor; flex: none; }
-.state.good { color: var(--mint); }
+/* A row of the apps' settings: what it is and how it stands on the left, its control on the right. */
+.rows { margin-top: .75rem; border-top: 1px solid var(--line); }
+.rows:empty { display: none; }
+.set { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem 1.25rem; align-items: center; padding: .85rem 0; border-bottom: 1px solid var(--line); }
+.set > .said { min-width: 0; }
+.set .said p { color: var(--muted); font-size: .9rem; margin-top: .15rem; }
+.set .said p.title { color: var(--text); font-size: 1em; font-weight: 600; margin-top: 0; }
+.set .said p.value { color: var(--text); font-size: .95rem; overflow-wrap: anywhere; }
+.set .actions { margin-top: 0; justify-content: flex-end; }
+.set.stack { grid-template-columns: minmax(0, 1fr); }
+.set.stack .actions { justify-content: flex-start; margin-top: .5rem; }
+.set > .error, .set > .home, .set > .inline-form, .set > .devices { grid-column: 1 / -1; }
+.set > .error { margin-top: .4rem; }
+.inline-form { margin-top: .5rem; padding: 1rem; background: var(--raised); border-radius: var(--radius); max-width: 34rem; }
+.inline-form .error { margin-bottom: 0; }
+.home:empty { display: none; }
+
+/* How a thing stands, in words with a dot. Ready is quiet so that what needs you stands out. */
+.state { display: inline-flex; align-items: baseline; gap: .45rem; font-weight: 600; font-size: .9rem; color: var(--muted); }
+.state::before { content: ""; width: .5rem; height: .5rem; border-radius: 50%; background: currentColor; flex: none; transform: translateY(-1px); }
+.state.good::before { background: var(--mint); }
 .state.warn { color: var(--amber); }
 .state.bad { color: var(--red); }
-.state.none { color: var(--faint); }
+.state.none::before { background: var(--faint); }
+.state.busy::before { background: none; border: 2px solid var(--faint); border-top-color: var(--violet-bright); width: .7rem; height: .7rem; animation: spin .8s linear infinite; transform: none; align-self: center; }
+@keyframes spin { to { transform: rotate(1turn); } }
 
-/* Accounts: people, opened one at a time. */
-.people { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+/* What needs you, said once at the top of Accounts with the way to it. */
+.attention { margin-bottom: 1.5rem; border: 1px solid #6b5220; border-radius: var(--radius); background: #f5b85c0f; }
+.attention > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem 1rem; align-items: center; padding: .7rem 1rem; }
+.attention > li + li { border-top: 1px solid #6b522080; }
+.attention .title { font-weight: 600; }
+.attention p { color: var(--muted); font-size: .9rem; }
+.attention .title::before { content: ""; display: inline-block; width: .5rem; height: .5rem; border-radius: 50%; background: var(--amber); margin-right: .55rem; transform: translateY(-1px); }
+.attention li.bad .title::before { background: var(--red); }
+
+/* Accounts: a person a row; one opens at a time into their settings. */
+.people { border-top: 1px solid var(--line); }
 .people:empty { display: none; }
-.people > li + li { border-top: 1px solid var(--line); }
+.people > li { border-bottom: 1px solid var(--line); }
 .person > summary {
-  list-style: none; cursor: pointer; display: grid; gap: .35rem 1rem; align-items: center;
-  grid-template-columns: minmax(0, 1fr) auto; padding: 1rem 1.25rem; min-height: 4.25rem;
+  list-style: none; cursor: pointer; display: grid; gap: .1rem .9rem; align-items: center;
+  grid-template-columns: 2.25rem minmax(0, 1fr) auto 1.25rem; padding: .7rem .5rem; min-height: 3.75rem; border-radius: 8px;
 }
 .person > summary::-webkit-details-marker { display: none; }
-.person > summary:hover { background: #ffffff06; }
-.person > summary:focus-visible { outline-offset: -2px; border-radius: var(--radius); }
+.person > summary:hover { background: var(--hover); }
+.person > summary:focus-visible { outline-offset: -2px; }
+.avatar { width: 2.25rem; height: 2.25rem; border-radius: 50%; background: var(--raised); color: var(--muted); display: grid; place-items: center; font-weight: 700; font-size: .82rem; letter-spacing: .02em; }
+.person.off .avatar, .person.off .name { opacity: .6; }
 .who { min-width: 0; }
-.who .name { font-weight: 700; font-size: 1.02rem; }
-.who .email { color: var(--muted); font-size: .9rem; }
-.tags { display: inline-flex; gap: .35rem; flex-wrap: wrap; margin-left: .4rem; vertical-align: 2px; }
-.tag { font-size: .75rem; font-weight: 700; padding: .1rem .5rem; border-radius: 999px; background: var(--raised); color: var(--muted); }
+.who .name { font-weight: 600; }
+.who .email { color: var(--muted); font-size: .88rem; }
+.tags { display: inline-flex; gap: .3rem; flex-wrap: wrap; margin-left: .45rem; vertical-align: 1px; }
+.tag { font-size: .72rem; font-weight: 700; padding: .08rem .5rem; border-radius: 999px; background: var(--raised); color: var(--muted); }
 .tag.off { color: var(--amber); }
-.head-right { display: flex; align-items: center; gap: .9rem; }
-.chev { width: .6rem; height: .6rem; margin: 0 .3rem .25rem; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(45deg); transition: transform .15s; flex: none; }
-.person[open] .chev { transform: rotate(-135deg); margin-bottom: -.2rem; }
-.person-body { display: grid; gap: 1.25rem; padding: .25rem 1.25rem 1.35rem; }
-@media (min-width: 64rem) { .person-body { grid-template-columns: 1.4fr 1fr .9fr; gap: 1.75rem; } }
-.group h3 { margin-bottom: .45rem; }
-.group > p + p { margin-top: .5rem; }
-.group .actions { margin-top: .75rem; }
-.danger-zone { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: .25rem; }
-.devices > li { padding: .55rem 0; border-top: 1px solid var(--line); }
-.devices > li:first-child { border-top: 0; padding-top: 0; }
-.devices .device-name { font-weight: 600; }
-.devices .device-detail { color: var(--muted); font-size: .88rem; }
-.devices .actions { margin-top: .45rem; }
-.person .error { margin: 0 1.25rem 1.25rem; }
+.standing { text-align: right; }
+.standing .detail { display: block; color: var(--muted); font-size: .82rem; }
+.chev { width: .5rem; height: .5rem; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(45deg) translate(-2px, -2px); transition: transform .15s; justify-self: center; }
+.person[open] .chev { transform: rotate(-135deg) translate(-2px, -2px); }
+.person[open] > summary { background: var(--raised); border-radius: 8px 8px 0 0; }
+.person-body { background: var(--raised); border-radius: 0 0 8px 8px; padding: 0 1rem .4rem 3.65rem; margin-bottom: .5rem; }
+.person-body .rows { margin-top: 0; border-top: 1px solid #ffffff1c; }
+.person-body .set { border-bottom-color: #ffffff1c; }
+.person-body .set:last-child { border-bottom: 0; }
+.person-body input { background: var(--panel); }
+.person > .error { margin: 0 0 .75rem 3.65rem; }
+.devices { margin-top: .35rem; }
+.devices > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .2rem 1rem; align-items: center; padding: .4rem 0; }
+.devices .device-name { font-weight: 600; font-size: .93rem; }
+.devices .device-detail { color: var(--muted); font-size: .85rem; }
+.devices .actions { margin-top: 0; }
+.devices button { min-height: 2.25rem; padding-inline: .9rem; }
+.devices li.note { display: block; font-size: .9rem; }
 .list-foot { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; margin-top: .75rem; color: var(--muted); }
 .list-foot:empty { display: none; }
 
-/* The connection: two addresses, each with its check. */
-.addresses { display: grid; gap: 0; }
-.address { display: grid; gap: .3rem 1rem; padding: 1rem 0; border-top: 1px solid var(--line); }
-.address:first-of-type { border-top: 0; padding-top: .5rem; }
-@media (min-width: 48rem) { .address { grid-template-columns: minmax(0, 1fr) auto; align-items: start; } }
-.address .value { font-weight: 600; overflow-wrap: anywhere; }
-.address .actions { margin-top: 0; }
-.check-result { margin-top: .35rem; }
-.check-result .state { font-size: .92rem; }
-.check-result p { color: var(--muted); font-size: .88rem; margin-top: .2rem; }
+/* A check's verdict under the address it was made for. */
+.check-result { margin-top: .3rem; }
+.check-result:empty { display: none; }
+.check-result p { color: var(--muted); font-size: .88rem; margin-top: .1rem; }
 
-/* Unfinished Navidrome changes. */
-.jobs > li { padding: .85rem 0; border-top: 1px solid var(--line); }
-.jobs > li:first-child { border-top: 0; padding-top: .3rem; }
-.jobs .actions { margin-top: .6rem; }
-#navidrome-pending.waiting { border-color: #6b5220; }
+/* A Navidrome change that has not finished: who, how it stands, what to do. */
+.jobs { margin-top: .75rem; display: grid; gap: .6rem; }
+.jobs > li { padding: .9rem 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--raised); }
+.jobs > li.waiting { border-color: #6b5220; background: #f5b85c0f; }
+.jobs .title { font-weight: 600; }
+.jobs p { color: var(--muted); font-size: .92rem; margin-top: .25rem; }
+.jobs p.next { color: var(--text); }
+.jobs .actions { margin-top: .7rem; }
 
-/* Get started: four steps in order. */
-.steps { counter-reset: step; }
-.steps > li {
-  display: grid; grid-template-columns: 2.4rem minmax(0, 1fr); gap: .25rem 1rem;
-  padding: 1.1rem 0; border-top: 1px solid var(--line);
-}
-.steps > li:first-child { border-top: 0; padding-top: .2rem; }
+/* Get started: the steps in their order, each done where it stands. */
+.steps { counter-reset: step; max-width: 44rem; }
+.steps > li { position: relative; padding: 0 0 1.75rem 3.1rem; counter-increment: step; }
 .steps > li::before {
-  counter-increment: step; content: counter(step);
-  width: 2.2rem; height: 2.2rem; border-radius: 50%; display: grid; place-items: center;
-  font-weight: 800; background: var(--raised); color: var(--muted); grid-row: span 3;
+  content: counter(step); position: absolute; left: 0; top: -.1rem;
+  width: 2rem; height: 2rem; border-radius: 50%; display: grid; place-items: center;
+  font-weight: 700; font-size: .9rem; background: var(--raised); color: var(--muted); border: 2px solid transparent;
 }
-.steps > li.done::before { content: "✓"; background: #7fd6a41f; color: var(--mint); }
-.steps .step-title { font-weight: 700; font-size: 1.02rem; }
-.steps .actions { margin-top: .5rem; }
+.steps > li::after { content: ""; position: absolute; left: calc(1rem - 1px); top: 2.3rem; bottom: .3rem; width: 2px; background: var(--line); }
+.steps > li:last-child::after { display: none; }
+.steps > li.current::before { border-color: var(--violet-bright); color: var(--text); background: var(--panel); }
+.steps > li.done::before { content: "✓"; background: #7fd6a424; color: var(--mint); }
+.steps .step-title { font-family: var(--display); font-weight: 700; font-size: 1.1rem; line-height: 1.6rem; }
+.steps .step-title .optional { font-family: inherit; font-size: .8rem; font-weight: 600; color: var(--muted); margin-left: .4rem; }
+.steps .step-text { color: var(--muted); margin-top: .2rem; max-width: 58ch; }
+.steps .step-done { margin-top: .2rem; }
+.steps .step-done:empty { display: none; }
+.steps .actions { margin-top: .7rem; }
+.steps > li.later .step-title { color: var(--muted); }
 
-/* Requests and listening. */
-.switch-row { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; justify-content: space-between; padding: .7rem 0; border-top: 1px solid var(--line); }
-.switch-row:first-child { border-top: 0; }
-.switch-row .actions { margin-top: 0; }
-#request-history > summary { cursor: pointer; font-weight: 650; min-height: 2.75rem; display: flex; align-items: center; }
-#request-history-list > li { padding: .65rem 0; border-top: 1px solid var(--line); }
+/* Requests, listening, reports. */
+#request-history > summary { cursor: pointer; font-weight: 600; min-height: 2.5rem; display: inline-flex; align-items: center; color: var(--violet-bright); border-radius: 6px; }
+#request-history-list { border-top: 1px solid var(--line); margin-top: .25rem; }
+#request-history-list:empty { display: none; }
+#request-history-list > li { padding: .65rem 0; border-bottom: 1px solid var(--line); }
 #request-history-list p { color: var(--muted); font-size: .9rem; }
-.listening-filters { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
-.listening-columns { display: grid; gap: 1rem; margin-top: 1rem; }
-@media (min-width: 64rem) { .listening-columns { grid-template-columns: 1.1fr 1fr; } }
-.listening-list > li { padding: .65rem 0; border-top: 1px solid var(--line); }
-.listening-list > li:first-child { border-top: 0; }
-.listening-list p { color: var(--muted); font-size: .88rem; }
-.listening-row { display: flex; align-items: baseline; justify-content: space-between; gap: .7rem; }
+.listening-filters { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; }
+.listening-filters label { flex: 1 1 12rem; max-width: 22rem; }
+.listening-filters select, .listening-columns select { min-height: 2.5rem; }
+.listening-columns { display: grid; gap: 2rem 2.5rem; margin-top: 2rem; }
+@media (min-width: 64rem) { .listening-columns { grid-template-columns: 1fr 1fr; align-items: start; } }
+.listening-list { margin-top: .6rem; border-top: 1px solid var(--line); }
+.listening-list:empty { display: none; }
+.listening-list > li { padding: .6rem 0; border-bottom: 1px solid var(--line); }
+.listening-list p { color: var(--muted); font-size: .86rem; }
+.listening-row { display: flex; align-items: baseline; justify-content: space-between; gap: .7rem; font-weight: 500; }
 .listening-row > :first-child { min-width: 0; overflow-wrap: anywhere; }
-.listening-number { flex: none; font-variant-numeric: tabular-nums; }
-.listening-list meter { width: 100%; height: .45rem; display: block; margin-top: .45rem; }
-.listening-list meter::-webkit-meter-bar { background: var(--ink); border: 0; border-radius: 4px; }
-.listening-list meter::-webkit-meter-optimum-value { background: var(--violet-bright); border-radius: 4px; }
-.listening-list .listening-person { color: var(--violet-bright); background: none; border: 0; padding: 0; min-height: 2.25rem; text-decoration: underline; text-underline-offset: 3px; }
-#listening-total { font-family: var(--display); font-size: 1.5rem; font-weight: 800; letter-spacing: -.02em; }
-.panel h2 + .listening-list, .panel h2 + label { margin-top: .6rem; }
-#report-text { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--ink); border-radius: 10px; padding: .9rem; max-height: 50vh; overflow: auto; font-size: .85rem; }
+.listening-number { flex: none; font-variant-numeric: tabular-nums; color: var(--muted); font-weight: 500; font-size: .88rem; }
+.listening-list meter { width: 100%; height: .25rem; display: block; margin-top: .4rem; }
+.listening-list meter::-webkit-meter-bar { background: var(--raised); border: 0; border-radius: 2px; height: .25rem; }
+.listening-list meter::-webkit-meter-optimum-value { background: var(--violet-bright); border-radius: 2px; }
+.listening-list .listening-person { color: var(--text); background: none; border: 0; padding: 0; min-height: 2rem; border-radius: 6px; text-decoration: underline; text-decoration-color: var(--faint); text-underline-offset: 3px; font-weight: 500; font-size: 1em; }
+#listening-people-panel { margin-top: 2.25rem; }
+.listening-columns h2 + label { margin-top: .75rem; }
+.listening-who { flex: none; color: var(--muted); font-size: .88rem; font-weight: 500; }
+#listening-total { font-family: var(--display); font-size: 1.6rem; font-weight: 700; letter-spacing: -.02em; margin-top: 1.5rem; }
+#listening-total:empty { display: none; }
+.live { font-size: .88rem; margin-top: .6rem; }
+.live:empty { display: none; }
+#report-text { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--ink); border-radius: 8px; padding: .9rem; max-height: 50vh; overflow: auto; font-size: .82rem; margin: .75rem 0 0; }
 #report-text:empty { display: none; }
 
-/* Dialogs, as the app's. */
+/* Dialogs, as the apps' prompts. */
 dialog {
-  width: min(100% - 2rem, 34rem); max-height: calc(100% - 2rem); overflow: auto;
-  color: var(--text); background: var(--raised); border: 1px solid var(--line-strong); border-radius: 18px; padding: 1.6rem;
+  width: min(100% - 2rem, 32.5rem); max-height: calc(100% - 2rem); overflow: auto;
+  color: var(--text); background: var(--overlay); border: 1px solid #ffffff1f; border-radius: 12px; padding: 1.5rem;
+  box-shadow: 0 16px 48px #000000a0;
 }
-dialog::backdrop { background: #07050cd0; }
-dialog h2 { font-size: 1.45rem; font-weight: 800; letter-spacing: -.02em; margin-bottom: .6rem; }
+dialog::backdrop { background: #000000a6; }
+dialog h2 { font-size: 1.375rem; font-weight: 700; letter-spacing: -.01em; margin-bottom: .5rem; }
 dialog p + p { margin-top: .6rem; }
 dialog .lede { color: var(--muted); }
 dialog form { margin-top: 1.1rem; }
-#music-login-explain { margin-top: .6rem; }
 dialog .actions { margin-top: 1.4rem; justify-content: flex-end; }
-dialog input, dialog select { background: var(--ink); }
+#code-value + .actions { margin-top: .75rem; justify-content: flex-start; }
+dialog .choice { border-color: #ffffff24; }
 #code-value {
-  font-family: var(--display); font-size: clamp(1.6rem, 7vw, 2.1rem); font-weight: 800; letter-spacing: .14em;
-  user-select: all; padding: .85rem 1rem; margin-top: .9rem; text-align: center;
-  background: var(--ink); border: 1px dashed var(--line-strong); border-radius: 12px; overflow-wrap: anywhere;
+  font-family: var(--display); font-size: clamp(1.5rem, 7vw, 2rem); font-weight: 700; letter-spacing: .14em;
+  user-select: all; padding: .8rem 1rem; margin-top: .9rem; text-align: center;
+  background: var(--ink); border-radius: 8px; overflow-wrap: anywhere;
 }
-#code-value:empty { display: none; }
-#code-result:empty { display: none; }
+#code-value:empty, #code-result:empty { display: none; }
 #code-result { font-weight: 600; }
+.code-facts { margin-top: .9rem; }
+.code-facts p { color: var(--muted); font-size: .92rem; }
+.code-facts strong { color: var(--text); overflow-wrap: anywhere; }
 .delete-choice { margin-top: 1rem; }
 
-/* The toast. */
+/* The toast: the apps' pill, bottom centre. What failed stays, in red, until it is closed. */
 .toast {
-  position: fixed; z-index: 10; inset: auto 1.25rem 1.25rem auto; margin: 0; width: min(27rem, calc(100% - 2rem)); color: var(--text);
-  display: flex; gap: .75rem; align-items: flex-start; padding: .9rem .9rem .9rem 1.1rem;
-  background: var(--overlay); border: 1px solid var(--line-strong); border-left: 4px solid var(--mint);
-  border-radius: 12px; box-shadow: 0 18px 40px #000a; animation: toast-in .18s ease-out;
+  position: fixed; z-index: 10; inset: auto 0 1.5rem 0; margin: 0 auto; width: fit-content; max-width: min(36rem, calc(100% - 2rem));
+  display: flex; gap: .6rem; align-items: center; padding: .35rem .4rem .35rem 1.25rem; min-height: 2.75rem;
+  color: var(--ink); background: var(--text); border: 0; border-radius: 1.4rem;
+  box-shadow: 0 6px 24px #00000090; animation: toast-in .18s ease-out;
 }
-.toast.failed { border-left-color: var(--red); }
-.toast.waiting { border-left-color: var(--amber); }
-.toast p { flex: 1; font-weight: 600; padding-top: .55rem; }
-.toast button { min-height: 2.5rem; padding-inline: .9rem; background: transparent; color: var(--text); border-color: var(--line-strong); }
+.toast p { flex: 1; font-weight: 600; font-size: .93rem; padding: .25rem 0; }
+.toast button { min-height: 2rem; padding-inline: .85rem; border: 0; background: #0b08111a; color: var(--ink); font-weight: 700; }
+.toast button:hover { background: #0b08112e; }
+.toast.failed { background: #ffd9d9; }
+.toast.failed p::before, .toast.waiting p::before {
+  content: "!"; display: inline-grid; place-items: center; width: 1.2rem; height: 1.2rem; border-radius: 50%; margin-right: .5rem;
+  background: #b3261e; color: #fff; font-weight: 800; font-size: .8rem; vertical-align: 1px;
+}
+.toast.waiting { background: #ffe7bd; }
+.toast.waiting p::before { background: #8a5a00; }
 @keyframes toast-in { from { transform: translateY(.75rem); opacity: 0; } to { transform: none; opacity: 1; } }
 
 @media (max-width: 52rem) {
-  .shell { grid-template-columns: minmax(0, 1fr); }
+  .shell { grid-template-columns: minmax(0, 1fr); gap: 0; padding: 0; }
   .rail {
-    position: sticky; top: 0; z-index: 5; height: auto; flex-direction: column; gap: .7rem;
-    padding: .75rem 1rem .5rem; border-right: 0; border-bottom: 1px solid var(--line);
+    position: sticky; top: 0; z-index: 5; height: auto; gap: .6rem; overflow: visible;
+    padding: .7rem 1rem .6rem; border-radius: 0; border-bottom: 1px solid var(--line);
   }
   .rail .brand { padding: 0; }
   .rail-top { display: flex; align-items: center; justify-content: space-between; gap: .75rem; }
-  .nav { flex-direction: row; overflow-x: auto; gap: .3rem; margin: 0 -1rem; padding: 0 1rem .25rem; scrollbar-width: none; }
-  .nav a { flex: none; min-height: 2.5rem; padding: .35rem .85rem; border-radius: 999px; background: transparent; }
+  .rail-top button { min-height: 2.25rem; padding-inline: .9rem; }
+  /* The apps' chip row: it scrolls sideways, and its right edge fades to say so. */
+  .nav {
+    flex-direction: row; overflow-x: auto; gap: .4rem; margin: 0 -1rem; padding: 2px 2.5rem 2px 1rem; scrollbar-width: none;
+    mask-image: linear-gradient(90deg, #000 calc(100% - 2.5rem), transparent);
+  }
+  .nav a { flex: none; min-height: 2.25rem; padding: .3rem .9rem; border-radius: 999px; background: var(--raised); font-size: .88rem; }
+  .nav a[aria-current="page"] { background: var(--text); color: var(--ink); }
   .nav a svg { display: none; }
-  .rail-foot { display: none; }
-  .rail .brand-sub { display: none; }
-  .content { padding-top: 1.25rem; }
-  .toast { inset: auto 1rem 1rem auto; }
-  .shell { background: var(--ink); }
+  .nav .count { margin-left: .1rem; }
+  .rail-foot, .rail .brand-sub { display: none; }
+  .content { border-radius: 0; min-height: calc(100vh - 6.5rem); padding-top: 1.4rem; }
+  h1 { font-size: 1.7rem; }
 }
 @media (min-width: 52.01rem) { .rail-top .mobile-only { display: none; } }
 
 @media (max-width: 40rem) {
-  .person > summary { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "who chev" "state state"; }
-  .person > summary .who { grid-area: who; }
-  .head-right { display: contents; }
-  .head-right .state { grid-area: state; }
-  .head-right .chev { grid-area: chev; align-self: start; margin-top: .3rem; }
-  .tags { margin-left: 0; display: flex; margin-top: .25rem; }
-  .person-body .actions button, .jobs .actions button { width: 100%; }
-  .area-head > button { width: 100%; }
+  .person > summary { grid-template-columns: 2.25rem minmax(0, 1fr) 1.25rem; padding-inline: .25rem; }
+  .person > summary .standing { grid-column: 2 / 4; grid-row: 2; text-align: left; }
+  .tags { margin-left: 0; display: flex; margin-top: .2rem; }
+  .person-body { padding: 0 .9rem .4rem; }
+  .person > .error { margin-left: 0; }
+  .devices > li { grid-template-columns: minmax(0, 1fr); padding: .5rem 0; }
+  .set { grid-template-columns: minmax(0, 1fr); }
+  .set.toggle { grid-template-columns: minmax(0, 1fr) auto; }
+  .set .actions { justify-content: flex-start; margin-top: .4rem; }
+  .set.toggle .actions { margin-top: 0; }
+  .area-head > button { width: 100%; min-height: 2.75rem; }
+  .attention > li { grid-template-columns: minmax(0, 1fr); }
+  .attention .actions { margin-top: .35rem; }
+  .steps > li { padding-left: 2.6rem; }
+  dialog { padding: 1.25rem; }
+  dialog .actions button { flex: 1 1 auto; }
 }
 
 @media (max-width: 40rem) {
   /* On a phone the toast is short; the full words stay by the action that caused them. */
-  .toast { inset: auto .75rem .75rem .75rem; width: auto; padding: .5rem .5rem .5rem .8rem; gap: .5rem; }
+  .toast { inset: auto .75rem .75rem .75rem; width: auto; max-width: none; padding: .3rem .35rem .3rem 1rem; border-radius: 1.25rem; }
   .toast p {
-    font-size: .86rem; font-weight: 600; padding-top: .45rem;
+    font-size: .86rem; font-weight: 600;
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden;
   }
 }
@@ -353,15 +451,21 @@ dialog input, dialog select { background: var(--ink); }
 </style>
 </head>
 <body>
+<svg width="0" height="0" class="sr" aria-hidden="true">
+  <symbol id="i-mark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M7 17V10M12 17V6M17 17v-4"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.6 5.1A10.6 10.6 0 0 1 12 5c6.4 0 10 7 10 7a17.6 17.6 0 0 1-2.8 3.7M6.5 6.6C3.7 8.5 2 12 2 12s3.6 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M3 3l18 18"/></symbol>
+</svg>
+
 <div id="signin-view" class="gate">
-  <div class="gate-card" id="signin-card">
+  <div class="gate-col" id="signin-card">
     <div class="brand">
-      <span class="mark" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M7 17V10M12 17V6M17 17v-4"/></svg></span>
+      <span class="mark" aria-hidden="true"><svg width="20" height="20"><use href="#i-mark"/></svg></span>
       <span><span class="brand-name">Nexus Music</span><br><span class="brand-sub">Server admin</span></span>
     </div>
     <form id="signin" method="post" novalidate>
       <h1>Sign in</h1>
-      <p class="lede">The admin page of this Nexus server.</p>
+      <p class="lede">The admin page of this Nexus server. Use the email and password of your Nexus administrator account.</p>
       <div class="field">
         <label for="email">Email</label>
         <input id="email" name="username" autocomplete="username" type="text" inputmode="email" autocapitalize="none" spellcheck="false" maxlength="254" required>
@@ -369,29 +473,35 @@ dialog input, dialog select { background: var(--ink); }
       <div class="field">
         <label for="password">Password</label>
         <div class="secret">
-          <input id="password" name="password" autocomplete="current-password" type="password" maxlength="256" required>
-          <button id="password-reveal" class="reveal" type="button" aria-controls="password">Show<span class="sr"> password</span></button>
+          <input id="password" name="password" autocomplete="current-password" type="password" maxlength="256" required aria-describedby="signin-wait status">
+          <button id="password-reveal" class="reveal" type="button" aria-controls="password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="password-reveal-words">Show password</span></button>
         </div>
       </div>
+      <p class="error" id="signin-wait"></p>
       <p id="status" role="status"></p>
       <button id="submit" type="submit" disabled>Sign in</button>
       <noscript><p class="error">This page needs JavaScript to sign in.</p></noscript>
     </form>
-    <p class="after">First time on this server? <button id="setup-open" class="text" type="button">Set it up</button></p>
+    <p class="after">First time on this server? <button id="setup-open" class="link" type="button">Set it up</button></p>
   </div>
 
-  <div class="gate-card wide" id="setup-view" hidden>
+  <div class="gate-col" id="setup-view" hidden>
     <div class="brand">
-      <span class="mark" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M7 17V10M12 17V6M17 17v-4"/></svg></span>
+      <span class="mark" aria-hidden="true"><svg width="20" height="20"><use href="#i-mark"/></svg></span>
       <span><span class="brand-name">Nexus Music</span><br><span class="brand-sub">Server admin</span></span>
     </div>
     <form id="setup-form" method="post" autocomplete="off" novalidate>
       <h1 id="setup-title" tabindex="-1">Set up this Nexus server</h1>
-      <p class="lede">This makes the first administrator account: yours. You need the set-up code the Nexus server wrote in its log when it started.</p>
+      <p class="lede">This makes the first administrator account: yours. After it, the page walks you through connecting your music and adding people.</p>
       <div class="field">
         <label for="setup-code">Set-up code</label>
         <input id="setup-code" inputmode="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="40" required aria-describedby="setup-code-hint setup-code-error">
-        <p class="hint" id="setup-code-hint">12 letters and numbers. Spaces and dashes are fine.</p>
+        <p class="hint" id="setup-code-hint">12 letters and numbers from the Nexus server’s log. Spaces and dashes are fine.</p>
+        <details>
+          <summary>Where do I find the code?</summary>
+          <p>Open the log of the Nexus server’s container: the Logs button beside it in your server’s Docker screen, or <code>docker logs</code> with its name. Look for the line “Its set-up code, good for fifteen minutes from now and once, is …”.</p>
+          <p>The code lasts 15 minutes. If it has run out, restart the container and read the new one.</p>
+        </details>
         <p class="error" id="setup-code-error" role="alert"></p>
       </div>
       <div class="field">
@@ -409,32 +519,28 @@ dialog input, dialog select { background: var(--ink); }
         <label for="setup-password">Choose a password</label>
         <div class="secret">
           <input id="setup-password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required aria-describedby="setup-password-check setup-password-error">
-          <button id="setup-password-reveal" class="reveal" type="button" aria-controls="setup-password">Show<span class="sr"> password</span></button>
+          <button id="setup-password-reveal" class="reveal" type="button" aria-controls="setup-password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="setup-password-reveal-words">Show password</span></button>
         </div>
         <p class="match" id="setup-password-check" aria-live="polite">At least 8 characters.</p>
         <p class="error" id="setup-password-error" role="alert"></p>
       </div>
       <div class="field">
-        <label for="setup-confirm">Type the password again</label>
+        <label for="setup-confirm">The same again</label>
         <div class="secret">
           <input id="setup-confirm" type="password" autocomplete="new-password" maxlength="256" required aria-describedby="setup-match">
-          <button id="setup-confirm-reveal" class="reveal" type="button" aria-controls="setup-confirm">Show<span class="sr"> password</span></button>
+          <button id="setup-confirm-reveal" class="reveal" type="button" aria-controls="setup-confirm" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="setup-confirm-reveal-words">Show password</span></button>
         </div>
         <p class="match" id="setup-match" aria-live="polite"></p>
       </div>
       <p class="error" id="setup-error" role="alert"></p>
       <button id="setup-submit" type="submit">Create my administrator account</button>
     </form>
-    <p class="after">Already set up? <button id="setup-back" class="text" type="button">Back to sign in</button></p>
+    <p class="after">Already set up? <button id="setup-back" class="link" type="button">Back to sign in</button></p>
   </div>
 </div>
 
 <div id="resume-view" class="gate" hidden>
-  <div class="gate-card">
-    <div class="brand">
-      <span class="mark" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M7 17V10M12 17V6M17 17v-4"/></svg></span>
-      <span><span class="brand-name">Nexus Music</span><br><span class="brand-sub">Server admin</span></span>
-    </div>
+  <div class="gate-col">
     <p class="lede center" role="status">Checking your sign-in…</p>
   </div>
 </div>
@@ -443,14 +549,14 @@ dialog input, dialog select { background: var(--ink); }
   <aside class="rail">
     <div class="rail-top">
       <div class="brand">
-        <span class="mark" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M7 17V10M12 17V6M17 17v-4"/></svg></span>
+        <span class="mark" aria-hidden="true"><svg width="20" height="20"><use href="#i-mark"/></svg></span>
         <span><span class="brand-name">Nexus Music</span><br><span class="brand-sub">Server admin</span></span>
       </div>
-      <button id="signout-top" class="quiet mobile-only" type="button">Sign out</button>
+      <button id="signout-top" class="mobile-only" type="button">Sign out</button>
     </div>
     <nav class="nav" id="nav" aria-label="Admin areas">
       <a id="nav-guide" href="#guide" hidden><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10M3.5 6l1.5 1.5L7.5 5M3.5 12l1.5 1.5 2.5-2.5M3.5 18l1.5 1.5 2.5-2.5"/></svg>Get started<span class="count" id="nav-guide-count"></span></a>
-      <a id="nav-accounts" href="#accounts"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 20v-1.5a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4V20M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM22 20v-1.5a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg>Accounts</a>
+      <a id="nav-accounts" href="#accounts"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 20v-1.5a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4V20M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM22 20v-1.5a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg>Accounts<span class="count" id="nav-accounts-count"></span></a>
       <a id="nav-navidrome" href="#navidrome"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Navidrome<span class="count" id="nav-navidrome-count"></span></a>
       <a id="nav-requests" href="#requests"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l10-2v7M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM18 14v7M14.5 17.5h7"/></svg>Requests</a>
       <a id="nav-listening" href="#listening"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 20v-8M12 20V5M18 20v-5"/></svg>Listening</a>
@@ -460,41 +566,78 @@ dialog input, dialog select { background: var(--ink); }
     <div class="rail-foot">
       <p id="identity"></p>
       <div class="row">
-        <button id="signout" class="quiet" type="button">Sign out</button>
-        <a class="button quiet" id="guide-link" href="#guide">Setup guide</a>
+        <button id="signout" type="button">Sign out</button>
+        <a id="guide-link" href="#guide">Setup guide</a>
       </div>
     </div>
   </aside>
 
   <main class="content" id="main" tabindex="-1">
+    <p id="landing" class="note" role="status" hidden>Loading…</p>
     <section id="area-guide" class="area" aria-labelledby="guide-title" hidden>
       <div class="area-head">
         <div>
           <h1 id="guide-title" tabindex="-1">Get started</h1>
-          <p id="guide-lede">Four things get this server ready, in this order. Each one ticks itself off when it’s done.</p>
+          <p id="guide-lede">Four steps and your family can listen. Each is done right here, and ticks itself off.</p>
         </div>
       </div>
-      <div class="panel">
-        <ol id="guide-steps" class="steps"></ol>
-      </div>
-      <div class="actions"><button id="guide-hide" class="quiet" type="button">Hide this guide</button></div>
+      <ol id="guide-steps" class="steps">
+        <li id="step-address">
+          <p class="step-title">Tell the apps where your music is<span class="sr" id="step-address-sr"></span></p>
+          <p class="step-text" id="step-address-text">The address of Navidrome that works wherever people listen: the one you’d type in a browser away from home. This server checks it when you save.</p>
+          <div class="step-done" id="step-address-done"></div>
+          <div class="home" id="step-address-home"></div>
+          <div class="actions" id="step-address-actions"><button id="step-address-go" type="button">Set the address</button></div>
+        </li>
+        <li id="step-admin">
+          <p class="step-title">Let this server manage Navidrome accounts<span class="optional">Optional</span><span class="sr" id="step-admin-sr"></span></p>
+          <p class="step-text" id="step-admin-text">Type a Navidrome admin sign-in once, and adding a person here also makes their Navidrome account. Skip it, and you type each person’s existing Navidrome name and password instead.</p>
+          <div class="step-done" id="step-admin-done"></div>
+          <div class="home" id="step-admin-home"></div>
+          <div class="actions" id="step-admin-actions">
+            <button id="step-admin-go" type="button">Add the admin sign-in</button>
+            <button id="step-admin-skip" type="button" class="link">Skip this step</button>
+          </div>
+        </li>
+        <li id="step-own">
+          <p class="step-title">Set your own Navidrome sign-in<span class="sr" id="step-own-sr"></span></p>
+          <p class="step-text" id="step-own-text">Your account here needs one too, so the apps can play music for you. It is your Navidrome user name and password, not the email and password you just signed in with.</p>
+          <div class="step-done" id="step-own-done"></div>
+          <div class="actions">
+            <button id="step-own-existing" type="button">Use my Navidrome account</button>
+            <button id="step-own-make" type="button" hidden>Make me a new Navidrome account</button>
+          </div>
+          <p class="error" id="step-own-error" role="alert"></p>
+        </li>
+        <li id="step-people">
+          <p class="step-title">Add the people who will listen<span class="sr" id="step-people-sr"></span></p>
+          <p class="step-text" id="step-people-text">Each person gets a one-time code to pass on. In the app they choose “I have a one-time code” and pick their own password.</p>
+          <div class="step-done" id="step-people-done"></div>
+          <div class="actions">
+            <button id="step-people-add" type="button">Add an account</button>
+            <button id="guide-finish" type="button" hidden>Finish and see everyone</button>
+          </div>
+        </li>
+      </ol>
+      <div class="actions"><button id="guide-hide" class="link" type="button">Hide this guide</button></div>
     </section>
 
     <section id="area-accounts" class="area" aria-labelledby="accounts-title" hidden>
       <div class="area-head">
         <div>
           <h1 id="accounts-title" tabindex="-1">Accounts</h1>
-          <p>Everyone who can sign in to Nexus Music on this server. Open a person to set their Navidrome sign-in, see their devices or change their account.</p>
+          <p>Everyone who can sign in to Nexus Music here. Open a person to reset their password, sign a device out, or change what they can do.</p>
         </div>
-        <button id="add-open" type="button">Add an account</button>
+        <button id="add-open" class="primary" type="button">Add an account</button>
       </div>
+      <ul id="attention" class="attention" aria-label="Needs your attention" hidden></ul>
       <p class="error" id="add-error" role="alert"></p>
       <p id="accounts-status" class="note" role="status"></p>
       <ul id="accounts-list" class="people"></ul>
       <div class="list-foot">
-        <button id="accounts-more" class="quiet" type="button" hidden>Load more accounts</button>
+        <button id="accounts-more" type="button" hidden>Load more accounts</button>
         <p id="devices-status" role="status"></p>
-        <button id="devices-more" class="quiet" type="button" hidden>Load more devices</button>
+        <button id="devices-more" type="button" hidden>Load more devices</button>
       </div>
     </section>
 
@@ -502,82 +645,92 @@ dialog input, dialog select { background: var(--ink); }
       <div class="area-head">
         <div>
           <h1 id="navidrome-area-title" tabindex="-1">Navidrome</h1>
-          <p>Navidrome is the music server that holds your music. This Nexus server signs each person in to it, so the apps can play.</p>
+          <p>Navidrome holds your music. This Nexus server signs each person in to it, so the apps can play.</p>
         </div>
       </div>
-      <section id="navidrome-pending" class="panel" aria-labelledby="pending-navidrome-title" hidden>
+      <section id="navidrome-pending" class="block" aria-labelledby="pending-navidrome-title" hidden>
         <h2 id="pending-navidrome-title">Unfinished Navidrome changes</h2>
-        <p class="note" id="pending-navidrome-lede"></p>
+        <p id="pending-navidrome-lede"></p>
         <ul id="navidrome-jobs" class="jobs"></ul>
         <p class="error" id="navidrome-jobs-error" role="alert"></p>
       </section>
-      <section class="panel" aria-labelledby="connection-title">
+      <section class="block" aria-labelledby="connection-title">
         <h2 id="connection-title">Connection</h2>
         <p id="music-status" class="note" role="status"></p>
-        <div class="addresses">
-          <div class="address">
-            <div>
-              <p class="label">Address this server uses</p>
+        <div class="rows">
+          <div class="set">
+            <div class="said">
+              <p class="title">Address this server uses</p>
               <p class="value" id="music-internal"></p>
-              <p class="hint">Set where the Nexus server is installed. It can’t be changed here.</p>
               <div class="check-result" id="check-server-result" aria-live="polite"></div>
+              <p>How this server reaches Navidrome itself. It is set where the Nexus server is installed and can’t be changed here.</p>
             </div>
-            <div class="actions"><button id="check-server" class="quiet" type="button">Check now</button></div>
+            <div class="actions"><button id="check-server" type="button">Check now</button></div>
           </div>
-          <div class="address">
-            <div>
-              <p class="label">Address the apps use</p>
+          <div class="set">
+            <div class="said">
+              <p class="title">Address the apps use</p>
               <p class="value" id="music-public"></p>
-              <p class="hint">The apps play music from this address, so it must work wherever people listen.</p>
               <div class="check-result" id="check-apps-result" aria-live="polite"></div>
+              <p>The apps play music straight from this address, so it must work wherever people listen.</p>
             </div>
             <div class="actions">
-              <button id="check-apps" class="quiet" type="button">Check now</button>
-              <button id="address-open" class="quiet" type="button">Change</button>
+              <button id="check-apps" type="button">Check now</button>
+              <button id="address-open" type="button">Change</button>
+            </div>
+            <div class="home" id="address-home">
+              <form id="address-form" class="inline-form" method="post" autocomplete="off" novalidate hidden>
+                <div class="field">
+                  <label for="new-address">Address the apps use</label>
+                  <input id="new-address" autocomplete="off" type="url" inputmode="url" spellcheck="false" maxlength="2048" required aria-describedby="new-address-hint address-error">
+                  <p class="hint" id="new-address-hint">The full address, starting with https, as you’d type it in a browser away from home.</p>
+                </div>
+                <p class="error" id="address-error" role="alert"></p>
+                <div class="actions">
+                  <button type="submit">Save and check</button>
+                  <button id="address-cancel" type="button">Cancel</button>
+                </div>
+              </form>
             </div>
           </div>
         </div>
-        <form id="address-form" method="post" autocomplete="off" novalidate hidden>
-          <div class="field">
-            <label for="new-address">New address the apps use</label>
-            <input id="new-address" autocomplete="off" type="url" inputmode="url" spellcheck="false" maxlength="2048" required aria-describedby="new-address-hint address-error">
-            <p class="hint" id="new-address-hint">The full address that starts with https, as you’d type it in a browser outside your home.</p>
-          </div>
-          <p class="error" id="address-error" role="alert"></p>
-          <div class="actions">
-            <button type="submit">Save and check address</button>
-            <button id="address-cancel" class="quiet" type="button">Cancel</button>
-          </div>
-        </form>
       </section>
-      <section class="panel" aria-labelledby="navidrome-title">
+      <section class="block" aria-labelledby="navidrome-title">
         <h2 id="navidrome-title">Navidrome admin sign-in</h2>
-        <p id="navidrome-status" class="note" role="status"></p>
-        <p>With it, this server can make a Navidrome account for each person you add, give them a new Navidrome password, and cut off or delete their Navidrome account when you switch them off or remove them. Without it, you type each person’s existing Navidrome name and password instead. It’s optional.</p>
-        <div class="actions">
-          <button id="navidrome-open" class="quiet" type="button">Add the admin sign-in</button>
-          <button id="navidrome-forget" class="quiet danger" type="button" hidden>Remove the admin sign-in</button>
-        </div>
-        <p class="error" id="navidrome-forget-error" role="alert"></p>
-        <form id="navidrome-form" method="post" autocomplete="off" novalidate hidden>
-          <div class="field">
-            <label for="navidrome-user">Navidrome admin user name</label>
-            <input id="navidrome-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required>
-          </div>
-          <div class="field">
-            <label for="navidrome-password">Navidrome admin password</label>
-            <div class="secret">
-              <input id="navidrome-password" type="password" autocomplete="new-password" maxlength="512" required aria-describedby="navidrome-password-hint">
-              <button id="navidrome-password-reveal" class="reveal" type="button" aria-controls="navidrome-password">Show<span class="sr"> password</span></button>
+        <p>Optional. With it, adding a person here also makes their Navidrome account, and switching off or removing them cuts that account off too. Without it, you type each person’s existing Navidrome name and password.</p>
+        <div class="rows">
+          <div class="set">
+            <div class="said">
+              <p id="navidrome-status" class="title" role="status"></p>
             </div>
-            <p class="hint" id="navidrome-password-hint">A user who is an admin in Navidrome, as you sign in to Navidrome’s own page. Not your Nexus email and password.</p>
+            <div class="actions">
+              <button id="navidrome-open" type="button">Add the admin sign-in</button>
+              <button id="navidrome-forget" class="danger" type="button" hidden>Remove it</button>
+            </div>
+            <p class="error" id="navidrome-forget-error" role="alert"></p>
+            <div class="home" id="navidrome-home">
+              <form id="navidrome-form" class="inline-form" method="post" autocomplete="off" novalidate hidden>
+                <div class="field">
+                  <label for="navidrome-user">Navidrome admin user name</label>
+                  <input id="navidrome-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required aria-describedby="navidrome-user-hint">
+                  <p class="hint" id="navidrome-user-hint">A user who is an admin in Navidrome: what you type on Navidrome’s own sign-in page. Not your Nexus email and password.</p>
+                </div>
+                <div class="field">
+                  <label for="navidrome-password">Navidrome admin password</label>
+                  <div class="secret">
+                    <input id="navidrome-password" type="password" autocomplete="new-password" maxlength="512" required>
+                    <button id="navidrome-password-reveal" class="reveal" type="button" aria-controls="navidrome-password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="navidrome-password-reveal-words">Show password</span></button>
+                  </div>
+                </div>
+                <p class="error" id="navidrome-error" role="alert"></p>
+                <div class="actions">
+                  <button type="submit">Check and save</button>
+                  <button id="navidrome-cancel" type="button">Cancel</button>
+                </div>
+              </form>
+            </div>
           </div>
-          <p class="error" id="navidrome-error" role="alert"></p>
-          <div class="actions">
-            <button type="submit">Check and save</button>
-            <button id="navidrome-cancel" class="quiet" type="button">Cancel</button>
-          </div>
-        </form>
+        </div>
       </section>
     </section>
 
@@ -585,46 +738,58 @@ dialog input, dialog select { background: var(--ink); }
       <div class="area-head">
         <div>
           <h1 id="requests-title" tabindex="-1">Requests</h1>
-          <p>People can ask for music that isn’t in your library yet. Lidarr finds it and adds it.</p>
+          <p>In the apps, Requests lets a person ask for music that isn’t in the library yet; Lidarr fetches it. You decide here who sees it: the apps have no switch of their own.</p>
         </div>
       </div>
-      <section class="panel" aria-labelledby="lidarr-title">
+      <section class="block" aria-labelledby="lidarr-title">
         <h2 id="lidarr-title">Lidarr</h2>
         <p id="requests-availability" class="note" role="status"></p>
-        <div id="lidarr-settings" hidden>
-          <p class="label">Lidarr’s address</p>
-          <p class="value" id="lidarr-address"></p>
-          <p id="lidarr-key-status" class="note"></p>
-          <div class="actions"><button id="lidarr-setup-label" class="quiet" type="button">Add the Lidarr API key</button></div>
-          <form id="lidarr-form" method="post" autocomplete="off" novalidate hidden>
-            <div class="field">
-              <label for="lidarr-key">Lidarr API key</label>
-              <div class="secret">
-                <input id="lidarr-key" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="512" required aria-describedby="lidarr-key-hint">
-                <button id="lidarr-key-reveal" class="reveal" type="button" aria-controls="lidarr-key">Show<span class="sr"> key</span></button>
+        <div id="lidarr-settings" class="rows" hidden>
+          <div class="set">
+            <div class="said">
+              <p class="title">Lidarr’s address</p>
+              <p class="value" id="lidarr-address"></p>
+              <p>Set where the Nexus server is installed. It can’t be changed here.</p>
+            </div>
+          </div>
+          <div class="set">
+            <div class="said">
+              <p class="title">Lidarr API key</p>
+              <p id="lidarr-key-status"></p>
+            </div>
+            <div class="actions"><button id="lidarr-setup-label" type="button">Add the Lidarr API key</button></div>
+            <form id="lidarr-form" class="inline-form" method="post" autocomplete="off" novalidate hidden>
+              <div class="field">
+                <label for="lidarr-key">Lidarr API key</label>
+                <div class="secret">
+                  <input id="lidarr-key" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="512" required aria-describedby="lidarr-key-hint">
+                  <button id="lidarr-key-reveal" class="reveal" type="button" aria-controls="lidarr-key" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="lidarr-key-reveal-words">Show key</span></button>
+                </div>
+                <p class="hint" id="lidarr-key-hint">In Lidarr: Settings, then General, then API Key. This server checks it with Lidarr before saving.</p>
               </div>
-              <p class="hint" id="lidarr-key-hint">In Lidarr: Settings, then General, then API Key.</p>
-            </div>
-            <p class="error" id="lidarr-error" role="alert"></p>
-            <div class="actions">
-              <button type="submit">Check and save</button>
-              <button id="lidarr-cancel" class="quiet" type="button">Cancel</button>
-            </div>
-          </form>
+              <p class="error" id="lidarr-error" role="alert"></p>
+              <div class="actions">
+                <button type="submit">Check and save</button>
+                <button id="lidarr-cancel" type="button">Cancel</button>
+              </div>
+            </form>
+          </div>
         </div>
       </section>
-      <section class="panel" aria-labelledby="who-requests-title">
-        <h2 id="who-requests-title">Who may ask for music</h2>
+      <section class="block" aria-labelledby="who-requests-title">
+        <h2 id="who-requests-title">Who may request music</h2>
+        <p>Switch a person off and Requests disappears from their apps. Switch them on and it comes back.</p>
         <p id="requests-status" class="note" role="status"></p>
-        <ul id="requests-list"></ul>
-        <div class="actions"><button id="requests-more" class="quiet" type="button" hidden>Load more people</button></div>
+        <ul id="requests-list" class="rows"></ul>
+        <div class="actions"><button id="requests-more" type="button" hidden>Load more people</button></div>
       </section>
-      <section class="panel">
+      <section class="block">
+        <h2>What has been asked for</h2>
         <details id="request-history">
-          <summary>Requests so far</summary>
+          <summary>Show who asked for what</summary>
           <ul id="request-history-list"></ul>
           <p id="request-history-status" class="note" role="status"></p>
-          <div class="actions"><button id="request-history-more" class="quiet" type="button" hidden>Older requests</button></div>
+          <div class="actions"><button id="request-history-more" type="button" hidden>Older requests</button></div>
         </details>
       </section>
     </section>
@@ -633,36 +798,38 @@ dialog input, dialog select { background: var(--ink); }
       <div class="area-head">
         <div>
           <h1 id="listening-title" tabindex="-1">Listening</h1>
-          <p>What people have played, newest first.</p>
+          <p>What people have played through Nexus Music, newest first.</p>
         </div>
       </div>
-      <div class="panel">
-        <div class="listening-filters">
-          <label>Who
-            <select id="listening-person" autocomplete="off"><option value="">Everyone</option></select>
-          </label>
-          <label>Period
-            <select id="listening-days" autocomplete="off">
-              <option value="7">Last 7 days</option>
-              <option value="30" selected>Last 30 days</option>
-              <option value="90">Last 90 days</option>
-            </select>
-          </label>
-        </div>
-        <p id="listening-status" class="note" role="status"></p>
-        <p id="listening-live" class="note live" aria-live="polite"></p>
-        <div class="actions">
-          <button id="listening-retry" type="button" class="quiet" hidden>Try again</button>
-          <button id="listening-resume" type="button" class="quiet" hidden>Back to the newest, updating live</button>
-        </div>
+      <div class="listening-filters">
+        <label>Who
+          <select id="listening-person" autocomplete="off"><option value="">Everyone</option></select>
+        </label>
+        <label>Period
+          <select id="listening-days" autocomplete="off">
+            <option value="7">Last 7 days</option>
+            <option value="30" selected>Last 30 days</option>
+            <option value="90">Last 90 days</option>
+          </select>
+        </label>
+      </div>
+      <p id="listening-status" class="note" role="status"></p>
+      <p id="listening-live" class="note live" aria-live="polite"></p>
+      <div class="actions">
+        <button id="listening-retry" type="button" hidden>Try again</button>
+        <button id="listening-resume" type="button" hidden>Back to the newest, updating live</button>
       </div>
       <div id="listening-results" hidden>
-        <div class="panel">
-          <p id="listening-total"></p>
-          <p id="listening-limit" class="note" role="status"></p>
-        </div>
+        <p id="listening-total"></p>
+        <p id="listening-limit" class="note" role="status"></p>
         <div class="listening-columns">
-          <section class="panel">
+          <section>
+            <h2>Recent plays</h2>
+            <ul id="listening-recent" class="listening-list"></ul>
+            <p id="listening-recent-status" class="note" role="status"></p>
+            <div class="actions"><button id="listening-recent-more" type="button" hidden>Older plays</button></div>
+          </section>
+          <section>
             <h2>Most played</h2>
             <label>Show
               <select id="listening-top" autocomplete="off">
@@ -673,18 +840,12 @@ dialog input, dialog select { background: var(--ink); }
             </label>
             <ol id="listening-ranked" class="listening-list"></ol>
           </section>
-          <section class="panel">
-            <h2>Recent plays</h2>
-            <ul id="listening-recent" class="listening-list"></ul>
-            <p id="listening-recent-status" class="note" role="status"></p>
-            <div class="actions"><button id="listening-recent-more" type="button" class="quiet" hidden>Older plays</button></div>
-          </section>
         </div>
-        <section id="listening-people-panel" class="panel">
-          <h2>Listening by person</h2>
+        <section id="listening-people-panel" class="block">
+          <h2>By person</h2>
           <ul id="listening-people" class="listening-list"></ul>
           <p id="listening-people-status" class="note" role="status"></p>
-          <div class="actions"><button id="listening-people-more" type="button" class="quiet" hidden>More people</button></div>
+          <div class="actions"><button id="listening-people-more" type="button" hidden>More people</button></div>
         </section>
       </div>
     </section>
@@ -693,19 +854,33 @@ dialog input, dialog select { background: var(--ink); }
       <div class="area-head">
         <div>
           <h1 id="diagnostics-title" tabindex="-1">Diagnostics</h1>
-          <p>The apps can send a short report when something goes wrong, to help you find the fault. Each person can switch it off on their own device.</p>
+          <p>When something goes wrong in an app, it can send a short report here so you can see what happened. A report never names a song, a person or an address.</p>
         </div>
       </div>
-      <section class="panel" aria-labelledby="diagnostics-default-title">
-        <h2 id="diagnostics-default-title">For new devices</h2>
-        <p id="diagnostics-status" role="status"></p>
-        <div class="actions"><button id="diagnostics-toggle" class="quiet" type="button" hidden></button></div>
-        <p class="error" id="diagnostics-error" role="alert"></p>
-      </section>
-      <section class="panel" aria-labelledby="reports-heading">
+      <section class="block" aria-labelledby="reports-heading">
         <h2 id="reports-heading">Device reports</h2>
-        <p class="note">The newest report first, then older ones.</p>
-        <div class="actions"><button id="reports-open" type="button" class="quiet">Read device reports</button></div>
+        <div class="rows">
+          <div class="set">
+            <div class="said">
+              <p class="title">Is anyone’s app in trouble?</p>
+              <p>Reports from every device, the newest first, each with the device, the person and the time.</p>
+            </div>
+            <div class="actions"><button id="reports-open" type="button" class="primary">Read the newest report</button></div>
+          </div>
+        </div>
+      </section>
+      <section class="block" aria-labelledby="diagnostics-default-title">
+        <h2 id="diagnostics-default-title">For new devices</h2>
+        <div class="rows">
+          <div class="set toggle">
+            <div class="said">
+              <p class="title" id="diagnostics-toggle-label">Send diagnostics by default</p>
+              <p id="diagnostics-status" role="status"></p>
+            </div>
+            <div class="actions"><button id="diagnostics-toggle" class="switch" type="button" role="switch" aria-checked="false" aria-labelledby="diagnostics-toggle-label" aria-describedby="diagnostics-status" hidden></button></div>
+            <p class="error" id="diagnostics-error" role="alert"></p>
+          </div>
+        </div>
       </section>
     </section>
 
@@ -716,60 +891,71 @@ dialog input, dialog select { background: var(--ink); }
           <p>The administrator account you’re signed in with.</p>
         </div>
       </div>
-      <section class="panel">
-        <h2 id="you-name"></h2>
-        <p id="you-email" class="note"></p>
-        <p class="note">This page signs you out after 30 minutes without use, or when you sign out.</p>
-        <div class="actions">
-          <button id="signout-you" class="quiet" type="button">Sign out</button>
-          <a class="button quiet" id="you-guide" href="#guide">Open the setup guide</a>
+      <section class="block">
+        <div class="rows">
+          <div class="set">
+            <div class="said">
+              <p class="title" id="you-name"></p>
+              <p id="you-email"></p>
+              <p>This page signs you out after 30 minutes without use.</p>
+            </div>
+            <div class="actions"><button id="signout-you" type="button">Sign out</button></div>
+          </div>
+          <div class="set">
+            <div class="said">
+              <p class="title">Setup guide</p>
+              <p>The four steps that get a server ready, with what is done and what is left.</p>
+            </div>
+            <div class="actions"><a class="button quiet" id="you-guide" href="#guide">Open the setup guide</a></div>
+          </div>
         </div>
       </section>
-      <section class="panel" aria-labelledby="you-music-title">
+      <section class="block" aria-labelledby="you-music-title">
         <h2 id="you-music-title">Your Navidrome sign-in</h2>
-        <p class="note">Like everyone, you need a Navidrome sign-in to play music in the apps. Yours is set the same way as anyone’s, here or on your row under Accounts.</p>
-        <div id="you-music"></div>
+        <p>The apps play music for you with it. It is your user name and password in Navidrome, which are not the email and password you sign in with here.</p>
+        <div id="you-music" class="rows"></div>
       </section>
     </section>
   </main>
 
   <dialog id="add-account" aria-labelledby="add-title">
     <h2 id="add-title">Add an account</h2>
-    <p class="lede">They’ll get a one-time code to sign in to the apps the first time.</p>
+    <p class="lede">You’ll get a one-time code to pass on. They use it to sign in to the app the first time and choose their own password.</p>
     <form id="create-form" method="post" autocomplete="off" novalidate>
       <div class="field">
-        <label for="create-name">Name</label>
+        <label for="create-name">Their name</label>
         <input id="create-name" autocomplete="off" maxlength="128" required>
       </div>
       <div class="field">
-        <label for="create-email">Email</label>
-        <input id="create-email" autocomplete="off" type="text" inputmode="email" autocapitalize="none" spellcheck="false" maxlength="254" required>
-        <p class="hint">They sign in to the apps with this.</p>
+        <label for="create-email">Their email</label>
+        <input id="create-email" autocomplete="off" type="text" inputmode="email" autocapitalize="none" spellcheck="false" maxlength="254" required aria-describedby="create-email-hint">
+        <p class="hint" id="create-email-hint">They sign in to the apps with this. Nothing is sent to it.</p>
       </div>
       <fieldset>
         <legend>Their Navidrome sign-in</legend>
-        <p class="hint">The apps play music with it. The apps call it their music sign-in.</p>
-        <label class="choice"><input id="create-music-make" type="radio" name="create-music" autocomplete="off"><span><strong>Make a new Navidrome account for them</strong><span class="hint" id="create-make-note">This server makes it and keeps its password. Nobody has to type it.</span></span></label>
+        <p class="hint">The apps need it to play music for them.</p>
+        <label class="choice"><input id="create-music-make" type="radio" name="create-music" autocomplete="off"><span><strong>Make them a new Navidrome account</strong><span class="hint" id="create-make-note">This server makes it and keeps its password. Nobody has to type it.</span></span></label>
         <div class="choice-more" id="create-make-more">
           <label for="create-navidrome-user">Navidrome user name</label>
-          <input id="create-navidrome-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64">
-          <p class="hint">Suggested from their email. Letters, numbers, dots, dashes, underscores or plus signs.</p>
+          <input id="create-navidrome-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" aria-describedby="create-navidrome-user-hint">
+          <p class="hint" id="create-navidrome-user-hint">Suggested from their email. Letters, numbers, dots, dashes, underscores or plus signs.</p>
         </div>
-        <label class="choice"><input id="create-music-type" type="radio" name="create-music" autocomplete="off"><span><strong>They already have a Navidrome account</strong><span class="hint">Type the name and password they use for Navidrome. This server checks them with Navidrome.</span></span></label>
+        <label class="choice"><input id="create-music-type" type="radio" name="create-music" autocomplete="off"><span><strong>They already have a Navidrome account</strong><span class="hint">Type the user name and password they use for Navidrome. This server checks them with Navidrome.</span></span></label>
         <div class="choice-more" id="create-type-more" hidden>
           <label for="create-music-user">Their Navidrome user name</label>
-          <input id="create-music-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128">
+          <input id="create-music-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" aria-describedby="create-music-user-hint">
+          <p class="hint note warn" id="create-music-user-hint" hidden></p>
           <label for="create-music-password" class="field">Their Navidrome password</label>
           <div class="secret">
             <input id="create-music-password" type="password" autocomplete="new-password" maxlength="512">
-            <button id="create-music-password-reveal" class="reveal" type="button" aria-controls="create-music-password">Show<span class="sr"> password</span></button>
+            <button id="create-music-password-reveal" class="reveal" type="button" aria-controls="create-music-password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="create-music-password-reveal-words">Show password</span></button>
           </div>
         </div>
         <label class="choice"><input id="create-music-later" type="radio" name="create-music" autocomplete="off"><span><strong>Set it later</strong><span class="hint">They can sign in, but can’t play music until it’s set.</span></span></label>
       </fieldset>
       <p class="error" id="create-error" role="alert"></p>
       <div class="actions">
-        <button id="add-cancel" class="quiet" type="button">Cancel</button>
+        <button id="add-cancel" type="button">Cancel</button>
         <button type="submit">Add account</button>
       </div>
     </form>
@@ -782,18 +968,19 @@ dialog input, dialog select { background: var(--ink); }
     <form id="music-login-form" method="post" autocomplete="off" novalidate>
       <div class="field">
         <label for="music-user" id="music-user-label">Navidrome user name</label>
-        <input id="music-user" name="music-service-value" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required>
+        <input id="music-user" name="music-service-value" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required aria-describedby="music-user-hint">
+        <p class="hint note warn" id="music-user-hint" hidden></p>
       </div>
       <div class="field" id="music-password-field">
         <label for="music-password">Navidrome password</label>
         <div class="secret">
-          <input id="music-password" type="password" autocomplete="new-password" maxlength="512" required>
-          <button id="music-password-reveal" class="reveal" type="button" aria-controls="music-password">Show<span class="sr"> password</span></button>
+          <input id="music-password" type="password" autocomplete="new-password" maxlength="512" required aria-describedby="music-login-error">
+          <button id="music-password-reveal" class="reveal" type="button" aria-controls="music-password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="music-password-reveal-words">Show password</span></button>
         </div>
       </div>
       <p class="error" id="music-login-error" role="alert"></p>
       <div class="actions">
-        <button id="music-login-cancel" type="button" class="quiet">Cancel</button>
+        <button id="music-login-cancel" type="button">Cancel</button>
         <button id="music-login-review" type="submit">Check and save</button>
       </div>
     </form>
@@ -811,14 +998,15 @@ dialog input, dialog select { background: var(--ink); }
       <div class="field" id="grant-label">
         <label for="grant-password">Your Nexus password</label>
         <div class="secret">
-          <input id="grant-password" type="password" autocomplete="current-password" maxlength="256" required aria-describedby="grant-hint grant-error">
-          <button id="grant-password-reveal" class="reveal" type="button" aria-controls="grant-password">Show<span class="sr"> password</span></button>
+          <input id="grant-password" type="password" autocomplete="current-password" maxlength="256" required aria-describedby="grant-hint grant-wait grant-error">
+          <button id="grant-password-reveal" class="reveal" type="button" aria-controls="grant-password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="grant-password-reveal-words">Show password</span></button>
         </div>
-        <p class="hint" id="grant-hint">To confirm it’s you. You won’t be asked again for 10 minutes.</p>
+        <p class="hint" id="grant-hint">The one you signed in here with. Every change asks for it, so nobody else at this screen can make one.</p>
       </div>
+      <p class="error" id="grant-wait"></p>
       <p class="error" id="grant-error" role="alert"></p>
       <div class="actions">
-        <button id="grant-cancel" type="button" class="quiet">Cancel</button>
+        <button id="grant-cancel" type="button">Cancel</button>
         <button id="grant-commit" type="submit">Confirm</button>
       </div>
     </form>
@@ -829,13 +1017,18 @@ dialog input, dialog select { background: var(--ink); }
     <p id="code-result" role="status"></p>
     <p id="code-person"></p>
     <p id="code-value"></p>
-    <p id="code-server">Nexus server <strong id="code-origin"></strong></p>
-    <p id="code-instructions">Pass the address and code to them privately. In Nexus Music, they choose “I have a one-time code” on the sign-in screen, enter the Nexus server address and this code, then enter a password of their own at least 8 characters long, twice.</p>
-    <p id="code-expiry" class="note">The code works once and expires in 7 days. You can see it here just once.</p>
+    <div class="actions">
+      <button id="code-copy-all" type="button">Copy a message for them</button>
+      <button id="code-copy" type="button">Copy code only</button>
+    </div>
+    <div class="code-facts">
+      <p id="code-server">Nexus server <strong id="code-origin"></strong></p>
+      <p id="code-instructions">Pass the address and code to them privately. In Nexus Music, they choose “I have a one-time code” on the sign-in screen, enter the Nexus server address and this code, then enter a password of their own at least 8 characters long, twice.</p>
+      <p id="code-expiry">The code works once and expires in 7 days. You can see it here just once.</p>
+    </div>
     <p class="error" id="code-copy-error" role="alert"></p>
     <div class="actions">
-      <button id="code-copy" type="button" class="quiet">Copy code</button>
-      <button id="code-done" type="button">Done</button>
+      <button id="code-done" class="primary" type="button">Done</button>
     </div>
   </dialog>
 
@@ -844,8 +1037,8 @@ dialog input, dialog select { background: var(--ink); }
     <p id="reports-status" role="status"></p>
     <pre id="report-text"></pre>
     <div class="actions">
-      <button id="reports-more" type="button" class="quiet" hidden>Older report</button>
-      <button id="reports-close" type="button">Close</button>
+      <button id="reports-more" type="button" hidden>Older report</button>
+      <button id="reports-close" class="primary" type="button">Close</button>
     </div>
   </dialog>
 </div>
@@ -925,6 +1118,7 @@ dialog input, dialog select { background: var(--ink); }
   let musicAddress = null;
   let diagnosticsEnabled = null;
   let lidarrAddress = null;
+  let lidarrKeySet = false;
   let uncheckedLidarrAddress = null;
   let loginAccount = null;
   let draft = null;
@@ -1061,7 +1255,7 @@ dialog input, dialog select { background: var(--ink); }
     const button = byId(id + "-reveal");
     if (id === "lidarr-key") input.className = shown ? "revealed" : "";
     else input.type = shown ? "text" : "password";
-    writeText(button, shown ? "Hide" : "Show", element("span", "sr", id === "lidarr-key" ? " key" : " password"));
+    writeText(byId(id + "-reveal-words"), (shown ? "Hide" : "Show") + (id === "lidarr-key" ? " key" : " password"));
     button.ariaPressed = shown ? "true" : "false";
   }
 
@@ -1089,10 +1283,94 @@ dialog input, dialog select { background: var(--ink); }
       if (text) toast.showPopover?.();
     } catch {}
     if (text && error !== true) toastTimer = setTimeout(() => message(""), 7000);
+    toastStays = Boolean(text) && error === true;
     writeText(byId("announce"), text);
   }
 
+  /* A failure's toast stays until it is closed, or until the person moves on: its words are
+     still by the thing that caused it. */
+  let toastStays = false;
+
+  function leaveToast() {
+    if (toastStays) message("");
+  }
+
   byId("toast-close").addEventListener("click", () => message(""));
+
+  /* A dialog is the next thing the person does. A toast that only confirmed the last thing
+     makes way for it (on a phone it would sit on the dialog's buttons); a failure's toast stays,
+     raised again above the dialog, which would otherwise cover it. */
+  function openDialog(dialog) {
+    dialog.showModal();
+    if (!toastStays) return message("");
+    try {
+      if (toast.matches?.(":popover-open")) {
+        toast.hidePopover();
+        toast.showPopover();
+      }
+    } catch {}
+  }
+
+  /* A wait the server names (too many wrong passwords, or busy): said where it happened and
+     counted down there. Only the first sentence is announced; the counting is for the eye. */
+  function waitSeconds(busy) {
+    const seconds = busy?.retry_after_seconds;
+    return isU64(seconds) && seconds > 0n && seconds <= 86400n ? Number(seconds) : 0;
+  }
+
+  function waitWords(seconds, tries) {
+    const span = seconds === 1 ? "1 second." : seconds + " seconds.";
+    return (tries ? "Too many password attempts. Try again in " : "The Nexus server is busy. Try again in ") + span;
+  }
+
+  function countDown(seconds, tick, finished) {
+    const end = Date.now() + seconds * 1000;
+    const hold = { timer: null, stop() { clearTimeout(hold.timer); } };
+    const step = () => {
+      const left = Math.ceil((end - Date.now()) / 1000);
+      if (left <= 0) return finished();
+      tick(left);
+      hold.timer = setTimeout(step, 1000);
+    };
+    step();
+    return hold;
+  }
+
+  let signinHold = null;
+
+  function endSigninHold() {
+    signinHold?.stop();
+    signinHold = null;
+    writeText(byId("signin-wait"), "");
+    submit.disabled = false;
+    writeText(submit, "Sign in");
+  }
+
+  function holdSignin(busy) {
+    const seconds = waitSeconds(busy);
+    const tries = busy?.too_many_tries === true;
+    signinHold?.stop();
+    signinStatus("");
+    if (!seconds) return signinStatus("The Nexus server is busy. Wait a moment and try again.", true);
+    writeText(byId("announce"), waitWords(seconds, tries));
+    signinHold = countDown(seconds, left => {
+      writeText(byId("signin-wait"), waitWords(left, tries));
+      submit.disabled = true;
+      writeText(submit, "Try again in " + left + " s");
+    }, () => {
+      endSigninHold();
+      signinStatus(tries ? "You can try your password again now." : "You can try again now.");
+      password.focus();
+    });
+  }
+
+  /* How a read stands, where its result goes: quiet while loading, an error when it failed. */
+  const statusLooks = { "navidrome-status": "title", "diagnostics-status": "", "reports-status": "", "devices-status": "" };
+
+  function say(node, text, failed = false) {
+    writeText(node, text);
+    node.className = failed && text ? "error" : statusLooks[node.id] ?? "note";
+  }
 
   function inline(target, text) {
     if (target) writeText(target, text);
@@ -1199,7 +1477,10 @@ dialog input, dialog select { background: var(--ink); }
       }
     }
     if (response.status === 429 && reply.refused?.busy) {
-      throw new AdminProblem("The Nexus server is busy. Wait a moment and try again.", "busy");
+      const problem = new AdminProblem("The Nexus server is busy. Wait a moment and try again.", "busy");
+      problem.wait = waitSeconds(reply.refused.busy);
+      problem.tries = reply.refused.busy.too_many_tries === true;
+      throw problem;
     }
     if (response.status === 400 && reply.refused === "malformed") {
       throw new AdminProblem("The Nexus server didn’t accept those details. Check them and try again.", "malformed");
@@ -1235,19 +1516,24 @@ dialog input, dialog select { background: var(--ink); }
     return areas.includes(hash) ? hash : null;
   }
 
+  /* Where a visit lands: the guide while set-up is unfinished, Accounts once it is done. That is
+     known only when the first reads are in, so until then no area is shown. */
+  let landing = false;
+
   function showArea(name, focus = false) {
     if (!session) return;
+    landing = false;
+    byId("landing").hidden = true;
+    if (area !== null && area !== name) leaveToast();
     area = name;
+    /* On a phone the areas are a row that scrolls sideways: the current one is brought into view. */
+    byId("nav-" + name).scrollIntoView?.({ block: "nearest", inline: "center" });
     for (const each of areas) {
       byId(each === "listening" ? "listening-panel" : "area-" + each).hidden = each !== name;
       byId("nav-" + each).ariaCurrent = each === name ? "page" : null;
     }
     if (name === "listening" && !listening) void loadListening();
     if (name === "listening" && listening?.top) armListening();
-    if (name === "navidrome" && !serverChecked) {
-      serverChecked = true;
-      void checkMusic("server", true);
-    }
     if (focus) byId(name === "navidrome" ? "navidrome-area-title" : name + "-title").focus();
   }
 
@@ -1261,27 +1547,26 @@ dialog input, dialog select { background: var(--ink); }
     if (session && name && name !== area) showArea(name, true);
   });
 
-  /* Navidrome sign-in, said the same way everywhere. */
+  /* How a person stands with Navidrome: the words on their row, whether it needs you, and the
+     sentence that explains it (theirs, then yours). Ready is the quiet one. */
   const musicStates = {
-    none_set: ["No Navidrome sign-in", "warn",
-      "They can sign in to the apps but can’t play music until they have a Navidrome sign-in."],
-    set: ["Navidrome: their own account", "good",
-      "Uses the Navidrome account whose name and password were typed here. If they change that password in Navidrome, type it again here."],
+    none_set: ["Can’t play music yet", "warn",
+      "No Navidrome sign-in yet. They can sign in to the apps, but nothing plays until they have one.",
+      "No Navidrome sign-in yet. You can sign in to the apps, but nothing plays until you have one."],
+    set: ["Ready to listen", "good",
+      "Signed in to Navidrome with their own account, typed here. If they change that password in Navidrome, type the new one here.",
+      "Signed in to Navidrome with your own account, typed here. If you change that password in Navidrome, type the new one here."],
     type_again: ["Navidrome sign-in needs typing again", "warn",
-      "The address this server uses for Navidrome has changed, so their Navidrome name and password must be typed again."],
-    managed: ["Navidrome: account made here", "good",
-      "This server made their Navidrome account and keeps its password. Nobody needs to type it."],
-    managed_unavailable: ["Navidrome sign-in can’t be used now", "warn",
-      "This server made their Navidrome account, but can’t use its sign-in now. Give them a new Navidrome password, or use an existing Navidrome account instead."],
+      "The address this server uses for Navidrome has changed, so their Navidrome user name and password must be typed again.",
+      "The address this server uses for Navidrome has changed, so type your Navidrome user name and password again."],
+    managed: ["Ready to listen", "good",
+      "This server made their Navidrome account and keeps its password. Nobody needs to type it.",
+      "This server made your Navidrome account and keeps its password. Nobody needs to type it."],
+    managed_unavailable: ["Navidrome sign-in stopped working", "warn",
+      "This server made their Navidrome account, but can’t sign in to it now. Give them a new Navidrome password, or use an existing Navidrome account instead.",
+      "This server made your Navidrome account, but can’t sign in to it now. Get a new Navidrome password, or use an existing Navidrome account instead."],
   };
-
-  const ownMusic = {
-    none_set: "You can sign in to the apps but can’t play music until you have a Navidrome sign-in.",
-    set: "Uses your Navidrome account, whose name and password were typed here. If you change that password in Navidrome, type it again here.",
-    type_again: "The address this server uses for Navidrome has changed, so type your Navidrome name and password again.",
-    managed: "This server made your Navidrome account and keeps its password. Nobody needs to type it.",
-    managed_unavailable: "This server made your Navidrome account, but can’t use its sign-in now. Get a new Navidrome password, or use an existing Navidrome account instead.",
-  };
+  const canPlay = row => row.music === "set" || row.music === "managed";
 
   function accountRow(row) {
     if (typeof row.name !== "string" || typeof row.email !== "string" ||
@@ -1296,7 +1581,7 @@ dialog input, dialog select { background: var(--ink); }
   }
 
   function lastSeenText(ms) {
-    return ms <= 8640000000000000n && ms > 0n ? new Date(Number(ms)).toLocaleString() : null;
+    return ms <= 8640000000000000n && ms > 0n ? requestDate.format(new Date(Number(ms))) : null;
   }
 
   function deviceRow(row) {
@@ -1307,10 +1592,10 @@ dialog input, dialog select { background: var(--ink); }
     const lastSeen = lastSeenText(row.last_seen_ms);
     const name = row.page ? "Admin page" : row.name;
     const label = row.page
-      ? [name + (row.session === session.id ? " · This tab" : " · Signed in") + (lastSeen ? " · Last used " + lastSeen : "")]
-      : [row.kind === "pc" ? "PC · app " : "Phone · app ", outside(row.app_version), " · " +
-        (row.last_seen_ms === 0n ? "Never heard from" : lastSeen ? "Last heard " + lastSeen : "Last-heard time unavailable") +
-        (row.session === null ? " · Signed out" : "")];
+      ? [(row.session === session.id ? "This tab." : "Signed in.") + (lastSeen ? " Last used " + lastSeen + "." : "")]
+      : [row.kind === "pc" ? "PC, app " : "Phone, app ", outside(row.app_version), ". " +
+        (row.last_seen_ms === 0n ? "Never heard from." : lastSeen ? "Last heard " + lastSeen + "." : "Last-heard time unavailable.") +
+        (row.session === null ? " Signed out." : "")];
     return {
       after: { account: id(row.account), device: id(row.device) }, name, session: row.session, page: row.page, label,
     };
@@ -1323,7 +1608,7 @@ dialog input, dialog select { background: var(--ink); }
     if (pager === accountPage) requestsMore.disabled = true;
     const generation = pager.generation;
     const currentPage = () => session === current && pager.generation === generation;
-    writeText(pager.status, "Loading " + section + "…");
+    say(pager.status, "Loading " + section + "…");
     try {
       const result = await readAdmin(current, path, { after: pager.after }, 1024 * 1024, passive);
       if (!currentPage()) return;
@@ -1344,19 +1629,24 @@ dialog input, dialog select { background: var(--ink); }
         if (pager === accountPage) renderAccount(row);
         else renderDevice(row);
       }
+      if (pager === devicePage) {
+        devicesLoaded = true;
+        for (const account of standingDetails.keys()) showStanding(account);
+      }
       refocus();
       pager.after = after;
       pager.more.hidden = !result.more;
       writeText(pager.more, "Load more " + section);
-      writeText(pager.status, after === null && pager === accountPage ? "No accounts yet. Add one to get started." : "");
+      say(pager.status, after === null && pager === accountPage ? "No accounts yet. Add one to get started." : "");
       if (pager === accountPage) {
         writeText(requestsStatus, after === null ? "No accounts yet." : "");
         renderGuide();
         renderJobs();
+        renderAttention();
       }
     } catch {
       if (!currentPage()) return;
-      writeText(pager.status, "Couldn’t load the " + section + ". Select Try again.");
+      say(pager.status, "Couldn’t load the " + section + ". Select Try again.", true);
       if (pager === accountPage && pager.after === null) writeText(requestsStatus, "Couldn’t load the accounts.");
       pager.more.hidden = false;
       writeText(pager.more, "Try again");
@@ -1531,8 +1821,9 @@ dialog input, dialog select { background: var(--ink); }
           listeningPerson.focus();
         });
       } else {
-        const detail = [row.artist, row.album, row.name, format.format(row.when)];
-        listeningLine(list, row.title || "Unknown song", "", detail);
+        /* Who played it stands opposite the song; what it is from, and when, under it. */
+        const item = listeningLine(list, row.title || "Unknown song", "", [row.artist, row.album, format.format(row.when)]);
+        item.children[0].append(element("span", "listening-who", outside(row.name)));
       }
     }
     listeningLists[kind].next = result.next;
@@ -1570,7 +1861,7 @@ dialog input, dialog select { background: var(--ink); }
     if (!current) return;
     if (!quiet) {
       clearListeningResults();
-      writeText(byId("listening-status"), "Loading listening…");
+      say(byId("listening-status"), "Loading listening…");
     }
     const view = { account: null, days: Number(listeningDays.value), top: null, paged: false };
     if (!quiet) listening = view;
@@ -1604,7 +1895,7 @@ dialog input, dialog select { background: var(--ink); }
         (reply.starts === 1n ? " song started" : " songs started"));
       writeText(byId("listening-limit"), reply.limit === "newest_starts" ?
         "Totals cover only the newest plays. Choose a shorter period or one person to see more." : "");
-      writeText(byId("listening-status"), "");
+      say(byId("listening-status"), "");
       byId("listening-retry").hidden = true;
       byId("listening-results").hidden = false;
       showLive();
@@ -1616,8 +1907,8 @@ dialog input, dialog select { background: var(--ink); }
         return;
       }
       if (listening !== view) return;
-      writeText(byId("listening-status"), error?.reason === "busy" ?
-        "Listening is busy. Try again in a moment." : "Couldn’t load listening for this period.");
+      say(byId("listening-status"), error?.reason === "busy" ?
+        "Listening is busy. Try again in a moment." : "Couldn’t load listening for this period. Select Try again.", true);
       byId("listening-retry").hidden = false;
     }
   }
@@ -1685,10 +1976,15 @@ dialog input, dialog select { background: var(--ink); }
     not_set: ["none", "Not set yet", "Save the address the apps use, then check it."],
   };
 
-  function showCheck(target, text, kind, detail) {
+  const reach = { server: null, apps: null };
+
+  function showCheck(target, text, kind, detail, verdict = null) {
     const box = byId("check-" + target + "-result");
     box.replaceChildren(element("span", "state " + kind, text));
     if (detail) box.append(element("p", "", detail));
+    reach[target] = verdict && { reach: verdict, text, kind };
+    renderGuide();
+    renderAttention();
   }
 
   /* A verdict is shown only beside the address it was made for (A1 ruling 4): a new address
@@ -1700,13 +1996,14 @@ dialog input, dialog select { background: var(--ink); }
   function forgetCheck(target) {
     checkRuns[target]++;
     byId("check-" + target + "-result").replaceChildren();
+    reach[target] = null;
   }
 
   async function checkMusic(target, passive = false) {
     const current = session;
     const button = byId("check-" + target);
     if (!current) return;
-    showCheck(target, "Checking…", "none", "");
+    showCheck(target, "Checking…", "busy", "");
     if (checkBusy[target]) {
       checkRuns[target]++;
       checkAgain[target] = { passive: passive && (checkAgain[target]?.passive ?? true) };
@@ -1725,7 +2022,7 @@ dialog input, dialog select { background: var(--ink); }
         : "That can be normal if the address only works from outside your home network. Try it on a phone using mobile data.";
       /* From inside the network, the apps' address may not answer, and that can be normal. */
       const shown = target === "apps" && kind === "bad" ? "warn" : kind;
-      showCheck(target, text, shown, reply.reach === "unreachable" ? unreachable : detail);
+      showCheck(target, text, shown, reply.reach === "unreachable" ? unreachable : detail, reply.reach);
       if (!passive) {
         message((target === "server" ? "Address this server uses: " : "Address the apps use: ") +
           text.charAt(0).toLowerCase() + text.slice(1) + ".", false,
@@ -1749,7 +2046,7 @@ dialog input, dialog select { background: var(--ink); }
   byId("check-apps").addEventListener("click", () => checkMusic("apps"));
 
   async function loadMusic(current) {
-    writeText(musicStatus, "Loading…");
+    say(musicStatus, "Loading…");
     try {
       const result = await readAdmin(current, "/nexus/api/admin/music-server", {}, 4096, true);
       if (session !== current) return;
@@ -1757,30 +2054,34 @@ dialog input, dialog select { background: var(--ink); }
           (result.public !== null && typeof result.public !== "string")) throw new Error();
       if (musicAddress && musicAddress.public !== result.public && !checkBusy.apps) forgetCheck("apps");
       musicAddress = result;
-      byId("address-open").hidden = false;
-      writeText(byId("address-open"), result.public === null ? "Set address" : "Change");
+      writeText(byId("address-open"), result.public === null ? "Set the address" : "Change");
       writeText(internalAddress, outside(result.internal));
       writeText(publicAddress, result.public === null ? "Not set yet" : outside(result.public));
-      if (result.public === null) showCheck("apps", "Not set yet", "warn", "Save the address the apps use, then check it.");
-      writeText(musicStatus, "");
+      say(musicStatus, "");
+      if (result.public === null) showCheck("apps", "Not set yet", "warn", "Until it is set, the apps can’t find your music.");
+      byId("check-apps").hidden = result.public === null;
       renderGuide();
+      renderAttention();
     } catch {
-      if (session === current) writeText(musicStatus, "Couldn’t load the addresses. Sign out and back in to try again.");
+      if (session === current) say(musicStatus, "Couldn’t load the addresses. Reload the page to try again.", true);
     }
   }
 
   async function loadDiagnostics(current) {
-    writeText(diagnostics, "Loading…");
+    say(diagnostics, "Loading…");
     try {
       const result = await readAdmin(current, "/nexus/api/admin/diagnostics-default", {}, 4096, true);
       if (session !== current) return;
       if (typeof result.enabled !== "boolean") throw new Error();
       diagnosticsEnabled = result.enabled;
       diagnosticsToggle.hidden = false;
-      writeText(diagnostics, result.enabled ? "New devices send diagnostics by default." : "New devices start with diagnostics off.");
-      writeText(diagnosticsToggle, result.enabled ? "Turn the default off" : "Turn the default on");
+      say(diagnostics, "");
+      writeText(diagnostics, result.enabled
+        ? "On. A new device sends reports unless its owner switches them off in the app."
+        : "Off. A new device sends nothing unless its owner switches reports on in the app.");
+      diagnosticsToggle.ariaChecked = result.enabled ? "true" : "false";
     } catch {
-      if (session === current) writeText(diagnostics, "Couldn’t load the default. Sign out and back in to try again.");
+      if (session === current) say(diagnostics, "Couldn’t load this setting. Reload the page to try again.", true);
     }
   }
 
@@ -1836,113 +2137,192 @@ dialog input, dialog select { background: var(--ink); }
     target?.focus();
   }
 
+  /* The words on a person's row: can they listen, and if not, why. */
+  function standing(row, job) {
+    if (job?.waiting) return ["Navidrome change waiting", "warn"];
+    if (!row.enabled) return ["Switched off", "none"];
+    return musicStates[row.music];
+  }
+
   function musicChip(row, job) {
-    if (job?.waiting) return element("span", "state warn", "Navidrome change waiting");
-    const [text, kind] = musicStates[row.music];
+    const [text, kind] = standing(row, job);
     return element("span", "state " + kind, text);
   }
 
-  /* The Navidrome group of a person: their state in a sentence and the two ways to set it. */
+  /* Under the words, for someone ready: how many of their devices are signed in. */
+  const standingDetails = new Map();
+  let devicesLoaded = false;
+
+  function showStanding(account) {
+    const detail = standingDetails.get(account);
+    const row = accountRows.get(account);
+    if (!detail || !row) return;
+    const job = navidrome?.pending.find(each => each.account === account);
+    const devices = (deviceRowsByAccount.get(account) ?? []).filter(device => !device.page && device.session !== null).length;
+    writeText(detail, job?.waiting ? (row.enabled ? "" : "Switched off, but may still play") :
+      !row.enabled ? "Can’t sign in" : row.music === "none_set" ? "No Navidrome sign-in" :
+      !canPlay(row) || !devicesLoaded ? "" : devices === 0 ? "Not signed in on a device yet" :
+      devices === 1 ? "1 device signed in" : devices + " devices signed in");
+  }
+
+  function initials(name) {
+    const words = displayText(name).trim().split(/\s+/u).filter(Boolean);
+    const picked = words.length > 1 ? [words[0], words[words.length - 1]] : words;
+    return picked.map(word => Array.from(word)[0] ?? "").join("").toUpperCase() || "?";
+  }
+
+  /* One row of a person's settings, as the apps' settings are laid out. */
+  function setting(title, ...said) {
+    const row = element("div", "set");
+    const words = element("div", "said", element("p", "title", title));
+    for (const each of said) if (each) words.append(each);
+    const actions = element("div", "actions");
+    row.append(words, actions);
+    return { row, words, actions };
+  }
+
+  function switchButton(key, label, checked, click) {
+    const button = keyedButton(key, "", click, "switch");
+    button.role = "switch";
+    button.ariaChecked = checked ? "true" : "false";
+    button.ariaLabel = label;
+    return button;
+  }
+
+  /* A person's Navidrome sign-in: how it stands, in a sentence, and the ways to set it. */
   function musicGroup(row, own, where, prefix) {
     const account = row.after;
     const job = navidrome?.pending.find(item => item.account === account);
-    const group = element("section", "group");
-    group.append(element("h3", "", "Navidrome sign-in"), musicChip(row, job),
-      element("p", "note", own ? ownMusic[row.music] : musicStates[row.music][2]));
+    const group = setting("Navidrome sign-in", musicChip({ ...row, enabled: true }, job),
+      job?.waiting ? null : element("p", "", musicStates[row.music][own ? 3 : 2]));
     if (job && (job.waiting || job.cutoff || job.retained || job.problem)) {
-      group.append(element("p", "note warn", ...jobWords(job)));
+      group.words.append(element("p", job.waiting ? "" : "note warn", ...jobWords(job)));
     }
-    const buttons = element("div", "actions");
+    const buttons = group.actions;
     if (job?.waiting) {
+      /* Two long buttons: under the words, not beside them. */
+      group.row.className = "set stack";
       navidromeActions(buttons, job, where, prefix);
     } else {
-      if (row.music === "none_set" || row.music === "type_again") {
-        if (navidrome?.available) {
-          buttons.append(keyedButton(prefix + ":make", own ? "Make my Navidrome account" : "Make their Navidrome account",
-            () => openLogin(account, row, true, where)));
-        }
+      if ((row.music === "none_set" || row.music === "type_again") && navidrome?.available) {
+        buttons.append(keyedButton(prefix + ":make", own ? "Make me a Navidrome account" : "Make them a Navidrome account",
+          () => openLogin(account, row, true, where)));
       }
       if (row.managed) {
-        buttons.append(keyedButton(prefix + ":renew", own ? "Give me a new Navidrome password" : "Give them a new Navidrome password", () => reviewNavidrome(
+        buttons.append(keyedButton(prefix + ":renew", own ? "Get a new Navidrome password" : "Give them a new Navidrome password", () => reviewNavidrome(
           { renew: account }, "Give a new Navidrome password",
           ["Give ", ...personParts(row), " a new Navidrome password. Their devices get it the next time they connect."],
           { saved: result => navidromeResult(result, "New Navidrome password given."), refresh: "accounts", where },
         )));
       }
       if (!row.managed || row.music === "managed_unavailable") {
-        buttons.append(keyedButton(prefix + ":use", own ? "Use my existing Navidrome account" : "Use their existing Navidrome account", () => openLogin(account, row, false, where)));
+        buttons.append(keyedButton(prefix + ":use", row.music === "set"
+          ? (own ? "Update my Navidrome sign-in" : "Update their Navidrome sign-in")
+          : (own ? "Use my Navidrome account" : "Use their Navidrome account"), () => openLogin(account, row, false, where)));
       }
     }
-    group.append(buttons);
-    return group;
+    return group.row;
+  }
+
+  function reviewRequests(row, key) {
+    const account = row.after;
+    const allow = !row.requestsEnabled;
+    const body = { account, enabled: allow };
+    reviewChange("set-requests-enabled", body, body, allow ? "Let them request music" : "Stop their requests",
+      [allow ? "Let " : "Stop ", ...personParts(row), allow ? " request music. Requests appears in their apps." :
+        " requesting music. Requests disappears from their apps."],
+      { saved: allow ? "Requests switched on for " + displayText(row.name) + "." : "Requests switched off for " + displayText(row.name) + ".",
+        refresh: "accounts", where: keyed(key) });
   }
 
   function renderAccount(row) {
     const account = row.after;
     const own = account === session.account;
+    const prefix = "account:" + account;
     accountNames.set(account, row.name);
     accountRows.set(account, row);
     listenPerson(account, row.name, row.email);
 
     const item = document.createElement("li");
-    const card = element("details", "person");
-    const summary = remember("account:" + account + ":summary", document.createElement("summary"));
+    const card = element("details", "person" + (row.enabled ? "" : " off"));
+    const summary = remember(prefix + ":summary", document.createElement("summary"));
+    const avatar = element("span", "avatar", initials(row.name));
+    avatar.ariaHidden = "true";
     const who = element("div", "who");
-    const name = element("span", "name", outside(row.name));
     const tags = element("span", "tags");
     if (own) tags.append(element("span", "tag", "You"));
     if (row.admin) tags.append(element("span", "tag", "Administrator"));
-    if (!row.enabled) tags.append(element("span", "tag off", "Switched off"));
-    who.append(name, tags, element("div", "email", outside(row.email)));
+    who.append(element("span", "name", outside(row.name)), tags, element("div", "email", outside(row.email)));
     const job = navidrome?.pending.find(each => each.account === account);
+    const detail = element("span", "detail");
+    standingDetails.set(account, detail);
     const chevron = element("span", "chev");
     chevron.ariaHidden = "true";
-    const right = element("div", "head-right", musicChip(row, job), chevron);
-    summary.append(who, right);
-    const error = errorBox("account:" + account);
-    const where = keyed("account:" + account, () => { card.open = true; });
+    summary.append(avatar, who, element("div", "standing", musicChip(row, job), detail), chevron);
+    showStanding(account);
+    const error = errorBox(prefix);
+    const where = keyed(prefix, () => { card.open = true; });
 
     const body = element("div", "person-body");
-    body.append(musicGroup(row, own, where, "account:" + account));
+    const rows = element("div", "rows");
+    body.append(rows);
+    rows.append(musicGroup(row, own, where, prefix));
 
-    const devices = element("section", "group");
-    const deviceList = element("ul", "devices");
-    devices.append(element("h3", "", "Devices"), deviceList);
-    deviceHomes.set(account, deviceList);
-    for (const device of deviceRowsByAccount.get(account) ?? []) placeDevice(device);
-    if (!deviceList.children.length) deviceList.append(element("li", "note", "No devices signed in yet."));
-    body.append(devices);
-
-    const manage = element("section", "group");
-    manage.append(element("h3", "", "Account"));
-    const buttons = element("div", "actions");
-    buttons.append(
-      keyedButton("account:" + account + ":reset", "Reset password", () => reviewChange("reset-password", { account }, account, "Reset password",
+    const reset = setting("Password", element("p", "", own
+      ? "Resetting your own password signs you out here as well. You get a one-time code to choose a new one in the app."
+      : "Forgotten? Reset it: they’re signed out everywhere, and you get a new one-time code to pass on."));
+    reset.actions.append(
+      keyedButton(prefix + ":reset", "Reset password", () => reviewChange("reset-password", { account }, account, "Reset password",
         ["Sign ", ...personParts(row), " out everywhere and make a new one-time code for them.",
           row.managed ? " This server also gives them a new Navidrome password." : ""],
         { codeFor: row, where, selfReset: own, saved: result => result.navidrome ?
           "Password reset. " + cutoffFeedback(result) + " " + navidromeProblem(result) : "Password reset.",
           refresh: "accounts-and-devices" })),
     );
+    rows.append(reset.row);
+
+    const devices = setting("Devices", element("p", "", own
+      ? "Where you’re signed in. Signing a device out ends its sign-in at once."
+      : "Where they’re signed in. Lost a phone? Sign it out here."));
+    const deviceList = element("ul", "devices");
+    devices.row.append(deviceList);
+    deviceHomes.set(account, deviceList);
+    for (const device of deviceRowsByAccount.get(account) ?? []) placeDevice(device);
+    if (!deviceList.children.length) deviceList.append(element("li", "note", "Not signed in on any device."));
+    rows.append(devices.row);
+
+    const asks = setting("Requests", element("p", "", row.requestsEnabled
+      ? (own ? "On. Requests shows in your apps, so you can ask for music." : "On. Requests shows in their apps, so they can ask for music.")
+      : (own ? "Off. Requests is hidden in your apps." : "Off. Requests is hidden in their apps.")));
+    asks.row.className = "set toggle";
+    asks.actions.append(switchButton(prefix + ":requests", "Let " + displayText(row.name) + " request music", row.requestsEnabled,
+      () => reviewRequests(row, prefix)));
+    rows.append(asks.row);
+
     if (own) {
-      manage.append(element("p", "note",
-        "You can’t switch off, remove or take away administrator access from the account you’re signed in with."));
+      rows.append(setting("Administrator", element("p", "",
+        "You can’t switch off, remove or take away administrator access from the account you’re signed in with.")).row);
     } else {
       const admin = !row.admin;
       const roleLabel = admin ? "Make administrator" : "Remove administrator access";
-      buttons.append(keyedButton("account:" + account + ":admin", roleLabel, () => {
+      const role = setting("Administrator", element("p", "", row.admin
+        ? "On. They can sign in to this page and manage the server."
+        : "Off. They can listen, but can’t open this page."));
+      role.row.className = "set toggle";
+      role.actions.append(switchButton(prefix + ":admin", displayText(row.name) + " is an administrator", row.admin, () => {
         const body = { account, admin };
         reviewChange("set-admin", body, body, roleLabel,
           [admin ? "Let " : "Stop ", ...personParts(row), admin ? " manage this server." : " from managing this server."],
           { saved: admin ? "Administrator access added." : "Administrator access removed.", refresh: "accounts", where });
       }));
-    }
-    manage.append(buttons);
-    if (!own) {
-      const danger = element("div", "actions danger-zone");
+      rows.append(role.row);
+
       const enabled = !row.enabled;
       const switchLabel = enabled ? "Switch account on" : "Switch account off";
-      danger.append(keyedButton("account:" + account + ":switch", switchLabel, () => {
+      const access = setting(row.enabled ? "Stop their access" : "Switched off", element("p", "", row.enabled
+        ? "Switching the account off signs them out everywhere and stops them signing in. Their history is kept, and you can switch it back on."
+        : "They can’t sign in. Switch the account on to let them back in."));
+      access.actions.append(keyedButton(prefix + ":switch", switchLabel, () => {
         const body = { account, enabled };
         reviewChange("set-account-enabled", body, body, switchLabel,
           [enabled ? "Let " : "Sign out ", ...personParts(row),
@@ -1953,7 +2333,11 @@ dialog input, dialog select { background: var(--ink); }
               enabled ? "Account switched on. They can sign in again." : "Account switched off.",
             refresh: "accounts-and-devices", where });
       }, enabled ? "" : "danger"));
-      danger.append(keyedButton("account:" + account + ":remove", "Remove account", () => reviewChange("delete-account", { account }, account, "Remove account",
+      rows.append(access.row);
+
+      const leave = setting("Remove them", element("p", "", "Deletes the account and their listening history from this server. It can’t be undone." +
+        (row.managed ? " You choose whether their Navidrome account goes too." : "")));
+      leave.actions.append(keyedButton(prefix + ":remove", "Remove account", () => reviewChange("delete-account", { account }, account, "Remove account",
         ["Remove ", ...personParts(row), " and their listening history from this server."],
         { note: row.managed ?
             "Leave the box clear to keep their Navidrome account. This server gives it a new password so their devices stop playing. You can’t undo removing the Nexus account." :
@@ -1963,9 +2347,8 @@ dialog input, dialog select { background: var(--ink); }
             (result.nexus_changed ? "Account removed. " + cutoffFeedback(result) + " " : "") + navidromeProblem(result) :
             row.managed ? "Account removed. Their Navidrome account stays: see Navidrome for its user name." : "Account removed.",
           refresh: "accounts-and-devices" }), "danger"));
-      manage.append(danger);
+      rows.append(leave.row);
     }
-    body.append(manage);
     card.append(summary, body, error);
     item.append(card);
     accountPage.list.append(item);
@@ -1976,19 +2359,12 @@ dialog input, dialog select { background: var(--ink); }
       writeText(byId("you-name"), outside(row.name));
     }
 
-    const requestRow = element("li", "switch-row");
-    const said = element("span", "", outside(row.name), row.requestsEnabled ? " can ask for music." : " can’t ask for music.");
-    const requestButtons = element("div", "actions");
-    const mayRequest = !row.requestsEnabled;
-    const requestLabel = mayRequest ? "Allow requests" : "Turn requests off";
+    const requestRow = element("li", "set toggle");
     const requestError = errorBox("requests:" + account);
-    requestButtons.append(keyedButton("requests:" + account, requestLabel, () => {
-      const body = { account, enabled: mayRequest };
-      reviewChange("set-requests-enabled", body, body, requestLabel,
-        [mayRequest ? "Let " : "Stop ", ...personParts(row), mayRequest ? " request music." : " from requesting music."],
-        { saved: mayRequest ? "Requests turned on." : "Requests turned off.", refresh: "accounts", where: keyed("requests:" + account) });
-    }));
-    requestRow.append(said, requestButtons, requestError);
+    const requestSwitch = element("div", "actions", switchButton("requests:" + account, "Let " + displayText(row.name) + " request music",
+      row.requestsEnabled, () => reviewRequests(row, "requests:" + account)));
+    requestRow.append(element("div", "said", element("p", "title", outside(row.name)),
+      element("p", "", row.requestsEnabled ? "May request music." : "Requests is hidden in their apps.")), requestSwitch, requestError);
     requests.append(requestRow);
   }
 
@@ -1997,7 +2373,7 @@ dialog input, dialog select { background: var(--ink); }
     if (!home) return;
     if (home.children.length === 1 && home.children[0].className === "note") home.replaceChildren();
     const entry = element("li", "");
-    entry.append(element("div", "device-name", outside(row.name)), element("div", "device-detail", ...row.label));
+    entry.append(element("div", "", element("div", "device-name", outside(row.name)), element("div", "device-detail", ...row.label)));
     home.append(entry);
     if (row.session === null || row.session === session.id) return;
     const buttons = element("div", "actions");
@@ -2025,6 +2401,17 @@ dialog input, dialog select { background: var(--ink); }
     placeDevice(row);
   }
 
+  /* The owner's own slip of 29 Nov, caught as it is typed: an email where a Navidrome user name goes. */
+  function looksLikeEmail(id, existing = true) {
+    const email = existing && byId(id).value.includes("@");
+    const hint = byId(id + "-hint");
+    writeText(hint, email ? "That looks like an email address. Navidrome usually wants a user name, as typed on its own sign-in page." : "");
+    hint.hidden = !email;
+  }
+
+  byId("music-user").addEventListener("input", () => looksLikeEmail("music-user", !loginAccount?.create));
+  byId("create-music-user").addEventListener("input", () => looksLikeEmail("create-music-user"));
+
   function closeLogin() {
     loginAccount = null;
     loginForm.reset();
@@ -2043,18 +2430,20 @@ dialog input, dialog select { background: var(--ink); }
     loginAccount = { account, person, create, where };
     byId("music-password-field").hidden = create;
     byId("music-password").disabled = create;
-    writeText(byId("music-login-title"), create ? "Make a Navidrome account" : "Use an existing Navidrome account");
+    writeText(byId("music-login-title"), create ? "Make a Navidrome account" : own ? "Use my Navidrome account" : "Use their Navidrome account");
     writeText(byId("music-login-review"), create ? "Make account" : "Check and save");
     writeText(byId("music-login-explain"), create
-      ? "This server makes the account in Navidrome with a password of its own. Choose the user name they’ll have there."
-      : (own ? "Type the user name and password you use to sign in to Navidrome itself"
-        : "Type the user name and password this person uses to sign in to Navidrome itself") +
-        ", not the Nexus email and password. This server checks them with Navidrome before saving.");
+      ? "This server makes the account in Navidrome and keeps its password, so nobody has to type one. Choose the user name " +
+        (own ? "you’ll have there." : "they’ll have there.")
+      : (own ? "Type the user name and password you use on Navidrome’s own sign-in page. They are not your Nexus email and password."
+        : "Type the user name and password this person uses on Navidrome’s own sign-in page. They are not their Nexus email and password.") +
+        " This server checks them with Navidrome before saving.");
     writeText(byId("music-user-label"), create ? "Navidrome user name to make" : "Navidrome user name");
     byId("music-user").value = name ?? (create ? suggestedUsername(person.email) : "");
+    looksLikeEmail("music-user", !create);
     writeText(byId("music-login-account"), "For ", ...personParts(person));
     writeText(byId("music-login-error"), problem);
-    loginDialog.showModal();
+    openDialog(loginDialog);
     (problem && !create ? byId("music-password") : byId("music-user")).focus();
   }
 
@@ -2066,7 +2455,32 @@ dialog input, dialog select { background: var(--ink); }
     else if (draft) writeText(byId("grant-commit"), draft.label);
   }
 
+  let grantHold = null;
+
+  function endGrantHold() {
+    grantHold?.stop();
+    grantHold = null;
+    writeText(byId("grant-wait"), "");
+  }
+
+  function holdGrant(problem) {
+    endGrantHold();
+    leaveToast();
+    writeText(byId("announce"), waitWords(problem.wait, problem.tries));
+    grantHold = countDown(problem.wait, left => {
+      writeText(byId("grant-wait"), waitWords(left, problem.tries));
+      byId("grant-commit").disabled = true;
+      writeText(byId("grant-commit"), "Try again in " + left + " s");
+    }, () => {
+      endGrantHold();
+      grantBusy("");
+      grantPassword.focus();
+    });
+  }
+
   function cancelChange() {
+    endGrantHold();
+    if (draft) leaveToast();
     draft = null;
     grantPassword.value = "";
     reveal("grant-password", false);
@@ -2098,7 +2512,7 @@ dialog input, dialog select { background: var(--ink); }
     const where = options.where?.();
     if (where) writeText(where, "");
     if (options.where?.key) clearKept(options.where.key);
-    grantDialog.showModal();
+    openDialog(grantDialog);
     grantPassword.focus();
   }
 
@@ -2144,23 +2558,28 @@ dialog input, dialog select { background: var(--ink); }
     /* Sign-in accepted this exact browser origin as NEXUS_PUBLIC_ORIGIN. */
     writeText(codeOrigin, outside(window.location.origin));
     writeText(codeValue, code.issued);
-    codeDialog.showModal();
+    openDialog(codeDialog);
     byId("code-done").focus();
   }
 
-  byId("code-copy").addEventListener("click", async () => {
-    const text = codeValue.textContent;
-    if (!text) return;
+  async function copyCode(text, copied) {
+    if (!codeValue.textContent) return;
     try {
       await navigator.clipboard.writeText(text);
       writeText(byId("code-copy-error"), "");
-      message("Code copied. Paste it to them privately.");
+      message(copied);
     } catch {
       const said = "This browser didn’t allow copying. Select the code and copy it yourself.";
       writeText(byId("code-copy-error"), said);
       message(said, false, true);
     }
-  });
+  }
+
+  byId("code-copy").addEventListener("click", () => copyCode(codeValue.textContent, "Code copied. Paste it to them privately."));
+  byId("code-copy-all").addEventListener("click", () => copyCode(
+    "Nexus Music: your sign-in\nNexus server: " + codeOrigin.textContent + "\nOne-time code: " + codeValue.textContent +
+    "\nIn the app, choose “I have a one-time code”, enter the server and the code, then choose a password of your own. " +
+    "The code works once and expires in 7 days.", "Message copied. Paste it to them privately."));
 
   function reloadAccounts(current) {
     resetPage(accountPage);
@@ -2226,10 +2645,11 @@ dialog input, dialog select { background: var(--ink); }
   const errorBoxes = new Map();
 
   function errorBox(key) {
-    const box = element("p", "error");
+    const kept = keptErrors.get(key);
+    const box = element("p", kept?.warn ? "error warn" : "error");
     box.role = "alert";
     errorBoxes.set(key, box);
-    writeText(box, keptErrors.get(key) ?? "");
+    writeText(box, kept?.text ?? "");
     return box;
   }
 
@@ -2249,16 +2669,20 @@ dialog input, dialog select { background: var(--ink); }
     if (box) writeText(box, "");
   }
 
-  function keepFailure(proposed, text) {
+  function keepFailure(proposed, text, warn = false) {
     const key = proposed.options.where?.key;
-    if (key) keptErrors.set(key, text);
-    inline(proposed.options.where?.(), text);
+    if (key) keptErrors.set(key, { text, warn });
+    const box = proposed.options.where?.();
+    if (box && key) box.className = warn ? "error warn" : "error";
+    inline(box, text);
   }
 
   function fail(proposed, text) {
-    message(text, true, true);
+    if (proposed.options.words) text = proposed.options.words(text);
     keepFailure(proposed, text);
+    /* The dialog first, then the toast, so the toast is on top of it. */
     if (proposed.options.fix) proposed.options.fix(text);
+    message(text, true, true);
   }
 
   byId("grant-form").addEventListener("submit", async event => {
@@ -2273,7 +2697,7 @@ dialog input, dialog select { background: var(--ink); }
     }
     const typed = grantPassword.value;
     grantPassword.value = "";
-    if (!current || !proposed || changing) return;
+    if (!current || !proposed || changing || grantHold) return;
     proposed = { ...proposed, sent: false };
 
     /* The admin's own password confirms this one change, then is dropped (A1 ruling 3). */
@@ -2310,7 +2734,7 @@ dialog input, dialog select { background: var(--ink); }
       cancelChange();
       if (proposed.options.done) proposed.options.done(saved);
       message(feedback, false, failed);
-      if (failed) keepFailure(proposed, feedback);
+      if (failed) keepFailure(proposed, feedback, failed === "warn");
       if (proposed.options.codeFor) {
         writeText(byId("code-result"), feedback);
         showCode(saved.code, proposed.options.codeFor);
@@ -2328,6 +2752,13 @@ dialog input, dialog select { background: var(--ink); }
         writeText(grantError, error.message);
         message(error.message, false, true);
         grantPassword.focus();
+        return;
+      }
+      if (error.reason === "busy" && !proposed.sent && error.wait) {
+        /* Too many wrong passwords, or a busy server: the change is kept, and the wait is counted here. */
+        changing = false;
+        grantBusy("");
+        holdGrant(error);
         return;
       }
       cancelChange();
@@ -2352,7 +2783,7 @@ dialog input, dialog select { background: var(--ink); }
       confirmed = null;
       if (session === current) {
         changing = false;
-        grantBusy("");
+        if (!grantHold) grantBusy("");
       }
     }
   });
@@ -2410,6 +2841,7 @@ dialog input, dialog select { background: var(--ink); }
     for (const id of ["create-music-make", "create-music-type", "create-music-later"]) byId(id).checked = false;
     usernameEdited = false;
     createChosen = false;
+    looksLikeEmail("create-music-user");
     writeText(byId("create-error"), "");
     createFields();
   }
@@ -2425,7 +2857,7 @@ dialog input, dialog select { background: var(--ink); }
     if (!session || changing || draft || codeDialog.open) return;
     createFields();
     writeText(byId("create-error"), problem);
-    addDialog.showModal();
+    openDialog(addDialog);
     byId("create-name").focus();
   }
 
@@ -2530,12 +2962,13 @@ dialog input, dialog select { background: var(--ink); }
             (job.problem !== null && typeof job.problem !== "string")) throw new Error();
       }
       navidrome = result;
-      writeText(status, ...(result.name === null ? ["Not added. You’ll type each person’s Navidrome name and password."] :
-        [result.available ? "Added for Navidrome user " : "Added at an earlier address, for Navidrome user ", outside(result.name),
-          result.available ? "." : ". Add it again to use it."]));
+      say(status, "");
+      writeText(status, ...(result.name === null ? ["Not added"] :
+        [result.available ? "Added, as Navidrome user " : "Added at an earlier address, as Navidrome user ", outside(result.name),
+          result.available ? "" : ". Add it again to use it."]));
     } catch {
       if (session !== current || generation !== navidromeRead) return;
-      writeText(status, "Couldn’t load the Navidrome admin sign-in.");
+      say(status, "Couldn’t load the Navidrome admin sign-in. Reload the page to try again.", true);
     }
     byId("navidrome-forget").hidden = !navidrome?.name;
     writeText(byId("navidrome-open"), navidrome?.name ? "Change the admin sign-in" : "Add the admin sign-in");
@@ -2580,39 +3013,55 @@ dialog input, dialog select { background: var(--ink); }
     for (const job of navidrome?.pending ?? []) {
       if (!job.waiting && !job.cutoff && !job.retained && !job.problem) continue;
       const who = accountNames.get(job.account);
-      const line = appendRow(list, ...(who ? [element("strong", "", outside(who)), ": "] : []), ...jobWords(job));
+      const line = appendRow(list, ...(who ? [element("p", "title", outside(who))] : []), element("p", "", ...jobWords(job)));
       if (job.waiting) {
         waiting++;
+        line.className = "waiting";
         const controls = element("div", "actions");
         navidromeActions(controls, job);
         line.append(controls);
       }
     }
     byId("navidrome-pending").hidden = !list.children.length;
-    byId("navidrome-pending").className = "panel" + (waiting ? " waiting" : "");
     writeText(byId("pending-navidrome-title"), waiting ? "Unfinished Navidrome changes" : "Recent Navidrome changes");
     writeText(byId("pending-navidrome-lede"), waiting
-      ? "Each belongs to a person’s account. Resume finishes it; Abandon lets you manage that account again."
+      ? "Something this server started in Navidrome hasn’t gone through. Resume tries it again now. Abandon stops trying and lets you manage that account again; you then finish the job in Navidrome yourself."
       : "What happened, and anything left for you to do in Navidrome itself.");
-    writeText(byId("nav-navidrome-count"), waiting ? waiting + " waiting" : "");
+    writeText(byId("nav-navidrome-count"), ...(waiting ? [String(waiting), element("span", "sr", waiting === 1 ? " change waiting" : " changes waiting")] : []));
+    renderAttention();
     refocus();
   }
 
-  function openPanelForm(formElement, focusId) {
+  /* A form that opens in place: under its row, or in the step of the guide that asked for it. */
+  const formOpeners = new Map();
+
+  /* While a form is open, the button that opened it (in the guide, its whole row of buttons) steps aside. */
+  const openerRow = opener => byId({ "step-address-go": "step-address-actions", "step-admin-go": "step-admin-actions" }[opener] ?? opener);
+
+  function openPanelForm(formElement, focusId, opener, home = null) {
+    const before = formOpeners.get(formElement);
+    if (before) openerRow(before).hidden = false;
+    if (home) byId(home).append(formElement);
+    formOpeners.set(formElement, opener);
+    openerRow(opener).hidden = true;
     formElement.hidden = false;
     byId(focusId).focus();
   }
 
-  function closePanelForm(formElement, errorId, opener = null) {
+  function closePanelForm(formElement, errorId, giveFocus = false) {
     formElement.reset();
     formElement.hidden = true;
     if (errorId) writeText(byId(errorId), "");
-    if (opener) byId(opener).focus();
+    const opener = formOpeners.get(formElement);
+    if (!opener) return;
+    openerRow(opener).hidden = false;
+    if (giveFocus) byId(opener).focus();
   }
 
-  byId("navidrome-open").addEventListener("click", () => openPanelForm(navidromeForm, "navidrome-user"));
+  byId("navidrome-open").addEventListener("click", () => openPanelForm(navidromeForm, "navidrome-user", "navidrome-open", "navidrome-home"));
+  byId("step-admin-go").addEventListener("click", () => openPanelForm(navidromeForm, "navidrome-user", "step-admin-go", "step-admin-home"));
   byId("navidrome-cancel").addEventListener("click", () => {
-    closePanelForm(navidromeForm, "navidrome-error", "navidrome-open");
+    closePanelForm(navidromeForm, "navidrome-error", true);
     reveal("navidrome-password", false);
   });
 
@@ -2635,7 +3084,7 @@ dialog input, dialog select { background: var(--ink); }
           navidromeForm.hidden = false;
           return error;
         },
-        done: result => { if (!result.navidrome) closePanelForm(navidromeForm, "navidrome-error", "navidrome-open"); } });
+        done: result => { if (!result.navidrome) closePanelForm(navidromeForm, "navidrome-error", true); } });
   });
 
   byId("navidrome-forget").addEventListener("click", () => reviewNavidrome(
@@ -2727,11 +3176,13 @@ dialog input, dialog select { background: var(--ink); }
     }
   }
 
-  byId("address-open").addEventListener("click", () => {
-    openPanelForm(addressForm, "new-address");
-    if (musicAddress?.public) byId("new-address").value = musicAddress.public;
-  });
-  byId("address-cancel").addEventListener("click", () => closePanelForm(addressForm, "address-error", "address-open"));
+  for (const [opener, home] of [["address-open", "address-home"], ["step-address-go", "step-address-home"]]) {
+    byId(opener).addEventListener("click", () => {
+      openPanelForm(addressForm, "new-address", opener, home);
+      if (musicAddress?.public) byId("new-address").value = musicAddress.public;
+    });
+  }
+  byId("address-cancel").addEventListener("click", () => closePanelForm(addressForm, "address-error", true));
 
   addressForm.addEventListener("submit", event => {
     event.preventDefault();
@@ -2751,8 +3202,9 @@ dialog input, dialog select { background: var(--ink); }
           return error;
         },
         done: () => {
-          closePanelForm(addressForm, "address-error", "address-open");
+          closePanelForm(addressForm, "address-error", true);
           musicAddress = { ...musicAddress, public: address };
+          byId("check-apps").hidden = false;
           writeText(publicAddress, outside(address));
           forgetCheck("apps");
           void checkMusic("apps");
@@ -2762,6 +3214,7 @@ dialog input, dialog select { background: var(--ink); }
   loginForm.addEventListener("submit", event => {
     event.preventDefault();
     const selected = loginAccount;
+    const own = selected?.account === session?.account;
     const name = field("music-user");
     const password = field("music-password");
     byId("music-password").value = "";
@@ -2783,17 +3236,20 @@ dialog input, dialog select { background: var(--ink); }
     reviewChange("set-music-login", { account: selected.account, name, password }, selected.account,
       "Check and save", ["Check the Navidrome user name and password for ", ...personParts(selected.person),
         " with Navidrome, and save them if they work."],
-      { saved: "Their Navidrome sign-in works and is saved.", refresh: "accounts", where: selected.where,
-        fix: text => openLogin(selected.account, selected.person, false, selected.where,
-          selected.account === session?.account ? text.replace("the person’s Navidrome details, not their Nexus email and password",
-            "your Navidrome details, not your Nexus email and password") : text, name) });
+      { saved: own ? "Your Navidrome sign-in works and is saved." : "Their Navidrome sign-in works and is saved.",
+        refresh: "accounts", where: selected.where,
+        words: text => own ? text.replace("the person’s Navidrome details, not their Nexus email and password",
+          "your Navidrome details, not your Nexus email and password") : text,
+        fix: text => openLogin(selected.account, selected.person, false, selected.where, text, name) });
   });
 
   function showLidarrKeyStatus(configured) {
     const unchecked = configured && lidarrAddress !== null && lidarrAddress === uncheckedLidarrAddress;
+    lidarrKeySet = Boolean(lidarrAddress) && configured;
     writeText(byId("lidarr-key-status"), !lidarrAddress ? "" :
-      unchecked ? "Lidarr key is saved but hasn’t been checked." :
-      configured ? "Lidarr key is saved." : "Lidarr key is not set.");
+      unchecked ? "Saved, but not checked: Lidarr couldn’t be reached when it was typed." :
+      configured ? "Saved. This server can ask Lidarr for music." : "Not added yet. Requests can’t work in the apps until it is.");
+    renderAttention();
     writeText(byId("lidarr-setup-label"), unchecked ? "Type the Lidarr key again to check it" :
       configured ? "Change the Lidarr API key" : "Add the Lidarr API key");
   }
@@ -2816,7 +3272,7 @@ dialog input, dialog select { background: var(--ink); }
       showLidarrKeyStatus(result.configured);
       if (!lidarrAddress) {
         closePanelForm(lidarrForm, "lidarr-error");
-        writeText(requestsAvailability, "Music requests aren't set up on this server. The server's owner sets Lidarr's address on the container.");
+        writeText(requestsAvailability, "Requests aren’t set up on this server yet, because it hasn’t been told where Lidarr is. Lidarr’s address is set where the Nexus server is installed (NEXUS_LIDARR on its container). After that, the key is added here.");
       }
     } catch {
       if (session !== current) return;
@@ -2826,7 +3282,7 @@ dialog input, dialog select { background: var(--ink); }
       requestsAvailability.hidden = false;
       writeText(byId("lidarr-address"), "");
       showLidarrKeyStatus(false);
-      writeText(requestsAvailability, "Couldn’t load the Lidarr settings. Sign out and back in to try again.");
+      say(requestsAvailability, "Couldn’t load the Lidarr settings. Reload the page to try again.", true);
     }
   }
 
@@ -2900,9 +3356,9 @@ dialog input, dialog select { background: var(--ink); }
       "Lidarr couldn’t be reached, so the key was saved without a check. Check Lidarr is running, then type the key again to check it.";
   }
 
-  byId("lidarr-setup-label").addEventListener("click", () => openPanelForm(lidarrForm, "lidarr-key"));
+  byId("lidarr-setup-label").addEventListener("click", () => openPanelForm(lidarrForm, "lidarr-key", "lidarr-setup-label"));
   byId("lidarr-cancel").addEventListener("click", () => {
-    closePanelForm(lidarrForm, "lidarr-error", "lidarr-setup-label");
+    closePanelForm(lidarrForm, "lidarr-error", true);
     reveal("lidarr-key", false);
   });
 
@@ -2925,7 +3381,7 @@ dialog input, dialog select { background: var(--ink); }
           lidarrForm.hidden = false;
           return error;
         },
-        done: () => closePanelForm(lidarrForm, "lidarr-error", "lidarr-setup-label") });
+        done: () => closePanelForm(lidarrForm, "lidarr-error", true) });
   });
 
   diagnosticsToggle.addEventListener("click", () => {
@@ -2933,78 +3389,159 @@ dialog input, dialog select { background: var(--ink); }
     const enabled = !diagnosticsEnabled;
     const body = { enabled };
     reviewChange("set-diagnostics-default", body, body,
-      enabled ? "Turn the default on" : "Turn the default off",
+      enabled ? "Send diagnostics by default" : "Stop sending by default",
       enabled ? "New devices will send diagnostics unless someone switches them off." : "New devices will start with diagnostics switched off.",
       { saved: "Diagnostics default saved.", refresh: "diagnostics", where: () => byId("diagnostics-error") });
   });
 
-  /* Get started: four steps that tick themselves off. */
-  function guideHidden() {
+  /* Get started: four steps in their order, each done where it stands, each ticking itself off. */
+  function kept(key) {
     try {
-      return storage("localStorage")?.getItem(guideKey) === "hidden";
+      return storage("localStorage")?.getItem(key) ?? null;
     } catch {
-      return false;
+      return null;
     }
   }
 
+  function keep(key, value) {
+    try {
+      if (value === null) storage("localStorage")?.removeItem(key);
+      else storage("localStorage")?.setItem(key, value);
+    } catch {}
+  }
+
+  const guideHidden = () => kept(guideKey) === "hidden";
+  const guideSkipKey = guideKey + "-skipped";
+
   function guideSteps() {
     const own = session ? accountRows.get(session.account) : null;
-    const others = [...accountRows.keys()].some(account => account !== session?.account);
+    const others = [...accountRows.keys()].filter(account => account !== session?.account).length;
     return [
-      { done: Boolean(musicAddress?.public), title: "Set the address the apps use",
-        text: "The address of Navidrome that works wherever people listen, often from outside your home. The page checks it when you save it.",
-        go: "navidrome", label: musicAddress?.public ? "Check it under Navidrome" : "Set it under Navidrome" },
-      { done: Boolean(navidrome?.name), optional: true, title: "Add the Navidrome admin sign-in (optional)",
-        text: "Lets this server make, renew and cut off each person’s Navidrome account for you. Without it, you type each person’s existing Navidrome name and password.",
-        go: "navidrome", label: navidrome?.name ? "See it under Navidrome" : "Add it under Navidrome" },
-      { done: own ? own.music === "set" || own.music === "managed" : false, title: "Set your own Navidrome sign-in",
-        text: "You need one to play music in the apps too. Use your Navidrome name and password, or let this server make you an account.",
-        go: "you", label: "Set it under Your account" },
-      { done: others, title: "Add the people who will listen",
-        text: "Each gets a one-time code to pass on privately. They choose their own password in the app.",
-        go: "accounts", label: "Add people under Accounts" },
+      { id: "address", done: Boolean(musicAddress?.public) },
+      { id: "admin", done: Boolean(navidrome?.name), optional: true, skipped: kept(guideSkipKey) === "admin" },
+      { id: "own", done: own ? canPlay(own) : false },
+      { id: "people", done: others > 0, others },
     ];
   }
 
   function renderGuide() {
     if (!session) return;
     const steps = guideSteps();
-    const list = byId("guide-steps");
-    list.replaceChildren(...steps.map(step => {
-      const item = element("li", step.done ? "done" : "");
-      item.append(element("p", "step-title", step.title, step.done ? element("span", "sr", " (done)") : ""),
-        element("p", "note", step.text));
-      const actions = element("div", "actions");
-      actions.append(makeButton(step.label, () => go(step.go), "quiet"));
-      item.append(actions);
-      return item;
-    }));
     const needed = steps.filter(step => !step.optional);
     const left = needed.filter(step => !step.done).length;
     const complete = left === 0;
+    const current = steps.find(step => !step.done && !step.skipped);
+    for (const step of steps) {
+      byId("step-" + step.id).className = step.done ? "done" : step === current ? "current" : "later";
+      /* The tick and the ring are for the eye; the same is said in words. */
+      writeText(byId("step-" + step.id + "-sr"), step.done ? " (done)" : step === current ? " (the step to do next)" : step.skipped ? " (skipped)" : "");
+      byId("step-" + step.id + "-text").hidden = step.done;
+    }
+    const lead = (id, on) => { byId(id).className = on ? "primary" : ""; };
+    const [address, admin, own, people] = steps;
+
+    const checked = reach.apps;
+    byId("step-address-done").replaceChildren(...(address.done ? [element("p", "", outside(musicAddress.public)),
+      ...(checked ? [element("span", "state " + checked.kind, checked.text)] : [])] : []));
+    writeText(byId("step-address-go"), address.done ? "Change the address" : "Set the address");
+    lead("step-address-go", current === address);
+
+    writeText(byId("step-admin-done"), ...(admin.done ? ["Added, as Navidrome user ", outside(navidrome.name), "."] :
+      admin.skipped ? ["Skipped. You’ll type each person’s Navidrome user name and password."] : []));
+    byId("step-admin-text").hidden = admin.done || admin.skipped;
+    writeText(byId("step-admin-go"), admin.done ? "Change the admin sign-in" : admin.skipped ? "Add it after all" : "Add the admin sign-in");
+    byId("step-admin-skip").hidden = admin.done || admin.skipped;
+    lead("step-admin-go", current === admin);
+
+    byId("step-own-done").replaceChildren(...(own.done ? [element("span", "state good", "Ready to listen")] : []));
+    byId("step-own-existing").hidden = own.done;
+    byId("step-own-make").hidden = own.done || !navidrome?.available;
+    lead("step-own-existing", current === own);
+
+    writeText(byId("step-people-done"), !people.done ? "" : people.others === 1 ? "1 person added." : people.others + " people added.");
+    writeText(byId("step-people-add"), people.done ? "Add another person" : "Add an account");
+    lead("step-people-add", current === people);
+    byId("guide-finish").hidden = !complete;
+    lead("guide-finish", complete);
+
     byId("nav-guide").hidden = complete || guideHidden();
-    writeText(byId("nav-guide-count"), complete ? "" : left + " to do");
+    writeText(byId("nav-guide-count"), ...(complete ? [] : [String(left), element("span", "sr", left === 1 ? " step to do" : " steps to do")]));
+    byId("guide-link").hidden = !byId("nav-guide").hidden;
     writeText(byId("guide-title"), complete ? "Your server is ready" : "Get started");
     writeText(byId("guide-lede"), complete
-      ? "Everything needed is done. Come back here any time from Setup guide."
-      : "Four things get this server ready, in this order. Each one ticks itself off when it’s done.");
+      ? "Everything needed is done. Give people their one-time codes and they can listen."
+      : "Four steps and your family can listen. Each is done right here, and ticks itself off.");
   }
 
-  byId("guide-hide").addEventListener("click", () => {
-    try {
-      storage("localStorage")?.setItem(guideKey, "hidden");
-    } catch {}
+  byId("step-admin-skip").addEventListener("click", () => {
+    keep(guideSkipKey, "admin");
     renderGuide();
-    go("accounts");
+    byId("step-admin-go").focus();
   });
+
+  for (const [button, create] of [["step-own-existing", false], ["step-own-make", true]]) {
+    byId(button).addEventListener("click", () => {
+      const own = session && accountRows.get(session.account);
+      if (own) openLogin(own.after, own, create, keyed("guide-own"));
+    });
+  }
+
+  byId("step-people-add").addEventListener("click", () => openAdd());
+
+  for (const each of ["guide-hide", "guide-finish"]) {
+    byId(each).addEventListener("click", () => {
+      keep(guideKey, "hidden");
+      renderGuide();
+      go("accounts");
+    });
+  }
 
   for (const each of ["guide-link", "you-guide"]) {
     byId(each).addEventListener("click", () => {
-      try {
-        storage("localStorage")?.removeItem(guideKey);
-      } catch {}
+      keep(guideKey, null);
       renderGuide();
     });
+  }
+
+  /* What needs you: the few things that stop people listening, said once at the top of Accounts
+     with the way to each. People who can't play yet are counted in the rail and said on their rows. */
+  let drawnAttention = null;
+
+  function renderAttention() {
+    if (!session) return;
+    const items = [];
+    if (reach.server?.reach === "unreachable" || reach.server?.reach === "not_music_server" ||
+        (navidrome?.pending ?? []).some(job => job.waiting && job.problem === "unreachable")) {
+      items.push({ key: "server", bad: true, title: "This server can’t reach Navidrome",
+        text: "Nobody can play music until it can. Check that Navidrome is running.", label: "Open Navidrome", area: "navidrome" });
+    }
+    if (musicAddress && musicAddress.public === null) {
+      items.push({ key: "address", title: "The apps don’t know where your music is",
+        text: "Set the address the apps use for Navidrome.", label: "Set the address", area: "navidrome" });
+    }
+    const waiting = (navidrome?.pending ?? []).filter(job => job.waiting).length;
+    if (waiting) {
+      items.push({ key: "waiting", title: waiting === 1 ? "A Navidrome change hasn’t finished" : waiting + " Navidrome changes haven’t finished",
+        text: "Until it does, the person it belongs to may still be able to play.", label: "See what’s waiting", area: "navidrome" });
+    }
+    if (lidarrAddress && !lidarrKeySet) {
+      items.push({ key: "lidarr", title: "Requests can’t reach Lidarr yet",
+        text: "Add the Lidarr API key so people can ask for music.", label: "Add the key", area: "requests" });
+    }
+    const cannot = [...accountRows.values()].filter(row => row.enabled && !canPlay(row)).length;
+    writeText(byId("nav-accounts-count"), cannot ? String(cannot) : "", ...(cannot ? [element("span", "sr",
+      cannot === 1 ? " person can’t play music yet" : " people can’t play music yet")] : []));
+    const drawing = json(items.map(item => [item.key, item.title]));
+    if (drawing === drawnAttention) return;
+    drawnAttention = drawing;
+    const list = byId("attention");
+    list.replaceChildren(...items.map(item => {
+      const line = element("li", item.bad ? "bad" : "", element("div", "", element("p", "title", item.title), element("p", "", item.text)),
+        element("div", "actions", keyedButton("attention:" + item.key, item.label, () => go(item.area))));
+      return line;
+    }));
+    list.hidden = !items.length;
+    refocus();
   }
 
   function resetPage(pager) {
@@ -3013,12 +3550,15 @@ dialog input, dialog select { background: var(--ink); }
       requestsMore.disabled = false;
       accountRows.clear();
       deviceHomes.clear();
+      standingDetails.clear();
     }
     if (pager === devicePage) {
       deviceNames.clear();
       deviceRowsByAccount.clear();
+      devicesLoaded = false;
+      for (const account of standingDetails.keys()) showStanding(account);
       for (const home of deviceHomes.values()) {
-        home.replaceChildren(element("li", "note", "No devices signed in yet."));
+        home.replaceChildren(element("li", "note", "Not signed in on any device."));
       }
     }
     pager.generation++;
@@ -3037,6 +3577,8 @@ dialog input, dialog select { background: var(--ink); }
     if (!keepStored) dropKeptSession();
     changing = false;
     area = null;
+    landing = false;
+    byId("landing").hidden = true;
     cancelChange();
     closeLogin();
     closeAdd(true);
@@ -3045,10 +3587,17 @@ dialog input, dialog select { background: var(--ink); }
     resetListening();
     message("");
     hideSecrets();
-    for (const formElement of [addressForm, lidarrForm, navidromeForm]) formElement.reset();
-    for (const formElement of [addressForm, lidarrForm, navidromeForm]) formElement.hidden = true;
+    for (const formElement of [addressForm, lidarrForm, navidromeForm]) closePanelForm(formElement, null);
+    formOpeners.clear();
     for (const each of ["address-error", "lidarr-error", "navidrome-error", "diagnostics-error", "navidrome-forget-error",
-      "add-error", "code-copy-error"]) writeText(byId(each), "");
+      "add-error", "code-copy-error", "step-own-error", "step-address-done", "step-admin-done", "step-own-done",
+      "step-people-done", "nav-accounts-count"]) writeText(byId(each), "");
+    byId("attention").replaceChildren();
+    byId("attention").hidden = true;
+    drawnAttention = null;
+    standingDetails.clear();
+    devicesLoaded = false;
+    lidarrKeySet = false;
     keptErrors.clear();
     errorBoxes.clear();
     controls.clear();
@@ -3070,6 +3619,7 @@ dialog input, dialog select { background: var(--ink); }
       checkRuns[target]++;
       checkBusy[target] = false;
       checkAgain[target] = null;
+      reach[target] = null;
       byId("check-" + target + "-result").replaceChildren();
       byId("check-" + target).disabled = false;
     }
@@ -3085,7 +3635,6 @@ dialog input, dialog select { background: var(--ink); }
     byId("you-music").replaceChildren();
     byId("navidrome-jobs").replaceChildren();
     byId("navidrome-pending").hidden = true;
-    byId("guide-steps").replaceChildren();
     for (const each of [requestsStatus, internalAddress, publicAddress, musicStatus, diagnostics, changeStatus,
       byId("you-name"), byId("you-email"), byId("navidrome-status"), byId("nav-navidrome-count"), byId("navidrome-jobs-error")]) {
       writeText(each, "");
@@ -3198,7 +3747,9 @@ dialog input, dialog select { background: var(--ink); }
       }
       const text = reason === "wrong_login" || reason === "password_not_allowed" ?
         "Set-up didn’t go through: see the message above. Type the code and passwords again." :
-        response.status === 429 ? "The Nexus server is busy. Wait a moment and try again." :
+        response.status === 429 ? (waitSeconds(reply?.refused?.busy)
+          ? waitWords(waitSeconds(reply.refused.busy), reply.refused.busy.too_many_tries === true)
+          : "The Nexus server is busy. Wait a moment and try again.") :
         "Set-up didn’t go through. If this server is already set up, go back and sign in.";
       writeText(byId("setup-error"), text);
       message(text, false, true);
@@ -3227,7 +3778,7 @@ dialog input, dialog select { background: var(--ink); }
     if (!current || reportsMore.disabled) return;
     const generation = reportGeneration;
     reportsMore.disabled = true;
-    writeText(byId("reports-status"), "Loading…");
+    say(byId("reports-status"), "Loading…");
     try {
       const answer = await readAdmin(current, "/nexus/api/admin/diagnostics", { after: reportCursor }, 1024 * 1024);
       if (session !== current || generation !== reportGeneration) return;
@@ -3250,8 +3801,8 @@ dialog input, dialog select { background: var(--ink); }
             (result.next !== null && result.next !== reportId)) throw new Error();
         const time = new Date(Number(report.received_ms));
         const who = accountNames.get(owner);
-        writeText(byId("reports-status"), outside(deviceNames.get(device) ?? "Device " + device),
-          ...(who ? [" · ", outside(who)] : []), " · ", outside(time.toLocaleString()));
+        writeText(byId("reports-status"), element("strong", "", outside(deviceNames.get(device) ?? "A device no longer signed in")),
+          ...(who ? [", ", outside(who)] : []), ". Sent ", outside(requestDate.format(time)), ".");
         writeText(byId("report-text"), outside(report.text));
       }
       reportCursor = result.next;
@@ -3259,7 +3810,7 @@ dialog input, dialog select { background: var(--ink); }
       writeText(reportsMore, "Older report");
     } catch {
       if (session !== current || generation !== reportGeneration) return;
-      writeText(byId("reports-status"), "Couldn’t load the report. Select Try again.");
+      say(byId("reports-status"), "Couldn’t load the report. Select Try again.", true);
       writeText(reportsMore, "Try again");
       reportsMore.hidden = false;
     } finally {
@@ -3269,7 +3820,7 @@ dialog input, dialog select { background: var(--ink); }
 
   byId("reports-open").addEventListener("click", () => {
     if (!session || reportsDialog.open) return;
-    reportsDialog.showModal();
+    openDialog(reportsDialog);
     void loadReport();
   });
   reportsMore.addEventListener("click", loadReport);
@@ -3301,10 +3852,14 @@ dialog input, dialog select { background: var(--ink); }
       return;
     }
     byId("resume-view").hidden = true;
-    void loadNavidrome(current, true).then(() => { if (session === current) void loadAccounts(); });
+    const first = [loadNavidrome(current, true).then(() => session === current ? loadAccounts() : null), loadMusic(current)];
     void loadDevices();
-    void loadMusic(current);
     void loadDiagnostics(current);
+    errorBoxes.set("guide-own", byId("step-own-error"));
+    if (!serverChecked) {
+      serverChecked = true;
+      void checkMusic("server", true);
+    }
     requestsAvailability.hidden = false;
     writeText(requestsAvailability, "Checking request settings…");
     void loadLidarr(current);
@@ -3315,7 +3870,14 @@ dialog input, dialog select { background: var(--ink); }
     writeText(byId("you-email"), outside(person));
     signinStatus("");
     renderGuide();
-    showArea(hashArea() ?? (guideHidden() ? "accounts" : "guide"));
+    if (hashArea()) return showArea(hashArea());
+    landing = true;
+    byId("landing").hidden = false;
+    void Promise.allSettled(first).then(() => {
+      if (session !== current || !landing) return;
+      const unfinished = guideSteps().some(step => !step.optional && !step.done);
+      showArea(unfinished && !guideHidden() ? "guide" : "accounts");
+    });
   }
 
   function resumeKeptSession() {
@@ -3356,7 +3918,7 @@ dialog input, dialog select { background: var(--ink); }
 
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    if (pending || session) return;
+    if (pending || session || signinHold) return;
     if (!email.value.trim() || !password.value) {
       signinStatus("Type your email and password.", true);
       (email.value.trim() ? password : email).focus();
@@ -3365,6 +3927,7 @@ dialog input, dialog select { background: var(--ink); }
     submit.disabled = true;
     const request = new AbortController();
     pending = request;
+    let held = false;
     signinStatus("Signing in…");
     writeText(submit, "Signing in…");
     try {
@@ -3384,11 +3947,18 @@ dialog input, dialog select { background: var(--ink); }
         signinStatus(reason === "wrong_login" ? "That email or password is not right. Check both and try again." :
           reason === "account_off" ? "This account is switched off. Ask another administrator to switch it on." :
           "Only administrators can sign in here. Use an administrator account.", true);
+        if (reason === "wrong_login") password.focus();
+        return;
+      }
+      if (response.status === 429) {
+        const reply = response.body ? await readReply(response, 4096).catch(() => null) : null;
+        if (request.signal.aborted) return;
+        held = true;
+        holdSignin(reply?.refused?.busy);
         return;
       }
       if (response.status !== 200) {
-        signinStatus(response.status === 429 ? "The Nexus server is busy. Wait a moment and try again." :
-          "Couldn’t sign in. Check your connection and try again.", true);
+        signinStatus("Couldn’t sign in. Check your connection and try again.", true);
         return;
       }
       const reply = await readReply(response, 8192);
@@ -3415,10 +3985,15 @@ dialog input, dialog select { background: var(--ink); }
     } catch {
       if (!request.signal.aborted) signinStatus("Couldn’t sign in. Check your connection and try again.", true);
     } finally {
+      const typedEmail = email.value;
       form.reset();
       pending = null;
-      submit.disabled = false;
-      writeText(submit, "Sign in");
+      /* Refused or held: the email stays, so only the password is typed again. */
+      if (!session) email.value = typedEmail;
+      if (!(held && signinHold)) {
+        submit.disabled = false;
+        writeText(submit, "Sign in");
+      }
     }
   });
 
@@ -3469,6 +4044,7 @@ dialog input, dialog select { background: var(--ink); }
   /* Leaving the page clears it; the sign-in stays with this tab for a refresh, until idle or signed out. */
   window.addEventListener("pagehide", () => {
     pending?.abort();
+    if (signinHold) endSigninHold();
     form.reset();
     setupForm.reset();
     showSetup(false);
@@ -3479,6 +4055,8 @@ dialog input, dialog select { background: var(--ink); }
   hideSecrets();
   createFields();
   passwordChecks();
+  looksLikeEmail("create-music-user");
+  looksLikeEmail("music-user", false);
   submit.disabled = false;
   resumeKeptSession();
 })();
