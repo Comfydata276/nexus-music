@@ -165,7 +165,7 @@ fn note_forget(session: u64) -> Forget {
 }
 
 fn kept_signed_in(count: u64) -> Kept {
-    Kept { device_secret: Some(our_key()), saved: Some(saved(count)), notes: Vec::new(), offline: false, unreadable: Vec::new(), diagnostics: None, diag_schedule: None }
+    Kept { device_secret: Some(our_key()), saved: Some(saved(count)), ..Kept::default() }
 }
 
 /// A device under test: the machine, the clock, and every thing it was told to do.
@@ -3202,4 +3202,45 @@ fn marked_backoff_and_legacy_busy_have_distinct_messages_and_the_same_countdown(
     }
     assert_eq!(words::sign_in_button(false, 12), "Try again in 12 s");
     assert_eq!(words::sign_in_button(false, 0), "Sign in");
+}
+
+#[test]
+fn a_recording_notice_waits_for_ok_and_is_seen_once_per_account_on_the_device() {
+    fn sign_in(rig: &mut Rig) {
+        let hello_ask = ask_to(&rig.sign_in_press(), proto::HELLO).id;
+        let sign_in = ask_to(&rig.reply(hello_ask, hello()), account::SIGN_IN).id;
+        rig.reply(sign_in, signed_in_body(1));
+    }
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.start(Kept::default());
+    sign_in(&mut rig);
+    assert!(rig.shown().notice.is_some());
+    rig.happen(Happened::Tick);
+    assert!(rig.shown().notice.is_some());
+    let acknowledged = rig.press(Press::NoticeSeen);
+    assert!(rig.shown().notice.is_none());
+    let seen = kept_saved(&acknowledged)[0].recording_notice_acknowledged().unwrap();
+    rig.press(Press::SignOut);
+    sign_in(&mut rig);
+    assert!(rig.shown().notice.is_none());
+
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.start(Kept { notice_seen: vec![seen], ..Kept::default() });
+    sign_in(&mut rig);
+    assert!(rig.shown().notice.is_none());
+
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let other = JournalAccount { backend_id: stranger(), account: seen.account };
+    rig.start(Kept { notice_seen: vec![other], ..Kept::default() });
+    sign_in(&mut rig);
+    assert!(rig.shown().notice.is_some());
+}
+
+#[test]
+fn pressing_sign_out_while_already_signed_out_does_not_change_offline_mode() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.start(Kept { offline: true, ..Kept::default() });
+    rig.press(Press::SignOut);
+    assert!(asks(&rig.sign_in_press()).is_empty());
+    assert_eq!(rig.shown().sign_in.state, SignInState::Offline);
 }

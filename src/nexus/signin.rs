@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use nexus_core::nexus::client::words;
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Name, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
-    self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalDo, Keep, Kept, LineEffect,
+    self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalAccount, JournalDo, Keep, Kept, LineEffect,
     LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
 };
 use nexus_core::nexus::proto::{self, Version};
@@ -536,7 +536,15 @@ fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
             Err(Trouble::Unreachable) => return Err(Trouble::Unreachable),
         }
     }
-    let mut kept = Kept { device_secret, saved, notes, offline: OFFLINE.load(Ordering::SeqCst), unreadable, ..Kept::default() };
+    let mut notice_seen = read_notices(paths);
+    if let Some(account) = saved.as_ref().and_then(Saved::recording_notice_acknowledged)
+        && !notice_seen.contains(&account)
+    {
+        // The previous build kept this acknowledgement in the active session only.
+        notice_seen.push(account);
+        let _ = keep_notices(paths, &notice_seen);
+    }
+    let mut kept = Kept { device_secret, saved, notice_seen, notes, offline: OFFLINE.load(Ordering::SeqCst), unreadable, ..Kept::default() };
     crate::diagnostics::load_kept(paths, &mut kept);
     Ok((kept, view))
 }
@@ -1199,6 +1207,19 @@ fn do_journal(epoch: u64, journal: JournalDo) -> Done {
 
 // ---- keeping ---------------------------------------------------------------------------------------
 
+fn notice_path(paths: &config::Paths) -> std::path::PathBuf {
+    paths.settings.with_file_name("nexus-notices-seen.json")
+}
+
+fn read_notices(paths: &config::Paths) -> Vec<JournalAccount> {
+    std::fs::read(notice_path(paths)).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+fn keep_notices(paths: &config::Paths, seen: &[JournalAccount]) -> bool {
+    serde_json::to_vec(seen).ok().is_some_and(|bytes| config::write_surely(&notice_path(paths), &bytes).is_ok())
+}
+
 /// What signing in left, put in place whole, in one step, with the folder it is for and where
 /// its music login was handed. Then the journal and Diagnostics are told who is signed in.
 fn keep_saved(paths: &config::Paths, epoch: u64, saved: Saved, cause: &Cause) -> bool {
@@ -1220,6 +1241,15 @@ fn keep_saved(paths: &config::Paths, epoch: u64, saved: Saved, cause: &Cause) ->
     };
     let record = SignedIn { saved: Some(value), folder, handed_at };
     let Ok(text) = serde_json::to_string(&record).map(Zeroizing::new) else { return false };
+    if let Some(account) = saved.recording_notice_acknowledged() {
+        let mut seen = read_notices(paths);
+        if !seen.contains(&account) {
+            seen.push(account);
+            if !keep_notices(paths, &seen) {
+                return false;
+            }
+        }
+    }
     if !vault::write(paths, SIGNED_IN, &text) {
         // The sign-in did not complete: the folder's decision is not made (W7c item 7).
         return false;
@@ -1545,7 +1575,8 @@ fn show(shown: Shown) {
     let form = &shown.sign_in;
     app.set_login_busy(form.state == SignInState::Working);
     let (error, note) = login_lines(form);
-    app.set_login_error(error.into());
+    let expired = form.wait_s.is_some() && app.get_login_wait() == 0 && WAIT.with(|slot| slot.borrow().is_some());
+    app.set_login_error(if expired { "" } else { error }.into());
     app.set_login_note(note.into());
     if !form.address.is_empty() {
         app.set_nexus_address(form.address.as_str().into());
@@ -1567,7 +1598,11 @@ fn show(shown: Shown) {
                 app.set_login_wait(left.max(0));
                 if left <= 0 {
                     app.set_login_error("".into());
-                    WAIT.with(|slot| slot.borrow_mut().take());
+                    WAIT.with(|slot| {
+                        if let Some(timer) = slot.borrow().as_ref() {
+                            timer.stop();
+                        }
+                    });
                 }
             });
             WAIT.with(|slot| *slot.borrow_mut() = Some(timer));

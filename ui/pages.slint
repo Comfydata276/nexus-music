@@ -3051,7 +3051,7 @@ export component LoginPage inherits Rectangle {
     background: Theme.base;
     property <bool> code: false;
     // Small windows: less space around the form, and a smaller heading.
-    property <bool> short: self.height < 640px;
+    property <bool> short: self.height < (root.code ? 770px : 640px);
     // What is typed, held here so that the button (and the retry) can read it whichever
     // fields are showing.
     property <string> address-in: App.nexus-address;
@@ -3115,8 +3115,8 @@ export component LoginPage inherits Rectangle {
                 alignment: center;
 
                 VerticalLayout {
-                    width: min(380px, form-scroll.visible-width - 32px);
-                    spacing: root.short ? 7px : 12px;
+                    width: min(root.short && root.code ? 420px : 380px, form-scroll.visible-width - 32px);
+                    spacing: root.short ? (root.code ? 5px : 7px) : 12px;
 
                     if !root.short: HorizontalLayout {
                         alignment: start;

@@ -320,6 +320,11 @@ impl Client {
                     && let Some(saved) = live.saved.as_mut()
                     && saved.notice.take().is_some()
                 {
+                    if let Some(account) = saved.recording_notice_acknowledged()
+                        && !live.notice_seen.contains(&account)
+                    {
+                        live.notice_seen.push(account);
+                    }
                     out.push(Do::Keep(Keep::Saved(saved.copy())));
                 }
             }
@@ -1026,7 +1031,8 @@ impl Client {
             restore: signed.restore,
             life: seen.life,
             change: seen.change,
-            notice: Some(signed.notice.as_str().to_owned()),
+            notice: (!live.notice_seen.contains(&JournalAccount { backend_id, account: signed.person.id }))
+                .then(|| signed.notice.as_str().to_owned()),
             session: Some(signed.session),
             sign_out: Some(signed.sign_out),
             music,

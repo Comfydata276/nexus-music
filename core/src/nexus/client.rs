@@ -258,6 +258,8 @@ pub struct Kept {
     pub device_secret: Option<DeviceKey>,
     /// Where secrets are kept, as one thing: what signing in left (11).
     pub saved: Option<Saved>,
+    /// Recording notices acknowledged on this device, kept after signing out.
+    pub notice_seen: Vec<JournalAccount>,
     /// Where secrets are kept: sign-outs the backend has not yet taken, at most
     /// [`NOTES_MAX`] (more are trimmed, oldest first), each kept and forgotten by its
     /// backend and the session it ends.
@@ -314,6 +316,20 @@ impl Serialize for JournalAccount {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for JournalAccount {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct KeptAccount {
+            backend_id: String,
+            account: u64,
+        }
+        let kept = <KeptAccount as serde::Deserialize>::deserialize(deserializer)?;
+        let backend_id = BackendId::from_hex(&kept.backend_id).ok_or_else(|| serde::de::Error::custom("invalid backend ID"))?;
+        let account = AccountId::new(kept.account).ok_or_else(|| serde::de::Error::custom("invalid account ID"))?;
+        Ok(Self { backend_id, account })
+    }
+}
+
 /// What signing in leaves on a device: **one thing, put in place in one step** (11). A
 /// write that is cut short must leave the one before whole. What a device keeps for the
 /// person (its folder) is kept under `backend_id` and `account`, never under the music
@@ -343,6 +359,13 @@ pub struct Saved {
     pub sign_out: Option<SignOutNote>,
     /// The music login, with its number (9.4).
     pub music: Option<MusicLogin>,
+}
+
+impl Saved {
+    pub fn recording_notice_acknowledged(&self) -> Option<JournalAccount> {
+        let _ = self.session.as_ref().filter(|_| self.notice.is_none())?;
+        Some(JournalAccount { backend_id: BackendId::from_hex(&self.backend_id)?, account: self.account })
+    }
 }
 
 /// A sign-out the backend has not yet taken (11): it can end that one session and do
@@ -972,6 +995,7 @@ struct Live {
     offline: bool,
     device_secret: Option<DeviceKey>,
     saved: Option<Saved>,
+    notice_seen: Vec<JournalAccount>,
     notes: Vec<Note>,
     flight: Vec<Flight>,
     form: Form,
@@ -1338,7 +1362,7 @@ impl Client {
         self.stop();
         self.generation = self.generation.wrapping_add(1);
         let mut out = Vec::new();
-        let Kept { device_secret, mut saved, mut notes, offline, unreadable, diagnostics, diag_schedule } = kept;
+        let Kept { device_secret, mut saved, mut notes, mut notice_seen, offline, unreadable, diagnostics, diag_schedule } = kept;
         // Every address in its one spelling from here on (as ruled).
         if let Some(found) = saved.as_mut() {
             found.nexus = canonical(&found.nexus);
@@ -1370,6 +1394,18 @@ impl Client {
                 found.sign_out = None;
                 found.notice = None;
                 out.push(Do::Keep(Keep::Saved(found.copy())));
+            }
+        }
+        if let Some(found) = saved.as_mut().filter(|saved| saved.session.is_some())
+            && let Some(backend_id) = BackendId::from_hex(&found.backend_id)
+        {
+            let key = JournalAccount { backend_id, account: found.account };
+            if notice_seen.contains(&key) {
+                if found.notice.take().is_some() {
+                    out.push(Do::Keep(Keep::Saved(found.copy())));
+                }
+            } else if found.notice.is_none() {
+                notice_seen.push(key);
             }
         }
         // A note that cannot be told, is too old to matter, or is past the four newest, is
@@ -1404,6 +1440,7 @@ impl Client {
             offline,
             device_secret,
             saved,
+            notice_seen,
             notes: kept_notes,
             flight: Vec::new(),
             form,

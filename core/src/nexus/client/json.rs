@@ -235,6 +235,8 @@ struct KeptIn<'a> {
     #[serde(default, borrow)]
     saved: Option<&'a RawValue>,
     #[serde(default, borrow)]
+    notice_seen: Vec<&'a RawValue>,
+    #[serde(default, borrow)]
     notes: Vec<&'a RawValue>,
     #[serde(default)]
     offline: bool,
@@ -552,7 +554,8 @@ fn kept(kept: KeptIn<'_>) -> Kept {
             None
         }
     });
-    Kept { device_secret, saved, notes, offline: kept.offline, unreadable, diagnostics, diag_schedule }
+    let notice_seen = kept.notice_seen.into_iter().filter_map(|entry| serde_json::from_str(entry.get()).ok()).collect();
+    Kept { device_secret, saved, notice_seen, notes, offline: kept.offline, unreadable, diagnostics, diag_schedule }
 }
 
 fn event(event: EventIn) -> Result<Happened, ()> {
