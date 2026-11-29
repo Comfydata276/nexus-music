@@ -11,8 +11,8 @@ pub(crate) use nexus_core::nexus::{
 const DOCUMENT: &str = include_str!("../admin/index.html");
 const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-A0HQ8b9MPvXeZIwSOECD13b5IFUK42SVYpa5EVLdqRo='; ",
-    "style-src 'sha256-FgASTGOU/Gg1WBHhLg54IEZVNLgMR17U/XICe2DeLyg='; ",
+    "script-src 'sha256-8irdIE0Bl13nydfo9cidtn9dCvcbTfiJr4mTgP5UmxA='; ",
+    "style-src 'sha256-MPY2LFQ60JipxRm0yGAeRqzMOeh1M9hvGwI3iXemdas='; ",
     "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; ",
     "require-trusted-types-for 'script'; trusted-types 'none'",
 );
@@ -29,6 +29,14 @@ pub(crate) const PAGE_HEADERS: [(&str, &str); 6] = [
 
 pub(crate) async fn document() -> impl IntoResponse {
     ([(CONTENT_TYPE, "text/html; charset=utf-8")], DOCUMENT)
+}
+
+/// A1: the page marks a background read (a refresh nobody asked for) with this header. It
+/// can only make the session end sooner: such a read is checked without renewing activity.
+const PASSIVE_HEADER: &str = "x-nexus-passive";
+
+pub(crate) fn is_passive(headers: &HeaderMap) -> bool {
+    one(headers, PASSIVE_HEADER) == Some("1")
 }
 
 pub(crate) fn is_browser(headers: &HeaderMap) -> bool {

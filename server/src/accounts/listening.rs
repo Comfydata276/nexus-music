@@ -22,7 +22,7 @@ use sha2::Sha256;
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
-use super::music::{answer, caller, live_admin, not_dealt_with, refused};
+use super::music::{answer, caller, live_admin_as, not_dealt_with, refused};
 use super::session::{Accounts, Answer};
 use super::setup::derive;
 use crate::events::respond;
@@ -65,13 +65,15 @@ async fn listening(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) 
             .ok_or(Refusal::NotSignedIn(NotSignedIn::SessionEnded))?;
         let request = admin::read::<Request>(&body).map_err(|_| Refusal::Malformed)?;
         calls.accounts.admin_live(&request.head.speaks, request.head.restore, &hash)?;
+        // A1: Listening's own re-ask every 20 s is marked passive: checked, never renewing.
+        let passive = crate::admin::is_passive(&headers);
 
         let clock = calls.accounts.clock.clone();
         let head = RequestHead { speaks: request.head.speaks, restore: request.head.restore };
         let lookup = hash.clone();
         let access = calls.accounts.desk.ask(move |keeper| {
             let now = clock();
-            authorize(keeper, &head, &lookup, now)?;
+            authorize(keeper, &head, &lookup, now, passive)?;
             Ok::<_, Refusal>(Reader {
                 path: keeper.data().path().to_owned(),
                 backend: keeper.backend(),
@@ -95,7 +97,7 @@ async fn listening(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) 
             // after that repair and before recording this session's activity.
             let (_, device, mut account) = caller(keeper, &head, &hash)?;
             let current = keeper.data().meta().map_err(not_dealt_with)?.changes;
-            live_admin(keeper, &mut account, head.restore, device, &hash, clock())?;
+            live_admin_as(keeper, &mut account, head.restore, device, &hash, clock(), passive)?;
             if current != changes {
                 return Err(busy());
             }
@@ -105,9 +107,9 @@ async fn listening(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) 
     respond(result.unwrap_or_else(refused))
 }
 
-fn authorize(keeper: &mut Keeper, head: &RequestHead, hash: &Fingerprint, now: u64) -> Result<(), Refusal> {
+pub(super) fn authorize(keeper: &mut Keeper, head: &RequestHead, hash: &Fingerprint, now: u64, passive: bool) -> Result<(), Refusal> {
     let (_, device, mut account) = caller(keeper, head, hash)?;
-    live_admin(keeper, &mut account, head.restore, device, hash, now)
+    live_admin_as(keeper, &mut account, head.restore, device, hash, now, passive)
 }
 
 struct Reader {

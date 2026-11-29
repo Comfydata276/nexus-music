@@ -12,7 +12,7 @@ use nexus_core::nexus::proto::Version;
 use rusqlite::params;
 
 use super::admit::Seen;
-use super::music::{answer, caller, flatten, live_admin, music_state, not_dealt_with, refused, said, target};
+use super::music::{answer, caller, flatten, live_admin, live_admin_as, music_state, not_dealt_with, refused, said, target};
 use super::session::{Accounts, Answer};
 use super::{rows, setup};
 use crate::store::{data::Change, keeper::{First, Keeper}};
@@ -201,6 +201,14 @@ impl Accounts {
         &self, session: account::Session, head: RequestHead,
         read: impl FnOnce(&mut Keeper) -> Result<T, Refusal> + Send + 'static,
     ) -> Answer {
+        self.read_admin_as(session, head, false, read).await
+    }
+
+    /// The same, checked without renewing the session when the page marks the read passive (A1).
+    pub(super) async fn read_admin_as<T: admin::ResultBody + Send + 'static>(
+        &self, session: account::Session, head: RequestHead, passive: bool,
+        read: impl FnOnce(&mut Keeper) -> Result<T, Refusal> + Send + 'static,
+    ) -> Answer {
         let hash = match self.admin_hash(&session, &head) {
             Ok(hash) => hash,
             Err(refusal) => return refused(refusal),
@@ -208,25 +216,37 @@ impl Accounts {
         let clock = self.clock.clone();
         flatten(self.desk.ask(move |keeper| {
             let (_, device, mut actor) = caller(keeper, &head, &hash)?;
-            live_admin(keeper, &mut actor, head.restore, device, &hash, clock())?;
+            live_admin_as(keeper, &mut actor, head.restore, device, &hash, clock(), passive)?;
             read(keeper).map(|page| answer(Reply::Done(page)))
         }).await)
     }
 
     pub async fn admin_accounts(&self, session: account::Session, request: ListAccounts) -> Answer {
+        self.admin_accounts_as(session, request, false).await
+    }
+
+    pub async fn admin_accounts_as(&self, session: account::Session, request: ListAccounts, passive: bool) -> Answer {
         let internal = self.music.internal.clone();
-        self.read_admin(session, request.head, move |keeper| list_accounts(keeper, request.after, &internal)).await
+        self.read_admin_as(session, request.head, passive, move |keeper| list_accounts(keeper, request.after, &internal)).await
     }
 
     pub async fn admin_devices(&self, session: account::Session, request: ListDevices) -> Answer {
+        self.admin_devices_as(session, request, false).await
+    }
+
+    pub async fn admin_devices_as(&self, session: account::Session, request: ListDevices, passive: bool) -> Answer {
         let clock = self.clock.clone();
-        self.read_admin(session, request.head, move |keeper| {
+        self.read_admin_as(session, request.head, passive, move |keeper| {
             list_devices(keeper, request.after, keeper.clock(clock()).effective())
         }).await
     }
 
     pub async fn get_diagnostics_default(&self, session: account::Session, request: admin::GetDiagnosticsDefault) -> Answer {
-        self.read_admin(session, request.head, |keeper| {
+        self.get_diagnostics_default_as(session, request, false).await
+    }
+
+    pub async fn get_diagnostics_default_as(&self, session: account::Session, request: admin::GetDiagnosticsDefault, passive: bool) -> Answer {
+        self.read_admin_as(session, request.head, passive, |keeper| {
             let enabled = rows::diagnostics_default(keeper.data().connection()).map_err(not_dealt_with)?
                 .unwrap_or(admin::DIAGNOSTICS_DEFAULT_ENABLED);
             Ok(DiagnosticsDefault { enabled })

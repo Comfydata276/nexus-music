@@ -251,3 +251,93 @@ fn a_peer_that_sends_part_of_an_answer_and_holds_on_is_let_go_at_the_deadline() 
         assert!(matches!(gone, Ok(Ok(true))), "the connection was left open after the question was given up");
     });
 }
+
+/// A1: the look at an address, against a stand-in for each outcome. What was sent is one GET of
+/// the ping with nothing that signs in.
+mod look {
+    use super::*;
+    use nexus_core::nexus::admin::{self, MUSIC_CHECK_MAX_BYTES, MUSIC_CHECK_PATH, MusicReach};
+
+    const PING: &str = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":10,"message":"missing"}}}"#;
+
+    fn looker() -> MusicClient {
+        MusicClient::trusting(RootCertStore::empty())
+    }
+
+    fn reach(looked: Looked) -> MusicReach {
+        match looked {
+            Looked::NoAnswer => MusicReach::Unreachable,
+            Looked::TooLarge => MusicReach::NotMusicServer,
+            Looked::Answer(status, body) => admin::music_answer(status, &body),
+        }
+    }
+
+    async fn look(at: &str, within: Duration) -> MusicReach {
+        reach(looker().look(at, MUSIC_CHECK_PATH, MUSIC_CHECK_MAX_BYTES, within).await)
+    }
+
+    #[test]
+    fn a_music_server_answers_one_unsigned_get_of_the_ping() {
+        runtime().block_on(async {
+            let (at, mut heard) = stand_in(Some(answer("200 OK", "", PING))).await;
+            assert_eq!(look(&format!("{at}/music/"), Duration::from_secs(2)).await, MusicReach::MusicServer);
+            let sent = String::from_utf8(heard.recv().await.unwrap()).unwrap();
+            let head = sent.to_ascii_lowercase();
+            assert!(sent.starts_with("GET /music/rest/ping?v=1.16.1&c=nexus-music&f=json HTTP/1.1\r\n"), "{sent}");
+            for absent in ["authorization", "cookie", "&u=", "&t=", "&p=", "content-length: 1"] {
+                assert!(!head.contains(absent), "{absent} in {sent}");
+            }
+            assert!(head.contains("connection: close"));
+        });
+    }
+
+    #[test]
+    fn another_page_a_redirect_and_an_oversized_answer_are_not_a_music_server() {
+        runtime().block_on(async {
+            let (page, _) = stand_in(Some(answer("200 OK", "", "<html>Sign in to the router</html>"))).await;
+            assert_eq!(look(&page, Duration::from_secs(2)).await, MusicReach::NotMusicServer);
+
+            // The redirect names a real music server: it is not followed.
+            let (music, mut music_heard) = stand_in(Some(answer("200 OK", "", PING))).await;
+            let (redirect, _) = stand_in(Some(answer("302 Found", &format!("Location: {music}/rest/ping\r\n"), ""))).await;
+            assert_eq!(look(&redirect, Duration::from_secs(2)).await, MusicReach::NotMusicServer);
+            assert!(music_heard.try_recv().is_err(), "the redirect was followed");
+
+            let padding = " ".repeat(MUSIC_CHECK_MAX_BYTES);
+            let large = format!(r#"{{"subsonic-response":{{"status":"ok","version":"1.16.1"}}}}{padding}"#);
+            let (oversized, _) = stand_in(Some(answer("200 OK", "", &large))).await;
+            assert_eq!(looker().look(&oversized, MUSIC_CHECK_PATH, MUSIC_CHECK_MAX_BYTES, Duration::from_secs(2)).await, Looked::TooLarge);
+        });
+    }
+
+    #[test]
+    fn a_slow_answer_a_closed_port_and_an_untrusted_certificate_are_unreachable() {
+        runtime().block_on(async {
+            let (slow, _) = stand_in(None).await;
+            let started = std::time::Instant::now();
+            assert_eq!(look(&slow, Duration::from_millis(300)).await, MusicReach::Unreachable);
+            assert!(started.elapsed() < Duration::from_secs(2), "the deadline was not kept");
+
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            assert_eq!(look(&format!("http://{closed}"), Duration::from_secs(2)).await, MusicReach::Unreachable);
+
+            let (tls, roots) = tls_stand_in().await;
+            assert_eq!(look(&tls, Duration::from_secs(2)).await, MusicReach::Unreachable, "an untrusted certificate was taken");
+            let trusted = MusicClient::trusting(roots);
+            assert_eq!(reach(trusted.look(&tls, MUSIC_CHECK_PATH, MUSIC_CHECK_MAX_BYTES, Duration::from_secs(2)).await), MusicReach::MusicServer,
+                "a certificate this machine trusts");
+        });
+    }
+
+    #[test]
+    fn only_http_and_https_are_looked_at() {
+        runtime().block_on(async {
+            let (at, mut heard) = stand_in(Some(answer("200 OK", "", PING))).await;
+            let port = at.rsplit(':').next().unwrap();
+            for other in [format!("ftp://127.0.0.1:{port}"), format!("ws://127.0.0.1:{port}"), format!("http://someone:secret@127.0.0.1:{port}"), "not an address".to_string()] {
+                assert_eq!(look(&other, Duration::from_secs(2)).await, MusicReach::Unreachable, "{other}");
+            }
+            assert!(heard.try_recv().is_err(), "something was sent");
+        });
+    }
+}

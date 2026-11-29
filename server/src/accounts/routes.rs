@@ -48,6 +48,7 @@ pub fn router(base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<s
         .route(admin::SET_MUSIC_SERVER, post(set_music_server))
         .route(admin::GET_MUSIC_SERVER, post(get_music_server))
         .route(admin::GET_NAVIDROME, post(get_navidrome))
+        .route(admin::CHECK_MUSIC_SERVER, post(check_music_server))
         .route(admin::CHANGE_NAVIDROME, post(change_navidrome))
         .route(admin::LIST_ACCOUNTS, post(admin_accounts))
         .route(admin::LIST_DEVICES, post(admin_devices))
@@ -206,16 +207,39 @@ macro_rules! admin_call {
     };
 }
 
+/// A1: an admin read the page may mark passive (`X-Nexus-Passive: 1`): checked without
+/// renewing the session's activity, so a background refresh never keeps a session alive.
+macro_rules! admin_read_call {
+    ($name:ident, $shape:ty, $method:ident) => {
+        async fn $name(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Response<Body> {
+            if from_a_browser_not_the_page(&calls, &headers) {
+                let _ = read(body, |_| Ok(()));
+                return respond(super::music::refused(admin::Refusal::Malformed));
+            }
+            let Some(session) = bearer(&headers) else {
+                let _ = read(body, |_| Ok(()));
+                return respond(super::music::refused(admin::Refusal::NotSignedIn(NotSignedIn::SessionEnded)));
+            };
+            let passive = crate::admin::is_passive(&headers);
+            match read(body, admin::read::<$shape>) {
+                Ok(request) => respond(calls.accounts.$method(session, request, passive).await),
+                Err(_) => respond(super::music::refused(admin::Refusal::Malformed)),
+            }
+        }
+    };
+}
+
 admin_call!(admin_grant, RequestGrant, admin_grant);
 admin_call!(set_music_login, SetMusicLogin, set_music_login);
 admin_call!(set_music_server, SetMusicServer, set_music_server);
-admin_call!(get_music_server, GetMusicServer, get_music_server);
+admin_read_call!(get_music_server, GetMusicServer, get_music_server_as);
 admin_call!(get_navidrome, admin::GetNavidrome, get_navidrome);
+admin_read_call!(check_music_server, admin::CheckMusicServer, check_music_server_as);
 admin_call!(change_navidrome, admin::ChangeNavidrome, change_navidrome);
 
-admin_call!(admin_accounts, admin::ListAccounts, admin_accounts);
-admin_call!(admin_devices, admin::ListDevices, admin_devices);
-admin_call!(get_diagnostics_default, admin::GetDiagnosticsDefault, get_diagnostics_default);
+admin_read_call!(admin_accounts, admin::ListAccounts, admin_accounts_as);
+admin_read_call!(admin_devices, admin::ListDevices, admin_devices_as);
+admin_read_call!(get_diagnostics_default, admin::GetDiagnosticsDefault, get_diagnostics_default_as);
 admin_call!(create_account, admin::CreateAccount, create_account);
 admin_call!(set_account_enabled, admin::SetAccountEnabled, set_enabled_with_navidrome);
 admin_call!(admin_force_out, admin::ForceOut, admin_apply);

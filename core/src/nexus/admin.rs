@@ -42,6 +42,8 @@ pub const SET_REQUESTS_ENABLED: &str = "/nexus/api/admin/set-requests-enabled";
 pub const GET_NAVIDROME: &str = "/nexus/api/admin/navidrome";
 pub const CHANGE_NAVIDROME: &str = "/nexus/api/admin/change-navidrome";
 pub const REQUEST_GRANT: &str = "/nexus/api/admin/grant";
+/// A1: one bounded look at one of the music server's two addresses, for the page's "Check now".
+pub const CHECK_MUSIC_SERVER: &str = "/nexus/api/admin/check-music-server";
 
 // the design does not say the POST spellings. The document alone takes GET.
 pub const POST_PATHS: &[&str] = &[
@@ -49,7 +51,7 @@ pub const POST_PATHS: &[&str] = &[
     RESET_PASSWORD, GET_MUSIC_SERVER, SET_MUSIC_SERVER, SET_MUSIC_LOGIN, LIST_DEVICES,
     FORCE_OUT, GET_DIAGNOSTICS_DEFAULT, SET_DIAGNOSTICS_DEFAULT, SET_REQUESTS_ENABLED,
     GET_LIDARR_SETTING, SET_LIDARR, REQUEST_GRANT, listening::PATH,
-    GET_NAVIDROME, CHANGE_NAVIDROME,
+    GET_NAVIDROME, CHANGE_NAVIDROME, CHECK_MUSIC_SERVER,
 ];
 
 // §7.2 bounds password-bearing calls at 4 KiB. Use that ceiling for all admin
@@ -284,6 +286,89 @@ pub type Devices = Page<AdminDevice>;
 
 object! { GetMusicServer { head: RequestHead } }
 object! { MusicServer { internal: InternalAddress, public: Option<MusicAddress> } }
+
+/// A1 (the lead's ruling for the redesigned page): which of the music server's two addresses
+/// the page asks the server to look at. The address itself is never taken from the page: the
+/// container's is `NEXUS_MUSIC_SERVER`, the other the one saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicCheckTarget {
+    /// The address the server itself uses (`NEXUS_MUSIC_SERVER`).
+    Server,
+    /// The address the apps use, as saved.
+    Apps,
+}
+
+impl wire::Value for MusicCheckTarget {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        read_text(raw, |tag| match tag {
+            "server" => Some(Self::Server),
+            "apps" => Some(Self::Apps),
+            _ => None,
+        })
+    }
+}
+
+/// What one look found. Nothing of the answer's body is carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicReach {
+    /// A whole Subsonic answer came back: a music server answers there.
+    MusicServer,
+    /// Something answered, but not as a music server (another page, a redirect, too large).
+    NotMusicServer,
+    /// Nothing answered in time (refused, unknown name, no route, certificate not trusted).
+    Unreachable,
+    /// The address the apps use is not saved yet.
+    NotSet,
+}
+
+impl wire::Value for MusicReach {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        read_text(raw, |tag| match tag {
+            "music_server" => Some(Self::MusicServer),
+            "not_music_server" => Some(Self::NotMusicServer),
+            "unreachable" => Some(Self::Unreachable),
+            "not_set" => Some(Self::NotSet),
+            _ => None,
+        })
+    }
+}
+
+object! { CheckMusicServer { head: RequestHead, target: MusicCheckTarget } }
+object! { MusicServerChecked { target: MusicCheckTarget, reach: MusicReach } }
+
+/// The path and query of the one look: the Subsonic ping, unsigned, asking for JSON. Without a
+/// name it is refused, and the refusal is itself a Subsonic answer, so no credential is sent.
+pub const MUSIC_CHECK_PATH: &str = "/rest/ping?v=1.16.1&c=nexus-music&f=json";
+/// The largest answer the look reads; more is "not a music server".
+pub const MUSIC_CHECK_MAX_BYTES: usize = 64 * 1024;
+/// The whole look, from connecting to the last byte.
+pub const MUSIC_CHECK_WITHIN_MS: u64 = 5_000;
+
+/// Whether an answer to [`MUSIC_CHECK_PATH`] is a music server's: HTTP 200 and a JSON object
+/// whose one member is `subsonic-response`, itself an object with a string `status` of `ok` or
+/// `failed` and a string `version`. Anything else that answered is [`MusicReach::NotMusicServer`].
+pub fn music_answer(status: u16, body: &[u8]) -> MusicReach {
+    let subsonic = || -> Option<()> {
+        if status != 200 {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let root = value.as_object()?;
+        if root.len() != 1 {
+            return None;
+        }
+        let response = root.get("subsonic-response")?.as_object()?;
+        let state = response.get("status")?.as_str()?;
+        response.get("version")?.as_str()?;
+        matches!(state, "ok" | "failed").then_some(())
+    };
+    match subsonic() {
+        Some(()) => MusicReach::MusicServer,
+        None => MusicReach::NotMusicServer,
+    }
+}
 object! { GetDiagnosticsDefault { head: RequestHead } }
 object! { GetLidarrSetting { head: RequestHead } }
 /// The configured container address and whether a key is saved for it.
@@ -812,7 +897,7 @@ macro_rules! read_requests {
     };
 }
 
-read_requests!(ListAccounts, ListDevices, GetMusicServer, GetDiagnosticsDefault, GetLidarrSetting, GetNavidrome);
+read_requests!(ListAccounts, ListDevices, GetMusicServer, GetDiagnosticsDefault, GetLidarrSetting, GetNavidrome, CheckMusicServer);
 
 pub trait ResultBody: wire::Value + Serialize {
     const MAX_BYTES: usize = REPLY_MAX_BYTES;
@@ -827,6 +912,7 @@ impl ResultBody for Devices {
     const MAX_BYTES: usize = LIST_REPLY_MAX_BYTES;
 }
 impl ResultBody for MusicServer {}
+impl ResultBody for MusicServerChecked {}
 impl ResultBody for NavidromeSetting { const MAX_BYTES: usize = LIST_REPLY_MAX_BYTES; }
 impl ResultBody for NavidromePasswordReset {}
 impl ResultBody for NavidromeAdded {}
@@ -1512,4 +1598,35 @@ mod tests {
         assert_eq!(spend(&mut actor, device, &hash, &secret, &approved, Some(&mut original)), Ok(()));
     }
 
+    #[test]
+    fn a_music_check_names_its_target_and_carries_only_the_outcome() {
+        for target in [MusicCheckTarget::Server, MusicCheckTarget::Apps] {
+            round_trip(CheckMusicServer { head: head(), target });
+        }
+        for reach in [MusicReach::MusicServer, MusicReach::NotMusicServer, MusicReach::Unreachable, MusicReach::NotSet] {
+            round_trip(Reply::Done(MusicServerChecked { target: MusicCheckTarget::Apps, reach }));
+        }
+        assert!(read::<CheckMusicServer>(br#"{"head":{"speaks":[1,1],"restore":1},"target":"https://elsewhere.example.test"}"#).is_err());
+        assert!(read::<CheckMusicServer>(br#"{"head":{"speaks":[1,1],"restore":1}}"#).is_err());
+        assert!(POST_PATHS.contains(&CHECK_MUSIC_SERVER));
+    }
+
+    #[test]
+    fn only_a_whole_subsonic_answer_is_a_music_server() {
+        let ok = br#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome"}}"#;
+        let refused = br#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":10,"message":"missing"}}}"#;
+        assert_eq!(music_answer(200, ok), MusicReach::MusicServer);
+        assert_eq!(music_answer(200, refused), MusicReach::MusicServer);
+        for (status, body) in [
+            (302, &ok[..]),
+            (404, &ok[..]),
+            (200, &b"<html>a sign-in page</html>"[..]),
+            (200, &br#"{"subsonic-response":{"status":"maybe","version":"1"}}"#[..]),
+            (200, &br#"{"subsonic-response":{"status":"ok"}}"#[..]),
+            (200, &br#"{"subsonic-response":{"status":"ok","version":"1"},"other":1}"#[..]),
+            (200, &b""[..]),
+        ] {
+            assert_eq!(music_answer(status, body), MusicReach::NotMusicServer, "{status}");
+        }
+    }
 }

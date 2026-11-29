@@ -688,3 +688,144 @@ mod requests_grants {
         assert!(matches!(admin::read_reply::<GrantIssued>(issued.status, issued.body.bytes()).unwrap(), admin::Reply::Done(_)));
     }
 }
+
+/// A1: "Check now" for the music server's two addresses: an admin at the page only; the
+/// address is the container's or the one saved, never the page's; only the outcome comes back.
+mod music_check {
+    use super::*;
+    use nexus_core::nexus::admin::{CheckMusicServer, MusicCheckTarget, MusicReach, MusicServerChecked};
+    use std::io::{Read, Write};
+
+    /// A plain stand-in Navidrome on loopback, answering every request with an unsigned ping's
+    /// refusal, which is a Subsonic answer.
+    fn navidrome() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let body = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":10,"message":"missing"}}}"#;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        format!("http://{at}")
+    }
+
+    fn check(bench: &Bench, who: &account::SignedIn, target: MusicCheckTarget) -> Result<MusicReach, admin::Refusal> {
+        let session = account::Session::from_bytes(*who.session.expose_bytes());
+        let request = CheckMusicServer { head: bench::head(who.restore), target };
+        let answer = bench.runtime.block_on(bench.accounts.check_music_server(session, request));
+        match admin::read_reply::<MusicServerChecked>(answer.status, answer.body.bytes()).unwrap() {
+            admin::Reply::Done(checked) => {
+                assert_eq!(checked.target, target);
+                Ok(checked.reach)
+            }
+            admin::Reply::Refused(refusal) => Err(refusal),
+        }
+    }
+
+    #[test]
+    fn an_admin_at_the_page_checks_both_addresses_and_learns_only_the_outcome() {
+        let client = crate::music::MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty());
+        let music = super::super::music::MusicSide::new(client, navidrome()).look_within(std::time::Duration::from_secs(2));
+        let (bench, made) = Bench::with_music("music-check", &[("admin@example.test", true), ("person@example.test", false)], music);
+        let app = bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, PASSWORD), 1));
+        let page = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, PASSWORD), 2));
+        let person = bench::signed_in(&bench.sign_in(bench::with_code(&made[1].code, PASSWORD), 3));
+
+        assert_eq!(check(&bench, &page, MusicCheckTarget::Server), Ok(MusicReach::MusicServer));
+        assert_eq!(check(&bench, &page, MusicCheckTarget::Apps), Ok(MusicReach::NotSet));
+        set_test_music_server(&bench, &page);
+        // music.example.test is a reserved name: nothing answers it from here.
+        assert_eq!(check(&bench, &page, MusicCheckTarget::Apps), Ok(MusicReach::Unreachable));
+
+        for other in [&app, &person] {
+            assert_eq!(check(&bench, other, MusicCheckTarget::Server), Err(admin::Refusal::NotAllowed(admin::Denial::Denied)));
+        }
+        let ended = account::SignedIn { session: account::Session::from_bytes([9; 32]), ..bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, PASSWORD), 4)) };
+        assert_eq!(check(&bench, &ended, MusicCheckTarget::Server), Err(admin::Refusal::NotSignedIn(NotSignedIn::SessionEnded)));
+    }
+}
+
+/// A1 (the lead's ruling 2): a read the page marks passive (Listening's re-ask, background
+/// refreshes) is checked without renewing the session, at the generic admin reads and at both
+/// of Listening's fences; an ordinary read still renews. Measured on the bench's clock.
+mod passive_reads {
+    use super::*;
+    use nexus_core::nexus::admin::ListAccounts;
+    use nexus_core::nexus::kept::Fingerprint;
+
+    const MINUTE: u64 = 60 * 1000;
+
+    fn page(name: &str) -> (Bench, account::SignedIn) {
+        let (bench, made) = Bench::new(name, &[("admin@example.test", true)]);
+        bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, PASSWORD), 1));
+        let page = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, PASSWORD), 2));
+        (bench, page)
+    }
+
+    fn accounts(bench: &Bench, who: &account::SignedIn, passive: bool) -> u16 {
+        let session = account::Session::from_bytes(*who.session.expose_bytes());
+        let request = ListAccounts { head: bench::head(who.restore), after: None };
+        bench.runtime.block_on(bench.accounts.admin_accounts_as(session, request, passive)).status
+    }
+
+    fn listening_fence(bench: &Bench, who: &account::SignedIn, passive: bool) -> Result<(), admin::Refusal> {
+        let head = bench::head(who.restore);
+        let hash = Fingerprint::of(who.session.expose_bytes());
+        let now = bench.now.load(std::sync::atomic::Ordering::SeqCst);
+        bench.runtime.block_on(bench.accounts.desk.ask(move |keeper| {
+            super::super::listening::authorize(keeper, &head, &hash, now, passive)
+        })).unwrap()
+    }
+
+    #[test]
+    fn a_passive_read_does_not_keep_a_page_session_alive() {
+        let (bench, who) = page("passive-read");
+        bench.advance(20 * MINUTE);
+        assert_eq!(accounts(&bench, &who, true), 200, "a passive read of a live session is answered");
+        // kept allows its own small clock tolerance past the 30 minutes; 45 is well past it,
+        // and 25 minutes after the read: had the read renewed the session, it would be live.
+        bench.advance(25 * MINUTE);
+        assert_eq!(accounts(&bench, &who, true), 401, "45 minutes after the last real use, the session has ended");
+        assert_eq!(accounts(&bench, &who, false), 401, "and stays ended");
+    }
+
+    #[test]
+    fn an_ordinary_read_still_renews_the_session() {
+        let (bench, who) = page("ordinary-read");
+        bench.advance(20 * MINUTE);
+        assert_eq!(accounts(&bench, &who, false), 200);
+        bench.advance(25 * MINUTE);
+        assert_eq!(accounts(&bench, &who, true), 200, "renewed 20 minutes in, so still live at 45");
+    }
+
+    #[test]
+    fn listening_s_passive_re_ask_does_not_renew_the_session_either() {
+        let (bench, who) = page("passive-listening");
+        bench.advance(20 * MINUTE);
+        assert_eq!(listening_fence(&bench, &who, true), Ok(()));
+        bench.advance(25 * MINUTE);
+        assert_eq!(listening_fence(&bench, &who, true), Err(admin::Refusal::NotSignedIn(NotSignedIn::SessionEnded)));
+        let (bench, who) = page("ordinary-listening");
+        bench.advance(20 * MINUTE);
+        assert_eq!(listening_fence(&bench, &who, false), Ok(()));
+        bench.advance(25 * MINUTE);
+        assert_eq!(listening_fence(&bench, &who, true), Ok(()));
+    }
+
+    #[test]
+    fn only_the_exact_mark_is_passive() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut headers = HeaderMap::new();
+        assert!(!crate::admin::is_passive(&headers));
+        headers.insert("x-nexus-passive", HeaderValue::from_static("true"));
+        assert!(!crate::admin::is_passive(&headers));
+        headers.insert("x-nexus-passive", HeaderValue::from_static("1"));
+        assert!(crate::admin::is_passive(&headers));
+        headers.append("x-nexus-passive", HeaderValue::from_static("1"));
+        assert!(!crate::admin::is_passive(&headers), "a repeated header is not the mark");
+    }
+}

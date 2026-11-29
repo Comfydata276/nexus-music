@@ -4,8 +4,10 @@
 //!
 //! What this carries, and nothing more: one connection to the address the request names, which
 //! is only ever the container's `NEXUS_MUSIC_SERVER` (plain HTTP, or HTTPS checked against this
-//! machine's trusted certificates); **never the address people use**, which the backend does not
-//! connect to (the lead's ruling of 28 Nov 15:38). One POST of the request's own
+//! machine's trusted certificates). The address people use is never asked a login's questions;
+//! since A1 it is only ever *looked at* by [`MusicClient::look`] (the lead's ruling for the
+//! redesigned page, replacing that of 28 Nov 15:38): one unsigned GET of the Subsonic ping, for
+//! an admin's "Check now", nothing of its answer kept or logged. One POST of the request's own
 //! form with no header but the four any request needs (`Host`, `Content-Type`,
 //! `Content-Length`, `Connection: close`), and the answer's status and body. **No redirect is
 //! followed**: a redirect is an answer like any other, which the library does not take as a
@@ -139,6 +141,89 @@ impl MusicClient {
         }
         answered
     }
+}
+
+/// What one look at an address found (A1): no answer; an answer whose body was more than the
+/// ceiling; or an answer, with its status and body.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Looked {
+    NoAnswer,
+    TooLarge,
+    Answer(u16, Vec<u8>),
+}
+
+impl MusicClient {
+    /// A1: one GET of `path` (with its query) at `address`, an `http` or `https` address and
+    /// nothing else; no redirect followed (a redirect is an answer like any other); no
+    /// credential or cookie, and no header but `Host`, `Accept` and `Connection: close`; the
+    /// body held to `ceiling` and the whole exchange to `within`. HTTPS is checked against this
+    /// machine's certificates, as a login's questions are.
+    pub async fn look(&self, address: &str, path: &str, ceiling: usize, within: Duration) -> Looked {
+        let Ok(url) = url::Url::parse(address) else { return Looked::NoAnswer };
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+            return Looked::NoAnswer;
+        }
+        let Some(port) = url.port_or_known_default() else { return Looked::NoAnswer };
+        let (connect, name) = match url.host() {
+            Some(url::Host::Domain(domain)) => match ServerName::try_from(domain.to_string()) {
+                Ok(name) => (domain.to_string(), name),
+                Err(_) => return Looked::NoAnswer,
+            },
+            Some(url::Host::Ipv4(ip)) => (ip.to_string(), ServerName::IpAddress(std::net::IpAddr::V4(ip).into())),
+            Some(url::Host::Ipv6(ip)) => (ip.to_string(), ServerName::IpAddress(std::net::IpAddr::V6(ip).into())),
+            None => return Looked::NoAnswer,
+        };
+        let authority = url[url::Position::BeforeHost..url::Position::AfterPort].to_string();
+        let target = format!("{}{}", url.path().trim_end_matches('/'), path);
+        let Ok(request) = Request::builder()
+            .method(Method::GET)
+            .uri(target)
+            .header(HOST, authority)
+            .header(axum::http::header::ACCEPT, "application/json")
+            .header(CONNECTION, "close")
+            .body(Full::new(Bytes::new()))
+        else {
+            return Looked::NoAnswer;
+        };
+        let tls = self.tls.clone();
+        tokio::time::timeout(within, async move {
+            let Ok(tcp) = TcpStream::connect((connect.as_str(), port)).await else { return Looked::NoAnswer };
+            match url.scheme() {
+                "http" => look_once(tcp, request, ceiling).await,
+                _ => match TlsConnector::from(tls).connect(name, tcp).await {
+                    Ok(tls) => look_once(tls, request, ceiling).await,
+                    Err(_) => Looked::NoAnswer,
+                },
+            }
+        })
+        .await
+        .unwrap_or(Looked::NoAnswer)
+    }
+}
+
+/// One GET on its own connection: its answer, told apart from one too large.
+async fn look_once(
+    io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, request: Request<Full<Bytes>>, ceiling: usize,
+) -> Looked {
+    let Ok((mut sender, connection)) = hyper::client::conn::http1::Builder::new().max_buf_size(ANSWER_HEAD_MAX_BYTES).handshake(TokioIo::new(io)).await else {
+        return Looked::NoAnswer;
+    };
+    let driving = Driving(tokio::spawn(async move {
+        let _ = connection.await;
+    }));
+    let looked = async {
+        let Ok(response) = sender.send_request(request).await else { return Looked::NoAnswer };
+        let status = response.status().as_u16();
+        match Limited::new(response.into_body(), ceiling).collect().await {
+            Ok(body) => Looked::Answer(status, body.to_bytes().to_vec()),
+            Err(error) if error.is::<http_body_util::LengthLimitError>() => Looked::TooLarge,
+            Err(_) => Looked::NoAnswer,
+        }
+    }
+    .await;
+    drop(sender);
+    drop(driving);
+    looked
 }
 
 /// One request on its own connection, and its answer.
