@@ -54,6 +54,7 @@ struct Player {
     has_song: bool,
     can_load: bool,
     can_pause: bool,
+    radio: bool,
     queued: Vec<String>,
     applies: Vec<(Command, Who)>,
 }
@@ -68,6 +69,7 @@ impl Player {
             has_song: true,
             can_load: true,
             can_pause: true,
+            radio: false,
             queued: vec!["bay".into(), "glen".into(), "bay".into()],
             applies: Vec::new(),
         }
@@ -97,7 +99,11 @@ impl LivePlayer for Player {
         )
     }
     fn handed(&self) -> Handed {
-        Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
+        if self.radio {
+            Handed::fitted(&[], 0, 0.0, "")
+        } else {
+            Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
+        }
     }
     fn has_song(&self) -> bool { self.has_song }
     fn entry_at(&self, at: usize) -> Option<String> { self.queued.get(at).cloned() }
@@ -834,6 +840,26 @@ fn choosing_idle_empty_peer_steers_and_asks_for_full_state() {
     let (_, look) = sent(take_send(&mut choose));
     assert_eq!(LiveAsk::read(&look.payload), Some((LiveAsk::Look(Want::Full), SPEAKS)));
     assert_eq!(look.number, Some(request(1)));
+}
+
+#[test]
+fn choosing_a_peer_pauses_local_radio_or_stalled_music_without_claiming_the_queue() {
+    for radio in [false, true] {
+        let (mut node, from) = talk();
+        node.player.radio = radio;
+        node.player.facts.playing = true;
+        node.player.facts.sounding_queue = radio.then_some(node.player.facts.queue_number);
+        let generation = node.device.rule().generation();
+        let target = peer(LINE, &from);
+        let mut effects = node.turn(NOW, |device, turn| device.choose(target, false, nonce(2), turn));
+        assert_eq!(node.device.selected_peer(), Some(target));
+        assert_eq!(node.player.applies, [(Command::Pause, Who::Nobody)]);
+        assert!(!node.player.facts.playing);
+        assert_eq!(node.player.facts.queue_number, 42);
+        assert_eq!(node.device.rule().generation(), generation + 1);
+        let (_, look) = sent(take_send(&mut effects));
+        assert_eq!(LiveAsk::read(&look.payload), Some((LiveAsk::Look(Want::Full), SPEAKS)));
+    }
 }
 
 #[test]

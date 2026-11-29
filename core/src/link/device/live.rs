@@ -911,7 +911,8 @@ impl LiveDevice {
         }
         self.catch_up(turn);
         let facts = turn.player.facts();
-        if self.selection.is_none() && facts.playing && facts.sounding_queue == Some(facts.queue_number) {
+        let entering = self.selected_peer().is_none_or(|peer| !self.authorized(peer, turn));
+        if entering && facts.playing && facts.sounding_queue == Some(facts.queue_number) {
             let handed = turn.player.handed();
             if !handed.songs.is_empty() {
                 return match self.give_queue(target, nonce, handed, turn) {
@@ -921,6 +922,13 @@ impl LiveDevice {
             }
         }
         if self.steer(target, turn) {
+            // Radio and a stalled local stream cannot be handed on. Keep the
+            // local queue in place and stop its intent before routing keys away.
+            if entering && facts.playing
+                && turn.player.carry_out(&Command::Pause, &Ready::Nothing, Who::Nobody) == Carried::Changed
+            {
+                self.rule.moved();
+            }
             self.ask(target, LiveAsk::Look(Want::Full), nonce, turn).into_iter().collect()
         } else {
             Vec::new()
