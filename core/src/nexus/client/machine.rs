@@ -605,6 +605,7 @@ impl Client {
     fn set_password(&mut self, state: PasswordState, wait_s: u64) {
         if let Some(live) = self.live.as_mut() {
             live.password.state = state;
+            live.password.wait_s = (wait_s > 0).then_some(wait_s);
             live.password.words = words::password(state, wait_s, live.offline);
         }
     }
