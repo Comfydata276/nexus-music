@@ -748,3 +748,84 @@ mod music_check {
         assert_eq!(check(&bench, &ended, MusicCheckTarget::Server), Err(admin::Refusal::NotSignedIn(NotSignedIn::SessionEnded)));
     }
 }
+
+/// A1 (the lead's ruling 2): a read the page marks passive (Listening's re-ask, background
+/// refreshes) is checked without renewing the session, at the generic admin reads and at both
+/// of Listening's fences; an ordinary read still renews. Measured on the bench's clock.
+mod passive_reads {
+    use super::*;
+    use nexus_core::nexus::admin::ListAccounts;
+    use nexus_core::nexus::kept::Fingerprint;
+
+    const MINUTE: u64 = 60 * 1000;
+
+    fn page(name: &str) -> (Bench, account::SignedIn) {
+        let (bench, made) = Bench::new(name, &[("admin@example.test", true)]);
+        bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, PASSWORD), 1));
+        let page = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, PASSWORD), 2));
+        (bench, page)
+    }
+
+    fn accounts(bench: &Bench, who: &account::SignedIn, passive: bool) -> u16 {
+        let session = account::Session::from_bytes(*who.session.expose_bytes());
+        let request = ListAccounts { head: bench::head(who.restore), after: None };
+        bench.runtime.block_on(bench.accounts.admin_accounts_as(session, request, passive)).status
+    }
+
+    fn listening_fence(bench: &Bench, who: &account::SignedIn, passive: bool) -> Result<(), admin::Refusal> {
+        let head = bench::head(who.restore);
+        let hash = Fingerprint::of(who.session.expose_bytes());
+        let now = bench.now.load(std::sync::atomic::Ordering::SeqCst);
+        bench.runtime.block_on(bench.accounts.desk.ask(move |keeper| {
+            super::super::listening::authorize(keeper, &head, &hash, now, passive)
+        })).unwrap()
+    }
+
+    #[test]
+    fn a_passive_read_does_not_keep_a_page_session_alive() {
+        let (bench, who) = page("passive-read");
+        bench.advance(20 * MINUTE);
+        assert_eq!(accounts(&bench, &who, true), 200, "a passive read of a live session is answered");
+        // kept allows its own small clock tolerance past the 30 minutes; 45 is well past it,
+        // and 25 minutes after the read: had the read renewed the session, it would be live.
+        bench.advance(25 * MINUTE);
+        assert_eq!(accounts(&bench, &who, true), 401, "45 minutes after the last real use, the session has ended");
+        assert_eq!(accounts(&bench, &who, false), 401, "and stays ended");
+    }
+
+    #[test]
+    fn an_ordinary_read_still_renews_the_session() {
+        let (bench, who) = page("ordinary-read");
+        bench.advance(20 * MINUTE);
+        assert_eq!(accounts(&bench, &who, false), 200);
+        bench.advance(25 * MINUTE);
+        assert_eq!(accounts(&bench, &who, true), 200, "renewed 20 minutes in, so still live at 45");
+    }
+
+    #[test]
+    fn listening_s_passive_re_ask_does_not_renew_the_session_either() {
+        let (bench, who) = page("passive-listening");
+        bench.advance(20 * MINUTE);
+        assert_eq!(listening_fence(&bench, &who, true), Ok(()));
+        bench.advance(25 * MINUTE);
+        assert_eq!(listening_fence(&bench, &who, true), Err(admin::Refusal::NotSignedIn(NotSignedIn::SessionEnded)));
+        let (bench, who) = page("ordinary-listening");
+        bench.advance(20 * MINUTE);
+        assert_eq!(listening_fence(&bench, &who, false), Ok(()));
+        bench.advance(25 * MINUTE);
+        assert_eq!(listening_fence(&bench, &who, true), Ok(()));
+    }
+
+    #[test]
+    fn only_the_exact_mark_is_passive() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let mut headers = HeaderMap::new();
+        assert!(!crate::admin::is_passive(&headers));
+        headers.insert("x-nexus-passive", HeaderValue::from_static("true"));
+        assert!(!crate::admin::is_passive(&headers));
+        headers.insert("x-nexus-passive", HeaderValue::from_static("1"));
+        assert!(crate::admin::is_passive(&headers));
+        headers.append("x-nexus-passive", HeaderValue::from_static("1"));
+        assert!(!crate::admin::is_passive(&headers), "a repeated header is not the mark");
+    }
+}

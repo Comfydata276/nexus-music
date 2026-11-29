@@ -377,6 +377,16 @@ impl Device {
         Ok(session)
     }
 
+    /// A1: the session `bearer` shows, live at `now`, without renewing its activity: for a
+    /// read the admin's page marks as passive. It can only let the session end sooner.
+    fn check(&mut self, bearer: &Fingerprint, now: u64) -> Result<&Session, Denied> {
+        self.expire(now)?;
+        self.session
+            .as_ref()
+            .filter(|session| session.hash == *bearer)
+            .ok_or(Denied::NotSignedIn)
+    }
+
     fn authenticate(&mut self, bearer: &Fingerprint, now: u64) -> Result<&mut Session, Denied> {
         self.expire(now)?;
         if !self

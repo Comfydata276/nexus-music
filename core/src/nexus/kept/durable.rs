@@ -495,6 +495,17 @@ impl Account {
             .authenticate(hash, now)
     }
 
+    /// The same as `session`, without renewing the session's activity (A1).
+    fn quiet_session(&mut self, id: DeviceId, hash: &Fingerprint, now: u64) -> Result<&Session, Denied> {
+        self.state
+            .allows_session()
+            .map_err(|_| Denied::NotSignedIn)?;
+        self.devices
+            .get_mut(&id)
+            .ok_or(Denied::NotSignedIn)?
+            .check(hash, now)
+    }
+
     fn scope(&self, id: DeviceId) -> Result<Scope, Denied> {
         let device = self.devices.get(&id).ok_or(Denied::NotSignedIn)?;
         Ok(self.state.scope(device))
@@ -1339,6 +1350,19 @@ impl Turn<'_> {
     /// checks the page marker and browser Origin before calling this.
     pub fn admin_read(mut self, bearer: Bearer<'_>) -> Result<(), Denied> {
         self.admin_session(&bearer).map(|_| ())
+    }
+
+    /// A1: `admin_read` for a read the page marks as passive (a background refresh): the same
+    /// live admin page session is required, but its activity is not renewed, so the mark can
+    /// only make the session end sooner, never later.
+    pub fn admin_peek(self, bearer: Bearer<'_>) -> Result<(), Denied> {
+        let admin = self.account.state.admin;
+        let session = self.account.quiet_session(bearer.device, bearer.hash, self.now)?;
+        if admin && session.kind == SessionKind::AdminPage {
+            Ok(())
+        } else {
+            Err(Denied::AdminRequired)
+        }
     }
 
     fn admin_session(&mut self, bearer: &Bearer<'_>) -> Result<SessionId, Denied> {

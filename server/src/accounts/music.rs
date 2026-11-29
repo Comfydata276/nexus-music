@@ -161,8 +161,17 @@ pub(super) fn caller(keeper: &mut Keeper, head: &RequestHead, hash: &Fingerprint
 /// anything of the target or of the backend's settings is looked at, so that a refusal says
 /// nothing of which accounts there are or what is set.
 pub(super) fn live_admin(keeper: &mut Keeper, account: &mut nexus_core::nexus::kept::Account, restore: u64, device: account::DeviceId, hash: &Fingerprint, now: u64) -> Result<(), Refusal> {
+    live_admin_as(keeper, account, restore, device, hash, now, false)
+}
+
+/// The same, for a read the page marks as passive (A1): kept's `admin_peek` checks the same
+/// live admin page session without renewing its activity.
+pub(super) fn live_admin_as(keeper: &mut Keeper, account: &mut nexus_core::nexus::kept::Account, restore: u64, device: account::DeviceId, hash: &Fingerprint, now: u64, passive: bool) -> Result<(), Refusal> {
     account
-        .request(restore, keeper.clock(now), |turn| turn.admin_read(Bearer { device, hash, grant: None }))
+        .request(restore, keeper.clock(now), |turn| {
+            let bearer = Bearer { device, hash, grant: None };
+            if passive { turn.admin_peek(bearer) } else { turn.admin_read(bearer) }
+        })
         .apply(|effects| keeper.persist(effects, &[], now))
         .map_err(not_dealt_with)?
         .map_err(said)
@@ -484,6 +493,11 @@ impl Accounts {
     /// The music server's two addresses, for the page to show and the admin to confirm (9.3):
     /// the container's (`NEXUS_MUSIC_SERVER`) and the one people use, if set. An admin's read.
     pub async fn get_music_server(&self, bearer: account::Session, request: GetMusicServer) -> Answer {
+        self.get_music_server_as(bearer, request, false).await
+    }
+
+    /// The same, checked without renewing the session when `passive` (A1).
+    pub async fn get_music_server_as(&self, bearer: account::Session, request: GetMusicServer, passive: bool) -> Answer {
         let hash = Fingerprint::of(bearer.expose_bytes());
         if let Err(refusal) = self.admin_live(&request.head.speaks, request.head.restore, &hash) {
             return refused(refusal);
@@ -495,11 +509,7 @@ impl Accounts {
             .ask(move |keeper| -> Result<Answer, Refusal> {
                 let now = clock();
                 let (_, device, mut account) = caller(keeper, &request.head, &hash)?;
-                account
-                    .request(request.head.restore, keeper.clock(now), |turn| turn.admin_read(Bearer { device, hash: &hash, grant: None }))
-                    .apply(|effects| keeper.persist(effects, &[], now))
-                    .map_err(not_dealt_with)?
-                    .map_err(said)?;
+                live_admin_as(keeper, &mut account, request.head.restore, device, &hash, now, passive)?;
                 let public = rows::music_public(keeper.data().connection()).map_err(not_dealt_with)?;
                 let internal = InternalAddress::new(&internal).ok_or(Refusal::NotDealtWith)?;
                 Ok(answer(Reply::Done(MusicServer { internal, public })))
@@ -519,13 +529,18 @@ impl Accounts {
     /// one look at a time for the whole server, another "busy". Only the outcome is told:
     /// nothing of the answer is shown, kept or logged.
     pub async fn check_music_server(&self, bearer: account::Session, request: CheckMusicServer) -> Answer {
-        match self.checking_music_server(bearer, request).await {
+        self.check_music_server_as(bearer, request, false).await
+    }
+
+    /// The same, checked without renewing the session when `passive` (A1).
+    pub async fn check_music_server_as(&self, bearer: account::Session, request: CheckMusicServer, passive: bool) -> Answer {
+        match self.checking_music_server(bearer, request, passive).await {
             Ok(answer) => answer,
             Err(refusal) => refused(refusal),
         }
     }
 
-    async fn checking_music_server(&self, bearer: account::Session, request: CheckMusicServer) -> Result<Answer, Refusal> {
+    async fn checking_music_server(&self, bearer: account::Session, request: CheckMusicServer, passive: bool) -> Result<Answer, Refusal> {
         let CheckMusicServer { head, target } = request;
         let hash = Fingerprint::of(bearer.expose_bytes());
         self.admin_live(&head.speaks, head.restore, &hash)?;
@@ -535,11 +550,7 @@ impl Accounts {
             .ask(move |keeper| -> Result<Option<String>, Refusal> {
                 let now = clock();
                 let (_, device, mut account) = caller(keeper, &head, &hash)?;
-                account
-                    .request(head.restore, keeper.clock(now), |turn| turn.admin_read(Bearer { device, hash: &hash, grant: None }))
-                    .apply(|effects| keeper.persist(effects, &[], now))
-                    .map_err(not_dealt_with)?
-                    .map_err(said)?;
+                live_admin_as(keeper, &mut account, head.restore, device, &hash, now, passive)?;
                 let public = rows::music_public(keeper.data().connection()).map_err(not_dealt_with)?;
                 Ok(public.map(|address| address.as_str().to_owned()))
             })
