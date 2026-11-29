@@ -1389,13 +1389,16 @@ export component ConnectPanel inherits Rectangle {
                         spacing: 6px;
                         TextButton {
                             height: 34px;
-                            text: "Play here";
-                            enabled: !Linked.stale;
-                            clicked => { if !Linked.stale { Linked.play-here(); } }
+                            text: Linked.play-here-waiting == "" ? "Play here" : Linked.play-here-waiting;
+                            primary: Linked.play-here-waiting != "";
+                            compact: Linked.play-here-waiting != "";
+                            accessible-label: Linked.play-here-waiting == "" ? "Play here" : "Play here · " + Linked.play-here-waiting;
+                            clicked => { Linked.play-here(); }
                         }
                         TextButton {
                             height: 34px;
                             text: "Stop steering";
+                            compact: Linked.play-here-waiting != "";
                             clicked => { Linked.stop-steering(); }
                         }
                     }
@@ -1607,8 +1610,9 @@ export component PlayerBar inherits Rectangle {
     }
 
     // Transport.
-    Rectangle {
-        opacity: Linked.stale ? 0.5 : 1;
+    transport := Rectangle {
+        property <bool> can-transport: Linked.awaiting-full || (Player.has-track && !Linked.stale);
+        opacity: Linked.stale && !Linked.awaiting-full ? 0.5 : 1;
         x: 8px + root.side;
         width: root.width - 2 * root.side - 20px;
 
@@ -1637,7 +1641,7 @@ export component PlayerBar inherits Rectangle {
                         icon: Icons.prev-fill;
                         icon-size: 17px;
                         tint: Theme.text;
-                        enabled: Player.has-track && !Linked.stale;
+                        enabled: transport.can-transport;
                         label: "Previous";
                         clicked => { Player.previous(); }
                     }
@@ -1648,13 +1652,13 @@ export component PlayerBar inherits Rectangle {
                     height: 38px;
                     border-radius: 19px;
                     background: toggle.pressed ? Theme.muted : Theme.text;
-                    opacity: Player.has-track ? 1 : 0.4;
+                    opacity: Player.has-track || Linked.awaiting-full ? 1 : 0.4;
                     accessible-role: button;
                     accessible-label: Player.playing ? "Pause" : "Play";
                     accessible-action-default => { Player.toggle(); }
 
                     toggle := TouchArea {
-                        enabled: Player.has-track && !Linked.stale;
+                        enabled: transport.can-transport;
                         mouse-cursor: pointer;
                         clicked => { Player.toggle(); }
                     }
@@ -1672,7 +1676,7 @@ export component PlayerBar inherits Rectangle {
                         icon: Icons.next-fill;
                         icon-size: 17px;
                         tint: Theme.text;
-                        enabled: Player.has-track && !Linked.stale;
+                        enabled: transport.can-transport;
                         label: "Next";
                         clicked => { Player.next(); }
                     }
@@ -1690,7 +1694,15 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            HorizontalLayout {
+            if Linked.transport-waiting != "": Text {
+                height: 18px;
+                text: Linked.transport-waiting;
+                color: Theme.accent-bright;
+                font-size: 12px;
+                horizontal-alignment: center;
+            }
+
+            if Linked.transport-waiting == "": HorizontalLayout {
                 spacing: 8px;
                 alignment: center;
 

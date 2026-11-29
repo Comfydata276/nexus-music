@@ -1144,6 +1144,8 @@ impl Controller {
             mini.set_song(track.title);
             mini.set_artist(track.artist);
             mini.set_steering(linked.get_steering());
+            mini.set_awaiting_full(linked.get_awaiting_full());
+            mini.set_transport_waiting(linked.get_transport_waiting());
             mini.set_starred(track.starred);
             mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
             mini.set_elapsed(if player.get_has_track() { clock(position as u32).into() } else { "".into() });
@@ -1152,6 +1154,8 @@ impl Controller {
             return;
         }
         mini.set_steering("".into());
+        mini.set_awaiting_full(false);
+        mini.set_transport_waiting("".into());
         let pb = self.playback.borrow();
         let song = pb.current();
         mini.set_has_track(song.is_some());

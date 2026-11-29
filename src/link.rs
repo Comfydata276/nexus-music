@@ -334,7 +334,7 @@ impl Controller {
     fn link_press_view(self: &Rc<Self>, view: Option<&RemoteView>, press: Press) {
         self.link_turn(|device, turn| nonce().map_or_else(
             || vec![LiveEffect::Say(words::no_random(Here::Pc))],
-            |nonce| device.press(view, press, nonce, turn),
+            |nonce| device.press_on_player(view, press, nonce, turn),
         ));
     }
 
@@ -517,8 +517,7 @@ impl Controller {
         linked.on_play_here(|| {
             crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
                 let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
-                let Some(send) = device.play_here(nonce, turn) else { return Vec::new() };
-                vec![send, LiveEffect::Say(words::moving(Here::Pc.this_lower()))]
+                device.play_here(nonce, turn)
             }));
         });
     }
@@ -527,11 +526,12 @@ impl Controller {
         let Some(device) = &self.link.device else { return };
         let global = self.ui.global::<ui::Linked>();
         let now_ms = crate::nexus::link_now_ms();
-        let (rows, selection, selected, view) = {
+        let (rows, selection, selected, view, play_here_pending, transport_pending) = {
             let device = device.borrow();
             (
                 device.rows(now_ms, &authorized), device.steering().map(str::to_owned),
                 device.selected_peer(), device.view(now_ms, &authorized),
+                device.play_here_pending(), device.transport_waiting_for_full(),
             )
         };
         let roster = self.link.devices.borrow();
@@ -578,6 +578,10 @@ impl Controller {
         global.set_steering(device_name.unwrap_or_default().into());
         let stale = steering && view.as_ref().is_none_or(|view| view.stale);
         global.set_stale(stale);
+        global.set_awaiting_full(steering && view.is_none());
+        let waiting = if stale { words::LOOKING_FOR_IT } else { words::WAITING_FOR_DEVICE };
+        global.set_play_here_waiting(if steering && play_here_pending { waiting } else { "" }.into());
+        global.set_transport_waiting(if steering && transport_pending { waiting } else { "" }.into());
         global.set_steering_status(if stale {
             if selected.is_some_and(|peer| authorized(peer, now_ms)) {
                 words::LOOKING_FOR_IT.into()

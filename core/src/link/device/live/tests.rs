@@ -628,7 +628,7 @@ fn start_pull(giver: &mut Node, taker: &mut Node) -> AskId {
     taker.hear(giver, Want::Full);
     let source = peer(taker.line, &giver.own);
     taker.turn(NOW, |device, turn| assert!(device.steer(source, turn)));
-    let ask = taker.turn(NOW, |device, turn| device.play_here(nonce(11), turn)).unwrap();
+    let ask = take_send(&mut taker.turn(NOW, |device, turn| device.play_here(nonce(11), turn)));
     let answer = take_send(&mut giver.receive(&taker.own, ask, NOW));
     let step = taker.receive(&giver.own, answer, NOW + 1);
     step.into_iter().find_map(|effect| match effect {
@@ -638,6 +638,68 @@ fn start_pull(giver: &mut Node, taker: &mut Node) -> AskId {
         }
         _ => None,
     }).unwrap()
+}
+
+#[test]
+fn play_here_pressed_before_first_full_waits_and_pulls_once() {
+    let (mut giver, mut taker) = pair();
+    taker.hear(&mut giver, Want::Brief);
+    let source = peer(taker.line, &giver.own);
+    let full = take_send(&mut taker.turn(NOW, |device, turn| device.choose(source, false, nonce(10), turn)));
+    assert!(taker.view(NOW).is_none());
+
+    let effects = taker.turn(NOW + 1, |device, turn| device.play_here(nonce(11), turn));
+    assert!(effects.is_empty(), "Play here must wait for Full, even with a fresh Brief");
+    assert_eq!(taker.device.selected_peer(), Some(source));
+    assert!(taker.device.play_here_pending());
+
+    let reply = take_send(&mut giver.receive(&taker.own, full, NOW + 2));
+    let mut effects = taker.receive(&giver.own, reply, NOW + 3);
+    let ask = take_send(&mut effects);
+    assert!(matches!(&ask, LiveEffect::Send { peer, .. } if peer.nonce == nonce(11)
+        && matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(Want::Queue), _)))));
+    assert_eq!(taker.device.selected_peer(), None);
+    assert!(!taker.device.play_here_pending());
+
+    let answer = take_send(&mut giver.receive(&taker.own, ask, NOW + 4));
+    let effects = taker.receive(&giver.own, answer, NOW + 5);
+    assert_eq!(effects.iter().filter(|effect| matches!(effect, LiveEffect::LoadPull { .. })).count(), 1);
+}
+
+#[test]
+fn play_here_pressed_before_first_full_expires_with_core_words() {
+    let (mut giver, mut taker) = pair();
+    let source = peer(taker.line, &giver.own);
+    let full = take_send(&mut taker.turn(NOW, |device, turn| device.choose(source, false, nonce(10), turn)));
+    let reply = take_send(&mut giver.receive(&taker.own, full, NOW));
+    taker.turn(NOW + 1, |device, turn| device.play_here(nonce(11), turn));
+
+    let effects = taker.poll(NOW + WAIT_MS);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(note) if note == "1 queued press wasn't sent to Den.")));
+    assert_eq!(taker.device.selected_peer(), Some(source));
+    assert!(!taker.device.play_here_pending());
+    assert!(taker.receive(&giver.own, reply, NOW + WAIT_MS + 1).is_empty());
+}
+
+#[test]
+fn transport_pressed_before_first_full_uses_that_view_and_shares_the_queue() {
+    let (mut source, mut steering) = pair();
+    let target = peer(steering.line, &source.own);
+    let full = take_send(&mut steering.turn(NOW, |device, turn| device.choose(target, false, nonce(10), turn)));
+    for press in [Press::Shuffle, Press::Toggle, Press::Repeat, Press::Next, Press::Previous] {
+        assert!(steering.turn(NOW + 1, |device, turn| device.press_on_player(None, press, nonce(11), turn)).is_empty());
+    }
+    for id in 12..15 {
+        assert!(steering.turn(NOW + 1, |device, turn| device.play_here(nonce(id), turn)).is_empty());
+    }
+    let overflow = steering.turn(NOW + 1, |device, turn| device.play_here(nonce(15), turn));
+    assert!(matches!(&overflow[..], [LiveEffect::Say(note)] if note == &words::steering_presses_full("Den")));
+
+    let reply = take_send(&mut source.receive(&steering.own, full, NOW + 2));
+    let command = take_send(&mut steering.receive(&source.own, reply, NOW + 3));
+    assert!(matches!(&command, LiveEffect::Send { peer, .. } if matches!(
+        LiveAsk::read(&peer.payload), Some((LiveAsk::Do { command: Command::Shuffle { on: true }, .. }, _)))));
+    assert!(steering.device.play_here_pending());
 }
 
 #[test]

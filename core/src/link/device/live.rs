@@ -180,12 +180,31 @@ impl Purpose {
 
 #[derive(Debug)]
 struct Pressed {
-    command: Command,
+    action: PressAction,
     original: Option<Against>,
     pressed_ms: u64,
     nonce: Nonce,
-    purpose: Purpose,
     until_ms: u64,
+}
+
+#[derive(Debug)]
+enum PressAction {
+    Command(Command, Purpose),
+    AfterFull(Press),
+    PlayHere(PlayerVersion),
+}
+
+impl PressAction {
+    fn command(&self) -> Option<&Command> {
+        match self {
+            Self::Command(command, _) => Some(command),
+            _ => None,
+        }
+    }
+
+    fn needs_full(&self) -> bool {
+        self.command().is_none()
+    }
 }
 
 #[derive(Debug)]
@@ -450,6 +469,16 @@ impl LiveDevice {
         self.selection.as_ref().map(|selection| selection.name.as_str())
     }
 
+    pub fn play_here_pending(&self) -> bool {
+        self.selected_peer().and_then(|target| self.peer(target)).is_some_and(|peer|
+            peer.pressed.iter().any(|press| matches!(press.action, PressAction::PlayHere(_))))
+    }
+
+    pub fn transport_waiting_for_full(&self) -> bool {
+        self.selected_peer().and_then(|target| self.peer(target)).is_some_and(|peer|
+            peer.pressed.iter().any(|press| matches!(press.action, PressAction::AfterFull(_))))
+    }
+
     /// Show the last full view greyed out while current evidence is missing.
     /// Use the same current-roster check as the player turn.
     pub fn view(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<RemoteView> {
@@ -470,10 +499,11 @@ impl LiveDevice {
                 view.project(command, sent.sent_ms);
             }
             for press in &peer.pressed {
-                if now_ms < press.until_ms && press.original.is_none_or(|against|
+                if let Some(command) = press.action.command()
+                    && now_ms < press.until_ms && press.original.is_none_or(|against|
                     against.queue_number == view.against.queue_number && against.at.generation == view.against.at.generation)
                 {
-                    view.project(&press.command, press.pressed_ms);
+                    view.project(command, press.pressed_ms);
                 }
             }
         }
@@ -824,13 +854,27 @@ impl LiveDevice {
     }
 
     /// Handle an already routed remote press. Pass the captured view for row
-    /// actions. Media Next and Previous can be used before a Full view arrives.
+    /// actions. Media Next and Previous can use a fresh Brief.
     pub fn press(&mut self, view: Option<&RemoteView>, press: Press, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        self.press_control(view, press, nonce, turn, false)
+    }
+
+    /// Presses on the app's transport while it is still looking use the first Full.
+    pub fn press_on_player(&mut self, view: Option<&RemoteView>, press: Press, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        self.press_control(view, press, nonce, turn, true)
+    }
+
+    fn press_control(&mut self, view: Option<&RemoteView>, press: Press, nonce: Nonce, turn: &LiveTurn<'_>, wait_for_full: bool) -> Vec<LiveEffect> {
         let Some(target) = self.selected_peer().filter(|peer| self.authorized(*peer, turn)) else {
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         if view.is_some_and(|view| view.peer != target) {
             return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+        }
+        if wait_for_full && self.selection.as_ref().is_some_and(|selection| selection.last_view.is_none())
+            && matches!(press, Press::Toggle | Press::Next | Press::Previous | Press::Shuffle | Press::Repeat)
+        {
+            return self.enqueue(target, PressAction::AfterFull(press), None, nonce, turn);
         }
         let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else { return Vec::new() };
         let command = match press {
@@ -855,23 +899,23 @@ impl LiveDevice {
             | Command::Seek { .. } | Command::Clear { .. } => view.map(|view| view.against),
             _ => None,
         };
-        self.enqueue(target, Pressed {
-            command, original, pressed_ms: turn.now_ms, nonce, purpose: Purpose::Command(name), until_ms: turn.now_ms.saturating_add(MOVE_MS),
-        }, turn)
+        self.enqueue(target, PressAction::Command(command, Purpose::Command(name)), original, nonce, turn)
     }
 
-    fn enqueue(&mut self, target: LivePeer, press: Pressed, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+    fn enqueue(&mut self, target: LivePeer, action: PressAction, original: Option<Against>, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
         if !self.authorized(target, turn) {
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         }
         let Some(peer) = self.peer_mut(target) else { return Vec::new() };
-        if press.command.latest_only() {
-            peer.pressed.retain(|earlier| earlier.command.name() != press.command.name());
+        if let Some(command) = action.command().filter(|command| command.latest_only()) {
+            peer.pressed.retain(|earlier| earlier.action.command().is_none_or(|earlier| earlier.name() != command.name()));
         }
         if peer.pressed.len() >= MOST_PRESSED {
             return vec![LiveEffect::Say(words::steering_presses_full(&peer.name))];
         }
-        peer.pressed.push_back(press);
+        peer.pressed.push_back(Pressed {
+            action, original, pressed_ms: turn.now_ms, nonce, until_ms: turn.now_ms.saturating_add(MOVE_MS),
+        });
         let mut out = Vec::new();
         self.send_waiting(target, turn, &mut out);
         out
@@ -900,17 +944,46 @@ impl LiveDevice {
         }
         let (against, can_set_volume) = (heard.state.against, heard.state.can_set_volume);
         let name = peer.name.clone();
-        while let Some(press) = peer.pressed.pop_front() {
+        while let Some(first) = peer.pressed.front() {
+            if first.action.needs_full() && heard.view.is_none() {
+                return;
+            }
+            let press = peer.pressed.pop_front().unwrap();
             if press.original.is_some_and(|old| old.queue_number != against.queue_number || old.at.generation != against.at.generation) {
                 out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
                 continue;
             }
-            if matches!(press.command, Command::Volume { .. }) && !can_set_volume {
+            let (command, purpose) = match press.action {
+                PressAction::Command(command, purpose) => (command, purpose),
+                PressAction::AfterFull(input) => {
+                    let Some(command) = heard.view.as_ref().and_then(|view| input.command(&view.player)) else {
+                        out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
+                        continue;
+                    };
+                    (command, Purpose::Command(name.clone()))
+                }
+                PressAction::PlayHere(player) => {
+                    peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
+                    let pull = Purpose::Pull { player, name: name.clone() };
+                    if let Some((_, send)) = self.stage(target, LiveAsk::Look(Want::Queue), press.nonce, pull, turn) {
+                        out.push(send);
+                        out.push(LiveEffect::Say(words::moving(self.here.this_lower())));
+                        if let Some(peer) = self.peer_mut(target) {
+                            Self::drop_waiting(peer, out);
+                        }
+                        self.let_go();
+                    } else {
+                        out.push(LiveEffect::Say(words::steering_presses_dropped(&name, 1)));
+                    }
+                    return;
+                }
+            };
+            if matches!(command, Command::Volume { .. }) && !can_set_volume {
                 out.push(LiveEffect::Say(words::remote_volume_unavailable(&name)));
                 continue;
             }
-            let ask = LiveAsk::Do { command: press.command, against };
-            if let Some((_, send)) = self.stage(target, ask, press.nonce, press.purpose, turn) {
+            let ask = LiveAsk::Do { command, against };
+            if let Some((_, send)) = self.stage(target, ask, press.nonce, purpose, turn) {
                 out.push(send);
             } else {
                 out.push(LiveEffect::Say(words::steering_presses_dropped(&name, 1)));
@@ -932,8 +1005,9 @@ impl LiveDevice {
             } else {
                 (Want::Brief, LOOK_IDLE_MS)
             };
-            let waiting_for_state = target.outgoing.is_none() && !target.pressed.is_empty()
-                && target.state.as_ref().is_none_or(|heard| !heard.fresh(now_ms));
+            let waiting_for_state = target.outgoing.is_none() && target.pressed.front().is_some_and(|press|
+                target.state.as_ref().is_none_or(|heard| !heard.fresh(now_ms)
+                    || press.action.needs_full() && heard.view.is_none()));
             (target.look.is_none() && (waiting_for_state
                 || target.last_look.is_none_or(|(last, previous)| now_ms.saturating_sub(last) >= every
                     || want == Want::Full && previous != Want::Full)))
@@ -1008,9 +1082,7 @@ impl LiveDevice {
         let Some(target) = self.selected_peer() else {
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
-        self.enqueue(target, Pressed {
-            command, original: None, pressed_ms: turn.now_ms, nonce, purpose, until_ms: turn.now_ms.saturating_add(MOVE_MS),
-        }, turn)
+        self.enqueue(target, PressAction::Command(command, purpose), None, nonce, turn)
     }
 
     fn wait_for_control(&self, target: LivePeer, name: &str, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -1040,10 +1112,7 @@ impl LiveDevice {
         let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else {
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
-        self.enqueue(target, Pressed {
-            command: Command::Pause, original: None, pressed_ms: turn.now_ms, nonce, purpose: Purpose::Pause(name),
-            until_ms: turn.now_ms.saturating_add(MOVE_MS),
-        }, turn)
+        self.enqueue(target, PressAction::Command(Command::Pause, Purpose::Pause(name)), None, nonce, turn)
     }
 
     fn actionable(&self, target: LivePeer, command: &Command, against: Against, turn: &LiveTurn<'_>) -> Option<()> {
@@ -1110,17 +1179,13 @@ impl LiveDevice {
             .map(|(_, effect)| effect)
     }
 
-    pub fn play_here(&mut self, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Option<LiveEffect> {
-        let target = self.selected_peer()?;
-        let name = self.peer(target)?.name.clone();
+    pub fn play_here(&mut self, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        let Some(target) = self.selected_peer() else {
+            return vec![LiveEffect::Say(words::NOT_HERE.into())];
+        };
         self.catch_up(turn);
         let player = self.player_version(turn.player.facts().queue_number);
-        if let Some(peer) = self.peer_mut(target) {
-            peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
-        }
-        let (_, effect) = self.stage(target, LiveAsk::Look(Want::Queue), nonce, Purpose::Pull { player, name }, turn)?;
-        self.let_go();
-        Some(effect)
+        self.enqueue(target, PressAction::PlayHere(player), None, nonce, turn)
     }
 
     fn take_sent(&mut self, id: AskId) -> Option<Sent> {
@@ -1353,7 +1418,7 @@ impl LiveDevice {
                     // The exact acknowledgement preserves the track. Only a
                     // later Full is authoritative about the slider values.
                     for press in &mut peer.pressed {
-                        if matches!(press.command, Command::Seek { .. }) && press.original.is_some_and(|old|
+                        if matches!(press.action.command(), Some(Command::Seek { .. })) && press.original.is_some_and(|old|
                             old.queue_number == before.queue_number && old.at.generation == before.at.generation)
                         {
                             press.original = Some(state.against);

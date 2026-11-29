@@ -104,11 +104,12 @@ export component TextButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary;
     in property <bool> danger;
+    in property <bool> compact;
     in property <bool> enabled: true;
     callback clicked;
 
     height: 40px;
-    min-width: label.preferred-width + 40px;
+    min-width: label.preferred-width + (self.compact ? 28px : 40px);
     border-radius: self.height / 2;
     border-width: self.primary || self.danger ? 0px : 1px;
     border-color: touch.has-hover ? Theme.text : Theme.faint;
@@ -129,7 +130,7 @@ export component TextButton inherits Rectangle {
     }
 
     label := Text {
-        width: min(self.preferred-width, root.width - 32px);
+        width: min(self.preferred-width, root.width - (root.compact ? 20px : 32px));
         text: root.text;
         color: root.primary || root.danger ? Theme.on-accent : Theme.text;
         font-size: 14px;
