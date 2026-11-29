@@ -119,10 +119,10 @@ pub(crate) fn ingress(effect: LineEffect) {
         }
         LineEffect::Dispatch { line, peer } => {
             let marked = MarkedPeer::at_ingress(line, peer);
-            post(move |ctl| ctl.link_turn(|device, turn| device.receive(marked, turn)));
+            post(move |ctl| ctl.link_apply(|device, turn| device.receive(marked, turn)));
         }
         LineEffect::Delivery { line, reply } => {
-            post(move |ctl| ctl.link_turn(|device, _| device.delivery(line, reply)));
+            post(move |ctl| ctl.link_apply(|device, _| device.delivery(line, reply)));
         }
         _ => {}
     }
@@ -164,11 +164,17 @@ impl Controller {
         Some(event(&mut device, &mut turn))
     }
 
-    fn link_turn(self: &Rc<Self>, event: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> Vec<LiveEffect>) {
+    // Inbound state and acknowledgements are painted together on the player
+    // tick. Explicit controls and roster changes get an immediate paint.
+    fn link_apply(self: &Rc<Self>, event: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> Vec<LiveEffect>) {
         if let Some(effects) = self.link_with(&Songs::default(), event) {
             self.link_effects(effects);
-            self.show_link();
         }
+    }
+
+    fn link_turn(self: &Rc<Self>, event: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> Vec<LiveEffect>) {
+        self.link_apply(event);
+        self.show_link();
     }
 
     pub(crate) fn link_tick(self: &Rc<Self>) {
@@ -242,7 +248,6 @@ impl Controller {
         });
         if let Some(effects) = effects {
             self.link_effects(effects);
-            self.show_link();
         }
     }
 
@@ -601,7 +606,7 @@ impl Controller {
     }
 
     fn show_link_player(self: &Rc<Self>, view: Option<RemoteView>, now_ms: u64, was_steering: bool) {
-        let changed = {
+        let (track_changed, queue_changed) = {
             let mut shown = self.link.shown.borrow_mut();
             let previous = shown.as_ref().map(|view| (view.peer, view.against.queue_number));
             let next = view.as_ref().map(|view| (view.peer, view.against.queue_number));
@@ -609,14 +614,16 @@ impl Controller {
                 self.ui.global::<ui::Player>().set_queue_cursor(-1);
                 self.link.volume_before_mute.set(None);
             }
-            let old_view = shown.as_ref().map(|view| (view.peer, view.against, view.stale));
-            let new_view = view.as_ref().map(|view| (view.peer, view.against, view.stale));
-            if old_view != new_view {
+            let (track_changed, queue_changed) = changed_link_rows(
+                shown.as_ref().map(|view| &view.player.full), view.as_ref().map(|view| &view.player.full),
+            );
+            let old_view = shown.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
+            let new_view = view.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
+            if old_view != new_view || track_changed || queue_changed {
                 self.bump_link_queue_revision();
             }
-            let changed = !was_steering || shown.as_ref().map(|view| &view.player.full) != view.as_ref().map(|view| &view.player.full);
             *shown = view;
-            changed
+            (!was_steering || track_changed, !was_steering || queue_changed)
         };
         let shown = self.link.shown.borrow();
         let view = shown.as_ref().map(|view| &view.player);
@@ -636,22 +643,26 @@ impl Controller {
         player.set_repeat(full.map_or(0, |full| i32::from(full.repeat)));
         player.set_volume(full.map_or(0.0, |full| full.volume as f32));
         player.set_muted(false);
-        if changed {
+        if track_changed {
             let song = full.and_then(|full| full.now.as_ref()).map(song_of);
             player.set_has_track(song.is_some());
             player.set_track_id(song.as_ref().map_or("", |song| song.id.as_str()).into());
             player.set_track(song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)));
             player.set_context(full.map_or("", |full| full.context.as_str()).into());
             player.set_duration(song.as_ref().map_or(0.0, |song| song.duration as f32));
+            #[cfg(windows)]
+            self.media_track(song.as_ref());
+        }
+        if queue_changed {
             let (rows, queued) = full.map_or_else(|| (Vec::new(), 0), |full| (
                 full.queue.iter().map(|entry| self.link_track(&song_of(entry))).collect(),
                 full.queue.iter().take_while(|entry| entry.queued).count(),
             ));
             self.show_queue(rows, queued);
-            drop(shown);
+        }
+        drop(shown);
+        if track_changed {
             self.sync_playing();
-            #[cfg(windows)]
-            self.media_track(song.as_ref());
         }
         #[cfg(windows)]
         self.media_playing(confirmed_playing, position);
@@ -673,6 +684,14 @@ impl Controller {
 pub(crate) enum LinkChoice {
     Local(Option<Waiting>),
     Remote(LivePeer),
+}
+
+fn changed_link_rows(old: Option<&Full>, new: Option<&Full>) -> (bool, bool) {
+    match (old, new) {
+        (Some(old), Some(new)) => (old.now != new.now || old.context != new.context, old.queue != new.queue),
+        (None, None) => (false, false),
+        _ => (true, true),
+    }
 }
 
 fn song_of(entry: &Entry) -> Song {
@@ -950,5 +969,19 @@ fn undo_mark_file(path: &Path, stamp: &str, key: MarkKey, installed: &InstalledM
     position.handed_mark = None;
     if let Ok(bytes) = serde_json::to_vec(&position) {
         let _ = config::write_surely(path, &bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_progress_keeps_track_and_queue_widgets_in_place() {
+        let before = Full::fitted(0.0, None, std::iter::empty(), 0, "", false, 0, 0.9);
+        let mut after = Full { position: 25.0, volume: 0.7, ..before.clone() };
+        assert_eq!(changed_link_rows(Some(&before), Some(&after)), (false, false));
+        after.queue.push(Entry::default());
+        assert_eq!(changed_link_rows(Some(&before), Some(&after)), (false, true));
     }
 }
