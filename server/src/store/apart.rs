@@ -313,6 +313,9 @@ impl Store {
         let mut line = lines.next()?;
         if let Some(value) = line.strip_prefix("navidrome ") {
             store.navidrome = serde_json::from_slice(&unhex_any(value)?).ok()?;
+            if let Some(work) = store.navidrome.work.take() {
+                store.navidrome.queue(work);
+            }
             line = lines.next()?;
         }
         while let Some(rest) = line.strip_prefix("requests ") {

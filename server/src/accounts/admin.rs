@@ -4,7 +4,7 @@
 use nexus_core::nexus::account::{self, AccountId, DeviceId, DeviceKind, Email, Name, RequestHead, SessionId};
 use nexus_core::nexus::admin::{
     self, AccountCreated, Accounts as AccountPage, AdminDevice, Applied, CodeDelivery, Denial,
-    Devices, DiagnosticsDefault, ListAccounts, ListDevices, NamedChange, PasswordReset,
+    Devices, DiagnosticsDefault, ListAccounts, ListDevices, NamedChange,
     Refusal, Reply,
 };
 use nexus_core::nexus::kept::{ADMIN_PAGE_IDLE_MS, AdminAction, Bearer, DataChange, Fingerprint, GrantUse, LeaveFor, Status};
@@ -96,14 +96,29 @@ fn list_devices(keeper: &Keeper, after: Option<admin::DeviceCursor>, now: u64) -
     Devices::new(rows, more).ok_or(Refusal::NotDealtWith)
 }
 
+pub(super) fn check_removal(
+    keeper: &mut Keeper, request: &admin::DeleteAccount, hash: &Fingerprint, now: u64, seen: &Seen,
+) -> Result<(), Refusal> {
+    spend_inner(keeper, request, hash, now, None, seen, None, true)
+}
+
 pub(super) fn spend<T: admin::Change>(
+    keeper: &mut Keeper, request: &admin::Granted<T>, hash: &Fingerprint, now: u64,
+    reset_print: Option<&[u8; 32]>, seen: &Seen,
+    music: Option<(AccountId, crate::store::navidrome::Settings)>,
+) -> Result<(), Refusal> {
+    spend_inner(keeper, request, hash, now, reset_print, seen, music, false)
+}
+
+fn spend_inner<T: admin::Change>(
     keeper: &mut Keeper,
     request: &admin::Granted<T>,
     hash: &Fingerprint,
     now: u64,
     reset_print: Option<&[u8; 32]>,
     seen: &Seen,
-    work: Option<crate::store::navidrome::Work>,
+    music: Option<(AccountId, crate::store::navidrome::Settings)>,
+    check_only: bool,
 ) -> Result<(), Refusal> {
     let (number, device, mut actor) = caller(keeper, &request.head, hash)?;
     live_admin(keeper, &mut actor, request.head.restore, device, hash, now)?;
@@ -127,17 +142,7 @@ pub(super) fn spend<T: admin::Change>(
     let bearer = Bearer { device, hash, grant: Some(GrantUse { request_id: intent.request_id, secret: &request.grant }) };
     actor.request(request.head.restore, keeper.clock(now), |turn| turn.administer(bearer, action, named, other.as_mut()))
         .apply(|effects| {
-            if let Some(work) = work
-                && effects.updates.iter().any(|update| {
-                    update.data.account.id.get() == work.account
-                        && (update.data.account.status == Status::Off
-                            || update.data.account.status == Status::Deleted)
-                })
-            {
-                let mut settings = keeper.navidrome().clone();
-                settings.work = Some(work);
-                keeper.keep_navidrome(settings)?;
-            }
+            if check_only { return Ok(()); }
             let extra = reset_print.and_then(|print| {
                 let reset = effects.updates.iter().find(|update| update.change == DataChange::ResetPassword)?;
                 let code = reset.data.account.code?;
@@ -146,10 +151,14 @@ pub(super) fn spend<T: admin::Change>(
                     made_at: effects.high_water, until: code.expires,
                 })
             });
-            if forced.is_some() || reset_print.is_some() {
+            if forced.is_some() {
                 keeper.persist_device_revocation(effects, extra.as_slice(), now)
             } else {
-                keeper.persist(effects, extra.as_slice(), now)
+                let music = music.and_then(|(id, settings)| effects.updates.iter().any(|update| {
+                    update.data.account.id == id && (update.data.account.status == Status::Off
+                        || matches!(update.change, DataChange::ResetPassword | DataChange::DeleteAccount))
+                }).then_some(settings));
+                keeper.persist_with_navidrome(effects, extra.as_slice(), now, music)
             }
         })
         .map_err(not_dealt_with)?
@@ -270,17 +279,29 @@ impl Accounts {
         }).await)
     }
 
-    pub async fn reset_admin_password(&self, session: account::Session, request: admin::ResetPassword) -> Answer {
+    pub async fn reset_admin_password(self: &std::sync::Arc<Self>, session: account::Session, request: admin::ResetPassword) -> Answer {
         let hash = match self.admin_hash(&session, &request.head) {
             Ok(hash) => hash,
             Err(refusal) => return refused(refusal),
         };
         let admission = self.admission.clone();
         let clock = self.clock.clone();
-        flatten(self.desk.ask(move |keeper| {
+        let internal = self.music.internal.clone();
+        let id = request.change.account;
+        let prepared = self.desk.ask(move |keeper| {
             let (code, print) = setup::make_code(&setup::CodeKey::of(keeper)).ok_or(Refusal::NotDealtWith)?;
-            spend(keeper, &request, &hash, clock(), Some(&print), &admission.seen, None)?;
-            Ok(answer(Reply::Done(PasswordReset { code: CodeDelivery::Issued(code) })))
-        }).await)
+            let now = clock();
+            let cutoff = super::navidrome::prepare_cutoff(keeper, id, &internal, false, false, now);
+            spend(keeper, &request, &hash, now, Some(&print), &admission.seen, cutoff.settings)?;
+            Ok((code, cutoff.result))
+        }).await;
+        match prepared {
+            Ok(Ok((code, result))) => {
+                let problem = self.finish_for_page(result, true).await.err();
+                answer(Reply::Done(admin::NavidromePasswordReset { code: CodeDelivery::Issued(code), navidrome: problem }))
+            }
+            Ok(Err(why)) => refused(why),
+            Err(_) => refused(super::music::busy()),
+        }
     }
 }

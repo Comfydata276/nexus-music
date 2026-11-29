@@ -56,13 +56,14 @@ pub struct MusicSide {
     pub internal: String,
     checks: std::sync::Arc<tokio::sync::Semaphore>,
     within: std::time::Duration,
-    pub(super) mutations: tokio::sync::RwLock<()>,
+    pub(super) running: super::navidrome::Running,
+    pub(super) native_slots: tokio::sync::Semaphore,
     pub(super) managed: tokio::sync::Mutex<crate::music::navidrome::SessionCache>,
 }
 
 impl MusicSide {
     pub fn new(client: MusicClient, internal: String) -> MusicSide {
-        MusicSide { client, internal, checks: std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)), within: CHECK_WITHIN, mutations: Default::default(), managed: Default::default() }
+        MusicSide { client, internal, checks: std::sync::Arc::new(tokio::sync::Semaphore::new(CHECKS_AT_ONCE)), within: CHECK_WITHIN, running: Default::default(), native_slots: tokio::sync::Semaphore::new(4), managed: Default::default() }
     }
 
     /// The same, with its own time for a check (the tests').
@@ -355,7 +356,6 @@ impl Accounts {
         let account::GrantedChange { head, request_id, change, grant } = request;
         let hash = Fingerprint::of(bearer.expose_bytes());
         self.admin_live(&head.speaks, head.restore, &hash)?;
-        let _managed = self.music.mutations.try_read().map_err(|_| busy())?;
         // S9-3: at most CHECKS_AT_ONCE under way; one more is "busy" at once, its grant unspent.
         let _checking = self.music.checks.clone().try_acquire_owned().map_err(|_| busy())?;
         let again = RequestHead { speaks: head.speaks, restore: head.restore };
@@ -428,6 +428,9 @@ impl Accounts {
                     let now = clock();
                     let (number, device, mut account) = caller(keeper, &again, &hash)?;
                     live_admin(keeper, &mut account, again.restore, device, &hash, now)?;
+                    if super::navidrome::pending_for(keeper, target_id) {
+                        return Err(Refusal::NotAllowed(Denial::Conflict));
+                    }
                     let mut other = target(keeper, number, target_id)?;
                     let bearer = Bearer { device, hash: &hash, grant: Some(GrantUse { request_id, secret: &grant }) };
                     account

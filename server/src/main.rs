@@ -212,6 +212,7 @@ fn run(settings: Settings) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        accounts.start_navidrome_retries();
         // The settings, none of them secret, and the id, which is not. What the owner typed is
         // written quoted and escaped, so that nothing in it can pass for another line.
         println!(

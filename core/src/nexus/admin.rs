@@ -310,7 +310,28 @@ object! { DiagnosticsDefault { enabled: bool } }
 
 object! { NewAccount { email: Email, name: Name } }
 object! { GetNavidrome { head: RequestHead } }
-object! { NavidromeSetting { name: Option<Name>, pending: Option<AccountId>, available: bool } }
+object! { NavidromeSetting { name: Option<Name>, pending: NavidromeJobs, available: bool } }
+object! {
+    NavidromeJob {
+        account: AccountId,
+        name: Option<Name>,
+        waiting: bool,
+        cutoff: bool,
+        retained: bool,
+        problem: Option<NavidromeProblem>,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct NavidromeJobs(pub Vec<NavidromeJob>);
+
+impl wire::Value for NavidromeJobs {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let rows = serde_json::from_str::<Vec<Box<RawValue>>>(raw.get()).map_err(|_| BadMessage::Form)?;
+        rows.iter().map(|row| NavidromeJob::read(row)).collect::<Result<_, _>>().map(Self)
+    }
+}
 object! { NavidromeAdmin { name: Name, password: MusicPassword } }
 object! { NavidromeNewAccount { email: Email, name: Name, username: Name } }
 object! { NavidromeNewUser { account: AccountId, username: Name } }
@@ -325,12 +346,13 @@ pub enum NavidromeChange {
     Renew(AccountId),
     Remove(AccountId),
     Resume(AccountId),
+    Abandon(AccountId),
 }
 
 impl wire::Value for NavidromeChange {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         let (tag, value) = Fields::read(raw)?.select(&[
-            "save", "forget", "add", "create", "renew", "remove", "resume",
+            "save", "forget", "add", "create", "renew", "remove", "resume", "abandon",
         ])?;
         match tag {
             "save" => NavidromeAdmin::read(value).map(Self::Save),
@@ -340,6 +362,7 @@ impl wire::Value for NavidromeChange {
             "renew" => AccountId::read(value).map(Self::Renew),
             "remove" => AccountId::read(value).map(Self::Remove),
             "resume" => AccountId::read(value).map(Self::Resume),
+            "abandon" => AccountId::read(value).map(Self::Abandon),
             _ => Err(BadMessage::Form),
         }
     }
@@ -349,7 +372,7 @@ impl NavidromeChange {
     pub fn account(&self) -> Option<AccountId> {
         match self {
             Self::Create(user) => Some(user.account),
-            Self::Renew(account) | Self::Remove(account) | Self::Resume(account) => Some(*account),
+            Self::Renew(account) | Self::Remove(account) | Self::Resume(account) | Self::Abandon(account) => Some(*account),
             _ => None,
         }
     }
@@ -360,8 +383,9 @@ pub type ChangeNavidrome = GrantedChange<NavidromeChange>;
 // A combined add always returns the Nexus account and its one-time code.
 object! { NavidromeAdded { account: AccountId, code: CodeDelivery, navidrome: Option<NavidromeProblem> } }
 object! { NavidromeApplied { navidrome: Option<NavidromeProblem>, nexus_changed: bool } }
+object! { NavidromePasswordReset { code: CodeDelivery, navidrome: Option<NavidromeProblem> } }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NavidromeProblem {
     LoginRefused,
@@ -375,6 +399,11 @@ pub enum NavidromeProblem {
     Pending,
     SaveFailed,
     Busy,
+    StillFinishing,
+    Rejected,
+    Unrecoverable,
+    Uncertain,
+    Abandoned,
 }
 
 impl wire::Value for NavidromeProblem {
@@ -391,6 +420,11 @@ impl wire::Value for NavidromeProblem {
             "pending" => Some(Self::Pending),
             "save_failed" => Some(Self::SaveFailed),
             "busy" => Some(Self::Busy),
+            "still_finishing" => Some(Self::StillFinishing),
+            "rejected" => Some(Self::Rejected),
+            "unrecoverable" => Some(Self::Unrecoverable),
+            "uncertain" => Some(Self::Uncertain),
+            "abandoned" => Some(Self::Abandoned),
             _ => None,
         })
     }
@@ -790,7 +824,8 @@ impl ResultBody for Devices {
     const MAX_BYTES: usize = LIST_REPLY_MAX_BYTES;
 }
 impl ResultBody for MusicServer {}
-impl ResultBody for NavidromeSetting {}
+impl ResultBody for NavidromeSetting { const MAX_BYTES: usize = LIST_REPLY_MAX_BYTES; }
+impl ResultBody for NavidromePasswordReset {}
 impl ResultBody for NavidromeAdded {}
 impl ResultBody for NavidromeApplied {}
 impl ResultBody for LidarrSetting {}

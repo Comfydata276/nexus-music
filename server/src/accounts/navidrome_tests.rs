@@ -20,6 +20,9 @@ struct Upstream {
     drop_create_reply: bool,
     writes: usize,
     logins: usize,
+    unavailable: bool,
+    reject_verification: bool,
+    delay: Duration,
 }
 
 struct Remote {
@@ -42,13 +45,20 @@ fn reply(status: StatusCode, body: Value) -> Response { (status, body.to_string(
 
 async fn handle(State(upstream): State<Arc<Mutex<Upstream>>>, method: Method, uri: Uri, bytes: Bytes) -> Response {
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let slow = upstream.lock().unwrap().slow;
+    let (slow, delay) = { let server = upstream.lock().unwrap(); (server.slow, server.delay) };
+    if !delay.is_zero() { tokio::time::sleep(delay).await; }
     if slow {
         tokio::time::sleep(Duration::from_secs(30)).await;
     }
     let mut server = upstream.lock().unwrap();
     let path = uri.path();
+    if server.unavailable {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"upstream offline"}));
+    }
     if path == "/rest/getUser" {
+        if server.reject_verification {
+            return reply(StatusCode::OK, json!({"subsonic-response":{"status":"failed","error":{"code":40}}}));
+        }
         let fields: std::collections::HashMap<_, _> = url::form_urlencoded::parse(&bytes).collect();
         if let Some(user) = server.users.iter().find(|user| fields["u"] == user.username) {
             let salt = account::MusicSalt::new(&fields["s"]).unwrap();
@@ -124,11 +134,13 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(test: &str, available: bool) -> Self {
+    fn new(test: &str, available: bool) -> Self { Self::with_timeout(test, available, Duration::from_millis(250)) }
+
+    fn with_timeout(test: &str, available: bool, timeout: Duration) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
-        let music = MusicSide::new(MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()).within(Duration::from_millis(250)), address);
+        let music = MusicSide::new(MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()).within(timeout), address);
         let (bench, made) = Bench::with_music(test, &[("operator@example.test", true)], music);
         let nexus_password = password().unwrap().to_string();
         let admin_password = password().unwrap();
@@ -217,6 +229,27 @@ impl Rig {
         decode(self.bench.runtime.block_on(self.bench.accounts.set_enabled_with_navidrome(self.session(), request)))
     }
 
+    fn status(&self, id: AccountId) -> nexus_core::nexus::kept::Status {
+        self.bench.runtime.block_on(self.bench.accounts.desk.ask(move |keeper|
+            keeper.load(id.get()).unwrap().state().status)).unwrap()
+    }
+
+    fn pending(&self, id: AccountId) -> bool {
+        self.setting().pending.0.iter().any(|job| job.account == id && job.waiting)
+    }
+
+    fn pass_mark(&self, name: &str) -> sha2::digest::Output<Sha256> {
+        let server = self.server.lock().unwrap();
+        Sha256::digest(server.users.iter().find(|user| user.username == name).unwrap().password.as_bytes())
+    }
+
+    fn remove(&mut self, account: AccountId) -> admin::NavidromeApplied {
+        let (request_id, grant) = self.grant(Action::DeleteAccount(account));
+        let request = admin::DeleteAccount { request_id, grant, head: bench::head(self.staff.restore),
+            change: admin::DeleteTarget { account } };
+        decode(self.bench.runtime.block_on(self.bench.accounts.delete_without_navidrome(self.session(), request)))
+    }
+
     fn owns(&self, id: AccountId) -> bool {
         let internal = self.bench.accounts.music.internal.clone();
         self.bench.runtime.block_on(self.bench.accounts.desk.ask(move |keeper|
@@ -285,7 +318,7 @@ fn duplicate_and_invalid_name_still_issue_nexus_code_and_allow_retry() {
     assert_eq!(duplicate.navidrome, Some(NavidromeProblem::NameTaken));
     assert!(matches!(duplicate.code, CodeDelivery::Issued(_)));
     assert!(!rig.owns(duplicate.account));
-    assert!(rig.setting().pending.is_none());
+    assert!(!rig.pending(duplicate.account));
     let invalid = rig.add("not usable / here", "invalid@example.test");
     assert_eq!(invalid.navidrome, Some(NavidromeProblem::InvalidName));
     assert!(matches!(invalid.code, CodeDelivery::Issued(_)));
@@ -302,13 +335,13 @@ fn an_unusable_create_reply_retains_the_password_and_resume_proves_ownership() {
     rig.save_admin();
     rig.server.lock().unwrap().drop_create_reply = true;
     let added = rig.add("interrupted", "interrupted@example.test");
-    assert_eq!(added.navidrome, Some(NavidromeProblem::Incompatible));
-    assert_eq!(rig.setting().pending, Some(added.account));
+    assert_eq!(added.navidrome, Some(NavidromeProblem::Uncertain));
+    assert!(rig.pending(added.account));
     assert!(!rig.owns(added.account));
     let resumed: admin::NavidromeApplied = rig.change(NavidromeChange::Resume(added.account));
     assert!(resumed.navidrome.is_none() && rig.owns(added.account));
     assert_eq!(rig.server.lock().unwrap().writes, 1);
-    assert_eq!(rig.setting().pending, None);
+    assert!(!rig.pending(added.account));
 }
 
 #[test]
@@ -319,7 +352,7 @@ fn a_failed_install_is_retried_from_the_durable_candidate_and_exact_user_id() {
         .execute_batch("CREATE TRIGGER reject_music BEFORE INSERT ON music_logins BEGIN SELECT RAISE(ABORT, 'test cut'); END;").unwrap())).unwrap();
     let added = rig.add("recover", "recover@example.test");
     assert_eq!(added.navidrome, Some(NavidromeProblem::SaveFailed));
-    assert_eq!(rig.setting().pending, Some(added.account));
+    assert!(rig.pending(added.account));
     rig.bench.runtime.block_on(rig.bench.accounts.desk.ask(|keeper| keeper.data().connection()
         .execute_batch("DROP TRIGGER reject_music").unwrap())).unwrap();
     let resumed: admin::NavidromeApplied = rig.change(NavidromeChange::Resume(added.account));
@@ -380,5 +413,159 @@ fn plain_delete_grant_cannot_be_promoted_to_remote_delete() {
     assert!(matches!(admin::read_reply::<admin::NavidromeApplied>(reply.status, reply.body.bytes()).unwrap(),
         Reply::Refused(admin::Refusal::NotAllowed(admin::Denial::GrantRequired))));
     assert!(rig.owns(account));
+    assert_eq!(rig.server.lock().unwrap().writes, 1);
+}
+
+
+#[test]
+fn switch_off_commits_with_unrelated_pending_work_and_without_ownership() {
+    use nexus_core::nexus::kept::Status;
+    let mut rig = Rig::new("nav-off-always", true);
+    rig.save_admin();
+    let first = rig.add("first", "first@example.test").account;
+    let second = rig.add("second", "second@example.test").account;
+    let third = rig.add("third", "third@example.test").account;
+    rig.bench.runtime.block_on(rig.bench.accounts.desk.ask(move |keeper| {
+        keeper.data().connection().execute("UPDATE music_logins SET navidrome_owner = NULL WHERE account = ?1",
+            [third.get() as i64]).unwrap();
+    })).unwrap();
+    rig.server.lock().unwrap().unavailable = true;
+    assert!(rig.switch(first, false).nexus_changed && rig.pending(first));
+    assert!(rig.switch(second, false).nexus_changed && rig.pending(second));
+    let unproved = rig.switch(third, false);
+    assert!(unproved.nexus_changed);
+    assert_eq!(unproved.navidrome, Some(NavidromeProblem::UserChanged));
+    for id in [first, second, third] { assert_eq!(rig.status(id), Status::Off); }
+}
+
+#[test]
+fn abandoned_and_terminal_changes_do_not_lock_the_account_or_other_accounts() {
+    use nexus_core::nexus::kept::Status;
+    let mut rig = Rig::new("nav-abandon-terminal", true);
+    rig.save_admin();
+    let first = rig.add("first", "first@example.test").account;
+    rig.server.lock().unwrap().unavailable = true;
+    assert!(rig.switch(first, false).nexus_changed && rig.pending(first));
+    rig.server.lock().unwrap().unavailable = false;
+    let other = rig.add("other", "other@example.test");
+    assert_eq!(other.navidrome, None);
+    let abandoned: admin::NavidromeApplied = rig.change(NavidromeChange::Abandon(first));
+    assert_eq!(abandoned.navidrome, Some(NavidromeProblem::Abandoned));
+    let setting = rig.setting();
+    let outcome = setting.pending.0.iter().find(|job| job.account == first).unwrap();
+    assert_eq!(outcome.name.as_ref().unwrap().as_str(), "first");
+    assert!(!outcome.waiting);
+    assert!(rig.switch(first, true).nexus_changed);
+    assert_eq!(rig.status(first), Status::On);
+    rig.server.lock().unwrap().unavailable = true;
+    assert!(rig.switch(other.account, false).nexus_changed && rig.pending(other.account));
+    {
+        let mut server = rig.server.lock().unwrap();
+        server.unavailable = false;
+        server.users.retain(|user| user.username != "other");
+    }
+    let resumed: admin::NavidromeApplied = rig.change(NavidromeChange::Resume(other.account));
+    assert_eq!(resumed.navidrome, Some(NavidromeProblem::UserChanged));
+    assert!(!rig.pending(other.account));
+}
+
+#[test]
+fn unchecked_removal_rotates_the_remote_password_and_names_the_retained_user() {
+    let mut rig = Rig::new("nav-retire", true);
+    rig.save_admin();
+    let id = rig.add("retained", "retained@example.test").account;
+    let old = rig.pass_mark("retained");
+    assert_eq!(rig.remove(id).navidrome, None);
+    assert_eq!(rig.status(id), nexus_core::nexus::kept::Status::Deleted);
+    assert_ne!(rig.pass_mark("retained"), old);
+    let setting = rig.setting();
+    let outcome = setting.pending.0.iter().find(|job| job.account == id).unwrap();
+    assert!(outcome.retained && !outcome.waiting);
+    assert_eq!(outcome.name.as_ref().unwrap().as_str(), "retained");
+}
+
+#[test]
+fn automatic_cutoffs_retry_at_the_deadline_and_keep_work_after_account_removal() {
+    let mut rig = Rig::new("nav-scheduled", true);
+    rig.save_admin();
+    let off = rig.add("off", "off@example.test").account;
+    let removed = rig.add("removed", "removed@example.test").account;
+    let off_before = rig.pass_mark("off");
+    let removed_before = rig.pass_mark("removed");
+    rig.server.lock().unwrap().unavailable = true;
+    assert_eq!(rig.switch(off, false).navidrome, Some(NavidromeProblem::Unreachable));
+    assert_eq!(rig.remove(removed).navidrome, Some(NavidromeProblem::Unreachable));
+    assert_eq!(rig.status(removed), nexus_core::nexus::kept::Status::Deleted);
+    assert!(rig.pending(removed));
+    let bench = &rig.bench;
+    let due = bench.runtime.block_on(bench.accounts.desk.ask(move |keeper|
+        keeper.navidrome().jobs.get(&off.get()).unwrap().due)).unwrap();
+    assert_eq!(due, bench::START + 60_000);
+    rig.server.lock().unwrap().unavailable = false;
+    bench.advance(59_999);
+    bench.runtime.block_on(bench.accounts.retry_navidrome(false));
+    assert_eq!(rig.pass_mark("off"), off_before);
+    bench.advance(1);
+    bench.runtime.block_on(bench.accounts.retry_navidrome(false));
+    for _ in 0..100 {
+        if !rig.pending(off) && !rig.pending(removed) { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!rig.pending(off) && !rig.pending(removed));
+    assert_ne!(rig.pass_mark("off"), off_before);
+    assert_ne!(rig.pass_mark("removed"), removed_before);
+}
+
+#[test]
+fn manual_renewal_withholds_the_old_login_until_the_new_password_is_saved() {
+    let mut rig = Rig::new("nav-withhold", true);
+    rig.save_admin();
+    let id = rig.add("renew", "renew@example.test").account;
+    rig.server.lock().unwrap().reject_verification = true;
+    let reply: admin::NavidromeApplied = rig.change(NavidromeChange::Renew(id));
+    assert_eq!(reply.navidrome, Some(NavidromeProblem::Uncertain));
+    assert!(rig.pending(id));
+    let recovery = rig.bench.runtime.block_on(rig.bench.accounts.desk.ask(move |keeper|
+        keeper.load(id.get()).unwrap().state().music_recovery)).unwrap();
+    assert_eq!(recovery, Some(nexus_core::nexus::kept::MusicRecovery::RotateManaged));
+    rig.server.lock().unwrap().reject_verification = false;
+    rig.bench.runtime.block_on(rig.bench.accounts.retry_navidrome(true));
+    assert!(rig.pending(id), "startup must leave manual renewal to the administrator");
+    let done: admin::NavidromeApplied = rig.change(NavidromeChange::Resume(id));
+    assert_eq!(done.navidrome, None);
+    assert!(!rig.pending(id));
+}
+
+#[test]
+fn admin_password_reset_renews_managed_navidrome_and_issues_a_nexus_code() {
+    let mut rig = Rig::new("nav-admin-reset", true);
+    rig.save_admin();
+    let id = rig.add("reset", "reset@example.test").account;
+    let old = rig.pass_mark("reset");
+    let (request_id, grant) = rig.grant(Action::ResetPassword(id));
+    let request = admin::ResetPassword { request_id, grant, head: bench::head(rig.staff.restore),
+        change: admin::AccountTarget { account: id } };
+    let reply: admin::NavidromePasswordReset = decode(rig.bench.runtime.block_on(
+        rig.bench.accounts.reset_admin_password(rig.session(), request)));
+    assert!(matches!(reply.code, CodeDelivery::Issued(_)));
+    assert_eq!(reply.navidrome, None);
+    assert_ne!(rig.pass_mark("reset"), old);
+}
+
+#[test]
+fn six_slow_cold_create_calls_finish_after_the_page_returns_still_finishing() {
+    let mut rig = Rig::with_timeout("nav-slow-cold-add", true, Duration::from_secs(2));
+    rig.save_admin();
+    rig.bench.runtime.block_on(async { rig.bench.accounts.music.managed.lock().await.signed_in = None; });
+    rig.server.lock().unwrap().delay = Duration::from_millis(1_250);
+    let reply = rig.add("slow", "slow@example.test");
+    assert_eq!(reply.navidrome, Some(NavidromeProblem::StillFinishing));
+    assert!(matches!(reply.code, CodeDelivery::Issued(_)));
+    for _ in 0..100 {
+        if !rig.pending(reply.account) { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!rig.pending(reply.account));
+    assert!(rig.owns(reply.account));
     assert_eq!(rig.server.lock().unwrap().writes, 1);
 }

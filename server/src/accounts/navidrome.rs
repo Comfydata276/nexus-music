@@ -1,7 +1,7 @@
 //! Admin-only Navidrome account management. Any remote write starts with a
 //! durable intention, and the writer never waits for a Navidrome request.
 
-use std::time::Duration;
+use std::{collections::HashSet, sync::{Arc, Mutex}, time::Duration};
 
 use hmac::{Hmac, KeyInit, Mac};
 use nexus_core::nexus::{
@@ -14,17 +14,39 @@ use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use super::{
-    admin::{make_account, spend},
+    admin::{check_removal, make_account, spend},
     music::{answer, busy, caller, live_admin, not_dealt_with, refused, target},
     session::{Accounts, Answer},
     setup::random,
 };
 use crate::{
-    music::navidrome::{self as native, Native, SessionCache},
+    music::navidrome::{self as native, Native},
     store::{keeper::Keeper, navidrome::{self, Admin, Work, WorkKind}},
 };
 
-const WITHIN: Duration = Duration::from_secs(7);
+const PAGE_WAIT: Duration = Duration::from_secs(7);
+const WORK_WITHIN: Duration = Duration::from_secs(16);
+const REMOVAL_FIRST_ATTEMPT: Duration = Duration::from_secs(5);
+const RETRY_SECONDS: [u64; 4] = [60, 300, 900, 3600];
+
+#[derive(Default)]
+pub(super) struct Running(Arc<Mutex<HashSet<u64>>>);
+
+struct Operation(Arc<Mutex<HashSet<u64>>>, u64);
+
+impl Running {
+    fn claim(&self, account: u64) -> Option<Operation> {
+        self.0.lock().unwrap().insert(account).then(|| Operation(self.0.clone(), account))
+    }
+
+    fn includes(&self, account: u64) -> bool {
+        self.0.lock().unwrap().contains(&account)
+    }
+}
+
+impl Drop for Operation {
+    fn drop(&mut self) { self.0.lock().unwrap().remove(&self.1); }
+}
 
 fn scope_email() -> Email {
     Email::new("navidrome-operation@kept-apart.invalid").expect("a static grant scope")
@@ -57,8 +79,10 @@ pub(super) fn binding(
     mac.update(&keeper.navidrome().revision.to_be_bytes());
     if let Some(id) = change.account() {
         // A pending removal belongs to a tombstone and can still be resumed.
-        if matches!(change, NavidromeChange::Resume(_)) && pending_for(keeper, id) {
-            let pending = serde_json::to_vec(&keeper.navidrome().work).map_err(not_dealt_with)?;
+        if matches!(change, NavidromeChange::Resume(_) | NavidromeChange::Abandon(_)) {
+            let current = keeper.navidrome().jobs.get(&id.get()).ok_or(Refusal::NotAllowed(Denial::Conflict))?;
+            // Scheduling counters may move while a confirmation is open.
+            let pending = serde_json::to_vec(&current.kind).map_err(not_dealt_with)?;
             mac.update(&pending);
         } else {
             let selected = target(keeper, actor.state().id.get(), id)?;
@@ -81,7 +105,7 @@ pub(super) fn bound_secret(binding: &[u8; 32], secret: &GrantSecret) -> GrantSec
 }
 
 pub(super) fn pending_for(keeper: &Keeper, id: AccountId) -> bool {
-    keeper.navidrome().work.as_ref().is_some_and(|work| work.account == id.get())
+    keeper.navidrome().jobs.contains_key(&id.get())
 }
 
 type KnownAdmin = (u64, String, Zeroizing<String>);
@@ -108,11 +132,10 @@ fn start_work(
     keeper: &mut Keeper, account: AccountId, internal: &str, username: String,
     kind: WorkKind,
 ) -> Result<Work, NavidromeProblem> {
-    if keeper.navidrome().work.is_some() { return Err(Pending); }
     let kept = keeper.load(account.get()).map_err(|_| SaveFailed)?;
     let mut work = Work {
         account: account.get(), restore: keeper.restore(), count: kept.state().music_login,
-        internal: internal.to_owned(), username, kind,
+        internal: internal.to_owned(), username, kind, cutoff: false, retain_user: false, failures: 0, due: 0,
     };
     if matches!(work.kind, WorkKind::Create { .. } | WorkKind::Renew { .. }) {
         let sealed = work.seal(keeper, &password()?).ok_or(SaveFailed)?;
@@ -125,6 +148,7 @@ fn start_work(
 }
 
 fn create_work(keeper: &mut Keeper, account: AccountId, internal: &str, username: Name) -> Result<Work, NavidromeProblem> {
+    if pending_for(keeper, account) { return Err(Pending); }
     if !native::valid_username(username.as_str()) { return Err(InvalidName); }
     saved_admin(keeper, internal)?;
     let kept = keeper.load(account.get()).map_err(|_| SaveFailed)?;
@@ -139,17 +163,69 @@ fn create_work(keeper: &mut Keeper, account: AccountId, internal: &str, username
     start_work(keeper, account, internal, username.as_str().to_owned(), kind)
 }
 
-fn remember(keeper: &mut Keeper, work: Option<Work>) -> Result<(), NavidromeProblem> {
+fn remember(keeper: &mut Keeper, work: Work) -> Result<Work, NavidromeProblem> {
     let mut settings = keeper.navidrome().clone();
-    settings.work = work;
-    keeper.keep_navidrome(settings).map_err(|_| SaveFailed)
+    settings.queue(work.clone());
+    keeper.keep_navidrome(settings).map_err(|_| SaveFailed)?;
+    Ok(work)
+}
+
+pub(super) struct Cutoff {
+    pub settings: Option<(AccountId, navidrome::Settings)>,
+    pub result: Result<Option<Work>, NavidromeProblem>,
+}
+
+pub(super) fn prepare_cutoff(
+    keeper: &mut Keeper, id: AccountId, internal: &str, deleting: bool, retain_user: bool, now: u64,
+) -> Cutoff {
+    let Ok(kept) = keeper.load(id.get()) else {
+        return Cutoff { settings: None, result: Err(SaveFailed) };
+    };
+    if !kept.state().music_managed && !deleting {
+        return Cutoff { settings: None, result: Ok(None) };
+    }
+    let mut settings = keeper.navidrome().clone();
+    if !kept.state().music_managed && retain_user {
+        if settings.jobs.contains_key(&id.get()) {
+            return Cutoff { settings: None, result: Err(Pending) };
+        }
+        return Cutoff { settings: None, result: Ok(None) };
+    }
+    let result = navidrome::owner(keeper, id, internal).map_err(|_| SaveFailed)
+        .and_then(|owner| owner.ok_or(UserChanged))
+        .and_then(|(user_id, name)| {
+            let deleting_remote = deleting && !retain_user;
+            let prior = settings.jobs.get(&id.get()).filter(|work| {
+                !deleting_remote && work.internal == internal && work.restore == keeper.restore()
+                    && matches!(&work.kind, WorkKind::Renew { user_id: prior, .. } if *prior == user_id)
+            });
+            let mut work = match prior {
+                Some(work) => work.clone(),
+                None => start_work(keeper, id, internal, name,
+                    if deleting_remote { WorkKind::Remove { user_id } }
+                    else { WorkKind::Renew { user_id, candidate: Vec::new(), switching_off: false } }
+                )?,
+            };
+            work.cutoff = true;
+            work.retain_user = retain_user;
+            work.due = 0;
+            Ok(work)
+        });
+    match &result {
+        Ok(work) => settings.queue(work.clone()),
+        Err(problem) => {
+            settings.jobs.remove(&id.get());
+            settings.note(id.get(), navidrome::last_username(keeper, id), true, false, Some(*problem), now);
+        }
+    }
+    Cutoff { settings: Some((id, settings)), result: result.map(Some) }
 }
 
 enum Plan {
     Save { change: admin::NavidromeAdmin, revision: u64 },
     Done,
-    Work(Result<Work, NavidromeProblem>, bool),
-    Added(AccountId, account::OneTimeCode, Result<Work, NavidromeProblem>),
+    Work(Result<Option<Work>, NavidromeProblem>, bool),
+    Added(AccountId, account::OneTimeCode, Result<Option<Work>, NavidromeProblem>),
 }
 
 impl Accounts {
@@ -159,28 +235,32 @@ impl Accounts {
             let saved = keeper.navidrome();
             let name = Admin::saved(keeper).map_err(not_dealt_with)?.and_then(|admin| Name::new(&admin.name));
             let available = saved_admin(keeper, &internal).is_ok();
-            Ok(admin::NavidromeSetting {
-                name, available, pending: saved.work.as_ref().and_then(|work| AccountId::new(work.account)),
-            })
+            let jobs = saved.jobs.iter().filter_map(|(&id, work)| Some(admin::NavidromeJob {
+                account: AccountId::new(id)?, name: Name::new(&work.username), waiting: true,
+                cutoff: work.closing(), retained: false, problem: None,
+            })).chain(saved.outcomes.iter().filter_map(|(&id, outcome)| Some(admin::NavidromeJob {
+                account: AccountId::new(id)?, name: outcome.username.as_deref().and_then(Name::new),
+                waiting: false, cutoff: outcome.cutoff, retained: outcome.retained, problem: outcome.problem,
+            }))).collect();
+            Ok(admin::NavidromeSetting { name, available, pending: admin::NavidromeJobs(jobs) })
         }).await
     }
 
-    pub async fn change_navidrome(&self, session: account::Session, request: ChangeNavidrome) -> Answer {
+    pub async fn change_navidrome(self: &Arc<Self>, session: account::Session, request: ChangeNavidrome) -> Answer {
         match self.changing_navidrome(session, request).await {
             Ok(result) => result,
             Err(reason) => refused(reason),
         }
     }
 
-    async fn changing_navidrome(&self, session: account::Session, request: ChangeNavidrome) -> Result<Answer, Refusal> {
+    async fn changing_navidrome(self: &Arc<Self>, session: account::Session, request: ChangeNavidrome) -> Result<Answer, Refusal> {
         let hash = self.admin_hash(&session, &request.head)?;
-        let _write = self.music.mutations.try_write().map_err(|_| busy())?;
-        let mut cache = self.music.managed.lock().await;
         let internal = self.music.internal.clone();
         let head = account::RequestHead { speaks: request.head.speaks, restore: request.head.restore };
         let again = hash.clone();
         let clock = self.clock.clone();
         let admission = self.admission.clone();
+        let running = self.clone();
         let resuming = matches!(&request.change, NavidromeChange::Resume(_));
         let plan = self.desk.ask(move |keeper| {
             let now = clock();
@@ -194,21 +274,21 @@ impl Accounts {
                     let request = admin::Granted { head, request_id, grant, change: admin::NewAccount { email: add.email, name: add.name } };
                     spend(keeper, &request, &hash, now, None, &admission.seen, None)?;
                     let (account, code) = make_account(keeper, &request.change, now)?;
-                    let result = create_work(keeper, account, &internal, add.username).and_then(|work| {
-                        remember(keeper, Some(work.clone()))?;
-                        Ok(work)
-                    });
+                    let result = create_work(keeper, account, &internal, add.username)
+                        .and_then(|work| remember(keeper, work)).map(Some);
                     Ok(Plan::Added(account, code, result))
                 }
                 NavidromeChange::Remove(account) => {
                     let request = admin::Granted { head, request_id, grant, change: admin::DeleteTarget { account } };
-                    let work = removal(keeper, account, &internal);
-                    let work = match work {
-                        Ok(work) => work,
-                        Err(reason) => return Ok(Plan::Work(Err(reason), false)),
-                    };
-                    spend(keeper, &request, &hash, now, None, &admission.seen, Some(work.clone()))?;
-                    Ok(Plan::Work(Ok(work), true))
+                    let cutoff = prepare_cutoff(keeper, account, &internal, true, false, now);
+                    if cutoff.result.is_err() {
+                        return Ok(Plan::Work(cutoff.result, false));
+                    }
+                    if running.music.running.includes(account.get()) {
+                        return Err(busy());
+                    }
+                    spend(keeper, &request, &hash, now, None, &admission.seen, cutoff.settings)?;
+                    Ok(Plan::Work(cutoff.result, true))
                 }
                 change => {
                     let request = admin::Granted { head, request_id, grant,
@@ -220,33 +300,45 @@ impl Accounts {
                             Admin::forget(keeper, now).map_err(not_dealt_with)?;
                             return Ok(Plan::Done);
                         }
-                        NavidromeChange::Create(create) => create_work(keeper, create.account, &internal, create.username),
-                        NavidromeChange::Renew(account) => renewal(keeper, account, &internal, false),
-                        NavidromeChange::Resume(account) => return Ok(Plan::Work(
-                            keeper.navidrome().work.clone().filter(|work| work.account == account.get()).ok_or(UserChanged), false,
-                        )),
+                        NavidromeChange::Create(create) => create_work(keeper, create.account, &internal, create.username)
+                            .and_then(|work| remember(keeper, work)).map(Some),
+                        NavidromeChange::Renew(account) => {
+                            if pending_for(keeper, account) { Err(Pending) }
+                            else {
+                                renewal(keeper, account, &internal)
+                                    .and_then(|work| stage_renewal(keeper, work, now)).map(Some)
+                            }
+                        }
+                        NavidromeChange::Resume(account) => Ok(keeper.navidrome().jobs.get(&account.get()).cloned()),
+                        NavidromeChange::Abandon(account) => {
+                            if running.music.running.includes(account.get()) {
+                                return Ok(Plan::Work(Err(StillFinishing), false));
+                            }
+                            if let Some(work) = keeper.navidrome().jobs.get(&account.get()).cloned() {
+                                settle(keeper, &work, Some(Abandoned), now).map_err(not_dealt_with)?;
+                            }
+                            return Ok(Plan::Work(Err(Abandoned), false));
+                        }
                         NavidromeChange::Add(_) | NavidromeChange::Remove(_) => unreachable!(),
                     };
-                    Ok(Plan::Work(result.and_then(|work| {
-                        remember(keeper, Some(work.clone()))?;
-                        Ok(work)
-                    }), false))
+                    Ok(Plan::Work(result, false))
                 }
             }
         }).await.map_err(|_| busy())??;
-        let api = Native { client: &self.music.client, address: &self.music.internal };
         let result = match plan {
             Plan::Done => {
-                cache.signed_in = None;
+                if let Ok(mut cache) = self.music.managed.try_lock() { cache.signed_in = None; }
                 applied(None, false)
             }
             Plan::Save { change, revision } => {
+                let api = Native { client: &self.music.client, address: &self.music.internal };
                 let check = async {
+                    let mut cache = self.music.managed.lock().await;
                     let login = cache.login(&api, change.name.as_str(), change.password.expose()).await?;
                     api.check_admin(&login).await?;
                     Ok(login)
                 };
-                match tokio::time::timeout(WITHIN, check).await.unwrap_or(Err(Unreachable)) {
+                match tokio::time::timeout(PAGE_WAIT, check).await.unwrap_or(Err(Unreachable)) {
                     Err(reason) => applied(Some(reason), false),
                     Ok(login) => {
                         let clock = self.clock.clone();
@@ -262,205 +354,360 @@ impl Accounts {
                                 .map_err(not_dealt_with)?;
                             Ok(revision)
                         }).await.map_err(|_| busy())??;
-                        cache.signed_in = Some((revision, std::time::Instant::now(), login));
+                        if let Ok(mut cache) = self.music.managed.try_lock() {
+                            cache.signed_in = Some((revision, std::time::Instant::now(), login));
+                        }
                         applied(None, false)
                     }
                 }
             }
-            Plan::Work(work, changed) => applied(self.finish_plan(work, &api, &mut cache, resuming).await.err(), changed),
+            Plan::Work(work, changed) => applied(self.finish_for_page(work, resuming).await.err(), changed),
             Plan::Added(account, code, work) => answer(Reply::Done(admin::NavidromeAdded {
                 account, code: CodeDelivery::Issued(code),
-                navidrome: self.finish_plan(work, &api, &mut cache, false).await.err(),
+                navidrome: self.finish_for_page(work, false).await.err(),
             })),
         };
         Ok(result)
     }
 
-    pub async fn set_enabled_with_navidrome(&self, session: account::Session, request: admin::SetAccountEnabled) -> Answer {
-        match self.switching(session, request).await {
-            Ok(reply) => reply,
-            Err(reason) => refused(reason),
-        }
-    }
-
-    async fn switching(&self, session: account::Session, request: admin::SetAccountEnabled) -> Result<Answer, Refusal> {
-        let hash = self.admin_hash(&session, &request.head)?;
-        let _write = self.music.mutations.try_write().map_err(|_| busy())?;
-        let mut cache = self.music.managed.lock().await;
+    pub async fn set_enabled_with_navidrome(self: &Arc<Self>, session: account::Session, request: admin::SetAccountEnabled) -> Answer {
+        let hash = match self.admin_hash(&session, &request.head) {
+            Ok(hash) => hash,
+            Err(reason) => return refused(reason),
+        };
         let clock = self.clock.clone();
         let internal = self.music.internal.clone();
         let admission = self.admission.clone();
-        let work = self.desk.ask(move |keeper| {
+        let staged = self.desk.ask(move |keeper| {
             let id = request.change.account;
             let now = clock();
             let (number, device, mut actor) = caller(keeper, &request.head, &hash)?;
             live_admin(keeper, &mut actor, request.head.restore, device, &hash, now)?;
             let selected = target(keeper, number, id)?;
             let state = selected.as_ref().unwrap_or(&actor).state();
-            if pending_for(keeper, id) {
-                return Ok(Err(Pending));
+            if request.change.enabled && pending_for(keeper, id) {
+                return Ok((Err(Pending), false));
             }
-            let work = if state.music_managed && !request.change.enabled && state.status == Status::On {
-                match renewal(keeper, id, &internal, true) {
-                    Ok(work) => Some(work),
-                    Err(reason) => return Ok(Err(reason)),
-                }
+            let cutoff = if !request.change.enabled && state.status == Status::On {
+                prepare_cutoff(keeper, id, &internal, false, false, now)
             } else {
-                None
+                Cutoff { settings: None, result: Ok(None) }
             };
-            spend(keeper, &request, &hash, now, None, &admission.seen, work.clone())?;
-            Ok(Ok(work))
-        }).await.map_err(|_| busy())??;
-        match work {
-            Err(reason) => Ok(applied(Some(reason), false)),
-            Ok(None) => Ok(applied(None, true)),
-            Ok(Some(work)) => {
-                let api = Native { client: &self.music.client, address: &self.music.internal };
-                Ok(applied(self.finish_plan(Ok(work), &api, &mut cache, false).await.err(), true))
-            }
+            spend(keeper, &request, &hash, now, None, &admission.seen, cutoff.settings)?;
+            Ok((cutoff.result, true))
+        }).await;
+        match staged {
+            Ok(Ok((work, changed))) => applied(self.finish_for_page(work, true).await.err(), changed),
+            Ok(Err(reason)) => refused(reason),
+            Err(_) => refused(busy()),
         }
     }
 
-    pub async fn delete_without_navidrome(&self, session: account::Session, request: admin::DeleteAccount) -> Answer {
+    pub async fn delete_without_navidrome(self: &Arc<Self>, session: account::Session, request: admin::DeleteAccount) -> Answer {
         let hash = match self.admin_hash(&session, &request.head) {
             Ok(hash) => hash,
             Err(reason) => return refused(reason),
         };
-        let Ok(_guard) = self.music.mutations.try_write() else { return refused(busy()); };
+        // Even if the browser disconnects, a started removal finishes its local step.
+        let accounts = self.clone();
+        let mut task = tokio::spawn(async move { accounts.remove_and_keep_user(hash, request).await });
+        match tokio::time::timeout(PAGE_WAIT, &mut task).await {
+            Ok(Ok(Ok(reply))) => reply,
+            Ok(Ok(Err(reason))) => refused(reason),
+            Ok(Err(_)) => refused(Refusal::NotDealtWith),
+            Err(_) => applied(Some(StillFinishing), false),
+        }
+    }
+
+    async fn remove_and_keep_user(
+        self: &Arc<Self>, hash: nexus_core::nexus::kept::Fingerprint, request: admin::DeleteAccount,
+    ) -> Result<Answer, Refusal> {
+        let id = request.change.account;
+        let active = self.music.running.claim(id.get());
+        let clock = self.clock.clone();
+        let internal = self.music.internal.clone();
+        let admission = self.admission.clone();
+        let exclusive = active.is_some();
+        let (request, hash, staged) = self.desk.ask(move |keeper| {
+            let now = clock();
+            check_removal(keeper, &request, &hash, now, &admission.seen)?;
+            let cutoff = prepare_cutoff(keeper, id, &internal, true, true, now);
+            if cutoff.result == Err(Pending) {
+                return Ok((request, hash, Some(Err(Pending))));
+            }
+            if exclusive && let Ok(Some(mut work)) = cutoff.result.clone() {
+                // Durable candidate first. A crash before Nexus removal leaves a
+                // live account whose new password the retry can install.
+                work.retain_user = false;
+                let work = stage_renewal(keeper, work, now).map_err(not_dealt_with)?;
+                return Ok((request, hash, Some(Ok(work))));
+            }
+            spend(keeper, &request, &hash, now, None, &admission.seen, cutoff.settings)?;
+            Ok((request, hash, match cutoff.result { Ok(None) => None, Ok(Some(_)) => Some(Err(StillFinishing)), Err(err) => Some(Err(err)) }))
+        }).await.map_err(|_| busy())??;
+        let Some(staged) = staged else { return Ok(applied(None, true)); };
+        let work = match staged {
+            Ok(work) if exclusive => work,
+            Ok(_) => return Ok(applied(Some(StillFinishing), true)),
+            Err(Pending) => return Ok(applied(Some(Pending), false)),
+            Err(reason) => return Ok(applied(Some(reason), true)),
+        };
+        let remote = tokio::time::timeout(REMOVAL_FIRST_ATTEMPT, self.remote(&work, true))
+            .await.unwrap_or(Err(StillFinishing));
         let clock = self.clock.clone();
         let admission = self.admission.clone();
-        super::music::flatten(self.desk.ask(move |keeper| {
+        let result = self.desk.ask(move |keeper| {
             let now = clock();
-            let (_, device, mut actor) = caller(keeper, &request.head, &hash)?;
-            live_admin(keeper, &mut actor, request.head.restore, device, &hash, now)?;
-            if pending_for(keeper, request.change.account) {
-                return Err(Refusal::NotAllowed(Denial::Conflict));
+            let mut settings = keeper.navidrome().clone();
+            let mut finished = settings.jobs.get(&id.get()).cloned().ok_or(Refusal::NotDealtWith)?;
+            finished.retain_user = true;
+            let reason = remote.err();
+            if reason.is_none() || reason.is_some_and(terminal) {
+                settings.settle(&finished, reason, now);
+            } else {
+                retry(&mut finished, now);
+                settings.queue(finished);
             }
-            spend(keeper, &request, &hash, clock(), None, &admission.seen, None)?;
-            Ok(answer(Reply::Done(admin::Applied {})))
-        }).await)
+            spend(keeper, &request, &hash, now, None, &admission.seen, Some((id, settings)))?;
+            Ok(reason)
+        }).await.map_err(|_| busy())??;
+        drop(active);
+        Ok(applied(result, true))
     }
 
-    async fn finish_plan(
-        &self, work: Result<Work, NavidromeProblem>, api: &Native<'_>, cache: &mut SessionCache, resuming: bool,
+    pub(super) async fn finish_for_page(
+        self: &Arc<Self>, work: Result<Option<Work>, NavidromeProblem>, resuming: bool,
     ) -> Result<(), NavidromeProblem> {
-        let work = work?;
-        let result = tokio::time::timeout(WITHIN, self.run_work(work, api, cache, resuming)).await.unwrap_or(Err(Unreachable));
-        if result == Err(LoginRefused) {
-            cache.signed_in = None;
+        let Some(work) = work? else { return Ok(()); };
+        let Some(active) = self.music.running.claim(work.account) else { return Err(StillFinishing); };
+        let accounts = self.clone();
+        let mut task = tokio::spawn(async move { accounts.complete(work, resuming, active).await });
+        match tokio::time::timeout(PAGE_WAIT, &mut task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(SaveFailed),
+            Err(_) => Err(StillFinishing),
         }
-        result
     }
 
-    async fn run_work(
-        &self, mut work: Work, api: &Native<'_>, cache: &mut SessionCache, resuming: bool,
-    ) -> Result<(), NavidromeProblem> {
-        let snapshot = work.clone();
-        let internal = api.address.to_owned();
-        let prepared = self.desk.ask(move |keeper| {
-            if keeper.navidrome().work.as_ref() != Some(&snapshot) || snapshot.internal != internal
-                || snapshot.restore != keeper.restore() {
-                return Err(Pending);
+    /// The retry loop holds only a weak reference between passes so it cannot
+    /// keep the server or the writer alive after shutdown.
+    pub fn start_navidrome_retries(self: &Arc<Self>) {
+        let accounts = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut startup = true;
+            loop {
+                let Some(server) = accounts.upgrade() else { break; };
+                server.retry_navidrome(startup).await;
+                startup = false;
+                drop(server);
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            let current = keeper.load(snapshot.account).map_err(|_| SaveFailed)?;
-            let status = current.state().status;
-            let ready = match &snapshot.kind {
-                WorkKind::Remove { .. } => status == Status::Deleted,
-                WorkKind::Renew { switching_off: true, .. } => status == Status::Off,
-                _ => status != Status::Deleted,
-            };
-            if !ready {
-                // The process stopped between staging a switch/removal and committing
-                // the Nexus change. No upstream call was made for that intention.
-                remember(keeper, None)?;
-                return Err(UserChanged);
-            }
-            if let WorkKind::Create { user_id: Some(id), .. } | WorkKind::Renew { user_id: id, .. } = &snapshot.kind
-                && navidrome::installed(keeper, &snapshot, id)
-            {
-                remember(keeper, None)?;
-                return Ok(None);
-            }
-            let secret = match snapshot.kind {
-                WorkKind::Remove { .. } => None,
-                _ => Some(snapshot.open(keeper).ok_or(SaveFailed)?),
-            };
-            Ok(Some((saved_admin(keeper, &internal)?, secret)))
-        }).await.map_err(|_| SaveFailed)??;
-        let Some(((revision, admin, admin_password), secret)) = prepared else { return Ok(()); };
-        let login = match cache.admin(api, revision, &admin, &admin_password).await {
-            Ok(login) => login,
-            Err(reason) => {
-                if !resuming && matches!(&work.kind, WorkKind::Create { user_id: None, .. }) {
-                    self.clear_work().await?;
+        });
+    }
+
+    pub(super) async fn retry_navidrome(self: &Arc<Self>, startup: bool) {
+        let now = (self.clock)();
+        let internal = self.music.internal.clone();
+        let Ok(jobs) = self.desk.ask(move |keeper| {
+            let mut settings = keeper.navidrome().clone();
+            let stale: Vec<_> = settings.jobs.values().filter(|work|
+                work.restore != keeper.restore() || work.internal != internal
+            ).cloned().collect();
+            let mut changed = !stale.is_empty();
+            for work in stale { settings.settle(&work, Some(Unrecoverable), now); }
+            if startup {
+                for work in settings.jobs.values_mut().filter(|work| work.closing() && work.due > now) {
+                    work.due = now;
+                    changed = true;
                 }
-                return Err(reason);
             }
-        };
-        let owner = match &mut work.kind {
-            WorkKind::Create { name, email, user_id, .. } => {
-                let secret = secret.as_deref().ok_or(SaveFailed)?;
-                let id = match user_id.take() {
-                    Some(id) => id,
-                    None => match api.create(login, &work.username, name, email, secret).await {
-                        Ok(id) => id,
-                        Err(NameTaken) if resuming => match api.login(&work.username, secret, false).await {
-                            Ok(created) => created.id,
-                            Err(LoginRefused) => {
-                                self.clear_work().await?;
-                                return Err(NameTaken);
-                            }
-                            Err(reason) => return Err(reason),
-                        },
-                        Err(reason @ (NameTaken | LoginRefused | Busy)) => {
-                            self.clear_work().await?;
-                            return Err(reason);
-                        }
-                        Err(reason) => return Err(reason),
-                    },
-                };
-                *user_id = Some(id.clone());
-                let durable = work.clone();
-                self.desk.ask(move |keeper| remember(keeper, Some(durable))).await.map_err(|_| SaveFailed)??;
-                api.confirm_created(login, &id, &work.username).await?;
-                Some(id)
+            if changed && keeper.keep_navidrome(settings).is_err() {
+                return Vec::new();
             }
-            WorkKind::Renew { user_id, .. } => {
-                api.renew(login, user_id, &work.username, secret.as_deref().ok_or(SaveFailed)?).await?;
-                Some(user_id.clone())
+            keeper.navidrome().jobs.values().filter(|work| work.closing() && work.due <= now)
+                .cloned().collect::<Vec<_>>()
+        }).await else { return; };
+        let mut remaining = self.music.native_slots.available_permits();
+        for work in jobs {
+            if remaining == 0 { break; }
+            if let Some(active) = self.music.running.claim(work.account) {
+                remaining -= 1;
+                let server = self.clone();
+                tokio::spawn(async move { let _ = server.complete(work, true, active).await; });
             }
-            WorkKind::Remove { user_id } => {
-                api.remove(login, user_id, &work.username).await?;
-                None
-            }
-        };
-        if owner.is_some() {
-            api.verify_password(&work.username, secret.as_deref().ok_or(SaveFailed)?).await?;
         }
+    }
+
+    async fn complete(&self, work: Work, resuming: bool, _active: Operation) -> Result<(), NavidromeProblem> {
+        let observed = self.remote(&work, resuming).await;
+        let failure = observed.as_ref().err().copied();
         let clock = self.clock.clone();
         self.desk.ask(move |keeper| {
-            if let Some(id) = owner {
-                navidrome::install(keeper, &work, &id, secret.as_deref().ok_or(SaveFailed)?, clock()).map_err(|_| SaveFailed)?;
+            let now = clock();
+            let Some(mut current) = keeper.navidrome().jobs.get(&work.account).cloned() else {
+                return Err(UserChanged);
+            };
+            if !same_job(&current, &work) { return Err(UserChanged); }
+            match observed {
+                Ok(Some((id, password))) => {
+                    let account = keeper.load(work.account).map_err(|_| SaveFailed)?;
+                    if account.state().status != Status::Deleted
+                        && !navidrome::installed(keeper, &current, &id)
+                        && navidrome::install(keeper, &current, &id, &password, now).is_err()
+                    {
+                        if current.closing() {
+                            retry(&mut current, now);
+                            let _ = replace(keeper, current);
+                        }
+                        return Err(SaveFailed);
+                    }
+                    settle(keeper, &current, None, now)?;
+                }
+                Ok(None) => settle(keeper, &current, None, now)?,
+                Err(reason) if terminal(reason) => settle(keeper, &current, Some(reason), now)?,
+                Err(_) if current.closing() => {
+                    retry(&mut current, now);
+                    replace(keeper, current)?;
+                }
+                Err(_) => {}
             }
-            remember(keeper, None)
+            failure.map_or(Ok(()), Err)
         }).await.map_err(|_| SaveFailed)?
     }
 
-    async fn clear_work(&self) -> Result<(), NavidromeProblem> {
-        self.desk.ask(|keeper| remember(keeper, None)).await.map_err(|_| SaveFailed)?
+    async fn remote(
+        &self, work: &Work, resuming: bool,
+    ) -> Result<Option<(String, Zeroizing<String>)>, NavidromeProblem> {
+        let Ok(_slot) = self.music.native_slots.try_acquire() else { return Err(Busy); };
+        tokio::time::timeout(WORK_WITHIN, self.remote_within(work, resuming)).await.unwrap_or(Err(Unreachable))
+    }
+
+    async fn remote_within(
+        &self, work: &Work, resuming: bool,
+    ) -> Result<Option<(String, Zeroizing<String>)>, NavidromeProblem> {
+        let snapshot = work.clone();
+        let internal = self.music.internal.clone();
+        let prepared = self.desk.ask(move |keeper| {
+            let Some(current) = keeper.navidrome().jobs.get(&snapshot.account).filter(|work| same_job(work, &snapshot)).cloned()
+                else { return Err(UserChanged); };
+            if current.restore != keeper.restore() || current.internal != internal { return Err(Unrecoverable); }
+            let account = keeper.load(current.account).map_err(|_| SaveFailed)?;
+            let deleted = account.state().status == Status::Deleted;
+            if (matches!(current.kind, WorkKind::Create { .. }) && deleted)
+                || (matches!(current.kind, WorkKind::Remove { .. }) && !deleted)
+                || matches!(current.kind, WorkKind::Renew { switching_off: true, .. }) && account.state().status != Status::Off {
+                return Err(UserChanged);
+            }
+            if let WorkKind::Create { user_id: Some(id), .. } | WorkKind::Renew { user_id: id, .. } = &current.kind
+                && navidrome::installed(keeper, &current, id) { return Ok(None); }
+            let password = if matches!(current.kind, WorkKind::Remove { .. }) { None }
+                else { Some(current.open(keeper).ok_or(Unrecoverable)?) };
+            Ok(Some((current, saved_admin(keeper, &internal)?, password)))
+        }).await.map_err(|_| SaveFailed)??;
+        let Some((mut current, (revision, admin, admin_password), password)) = prepared else { return Ok(None); };
+        let api = Native { client: &self.music.client, address: &self.music.internal };
+        let login = {
+            let mut cache = self.music.managed.lock().await;
+            cache.admin(&api, revision, &admin, &admin_password).await?.clone()
+        };
+        let remote = async {
+            let id = match &mut current.kind {
+                WorkKind::Create { name, email, user_id, .. } => {
+                    let candidate = password.as_deref().ok_or(SaveFailed)?;
+                    let id = match user_id.take() {
+                        Some(id) => id,
+                        None => match api.create(&login, &current.username, name, email, candidate).await {
+                            Ok(id) => id,
+                            Err(NameTaken) if resuming => match api.login(&current.username, candidate, false).await {
+                                Ok(created) => created.id,
+                                Err(LoginRefused) => return Err(NameTaken),
+                                Err(reason) => return Err(reason),
+                            },
+                            Err(reason) => return Err(reason),
+                        },
+                    };
+                    *user_id = Some(id.clone());
+                    let known = current.clone();
+                    self.desk.ask(move |keeper| {
+                        let mut job = keeper.navidrome().jobs.get(&known.account).filter(|job| same_job(job, &known))
+                            .cloned().ok_or(UserChanged)?;
+                        job.kind = known.kind;
+                        replace(keeper, job)
+                    }).await.map_err(|_| SaveFailed)??;
+                    api.confirm_created(&login, &id, &current.username).await?;
+                    id
+                }
+                WorkKind::Renew { user_id, .. } => {
+                    api.renew(&login, user_id, &current.username, password.as_deref().ok_or(SaveFailed)?).await?;
+                    user_id.clone()
+                }
+                WorkKind::Remove { user_id } => {
+                    api.remove(&login, user_id, &current.username).await?;
+                    return Ok(None);
+                }
+            };
+            let password = password.ok_or(SaveFailed)?;
+            api.verify_password(&current.username, &password).await?;
+            Ok(Some((id, password)))
+        }.await;
+        if matches!(remote, Err(LoginRefused)) {
+            let mut cache = self.music.managed.lock().await;
+            if cache.signed_in.as_ref().is_some_and(|(saved, _, _)| *saved == revision) { cache.signed_in = None; }
+        }
+        remote
     }
 }
 
-fn renewal(keeper: &mut Keeper, id: AccountId, internal: &str, switching_off: bool) -> Result<Work, NavidromeProblem> {
-    if !switching_off { saved_admin(keeper, internal)?; }
-    let (user_id, name) = navidrome::owner(keeper, id, internal).map_err(|_| SaveFailed)?.ok_or(UserChanged)?;
-    start_work(keeper, id, internal, name, WorkKind::Renew { user_id, candidate: Vec::new(), switching_off })
+fn same_job(current: &Work, previous: &Work) -> bool {
+    if current.same_operation(previous) { return true; }
+    matches!((&current.kind, &previous.kind), (
+        WorkKind::Create { candidate: a, .. }, WorkKind::Create { candidate: b, .. }
+    ) if a == b && current.account == previous.account && current.restore == previous.restore)
 }
 
-fn removal(keeper: &mut Keeper, id: AccountId, internal: &str) -> Result<Work, NavidromeProblem> {
+fn terminal(reason: NavidromeProblem) -> bool {
+    matches!(reason, NameTaken | InvalidName | UserChanged | Rejected | Unrecoverable | Incompatible)
+}
+
+fn retry(work: &mut Work, now: u64) {
+    let index = usize::from(work.failures).min(RETRY_SECONDS.len() - 1);
+    work.failures = work.failures.saturating_add(1);
+    work.due = now.saturating_add(RETRY_SECONDS[index] * 1000);
+}
+
+fn settle(keeper: &mut Keeper, work: &Work, reason: Option<NavidromeProblem>, now: u64) -> Result<(), NavidromeProblem> {
+    let mut settings = keeper.navidrome().clone();
+    settings.settle(work, reason, now);
+    keeper.keep_navidrome(settings).map_err(|_| SaveFailed)
+}
+
+fn replace(keeper: &mut Keeper, work: Work) -> Result<(), NavidromeProblem> {
+    let mut settings = keeper.navidrome().clone();
+    settings.jobs.insert(work.account, work);
+    keeper.keep_navidrome(settings).map_err(|_| SaveFailed)
+}
+
+fn renewal(keeper: &mut Keeper, id: AccountId, internal: &str) -> Result<Work, NavidromeProblem> {
     saved_admin(keeper, internal)?;
     let (user_id, name) = navidrome::owner(keeper, id, internal).map_err(|_| SaveFailed)?.ok_or(UserChanged)?;
-    start_work(keeper, id, internal, name, WorkKind::Remove { user_id })
+    start_work(keeper, id, internal, name, WorkKind::Renew { user_id, candidate: Vec::new(), switching_off: false })
+}
+
+fn stage_renewal(keeper: &mut Keeper, work: Work, now: u64) -> Result<Work, NavidromeProblem> {
+    use nexus_core::nexus::kept::{DataChange, Effects, MusicRecovery, Update};
+    let account = keeper.load(work.account).map_err(|_| SaveFailed)?;
+    let mut apart = account.apart();
+    let mut data = account.rows();
+    apart.account.music_recovery = Some(MusicRecovery::RotateManaged);
+    data.account.music_recovery = apart.account.music_recovery;
+    let effects = Effects { high_water: now, updates: vec![Update {
+        apart_first: apart.clone(), apart_last: apart, data,
+        change: DataChange::Keep, music: Some(MusicRecovery::RotateManaged),
+    }] };
+    let mut settings = keeper.navidrome().clone();
+    settings.queue(work.clone());
+    keeper.persist_with_navidrome(&effects, &[], now, Some(settings)).map_err(|_| SaveFailed)?;
+    Ok(work)
 }
 
 fn applied(reason: Option<NavidromeProblem>, nexus_changed: bool) -> Answer {

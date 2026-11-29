@@ -289,6 +289,7 @@ function adminStandIn() {
   let navidromeName = null;
   let music = "set";
   let navidromeFailure = null;
+  let navidromeJobs = [];
   const id = "18446744073709551615";
   const answer = (result, status = 200) => new Response(JSON.stringify(result), { status });
   const done = result => answer({ done: result });
@@ -322,7 +323,7 @@ function adminStandIn() {
         (hasSession ? "23" : "null") + '}],"more":false}}');
     }
     if (path === "/nexus/api/admin/music-server") return done({ internal: internalAddress, public: publicAddress });
-    if (path === "/nexus/api/admin/navidrome") return done({ name: navidromeName, pending: null, available: Boolean(navidromeName) });
+    if (path === "/nexus/api/admin/navidrome") return done({ name: navidromeName, pending: navidromeJobs, available: Boolean(navidromeName) });
     if (path === "/nexus/api/admin/diagnostics-default") return done({ enabled: diagnostics });
     if (path === "/nexus/api/admin/lidarr") return done({ address: lidarrAddress, configured: lidarrConfigured });
     if (path === "/nexus/api/admin/grant") {
@@ -373,6 +374,10 @@ function adminStandIn() {
       navidromeFailure = null;
       if (!problem && change.save) navidromeName = change.save.name;
       if (Object.hasOwn(change, "forget")) navidromeName = null;
+      if (change.abandon) {
+        navidromeJobs = navidromeJobs.map(job => ({ ...job, waiting: false, problem: "abandoned" }));
+        return done({ navidrome: "abandoned" });
+      }
       if (!problem && (change.add || change.create)) music = "managed";
       if (!problem && change.remove) hasAccount = false;
       if (change.add) return done({ account: 4, code: { issued: nextCode }, navidrome: problem });
@@ -389,6 +394,7 @@ function adminStandIn() {
     setNavidrome(name) { navidromeName = name; },
     setMusic(state) { music = state; },
     failNavidrome(reason) { navidromeFailure = reason; },
+    navidromeJobs(rows) { navidromeJobs = rows; },
   };
 }
 
@@ -1176,4 +1182,53 @@ test("delete checkbox is limited to managed accounts and the choice changes the 
   assert.equal(typed.page.from("delete-navidrome-field").hidden, true);
   assert.match(typed.page.from("accounts-list").textContent, /Navidrome login typed in/);
   assert.match(html, /Their playlists, favourites and play history in Navidrome are deleted with it/);
+});
+
+
+test("waiting cutoff is visible and password confirmation is required to abandon the exact change", async () => {
+  const mock = adminStandIn();
+  mock.setMusic("managed_unavailable");
+  mock.navidromeJobs([{
+    account: 44, name: "retained-listener", waiting: true, cutoff: true, retained: false, problem: null,
+  }]);
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  assert.match(page.from("navidrome-jobs").textContent, /retained-listener.*devices can still play.*retries automatically/);
+  page.press("navidrome-jobs", "Abandon this Navidrome change");
+  assert.match(page.from("grant-summary").textContent, /retained-listener.*nobody may hold its password/);
+  await page.submit("grant-form");
+  assert.equal(mock.calls.length, 0);
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.deepEqual(mock.calls.at(-1).payload, { abandon: 44 });
+  assert.match(page.from("navidrome-jobs").textContent, /Set a password or delete the user/);
+  assert.equal(page.button("navidrome-jobs", "Abandon this Navidrome change"), undefined);
+});
+
+test("a continued add reports still finishing with its Nexus code and without a failure", async () => {
+  const mock = adminStandIn();
+  mock.setNavidrome("music-administrator");
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  mock.failNavidrome("still_finishing");
+  page.submit("create-form", { "create-name": "Sample Listener", "create-email": "sample@example.test" });
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("code-value").textContent, code);
+  assert.match(page.from("code-result").textContent, /still finishing/);
+  assert.doesNotMatch(page.from("code-result").textContent, /failed|could not/i);
+});
+
+test("unchecked removal reports the retained username and how to keep using it", async () => {
+  const mock = adminStandIn();
+  mock.setMusic("managed");
+  mock.navidromeJobs([{ account: 44, name: "nav-user", waiting: false, cutoff: true, retained: true, problem: null }]);
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  page.press("accounts-list", "Remove account");
+  assert.match(page.from("grant-note").textContent, /renew its password to end device access/);
+  assert.match(page.from("navidrome-jobs").textContent, /nav-user stays in Navidrome.*Nobody has its password now.*Set one/);
 });

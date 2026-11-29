@@ -844,6 +844,13 @@ impl Keeper {
     /// code for `ResetPassword`; a device's description). If this fails, the answer is not
     /// given and the account is loaded again before it is used.
     pub fn persist(&mut self, effects: &Effects, extra: &[Change<'_>], now: u64) -> Result<(), Failed> {
+        self.persist_with_navidrome(effects, extra, now, None)
+    }
+
+    pub(crate) fn persist_with_navidrome(
+        &mut self, effects: &Effects, extra: &[Change<'_>], now: u64,
+        navidrome: Option<super::navidrome::Settings>,
+    ) -> Result<(), Failed> {
         self.heal()?;
         self.observe_store_time(effects.high_water);
         let high_water = self.high_water;
@@ -852,8 +859,9 @@ impl Keeper {
             // the mark once its minute is out (12.3; the ruling of 13:59).
             let due = now.saturating_sub(self.store.mark_at) >= MARK_EVERY_MS || now < self.store.mark_at;
             let clock_due = effects.clock_mark_due(self.store.high_water);
-            if clock_due || (self.changes > self.store.mark && due) {
+            if navidrome.is_some() || clock_due || (self.changes > self.store.mark && due) {
                 let mut next = self.store.clone();
+                if let Some(navidrome) = navidrome { next.navidrome = navidrome; }
                 next.high_water = high_water;
                 if due && self.changes > self.store.mark {
                     next.mark = self.changes;
@@ -909,6 +917,7 @@ impl Keeper {
             }
         }
         let mut next = self.store.clone();
+        if let Some(navidrome) = navidrome { next.navidrome = navidrome; }
         next.high_water = high_water;
         next.mark = self.changes;
         for (update, &number) in effects.updates.iter().zip(&numbers) {

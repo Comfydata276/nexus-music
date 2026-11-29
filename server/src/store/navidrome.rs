@@ -1,9 +1,12 @@
 //! Secrets and the one in-progress native operation, kept in the apart store.
 //! The local ownership ID commits in the same SQLite transaction as the music login.
 
+use std::collections::BTreeMap;
+
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::{Aead, Payload}};
 use nexus_core::nexus::{
     account::{AccountId, Name},
+    admin::NavidromeProblem,
     kept::{DataChange, Effects, MusicRecovery, Status, Update},
     music::{CredentialBinding, MusicInstallation, NONCE_BYTES, SealingKey},
 };
@@ -20,7 +23,42 @@ use super::{data::Change, keeper::Keeper};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     pub revision: u64,
+    // Read the original single in-flight entry on an upgrade from S20's first cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<Work>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub jobs: BTreeMap<u64, Work>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outcomes: BTreeMap<u64, Outcome>,
+}
+
+impl Settings {
+    pub fn queue(&mut self, work: Work) {
+        self.outcomes.remove(&work.account);
+        self.jobs.insert(work.account, work);
+    }
+
+    pub fn settle(&mut self, work: &Work, problem: Option<NavidromeProblem>, now: u64) {
+        self.jobs.remove(&work.account);
+        self.note(work.account, Some(work.username.clone()), work.closing(), work.retain_user && problem.is_none(), problem, now);
+    }
+
+    pub fn note(&mut self, account: u64, username: Option<String>, cutoff: bool, retained: bool, problem: Option<NavidromeProblem>, now: u64) {
+        if self.outcomes.len() >= 100 && !self.outcomes.contains_key(&account)
+            && let Some((&oldest, _)) = self.outcomes.iter().min_by_key(|(_, outcome)| outcome.at) {
+            self.outcomes.remove(&oldest);
+        }
+        self.outcomes.insert(account, Outcome { username, cutoff, retained, problem, at: now });
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Outcome {
+    pub username: Option<String>,
+    pub cutoff: bool,
+    pub retained: bool,
+    pub problem: Option<NavidromeProblem>,
+    at: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +78,14 @@ pub(crate) struct Work {
     pub internal: String,
     pub username: String,
     pub kind: WorkKind,
+    #[serde(default)]
+    pub cutoff: bool,
+    #[serde(default)]
+    pub retain_user: bool,
+    #[serde(default)]
+    pub failures: u8,
+    #[serde(default)]
+    pub due: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +150,15 @@ impl Admin {
 }
 
 impl Work {
+    pub fn closing(&self) -> bool {
+        self.cutoff || matches!(self.kind, WorkKind::Renew { switching_off: true, .. } | WorkKind::Remove { .. })
+    }
+
+    pub fn same_operation(&self, other: &Self) -> bool {
+        self.account == other.account && self.restore == other.restore && self.count == other.count
+            && self.internal == other.internal && self.username == other.username && self.kind == other.kind
+    }
+
     pub fn seal(&self, keeper: &Keeper, password: &str) -> Option<Vec<u8>> {
         seal(&*work_key(keeper)?, &self.binding(keeper), password)
     }
@@ -163,6 +218,13 @@ fn open(key: &[u8; 32], binding: &[u8], sealed: &[u8]) -> Option<Zeroizing<Strin
     let cipher = XChaCha20Poly1305::new(key.into());
     let plain = cipher.decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad: binding }).ok()?;
     String::from_utf8(plain).map(Zeroizing::new).map_err(|error| drop(Zeroizing::new(error.into_bytes()))).ok()
+}
+
+pub(crate) fn last_username(keeper: &Keeper, account: AccountId) -> Option<String> {
+    keeper.data().connection().query_row(
+        "SELECT name FROM music_logins WHERE account = ?1",
+        [i64::try_from(account.get()).ok()?], |row| row.get(0),
+    ).ok()
 }
 
 pub(crate) fn owner(keeper: &mut Keeper, account: AccountId, internal: &str) -> Result<Option<(String, String)>, ()> {
@@ -275,13 +337,14 @@ mod tests {
         let mut work = Work {
             account: account.get(), restore: keeper.restore(), count: 0,
             internal: INTERNAL.into(), username: "member".into(),
+            cutoff: false, retain_user: false, failures: 0, due: 0,
             kind: WorkKind::Create { name: "Member".into(), email: "member@example.test".into(),
                 candidate: Vec::new(), user_id: user_id.map(str::to_owned) },
         };
         let sealed = work.seal(keeper, candidate).unwrap();
         let WorkKind::Create { candidate, .. } = &mut work.kind else { unreachable!() };
         *candidate = sealed;
-        keeper.keep_navidrome(Settings { work: Some(work.clone()), ..Settings::default() }).unwrap();
+        keeper.keep_navidrome(Settings { jobs: [(work.account, work.clone())].into(), ..Settings::default() }).unwrap();
         work
     }
 
@@ -294,7 +357,7 @@ mod tests {
         let (root, keeper, account, _) = fixture("cut-after-account");
         keeper.close();
         let mut keeper = root.keeper();
-        assert!(keeper.navidrome().work.is_none());
+        assert!(keeper.navidrome().jobs.is_empty());
         assert!(owner(&mut keeper, account, INTERNAL).unwrap().is_none());
         assert_eq!(keeper.load(account.get()).unwrap().state().music_login, 0);
     }
@@ -305,7 +368,7 @@ mod tests {
         intent(&mut keeper, account, &candidate, None);
         keeper.close();
         let mut keeper = root.keeper();
-        let work = keeper.navidrome().work.as_ref().unwrap();
+        let work = keeper.navidrome().jobs.get(&account.get()).unwrap();
         assert!(matches!(work.kind, WorkKind::Create { user_id: None, .. }));
         assert!(work.open(&keeper).is_some_and(|password| *password == *candidate));
         assert!(!contains(&super::super::apart::place(&root.state()), &candidate));
@@ -319,7 +382,7 @@ mod tests {
         intent(&mut keeper, account, &candidate, Some("remote-1"));
         keeper.close();
         let mut keeper = root.keeper();
-        let work = keeper.navidrome().work.clone().unwrap();
+        let work = keeper.navidrome().jobs.get(&account.get()).unwrap().clone();
         assert!(!installed(&mut keeper, &work, "remote-1"));
         assert!(work.open(&keeper).is_some_and(|password| *password == *candidate));
         install(&mut keeper, &work, "remote-1", &candidate, NOW).unwrap();
@@ -333,14 +396,14 @@ mod tests {
         install(&mut keeper, &work, "remote-1", &candidate, NOW).unwrap();
         keeper.close();
         let mut keeper = root.keeper();
-        let saved = keeper.navidrome().work.clone().unwrap();
+        let saved = keeper.navidrome().jobs.get(&account.get()).unwrap().clone();
         assert!(installed(&mut keeper, &saved, "remote-1"));
         assert_eq!(keeper.load(account.get()).unwrap().state().music_login, 1);
         assert_eq!(owner(&mut keeper, account, INTERNAL).unwrap().unwrap().0, "remote-1");
         keeper.keep_navidrome(Settings::default()).unwrap();
         keeper.close();
         let mut keeper = root.keeper();
-        assert!(keeper.navidrome().work.is_none());
+        assert!(keeper.navidrome().jobs.is_empty());
         assert!(owner(&mut keeper, account, INTERNAL).unwrap().is_some());
     }
 

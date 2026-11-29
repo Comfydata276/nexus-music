@@ -149,6 +149,9 @@ dd, li { overflow-wrap: anywhere; }
 .navidrome-checkbox input { width: 1.1rem; height: 1.1rem; min-height: 0; flex: none; accent-color: var(--accent); }
 .navidrome-settings { border-top: 1px solid var(--line); margin-top: 1rem; padding-top: .85rem; }
 .navidrome-settings h3 { margin-top: 0; }
+.navidrome-pending { padding: 1rem; border: 1px solid var(--line); border-radius: .75rem; }
+.navidrome-pending h2 { margin-top: 0; }
+.navidrome-job-note { color: #ffd2d5; }
 #change-status.change-error { color: #ffd2d5; font-weight: 650; }
 </style>
 </head>
@@ -186,6 +189,10 @@ dd, li { overflow-wrap: anywhere; }
       </div>
     </div>
     <p id="change-status" role="status" tabindex="-1"></p>
+    <section id="navidrome-pending" class="navidrome-pending" aria-labelledby="pending-navidrome-title" hidden>
+      <h2 id="pending-navidrome-title">Navidrome changes</h2>
+      <ul id="navidrome-jobs"></ul>
+    </section>
     <div id="sections">
       <article id="accounts-panel">
         <h2>Accounts</h2>
@@ -235,10 +242,6 @@ dd, li { overflow-wrap: anywhere; }
             </form>
           </details>
           <button id="navidrome-forget" type="button" class="secondary" hidden>Forget it</button>
-          <div id="navidrome-pending" hidden>
-            <p>Nexus has an unfinished Navidrome change. Resume it to check what happened and finish saving.</p>
-            <button id="navidrome-resume" type="button">Resume Navidrome change</button>
-          </div>
         </section>
       </article>
       <article>
@@ -433,6 +436,8 @@ dd, li { overflow-wrap: anywhere; }
   const navidromeForm = byId("navidrome-form");
   const createNavidrome = byId("create-navidrome-check");
   let navidrome = null;
+  let navidromeTimer;
+  let navidromeRead = 0;
   const lidarrForm = byId("lidarr-form");
   const lidarrDetails = byId("lidarr-details");
   const lidarrSettings = byId("lidarr-settings");
@@ -589,7 +594,7 @@ dd, li { overflow-wrap: anywhere; }
     constructor(message, reason) { super(message); this.reason = reason; }
   }
 
-  async function readAdmin(current, path, fields, max) {
+  async function readAdmin(current, path, fields, max, passive = false) {
     if (session !== current || !checkIdle()) throw new Error();
     const started = Date.now();
     const response = await post(path, json({
@@ -608,7 +613,7 @@ dd, li { overflow-wrap: anywhere; }
     }
     if (response.status === 200 && reply?.done && typeof reply.done === "object" &&
         !Array.isArray(reply.done) && reply.refused === undefined) {
-      current.lastUse = Math.max(current.lastUse, started);
+      if (!passive) current.lastUse = Math.max(current.lastUse, started);
       armIdleTimer();
       return reply.done;
     }
@@ -1090,13 +1095,20 @@ dd, li { overflow-wrap: anywhere; }
             enabled ? " sign in again." : " on all devices and stop them signing in.",
             !enabled && row.managed ? " Nexus will also renew their Navidrome password." : ""],
           { saved: result => result.navidrome ?
-              (result.nexus_changed ? "Nexus account switched off. " : "") + navidromeProblem(result) :
+              (result.nexus_changed && !enabled ? "Nexus account switched off. " + cutoffFeedback(result) + " " : "") + navidromeProblem(result) :
               enabled ? "Account switched on. They can sign in again." : "Account switched off.",
             refresh: "accounts-and-devices" });
       }));
     }
-    if (navidrome?.pending === account) {
-      buttons.append(makeButton("Resume Navidrome change", () => resumeNavidrome(account)));
+    const job = navidrome?.pending.find(item => item.account === account);
+    if (job?.waiting || job?.problem || job?.cutoff) {
+      const note = document.createElement("p");
+      note.className = "navidrome-job-note";
+      writeText(note, ...jobWords(job));
+      entry.append(note);
+    }
+    if (job?.waiting) {
+      navidromeActions(buttons, job);
     } else {
       if (row.music === "none_set" && navidrome?.available) {
         buttons.append(makeButton("Create their Navidrome account", () => openLogin(account, row, true)));
@@ -1107,14 +1119,18 @@ dd, li { overflow-wrap: anywhere; }
           ["Give ", ...personParts(row), " a new Navidrome password. Their devices will get the new login when they reconnect."],
           { saved: result => navidromeResult(result, "Navidrome password renewed."), refresh: "accounts" },
         )));
-      } else {
+      }
+      if (!row.managed || row.music === "managed_unavailable") {
         buttons.append(makeButton("Set their Navidrome login", () => openLogin(account, row)));
       }
     }
     buttons.append(
       makeButton("Reset password", () => reviewChange("reset-password", { account }, account, "Reset password",
-        ["Reset the password for ", ...personParts(row), ". They’ll need the new code to sign in again."],
-        { codeFor: row, saved: "Password reset.", refresh: "accounts" })),
+        ["Reset the password for ", ...personParts(row), ". They’ll need the new code to sign in again.",
+          row.managed ? " Nexus will also renew their Navidrome password." : ""],
+        { codeFor: row, saved: result => result.navidrome ?
+          "Nexus password reset. " + cutoffFeedback(result) + " " + navidromeProblem(result) : "Password reset.",
+          refresh: "accounts" })),
     );
     if (!own) {
       const admin = !row.admin;
@@ -1128,9 +1144,14 @@ dd, li { overflow-wrap: anywhere; }
         }),
         makeButton("Remove account", () => reviewChange("delete-account", { account }, account, "Remove account",
           ["Remove ", ...personParts(row), " and their listening history from Nexus."],
-          { note: "Any copy already downloaded stays where it was saved. You can’t undo this here.",
+          { note: row.managed ?
+              "Leave the box clear to keep their Navidrome user. Nexus will renew its password to end device access. You can’t undo the Nexus removal here." :
+              "Any copy already downloaded stays where it was saved. You can’t undo this here.",
             deleteNavidrome: row.managed ? account : null,
-            saved: result => navidromeResult(result, "Account removed."), refresh: "accounts-and-devices" }), true),
+            saved: result => result.navidrome ?
+              (result.nexus_changed ? "Nexus account removed. " + cutoffFeedback(result) + " " : "") + navidromeProblem(result) :
+              row.managed ? "Nexus account removed. See Navidrome changes for the retained username." : "Account removed.",
+            refresh: "accounts-and-devices" }), true),
       );
     }
     menu.append(summary, buttons);
@@ -1316,7 +1337,7 @@ dd, li { overflow-wrap: anywhere; }
       const change = { remove: proposed.options.deleteNavidrome };
       proposed = { ...proposed, path: "change-navidrome", change, action: { navidrome: change },
         options: { ...proposed.options, saved: result => result.navidrome ?
-          (result.nexus_changed ? "Nexus account removed. " : "") + navidromeProblem(result) : "Nexus and Navidrome accounts removed." } };
+          (result.nexus_changed ? "Nexus account removed. " + cutoffFeedback(result) + " " : "") + navidromeProblem(result) : "Nexus and Navidrome accounts removed." } };
     }
     const typed = grantPassword.value;
     grantPassword.value = "";
@@ -1355,7 +1376,7 @@ dd, li { overflow-wrap: anywhere; }
       if (session !== current) return;
       const confirmation = proposed.options.saved;
       const feedback = typeof confirmation === "function" ? confirmation(saved) : confirmation;
-      message(feedback, !proposed.options.codeFor, Boolean(saved.navidrome));
+      message(feedback, !proposed.options.codeFor, Boolean(saved.navidrome && saved.navidrome !== "still_finishing" && saved.navidrome !== "abandoned"));
       if (proposed.options.codeFor) {
         writeText(byId("code-result"), feedback);
         showCode(saved.code, proposed.options.codeFor);
@@ -1434,7 +1455,12 @@ dd, li { overflow-wrap: anywhere; }
     user_changed: "Nexus couldn’t confirm that it manages this Navidrome user. Check the user in Navidrome.",
     pending: "An unfinished Navidrome change needs attention. Open Music server to resume it.",
     save_failed: "Nexus couldn’t finish saving the Navidrome change. Open Music server to resume it.",
-    busy: "Navidrome is limiting requests. Wait a moment and try again.",
+    busy: "Navidrome is busy. Check Navidrome changes for the next step.",
+    still_finishing: "Nexus is still finishing this change. The result will appear on the account or under Navidrome changes.",
+    rejected: "Navidrome rejected the change. Check the user in Navidrome.",
+    unrecoverable: "Nexus can’t finish a change from the previous server address or data. Check the user in Navidrome.",
+    uncertain: "Nexus couldn’t confirm what Navidrome did. Check Navidrome changes to finish it.",
+    abandoned: "Navidrome change abandoned. Check Navidrome changes for the username and next step.",
   };
 
   function navidromeProblem(result) {
@@ -1449,25 +1475,89 @@ dd, li { overflow-wrap: anywhere; }
     reviewChange("change-navidrome", change, change, label, summary, options);
   }
 
-  async function loadNavidrome(current) {
+  const cutoffWords = "Their devices can still play music from Navidrome until the cutoff completes.";
+
+  function cutoffFeedback(result) {
+    return ["user_changed", "rejected", "unrecoverable", "incompatible"].includes(result.navidrome)
+      ? "Their devices may still be able to play. Check their access in Navidrome." : cutoffWords;
+  }
+
+  function jobWords(job) {
+    const name = job.name === null ? ["This Navidrome user"] : ["Navidrome user ", outside(job.name)];
+    if (job.waiting) return [...name, " is waiting. ", job.cutoff ?
+      cutoffWords + " Nexus retries automatically." : "Use Resume Navidrome change to finish it."];
+    if (job.cutoff && !job.problem && !job.retained) return [...name, ". The previous Navidrome login has been cut off."];
+    if (job.retained) return [...name, " stays in Navidrome. Nobody has its password now. Set one in Navidrome if the person should keep using it there."];
+    if (job.problem === "abandoned" || job.problem === "unrecoverable") {
+      return [...name, " may still exist. Nobody may hold its password. Set a password or delete the user in Navidrome. ",
+        job.cutoff ? "Their devices may still be able to play." : ""];
+    }
+    return [...name, ". ", navidromeProblem({ navidrome: job.problem }), job.cutoff ?
+      " Their devices may still be able to play. Check their access in Navidrome." : ""];
+  }
+
+  function navidromeActions(container, job) {
+    container.append(
+      makeButton("Resume Navidrome change", () => resumeNavidrome(job.account)),
+      makeButton("Abandon this Navidrome change", () => reviewNavidrome(
+        { abandon: job.account }, "Abandon this Navidrome change",
+        ["You can manage the Nexus account again. The Navidrome user ", outside(job.name ?? "shown here"),
+          " may still exist and nobody may hold its password. Set a password or delete the user in Navidrome."],
+        { saved: result => navidromeResult(result, "Navidrome change abandoned."), refresh: "accounts-and-devices" },
+      )),
+    );
+  }
+
+  async function loadNavidrome(current, passive = false) {
+    clearTimeout(navidromeTimer);
+    const generation = ++navidromeRead;
     const status = byId("navidrome-status");
     try {
-      const result = await readAdmin(current, "/nexus/api/admin/navidrome", {}, 4096);
-      if (session !== current) return;
-      if (typeof result.available !== "boolean" || (result.name !== null && typeof result.name !== "string")) throw new Error();
-      if (result.pending !== null) id(result.pending);
+      const result = await readAdmin(current, "/nexus/api/admin/navidrome", {}, 1024 * 1024, passive);
+      if (session !== current || generation !== navidromeRead) return;
+      if (typeof result.available !== "boolean" || (result.name !== null && typeof result.name !== "string") ||
+          !Array.isArray(result.pending)) throw new Error();
+      for (const job of result.pending) {
+        id(job.account);
+        if ((job.name !== null && typeof job.name !== "string") || typeof job.waiting !== "boolean" ||
+            typeof job.cutoff !== "boolean" || typeof job.retained !== "boolean" ||
+            (job.problem !== null && typeof job.problem !== "string")) throw new Error();
+      }
       navidrome = result;
       writeText(status, ...(result.name === null ? ["Administrator login is not set."] :
         [result.available ? "Set for " : "Set at a previous address for ", outside(result.name), "."]));
     } catch {
-      if (session !== current) return;
-      navidrome = null;
+      if (session !== current || generation !== navidromeRead) return;
       writeText(status, "Could not load the Navidrome administrator setting.");
     }
     byId("navidrome-forget").hidden = !navidrome?.name;
-    byId("navidrome-pending").hidden = !navidrome?.pending;
+    const list = byId("navidrome-jobs");
+    list.replaceChildren();
+    for (const job of navidrome?.pending ?? []) {
+      if (!job.waiting && !job.cutoff && !job.retained && !job.problem) continue;
+      const line = appendRow(list, ...jobWords(job));
+      if (job.waiting) {
+        const controls = document.createElement("div");
+        controls.className = "row-actions";
+        navidromeActions(controls, job);
+        line.append(controls);
+      }
+    }
+    byId("navidrome-pending").hidden = !list.children.length;
     writeText(byId("navidrome-save-label"), navidrome?.name ? "Change Navidrome administrator login" : "Set Navidrome administrator login");
     createFields();
+    if (navidrome?.pending.some(job => job.waiting)) {
+      navidromeTimer = setTimeout(async () => {
+        if (session !== current) return;
+        const prior = json(navidrome.pending);
+        await loadNavidrome(current, true);
+        if (session !== current || prior === json(navidrome.pending)) return;
+        resetPage(accountPage);
+        requests.replaceChildren();
+        accountNames.clear();
+        void loadAccounts();
+      }, 2500);
+    }
   }
 
   navidromeForm.addEventListener("submit", event => {
@@ -1496,10 +1586,6 @@ dd, li { overflow-wrap: anywhere; }
       { saved: result => navidromeResult(result, "Navidrome change finished."), refresh: "accounts-and-devices" });
   }
 
-  byId("navidrome-resume").addEventListener("click", () => {
-    if (navidrome?.pending) resumeNavidrome(navidrome.pending);
-  });
-
   createForm.addEventListener("submit", event => {
     event.preventDefault();
     const name = field("create-name");
@@ -1517,7 +1603,7 @@ dd, li { overflow-wrap: anywhere; }
       reviewNavidrome({ add: { name, email, username } }, "Add account",
         ["Add ", ...personParts({ name, email }), " and create their Navidrome account as ", outside(username), "."],
         { ...options, saved: result => result.navidrome ?
-          "Nexus account added. Could not finish creating their Navidrome account. " + navidromeProblem(result) :
+          "Nexus account added. " + navidromeProblem(result) :
           "Nexus and Navidrome accounts added." });
     } else {
       reviewChange("create-account", { name, email }, email, "Add account",
@@ -1753,6 +1839,8 @@ dd, li { overflow-wrap: anywhere; }
     accountNames.clear();
     musicAddress = null;
     navidrome = null;
+    clearTimeout(navidromeTimer);
+    navidromeRead++;
     usernameEdited = false;
     byId("navidrome-details").open = false;
     createFields();

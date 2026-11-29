@@ -22,6 +22,7 @@ struct LoginBody {
     token: String,
 }
 
+#[derive(Clone)]
 pub struct Login {
     pub id: String,
     pub username: String,
@@ -109,6 +110,7 @@ impl Native<'_> {
         match status {
             401 => return Err(LoginRefused),
             429 => return Err(Busy),
+            502 | 503 | 504 => return Err(Unreachable),
             200 => {}
             _ => return Err(Incompatible),
         }
@@ -131,6 +133,7 @@ impl Native<'_> {
             None => Err(Unreachable),
             Some((401 | 403, _)) => Err(LoginRefused),
             Some((429, _)) => Err(Busy),
+            Some((502 | 503 | 504, _)) => Err(Unreachable),
             Some(answer) => Ok(answer),
         }
     }
@@ -162,11 +165,12 @@ impl Native<'_> {
         let (status, body) = self.request(login, "/api/user", Method::POST, &body).await?;
         match status {
             400 if duplicate(&body) => Err(NameTaken),
+            400 | 405 | 422 | 501 => Err(Rejected),
             200 => {
-                let value: Value = serde_json::from_slice(&body).map_err(|_| Incompatible)?;
-                value["id"].as_str().filter(|id| valid_id(id)).map(str::to_owned).ok_or(Incompatible)
+                let value: Value = serde_json::from_slice(&body).map_err(|_| Uncertain)?;
+                value["id"].as_str().filter(|id| valid_id(id)).map(str::to_owned).ok_or(Uncertain)
             }
-            _ => Err(Incompatible),
+            _ => Err(Uncertain),
         }
     }
 
@@ -174,7 +178,7 @@ impl Native<'_> {
         if !valid_id(id) { return Err(UserChanged); }
         let (status, body) = self.request(login, &format!("/api/user/{id}"), Method::GET, &[]).await?;
         match status {
-            404 => Ok(None),
+            404 if native_not_found(&body) => Ok(None),
             200 => read_user(&body, id).map(Some),
             _ => Err(Incompatible),
         }
@@ -202,13 +206,13 @@ impl Native<'_> {
         ]).finish());
         let client = self.client.clone().within(Duration::from_secs(2));
         let (status, body) = client.ask_at(self.address, "/rest/getUser", &form).await.ok_or(Unreachable)?;
-        let response: Value = serde_json::from_slice(&body).map_err(|_| Incompatible)?;
+        let response: Value = serde_json::from_slice(&body).map_err(|_| Uncertain)?;
         let response = &response["subsonic-response"];
         if status == 200 && response["status"] == "ok"
             && response["user"]["username"].as_str() == Some(username) {
             return Ok(());
         }
-        Err(Incompatible)
+        Err(Uncertain)
     }
 
     pub async fn confirm_created(&self, login: &Login, id: &str, name: &str) -> Result<(), NavidromeProblem> {
@@ -224,13 +228,13 @@ impl Native<'_> {
             drop(Zeroizing::new(value));
         }
         let (status, reply) = self.request(login, &format!("/api/user/{id}"), Method::PUT, &body).await?;
-        if status != 200 { return Err(if status == 404 { UserChanged } else { Incompatible }); }
-        let after = read_user(&reply, id)?;
+        if status != 200 { return Err(match status { 404 => UserChanged, 400 | 405 | 422 | 501 => Rejected, _ => Uncertain }); }
+        let after = read_user(&reply, id).map_err(|_| Uncertain)?;
         let before = user.fields;
         let after = after.fields;
         if after.user_name != name || after.is_admin || before.name != after.name
             || before.email != after.email || before.scrobble_filter != after.scrobble_filter {
-            return Err(Incompatible);
+            return Err(Uncertain);
         }
         Ok(())
     }
@@ -240,10 +244,15 @@ impl Native<'_> {
         let (status, body) = self.request(login, &format!("/api/user/{id}"), Method::DELETE, &[]).await?;
         match status {
             200 if matches!(serde_json::from_slice::<Value>(&body), Ok(Value::Object(fields)) if fields.is_empty()) => Ok(()),
-            404 => Ok(()),
-            _ => Err(Incompatible),
+            404 if native_not_found(&body) => Ok(()),
+            400 | 405 | 422 | 501 => Err(Rejected),
+            _ => Err(Uncertain),
         }
     }
+}
+
+fn native_not_found(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body).ok().is_some_and(|value| value["error"].is_string())
 }
 
 fn read_user(body: &[u8], id: &str) -> Result<User, NavidromeProblem> {
