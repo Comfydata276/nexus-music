@@ -211,6 +211,14 @@ impl Desk {
         self.thread.take()?.join().ok()
     }
 
+    #[cfg(test)]
+    pub(super) fn reopen(&mut self, state: &std::path::Path, data: &std::path::Path, clock: Clock) {
+        self.shut();
+        self.thread.take().unwrap().join().unwrap().close();
+        let (keeper, _) = Keeper::open(state, data, clock()).unwrap();
+        *self = Self::open(keeper, clock).unwrap();
+    }
+
     fn shut(&self) {
         if let Ok(mut line) = self.shared.line.lock() {
             line.open = false;

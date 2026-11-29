@@ -22,6 +22,7 @@ struct Upstream {
     logins: usize,
     unavailable: bool,
     reject_verification: bool,
+    next_failure: Option<(Method, &'static str, StatusCode, &'static str)>,
     delay: Duration,
 }
 
@@ -52,6 +53,10 @@ async fn handle(State(upstream): State<Arc<Mutex<Upstream>>>, method: Method, ur
     }
     let mut server = upstream.lock().unwrap();
     let path = uri.path();
+    if server.next_failure.as_ref().is_some_and(|(verb, prefix, _, _)| *verb == method && path.starts_with(prefix)) {
+        let (_, _, status, body) = server.next_failure.take().unwrap();
+        return (status, body).into_response();
+    }
     if server.unavailable {
         return reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error":"upstream offline"}));
     }
@@ -119,6 +124,9 @@ async fn handle(State(upstream): State<Arc<Mutex<Upstream>>>, method: Method, ur
             server.writes += 1;
         }
         return reply(StatusCode::OK, server.users[at].record());
+    }
+    if let Some(id) = path.strip_prefix("/api/user/") {
+        return reply(StatusCode::NOT_FOUND, json!({"error":format!("user(id:{id}) not found")}));
     }
     reply(StatusCode::NOT_FOUND, json!({"error":"not found"}))
 }
@@ -198,6 +206,34 @@ impl Rig {
         let change = read_change(&encoded, self.staff.restore, request_id, grant);
         let answer = self.bench.runtime.block_on(self.bench.accounts.change_navidrome(self.session(), change));
         decode(answer)
+    }
+
+    fn reset(&mut self, account: AccountId) -> admin::NavidromePasswordReset {
+        let (request_id, grant) = self.grant(Action::ResetPassword(account));
+        let request = admin::ResetPassword { request_id, grant, head: bench::head(self.staff.restore),
+            change: admin::AccountTarget { account } };
+        decode(self.bench.runtime.block_on(self.bench.accounts.reset_admin_password(self.session(), request)))
+    }
+
+    fn job(&self, id: AccountId) -> admin::NavidromeJob {
+        self.setting().pending.0.into_iter().find(|job| job.account == id).unwrap()
+    }
+
+    fn retry(&self, startup: bool) {
+        let accounts = &self.bench.accounts;
+        self.bench.runtime.block_on(accounts.retry_navidrome(startup));
+        self.bench.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while Arc::strong_count(accounts) > 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("automatic retries completed");
+        });
+    }
+
+    fn due(&self, id: AccountId) -> u64 {
+        self.bench.runtime.block_on(self.bench.accounts.desk.ask(move |keeper|
+            keeper.navidrome().jobs.get(&id.get()).unwrap().due)).unwrap()
     }
 
     fn save(&mut self, username: &str, pass: &str) -> Option<NavidromeProblem> {
@@ -514,6 +550,173 @@ fn automatic_cutoffs_retry_at_the_deadline_and_keep_work_after_account_removal()
     assert!(!rig.pending(off) && !rig.pending(removed));
     assert_ne!(rig.pass_mark("off"), off_before);
     assert_ne!(rig.pass_mark("removed"), removed_before);
+}
+
+#[test]
+fn cutoff_retries_after_one_cold_login_500() {
+    let mut rig = Rig::new("nav-cutoff-500", true);
+    rig.save_admin();
+    let id = rig.add("listener", "listener@example.test").account;
+    let before = rig.pass_mark("listener");
+    let address = rig.bench.accounts.music.internal.clone();
+    rig.bench.restart_music(address);
+    rig.server.lock().unwrap().next_failure = Some((Method::POST, "/auth/login",
+        StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error"));
+    assert!(rig.switch(id, false).nexus_changed);
+    assert!(rig.job(id).waiting);
+    assert_eq!(rig.pass_mark("listener"), before);
+    assert_eq!(rig.due(id), bench::START + 60_000);
+    rig.bench.advance(60_000);
+    rig.retry(false);
+    assert!(!rig.job(id).waiting);
+    assert_ne!(rig.pass_mark("listener"), before);
+}
+
+#[test]
+fn retained_user_cutoff_retries_after_one_proxy_put_404() {
+    let mut rig = Rig::new("nav-cutoff-html", true);
+    rig.save_admin();
+    let id = rig.add("listener", "listener@example.test").account;
+    let before = rig.pass_mark("listener");
+    rig.server.lock().unwrap().next_failure = Some((Method::PUT, "/api/user/", StatusCode::NOT_FOUND,
+        "<html><title>Proxy 404</title></html>"));
+    assert!(rig.remove(id).nexus_changed);
+    assert_eq!(rig.status(id), nexus_core::nexus::kept::Status::Deleted);
+    assert!(rig.job(id).waiting);
+    assert_eq!(rig.pass_mark("listener"), before);
+    rig.bench.advance(60_000);
+    rig.retry(false);
+    assert!(!rig.job(id).waiting);
+    assert!(rig.job(id).retained);
+    assert_ne!(rig.pass_mark("listener"), before);
+}
+
+#[test]
+fn cutoff_stops_retrying_on_native_missing_user() {
+    let mut rig = Rig::new("nav-cutoff-missing", true);
+    rig.save_admin();
+    let id = rig.add("listener", "listener@example.test").account;
+    rig.server.lock().unwrap().unavailable = true;
+    assert!(rig.switch(id, false).nexus_changed && rig.pending(id));
+    {
+        let mut server = rig.server.lock().unwrap();
+        server.unavailable = false;
+        server.users.retain(|user| user.admin);
+    }
+    rig.bench.advance(60_000);
+    rig.retry(false);
+    let job = rig.job(id);
+    assert!(!job.waiting);
+    assert_eq!(job.problem, Some(NavidromeProblem::UserChanged));
+}
+
+#[test]
+fn cutoff_stays_waiting_and_shows_elapsed_time_at_the_backoff_ceiling() {
+    let mut rig = Rig::new("nav-cutoff-ceiling", true);
+    rig.save_admin();
+    let id = rig.add("listener", "listener@example.test").account;
+    rig.server.lock().unwrap().unavailable = true;
+    assert!(rig.switch(id, false).nexus_changed);
+    let mut minutes = 0;
+    for next in [1, 5, 15, 60, 60, 60] {
+        let job = rig.job(id);
+        assert!(job.waiting && job.cutoff && job.trying_minutes == minutes);
+        assert_eq!(rig.due(id), bench::START + (minutes + next) * 60_000);
+        rig.bench.advance(next * 60_000);
+        minutes += next;
+        rig.retry(false);
+        rig.staff = bench::signed_in(&rig.bench.sign_in_at_the_page(
+            bench::with_password("operator@example.test", &rig.nexus_password), 2));
+    }
+    let abandoned: admin::NavidromeApplied = rig.change(NavidromeChange::Abandon(id));
+    assert_eq!(abandoned.navidrome, Some(NavidromeProblem::Abandoned));
+    assert!(!rig.job(id).waiting);
+}
+
+#[test]
+fn abandon_grant_cannot_cross_cutoff_staging_completion_or_restart() {
+    use admin::{Denial, NavidromeApplied, Refusal};
+    for (case, finish, restart, retain) in [
+        ("nav-grant-stage", false, false, false),
+        ("nav-grant-complete", true, false, false),
+        ("nav-grant-restart", false, true, false),
+        ("nav-grant-retain", false, false, true),
+    ] {
+        let mut rig = Rig::new(case, true);
+        rig.save_admin();
+        let id = rig.add("listener", "listener@example.test").account;
+        rig.server.lock().unwrap().reject_verification = true;
+        let _: NavidromeApplied = rig.change(NavidromeChange::Renew(id));
+        assert!(rig.pending(id) && !rig.job(id).cutoff);
+        if retain { assert!(rig.switch(id, false).nexus_changed && rig.job(id).cutoff); }
+        let (request_id, grant) = rig.grant(Action::Navidrome(NavidromeChange::Abandon(id)));
+        let other = bench::signed_in(&rig.bench.sign_in_at_the_page(
+            bench::with_password("operator@example.test", &rig.nexus_password), 3));
+        let approver = std::mem::replace(&mut rig.staff, other);
+        rig.server.lock().unwrap().reject_verification = !finish;
+        if retain { assert!(rig.remove(id).nexus_changed); }
+        else { assert!(rig.switch(id, false).nexus_changed); }
+        assert_eq!(rig.pending(id), !finish);
+        if restart {
+            let address = rig.bench.accounts.music.internal.clone();
+            rig.bench.restart_music(address);
+        }
+        rig.staff = approver;
+        let request = admin::ChangeNavidrome {
+            head: bench::head(rig.staff.restore), request_id, grant, change: NavidromeChange::Abandon(id),
+        };
+        let answer = rig.bench.runtime.block_on(rig.bench.accounts.change_navidrome(rig.session(), request));
+        let denial = if finish { Denial::Conflict } else { Denial::GrantRequired };
+        assert_eq!(admin::read_reply::<NavidromeApplied>(answer.status, answer.body.bytes()).unwrap(),
+            Reply::Refused(Refusal::NotAllowed(denial)), "{case}");
+        assert_eq!(rig.pending(id), !finish);
+    }
+}
+
+#[test]
+fn switch_off_and_reset_preserve_the_name_of_an_unfinished_create() {
+    let mut rig = Rig::new("nav-create-cutoff", true);
+    rig.save_admin();
+    rig.server.lock().unwrap().reject_verification = true;
+    let off = rig.add("switch-listener", "switch-listener@example.test").account;
+    let reset = rig.add("reset-listener", "reset-listener@example.test").account;
+    assert!(rig.pending(off) && rig.pending(reset));
+    assert_eq!(rig.switch(off, false).navidrome, Some(NavidromeProblem::Unrecoverable));
+    assert_eq!(rig.status(off), nexus_core::nexus::kept::Status::Off);
+    let result = rig.reset(reset);
+    assert!(matches!(result.code, CodeDelivery::Issued(_)));
+    assert_eq!(result.navidrome, Some(NavidromeProblem::Unrecoverable));
+    for (id, name) in [(off, "switch-listener"), (reset, "reset-listener")] {
+        let job = rig.job(id);
+        assert!(!job.waiting);
+        assert_eq!(job.problem, Some(NavidromeProblem::Unrecoverable));
+        assert_eq!(job.name.unwrap().as_str(), name);
+    }
+}
+
+#[test]
+fn cutoff_survives_a_changed_address_and_resumes_after_it_is_restored() {
+    let mut rig = Rig::new("nav-cutoff-address", true);
+    rig.save_admin();
+    let id = rig.add("listener", "listener@example.test").account;
+    let before = rig.pass_mark("listener");
+    rig.server.lock().unwrap().unavailable = true;
+    assert!(rig.switch(id, false).nexus_changed && rig.pending(id));
+    rig.server.lock().unwrap().unavailable = false;
+    let original = rig.bench.accounts.music.internal.clone();
+    rig.bench.restart_music(format!("{original}/"));
+    rig.retry(true);
+    let row = rig.job(id);
+    assert!(row.waiting && row.cutoff);
+    assert_eq!(row.problem, Some(NavidromeProblem::AddressChanged));
+    let resumed: admin::NavidromeApplied = rig.change(NavidromeChange::Resume(id));
+    assert_eq!(resumed.navidrome, Some(NavidromeProblem::AddressChanged));
+    assert_eq!(rig.pass_mark("listener"), before);
+    assert!(rig.pending(id));
+    rig.bench.restart_music(original);
+    rig.retry(true);
+    assert!(!rig.job(id).waiting);
+    assert_ne!(rig.pass_mark("listener"), before);
 }
 
 #[test]

@@ -1446,6 +1446,7 @@ dd, li { overflow-wrap: anywhere; }
 
   const navidromeProblems = {
     login_refused: "Navidrome refused that username and password.",
+    address_changed: "The music server’s address changed since this was asked. Restore the previous address to continue.",
     admin_required: "That sign-in works but is not a Navidrome admin.",
     unreachable: "Can’t reach Navidrome. Check the address Nexus uses and try again.",
     incompatible: "Navidrome gave an unexpected answer. Check its version and look for an unfinished change.",
@@ -1458,7 +1459,7 @@ dd, li { overflow-wrap: anywhere; }
     busy: "Navidrome is busy. Check Navidrome changes for the next step.",
     still_finishing: "Nexus is still finishing this change. The result will appear on the account or under Navidrome changes.",
     rejected: "Navidrome rejected the change. Check the user in Navidrome.",
-    unrecoverable: "Nexus can’t finish a change from the previous server address or data. Check the user in Navidrome.",
+    unrecoverable: "Nexus can’t finish this change. Check the user in Navidrome.",
     uncertain: "Nexus couldn’t confirm what Navidrome did. Check Navidrome changes to finish it.",
     abandoned: "Navidrome change abandoned. Check Navidrome changes for the username and next step.",
   };
@@ -1478,14 +1479,17 @@ dd, li { overflow-wrap: anywhere; }
   const cutoffWords = "Their devices can still play music from Navidrome until the cutoff completes.";
 
   function cutoffFeedback(result) {
-    return ["user_changed", "rejected", "unrecoverable", "incompatible"].includes(result.navidrome)
+    return ["user_changed", "unrecoverable"].includes(result.navidrome)
       ? "Their devices may still be able to play. Check their access in Navidrome." : cutoffWords;
   }
 
   function jobWords(job) {
     const name = job.name === null ? ["This Navidrome user"] : ["Navidrome user ", outside(job.name)];
     if (job.waiting) return [...name, " is waiting. ", job.cutoff ?
-      cutoffWords + " Nexus retries automatically." : "Use Resume Navidrome change to finish it.",
+      cutoffWords + (job.problem === "address_changed" ? "" : " Nexus retries automatically.") :
+      "Use Resume Navidrome change to finish it.",
+      job.cutoff && job.trying_minutes > 0n
+        ? " Waiting for " + job.trying_minutes + (job.trying_minutes === 1n ? " minute." : " minutes.") : "",
       job.problem ? " " + navidromeProblem({ navidrome: job.problem }) : ""];
     if (job.cutoff && !job.problem && !job.retained) return [...name, ". The previous Navidrome login has been cut off."];
     if (job.retained) return [...name, " stays in Navidrome. Nobody has its password now. Set one in Navidrome if the person should keep using it there."];
@@ -1522,7 +1526,7 @@ dd, li { overflow-wrap: anywhere; }
       for (const job of result.pending) {
         id(job.account);
         if ((job.name !== null && typeof job.name !== "string") || typeof job.waiting !== "boolean" ||
-            typeof job.cutoff !== "boolean" || typeof job.retained !== "boolean" ||
+            typeof job.cutoff !== "boolean" || typeof job.retained !== "boolean" || !isU64(job.trying_minutes) ||
             (job.problem !== null && typeof job.problem !== "string")) throw new Error();
       }
       navidrome = result;

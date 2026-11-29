@@ -318,6 +318,7 @@ object! {
         waiting: bool,
         cutoff: bool,
         retained: bool,
+        trying_minutes: u64,
         problem: Option<NavidromeProblem>,
     }
 }
@@ -390,6 +391,7 @@ object! { NavidromePasswordReset { code: CodeDelivery, navidrome: Option<Navidro
 pub enum NavidromeProblem {
     LoginRefused,
     AdminRequired,
+    AddressChanged,
     Unreachable,
     Incompatible,
     NameTaken,
@@ -411,6 +413,7 @@ impl wire::Value for NavidromeProblem {
         read_text(raw, |tag| match tag {
             "login_refused" => Some(Self::LoginRefused),
             "admin_required" => Some(Self::AdminRequired),
+            "address_changed" => Some(Self::AddressChanged),
             "unreachable" => Some(Self::Unreachable),
             "incompatible" => Some(Self::Incompatible),
             "name_taken" => Some(Self::NameTaken),
