@@ -11,8 +11,8 @@ pub(crate) use nexus_core::nexus::{
 const DOCUMENT: &str = include_str!("../admin/index.html");
 const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-cOHBcOoKvluftXOLtZLVscK5w08PcIxAOpeS8gqZ2LU='; ",
-    "style-src 'sha256-ri/+JzGl8TbframUGGMussgejxfKv1AASCEztD4lfXU='; ",
+    "script-src 'sha256-PLJulaz5IjLLkAwEyQoXaJuGGyq/svqZqGuKxa9LSQU='; ",
+    "style-src 'sha256-m/tEzhX1AiE8+qfhbTF4RT0ilsVed5YR/fQU3yBXuFg='; ",
     "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; ",
     "require-trusted-types-for 'script'; trusted-types 'none'",
 );

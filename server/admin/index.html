@@ -161,7 +161,10 @@ legend { font-weight: 650; padding: 0; }
 .area > * + * { margin-top: 1rem; }
 .area > .area-head + * { margin-top: 0; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 1.3rem 1.4rem; }
-.panel > h2 + p, .panel > h2 + .note { margin-top: .4rem; }
+.panel > h2 + * { margin-top: .5rem; }
+.panel .label { margin-top: .9rem; }
+#you-music .group > h3 { display: none; }
+#you-music { margin-top: .9rem; }
 .panel p + p { margin-top: .6rem; }
 .split { display: grid; gap: 1rem; }
 @media (min-width: 64rem) { .split { grid-template-columns: 1fr 1fr; align-items: start; } }
@@ -224,7 +227,7 @@ legend { font-weight: 650; padding: 0; }
 .jobs > li { padding: .85rem 0; border-top: 1px solid var(--line); }
 .jobs > li:first-child { border-top: 0; padding-top: .3rem; }
 .jobs .actions { margin-top: .6rem; }
-#navidrome-pending { border-color: #6b5220; }
+#navidrome-pending.waiting { border-color: #6b5220; }
 
 /* Get started: four steps in order. */
 .steps { counter-reset: step; }
@@ -482,7 +485,7 @@ dialog input, dialog select { background: var(--ink); }
       </div>
       <section id="navidrome-pending" class="panel" aria-labelledby="pending-navidrome-title" hidden>
         <h2 id="pending-navidrome-title">Unfinished Navidrome changes</h2>
-        <p class="note">Each one belongs to a person’s account. Resume finishes it; Abandon lets you manage that account again.</p>
+        <p class="note" id="pending-navidrome-lede"></p>
         <ul id="navidrome-jobs" class="jobs"></ul>
         <p class="error" id="navidrome-jobs-error" role="alert"></p>
       </section>
@@ -1054,7 +1057,7 @@ dialog input, dialog select { background: var(--ink); }
       if (toast.matches?.(":popover-open")) toast.hidePopover();
       if (text) toast.showPopover?.();
     } catch {}
-    if (text && !error) toastTimer = setTimeout(() => message(""), 7000);
+    if (text && error !== true) toastTimer = setTimeout(() => message(""), 7000);
     writeText(byId("announce"), text);
   }
 
@@ -1227,6 +1230,14 @@ dialog input, dialog select { background: var(--ink); }
       "This server made their Navidrome account and keeps its password. Nobody needs to type it."],
     managed_unavailable: ["Navidrome sign-in can’t be used now", "warn",
       "This server made their Navidrome account, but can’t use its sign-in now. Give them a new Navidrome password, or use an existing Navidrome account instead."],
+  };
+
+  const ownMusic = {
+    none_set: "You can sign in to the apps but can’t play music until you have a Navidrome sign-in.",
+    set: "Uses your Navidrome account, whose name and password were typed here. If you change that password in Navidrome, type it again here.",
+    type_again: "The address this server uses for Navidrome has changed, so type your Navidrome name and password again.",
+    managed: "This server made your Navidrome account and keeps its password. Nobody needs to type it.",
+    managed_unavailable: "This server made your Navidrome account, but can’t use its sign-in now. Get a new Navidrome password, or use an existing Navidrome account instead.",
   };
 
   function accountRow(row) {
@@ -1708,7 +1719,8 @@ dialog input, dialog select { background: var(--ink); }
     const account = row.after;
     const job = navidrome?.pending.find(item => item.account === account);
     const group = element("section", "group");
-    group.append(element("h3", "", "Navidrome sign-in"), musicChip(row, job), element("p", "note", musicStates[row.music][2]));
+    group.append(element("h3", "", "Navidrome sign-in"), musicChip(row, job),
+      element("p", "note", own ? ownMusic[row.music] : musicStates[row.music][2]));
     if (job && (job.waiting || job.cutoff || job.retained || job.problem)) {
       group.append(element("p", "note warn", ...jobWords(job)));
     }
@@ -2125,13 +2137,15 @@ dialog input, dialog select { background: var(--ink); }
       if (session !== current) return;
       const confirmation = proposed.options.saved;
       let feedback = typeof confirmation === "function" ? confirmation(saved) : confirmation;
-      let failed = Boolean(saved.navidrome && saved.navidrome !== "still_finishing" && saved.navidrome !== "abandoned");
+      /* The Nexus part done and the Navidrome part waiting is a warning, not a failure. */
+      let failed = saved.navidrome && saved.navidrome !== "still_finishing" && saved.navidrome !== "abandoned"
+        ? (saved.nexus_changed || saved.code ? "warn" : true) : false;
       if (proposed.options.then) {
         const more = await proposed.options.then(current, saved);
         if (session !== current) return;
         if (more) {
           feedback += " " + more.text;
-          failed ||= more.failed;
+          if (more.failed) failed = true;
         }
       }
       cancelChange();
@@ -2407,6 +2421,11 @@ dialog input, dialog select { background: var(--ink); }
       }
     }
     byId("navidrome-pending").hidden = !list.children.length;
+    byId("navidrome-pending").className = "panel" + (waiting ? " waiting" : "");
+    writeText(byId("pending-navidrome-title"), waiting ? "Unfinished Navidrome changes" : "Recent Navidrome changes");
+    writeText(byId("pending-navidrome-lede"), waiting
+      ? "Each belongs to a person’s account. Resume finishes it; Abandon lets you manage that account again."
+      : "What happened, and anything left for you to do in Navidrome itself.");
     writeText(byId("nav-navidrome-count"), waiting ? waiting + " waiting" : "");
   }
 
@@ -2593,7 +2612,9 @@ dialog input, dialog select { background: var(--ink); }
       "Check and save", ["Check the Navidrome user name and password for ", ...personParts(selected.person),
         " with Navidrome, and save them if they work."],
       { saved: "Their Navidrome sign-in works and is saved.", refresh: "accounts",
-        fix: text => openLogin(selected.account, selected.person, false, selected.where, text, name) });
+        fix: text => openLogin(selected.account, selected.person, false, selected.where,
+          selected.account === session?.account ? text.replace("the person’s Navidrome details, not their Nexus email and password",
+            "your Navidrome details, not your Nexus email and password") : text, name) });
   });
 
   function showLidarrKeyStatus(configured) {
