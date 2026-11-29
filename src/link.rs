@@ -526,13 +526,12 @@ impl Controller {
         let Some(device) = &self.link.device else { return };
         let global = self.ui.global::<ui::Linked>();
         let now_ms = crate::nexus::link_now_ms();
-        let (rows, selection, selected, view, play_here_pending, transport_pending) = {
+        let (rows, selection, selected, view, steering_words) = {
             let device = device.borrow();
-            (
-                device.rows(now_ms, &authorized), device.steering().map(str::to_owned),
-                device.selected_peer(), device.view(now_ms, &authorized),
-                device.play_here_pending(), device.transport_waiting_for_full(),
-            )
+            let view = device.view(now_ms, &authorized);
+            let steering_words = device.steering_words(view.as_ref(), now_ms, &authorized);
+            (device.rows(now_ms, &authorized), device.steering().map(str::to_owned),
+                device.selected_peer(), view, steering_words)
         };
         let roster = self.link.devices.borrow();
         let kinds = self.link.kinds.borrow();
@@ -545,9 +544,9 @@ impl Controller {
         // The core retains the last view through its grace period.
         // On the PC the player and queue immediately show the local controls.
         let steering = selected.is_some_and(|peer| authorized(peer, now_ms));
-        let device_name = selection.as_ref().filter(|_| steering).map(|selection| {
-            let duplicate = selected.and_then(|peer| rows.iter().find(|row| row.peer == peer))
-                .filter(|row| row.name == *selection).map(|row| detail(row.peer.device.get(), selection))
+        let device_name = selection.as_ref().map(|selection| {
+            let device = selected.or_else(|| view.as_ref().map(|view| view.peer));
+            let duplicate = device.map(|peer| detail(peer.device.get(), selection))
                 .unwrap_or_default();
             if duplicate.is_empty() { selection.clone() } else { format!("{selection} ({duplicate})") }
         });
@@ -575,24 +574,15 @@ impl Controller {
             global.set_devices(ModelRc::new(VecModel::from(list)));
         }
         let before = self.link.steering.replace(steering);
-        global.set_steering(device_name.unwrap_or_default().into());
+        let name = device_name.as_deref().unwrap_or_default();
+        global.set_chosen_device(name.into());
+        global.set_steering(if steering { name } else { "" }.into());
         let stale = steering && view.as_ref().is_none_or(|view| view.stale);
         global.set_stale(stale);
         global.set_awaiting_full(steering && view.is_none());
-        let waiting = if stale { words::LOOKING_FOR_IT } else { words::WAITING_FOR_DEVICE };
-        global.set_play_here_waiting(if steering && play_here_pending { waiting } else { "" }.into());
-        global.set_transport_waiting(if steering && transport_pending { waiting } else { "" }.into());
-        global.set_steering_status(if stale {
-            if selected.is_some_and(|peer| authorized(peer, now_ms)) {
-                words::LOOKING_FOR_IT.into()
-            } else {
-                words::NOT_HERE.into()
-            }
-        } else if view.as_ref().is_some_and(|view| view.pending) {
-            words::WAITING_FOR_DEVICE.into()
-        } else {
-            "".into()
-        });
+        global.set_play_here_waiting(steering_words.play_here.into());
+        global.set_transport_waiting(steering_words.transport.into());
+        global.set_steering_status(steering_words.status.into());
         global.set_can_set_volume(!steering || view.as_ref().is_some_and(|view| view.can_set_volume));
         if steering {
             self.show_link_player(view, now_ms, before);

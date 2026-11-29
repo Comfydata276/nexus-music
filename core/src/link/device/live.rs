@@ -114,6 +114,14 @@ pub struct LiveRow {
     pub update: String,
 }
 
+/// The chosen device's status and the labels for its held player presses.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SteeringWords {
+    pub status: &'static str,
+    pub play_here: &'static str,
+    pub transport: &'static str,
+}
+
 #[derive(Debug)]
 struct Session {
     line: LineId,
@@ -164,8 +172,8 @@ struct Sent {
 enum Purpose {
     Look(Want),
     Command(String),
-    Add(String),
-    PlayThere { name: String, left: usize },
+    Add { name: String, requested: usize, sent: usize },
+    PlayThere { name: String, sent: usize, left: usize },
     Pause(String),
     Give { giving: Giving, player: PlayerVersion, sent: usize, left: usize, name: String },
     Pull { player: PlayerVersion, name: String },
@@ -477,6 +485,22 @@ impl LiveDevice {
     pub fn transport_waiting_for_full(&self) -> bool {
         self.selected_peer().and_then(|target| self.peer(target)).is_some_and(|peer|
             peer.pressed.iter().any(|press| matches!(press.action, PressAction::AfterFull(_))))
+    }
+
+    pub fn steering_words(&self, view: Option<&RemoteView>, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> SteeringWords {
+        if self.selection.is_none() {
+            return SteeringWords::default();
+        }
+        if !self.selected_peer().is_some_and(|peer| authorized(peer, now_ms)) {
+            return SteeringWords { status: words::NOT_HERE, ..SteeringWords::default() };
+        }
+        let looking = view.is_none_or(|view| view.stale);
+        let waiting = if looking { words::LOOKING_FOR_IT } else { words::WAITING_FOR_DEVICE };
+        SteeringWords {
+            status: if looking || view.is_some_and(|view| view.pending) { waiting } else { "" },
+            play_here: if self.play_here_pending() { waiting } else { "" },
+            transport: if self.transport_waiting_for_full() { waiting } else { "" },
+        }
     }
 
     /// Show the last full view greyed out while current evidence is missing.
@@ -847,7 +871,10 @@ impl LiveDevice {
             LiveAsk::Do { command, against } => {
                 self.actionable(target, command, *against, turn)?;
                 let name = self.peer(target)?.name.clone();
-                if matches!(command, Command::Add { .. }) { Purpose::Add(name) } else { Purpose::Command(name) }
+                match command {
+                    Command::Add { ids, .. } => Purpose::Add { name, requested: ids.len(), sent: ids.len() },
+                    _ => Purpose::Command(name),
+                }
             }
         };
         self.stage(target, ask, nonce, purpose, turn).map(|(_, effect)| effect)
@@ -1063,11 +1090,14 @@ impl LiveDevice {
     /// None means there is no steered target, so the normal local path runs.
     pub fn add(&mut self, ids: &[String], next: bool, nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>> {
         let name = self.steering()?.to_owned();
-        let ids: Vec<_> = ids.iter().filter(|id| id_ok(id)).take(MOST_ADDED).cloned().collect();
+        let eligible = ids.iter().filter(|id| id_ok(id));
+        let requested = eligible.clone().count();
+        let ids: Vec<_> = eligible.take(MOST_ADDED).cloned().collect();
         if ids.is_empty() {
             return Some(vec![LiveEffect::Say(words::NOT_RADIO.into())]);
         }
-        Some(self.ask_selection(Command::Add { ids, next }, Purpose::Add(name), nonce, turn))
+        let sent = ids.len();
+        Some(self.ask_selection(Command::Add { ids, next }, Purpose::Add { name, requested, sent }, nonce, turn))
     }
 
     pub fn play(&mut self, ids: &[String], start: usize, context: &str, nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>> {
@@ -1075,7 +1105,8 @@ impl LiveDevice {
         let Some((adopt, left)) = Adopt::fitted(ids, start, 0, 0.0, context) else {
             return Some(vec![LiveEffect::Say(words::cannot_play_there(&name))]);
         };
-        Some(self.ask_selection(Command::Adopt(adopt), Purpose::PlayThere { name, left }, nonce, turn))
+        let sent = adopt.songs.len();
+        Some(self.ask_selection(Command::Adopt(adopt), Purpose::PlayThere { name, sent, left }, nonce, turn))
     }
 
     fn ask_selection(&mut self, command: Command, purpose: Purpose, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -1223,7 +1254,7 @@ impl LiveDevice {
             )),
             Purpose::Pull { name, .. } => Some(words::queue_never_came(&name)),
             Purpose::StopGiver(name) => Some(words::took(outcome, &name)),
-            Purpose::Pause(name) | Purpose::Command(name) | Purpose::Add(name)
+            Purpose::Pause(name) | Purpose::Command(name) | Purpose::Add { name, .. }
             | Purpose::PlayThere { name, .. } => Some(words::outcome(outcome, &name)),
             _ => None,
         };
@@ -1239,7 +1270,7 @@ impl LiveDevice {
             return Vec::new();
         };
         let look = sent.purpose.reads();
-        if matches!(answer, Some(LiveAnswer::Added(_))) && !matches!(&sent.purpose, Purpose::Add(_)) {
+        if matches!(answer, Some(LiveAnswer::Added(_))) && !matches!(&sent.purpose, Purpose::Add { .. }) {
             return Vec::new();
         }
         let valid = if look {
@@ -1346,15 +1377,15 @@ impl LiveDevice {
                 words::outcome(outcome, &name)
             })),
             Purpose::StopGiver(name) => out.push(LiveEffect::Say(words::took(outcome, &name))),
-            Purpose::Add(name) if matches!(answer, Some(LiveAnswer::Added(_))) => {
+            Purpose::Add { name, requested, sent } if matches!(answer, Some(LiveAnswer::Added(_))) => {
                 if let Some(LiveAnswer::Added(count)) = answer {
-                    out.push(LiveEffect::Say(words::added(count, &name)));
+                    out.push(LiveEffect::Say(words::added_from_list(count, sent, requested, &name)));
                 }
             }
-            Purpose::PlayThere { name, left } if left > 0 && outcome == Outcome::Done => {
-                out.push(LiveEffect::Say(words::sent_as_many_as_fit(&name, left)));
+            Purpose::PlayThere { name, sent, left } if left > 0 && outcome == Outcome::Done => {
+                out.push(LiveEffect::Say(words::sent_part_of_list(sent, sent + left, &name)));
             }
-            Purpose::Command(name) | Purpose::Add(name) | Purpose::PlayThere { name, .. } if outcome != Outcome::Done => {
+            Purpose::Command(name) | Purpose::Add { name, .. } | Purpose::PlayThere { name, .. } if outcome != Outcome::Done => {
                 out.push(LiveEffect::Say(words::outcome(outcome, &name)));
             }
             _ => {}

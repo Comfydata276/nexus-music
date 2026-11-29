@@ -119,6 +119,19 @@ pub fn added(count: usize, name: &str) -> String {
     if count == 1 { format!("Added to the queue on {name}") } else { format!("Added {count} songs to the queue on {name}") }
 }
 
+/// Only call it a prefix when every entry we sent was added.
+pub fn added_from_list(count: usize, sent: usize, requested: usize, name: &str) -> String {
+    if sent == requested {
+        return added(count, name);
+    }
+    let first = if count == sent { "the first " } else { "" };
+    format!("Added {first}{count} of {requested} songs to the queue on {name}.")
+}
+
+pub fn sent_part_of_list(sent: usize, requested: usize, name: &str) -> String {
+    format!("{name} was sent {sent} of {requested} songs to play.")
+}
+
 /// A queue played on the device being steered, of which some songs did not fit.
 pub fn sent_as_many_as_fit(name: &str, left: usize) -> String {
     format!("{name} was sent as many songs as fit; {left} were left out.")

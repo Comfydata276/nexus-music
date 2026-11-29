@@ -1376,18 +1376,18 @@ export component ConnectPanel inherits Rectangle {
                     vertical-alignment: center;
                 }
 
-                if Linked.steering != "": VerticalLayout {
+                if Linked.chosen-device != "": VerticalLayout {
                     spacing: 8px;
                     Text {
-                        text: "Steering " + Linked.steering + (Linked.steering-status == "" ? "" : " · " + Linked.steering-status);
-                        color: Linked.stale ? Theme.muted : Theme.accent-bright;
+                        text: "Steering " + Linked.chosen-device + (Linked.steering-status == "" ? "" : " · " + Linked.steering-status);
+                        color: Linked.stale || Linked.steering == "" ? Theme.muted : Theme.accent-bright;
                         font-size: 14px;
                         font-weight: 600;
                         wrap: word-wrap;
                     }
                     HorizontalLayout {
                         spacing: 6px;
-                        TextButton {
+                        if Linked.steering != "": TextButton {
                             height: 34px;
                             text: Linked.play-here-waiting == "" ? "Play here" : Linked.play-here-waiting;
                             primary: Linked.play-here-waiting != "";

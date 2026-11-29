@@ -911,7 +911,69 @@ fn stale_view_restores_only_after_same_device_gets_new_place_and_fresh_state() {
 }
 
 #[test]
-fn steered_add_caps_input_and_reports_only_found_songs() {
+fn selected_device_words_distinguish_a_refresh_from_departure() {
+    let (mut node, mut other) = pair();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    let status = |node: &Node, now| {
+        let view = node.view(now);
+        node.device.steering_words(view.as_ref(), now, &|peer, now| node.authority(peer, now)).status
+    };
+    assert_eq!(status(&node, NOW), "Looking for it…");
+    node.hear(&mut other, Want::Full);
+    assert_eq!(status(&node, NOW), "");
+    let mut pending = node.view(NOW).unwrap();
+    pending.pending = true;
+    assert_eq!(node.device.steering_words(Some(&pending), NOW, &|peer, now| node.authority(peer, now)).status,
+        "Waiting for the device…");
+
+    let refresh = node.turn(NOW + 1, |device, turn| device.ask(target, LiveAsk::Look(Want::Full), nonce(71), turn)).unwrap();
+    // The peer changes locally while the next Full is in flight.
+    other.device.rule.moved();
+    let observer = peer(other.line, &node.own);
+    let state = other.turn(NOW + 1, |device, turn| device.publish(observer, nonce(72), Want::Brief, turn)).unwrap();
+    node.receive(&other.own, state, NOW + 1);
+    assert!(node.view(NOW + 1).unwrap().stale);
+    assert_eq!(status(&node, NOW + 1), "Looking for it…");
+    let reply = take_send(&mut other.receive(&node.own, refresh, NOW + 1));
+    node.receive(&other.own, reply, NOW + 1);
+    assert_eq!(status(&node, NOW + 1), "");
+
+    node.device.close(node.line, NOW + 2);
+    assert!(node.view(NOW + 2).unwrap().stale);
+    assert_eq!(status(&node, NOW + 2), "Not here just now");
+    node.device.let_go();
+    assert_eq!(status(&node, NOW + 2), "");
+}
+
+#[test]
+fn steered_add_reports_the_omitted_entries_after_the_receipt() {
+    for next in [false, true] {
+        for count in [1, 50, 54] {
+            let (mut controller, mut target) = pair();
+            controller.hear(&mut target, Want::Brief);
+            let target_peer = peer(controller.line, &target.own);
+            controller.turn(NOW, |device, turn| assert!(device.steer(target_peer, turn)));
+            let ids = vec!["hill".into(); count];
+            let ask = take_send(&mut controller.turn(NOW, |device, turn|
+                device.add(&ids, next, nonce(37), turn)).unwrap());
+            let effects = target.receive(&controller.own, ask, NOW);
+            assert!(matches!(&effects[..], [LiveEffect::Work { command: Command::Add { ids, next: queued_next }, .. }]
+                if ids.len() == count.min(MOST_ADDED) && *queued_next == next));
+            let answer = take_send(&mut target.finish(work(&effects), NOW));
+            let effects = controller.receive(&target.own, answer, NOW + 1);
+            let expected = match count {
+                1 => "Added to the queue on Pocket",
+                50 => "Added 50 songs to the queue on Pocket",
+                _ => "Added the first 50 of 54 songs to the queue on Pocket.",
+            };
+            assert!(matches!(&effects[..], [LiveEffect::Answered { .. }, LiveEffect::Say(note)] if note == expected));
+        }
+    }
+}
+
+#[test]
+fn steered_add_caps_input_and_distinguishes_a_partial_receipt() {
     let (mut controller, mut target) = pair();
     controller.hear(&mut target, Want::Brief);
     let target_peer = peer(controller.line, &target.own);
@@ -925,7 +987,32 @@ fn steered_add_caps_input_and_reports_only_found_songs() {
     assert!(matches!(&effects[..], [LiveEffect::Work { command: Command::Add { ids, next: true }, .. }] if ids.len() == MOST_ADDED));
     let answer = take_send(&mut target.finish(work(&effects), NOW));
     let effects = controller.receive(&target.own, answer, NOW + 1);
-    assert!(matches!(&effects[..], [LiveEffect::Answered { answer: Some(LiveAnswer::Added(1)), .. }, LiveEffect::Say(note)] if note == "Added to the queue on Pocket"));
+    assert!(matches!(&effects[..], [LiveEffect::Answered { answer: Some(LiveAnswer::Added(1)), .. }, LiveEffect::Say(note)] if note == "Added 1 of 81 songs to the queue on Pocket."));
+}
+
+#[test]
+fn steered_replacement_reports_the_byte_limited_list() {
+    let (mut controller, mut target) = pair();
+    controller.hear(&mut target, Want::Brief);
+    let target_peer = peer(controller.line, &target.own);
+    controller.turn(NOW, |device, turn| assert!(device.steer(target_peer, turn)));
+    let song = "s".repeat(crate::link::command::MOST_ID);
+    let ids = vec![song; 4_000];
+    let (line, ask) = sent(take_send(&mut controller.turn(NOW, |device, turn|
+        device.play(&ids, 500, "Long list", nonce(38), turn)).unwrap()));
+    let Some((LiveAsk::Do { command: Command::Adopt(adopt), .. }, _)) = LiveAsk::read(&ask.payload) else {
+        panic!("expected an Adopt request");
+    };
+    assert_eq!(adopt.index, 0);
+    let sent = adopt.songs.len();
+    assert!(sent < ids.len() - 500);
+    let answer = LiveEffect::Send { line, peer: ToPeer {
+        to: controller.own.place, kind: PeerKind::Answer,
+        payload: LiveAnswer::Changed.payload().unwrap(), ..ask
+    }};
+    let effects = controller.receive(&target.own, answer, NOW + 1);
+    assert!(matches!(&effects[..], [LiveEffect::Answered { .. }, LiveEffect::Say(note)]
+        if note == &format!("Pocket was sent {sent} of 4000 songs to play.")));
 }
 
 #[test]
