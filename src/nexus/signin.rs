@@ -210,10 +210,10 @@ pub(super) fn link_line_is_live(line: LineId) -> bool {
     line_io_allowed() && machine().client.line_is_live(line, live::now_ms())
 }
 
-pub(super) fn link_account() -> Option<(core::AppScope, bool)> {
+pub(super) fn link_account() -> Option<(core::AppScope, Option<bool>)> {
     let machine = machine();
     let session = machine.client.app_session()?;
-    Some((session.scope, session.verified && machine.client.line_supported()))
+    Some((session.scope, session.verified.then(|| machine.client.line_supported())))
 }
 
 pub(super) fn link_has_peer(peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
@@ -363,7 +363,9 @@ fn step_with_line(reduce: impl FnOnce(&mut Machine) -> Option<(LineUpdate, Cause
 }
 
 fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
-    if update.things.is_empty() && update.effects.is_empty() {
+    // Hello can change the published capability without producing an effect when Link is off.
+    let answered_hello = matches!(&cause, Cause::Answer(url) if url.ends_with(proto::HELLO));
+    if update.things.is_empty() && update.effects.is_empty() && !answered_hello {
         return;
     }
     machine.made += 1;
@@ -624,13 +626,9 @@ pub fn install(ui: &ui::MainWindow) {
     app_global.set_nexus_email(email.as_str().into());
     OFFLINE.store(offline, Ordering::SeqCst);
     machine().app = Some(app());
-    let steering = super::steering_test();
-    if steering.is_some() || super::shared_state_test() {
-        let steering = if crate::link::enabled() {
-            crate::controller::with(|ctl| ctl.settings.borrow().link_my_devices).unwrap_or_default()
-        } else {
-            steering.unwrap_or(false)
-        };
+    if super::shared_state_enabled() {
+        let steering = crate::link::enabled()
+            && crate::controller::with(|ctl| ctl.settings.borrow().link_my_devices).unwrap_or_default();
         machine().line = Some(live::Driver::new(steering));
         if std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock).is_err() {
             machine().line = None;
@@ -688,6 +686,16 @@ fn press_on(_weak: &slint::Weak<ui::MainWindow>, press: Press) {
 /// told, kept per backend (SHOULD 10, W7c item 13): one backend's failure is never compared
 /// with another's success.
 pub fn after_look(url: &str, found: bool) {
+    if found {
+        let mut machine = machine();
+        let active_url = machine.client.app_session().filter(|session| session.verified && !session.offline)
+            .zip(view().record.saved.as_ref().and_then(|saved| saved["nexus"].as_str()).and_then(proto::hello_url));
+        if let Some((session, active_url)) = active_url
+            && active_url == url && machine.started && machine.line.is_some() && line_io_allowed()
+        {
+            line_step(&mut machine, LineEvent::CheckHello { scope: session.scope }, live::now_ms());
+        }
+    }
     if let Some(up) = reachability_changed(url, found) {
         tell(Happened::Network { up });
     }
@@ -808,7 +816,7 @@ fn perform_line(epoch: u64, effect: LineEffect) {
         LineEffect::Fetch { scope, fetch, kind, cursor } => {
             crate::controller::post(move |ctl| ctl.fetch_shared(scope, fetch, kind, cursor));
         }
-        LineEffect::Show { words, .. } if super::steering_test().is_some() => {
+        LineEffect::Show { words, .. } if crate::link::enabled() => {
             on_window(epoch, move || {
                 crate::controller::with(|ctl| {
                     ctl.ui.global::<ui::Settings>().set_nexus_live(words.into());
@@ -1881,6 +1889,12 @@ mod tests {
         let made: Vec<u64> = jobs.try_iter().map(|job| if let Job::Batch(batch) = job { batch.made } else { 0 }).collect();
         assert_eq!(made.len(), 1600);
         assert!(made.windows(2).all(|pair| pair[0] < pair[1]), "a later step's list overtook an earlier one's");
+
+        step(|_| Some((Vec::new(), Cause::Answer(format!("https://nexus.example.org{}", proto::HELLO)))));
+        let Job::Batch(hello) = jobs.try_recv().expect("hello still reaches the publication step with Link off") else {
+            panic!("expected a queued hello answer");
+        };
+        assert!(hello.dos.is_empty() && hello.line.is_empty() && hello.made > *made.last().unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

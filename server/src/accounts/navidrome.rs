@@ -136,7 +136,7 @@ fn start_work(
     let kept = keeper.load(account.get()).map_err(|_| SaveFailed)?;
     let mut work = Work {
         account: account.get(), restore: keeper.restore(), count: kept.state().music_login,
-        internal: internal.to_owned(), username, kind, cutoff: false, retain_user: false, failures: 0, due: 0, last_problem: None,
+        internal: internal.to_owned(), username, kind, cutoff: false, retain_user: false, failures: 0, due: 0, cutoff_since: None, last_problem: None,
     };
     if matches!(work.kind, WorkKind::Create { .. } | WorkKind::Renew { .. }) {
         let sealed = work.seal(keeper, &password()?).ok_or(SaveFailed)?;
@@ -182,8 +182,25 @@ pub(super) fn prepare_cutoff(
     let Ok(kept) = keeper.load(id.get()) else {
         return Cutoff { settings: None, result: Err(SaveFailed) };
     };
-    if !kept.state().music_managed && !deleting {
+    let prior = keeper.navidrome().jobs.get(&id.get());
+    if !deleting && !kept.state().music_managed {
+        if let Some(work) = prior.filter(|work| matches!(work.kind, WorkKind::Create { .. })) {
+            let mut settings = keeper.navidrome().clone();
+            settings.settle(work, Some(Unrecoverable), now);
+            return Cutoff { settings: Some((id, settings)), result: Err(Unrecoverable) };
+        }
         return Cutoff { settings: None, result: Ok(None) };
+    }
+    if let Some(work) = prior.filter(|work| work.closing() && work.internal != internal) {
+        // A changed address is not evidence about the user at the old one.
+        if deleting && retain_user && matches!(work.kind, WorkKind::Renew { .. }) {
+            let mut work = work.clone();
+            work.retain_user = true;
+            let mut settings = keeper.navidrome().clone();
+            settings.queue(work);
+            return Cutoff { settings: Some((id, settings)), result: Err(AddressChanged) };
+        }
+        return Cutoff { settings: None, result: Err(if deleting { Pending } else { AddressChanged }) };
     }
     let mut settings = keeper.navidrome().clone();
     if !kept.state().music_managed && retain_user {
@@ -208,6 +225,7 @@ pub(super) fn prepare_cutoff(
                 )?,
             };
             work.cutoff = true;
+            work.cutoff_since.get_or_insert(now);
             work.retain_user = retain_user;
             work.due = 0;
             Ok(work)
@@ -232,16 +250,19 @@ enum Plan {
 impl Accounts {
     pub async fn get_navidrome(&self, session: account::Session, request: admin::GetNavidrome) -> Answer {
         let internal = self.music.internal.clone();
+        let now = (self.clock)();
         self.read_admin(session, request.head, move |keeper| {
             let saved = keeper.navidrome();
             let name = Admin::saved(keeper).map_err(not_dealt_with)?.and_then(|admin| Name::new(&admin.name));
             let available = saved_admin(keeper, &internal).is_ok();
             let jobs = saved.jobs.iter().filter_map(|(&id, work)| Some(admin::NavidromeJob {
                 account: AccountId::new(id)?, name: Name::new(&work.username), waiting: true,
-                cutoff: work.closing(), retained: false, problem: work.last_problem,
+                cutoff: work.closing(), retained: false,
+                trying_minutes: work.cutoff_since.map_or(0, |since| now.saturating_sub(since) / 60_000),
+                problem: if work.internal != internal { Some(AddressChanged) } else { work.last_problem },
             })).chain(saved.outcomes.iter().filter_map(|(&id, outcome)| Some(admin::NavidromeJob {
                 account: AccountId::new(id)?, name: outcome.username.as_deref().and_then(Name::new),
-                waiting: false, cutoff: outcome.cutoff, retained: outcome.retained, problem: outcome.problem,
+                waiting: false, cutoff: outcome.cutoff, retained: outcome.retained, trying_minutes: 0, problem: outcome.problem,
             }))).collect();
             Ok(admin::NavidromeSetting { name, available, pending: admin::NavidromeJobs(jobs) })
         }).await
@@ -464,7 +485,7 @@ impl Accounts {
             finished.retain_user = true;
             let reason = remote.err();
             match reason {
-                Some(reason) if !terminal(reason) => {
+                Some(reason) if !terminal(&finished, reason) => {
                     retry(&mut finished, now, reason);
                     settings.queue(finished);
                 }
@@ -513,20 +534,31 @@ impl Accounts {
         let Ok(jobs) = self.desk.ask(move |keeper| {
             let mut settings = keeper.navidrome().clone();
             let stale: Vec<_> = settings.jobs.values().filter(|work|
-                work.restore != keeper.restore() || work.internal != internal
+                work.restore != keeper.restore() || (!work.closing() && work.internal != internal)
             ).cloned().collect();
             let mut changed = !stale.is_empty();
             for work in stale { settings.settle(&work, Some(Unrecoverable), now); }
             if startup {
-                for work in settings.jobs.values_mut().filter(|work| work.closing() && work.due > now) {
-                    work.due = now;
-                    changed = true;
+                for work in settings.jobs.values_mut().filter(|work| work.closing()) {
+                    // Older form-6 jobs lack a start time. Preserve at least the
+                    // time since their most recent attempt when it is known.
+                    if work.cutoff_since.is_none() {
+                        let index = usize::from(work.failures.saturating_sub(1)).min(RETRY_SECONDS.len() - 1);
+                        work.cutoff_since = Some(if work.due == 0 { now } else {
+                            work.due.saturating_sub(RETRY_SECONDS[index] * 1000).min(now)
+                        });
+                        changed = true;
+                    }
+                    if work.internal == internal && work.due > now {
+                        work.due = now;
+                        changed = true;
+                    }
                 }
             }
             if changed && keeper.keep_navidrome(settings).is_err() {
                 return Vec::new();
             }
-            keeper.navidrome().jobs.values().filter(|work| work.closing() && work.due <= now)
+            keeper.navidrome().jobs.values().filter(|work| work.closing() && work.internal == internal && work.due <= now)
                 .cloned().collect::<Vec<_>>()
         }).await else { return; };
         let mut remaining = self.music.native_slots.available_permits();
@@ -566,7 +598,7 @@ impl Accounts {
                     settle(keeper, &current, None, now)?;
                 }
                 Ok(None) => settle(keeper, &current, None, now)?,
-                Err(reason) if terminal(reason) => settle(keeper, &current, Some(reason), now)?,
+                Err(reason) if terminal(&current, reason) => settle(keeper, &current, Some(reason), now)?,
                 Err(reason) => {
                     if current.closing() { retry(&mut current, now, reason); }
                     else { current.last_problem = Some(reason); }
@@ -592,7 +624,8 @@ impl Accounts {
         let prepared = self.desk.ask(move |keeper| {
             let Some(current) = keeper.navidrome().jobs.get(&snapshot.account).filter(|work| same_job(work, &snapshot)).cloned()
                 else { return Err(UserChanged); };
-            if current.restore != keeper.restore() || current.internal != internal { return Err(Unrecoverable); }
+            if current.restore != keeper.restore() { return Err(Unrecoverable); }
+            if current.internal != internal { return Err(AddressChanged); }
             let account = keeper.load(current.account).map_err(|_| SaveFailed)?;
             let deleted = account.state().status == Status::Deleted;
             if (matches!(current.kind, WorkKind::Create { .. }) && deleted)
@@ -667,8 +700,12 @@ fn same_job(current: &Work, previous: &Work) -> bool {
     ) if a == b && current.account == previous.account && current.restore == previous.restore)
 }
 
-fn terminal(reason: NavidromeProblem) -> bool {
-    matches!(reason, NameTaken | InvalidName | UserChanged | Rejected | Unrecoverable | Incompatible)
+fn terminal(work: &Work, reason: NavidromeProblem) -> bool {
+    match reason {
+        UserChanged | Unrecoverable => true,
+        NameTaken | InvalidName | Rejected | Incompatible => !work.closing(),
+        _ => false,
+    }
 }
 
 fn retry(work: &mut Work, now: u64, reason: NavidromeProblem) {

@@ -58,7 +58,7 @@ unsafe extern "system" fn on_message(
     _data: usize,
 ) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
-    if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 && crate::nexus::shared_state_test() {
+    if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 && crate::nexus::shared_state_enabled() {
         crate::controller::post(|ctl| ctl.refresh_shared());
     }
     let layout = LAYOUT.get();

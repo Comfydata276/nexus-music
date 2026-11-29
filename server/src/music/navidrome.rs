@@ -178,7 +178,7 @@ impl Native<'_> {
         if !valid_id(id) { return Err(UserChanged); }
         let (status, body) = self.request(login, &format!("/api/user/{id}"), Method::GET, &[]).await?;
         match status {
-            404 if native_not_found(&body) => Ok(None),
+            404 if native_not_found(&body, id) => Ok(None),
             200 => read_user(&body, id).map(Some),
             _ => Err(Incompatible),
         }
@@ -228,7 +228,12 @@ impl Native<'_> {
             drop(Zeroizing::new(value));
         }
         let (status, reply) = self.request(login, &format!("/api/user/{id}"), Method::PUT, &body).await?;
-        if status != 200 { return Err(match status { 404 => UserChanged, 400 | 405 | 422 | 501 => Rejected, _ => Uncertain }); }
+        match status {
+            200 => {}
+            404 if native_not_found(&reply, id) => return Err(UserChanged),
+            400 | 405 | 422 | 501 => return Err(Rejected),
+            _ => return Err(Uncertain),
+        }
         let after = read_user(&reply, id).map_err(|_| Uncertain)?;
         let before = user.fields;
         let after = after.fields;
@@ -244,15 +249,18 @@ impl Native<'_> {
         let (status, body) = self.request(login, &format!("/api/user/{id}"), Method::DELETE, &[]).await?;
         match status {
             200 if matches!(serde_json::from_slice::<Value>(&body), Ok(Value::Object(fields)) if fields.is_empty()) => Ok(()),
-            404 if native_not_found(&body) => Ok(()),
+            404 if native_not_found(&body, id) => Ok(()),
             400 | 405 | 422 | 501 => Err(Rejected),
             _ => Err(Uncertain),
         }
     }
 }
 
-fn native_not_found(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body).ok().is_some_and(|value| value["error"].is_string())
+fn native_not_found(body: &[u8], id: &str) -> bool {
+    // Navidrome 0.64.2's native API names the exact resource in a JSON error.
+    // A reverse proxy's 404 (including a generic JSON error) proves nothing.
+    serde_json::from_slice::<Value>(body).ok()
+        .is_some_and(|value| value == json!({"error": format!("user(id:{id}) not found")}))
 }
 
 fn read_user(body: &[u8], id: &str) -> Result<User, NavidromeProblem> {

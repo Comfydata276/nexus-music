@@ -19,6 +19,7 @@ use super::profile::Choice;
 pub(super) struct PlayerSharing {
     generation: Cell<Option<u64>>,
     claim: Cell<QueueClaim>,
+    choice: Cell<Option<Choice>>,
     dirty: Cell<bool>,
     last_queue: Cell<Option<(u64, usize)>>,
     revision: Cell<u64>,
@@ -29,6 +30,12 @@ pub(super) struct PlayerSharing {
     settle: slint::Timer,
     sounding: slint::Timer,
     last_resolved: Cell<u64>,
+}
+
+impl PlayerSharing {
+    pub(super) fn keep_choice(&self, choice: Option<Choice>) {
+        self.choice.set(choice);
+    }
 }
 
 struct Offer {
@@ -55,6 +62,7 @@ impl Controller {
     pub(super) fn end_shared_queue(&self) {
         let player = &self.sharing.player;
         player.claim.set(QueueClaim::default());
+        player.keep_choice(None);
         player.generation.set(None);
         player.dirty.set(false);
         player.last_queue.set(None);
@@ -134,6 +142,13 @@ impl Controller {
         }
     }
 
+    pub(super) fn shared_queue_waiting(&self) -> bool {
+        let player = &self.sharing.player;
+        player.choice.get().is_some_and(|choice| {
+            choice.shape == self.queue_saved.get() && Some(choice.generation) == player.generation.get()
+        })
+    }
+
     pub(crate) fn shared_queue_kept(&self, queue: PathBuf, place: PathBuf, shape: u64) {
         let Some(entry) = self.sharing.entry.borrow().clone() else { return };
         let player = &self.sharing.player;
@@ -156,20 +171,25 @@ impl Controller {
                 if path == entry.path {
                     let mut writer = Writer::open(&path).ok()?;
                     writer.queue.choose_queue(choice);
-                    writer.keep().ok()
+                    writer.keep().ok().map(|()| choice)
                 } else {
                     let mut profile = Profile::read(&path).ok()?;
                     profile.writer.choose_queue(choice);
-                    profile.keep(&path).ok()
+                    profile.keep(&path).ok().map(|()| choice)
                 }
-            })().is_some();
-            if !durable {
-                post(move |ctl| {
-                    if ctl.sharing.serial.get() == serial && ctl.sharing.player.generation.get() == Some(generation) {
-                        ctl.sharing.player.dirty.set(true);
-                    }
-                });
-            }
+            })();
+            post(move |ctl| {
+                let player = &ctl.sharing.player;
+                if ctl.sharing.serial.get() != serial || player.generation.get() != Some(generation) {
+                    return;
+                }
+                if let Some(choice) = durable {
+                    player.keep_choice(Some(choice));
+                    ctl.update_sharing_waiting();
+                } else {
+                    player.dirty.set(true);
+                }
+            });
         });
     }
 
@@ -300,7 +320,7 @@ impl Controller {
                             let mut writer = Writer::open(&path).ok()?;
                             let outcome = writer.queue.finish_queue(generation, &answer)?;
                             writer.keep().ok()?;
-                            Some(outcome)
+                            Some((outcome, writer.queue.waiting_choice()))
                         })();
                         post(move |ctl| {
                             if ctl.sharing.network_serial.get() != serial || !ctl.queue_idle_matching(&permit) || !network.active() {
@@ -310,6 +330,11 @@ impl Controller {
                             if let Some(clock) = clock {
                                 player.clock.set(Some(clock));
                             }
+                            let outcome = outcome.map(|(outcome, choice)| {
+                                player.keep_choice(choice);
+                                ctl.update_sharing_waiting();
+                                outcome
+                            });
                             if matches!(outcome, Some(AfterSave::Stored | AfterSave::ReadQueue)) {
                                 let mut claim = player.claim.get();
                                 claim.stored(&capture);

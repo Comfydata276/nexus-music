@@ -1,6 +1,7 @@
 //! The program itself, as the container runs it: its settings, its id, its health check, and
 //! what it writes to its log. Loopback only; the folders are made for each test and removed.
 
+use nexus_core::nexus::{line::{self, Kind, SharingPost}, proto};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -121,6 +122,7 @@ fn a_missing_or_wrong_setting_is_named_and_it_stops() {
         ("NEXUS_PROXY", Some("npm:81"), "NEXUS_PROXY is wrong"),
         ("NEXUS_LISTEN", Some("everywhere"), "NEXUS_LISTEN is wrong"),
         ("NEXUS_LIDARR", Some("lidarr:8686"), "NEXUS_LIDARR is wrong"),
+        ("NEXUS_LINKING", Some("false"), "NEXUS_LINKING is wrong"),
         ("NEXUS_STATE", Some(inside.as_str()), "NEXUS_STATE is wrong"),
         ("NEXUS_DATA", Some(missing.as_str()), "NEXUS_DATA is wrong: there is no folder"),
         ("NEXUS_STATE", Some(missing.as_str()), "NEXUS_STATE is wrong: there is no folder"),
@@ -135,6 +137,54 @@ fn a_missing_or_wrong_setting_is_named_and_it_stops() {
         assert_eq!(output.status.code(), Some(2), "{name}: {written}");
         assert!(written.starts_with(said), "{name}: {written}");
         assert!(std::fs::read_dir(folders.state()).unwrap().next().is_none(), "{name}: nothing is made in the store");
+    }
+}
+
+fn proxy_call(port: u16, method: &str, path: &str) -> (u16, Vec<u8>) {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.bind(&"127.0.0.2:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+    socket.connect(&SocketAddr::from(([127, 0, 0, 1], port)).into()).unwrap();
+    let mut stream: TcpStream = socket.into();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: nexus.example.org\r\nX-Nexus-Scheme: https\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let end = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&answer[..end]).unwrap();
+    let status = head.split_ascii_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, answer.split_off(end + 4))
+}
+
+#[test]
+fn the_program_advertises_and_serves_linking_together() {
+    let folders = Folders::new("linking");
+    let port = free_port();
+    let mut settings = settings_with_proxy(&folders, port, "127.0.0.2");
+    settings.push(("NEXUS_LIVE_LINES", "16".into()));
+    for value in [None, Some("off"), Some("on")] {
+        if let Some(value) = value {
+            settings.push(("NEXUS_LINKING", value.into()));
+        }
+        let child = serve(&settings);
+        healthy(&settings);
+        let on = value != Some("off");
+        let (status, body) = proxy_call(port, "GET", proto::HELLO);
+        let live_status = proxy_call(port, "GET", line::LIVE).0;
+        let post_statuses = [SharingPost::Read(Kind::Record), SharingPost::RecordWrite,
+            SharingPost::Read(Kind::Recent), SharingPost::Read(Kind::Queue), SharingPost::QueueSave]
+            .map(|route| proxy_call(port, "POST", route.path()).0);
+        let written = stop(child);
+        assert_eq!(status, 200);
+        let proto::Found::Backend(hello) = proto::classify(status, body.as_slice()) else { panic!("invalid hello") };
+        assert!(hello.does(proto::HAS_ACCOUNTS));
+        assert_eq!(hello.does(proto::HAS_LIVE), on);
+        // The incomplete opening reaches live's upgrade checks only when installed.
+        assert_eq!(live_status, if on { 400 } else { 404 });
+        assert_eq!(post_statuses, [if on { 401 } else { 405 }; 5]);
+        assert!(written.contains(if on { "linking on (16 live lines)" } else { "linking off (0 live lines)" }));
+        if value.is_some() {
+            settings.pop();
+        }
     }
 }
 

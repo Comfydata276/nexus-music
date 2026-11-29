@@ -91,6 +91,12 @@ impl Bench {
         (Bench { accounts, now, runtime, root }, made)
     }
 
+    pub fn restart_music(&mut self, address: String) {
+        let accounts = Arc::get_mut(&mut self.accounts).expect("all test operations have returned");
+        accounts.desk.reopen(&self.root.join("state"), &self.root.join("data"), accounts.clock.clone());
+        accounts.music = super::music::MusicSide::new(accounts.music.client.clone(), address);
+    }
+
     pub fn set(&self, now: u64) {
         self.now.store(now, Ordering::SeqCst);
     }

@@ -23,7 +23,8 @@ use nexus_music_server::music::MusicClient;
 use nexus_music_server::accounts::{rows, setup};
 use nexus_music_server::store::keeper::{self, Keeper};
 use nexus_music_server::store::copies;
-use nexus_music_server::{health, serve, settings::Settings};
+use nexus_core::nexus::{line::HAS_LIVE, proto::Hello};
+use nexus_music_server::{health, live, record, serve, settings::Settings};
 
 /// Milliseconds on this machine's clock. (Before 1970 is 0: every decision is made at the later
 /// of this and the latest time the backend has acted at.)
@@ -39,7 +40,11 @@ fn main() -> ExitCode {
         Some(at) => eprintln!("A fault at {}:{}.", at.file(), at.line()),
         None => eprintln!("A fault."),
     }));
-    let settings = match Settings::read(|name| std::env::var(name).ok()) {
+    let settings = match Settings::read(|name| match std::env::var(name) {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotUnicode(_)) if name == "NEXUS_LINKING" => Some(String::new()),
+        Err(_) => None,
+    }) {
         Ok(settings) => settings,
         Err(why) => {
             eprintln!("{why}");
@@ -146,6 +151,7 @@ fn run(settings: Settings) -> ExitCode {
         return ExitCode::from(2);
     }
     // The data and the store kept apart, compared before anything is served (design 9.2, 11.2).
+    // Opening migrates the data to the current form even when linking is off.
     let (mut keeper, started) = match Keeper::open(&settings.state, &settings.data, now()) {
         Ok(opened) => opened,
         Err(why) => {
@@ -216,7 +222,7 @@ fn run(settings: Settings) -> ExitCode {
         // The settings, none of them secret, and the id, which is not. What the owner typed is
         // written quoted and escaped, so that nothing in it can pass for another line.
         println!(
-            "Nexus server {} started, with id {} ({}). Listening on {}; answering the proxy at {}; music server {:?}; Lidarr {}; data {:?}; store kept apart {:?}.",
+            "Nexus server {} started, with id {} ({}). Listening on {}; answering the proxy at {}; music server {:?}; Lidarr {}; data {:?}; store kept apart {:?}; linking {} ({} live lines).",
             nexus_music_server::version(),
             id.to_hex(),
             if started == keeper::Started::Made { "made now" } else { "kept" },
@@ -226,9 +232,19 @@ fn run(settings: Settings) -> ExitCode {
             settings.lidarr.as_ref().map_or_else(|| "not set up (no NEXUS_LIDARR)".to_string(), |address| format!("{:?}", address.as_str())),
             settings.data,
             settings.state,
+            if settings.linking { "on" } else { "off" },
+            if settings.linking { settings.live_lines } else { 0 },
         );
         let hello = nexus_music_server::hello(id);
-        let shell = serve::Shell::backend(settings.proxy.clone(), &hello, accounts.clone(), settings.public_origin.as_deref(), settings.data_budget);
+        let shell = if settings.linking {
+            let mut capabilities: Vec<_> = hello.has().iter().map(String::as_str).collect();
+            capabilities.push(HAS_LIVE);
+            let hello = Hello::new(hello.nexus, hello.id, hello.speaks, &capabilities).expect("valid backend capabilities");
+            let live = live::Config::new(settings.live_lines, record::revisions);
+            serve::Shell::backend_with_live(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(), settings.data_budget, live)
+        } else {
+            serve::Shell::backend(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(), settings.data_budget)
+        };
         serve::serve(listener, shell, true).await;
         ExitCode::SUCCESS
     });

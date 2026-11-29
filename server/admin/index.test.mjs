@@ -1189,12 +1189,12 @@ test("waiting cutoff is visible and password confirmation is required to abandon
   const mock = adminStandIn();
   mock.setMusic("managed_unavailable");
   mock.navidromeJobs([{
-    account: 44, name: "retained-listener", waiting: true, cutoff: true, retained: false, problem: null,
+    account: 44, name: "retained-listener", waiting: true, cutoff: true, retained: false, trying_minutes: 62, problem: null,
   }]);
   const page = loadPage(mock.fetch);
   await page.signIn("owner@example.test", adminPassword);
   await settle();
-  assert.match(page.from("navidrome-jobs").textContent, /retained-listener.*devices can still play.*retries automatically/);
+  assert.match(page.from("navidrome-jobs").textContent, /retained-listener.*devices can still play.*retries automatically.*Waiting for 62 minutes/);
   page.press("navidrome-jobs", "Abandon this Navidrome change");
   assert.match(page.from("grant-summary").textContent, /retained-listener.*nobody may hold its password/);
   await page.submit("grant-form");
@@ -1204,6 +1204,21 @@ test("waiting cutoff is visible and password confirmation is required to abandon
   assert.deepEqual(mock.calls.at(-1).payload, { abandon: 44 });
   assert.match(page.from("navidrome-jobs").textContent, /Set a password or delete the user/);
   assert.equal(page.button("navidrome-jobs", "Abandon this Navidrome change"), undefined);
+});
+
+test("a cutoff at the previous address warns about device access and can be abandoned", async () => {
+  const mock = adminStandIn();
+  mock.navidromeJobs([{
+    account: 44, name: "listener", waiting: true, cutoff: true, retained: false,
+    trying_minutes: 1, problem: "address_changed",
+  }]);
+  const page = loadPage(mock.fetch);
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  const list = page.from("navidrome-jobs").textContent;
+  assert.match(list, /listener.*devices can still play.*Waiting for 1 minute.*address changed/);
+  assert.doesNotMatch(list, /retries automatically/);
+  assert.ok(page.button("navidrome-jobs", "Abandon this Navidrome change"));
 });
 
 test("a continued add reports still finishing with its Nexus code and without a failure", async () => {
@@ -1224,7 +1239,7 @@ test("a continued add reports still finishing with its Nexus code and without a 
 test("unchecked removal reports the retained username and how to keep using it", async () => {
   const mock = adminStandIn();
   mock.setMusic("managed");
-  mock.navidromeJobs([{ account: 44, name: "nav-user", waiting: false, cutoff: true, retained: true, problem: null }]);
+  mock.navidromeJobs([{ account: 44, name: "nav-user", waiting: false, cutoff: true, retained: true, trying_minutes: 0, problem: null }]);
   const page = loadPage(mock.fetch);
   await page.signIn("owner@example.test", adminPassword);
   await settle();
