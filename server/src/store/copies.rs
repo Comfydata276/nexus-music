@@ -1,6 +1,7 @@
 //! The backend's own copies of its data (design 13.4): **one every night, made by SQLite's
 //! own way of copying a database in use, seven kept**; and one made before the data's form is
-//! changed, and one of the data a put-back replaced.
+//! changed, and one of the data a put-back replaced. The nightly job retires
+//! a pre-migration copy seven nights after it was made.
 //!
 //! - **In `NEXUS_DATA/copies`.** (The design does not say where. They are data: the store
 //!   kept apart must hold nothing of the data, and the owner's own backup of the data folder
@@ -32,6 +33,7 @@ pub const EVERY_MS: u64 = 24 * 60 * 60 * 1000;
 pub const LOOK_EVERY: Duration = Duration::from_secs(10 * 60);
 const MAKING: &str = ".making-";
 const NIGHTLY: &str = "nightly-";
+const BEFORE_FORM: &str = "before-form-";
 
 /// A nightly copy: its number, and the time it was made at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +145,7 @@ pub fn nightly(data: &Path, now: u64) -> Result<Copy, String> {
     let path = copies.join(format!("{NIGHTLY}{number:06}-{now}.db"));
     copy(&source, &path).map_err(failed)?;
     prune(data);
+    prune_before_forms(data, now);
     Ok(Copy { number, made_at: now, path })
 }
 
@@ -161,11 +164,35 @@ pub fn prune(data: &Path) {
     }
 }
 
+fn before_form_time(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix(BEFORE_FORM)?.strip_suffix(".db")?;
+    let (to, previous) = rest.split_once('-')?;
+    let (from, made) = previous.split_once('-')?;
+    let from = from.parse::<u64>().ok()?;
+    let to = to.parse::<u64>().ok()?;
+    if from == 0 || from.checked_add(1) != Some(to) || !made.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    made.parse().ok()
+}
+
+fn prune_before_forms(data: &Path, now: u64) {
+    let Ok(entries) = fs::read_dir(folder(data)) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().and_then(before_form_time).is_some_and(|made| now.saturating_sub(made) >= EVERY_MS * KEPT as u64)
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            println!("The nightly job removed the seven-night pre-migration copy at {}.", entry.path().display());
+        }
+    }
+}
+
 /// The copy made before the data's form is changed (11.2). Where it is.
 pub fn before_form(data: &Path, source: &Connection, form: i64, now: u64) -> Result<PathBuf, String> {
     let failed = |why: String| format!("The data's form was not changed: the copy made first couldn't be made ({why}).");
     let copies = make_folder(data).map_err(failed)?;
-    let path = copies.join(format!("before-form-{}-{form}-{now}.db", form + 1));
+    let path = copies.join(format!("{BEFORE_FORM}{}-{form}-{now}.db", form + 1));
     copy(source, &path).map_err(failed)?;
     Ok(path)
 }

@@ -452,6 +452,13 @@ impl wire::Value for Stopped {
     }
 }
 
+fn read_genres(raw: Option<&RawValue>) -> Vec<String> {
+    let Some(tags) = raw.and_then(|value| wire::plain_json::<Vec<&RawValue>>(value.get()).ok()) else {
+        return Vec::new();
+    };
+    clean_genres(tags.into_iter().filter_map(|tag| wire::plain_json::<String>(tag.get()).ok()))
+}
+
 impl wire::Value for Kind {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         let fields = Fields::read(raw)?;
@@ -465,7 +472,7 @@ impl wire::Value for Kind {
                     title: text(&fields, "title")?,
                     artist: text(&fields, "artist")?,
                     album: text(&fields, "album")?,
-                    genres: fields.0.get("genres").map(|raw| wire::plain_json(raw.get())).transpose()?.unwrap_or_default(),
+                    genres: read_genres(fields.0.get("genres").copied()),
                     from: wire::plain_json(from.get())?,
                     began: typed(&fields, "began")?,
                     sound: typed(&fields, "sound")?,
@@ -627,10 +634,10 @@ pub fn recorded_genres<'a>(genres: impl IntoIterator<Item = &'a str>, legacy: &s
     }
 }
 
-fn clean_genres<'a>(genres: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+fn clean_genres(genres: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
     let mut kept = Vec::new();
     for genre in genres {
-        let genre = clean_display_up_to(genre, GENRE_CHARS);
+        let genre = clean_display_up_to(genre.as_ref(), GENRE_CHARS);
         if !genre.is_empty() && !kept.contains(&genre) {
             kept.push(genre);
             if kept.len() == GENRES_MAX {
@@ -843,11 +850,17 @@ impl Placed {
         self.check_size()
     }
 
-    fn parse_raw(raw: &RawValue) -> Result<Self, Wrong> {
-        if raw.get().len() > EVENT_BYTES {
-            return Err(Wrong::Size);
-        }
+    fn parse_raw(raw: &RawValue, upload: bool) -> Result<Self, Wrong> {
         let fields = Fields::read(raw)?;
+        if raw.get().len() > EVENT_BYTES {
+            // Keep the raw size fence for the rest of the event. Only the
+            // optional Start metadata can use room in the bounded upload batch.
+            let payload = Fields::read(raw_field(&fields, "event")?)?;
+            let genres = payload.0.get("genres").filter(|_| upload && text(&payload, "kind").is_ok_and(|kind| kind == "start"));
+            if genres.is_none_or(|genres| raw.get().len() - genres.get().len() > EVENT_BYTES) {
+                return Err(Wrong::Size);
+            }
+        }
         Ok(Self {
             record: Record {
                 id: fields.get("id")?,
@@ -859,14 +872,20 @@ impl Placed {
     }
 
     fn from_raw(raw: &RawValue) -> Result<Self, Wrong> {
-        let event = Self::parse_raw(raw)?;
+        let event = Self::parse_raw(raw, false)?;
         event.check()?;
         Ok(event)
     }
 
     fn from_upload(raw: &RawValue) -> Result<Self, Wrong> {
-        let mut event = Self::parse_raw(raw)?;
+        let mut event = Self::parse_raw(raw, true)?;
         event.record.kind.clean_display(clean_display_text);
+        if raw.get().len() > EVENT_BYTES && event.record.check().is_ok() {
+            let over = event.encoded_len()?.saturating_sub(EVENT_BYTES);
+            if over > 0 {
+                trim_start(&mut event.record.kind, over)?;
+            }
+        }
         event.check()?;
         Ok(event)
     }

@@ -39,5 +39,6 @@ pub fn hello(id: nexus_core::nexus::proto::BackendId) -> Hello {
     Hello::new(version(), id, SPEAKS, &[
         nexus_core::nexus::proto::HAS_ACCOUNTS,
         nexus_core::nexus::events::stats::CAPABILITY,
+        nexus_core::nexus::account::Notice::RECORDING_CAPABILITY,
     ]).expect("valid backend capabilities")
 }

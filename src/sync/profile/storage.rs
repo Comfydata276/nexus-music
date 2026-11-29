@@ -167,6 +167,22 @@ impl Store {
         Ok(result)
     }
 
+    pub(in crate::sync) fn queue_scrub_marker(path: &Path) -> PathBuf {
+        path.with_extension("queue-scrub")
+    }
+
+    pub(in crate::sync) fn queue_scrub_owed(path: &Path) -> bool {
+        !matches!(fs::symlink_metadata(Self::queue_scrub_marker(path)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+    }
+
+    pub(in crate::sync) fn finish_queue_scrub(path: &Path) -> io::Result<()> {
+        Self::forget_queue(path)?;
+        match fs::remove_file(Self::queue_scrub_marker(path)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+
     /// Forget the captured queue, including a copy in the record snapshot.
     /// The same transaction keeps the stream floor and pending record edits.
     pub(in crate::sync) fn forget_queue(path: &Path) -> io::Result<()> {

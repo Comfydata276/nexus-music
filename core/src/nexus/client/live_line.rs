@@ -830,9 +830,10 @@ impl Client {
         } else if self.line.sharing_hello_due.is_some_and(|due| at >= due) {
             self.check_line_hello(scope, things);
         }
-        // Use the sharing clock while routes are absent only if a cut-over
-        // client has something to send. The first check waits a full interval.
-        if eligible && online && !capable && self.line.sharing_waiting {
+        // An idle PC with steering enabled also needs to discover that its
+        // server has restored linking. Both reasons use the same hello clock.
+        let pc_steering = steering && self.live.as_ref().is_some_and(|live| live.app.kind == DeviceKind::Pc);
+        if eligible && online && !capable && (self.line.sharing_waiting || pc_steering) {
             if self.line.sharing_check_at.is_some_and(|due| at >= due) {
                 self.check_line_hello(scope, things);
                 self.line.sharing_check_at = None;

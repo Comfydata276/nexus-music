@@ -468,6 +468,34 @@ fn forgetting_the_queue_preserves_the_accounts_pending_record_and_write_floor() 
 }
 
 #[test]
+fn an_unreadable_shared_queue_is_owed_until_startup_can_scrub_it() {
+    let directory = temp().with_extension("dir");
+    std::fs::create_dir(&directory).unwrap();
+    let settings = directory.join("settings.json");
+    let owner = crate::app_nexus_calls::JournalAccount { backend_id: scope().backend, account: scope().account };
+    let path = path(&settings, scope());
+    let mut profile = draft(true);
+    let (generation, claim) = claim(&mut profile, 15, 3, 100);
+    let queue = profile.writer.reserve_queue(generation, captured(claim, 103, 250)).unwrap();
+    Store::initialize(&path, profile).unwrap();
+    let writer = path.with_extension("store").join("queue.json");
+    let original = std::fs::read(&writer).unwrap();
+    std::fs::write(&writer, b"unreadable").unwrap();
+    crate::sync::shared::mark_queue_scrub(&settings, owner).unwrap();
+    assert!(Store::finish_queue_scrub(&path).is_err());
+    crate::sync::shared::retry_queue_scrubs(&settings);
+    assert!(Store::queue_scrub_owed(&path));
+    std::fs::write(writer, original).unwrap();
+    crate::sync::shared::retry_queue_scrubs(&settings);
+    assert!(!Store::queue_scrub_owed(&path));
+    Store::forget();
+    let scrubbed = Writer::open(&path).unwrap().queue;
+    assert!(scrubbed.prepared_queue(generation).is_none());
+    assert_eq!(scrubbed.stream.high(), queue.number.get());
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn a_losing_save_clears_only_its_own_choice_and_requests_a_read_once() {
     let mut live = draft(true);
     let (generation, choice) = claim(&mut live, 15, 3, 100);

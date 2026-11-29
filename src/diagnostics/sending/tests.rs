@@ -56,6 +56,7 @@ fn saved() -> Saved {
         life: 1,
         change: 1,
         notice: None,
+        notice_version: 1,
         session: Some(NexusSession::from_bytes([99; 32])),
         sign_out: None,
         music: None,

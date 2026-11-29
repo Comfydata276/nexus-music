@@ -437,7 +437,7 @@ impl Client {
     /// secret is the one kept for this backend id (or made before any sign-in); for any other
     /// id this is a new device, with a new secret from this call's random bytes, kept only if
     /// the sign-in succeeds (as ruled). Says whether it asked; `None` with no random bytes.
-    fn ask_sign_in(&mut self, origin: NexusOrigin, backend_id: BackendId, credential: Pressed, given: &Given, out: &mut Vec<Do>) -> Option<bool> {
+    fn ask_sign_in(&mut self, origin: NexusOrigin, backend_id: BackendId, credential: Pressed, notice_version: u32, given: &Given, out: &mut Vec<Do>) -> Option<bool> {
         let Some(live) = self.live.as_ref() else { return Some(false) };
         let ours = live.device_secret.as_ref().filter(|key| key.backend_id.as_deref().is_none_or(|id| BackendId::from_hex(id) == Some(backend_id)));
         let device_secret = match ours {
@@ -466,7 +466,7 @@ impl Client {
             restore,
         };
         let Some(body) = hidden(account::encode(&message)) else { return Some(false) };
-        Some(self.ask(Purpose::SignIn { origin, backend_id, secret: device_secret }, account::SIGN_IN, None, Some(body), out))
+        Some(self.ask(Purpose::SignIn { origin, backend_id, secret: device_secret, notice_version }, account::SIGN_IN, None, Some(body), out))
     }
 
     /// Signing out here: lasting on the device at once, whatever the network. The note that
@@ -817,9 +817,9 @@ impl Client {
         match what {
             Purpose::Hello(pending) => self.answered_hello(pending, status, bytes, given, out),
             Purpose::Verify { origin } => self.answered_verify(origin, status, bytes, given, out),
-            Purpose::SignIn { origin, backend_id, secret } => {
+            Purpose::SignIn { origin, backend_id, secret, notice_version } => {
                 let outcome = outcome(account::read_reply::<SignInAnswer>(status, bytes));
-                self.answered_sign_in(origin, backend_id, secret, outcome, given, out);
+                self.answered_sign_in(origin, backend_id, secret, notice_version, outcome, given, out);
             }
             Purpose::Devices { page, opened } => {
                 let outcome = outcome(account::read_reply::<DevicePage>(status, bytes));
@@ -907,6 +907,17 @@ impl Client {
             self.became_stranger(out);
             return;
         }
+        // A verified backend can announce new recording terms for a kept login.
+        let version = account::Notice::version_at(&hello);
+        if ours == Some(true) && hello.speaks.meets(&SPEAKS) && hello.does(proto::HAS_ACCOUNTS)
+            && let Some(saved) = live.saved.as_mut().filter(|saved| saved.notice_version < version)
+            && let Some(current) = saved.recording_notice()
+        {
+            saved.notice_version = version;
+            let seen = NoticeSeen { version, ..current };
+            saved.notice = (!live.notice_seen.contains(&seen)).then(|| account::Notice::recording().as_str().to_owned());
+            out.push(Do::Keep(Keep::Saved(saved.copy())));
+        }
         // Reached: what was waiting for it is asked now ([`Client::settle`]). Only the
         // active backend's reachability is what the row shows.
         if active && let Some(live) = self.live.as_mut() {
@@ -957,14 +968,14 @@ impl Client {
         {
             live.too_old = None;
         }
-        match self.ask_sign_in(origin, hello.id, credential, given, out) {
+        match self.ask_sign_in(origin, hello.id, credential, account::Notice::version_at(&hello), given, out) {
             Some(true) => {}
             Some(false) => self.set_form(SignInState::CantReach, 0),
             None => self.set_form(SignInState::NoRandom, 0),
         }
     }
 
-    fn answered_sign_in(&mut self, origin: NexusOrigin, backend_id: BackendId, secret: DeviceSecret, outcome: Outcome<SignInAnswer>, given: &Given, out: &mut Vec<Do>) {
+    fn answered_sign_in(&mut self, origin: NexusOrigin, backend_id: BackendId, secret: DeviceSecret, notice_version: u32, outcome: Outcome<SignInAnswer>, given: &Given, out: &mut Vec<Do>) {
         if let Outcome::Done(_, seen) | Outcome::Refused(_, Some(seen)) = &outcome {
             self.saw(&origin.origin().to_string(), seen.backend);
         }
@@ -1034,8 +1045,10 @@ impl Client {
             restore: signed.restore,
             life: seen.life,
             change: seen.change,
-            notice: (!live.notice_seen.contains(&JournalAccount { backend_id, account: signed.person.id }))
-                .then(|| signed.notice.as_str().to_owned()),
+            notice: (!live.notice_seen.contains(&NoticeSeen {
+                owner: JournalAccount { backend_id, account: signed.person.id }, version: notice_version,
+            })).then(|| signed.notice.as_str().to_owned()),
+            notice_version,
             session: Some(signed.session),
             sign_out: Some(signed.sign_out),
             music,

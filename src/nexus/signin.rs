@@ -46,7 +46,7 @@ use nexus_core::nexus::client::words;
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Name, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalAccount, JournalDo, Keep, Kept, LineEffect,
-    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
+    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
 };
 use nexus_core::nexus::proto::{self, Version};
 use nexus_core::origin::{Address, HandoverSource};
@@ -454,6 +454,7 @@ fn read_saved(value: &serde_json::Value) -> Option<Saved> {
         life: number("life")?,
         change: number("change")?,
         notice: text("notice"),
+        notice_version: number("notice_version").and_then(|n| n.try_into().ok()).unwrap_or_else(core::initial_notice_version),
         session: text("session").and_then(|hex| Session::from_hex(&hex)),
         sign_out: value.get("sign_out").and_then(revoke),
         music,
@@ -940,6 +941,7 @@ fn wait_or_quit(pause: Duration) -> bool {
 /// The machine's start: what is kept, read on this thread; then `start`. What it says is
 /// done as any list is.
 fn start_machine(paths: &config::Paths) -> Option<Batch> {
+    crate::sync::shared::retry_queue_scrubs(&paths.settings);
     let (mut kept, mut view) = loop {
         match read_kept(paths) {
             Ok(read) => break read,
@@ -1083,12 +1085,15 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
                         Some((owner, uses_released_folder(&view.record.folder)))
                     })
                 };
-                // The sign-out note is already durable. A crash before the
-                // scrub finishes leaves the account identity for its retry.
-                if let Some((owner, _)) = owner
-                    && on_window_settled(epoch, move || crate::controller::with(|ctl| ctl.forget_shared_queue(owner))) != Done::All
-                {
-                    return Done::NotKept;
+                if let Some((owner, _)) = owner {
+                    // Keep the retry before touching the credential. A cut before
+                    // this point is recovered by the already durable sign-out note.
+                    if crate::sync::shared::mark_queue_scrub(&paths.settings, owner).is_err() {
+                        note(format_args!("couldn't save the signed-out queue retry"));
+                    }
+                    if on_window_settled(epoch, move || crate::controller::with(|ctl| ctl.forget_shared_queue(owner))) != Done::All {
+                        note(format_args!("signed-out queue removal is owed"));
+                    }
                 }
                 let forgotten = vault::forget(paths, SIGNED_IN);
                 if forgotten {
@@ -1234,12 +1239,12 @@ fn notice_path(paths: &config::Paths) -> std::path::PathBuf {
     paths.settings.with_file_name("nexus-notices-seen.json")
 }
 
-fn read_notices(paths: &config::Paths) -> Vec<JournalAccount> {
+fn read_notices(paths: &config::Paths) -> Vec<NoticeSeen> {
     std::fs::read(notice_path(paths)).ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
-fn keep_notices(paths: &config::Paths, seen: &[JournalAccount]) -> bool {
+fn keep_notices(paths: &config::Paths, seen: &[NoticeSeen]) -> bool {
     serde_json::to_vec(seen).ok().is_some_and(|bytes| config::write_surely(&notice_path(paths), &bytes).is_ok())
 }
 
@@ -1723,6 +1728,7 @@ mod tests {
             life: 1,
             change: 1,
             notice: Some("n".repeat(2048)),
+            notice_version: core::initial_notice_version(),
             session: Session::from_hex(&"ab".repeat(32)),
             sign_out: Some(SignOutNote { session: SessionId::new(4).unwrap(), secret: SignOutSecret::from_hex(&"cd".repeat(32)).unwrap() }),
             music: Some(music),

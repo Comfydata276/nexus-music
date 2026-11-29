@@ -71,7 +71,7 @@
 //! Out: `{"generation":N,"do":[…]}`, with app_session when present and each effect as
 //! [`Do`] serialises it. State changes also report `is_signing_in`, and a Show includes
 //! the verdict in `sign_in_is_error`. At start or with Keep Saved, an acknowledged
-//! account is reported in `recording_notice_acknowledged` as `{backend_id, account}`.
+//! account is reported in `recording_notice_acknowledged` as `{backend_id, account, version}`.
 //! Input this cannot read gives `{"error":"input"}`, which names no part of it and changes
 //! nothing: an envelope that is not one of these, and an answer larger than its ask allows
 //! (the ask is still waited for). **What was kept never stops a start**: a part of it that
@@ -304,6 +304,8 @@ struct SavedIn<'a> {
     change: u64,
     #[serde(default)]
     notice: Option<String>,
+    #[serde(default = "initial_notice_version")]
+    notice_version: u32,
     #[serde(default)]
     session: Option<Hex>,
     #[serde(default)]
@@ -494,6 +496,7 @@ fn saved(raw: &RawValue) -> Option<Saved> {
         life: saved.life,
         change: saved.change,
         notice: saved.notice,
+        notice_version: saved.notice_version,
         session: match saved.session {
             Some(hex) => Some(Session::from_hex(&hex.0)?),
             None => None,
@@ -632,7 +635,7 @@ struct Out<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     sign_in_is_error: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    recording_notice_acknowledged: Option<JournalAccount>,
+    recording_notice_acknowledged: Option<NoticeSeen>,
 }
 
 #[derive(Serialize)]

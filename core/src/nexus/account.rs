@@ -657,6 +657,14 @@ pub const NOTICE_MAX_BYTES: usize = 2048;
 pub struct Notice(String);
 
 impl Notice {
+    pub const INITIAL_VERSION: u32 = 1;
+    pub const RECORDING_VERSION: u32 = 2;
+    pub const RECORDING_CAPABILITY: &str = "recording_notice_2";
+
+    pub(crate) fn version_at(hello: &super::proto::Hello) -> u32 {
+        if hello.does(Self::RECORDING_CAPABILITY) { Self::RECORDING_VERSION } else { Self::INITIAL_VERSION }
+    }
+
     /// The §13.6 sign-in notice for a backend that records listening events.
     pub fn recording() -> Self {
         Self(concat!(

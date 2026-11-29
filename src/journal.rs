@@ -141,13 +141,16 @@ pub(crate) fn install(root: PathBuf) {
     }
 }
 
-/// W7 publishes only its current authenticated saved state, on the window thread.
-/// C10 removes the pending notice when the person has seen it.
-#[allow(dead_code)] // The live publisher belongs to W7.
+thread_local! {
+    static RECORD_GENRES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Publish the current authenticated state after its recording notice has been seen.
 pub(crate) fn publish_account(saved: Option<&Saved>) {
     let signed_in = saved
         .filter(|saved| saved.session.is_some() && saved.notice.is_none())
         .and_then(|saved| Some((saved, BackendId::from_hex(&saved.backend_id)?)));
+    RECORD_GENRES.set(signed_in.is_some_and(|(saved, _)| saved.recording_genres_acknowledged()));
     crate::diagnostics::publish_account(signed_in.map(|(saved, backend)| (saved.nexus.as_str(), backend)));
     publish(signed_in.map(|(saved, backend_id)| Scope::new(JournalAccount {
         backend_id,
@@ -493,7 +496,11 @@ pub(crate) fn started(
         title: events::clean_text(&song.title),
         artist: events::clean_text(song.artist_label()),
         album: events::clean_text(&song.album),
-        genres: events::recorded_genres(song.genres.iter().map(|tag| tag.name.as_str()), &song.genre),
+        genres: if RECORD_GENRES.get() {
+            events::recorded_genres(song.genres.iter().map(|tag| tag.name.as_str()), &song.genre)
+        } else {
+            Vec::new()
+        },
         from,
         began,
         sound,

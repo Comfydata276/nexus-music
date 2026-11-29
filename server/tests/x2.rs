@@ -2533,3 +2533,38 @@ fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
     again.close();
     assert_eq!(before_form_copies(&root), 1);
 }
+
+
+#[test]
+fn the_nightly_job_expires_migration_copies_at_seven_nights_on_the_test_clock() {
+    let root = Root::new("start-genre-copy-age");
+    let old = &data::MIGRATIONS[..6];
+    let data_dir = root.data();
+    Data::create_with(&data_dir, &BackendId::from_bytes([12; 16]), T0, old).unwrap().close();
+    let connection = rusqlite::Connection::open(data::place(&data_dir)).unwrap();
+    connection.execute_batch(include_str!("fixtures/form-6-listening.sql")).unwrap();
+    drop(connection);
+    let migrated_at = T0 + MINUTE;
+    let data::Opened::Open(upgraded) = Data::open(&data_dir, migrated_at).unwrap() else { panic!("missing store") };
+    assert_eq!(upgraded.form().unwrap(), 7);
+    upgraded.close();
+
+    let copy_dir = copies::folder(&data_dir);
+    let rollback = copy_dir.join(format!("before-form-7-6-{migrated_at}.db"));
+    let former = copy_dir.join(format!("before-form-6-5-{T0}.db"));
+    let other = copy_dir.join(format!("replaced-1-{T0}.db"));
+    let unknown = copy_dir.join(format!("before-form-7-5-{T0}.db"));
+    for path in [&former, &other, &unknown] {
+        fs::copy(&rollback, path).unwrap();
+    }
+
+    let expires = migrated_at + 7 * copies::EVERY_MS;
+    copies::nightly(&data_dir, T0).unwrap();
+    assert!(rollback.exists(), "a clock moving backwards must keep the rollback copy");
+    copies::nightly(&data_dir, expires - 1).unwrap();
+    assert!(rollback.exists(), "the only rollback copy remains until seven full nights");
+    assert!(!former.exists(), "older pre-migration copies are retired too");
+    copies::nightly(&data_dir, expires).unwrap();
+    assert!(!rollback.exists(), "exactly seven nights is enough to retire the pre-migration copy");
+    assert!(other.exists() && unknown.exists());
+}

@@ -900,3 +900,28 @@ fn start_genres_are_clean_bounded_and_optional() {
         assert_eq!(String::from_utf8(line).unwrap().contains("\"genres\""), number != 0);
     }
 }
+
+
+#[test]
+fn a_start_survives_bad_genre_shapes_on_upload() {
+    let mut row = serde_json::to_value(start(1)).unwrap();
+    let long = "🌿".repeat(GENRE_CHARS + 15);
+    let many: Vec<String> = (0..GENRES_MAX + 4).map(|n| format!("Genre {n}")).collect();
+    let clean = |tags: serde_json::Value| recorded_genres(
+        tags.as_array().into_iter().flatten().filter_map(serde_json::Value::as_str), "",
+    );
+    for tags in [
+        json!(null), json!("Rock"), json!({"name":"Rock"}), json!(42),
+        json!([null, "  Rock  ", 42, "Rock", "rock", {}]),
+        json!(many), json!([long, "Folk"]),
+        json!(vec!["🪕".repeat(100); 24]),
+    ] {
+        row["event"]["genres"] = tags.clone();
+        let bytes = serde_json::to_string(&row).unwrap();
+        let raw = serde_json::value::RawValue::from_string(bytes).unwrap();
+        let placed = Placed::from_upload(&raw).unwrap();
+        let Kind::Start { genres, .. } = placed.record().kind() else { panic!("Start was lost") };
+        assert_eq!(*genres, clean(tags));
+        assert!(placed.line().unwrap().len() <= EVENT_BYTES + 1);
+    }
+}

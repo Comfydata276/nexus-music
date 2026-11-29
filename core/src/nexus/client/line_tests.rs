@@ -18,8 +18,12 @@ fn given() -> Given {
 }
 
 fn start_saved(client: &mut Client, account: u64) -> Vec<Do> {
+    start_saved_as(client, account, DeviceKind::Phone)
+}
+
+fn start_saved_as(client: &mut Client, account: u64, kind: DeviceKind) -> Vec<Do> {
     let backend = BackendId::from_bytes([8; 16]);
-    let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Phone, device_name: Name::new("Fixture phone").unwrap() };
+    let app = App { version: Version::parse("0.41.1").unwrap(), kind, device_name: Name::new("Fixture phone").unwrap() };
     let kept = Kept {
         saved: Some(Saved {
             nexus: "https://fixture.invalid:8443".to_owned(),
@@ -32,6 +36,7 @@ fn start_saved(client: &mut Client, account: u64) -> Vec<Do> {
             life: 1,
             change: 1,
             notice: None,
+            notice_version: 1,
             session: Some(Session::from_bytes([if account == 10 { 7 } else { 9 }; 32])),
             sign_out: Some(SignOutNote { session: SessionId::new(account + 20).unwrap(), secret: account::SignOutSecret::from_bytes([8; 32]) }),
             music: None,
@@ -617,6 +622,40 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
     assert_ne!(opening(&regained).line, permit.line);
     assert_eq!(fetches(&regained).len(), 3);
     assert_eq!(client.app_session().unwrap().scope, scope);
+}
+
+#[test]
+fn only_an_idle_pc_with_steering_keeps_checking_for_linking_without_waiting_edits() {
+    for (kind, steering, checks) in [(DeviceKind::Pc, true, true), (DeviceKind::Pc, false, false), (DeviceKind::Phone, true, false)] {
+        let mut client = Client::default();
+        let start = start_saved_as(&mut client, 10, kind);
+        let scope = client.app_session().unwrap().scope;
+        let ask = start.iter().find_map(|step| match step { Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id), _ => None }).unwrap();
+        let answer = |client: &mut Client, ask, at, has: &[&str]| {
+            let hello = proto::Hello::new(Version::parse("0.1.0").unwrap(), scope.backend, SPEAKS, has).unwrap();
+            client.happened_with_line(Happened::Answered {
+                ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()),
+            }, at, &given())
+        };
+        answer(&mut client, ask, 0, &[proto::HAS_ACCOUNTS]);
+        let unavailable = drive(&mut client, 0, LineEvent::Configure {
+            scope, steering, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: Default::default(),
+        });
+        assert_eq!(unavailable.next_ms, checks.then_some(line::RECONCILE_MS));
+        assert!(drive(&mut client, line::RECONCILE_MS - 1, LineEvent::Tick { scope }).things.is_empty());
+        let first = drive(&mut client, line::RECONCILE_MS, LineEvent::Tick { scope });
+        if !checks {
+            assert!(first.things.is_empty());
+            continue;
+        }
+        let [Do::Ask(ask)] = first.things.as_slice() else { panic!("one scoped hello") };
+        let still_off = answer(&mut client, ask.id, line::RECONCILE_MS + 1, &[proto::HAS_ACCOUNTS]);
+        assert_eq!(still_off.next_ms, Some(2 * line::RECONCILE_MS));
+        let next = drive(&mut client, 2 * line::RECONCILE_MS, LineEvent::Tick { scope });
+        let [Do::Ask(ask)] = next.things.as_slice() else { panic!("one scoped hello") };
+        let regained = answer(&mut client, ask.id, 2 * line::RECONCILE_MS + 1, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]);
+        assert!(opens(&regained));
+    }
 }
 
 #[test]

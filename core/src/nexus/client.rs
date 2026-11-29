@@ -259,7 +259,7 @@ pub struct Kept {
     /// Where secrets are kept, as one thing: what signing in left (11).
     pub saved: Option<Saved>,
     /// Recording notices acknowledged on this device, kept after signing out.
-    pub notice_seen: Vec<JournalAccount>,
+    pub notice_seen: Vec<NoticeSeen>,
     /// Where secrets are kept: sign-outs the backend has not yet taken, at most
     /// [`NOTES_MAX`] (more are trimmed, oldest first), each kept and forgotten by its
     /// backend and the session it ends.
@@ -330,6 +330,23 @@ impl<'de> serde::Deserialize<'de> for JournalAccount {
     }
 }
 
+/// Which version of the recording notice this account acknowledged on this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NoticeSeen {
+    #[serde(flatten)]
+    pub owner: JournalAccount,
+    #[serde(default = "initial_notice_version")]
+    pub version: u32,
+}
+
+pub fn initial_notice_version() -> u32 {
+    account::Notice::INITIAL_VERSION
+}
+
+fn is_initial_notice_version(version: &u32) -> bool {
+    *version == initial_notice_version()
+}
+
 /// What signing in leaves on a device: **one thing, put in place in one step** (11). A
 /// write that is cut short must leave the one before whole. What a device keeps for the
 /// person (its folder) is kept under `backend_id` and `account`, never under the music
@@ -352,6 +369,8 @@ pub struct Saved {
     pub change: u64,
     /// What this server records (13.6), until the person has seen it.
     pub notice: Option<String>,
+    #[serde(skip_serializing_if = "is_initial_notice_version")]
+    pub notice_version: u32,
     /// The session. `None` after "the server's data was put back": the music login stays,
     /// and plays, until the person signs in again.
     pub session: Option<Session>,
@@ -362,10 +381,22 @@ pub struct Saved {
 }
 
 impl Saved {
-    pub fn recording_notice_acknowledged(&self) -> Option<JournalAccount> {
-        let _ = self.session.as_ref().filter(|_| self.notice.is_none())?;
-        Some(JournalAccount { backend_id: BackendId::from_hex(&self.backend_id)?, account: self.account })
+    fn recording_notice(&self) -> Option<NoticeSeen> {
+        self.session.as_ref()?;
+        Some(NoticeSeen {
+            owner: JournalAccount { backend_id: BackendId::from_hex(&self.backend_id)?, account: self.account },
+            version: self.notice_version,
+        })
     }
+
+    pub fn recording_notice_acknowledged(&self) -> Option<NoticeSeen> {
+        self.recording_notice().filter(|_| self.notice.is_none())
+    }
+
+    pub fn recording_genres_acknowledged(&self) -> bool {
+        self.recording_notice_acknowledged().is_some_and(|seen| seen.version >= account::Notice::RECORDING_VERSION)
+    }
+
 }
 
 /// A sign-out the backend has not yet taken (11): it can end that one session and do
@@ -999,7 +1030,7 @@ struct Live {
     offline: bool,
     device_secret: Option<DeviceKey>,
     saved: Option<Saved>,
-    notice_seen: Vec<JournalAccount>,
+    notice_seen: Vec<NoticeSeen>,
     notes: Vec<Note>,
     flight: Vec<Flight>,
     form: Form,
@@ -1049,7 +1080,7 @@ enum Purpose {
     Hello(Pending),
     /// A try at signing in; its ask's id is the try's number. `secret`: the device secret
     /// it carries, kept for this backend if it succeeds.
-    SignIn { origin: NexusOrigin, backend_id: BackendId, secret: DeviceSecret },
+    SignIn { origin: NexusOrigin, backend_id: BackendId, secret: DeviceSecret, notice_version: u32 },
     /// `hello` at an origin whose backend is expected, before anything secret goes there.
     Verify { origin: String },
     /// The devices list, page by page. `opened`: the person is looking at it; otherwise it
@@ -1265,6 +1296,7 @@ impl Saved {
             life: self.life,
             change: self.change,
             notice: self.notice.clone(),
+            notice_version: self.notice_version,
             session: self.session.clone(),
             sign_out: self.sign_out.as_ref().map(copy_note),
             music: self.music.as_ref().map(copy),
@@ -1401,9 +1433,8 @@ impl Client {
             }
         }
         if let Some(found) = saved.as_mut().filter(|saved| saved.session.is_some())
-            && let Some(backend_id) = BackendId::from_hex(&found.backend_id)
+            && let Some(key) = found.recording_notice()
         {
-            let key = JournalAccount { backend_id, account: found.account };
             if notice_seen.contains(&key) {
                 if found.notice.take().is_some() {
                     out.push(Do::Keep(Keep::Saved(found.copy())));

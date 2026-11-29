@@ -50,6 +50,22 @@ static HTTP: std::sync::LazyLock<SharingWorkers> = std::sync::LazyLock::new(Shar
 
 pub(crate) type Opened = Option<(Entry, io::Result<Projection>, Option<(String, bool)>)>;
 
+pub(crate) fn mark_queue_scrub(settings: &Path, owner: crate::app_nexus_calls::JournalAccount) -> io::Result<()> {
+    let path = profile::account_path(settings, owner.backend_id, owner.account);
+    config::write_surely(&Store::queue_scrub_marker(&path), b"")
+}
+
+pub(crate) fn retry_queue_scrubs(settings: &Path) {
+    let Some(folder) = settings.parent() else { return };
+    let Ok(files) = std::fs::read_dir(folder) else { return };
+    for file in files.flatten() {
+        if file.file_name().to_str().is_some_and(|name| name.starts_with("sharing-nexus-") && name.ends_with(".queue-scrub")) {
+            let _ = Store::finish_queue_scrub(&file.path().with_extension("json"));
+        }
+    }
+}
+
+
 /// Snapshot of the released files, kept before any opted-in handover can
 /// replace their login fields. Only the account owning the carried folder can
 /// import these bytes.
@@ -91,7 +107,7 @@ impl Entry {
     /// off. An inaccessible checkpoint is treated like an existing one.
     pub(crate) fn inspect(settings: &Path, scope: Scope, life: u64, legacy: Option<Legacy>) -> Option<Self> {
         let path = profile::path(settings, scope);
-        let kept = !matches!(std::fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound);
+        let kept = Store::queue_scrub_owed(&path) || !matches!(std::fs::symlink_metadata(&path), Err(error) if error.kind() == io::ErrorKind::NotFound);
         let draft = || std::fs::symlink_metadata(path.with_extension("local.json")).is_ok();
         (kept || crate::nexus::shared_state_enabled() || draft()).then_some(Self { scope, life, path, legacy, kept })
     }
@@ -296,7 +312,9 @@ impl Controller {
         self.saver.transaction(move || {
             let refusal = if entry.kept { None } else { entry.read_refusal() };
             let mut same_refusal = false;
-            let opened = if entry.kept {
+            let opened = if Store::queue_scrub_owed(&entry.path) {
+                Err(io::Error::other("The signed-out queue still needs to be removed"))
+            } else if entry.kept {
                 Store::with(&entry.path, |store| Ok(store.profile.projection()))
             } else {
                 entry.adopted(&next_folder, &released, &old_added, false)
@@ -345,7 +363,7 @@ impl Controller {
         let path = profile::account_path(&self.paths.settings, owner.backend_id, owner.account);
         let (done, receipt) = std::sync::mpsc::channel();
         self.saver.transaction(move || {
-            let _ = done.send(Store::forget_queue(&path).is_ok());
+            let _ = done.send(Store::finish_queue_scrub(&path).is_ok());
         });
         receipt
     }
@@ -417,6 +435,7 @@ impl Controller {
         });
         if let Some(context) = current
             && context.verified && context.restore > entry.scope.restore && entry.kept
+            && self.sharing.phase.get() != Phase::Blocked
         {
             return self.carry_shared_profile(entry, context.scope());
         }

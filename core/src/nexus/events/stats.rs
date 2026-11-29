@@ -233,7 +233,10 @@ impl Value for Overview {
     }
 
     fn check(&self) -> Result<(), BadMessage> {
-        if self.first_ms.is_some_and(|ms| ms > TIME_MAX_MS)
+        if self.genres.iter().any(|row| {
+            row.name.trim().is_empty() || row.name.chars().take(super::GENRE_CHARS + 1).count() > super::GENRE_CHARS
+                || !row.key.is_empty() || !row.detail.is_empty() || !row.album.is_empty()
+        }) || self.first_ms.is_some_and(|ms| ms > TIME_MAX_MS)
             || self.starts > START_LIMIT
             || self.heard_ms > self.starts * u64::from(PLAY_MAX_MS)
             || self.unique_songs > self.starts
@@ -404,4 +407,22 @@ mod tests {
         let inconsistent = Overview { starts: 1, unique_songs: 2, ..Overview::default() };
         assert!(inconsistent.check().is_err());
     }
+
+    #[test]
+    fn genre_ranks_use_the_genre_name_limit_and_have_no_routing_fields() {
+        let read = |name: &str, key: &str, detail: &str, album: &str| {
+            let mut overview = serde_json::to_value(Overview { starts: 1, ..Overview::default() }).unwrap();
+            overview["genres"] = serde_json::json!([{
+                "name": name, "key": key, "detail": detail, "album": album, "starts": 1,
+            }]);
+            wire::read_value::<Overview>(&serde_json::to_vec(&overview).unwrap(), REPLY_BYTES)
+        };
+        assert!(read(&"🌿".repeat(super::super::GENRE_CHARS), "", "", "").is_ok());
+        assert!(read(&"🌿".repeat(super::super::GENRE_CHARS + 1), "", "", "").is_err());
+        assert!(read(" ", "", "", "").is_err());
+        for (key, detail, album) in [("x", "", ""), ("", "x", ""), ("", "", "x")] {
+            assert!(read("Folk", key, detail, album).is_err());
+        }
+    }
+
 }

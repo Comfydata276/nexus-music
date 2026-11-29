@@ -150,6 +150,7 @@ fn saved(count: u64) -> Saved {
         life: 1,
         change: 1,
         notice: None,
+        notice_version: 1,
         session: Some(Session::from_bytes(SESSION)),
         sign_out: Some(revoke()),
         music: Some(login(count)),
@@ -1667,7 +1668,7 @@ fn json_sign_in_distinguishes_working_from_a_failure() {
 
 #[test]
 fn json_projects_the_notice_acknowledgement_on_keep_and_restore() {
-    let account = serde_json::json!({"backend_id": backend().to_hex(), "account": account()});
+    let account = serde_json::json!({"backend_id": backend().to_hex(), "account": account(), "version": 1});
     let acknowledged = serde_json::to_value(saved(4)).unwrap();
     let mut pending = acknowledged.clone();
     pending["notice"] = "Recording notice".into();
@@ -3353,10 +3354,54 @@ fn a_recording_notice_waits_for_ok_and_is_seen_once_per_account_on_the_device() 
     assert!(rig.shown().notice.is_none());
 
     let mut rig = Rig::new(DeviceKind::Pc);
-    let other = JournalAccount { backend_id: stranger(), account: seen.account };
+    let other = NoticeSeen { owner: JournalAccount { backend_id: stranger(), ..seen.owner }, ..seen };
     rig.start(Kept { notice_seen: vec![other], ..Kept::default() });
     sign_in(&mut rig);
     assert!(rig.shown().notice.is_some());
+}
+
+#[test]
+fn an_upgraded_backend_shows_the_new_recording_notice_to_an_existing_sign_in() {
+    let owner = JournalAccount { backend_id: backend(), account: account() };
+    let legacy = serde_json::json!({"backend_id": owner.backend_id.to_hex(), "account": owner.account});
+    let legacy: NoticeSeen = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.version, 1);
+    let version = Notice::RECORDING_VERSION;
+    let verified = || hello_from(owner.backend_id, &[proto::HAS_ACCOUNTS, Notice::RECORDING_CAPABILITY]);
+
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let start = rig.start(Kept { notice_seen: vec![legacy], ..kept_signed_in(1) });
+    let ask = ask_to(&start, proto::HELLO).id;
+    let updated = rig.reply(ask, verified());
+    let kept = kept_saved(&updated);
+    let upgraded = kept.last().unwrap();
+    assert_eq!(upgraded.notice_version, version);
+    assert!(!upgraded.recording_genres_acknowledged());
+    assert_eq!(rig.shown().notice.as_deref(), Some(Notice::recording().as_str()));
+    rig.happen(Happened::Tick);
+    assert!(rig.shown().notice.is_some());
+
+    let pending = serde_json::to_value(upgraded).unwrap();
+    let mut client = Client::default();
+    let started = call(&mut client, &start_json(pending));
+    assert!(started.get("recording_notice_acknowledged").is_none());
+    let accepted = call(&mut client, &serde_json::json!({"happened": {
+        "event": {"pressed": {"notice_seen": {}}}, "given": {"now_ms": START_MS}
+    }}));
+    assert_eq!(accepted["recording_notice_acknowledged"], serde_json::json!({
+        "backend_id": owner.backend_id.to_hex(), "account": owner.account, "version": version,
+    }));
+    let accepted = rig.press(Press::NoticeSeen);
+    let kept = kept_saved(&accepted);
+    assert!(kept[0].recording_genres_acknowledged());
+    let seen = kept[0].recording_notice_acknowledged().unwrap();
+    let mut saved = saved(1);
+    saved.notice_version = version;
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let start = rig.start(Kept { saved: Some(saved), notice_seen: vec![legacy, seen], ..Kept::default() });
+    let ask = ask_to(&start, proto::HELLO).id;
+    rig.reply(ask, verified());
+    assert!(rig.shown().notice.is_none());
 }
 
 #[test]
