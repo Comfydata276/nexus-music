@@ -253,7 +253,7 @@ impl Controller {
 
     fn link_find(self: &Rc<Self>, id: AskId, ids: Vec<String>, purpose: Find) {
         if self.link.lookup.replace(true) {
-            return self.link_finish(id, purpose, Songs::default());
+            return self.link_apply(|device, turn| device.lookup_busy(id, turn));
         }
         let index = crate::search::current();
         let client = matches!(purpose, Find::Add).then(|| self.client()).flatten();

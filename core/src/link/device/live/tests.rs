@@ -638,6 +638,26 @@ fn start_pull(giver: &mut Node, taker: &mut Node) -> AskId {
 }
 
 #[test]
+fn busy_lookup_uses_busy_words_and_does_not_modify_either_player() {
+    let (mut giver, mut taker) = pair();
+    let id = start_give(&mut giver, &mut taker);
+    let busy = taker.turn(NOW, |dev, turn| take_send(&mut dev.lookup_busy(id, turn)));
+    let effects = giver.receive(&taker.own, busy, NOW);
+    assert!(matches!(&effects[..], [LiveEffect::Answered { answer: Some(LiveAnswer::Refused(Why::Busy)), .. },
+        LiveEffect::Say(note)] if note == "Pocket was in the middle of something, so nothing was moved. Still playing here."));
+    assert!(giver.player.facts.playing);
+    assert!(giver.player.applies.is_empty() && taker.player.applies.is_empty());
+
+    let (mut giver, mut taker) = pair();
+    let id = start_pull(&mut giver, &mut taker);
+    assert!(matches!(&taker.turn(NOW, |dev, turn| dev.lookup_busy(id, turn))[..],
+        [LiveEffect::Say(note)] if note == "This phone was in the middle of something. Nothing was done."));
+    assert!(taker.turn(NOW, |dev, turn| dev.finish_pull(id, &LibraryHere, turn)).is_empty());
+    assert!(giver.player.facts.playing);
+    assert!(giver.player.applies.is_empty() && taker.player.applies.is_empty());
+}
+
+#[test]
 fn pulling_quotes_the_givers_exact_queue_and_only_stops_it_after_local_sound() {
     let (mut giver, mut taker) = pair();
     let load = start_pull(&mut giver, &mut taker);

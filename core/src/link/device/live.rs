@@ -722,6 +722,21 @@ impl LiveDevice {
             self.peer(id.peer).is_some_and(|peer| peer.incoming.pending(id.number, id.nonce))
     }
 
+    /// The app's song lookup lane is occupied. Release this exact work
+    /// with a Busy result, without treating an unsearched library as empty.
+    pub fn lookup_busy(&mut self, id: AskId, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        let mut out = Vec::new();
+        if let Some(work) = self.pending.take_if(|work| work.id == id) {
+            self.rule.refuse(work.reservation);
+            if self.still_pending(id, turn) {
+                self.reply(id, LiveAnswer::Refused(Why::Busy), &mut out);
+            }
+        } else if self.pull.take_if(|pull| pull.id == id).is_some() && self.authorized(id.peer, turn) {
+            out.push(LiveEffect::Say(words::outcome(Outcome::Refused(Why::Busy), self.here.this())));
+        }
+        out
+    }
+
     pub fn finish(&mut self, id: AskId, library: &dyn Library, found: &[String], turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         if self.pending.as_ref().is_none_or(|work| work.id != id) {
             return Vec::new();
