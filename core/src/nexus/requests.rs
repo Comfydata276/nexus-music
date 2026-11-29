@@ -1828,6 +1828,16 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_POLLS: usize = 300;
 const TRANSIENT_POLL_RETRIES: usize = 3;
 
+fn busy_read(reply: &Reply) -> bool {
+    let available_soon = |reason: &account::Refusal| matches!(reason, account::Refusal::Busy { retry_after_seconds }
+        if retry_after_seconds.is_none_or(|wait| wait.seconds() <= POLL_INTERVAL.as_secs()));
+    match reply {
+        Reply::Done { result, .. } => matches!(result, Answer::Refused { reason: Refusal::Busy }),
+        Reply::Refused(reason) => available_soon(reason),
+        Reply::RefusedWithReceipt(refused) => available_soon(refused.reason()),
+    }
+}
+
 impl<'a> BackendLidarr<'a> {
     pub fn new(
         head: RequestHead,
@@ -1844,23 +1854,35 @@ impl<'a> BackendLidarr<'a> {
     }
 
     fn ask_in_mode<T>(&self, call: Call, mode: CallMode, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, RequestError> {
+        let read_only = !matches!(call, Call::Begin { .. } | Call::ResolveBatchLine { .. });
         let head = RequestHead { speaks: self.head.speaks, restore: self.head.restore };
         let body = write_call(&Message { head, call })?;
-        let answer = (self.send)(REQUESTS, body.bytes(), mode)?;
-        match read_reply(answer.status, &answer.body)? {
-            Reply::Done { result, receipt } => {
-                self.accept(&receipt)?;
-                match result {
-                    Answer::Refused { reason } => Err(RequestError::Refused(reason)),
-                    answer => take(answer).ok_or(RequestError::UnexpectedAnswer),
-                }
-            }
+        let first = self.checked_reply(body.bytes(), mode)?;
+        // The server admits one request at a time per account. Searches and
+        // separate devices can both have reads ready at the same time.
+        let reply = if read_only && busy_read(&first) {
+            (self.pause)(POLL_INTERVAL, mode)?;
+            self.checked_reply(body.bytes(), mode)?
+        } else {
+            first
+        };
+        match reply {
+            Reply::Done { result: Answer::Refused { reason }, .. } => Err(RequestError::Refused(reason)),
+            Reply::Done { result, .. } => take(result).ok_or(RequestError::UnexpectedAnswer),
             Reply::Refused(reason) => Err(account_refusal(&reason)),
-            Reply::RefusedWithReceipt(refused) => {
-                self.accept(refused.receipt())?;
-                Err(account_refusal(refused.reason()))
-            }
+            Reply::RefusedWithReceipt(refused) => Err(account_refusal(refused.reason())),
         }
+    }
+
+    fn checked_reply(&self, body: &[u8], mode: CallMode) -> Result<Reply, RequestError> {
+        let response = (self.send)(REQUESTS, body, mode)?;
+        let reply = read_reply(response.status, &response.body)?;
+        match &reply {
+            Reply::Done { receipt, .. } => self.accept(receipt)?,
+            Reply::RefusedWithReceipt(refused) => self.accept(refused.receipt())?,
+            Reply::Refused(_) => {}
+        }
+        Ok(reply)
     }
 
     fn accept(&self, receipt: &Receipt) -> Result<(), RequestError> {
@@ -2606,6 +2628,44 @@ mod tests {
             let member = if placed { Ok(()) } else { Err(Refusal::NotAllowed) };
             assert_eq!(may_cancel(RequestsAccess::On, account, false, &history), member);
             assert_eq!(may_cancel(RequestsAccess::On, account, true, &history), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_busy_read_can_retry_once_and_a_change_keeps_its_single_begin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for busy in [
+            Reply::Refused(account::Refusal::Busy { retry_after_seconds: None }),
+            reply(Answer::Refused { reason: Refusal::Busy }),
+        ] {
+            let reads = AtomicUsize::new(0);
+            let changes = AtomicUsize::new(0);
+            let pauses = AtomicUsize::new(0);
+            let client = BackendLidarr::new(
+                message(Call::Status).head,
+                |_, body, _| {
+                    match read_call(body).unwrap().call {
+                        Call::Status if reads.fetch_add(1, Ordering::Relaxed) == 1 => {
+                            return transport(Answer::Status { lidarr: Availability::Ready });
+                        }
+                        Call::Begin { .. } => { changes.fetch_add(1, Ordering::Relaxed); }
+                        _ => {}
+                    }
+                    Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() })
+                },
+                |_| Ok(()),
+                |wait, _| {
+                    assert_eq!(wait, POLL_INTERVAL);
+                    pauses.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                },
+                || panic!("unexpected change"),
+            );
+            assert_eq!(client.status(), Ok(Availability::Ready));
+            assert_eq!(client.begin(request_id(), Change::AddArtist { artist: id(1) }), Err(RequestError::Refused(Refusal::Busy)));
+            assert_eq!(reads.load(Ordering::Relaxed), 2);
+            assert_eq!(changes.load(Ordering::Relaxed), 1);
+            assert_eq!(pauses.load(Ordering::Relaxed), 1);
         }
     }
 
