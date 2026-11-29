@@ -156,10 +156,14 @@ pub(crate) fn publish_account(saved: Option<&Saved>) {
 }
 
 fn publish(scope: Option<Scope>) {
+    change_scope(scope, Stopped::Stopped);
+}
+
+fn change_scope(scope: Option<Scope>, why: Stopped) {
     if SCOPE.get() == scope {
         return;
     }
-    stop(Stopped::Stopped);
+    stop(why);
     for prior in SEARCH.with_borrow_mut(std::mem::take) {
         finish_search(prior, 0, None);
     }
@@ -260,7 +264,8 @@ pub(crate) fn take_waiting() -> Option<Happened> {
 }
 
 pub(crate) fn finish() {
-    publish(None);
+    if COUNTERS.closing.load(Ordering::Acquire) { return; }
+    change_scope(None, Stopped::Unknown);
     if let Some(service) = SERVICE.get() {
         COUNTERS.closing.store(true, Ordering::Release);
         let _ = service.send.try_send(Message::Wake);

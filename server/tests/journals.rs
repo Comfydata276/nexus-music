@@ -400,6 +400,43 @@ fn overview(fixture: &Fixture, who: &SignedIn, stamp: &Stamp, from_ms: u64, befo
     (result, receipt.stamp)
 }
 
+fn heard_across_restarts(name: &str, first_run: Option<u32>, final_run: u32, expected: u64) {
+    let mut fixture = Fixture::new(name);
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    let stop = |sequence, why, heard_ms| Record::new(id(sequence), 500 + sequence, Kind::Stop {
+        start: id(1), position_ms: Some(1_000), duration_ms: Some(events::PLAY_MAX_MS),
+        heard_ms, why,
+    }).unwrap().place(sequence).unwrap();
+    let rows = [
+        start(1, 100, 0),
+        stop(2, Stopped::Unknown, first_run),
+        Record::new(id(3), 600, Kind::Resume { start: id(1), position_ms: 1_000 }).unwrap().place(3).unwrap(),
+        stop(4, Stopped::Finished, Some(final_run)),
+    ];
+    let in_flight = batch(&stamp, &rows);
+    assert_outcomes(send(&fixture, &who, &in_flight), &in_flight, &[Outcome::Taken; 4]);
+    let (stats, _) = overview(&fixture, &who, &stamp, 100, 300);
+    assert_eq!(stats.starts, 1);
+    assert_eq!(stats.heard_ms, expected);
+}
+
+#[test]
+fn overview_adds_the_heard_time_from_before_desktop_quit_and_after_resume() {
+    heard_across_restarts("overview-desktop-quit", Some(48_000), 35_000, 83_000);
+}
+
+#[test]
+fn overview_counts_the_known_android_run_after_a_recovery_stop_without_time() {
+    heard_across_restarts("overview-android-recovery", None, 27_000, 27_000);
+}
+
+#[test]
+fn overview_caps_one_play_at_the_wire_duration_limit() {
+    heard_across_restarts("overview-heard-limit", Some(events::PLAY_MAX_MS), 70_000, u64::from(events::PLAY_MAX_MS));
+}
+
 #[test]
 fn overview_reads_two_devices_and_only_the_sessions_account() {
     let mut fixture = Fixture::new("overview-account");

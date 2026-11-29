@@ -652,12 +652,20 @@ fn server_requests(context: crate::app_nexus_calls::Context, client: &nexus_core
         local: true,
         ..Default::default()
     };
+    if crate::requests::unreachable(context) {
+        page.empty = nexus_core::nexus::requests::APP_UNAVAILABLE.into();
+        return page;
+    }
     let show_error = |reason: nexus_core::nexus::requests::RequestError| {
         use nexus_core::nexus::requests::{Refusal, RequestError};
-        if reason == RequestError::Refused(Refusal::SwitchedOff) {
+        if matches!(reason, RequestError::Refused(Refusal::SwitchedOff | Refusal::LidarrNotSetUp)) {
             crate::requests::switched_off(context);
         }
-        reason.to_string()
+        if reason.temporarily_unreachable() {
+            nexus_core::nexus::requests::APP_UNAVAILABLE.into()
+        } else {
+            reason.to_string()
+        }
     };
     let history = match client.asked_history() {
         Ok(rows) => crate::requests::project_history(rows),
@@ -670,7 +678,7 @@ fn server_requests(context: crate::app_nexus_calls::Context, client: &nexus_core
         Ok(rows) => rows,
         Err(reason) => {
             page.empty = show_error(reason);
-            Vec::new()
+            return page;
         }
     };
     let pending_ids: std::collections::HashSet<_> = pending.iter().map(|row| row.album.as_str()).collect();

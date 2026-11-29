@@ -103,7 +103,7 @@ fn the_fixed_line_will_not_follow_a_redirect_or_dial_a_different_origin() {
     let runtime = runtime();
     let endpoint = endpoint(address);
     let line = Line { endpoint: endpoint.clone(), runtime: runtime.handle().clone(), deadline: None,
-        within: UPSTREAM_TIMEOUT, before_write: None };
+        within: UPSTREAM_TIMEOUT, before_write: None, batch_outage: None };
     assert!(line.send(&http::Request::get(&trap_url)).is_err());
     let lidarr = endpoint.lidarr(runtime.handle().clone(), TEST_KEY, None);
     let error = lidarr.artist_numbers().unwrap_err();
@@ -1157,7 +1157,10 @@ fn an_unreachable_key_check_saves_the_key_as_unchecked_and_spends_the_grant() {
 
     lock(&lidarr.state).status_down = false;
     let member = server.redeem(member, 2, "");
-    assert!(matches!(server.call(&member, Call::Status), Answer::Status { lidarr: Availability::Ready }));
+    for _ in 0..10 {
+        assert!(matches!(server.call(&member, Call::Status), Answer::Status { lidarr: Availability::Unavailable }));
+    }
+    assert!(lidarr.take_calls().is_empty(), "status calls use the existing observation, even after upstream returns");
 }
 
 #[test]
@@ -1260,7 +1263,7 @@ fn an_unreadable_saved_key_disables_requests_until_replaced() {
         let Answer::Refused { reason } = server.call(&member, Call::Status) else {
             panic!("expected a refusal for the saved key")
         };
-        assert_eq!(reason, Refusal::LidarrUnavailable);
+        assert_eq!(reason, Refusal::LidarrNotSetUp);
         assert_eq!(wire::app_route(&Err(RequestError::Refused(reason))), AppRoute::Disabled);
         assert_eq!(server.lidarr_setting(&page), admin::LidarrSetting {
             address: Some(endpoint(lidarr.address).address), configured: true, checked: false,

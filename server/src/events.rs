@@ -37,7 +37,7 @@ pub(crate) struct Calls {
     pub public_origin: Option<Arc<str>>,
     event_slots: Arc<Mutex<HashSet<u64>>>,
     report_slots: Arc<Mutex<HashSet<u64>>>,
-    overview_slots: Arc<tokio::sync::Semaphore>,
+    overview_slots: Arc<overview::Slots>,
     pub budget: u64,
 }
 
@@ -49,7 +49,7 @@ pub(crate) fn router(
         public_origin,
         event_slots: Arc::default(),
         report_slots: Arc::default(),
-        overview_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+        overview_slots: Arc::default(),
         budget,
     };
     let routes = Router::new()

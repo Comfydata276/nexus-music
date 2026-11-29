@@ -1,6 +1,10 @@
 //! Bounded account-wide stats on a read-only WAL snapshot. The writer checks
 //! authority on both sides, so a deletion or sign-out can fence a slow read.
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -34,6 +38,51 @@ fn owner(keeper: &mut Keeper, head: &RequestHead, hash: &Fingerprint, now: u64) 
     Ok((number, account))
 }
 
+const SLOTS: usize = 3;
+const SLOT_WAIT: Duration = Duration::from_millis(300);
+
+pub(super) struct Slots {
+    accounts: Mutex<HashSet<u64>>,
+    available: Notify,
+    total: Arc<Semaphore>,
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self { accounts: Mutex::default(), available: Notify::new(), total: Arc::new(Semaphore::new(SLOTS)) }
+    }
+}
+
+struct AccountSlot {
+    slots: Arc<Slots>,
+    account: u64,
+}
+
+impl Drop for AccountSlot {
+    fn drop(&mut self) {
+        self.slots.accounts.lock().unwrap_or_else(|poison| poison.into_inner()).remove(&self.account);
+        self.slots.available.notify_waiters();
+    }
+}
+
+impl Slots {
+    async fn reserve(self: Arc<Self>, account: u64) -> Result<(AccountSlot, OwnedSemaphorePermit), Refusal> {
+        tokio::time::timeout(SLOT_WAIT, async {
+            let account_slot = loop {
+                let waiting = self.available.notified();
+                tokio::pin!(waiting);
+                waiting.as_mut().enable();
+                if self.accounts.lock().unwrap_or_else(|poison| poison.into_inner()).insert(account) {
+                    break AccountSlot { slots: self.clone(), account };
+                }
+                waiting.await;
+            };
+            let permit = self.total.clone().acquire_owned().await.map_err(|_| busy())?;
+            Ok((account_slot, permit))
+        }).await.map_err(|_| busy())?
+    }
+}
+
 pub(super) async fn overview(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Response<Body> {
     let outcome = async {
         let hash = bearer(&calls, &headers)?;
@@ -52,7 +101,7 @@ pub(super) async fn overview(State(calls): State<Calls>, headers: HeaderMap, bod
             })
         }).await??;
 
-        let slot = calls.overview_slots.try_acquire_owned().map_err(|_| busy())?;
+        let slot = calls.overview_slots.reserve(snapshot.account).await?;
         let (number, life) = (snapshot.account, snapshot.life);
         let span = request.span;
         let overview = tokio::task::spawn_blocking(move || {
@@ -98,28 +147,28 @@ fn read(db: &Connection, account: u64, span: stats::Span, deadline: Instant) -> 
     ).optional().map_err(unavailable)?.map(|first| first as u64);
 
     // Select the period by the start time. Stops can arrive later or outside
-    // the period. Join them by account, device and start ID. If a device sent
-    // more than one known stop, use its largest heard time once.
+    // the period. Each stop reports disjoint heard time from one running
+    // instance of the play. Join by account, device and start ID.
     let mut statement = db.prepare(
         "WITH starts AS MATERIALIZED (
             SELECT event_id, device, at_ms, row_id, line FROM listening_events
             WHERE account = ?1 AND is_start = 1 AND at_ms >= ?2 AND at_ms < ?3
             ORDER BY at_ms DESC, row_id DESC LIMIT ?4
          ), heard AS MATERIALIZED (
-            SELECT starts.event_id, MAX(json_extract(stop.line, '$.event.heard_ms')) AS ms
+            SELECT starts.event_id, starts.device, MIN(?5, SUM(json_extract(stop.line, '$.event.heard_ms'))) AS ms
             FROM listening_events AS stop CROSS JOIN starts
             WHERE stop.account = ?1 AND stop.is_start = 0
               AND json_extract(stop.line, '$.event.kind') = 'stop'
               AND starts.event_id = json_extract(stop.line, '$.event.start')
               AND starts.device = stop.device
-            GROUP BY starts.event_id
+            GROUP BY starts.event_id, starts.device
          )
-         SELECT starts.line, heard.ms FROM starts LEFT JOIN heard USING(event_id)
+         SELECT starts.line, heard.ms FROM starts LEFT JOIN heard USING(event_id, device)
          ORDER BY starts.at_ms DESC, starts.row_id DESC",
     ).map_err(unavailable)?;
     let from = super::sql(span.from_ms).map_err(unavailable)?;
     let before = super::sql(span.before_ms).map_err(unavailable)?;
-    let mut rows = statement.query(params![account, from, before, stats::START_LIMIT as i64 + 1]).map_err(unavailable)?;
+    let mut rows = statement.query(params![account, from, before, stats::START_LIMIT as i64 + 1, events::PLAY_MAX_MS]).map_err(unavailable)?;
     let mut tally = stats::Tally::default();
     loop {
         let Some(row) = rows.next().map_err(|error| {
@@ -134,4 +183,35 @@ fn read(db: &Connection, account: u64, span: stats::Span, deadline: Instant) -> 
         tally.observe(event.record(), heard_ms);
     }
     Ok(tally.finish(first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn another_account_can_read_while_the_same_account_waits() {
+        let slots = Arc::new(Slots::default());
+        let first = slots.clone().reserve(1).await.unwrap();
+        let mut second = Box::pin(slots.clone().reserve(1));
+        assert!(tokio::time::timeout(Duration::from_millis(15), &mut second).await.is_err());
+        let other = slots.clone().reserve(2).await.unwrap();
+        drop(first);
+        assert!(second.await.is_ok());
+        drop(other);
+    }
+
+    #[tokio::test]
+    async fn the_global_limit_briefly_waits_and_releases_timed_out_accounts() {
+        let slots = Arc::new(Slots::default());
+        let first = slots.clone().reserve(1).await.unwrap();
+        let second = slots.clone().reserve(2).await.unwrap();
+        let third = slots.clone().reserve(3).await.unwrap();
+        assert!(matches!(slots.clone().reserve(4).await, Err(Refusal::Busy { .. })));
+        let mut next = Box::pin(slots.clone().reserve(4));
+        assert!(tokio::time::timeout(Duration::from_millis(15), &mut next).await.is_err());
+        drop(third);
+        assert!(next.await.is_ok());
+        drop((first, second));
+    }
 }

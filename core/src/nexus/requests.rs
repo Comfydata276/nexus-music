@@ -1672,11 +1672,25 @@ pub enum AppRoute {
     Unavailable,
 }
 
+impl AppRoute {
+    /// A temporary outage leaves the last account decision in force.
+    pub fn checked(self, previous: Option<Self>) -> Self {
+        if self == Self::Unavailable { previous.unwrap_or(self) } else { self }
+    }
+}
+
+impl RequestError {
+    pub fn temporarily_unreachable(&self) -> bool {
+        matches!(self, Self::Transport(TransportError::Unreachable)
+            | Self::Refused(Refusal::LidarrUnavailable | Refusal::LidarrKeyRefused))
+    }
+}
+
 pub const APP_DISABLED: &str = "Requests aren’t switched on for this account. The Nexus server admin decides who can make requests.";
 pub const APP_CHECKING: &str = "Checking whether requests are available…";
 pub const APP_OFFLINE: &str = "Turn off Offline mode to use Requests.";
 pub const APP_SIGN_IN: &str = "Sign in to Nexus Music to use Requests.";
-pub const APP_UNAVAILABLE: &str = "Requests are unavailable right now. Try again later.";
+pub const APP_UNAVAILABLE: &str = "Requests can’t be reached right now. Nexus Music will retry.";
 pub const APP_REVOKED: &str = "Requests are no longer available for this account. The Nexus server admin manages access.";
 pub const APP_SINGLES_TITLE: &str = "Include singles and EPs";
 pub const APP_SINGLES_DETAIL: &str = "Show singles and EPs in search and include them when asking for music missing from an imported playlist.";
@@ -1684,6 +1698,7 @@ pub const APP_EMPTY: &str = "You haven't asked for any music yet. Search for som
 pub const APP_IMPORT_ACTION: &str = "Request the missing albums";
 pub const APP_REQUEST_ANY: &str = "Request any of these.";
 pub const APP_BATCH_BUSY: &str = "Wait for the current Requests batch to finish before starting another.";
+pub const APP_UPGRADE_TITLE: &str = "Earlier requests on this PC";
 pub const APP_DROPPED_BATCH_TITLE: &str = "An earlier request batch was left unfinished";
 pub const APP_DROPPED_BATCH_RETRY: &str = "You can ask for these again in Requests when it’s available.";
 pub const APP_DROPPED_BATCH_NO_ITEMS: &str = "There were no remaining items to list.";
@@ -1693,11 +1708,9 @@ pub const APP_REMOVAL_RETRY: &str = "Some old request settings couldn’t be rem
 pub fn app_route(status: &Result<Availability, RequestError>) -> AppRoute {
     match status {
         Ok(Availability::Ready) => AppRoute::Server,
-        Ok(Availability::Unconfigured | Availability::Unavailable)
-        | Err(RequestError::Refused(
-            Refusal::SwitchedOff | Refusal::LidarrNotSetUp | Refusal::LidarrKeyRefused | Refusal::LidarrUnavailable,
-        )) => AppRoute::Disabled,
-        Err(_) => AppRoute::Unavailable,
+        Ok(Availability::Unconfigured)
+        | Err(RequestError::Refused(Refusal::SwitchedOff | Refusal::LidarrNotSetUp)) => AppRoute::Disabled,
+        Ok(Availability::Unavailable) | Err(_) => AppRoute::Unavailable,
     }
 }
 
@@ -1734,6 +1747,30 @@ pub fn app_dropped_batch(written: &[u8]) -> Result<Option<Vec<String>>, serde_js
         let titles = if want.album.is_empty() { want.songs } else { vec![want.album] };
         titles.into_iter().map(move |title| if want.artist.is_empty() { title } else { format!("{title} · {}", want.artist) })
     }).collect()))
+}
+
+pub fn app_retired_requests(written: &[u8]) -> String {
+    let Ok(asked) = serde_json::from_slice::<Vec<crate::asked::Asked>>(written) else {
+        return "The older request list couldn’t be read. Songs it was tracking won’t be added to playlists automatically.".into();
+    };
+    let albums = asked.iter().filter(|item| item.arrived == 0).map(|item| {
+        if item.artist.is_empty() { item.title.clone() } else { format!("{} · {}", item.title, item.artist) }
+    }).filter(|title| !title.is_empty()).collect::<Vec<_>>();
+    let fills = asked.iter().filter(|item| item.arrived == 0 || item.unfilled)
+        .flat_map(|item| &item.fills)
+        .filter(|fill| !fill.title.is_empty())
+        .map(|fill| {
+            let list = if fill.playlist_name.is_empty() { "An unnamed playlist" } else { &fill.playlist_name };
+            format!("{} · {}", list, fill.title)
+        }).collect::<Vec<_>>();
+    let mut sections = Vec::new();
+    if !albums.is_empty() {
+        sections.push(format!("These albums were already asked for. They can still arrive in your library. This PC will stop following them in Requests.\n\n{}", albums.join("\n")));
+    }
+    if !fills.is_empty() {
+        sections.push(format!("Check these playlists and add any of these songs that are still missing. This PC will stop adding them automatically.\n\n{}", fills.join("\n")));
+    }
+    sections.join("\n\n")
 }
 
 #[derive(Deserialize)]
@@ -3321,12 +3358,18 @@ mod app_policy_tests {
     fn only_ready_status_enables_requests() {
         use AppRoute::*;
         assert_eq!(app_route(&Ok(Availability::Ready)), Server);
-        for status in [Availability::Unconfigured, Availability::Unavailable] {
-            assert_eq!(app_route(&Ok(status)), Disabled);
-        }
-        for reason in [Refusal::SwitchedOff, Refusal::LidarrNotSetUp, Refusal::LidarrKeyRefused, Refusal::LidarrUnavailable] {
+        assert_eq!(app_route(&Ok(Availability::Unconfigured)), Disabled);
+        let outage = app_route(&Ok(Availability::Unavailable));
+        assert_eq!(outage, Unavailable);
+        assert_eq!(outage.checked(Some(Server)), Server);
+        assert_eq!(outage.checked(Some(Disabled)), Disabled);
+        assert_eq!(outage.checked(None), Unavailable);
+        for reason in [Refusal::SwitchedOff, Refusal::LidarrNotSetUp] {
             assert_eq!(app_route(&Err(RequestError::Refused(reason))), Disabled);
             assert!(!reason.app_sentence().to_lowercase().contains("lidarr"));
+        }
+        for reason in [Refusal::LidarrUnavailable, Refusal::LidarrKeyRefused] {
+            assert_eq!(app_route(&Err(RequestError::Refused(reason))), Unavailable);
         }
         assert_eq!(app_route(&Err(RequestError::Refused(Refusal::Busy))), Unavailable);
         assert_eq!(app_route(&Err(TransportError::Unreachable.into())), Unavailable);

@@ -248,13 +248,29 @@ fn paint(ctl: &Rc<Controller>, key: ReadKey, scroll: f32, result: &Result<stats:
 fn fetch(key: ReadKey) -> Result<stats::Overview, &'static str> {
     let context = key.context;
     let ask = account::encode(&stats::Request { head: context.head(), span: key.span }).map_err(|_| stats::UNAVAILABLE)?;
-    let answer = calls::post(context, stats::PATH, ask.bytes()).map_err(|_| stats::UNREACHABLE)?;
-    match stats::read_reply(answer.status, &answer.body).map_err(|_| stats::UNAVAILABLE)? {
-        Reply::Done { result, receipt } if receipt.stamp.account == context.account
-            && receipt.stamp.backend == context.backend && receipt.stamp.restore == context.restore
-            && receipt.stamp.life == context.life => Ok(result),
-        _ => Err(stats::UNAVAILABLE),
+    for retry in [true, false] {
+        let answer = calls::post(context, stats::PATH, ask.bytes()).map_err(|_| stats::UNREACHABLE)?;
+        let reply = stats::read_reply(answer.status, &answer.body).map_err(|_| stats::UNAVAILABLE)?;
+        let refusal = match &reply {
+            Reply::Refused(reason) => Some(reason),
+            Reply::RefusedWithReceipt(refused) => Some(refused.reason()),
+            _ => None,
+        };
+        if retry && let Some(account::Refusal::Busy { retry_after_seconds }) = refusal {
+            let wait = retry_after_seconds.map_or(1, |wait| wait.seconds());
+            if wait <= 1 {
+                std::thread::sleep(Duration::from_secs(wait));
+                continue;
+            }
+        }
+        return match reply {
+            Reply::Done { result, receipt } if receipt.stamp.account == context.account
+                && receipt.stamp.backend == context.backend && receipt.stamp.restore == context.restore
+                && receipt.stamp.life == context.life => Ok(result),
+            _ => Err(stats::UNAVAILABLE),
+        };
     }
+    Err(stats::UNAVAILABLE)
 }
 
 fn read_stats(context: Context) -> Result<(Stamp, StatsPage), Error> {

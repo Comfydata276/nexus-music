@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
     SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, WM_NCCALCSIZE, WM_NCHITTEST,
+    SetWindowPos, WM_ENDSESSION, WM_NCCALCSIZE, WM_NCHITTEST, WM_QUERYENDSESSION,
 };
 
 /// Where things are in the top bar, in the interface's own units.
@@ -60,6 +60,13 @@ unsafe extern "system" fn on_message(
     use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
     if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 && crate::nexus::shared_state_enabled() {
         crate::controller::post(|ctl| ctl.refresh_shared());
+    }
+    if message == WM_QUERYENDSESSION {
+        return LRESULT(1);
+    }
+    if message == WM_ENDSESSION && wparam.0 != 0 {
+        crate::controller::with(|ctl| ctl.end_windows_session());
+        return LRESULT(0);
     }
     let layout = LAYOUT.get();
     if !layout.enabled {

@@ -76,13 +76,13 @@ pub(super) fn publish() {
         changed
     };
     crate::listening::session_changed();
-    crate::controller::post(|ctl| {
+    crate::controller::post(move |ctl| {
         ctl.link_account();
         ctl.shared_session_changed();
+        if changed {
+            crate::requests::refresh();
+        }
     });
-    if changed {
-        crate::requests::refresh();
-    }
 }
 
 fn pending() -> MutexGuard<'static, HashMap<u64, Pending>> {

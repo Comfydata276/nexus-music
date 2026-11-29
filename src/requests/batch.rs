@@ -109,6 +109,29 @@ pub(crate) fn run(connection: Connection, folder: PathBuf, input: Option<(Vec<Wa
     });
 }
 
+fn wait_for_reply<T>(
+    connection: &Connection, context: Context, mut send: impl FnMut() -> Result<T, RequestError>,
+) -> Result<Option<T>, RequestError> {
+    while connection.still_selected() {
+        match send() {
+            Ok(answer) => return Ok(Some(answer)),
+            Err(error) if error.temporarily_unreachable() || error == RequestError::Refused(Refusal::Busy) => {
+                let mut last = view(context);
+                last.notice = super::wire::APP_UNAVAILABLE.into();
+                show(context, last);
+                std::thread::sleep(POLL_INTERVAL);
+            }
+            Err(error) => {
+                if matches!(error, RequestError::Refused(Refusal::SwitchedOff | Refusal::LidarrNotSetUp)) {
+                    super::switched_off(context);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn run_batch(
     connection: &Connection, context: Context, client: &BackendLidarr<'_>, file: &Path, fill_file: &Path,
     input: Option<(Vec<Want>, bool)>,
@@ -162,8 +185,9 @@ fn run_batch(
             }
             let request = RequestId::new(saved.request).ok_or_else(|| "The saved batch number couldn't be read.".to_string())?;
             let change = Change::Batch { singles: saved.singles, lines: saved.lines.clone() };
-            match client.begin(request, change) {
-                Ok(job) => {
+            match wait_for_reply(connection, context, || client.begin(request, change.clone())) {
+                Ok(None) => return Ok(()),
+                Ok(Some(job)) => {
                     saved.job = Some(job);
                     record(file, &saved)?;
                     job
@@ -178,15 +202,13 @@ fn run_batch(
     };
 
     while connection.still_selected() {
-        let rows = client.batch_lines(job).map_err(|error| error.to_string())?;
-        let progress = client.after(job).map_err(|error| {
-            if error == RequestError::Refused(Refusal::SwitchedOff) {
-                super::switched_off(context);
-            }
-            error.to_string()
-        })?;
+        let Some(rows) = wait_for_reply(connection, context, || client.batch_lines(job)).map_err(|error| error.to_string())?
+            else { return Ok(()) };
+        let Some(progress) = wait_for_reply(connection, context, || client.after(job)).map_err(|error| error.to_string())?
+            else { return Ok(()) };
         export_fills(file, fill_file, &mut saved, &rows)?;
         let notice = match &progress {
+            Progress::Working if super::unreachable(context) => super::wire::APP_UNAVAILABLE.into(),
             Progress::Working => "Your Nexus server is working through this batch.".into(),
             Progress::Done(result) => result.sentence().into(),
             Progress::Failed(reason) => {
@@ -220,7 +242,10 @@ fn run_batch(
             }
             settle(file, &mut saved, row.index, |line, singles| {
                 line.resolve_on_device(crate::musicbrainz::service(), singles).ok().flatten()
-            }, |release| client.resolve_batch_line(job, row.index, release))?;
+            }, |release| {
+                wait_for_reply(connection, context, || client.resolve_batch_line(job, row.index, release.clone()))
+                    .and_then(|result| result.ok_or(RequestError::Transport(super::wire::TransportError::Stopped)))
+            })?;
         }
         std::thread::sleep(POLL_INTERVAL);
     }

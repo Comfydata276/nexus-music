@@ -66,10 +66,10 @@ impl Continuation {
             Kind::Start { song_id, .. } => {
                 self.last = Some(Play { start: row.record().id(), song: song_id.clone(), state: State::Open });
             }
-            Kind::Stop { start, why, heard_ms, .. } => {
+            Kind::Stop { start, why, .. } => {
                 if let Some(play) = self.last.as_mut().filter(|play| play.start == *start) {
                     if play.state != State::Ended {
-                        play.state = if matches!(why, Stopped::Unknown) && heard_ms.is_none() {
+                        play.state = if matches!(why, Stopped::Unknown) {
                             State::Interrupted
                         } else {
                             State::Ended

@@ -400,6 +400,7 @@ pub struct Controller {
     import_fills: RefCell<Vec<(String, crate::asked::Fill)>>,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
+    requests_was_visible: Cell<bool>,
     requests_check_ticks: Cell<u32>,
     /// The search on screen: everything it found, which kind of result it's narrowed to
     /// (see `pages::SEARCH_FILTERS`), and the words that choice belongs to.
@@ -586,6 +587,7 @@ impl Controller {
             import_missing: RefCell::default(),
             import_fills: RefCell::default(),
             requests_ticks: Cell::new(0),
+            requests_was_visible: Cell::new(true),
             requests_check_ticks: Cell::new(0),
             search_whole: RefCell::new(None),
             search_filter: Cell::new(0),
@@ -986,6 +988,7 @@ impl Controller {
                 // made or not (W7c item 13).
                 app.set_form_wipe(app.get_form_wipe().wrapping_add(1));
                 app.invoke_form_closed();
+                ctl.requests_was_visible.set(false);
                 if !ctl.stays_in_tray() {
                     ctl.quit();
                 }
@@ -1176,10 +1179,16 @@ impl Controller {
     /// Brings the window back from the tray or from behind other apps.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn show_window(self: &Rc<Self>) {
+        let was_visible = self.requests_window_visible();
         let _ = self.ui.show();
         self.ui.window().set_minimized(false);
         #[cfg(windows)]
         crate::instance::focus(&self.ui);
+        if !was_visible && self.requests_window_visible() {
+            self.requests_was_visible.set(true);
+            self.requests_ticks.set(0);
+            crate::requests::refresh();
+        }
         // Coming back to the app: see what's happened on other devices meanwhile.
         self.look_elsewhere();
     }
@@ -1194,6 +1203,13 @@ impl Controller {
         self.save_queue();
         // (The settings are written once, waiting for the disk, as the app ends: `main`.)
         let _ = slint::quit_event_loop();
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn end_windows_session(self: &Rc<Self>) {
+        self.quit();
+        self.saver.flush();
+        crate::journal::finish();
     }
 
     // ---- updates -------------------------------------------------------------------------------
@@ -1930,31 +1946,37 @@ impl Controller {
         });
     }
 
-    /// Keeps the Requests page current while it's open. Called four times a second.
+    pub(crate) fn requests_window_visible(&self) -> bool {
+        let window = self.ui.window();
+        window.is_visible() && !window.is_minimized()
+    }
+
+    /// Called four times a second. A hidden window never checks availability.
     pub fn tick_requests(self: &Rc<Self>) {
-        // Refresh availability once a minute anywhere and every 30 seconds in Requests.
+        let visible = self.requests_window_visible();
+        let was_visible = self.requests_was_visible.replace(visible);
+        if !visible {
+            self.requests_ticks.set(0);
+            self.requests_check_ticks.set(0);
+            return;
+        }
         let on_requests = self.current_route() == Some(Route::Requests);
+        let ticks = self.requests_ticks.get() + 1;
+        if !was_visible || ticks >= if on_requests { 120 } else { 1_200 } {
+            self.requests_ticks.set(0);
+            crate::requests::refresh();
+        } else {
+            self.requests_ticks.set(ticks);
+        }
+        // Keep the existing library refresh for playlist fills while visible.
         let waited = self.requests_check_ticks.get() + 1;
         if waited >= 240 {
             self.requests_check_ticks.set(0);
-            if !on_requests {
-                crate::requests::refresh();
-            }
             if crate::requests::current().is_some() {
                 self.load_library();
             }
         } else {
             self.requests_check_ticks.set(waited);
-        }
-        if !on_requests {
-            return self.requests_ticks.set(0);
-        }
-        let ticks = self.requests_ticks.get() + 1;
-        if ticks >= 120 {
-            self.requests_ticks.set(0);
-            crate::requests::refresh();
-        } else {
-            self.requests_ticks.set(ticks);
         }
     }
 
@@ -2450,6 +2472,7 @@ impl Controller {
     pub fn refresh(self: &Rc<Self>) {
         if let Some(route) = self.current_route() {
             if route == Route::Requests {
+                self.requests_ticks.set(0);
                 crate::requests::refresh();
             } else {
                 let scroll = self.ui.global::<ui::View>().get_scroll_y();
@@ -2615,6 +2638,7 @@ impl Controller {
                 return;
             }
             Route::Requests if !force => {
+                self.requests_ticks.set(0);
                 view.set_error("".into());
                 view.set_loading(true);
                 crate::requests::refresh();
@@ -4116,7 +4140,7 @@ impl Controller {
                 }
             });
         });
-        self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_DROPPED_BATCH_TITLE.into());
+        self.ui.global::<ui::App>().set_requests_upgrade_title(crate::requests::wire::APP_UPGRADE_TITLE.into());
         view.on_action_clicked(|| {
             with(|ctl| match ctl.current_route() {
                 Some(Route::Import) => ctl.prompt_request_missing(),

@@ -94,9 +94,16 @@ impl Endpoint {
     }
 
     fn lidarr(&self, runtime: Handle, key: &str, deadline: Option<Instant>) -> Lidarr {
+        self.lidarr_with(runtime, key, deadline, None, None)
+    }
+
+    fn lidarr_with(
+        &self, runtime: Handle, key: &str, deadline: Option<Instant>,
+        before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>, batch_outage: Option<Arc<AtomicBool>>,
+    ) -> Lidarr {
         let within = deadline.map_or(UPSTREAM_TIMEOUT, |deadline| deadline.saturating_duration_since(Instant::now()));
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
-            endpoint: self.clone(), runtime, deadline, within, before_write: None,
+            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage,
         }))
     }
 
@@ -180,11 +187,15 @@ struct Line {
     deadline: Option<Instant>,
     within: Duration,
     before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    batch_outage: Option<Arc<AtomicBool>>,
 }
 
 impl http::Http for Line {
     fn send(&self, question: &http::Request<'_>) -> Result<http::Response, http::Failure> {
         let unreachable = || http::Failure::Reach("No usable response.".into());
+        if self.batch_outage.as_ref().is_some_and(|outage| outage.load(Ordering::Relaxed)) {
+            return Err(unreachable());
+        }
         let request = self.endpoint.request(question).ok_or_else(unreachable)?;
         if request.method() != Method::GET && self.before_write.as_ref().is_some_and(|keep| !keep()) {
             return Err(unreachable());
@@ -192,11 +203,21 @@ impl http::Http for Line {
         let within = question.patience.unwrap_or(self.within).min(self.within);
         let within = self.deadline.map_or(within, |deadline| within.min(deadline.saturating_duration_since(Instant::now())));
         if within.is_zero() {
+            if let Some(outage) = &self.batch_outage {
+                outage.store(true, Ordering::Relaxed);
+            }
             return Err(unreachable());
         }
-        let (status, body) = self.runtime.block_on(async {
+        let answer = self.runtime.block_on(async {
             tokio::time::timeout(within, self.endpoint.ask(request)).await.ok().flatten()
-        }).ok_or_else(unreachable)?;
+        });
+        if let Some(outage) = &self.batch_outage
+            && answer.as_ref().is_none_or(|(status, _)| matches!(status, 502..=504))
+        {
+            outage.store(true, Ordering::Relaxed);
+            return Err(unreachable());
+        }
+        let (status, body) = answer.ok_or_else(unreachable)?;
         Ok(http::Response::new(status, Vec::new(), move || Ok(body)))
     }
 }
@@ -232,6 +253,14 @@ const MAX_BOOKS: usize = 64;
 const BOOKS_PER_ACCOUNT: usize = 4;
 const MAX_SNAPSHOTS: usize = 16;
 const ACCOUNT_SLOT_MAX: usize = 24;
+const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
+
+struct Health {
+    restore: u64,
+    revision: u64,
+    stamp: [u8; 32],
+    reachable: bool,
+}
 
 pub(crate) struct Requests {
     accounts: Arc<Accounts>,
@@ -241,6 +270,7 @@ pub(crate) struct Requests {
     books: Mutex<Books>,
     wake: Arc<Notify>,
     mutation: Arc<tokio::sync::Mutex<()>>,
+    health: Arc<Mutex<Option<Health>>>,
 }
 
 impl Requests {
@@ -254,6 +284,7 @@ impl Requests {
             books: Mutex::default(),
             wake: Arc::new(Notify::new()),
             mutation: Arc::default(),
+            health: Arc::default(),
         })
     }
 
@@ -461,7 +492,6 @@ impl Drop for Place {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Read {
-    Status,
     FindReleases(Search),
     FindAny(Search),
     FindArtists(Search),
@@ -480,7 +510,6 @@ enum Read {
 impl Read {
     fn from_call(call: Call) -> Option<(Self, Option<PageCursor>)> {
         Some(match call {
-            Call::Status => (Self::Status, None),
             Call::FindReleases { search, after } => (Self::FindReleases(search), after),
             Call::FindAny { search, after } => (Self::FindAny(search), after),
             Call::FindArtists { search, after } => (Self::FindArtists(search), after),
@@ -506,7 +535,6 @@ impl Read {
     fn ask(&self, lidarr: &Lidarr) -> Result<Answer, String> {
         let next = None;
         Ok(match self {
-            Self::Status => Answer::Status { lidarr: if lidarr.version().is_ok() { Availability::Ready } else { Availability::Unavailable } },
             Self::FindReleases(search) => {
                 let (albums, singles) = lidarr.find_releases(search.as_str())?;
                 Answer::FoundReleases { albums: lidarr_items(albums), singles: lidarr_items(singles), next }
@@ -1307,6 +1335,7 @@ fn binding(endpoint: &Endpoint) -> [u8; 32] {
 }
 
 struct Credential {
+    restore: u64,
     revision: u64,
     key: admin::LidarrKey,
     check_stamp: [u8; 32],
@@ -1390,6 +1419,29 @@ async fn call(
 }
 
 impl Requests {
+    fn cached_health(&self, keeper: &Keeper, credential: &Credential) -> Result<bool, Refusal> {
+        if let Some(health) = lock(&self.health).as_ref().filter(|health| health.restore == credential.restore && health.stamp == credential.check_stamp) {
+            return Ok(health.reachable);
+        }
+        keeper.data().lidarr_checked(&credential.check_stamp).map_err(sql_error)
+    }
+
+    async fn probe_health(&self) {
+        let Some(endpoint) = self.endpoint.clone() else { return };
+        let lookup = endpoint.clone();
+        let result = self.accounts.desk.ask(move |keeper| credential(keeper, &lookup)).await;
+        let Ok(Ok(Some(credential))) = result else { return };
+        let runtime = Handle::current();
+        let health = self.health.clone();
+        let limit = Instant::now() + UPSTREAM_TIMEOUT;
+        let _ = tokio::task::spawn_blocking(move || {
+            let lidarr = endpoint.lidarr(runtime, credential.key.expose(), Some(limit));
+            let reachable = lidarr.version().is_ok();
+            remember_health(&health, &credential, reachable);
+        }).await;
+        self.wake.notify_one();
+    }
+
     fn dispatch(&self, keeper: &mut Keeper, actor: Actor, call: Call) -> Result<Dispatch, Refusal> {
         access(keeper, actor.account)?.check()?;
         let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
@@ -1397,6 +1449,11 @@ impl Requests {
         let binding = binding(endpoint);
         let db = keeper.data().connection();
         let answer = match call {
+            Call::Status => Answer::Status { lidarr: if self.cached_health(keeper, &credential)? {
+                Availability::Ready
+            } else {
+                Availability::Unavailable
+            } },
             Call::Begin { request_id, change } => {
                 let change_bytes = encode(&change)?;
                 if let Some(job) = existing_job(db, actor, request_id, &change_bytes)? {
@@ -1459,7 +1516,16 @@ impl Requests {
         if !matches!(observed, Ok(Ok(()))) || self.endpoint.is_none() {
             return;
         }
+        self.probe_health().await;
         let service = Arc::downgrade(self);
+        let health = service.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(HEALTH_INTERVAL).await;
+                let Some(state) = health.upgrade() else { return };
+                state.probe_health().await;
+            }
+        });
         let wake = self.wake.clone();
         tokio::spawn(async move {
             loop {
@@ -1587,6 +1653,9 @@ impl Requests {
                 return Ok(None);
             }
         };
+        if matches!(change, Change::Batch { .. }) && !self.cached_health(keeper, &key)? {
+            return Ok(None);
+        }
         if matches!(stage, QUEUED | PARKED) {
             keeper.write_data(now, |tx| {
                 tx.execute("UPDATE requests_jobs SET stage = ?1 WHERE id = ?2 AND stage = ?3", params![STARTED, row, stage])
@@ -1678,12 +1747,14 @@ impl Requests {
                 }
             })
         };
-        let lidarr = Lidarr::new(endpoint.url.as_str(), credential.key.expose(), None, Arc::new(Line {
-            endpoint: endpoint.clone(), runtime: runtime.clone(), within: UPSTREAM_TIMEOUT,
-            deadline: None, before_write: Some(pre_write),
-        }));
+        let outage = batch.then(|| Arc::new(AtomicBool::new(false)));
+        let lidarr = endpoint.lidarr_with(runtime.clone(), credential.key.expose(), None, Some(pre_write), outage.clone());
         if let Change::Batch { singles, lines } = &job.change {
-            if let Err(reason) = self.run_batch(&job, &journal, &lidarr, credential.key.expose(), *singles, lines, &denied) {
+            let outage = outage.expect("batch has an outage guard");
+            let result = self.run_batch(&job, &journal, &lidarr, credential.key.expose(), *singles, lines, &denied, &outage);
+            if outage.load(Ordering::Relaxed) {
+                remember_health(&self.health, &credential, false);
+            } else if let Err(reason) = result {
                 let _ = journal.ask(move |keeper, now, row| {
                     finish_job(keeper, now, row, &JobResult::Failed(reason), &[], None)
                 });
@@ -2208,9 +2279,9 @@ fn check_pending_target(lidarr: &Lidarr, album: LidarrNumber, release: &MusicBra
 
 impl Requests {
     fn run_batch(
-        &self, job: &Job, journal: &Journal, lidarr: &Lidarr, lidarr_key: &str, singles: bool, lines: &[BatchLine], denied: &Mutex<Option<Refusal>>,
+        &self, job: &Job, journal: &Journal, lidarr: &Lidarr, lidarr_key: &str, singles: bool, lines: &[BatchLine], denied: &Mutex<Option<Refusal>>, outage: &Arc<AtomicBool>,
     ) -> Result<(), Refusal> {
-        let desk = BatchDesk { journal: journal.clone(), singles };
+        let desk = BatchDesk { journal: journal.clone(), singles, outage: outage.clone() };
         let batch = if let Some(payload) = &job.plan.prepared_batch {
             loaded_bulk(payload, desk)?
         } else {
@@ -2221,8 +2292,8 @@ impl Requests {
                 let _place = journal.runtime.block_on(self.upstream_for_job(job));
                 let deadline = Instant::now() + SEARCH_TIMEOUT;
                 let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
-                let lookup = endpoint.lidarr(journal.runtime.clone(), lidarr_key, Some(deadline));
-                match prepare_line(journal, &lookup, index, line, singles)? {
+                let lookup = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, Some(deadline), None, Some(outage.clone()));
+                match prepare_line(journal, &lookup, index, line, singles, outage)? {
                     Some(want) => wants.push(want),
                     None => waiting.push(BatchLineView { index, placed: false, progress: BatchLineProgress::NeedsResolution }),
                 }
@@ -2240,11 +2311,11 @@ impl Requests {
             batch
         };
 
-        let control = BatchControl { job, journal, lidarr, denied, checked: Default::default() };
+        let control = BatchControl { job, journal, lidarr, denied, outage, checked: Default::default() };
         {
             let _turn = control.turn()?;
             let endpoint = self.endpoint.as_ref().ok_or(Refusal::LidarrNotSetUp)?;
-            let recovery = endpoint.lidarr(journal.runtime.clone(), lidarr_key, None);
+            let recovery = endpoint.lidarr_with(journal.runtime.clone(), lidarr_key, None, None, Some(outage.clone()));
             journal.restore_pending(&recovery)?;
             if job.plan.prepared_batch.is_some() {
                 // Startup and other workers can restore a cut job's durable settings.
@@ -2275,6 +2346,7 @@ impl Requests {
 
         let upstream = BatchUpstream { lidarr, journal, batch: &batch, denied };
         let worked = batch.work_prepared_in_turns(&upstream, &|_| {}, &control);
+        require_batch_connection(outage)?;
         let refusal = (*lock(denied)).or_else(|| match worked {
             Ok(()) => None,
             Err(bulk::PreparedError::Refused(reason)) => Some(reason),
@@ -2296,6 +2368,7 @@ struct BatchControl<'a> {
     journal: &'a Journal,
     lidarr: &'a Lidarr,
     denied: &'a Mutex<Option<Refusal>>,
+    outage: &'a AtomicBool,
     checked: std::cell::RefCell<HashMap<usize, Option<PlacementRecovery>>>,
 }
 
@@ -2309,6 +2382,7 @@ impl BatchControl<'_> {
     }
 
     fn publish(&self, saved: Option<Vec<u8>>, lines: Vec<bulk::IndexedLine>, close: Option<Refusal>) -> Result<(), Refusal> {
+        require_batch_connection(self.outage)?;
         let account = self.job.account;
         let binding = self.journal.binding;
         let mut changes = Vec::new();
@@ -2340,6 +2414,7 @@ impl BatchControl<'_> {
             };
             changes.push((projected.index, ending));
         }
+        require_batch_connection(self.outage)?;
         self.journal.ask(move |keeper, now, row| {
             checkpoint_batch(keeper, now, row, binding, account, saved, changes)
         })
@@ -2352,6 +2427,7 @@ impl PreparedBatch for BatchControl<'_> {
     }
 
     fn check_access(&self) -> Result<(), Refusal> {
+        require_batch_connection(self.outage)?;
         if let Some(reason) = *lock(self.denied) {
             return Err(reason);
         }
@@ -2459,8 +2535,12 @@ fn confirmed_placement(
     Ok(wire::batch_effect_confirmed(offer, &wire::ArtistTarget { id, artist }, Some(number), &listed, placement))
 }
 
+fn require_batch_connection(outage: &AtomicBool) -> Result<(), Refusal> {
+    if outage.load(Ordering::Relaxed) { Err(Refusal::LidarrUnavailable) } else { Ok(()) }
+}
+
 fn prepare_line(
-    journal: &Journal, lidarr: &Lidarr, index: u16, line: &BatchLine, singles: bool,
+    journal: &Journal, lidarr: &Lidarr, index: u16, line: &BatchLine, singles: bool, outage: &AtomicBool,
 ) -> Result<Option<bulk::Want>, Refusal> {
     let mut saved = journal.ask(move |keeper, _, row| saved_line(keeper.data().connection(), row, index))?;
     let mut updated = false;
@@ -2476,6 +2556,7 @@ fn prepare_line(
             Err(reason) => BatchLineProgress::Failed { reason, album: None },
         });
     }
+    require_batch_connection(outage)?;
     if matches!(saved.progress, Some(BatchLineProgress::NeedsResolution)) {
         if let Some(resolution) = &mut saved.resolution {
             let selected = if resolution.lookup_started {
@@ -2490,6 +2571,15 @@ fn prepare_line(
             } else {
                 Ok(None)
             };
+            if outage.load(Ordering::Relaxed) {
+                // This is a read of the recorded device answer. It can be retried
+                // after an outage without redoing the device's resolution.
+                if let Some(resolution) = &mut saved.resolution {
+                    resolution.lookup_started = false;
+                }
+                journal.ask(move |keeper, now, row| save_line(keeper, now, row, index, &saved))?;
+                return Err(Refusal::LidarrUnavailable);
+            }
             saved.progress = Some(match selected {
                 Ok(found) => {
                     saved.offer = lidarr_items::<AlbumView, _>(found).pop().filter(|view| view.artist_id.is_some());
@@ -2740,6 +2830,7 @@ impl lidarr::BulkLidarr for BatchUpstream<'_> {
 struct BatchDesk {
     journal: Journal,
     singles: bool,
+    outage: Arc<AtomicBool>,
 }
 
 impl bulk::Desk for BatchDesk {
@@ -2750,6 +2841,7 @@ impl bulk::Desk for BatchDesk {
     }
 
     fn keep_checked(&self, batch: Vec<u8>) -> bool {
+        if self.outage.load(Ordering::Relaxed) { return false; }
         self.journal.ask(move |keeper, now, row| {
             update_work(keeper, now, row, |plan| plan.prepared_batch = Some(batch))
         }).is_ok()
@@ -2782,17 +2874,24 @@ fn update_work(
     }).map_err(|_| Refusal::NotDealtWith)
 }
 
+fn remember_health(cache: &Mutex<Option<Health>>, credential: &Credential, reachable: bool) {
+    let mut current = lock(cache);
+    if current.as_ref().is_none_or(|previous| (previous.restore, previous.revision) <= (credential.restore, credential.revision)) {
+        *current = Some(Health { restore: credential.restore, revision: credential.revision, stamp: credential.check_stamp, reachable });
+    }
+}
+
 fn credential(keeper: &mut Keeper, endpoint: &Endpoint) -> Result<Option<Credential>, Refusal> {
     let saved = keeper.lidarr(Some(&endpoint.address)).map_err(|_| Refusal::NotDealtWith)?;
     if !saved.has_saved_key {
         return Ok(None);
     }
     let (Some(binding), Some(sealed)) = (saved.binding, saved.sealed) else {
-        return Err(Refusal::LidarrUnavailable);
+        return Err(Refusal::LidarrNotSetUp);
     };
     let sealing = admin::LidarrSealingKey::new(keeper.seal_key());
-    let key = sealing.open(&binding, &sealed).ok_or(Refusal::LidarrUnavailable)?;
-    Ok(Some(Credential { revision: binding.revision, key, check_stamp: sealed.check_stamp() }))
+    let key = sealing.open(&binding, &sealed).ok_or(Refusal::LidarrNotSetUp)?;
+    Ok(Some(Credential { restore: keeper.restore(), revision: binding.revision, key, check_stamp: sealed.check_stamp() }))
 }
 
 fn admin_reply<T: admin::ResultBody>(answer: Result<T, admin::Refusal>) -> Response<Body> {
@@ -2941,7 +3040,7 @@ async fn get_lidarr(
                 (true, checked)
             }
             // Use the existing unchecked setting so the page asks for the key again.
-            Some(Err(Refusal::LidarrUnavailable)) => (true, false),
+            Some(Err(Refusal::LidarrNotSetUp)) => (true, false),
             Some(Err(_)) => return Err(admin::Refusal::NotDealtWith),
             None | Some(Ok(None)) => (false, false),
         };
@@ -2999,11 +3098,12 @@ async fn save_lidarr_key(
     };
 
     let clock = service.accounts.clock.clone();
-    let address = endpoint.address.clone();
+    let endpoint = endpoint.clone();
+    let health = service.health.clone();
     service.accounts.desk.ask(move |keeper| {
         let now = clock();
         let (device, mut actor) = admin_actor(keeper, &request.head, &ingress, now)?;
-        let binding = current_lidarr(keeper, Some(&address))?;
+        let binding = current_lidarr(keeper, Some(&endpoint.address))?;
         let sealing = admin::LidarrSealingKey::new(keeper.seal_key());
         let nonce = random::<{ admin::LIDARR_NONCE_BYTES }>().ok_or(admin::Refusal::NotDealtWith)?;
         let grant = GrantUse { request_id: request.request_id, secret: &request.grant };
@@ -3013,6 +3113,9 @@ async fn save_lidarr_key(
         }).apply(|effects| keeper.persist(effects, &[], now))
             .map_err(|_| admin::Refusal::NotDealtWith)?
             .map_err(admin_said)?;
+        if let Ok(Some(key)) = credential(keeper, &endpoint) {
+            remember_health(&health, &key, check == admin::LidarrKeyCheck::Works);
+        }
         Ok(admin::LidarrKeySaved { check })
     }).await.map_err(|_| admin_busy())?
 }
@@ -3065,7 +3168,7 @@ async fn read_attributed(
                 .map_err(|_| admin::Refusal::NotDealtWith)?;
             let key = match credential(keeper, endpoint) {
                 Ok(key) => key,
-                Err(Refusal::LidarrUnavailable) => None,
+                Err(Refusal::LidarrNotSetUp) => None,
                 Err(_) => return Err(admin::Refusal::NotDealtWith),
             };
             (rows, key)

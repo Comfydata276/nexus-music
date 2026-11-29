@@ -1324,6 +1324,27 @@ mod tests {
     }
 
     #[test]
+    fn a_quit_stop_with_heard_time_can_resume_the_original_start() {
+        let root = Folder::new();
+        let scope = scope(4, 1, 0);
+        let original = start(1).id;
+        {
+            let mut writer = Writer::open(root.0.clone()).unwrap();
+            writer.handle(Message::Event(scope, start(1))).unwrap();
+            writer.handle(Message::Event(scope, observation(2, Kind::Stop {
+                start: original, why: Stopped::Unknown, position_ms: Some(12_000),
+                duration_ms: Some(60_000), heard_ms: Some(12_000),
+            }))).unwrap();
+        }
+        let mut writer = Writer::open(root.0.clone()).unwrap();
+        writer.handle(Message::Event(scope, restored_start(3))).unwrap();
+        let rows = read(&root.0, scope, 0, events::BATCH_EVENTS, events::BATCH_BYTES);
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(rows[1].record().kind(), Kind::Stop { heard_ms: Some(12_000), .. }));
+        assert!(matches!(rows[2].record().kind(), Kind::Resume { start, .. } if *start == original));
+    }
+
+    #[test]
     fn a_taken_start_can_resume_after_pruning_and_an_explicit_stop_ends_it() {
         let root = Folder::new();
         let scope = scope(5, 1, 2);

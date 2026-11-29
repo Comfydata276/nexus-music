@@ -51,6 +51,15 @@ fn batch_notice(path: &Path) -> io::Result<Option<String>> {
     })
 }
 
+fn upgrade_notice(paths: &Paths) -> io::Result<Option<String>> {
+    let batch = batch_notice(&paths.asking)?;
+    let history = read_if_present(&paths.settings.with_file_name("asked.json"))?
+        .as_deref().map(words::app_retired_requests).filter(|text| !text.is_empty());
+    let batch = batch.map(|text| format!("{}\n\n{text}", words::APP_DROPPED_BATCH_TITLE));
+    let sections = [batch, history].into_iter().flatten().collect::<Vec<_>>();
+    Ok((!sections.is_empty()).then(|| sections.join("\n\n")))
+}
+
 /// Scrub valid settings in place so unrelated preferences and unrecognized keys survive.
 fn scrub_settings(path: &Path, written: &[u8]) -> io::Result<()> {
     let Ok(mut settings) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(written) else {
@@ -141,7 +150,7 @@ pub(crate) fn run(paths: &Paths) -> io::Result<Option<String>> {
     let mut upgrade = match read_if_present(&marker)? {
         Some(written) => serde_json::from_slice::<Upgrade>(&written)?,
         None => {
-            let upgrade = Upgrade { complete: false, notice: batch_notice(&paths.asking)? };
+            let upgrade = Upgrade { complete: false, notice: upgrade_notice(paths)? };
             if upgrade.notice.is_some() {
                 config::write_surely(&marker, &serde_json::to_vec(&upgrade)?)?;
             }
@@ -203,7 +212,7 @@ mod tests {
         let old = ["secret-lidarr-key", "secret-lidarr-token", "secret-lidarr-password", "secret-lidarr-token.4.5.tmp",
             "settings.tmp", "settings.json.1.2.tmp", "asking.json.part", "asking.damaged-fixture.json", "asked.json"];
         for name in old {
-            fs::write(folder.join(name), b"fixture").unwrap();
+            fs::write(folder.join(name), b"[]").unwrap();
         }
         let server_batch = folder.join("requests-fixture.json");
         fs::write(&server_batch, b"server batch").unwrap();
@@ -238,6 +247,28 @@ mod tests {
         fs::write(&after, b"fixture").unwrap();
         assert!(run(&paths).unwrap().is_none());
         assert!(after.exists(), "a completed upgrade never revisits the retired slots");
+    }
+
+    #[test]
+    fn the_same_notice_keeps_batch_items_albums_and_pending_playlist_details() {
+        let profile = Profile::new();
+        let paths = Paths::in_dir(&profile.0);
+        let asked = paths.settings.with_file_name("asked.json");
+        fs::write(&asked, br#"[
+            {"title":"Tide Pool","artist":"Kite Harbour","fills":[{"playlist_name":"Field Notes","title":"Coast Road"}]},
+            {"title":"Already here","arrived":42,"unfilled":true,"fills":[{"playlist_name":"Walk Home","title":"Last Light"}]},
+            {"title":"Complete","arrived":42,"fills":[{"playlist_name":"Done","title":"In place"}]}
+        ]"#).unwrap();
+        fs::write(&paths.asking, br#"{"wants":[{"album":"Not started","state":"Waiting"}]}"#).unwrap();
+        let notice = run(&paths).unwrap().unwrap();
+        for words in ["Not started", "Tide Pool · Kite Harbour", "Field Notes · Coast Road", "Walk Home · Last Light"] {
+            assert!(notice.contains(words));
+        }
+        assert!(!notice.contains("Complete") && !notice.contains("In place"));
+        assert!(!asked.exists() && !paths.asking.exists());
+        assert_eq!(run(&paths).unwrap().as_deref(), Some(notice.as_str()));
+        acknowledge(&paths).unwrap();
+        assert!(run(&paths).unwrap().is_none());
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub(crate) fn singles() -> bool {
 struct Selection {
     session: Context,
     route: Option<AppRoute>,
+    unreachable: bool,
     number: u64,
     offers: Arc<Offers>,
 }
@@ -158,18 +159,17 @@ pub(crate) fn current() -> Option<Connection> {
 }
 
 pub(crate) fn account_status() -> &'static str {
-    match selected().and_then(|choice| choice.route) {
-        Some(AppRoute::Disabled) => wire::APP_DISABLED,
-        Some(AppRoute::Unavailable) => wire::APP_UNAVAILABLE,
+    match selected() {
+        Some(choice) if choice.route == Some(AppRoute::Disabled) => wire::APP_DISABLED,
+        Some(choice) if choice.unreachable => wire::APP_UNAVAILABLE,
         _ => "",
     }
 }
 
 pub(crate) fn status_text() -> &'static str {
-    match (calls::current(), selected().and_then(|choice| choice.route)) {
+    match (calls::current(), account_status()) {
         (Some(session), _) if session.offline => wire::APP_OFFLINE,
-        (_, Some(AppRoute::Disabled)) => wire::APP_DISABLED,
-        (_, Some(AppRoute::Unavailable)) => wire::APP_UNAVAILABLE,
+        (_, note) if !note.is_empty() => note,
         (Some(_), _) => wire::APP_CHECKING,
         (None, _) => wire::APP_SIGN_IN,
     }
@@ -180,7 +180,7 @@ pub(crate) fn switched_off(context: Context) {
     let Ok(mut state) = SELECTED.lock() else { return };
     if !state.0.as_ref().is_some_and(|choice| choice.session.same_session(context)) { return; }
     state.1 = state.1.wrapping_add(1);
-    state.0 = Some(Selection { session: context, route: Some(AppRoute::Disabled), number: state.1, offers: Arc::new(Offers::new()) });
+    state.0 = Some(Selection { session: context, route: Some(AppRoute::Disabled), unreachable: false, number: state.1, offers: Arc::new(Offers::new()) });
     drop(state);
     crate::controller::post(|controller| controller.requests_source_changed(true));
 }
@@ -197,11 +197,12 @@ pub(crate) fn refresh() {
         }
         return;
     };
+    if !crate::controller::with(|controller| controller.requests_window_visible()).unwrap_or(false) { return; }
     let probe = {
         let Ok(mut state) = SELECTED.lock() else { return };
         state.1 = state.1.wrapping_add(1);
         if !state.0.as_ref().is_some_and(|choice| choice.session.same_session(session)) {
-            state.0 = Some(Selection { session, route: None, number: state.1, offers: Arc::new(Offers::new()) });
+            state.0 = Some(Selection { session, route: None, unreachable: false, number: state.1, offers: Arc::new(Offers::new()) });
             crate::controller::post(|controller| controller.requests_source_changed(true));
         }
         state.1
@@ -211,24 +212,23 @@ pub(crate) fn refresh() {
         if !calls::active(session) { return; }
         let Ok(mut state) = SELECTED.lock() else { return };
         if state.1 != probe { return; }
-        let previous = state.0.as_ref().and_then(|choice| choice.route);
-        let route = checked_route(previous, route);
-        let changed = previous != Some(route);
+        let Some(choice) = state.0.as_mut() else { return };
+        let unreachable = route == AppRoute::Unavailable;
+        let route = route.checked(choice.route);
+        let changed = choice.route != Some(route);
+        choice.unreachable = unreachable;
         if changed {
-            state.0 = Some(Selection { session, route: Some(route), number: probe, offers: Arc::new(Offers::new()) });
+            choice.route = Some(route);
+            choice.number = probe;
+            choice.offers = Arc::new(Offers::new());
         }
         drop(state);
         crate::controller::post(move |controller| controller.requests_source_changed(changed));
     });
 }
 
-fn checked_route(previous: Option<AppRoute>, status: AppRoute) -> AppRoute {
-    // A failed status call doesn't override a checked decision for this session.
-    if status == AppRoute::Unavailable {
-        previous.unwrap_or(status)
-    } else {
-        status
-    }
+pub(crate) fn unreachable(context: Context) -> bool {
+    selected().is_some_and(|choice| choice.session.same_session(context) && choice.unreachable)
 }
 
 #[cfg(test)]
@@ -238,11 +238,11 @@ mod tests {
     #[test]
     fn unavailable_checks_do_not_restore_or_revoke_access() {
         for route in [AppRoute::Server, AppRoute::Disabled] {
-            assert_eq!(checked_route(Some(route), AppRoute::Unavailable), route);
+            assert_eq!(AppRoute::Unavailable.checked(Some(route)), route);
         }
-        assert_eq!(checked_route(None, AppRoute::Unavailable), AppRoute::Unavailable);
-        assert_eq!(checked_route(Some(AppRoute::Server), AppRoute::Disabled), AppRoute::Disabled);
-        assert_eq!(checked_route(Some(AppRoute::Disabled), AppRoute::Server), AppRoute::Server);
+        assert_eq!(AppRoute::Unavailable.checked(None), AppRoute::Unavailable);
+        assert_eq!(AppRoute::Disabled.checked(Some(AppRoute::Server)), AppRoute::Disabled);
+        assert_eq!(AppRoute::Server.checked(Some(AppRoute::Disabled)), AppRoute::Server);
     }
 
     #[test]
@@ -253,7 +253,7 @@ mod tests {
             session: SessionId::new(8).unwrap(),
             restore: 0, life: 8, offline: false, verified: true,
         };
-        let choice = Selection { session, route: Some(AppRoute::Server), number: 5, offers: Arc::new(Offers::new()) };
+        let choice = Selection { session, route: Some(AppRoute::Server), unreachable: false, number: 5, offers: Arc::new(Offers::new()) };
         assert!(usable(&choice, Some(session)));
         assert!(!usable(&choice, None));
         assert!(!usable(&choice, Some(Context { offline: true, ..session })));
