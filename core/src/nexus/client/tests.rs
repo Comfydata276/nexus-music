@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::nexus::account::{Device, MusicSalt, MusicToken, Notice, Person, RefusedWithReceipt, SignOutSecret, SignedIn, Stamp, StampTag, Wait};
+use crate::nexus::line;
 use crate::nexus::proto::Hello;
 
 const NEXUS: &str = "https://nexus.example.org";
@@ -1637,6 +1638,105 @@ fn the_json_entry_point_makes_the_same_calls() {
     let out = call(&mut client, &serde_json::json!({"stop": {}}));
     assert_eq!(out["generation"], client.generation());
     assert_eq!(out["do"], serde_json::json!([]));
+}
+
+#[test]
+fn json_sign_in_distinguishes_working_from_a_failure() {
+    let mut client = Client::default();
+    let out = call(&mut client, &start_json(serde_json::Value::Null));
+    assert_eq!(out["is_signing_in"], false);
+    assert_eq!(out["sign_in_is_error"], false);
+    let mut press = serde_json::json!({"happened": {
+        "event": {"pressed": {"sign_in": {"address": NEXUS, "email": EMAIL, "password": PASSWORD}}},
+        "given": {"now_ms": START_MS}
+    }});
+    let out = call(&mut client, &press);
+    assert_eq!(out["is_signing_in"], true);
+    assert_eq!(out["sign_in_is_error"], false);
+    let out = call(&mut client, &answer_json(first_ask(&out), hello()));
+    assert_eq!(out["is_signing_in"], true);
+    let out = call(&mut client, &answer_json(first_ask(&out), refused(Refusal::NotAllowed(NotAllowed::WrongLogin))));
+    assert_eq!(out["is_signing_in"], false);
+    assert_eq!(out["sign_in_is_error"], true);
+
+    press["happened"]["event"]["pressed"]["sign_in"]["address"] = "invalid address".into();
+    let out = call(&mut client, &press);
+    assert_eq!(out["is_signing_in"], false);
+    assert_eq!(out["sign_in_is_error"], true);
+}
+
+#[test]
+fn json_projects_the_notice_acknowledgement_on_keep_and_restore() {
+    let account = serde_json::json!({"backend_id": backend().to_hex(), "account": account()});
+    let acknowledged = serde_json::to_value(saved(4)).unwrap();
+    let mut pending = acknowledged.clone();
+    pending["notice"] = "Recording notice".into();
+    let mut client = Client::default();
+
+    let out = call(&mut client, &start_json(pending));
+    assert!(out.get("recording_notice_acknowledged").is_none());
+    let out = call(&mut client, &serde_json::json!({"happened": {
+        "event": {"pressed": {"notice_seen": {}}}, "given": {"now_ms": START_MS}
+    }}));
+    assert_eq!(out["recording_notice_acknowledged"], account);
+    assert!(out["do"].as_array().unwrap().iter().any(|thing| thing["keep"]["saved"].is_object()));
+
+    let out = call(&mut client, &start_json(acknowledged.clone()));
+    assert_eq!(out["recording_notice_acknowledged"], account);
+    let mut no_session = acknowledged;
+    no_session["session"] = serde_json::Value::Null;
+    let out = call(&mut client, &start_json(no_session));
+    assert!(out.get("recording_notice_acknowledged").is_none());
+}
+
+#[test]
+fn json_password_attempt_includes_the_wait_for_both_backoff_replies() {
+    let mut rig = running(4);
+    let chosen = format!("{PASSWORD}-changed");
+    for (reason, state, attempt) in [
+        (Refusal::Busy { retry_after_seconds: Wait::new(12) }, "busy", 1),
+        (Refusal::TooManyTries(Wait::new(12).unwrap()), "too_many_tries", 2),
+    ] {
+        let out = call(&mut rig.client, &serde_json::json!({"happened": {
+            "event": {"pressed": {"change_password": {"current": PASSWORD, "new": chosen, "again": chosen}}},
+            "given": {"now_ms": START_MS, "random": hex(&[0x42; 32])}
+        }}));
+        let started = out["do"].as_array().unwrap().iter()
+            .find_map(|thing| thing.get("show")).unwrap();
+        assert_eq!(started["password"]["state"], "working");
+        assert!(started["password"].get("wait_s").is_none());
+        let out = call(&mut rig.client, &answer_json(first_ask(&out), refused(reason)));
+        let password = out["do"].as_array().unwrap().iter()
+            .find_map(|thing| thing.get("show")).unwrap().get("password").unwrap();
+        assert_eq!(password["state"], state);
+        assert_eq!(password["attempt"], attempt);
+        assert_eq!(password["wait_s"], 12);
+    }
+}
+
+#[test]
+fn json_sharing_waits_a_full_interval_before_a_scoped_hello() {
+    let mut rig = running(4);
+    let scope = rig.client.app_session().unwrap().scope;
+    let line = |client: &mut Client, at_ms, event| call(client, &serde_json::json!({"line": {
+        "event": event, "at_ms": at_ms, "given": {"now_ms": START_MS + at_ms}
+    }}));
+    let client = &mut rig.client;
+    line(client, 1000, serde_json::json!({"configure": {
+        "scope": scope, "steering": false, "sharing": false, "eligible_until_ms": u64::MAX
+    }}));
+    let waiting = |waiting| serde_json::json!({"sharing_waiting": {"scope": scope, "waiting": waiting}});
+    let tick = serde_json::json!({"tick": {"scope": scope}});
+    let out = line(client, 1000, waiting(true));
+    let due = 1000 + line::RECONCILE_MS;
+    assert_eq!(out["line"]["next_ms"], due);
+    assert_eq!(line(client, due - 1, tick.clone())["do"], serde_json::json!([]));
+    let out = line(client, due, tick.clone());
+    let ask = first_ask(&out);
+    call(client, &answer_json(ask, hello()));
+    assert_eq!(out["line"]["next_ms"], due + line::RECONCILE_MS);
+    assert_eq!(line(client, due + line::RECONCILE_MS - 1, tick)["do"], serde_json::json!([]));
+    assert!(line(client, due + line::RECONCILE_MS - 1, waiting(false))["line"]["next_ms"].is_null());
 }
 
 #[test]
