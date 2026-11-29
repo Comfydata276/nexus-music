@@ -236,7 +236,6 @@ impl Controller {
         }
         self.settings.borrow_mut().offline = false;
         self.save_settings();
-        crate::nexus::offline_is(false);
         self.sync_offline();
         true
     }

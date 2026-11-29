@@ -624,6 +624,9 @@ pub fn install(ui: &ui::MainWindow) {
     let weak = ui.as_weak();
     app_global.on_sign_out(move || {
         let left_offline = crate::controller::with(|ctl| ctl.leave_offline_for_sign_out()).unwrap_or(false);
+        if left_offline {
+            offline_is(false);
+        }
         press_on(&weak, Press::SignOut);
         if left_offline {
             crate::diagnostics::offline_changed(false);
