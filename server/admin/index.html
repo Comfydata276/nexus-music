@@ -2909,6 +2909,8 @@ dialog .choice { border-color: #ffffff24; }
     writeText(byId("create-error"), problem);
     openDialog(addDialog);
     byId("create-name").focus();
+    /* Come back with something wrong: on a phone the form is taller than the screen, so the words are brought into view. */
+    if (problem) byId("create-error").scrollIntoView?.({ block: "center" });
   }
 
   byId("add-open").addEventListener("click", () => openAdd("", "add-open"));
