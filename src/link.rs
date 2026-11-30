@@ -646,8 +646,9 @@ impl Controller {
             (device.rows(now_ms, &authorized), device.steering().map(str::to_owned),
                 device.selected_peer(), view, steering_words)
         };
-        let roster = self.link.devices.borrow();
-        let kinds = self.link.kinds.borrow();
+        // Copies: the one-host view below reads the link while these are in use.
+        let roster = self.link.devices.borrow().clone();
+        let kinds = self.link.kinds.borrow().clone();
         let detail = |id: u64, name: &str| {
             let duplicates = roster.iter().filter(|row| row.name == name).count() > 1
                 || rows.iter().filter(|row| row.name == name).count() > 1;
@@ -681,8 +682,6 @@ impl Controller {
                 about: words::NOT_HERE.into(), ..Default::default()
             }));
         let host_view = one_host().then(|| self.show_host(device, now_ms, &roster, &kinds, &detail)).flatten();
-        drop(roster);
-        drop(kinds);
         if let Some(host_keys) = host_view {
             // One-host mode: the steering properties stay empty; the new screens read the host.
             *self.link.rows.borrow_mut() = host_keys;
