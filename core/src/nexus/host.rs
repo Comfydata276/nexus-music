@@ -26,6 +26,9 @@ pub const QUIET_MS: Time = 15 * 60_000;
 pub const LEASE_MS: Time = 12_000;
 /// A closing line not heard from for longer than this gets no ten seconds (4.3).
 pub const HEARD_WITHIN_MS: Time = 45_000;
+/// Starts within this of each other, as the server sees them, are near: either may win, as
+/// long as exactly one does (4.3, the accepted window).
+pub const NEAR_MS: Time = 3_000;
 /// An age of more than seven days makes the start's time unknown (4.3).
 pub const MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -137,6 +140,9 @@ struct Line {
     session: SessionId,
     /// The number of the last report from it dealt with.
     seen: u64,
+    /// The activation of this line's device that last lost here: displaced from the seat, or
+    /// told to stop. A report of it again on this line is not a fresh claim (line 8).
+    lost: Option<Act>,
 }
 
 /// What the judge keeps for one account, in memory only.
@@ -186,7 +192,7 @@ pub fn judge(mut kept: Kept, happened: Happened, now: Time) -> (Kept, Told) {
     kept.expire(now, &mut tell);
     let decision = match happened {
         Happened::Opened { line, device, session } => {
-            kept.lines.insert(line, Line { device, session, seen: 0 });
+            kept.lines.insert(line, Line { device, session, seen: 0, lost: None });
             tell.lines.insert(line);
             None
         }
@@ -277,6 +283,12 @@ impl Kept {
 
     /// The device takes the seat with this report's activation and facts.
     fn take(&mut self, device: DeviceId, line: LineId, session: SessionId, sound: &Sound, act: Act, start: Option<Time>, now: Time, tell: &mut Tell) {
+        // The device displaced, if another: its activation lost here.
+        if let Some(old) = self.seat
+            && old.device != device
+        {
+            self.lost(old.line, old.act);
+        }
         self.seat = Some(Seat {
             device,
             line: Some(line),
@@ -291,6 +303,12 @@ impl Kept {
             session,
         });
         tell.all = true;
+    }
+
+    fn lost(&mut self, line: Option<LineId>, act: Act) {
+        if let Some(record) = line.and_then(|line| self.lines.get_mut(&line)) {
+            record.lost = Some(act);
+        }
     }
 
     /// The order of precedence of 4.3: the first line that applies decides.
@@ -391,17 +409,22 @@ impl Kept {
 
         // 7. The host holds a fresh car lease: told to stop, unless deliberate.
         if seat.lease_until.is_some() && !sound.deliberate {
+            self.lost(Some(line), act);
             return decided(7, Outcome::Stop);
         }
 
         // 8. Otherwise: later, or unknown and either deliberate or against a host that is
-        // not sounding; or, against a quiet host, a start made at or after it went quiet (the
-        // lead's ruling of 16:35). Otherwise equal times stay with the host.
-        let after_its_pause = !seat.sounding && start.is_some_and(|start| seat.quiet_since.is_some_and(|quiet| start >= quiet));
-        if later(start, seat.start) || (start.is_none() && (sound.deliberate || !seat.sounding)) || after_its_pause {
+        // not sounding. Against a quiet host, a fresh claim (not the activation that last lost
+        // on this line) also wins when its start is near the host's, even a little earlier:
+        // the re-check's MUST 1, the lead's ruling of 19:20. Otherwise equal times stay.
+        let fresh = self.lines.get(&line).is_none_or(|record| record.lost != Some(act));
+        let near_a_quiet_host = !seat.sounding && fresh
+            && start.is_some_and(|start| seat.start.is_some_and(|host| start >= host.saturating_sub(NEAR_MS)));
+        if later(start, seat.start) || (start.is_none() && (sound.deliberate || !seat.sounding)) || near_a_quiet_host {
             self.take(device, line, session, sound, act, start, now, tell);
             return decided(8, Outcome::Host);
         }
+        self.lost(Some(line), act);
         decided(8, Outcome::Stop)
     }
 

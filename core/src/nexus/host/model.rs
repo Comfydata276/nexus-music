@@ -110,6 +110,8 @@ struct Device {
     holding: bool,
     /// The current activation has sounded at least once.
     sounded: bool,
+    /// When the person last paused this device.
+    paused_at: Option<Time>,
     next: u64,
     commands: VecDeque<Command>,
     /// Commands admitted and not yet applied.
@@ -130,9 +132,19 @@ pub(super) struct World {
     now: Time,
     devices: Vec<Device>,
     next_line: u64,
-    /// A press that can play, and the activation it made: music is expected until the person
-    /// pauses that activation or presses again. Nothing the judge says cancels it.
-    expected: Option<(usize, Act)>,
+    /// A press that can play, the device it is for, and the activation it made (none yet for
+    /// a command not yet carried out): music is expected until the person pauses that
+    /// activation or presses again, or the command is refused or fails. Nothing the judge
+    /// says cancels it.
+    expected: Option<(usize, Option<Act>)>,
+    /// When the person made the expected press.
+    expected_at: Time,
+    /// The device whose word stopped the expected activation, if one did.
+    lost_to: Option<usize>,
+    /// The expected activation lost at a verdict made while the winner was sounding at the
+    /// server: its claim was told to stop by a sounding host, or a sounding claim took the
+    /// seat from it.
+    lost_to_sounding: bool,
     ages: Ages,
     /// The reduced action set: no car, no pick from the list.
     reduced: bool,
@@ -164,12 +176,16 @@ impl World {
                 stalled: false,
                 holding: false,
                 sounded: false,
+                paused_at: None,
                 next: 1,
                 commands: VecDeque::new(),
                 admitted: VecDeque::new(),
             }).collect(),
             next_line: 0,
             expected: None,
+            expected_at: 0,
+            lost_to: None,
+            lost_to_sounding: false,
             ages,
             reduced: false,
         };
@@ -185,7 +201,7 @@ impl World {
     fn key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}|{}|{:?}|{:?}", self.kept, self.now, self.devices, self.expected).hash(&mut hasher);
+        format!("{:?}|{}|{:?}|{:?}|{}|{:?}|{}", self.kept, self.now, self.devices, self.expected, self.expected_at, self.lost_to, self.lost_to_sounding).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -227,6 +243,14 @@ impl World {
         });
     }
 
+    /// The person made a press that can play, on device `i`.
+    fn expect(&mut self, i: usize, act: Option<Act>) {
+        self.expected = Some((i, act));
+        self.expected_at = self.now;
+        self.lost_to = None;
+        self.lost_to_sounding = false;
+    }
+
     /// A new activation on the device: a person's act, or a command it carries out.
     fn activate(&mut self, i: usize, deliberate: bool, paused: bool) {
         let device = &mut self.devices[i];
@@ -250,7 +274,7 @@ impl World {
             self.expected = None;
             self.report(i, false);
         } else {
-            self.expected = Some((i, act));
+            self.expect(i, Some(act));
         }
     }
 
@@ -304,6 +328,16 @@ impl World {
         if !self.would_stop(i) {
             return;
         }
+        let expected_here = self.expected.is_some_and(|(d, act)| d == i && act.is_some() && act == self.devices[i].act);
+        if expected_here {
+            if self.devices[i].stalled {
+                // A stall that never recovered, and now the seat is gone: none is expected.
+                self.expected = None;
+            } else {
+                let winner = self.newest(i).and_then(|word| word.device).map(|d| d.get() as usize - 1);
+                self.lost_to = winner.filter(|w| *w != i);
+            }
+        }
         let device = &mut self.devices[i];
         device.act = None;
         device.intends = false;
@@ -328,6 +362,16 @@ impl World {
             && start.is_some_and(|start| before.unwrap().start.is_none_or(|host| start > host + NEAR_MS))
             && (!lease_fresh || sound.deliberate || sound.car);
         let told = self.judge(Happened::Reported { line: id, sound: sound.clone() });
+        let expected_claim = self.expected.is_some_and(|(d, act)| d == i && act.is_some() && act == sound.act);
+        if told.decision.is_some_and(|d| d.outcome == Outcome::Stop) && before.is_some_and(|seat| seat.sounding) && expected_claim {
+            self.lost_to_sounding = true;
+        }
+        let displaced_expected = before.is_some_and(|seat| {
+            self.expected.is_some_and(|(d, act)| seat.device == device_id(d) && act == Some(seat.act))
+        }) && self.kept.seat().is_some_and(|seat| seat.device == device_id(i) && seat.sounding);
+        if displaced_expected {
+            self.lost_to_sounding = true;
+        }
         if !told.words.iter().any(|(line, _)| *line == id) {
             return Err(format!("report {sound:?} was not answered"));
         }
@@ -347,11 +391,20 @@ impl World {
         }
     }
 
+    /// The command to this device was refused or failed: the press it carried made nothing.
+    fn command_lost(&mut self, i: usize) {
+        if self.expected == Some((i, None)) {
+            self.expected = None;
+        }
+    }
+
     /// Admission, on the newest word.
     fn deliver_command(&mut self, i: usize) {
         let Some(command) = self.devices[i].commands.pop_front() else { return };
         if self.allowed(i, command) {
             self.devices[i].admitted.push_back(command);
+        } else {
+            self.command_lost(i);
         }
     }
 
@@ -359,12 +412,22 @@ impl World {
     fn apply_command(&mut self, i: usize) {
         let Some(command) = self.devices[i].admitted.pop_front() else { return };
         if !self.allowed(i, command) {
+            self.command_lost(i);
             return;
         }
+        // The activation belongs to the person's press that sent the command; if a later act
+        // of theirs has replaced that press, it expects nothing of its own.
+        let pending = self.expected == Some((i, None));
+        let before = self.expected;
         match command {
             Command::Play => self.activate(i, false, false),
             Command::Start => self.activate(i, true, false),
             Command::Adopt { paused, .. } => self.activate(i, true, paused),
+        }
+        if !pending && !matches!(command, Command::Adopt { paused: true, .. }) {
+            // A later press of the person's stands; if it was on this device, the music it
+            // expects is now this activation, which replaced it there.
+            self.expected = before.map(|(d, act)| if d == i { (d, self.devices[i].act) } else { (d, act) });
         }
     }
 
@@ -463,13 +526,20 @@ impl World {
             Action::Follower(i) => {
                 if let Some(Some(host)) = self.word_host(i) {
                     self.devices[host].commands.push_back(Command::Play);
+                    self.expect(host, None);
                 }
             }
             Action::Pick(i, j) => match self.word_host(i) {
-                Some(None) => self.devices[j].commands.push_back(Command::Start),
+                Some(None) => {
+                    self.devices[j].commands.push_back(Command::Start);
+                    self.expect(j, None);
+                }
                 Some(Some(host)) if host == i && self.devices[i].act.is_some() => {
                     let paused = !self.devices[i].intends;
                     self.devices[j].commands.push_back(Command::Adopt { from: i, paused });
+                    if !paused {
+                        self.expect(j, None);
+                    }
                 }
                 _ => {}
             },
@@ -478,9 +548,10 @@ impl World {
                 device.intends = false;
                 device.sounding = false;
                 // The person paused this activation: if it is the one expected, none is.
-                if self.expected.is_some_and(|(d, act)| d == i && device.act == Some(act)) {
+                if self.expected.is_some_and(|(d, act)| d == i && act.is_some() && device.act == act) {
                     self.expected = None;
                 }
+                device.paused_at = Some(self.now);
                 device.stalled = false;
                 self.report(i, false);
             }
@@ -551,6 +622,7 @@ impl World {
             Action::ApplyCommand(i) => self.apply_command(i),
             Action::CommandFail(i) => {
                 self.devices[i].admitted.pop_front();
+                self.command_lost(i);
             }
             Action::Advance(step) => {
                 self.now += step;
@@ -677,9 +749,26 @@ impl World {
             let host = &self.devices[seat.device.get() as usize - 1];
             host.stalled && host.act == Some(seat.act)
         });
-        let suspended = host_stalled || self.expected.is_some_and(|(d, act)| self.devices[d].stalled && self.devices[d].act == Some(act));
+        let suspended = host_stalled || self.expected.is_some_and(|(d, act)| self.devices[d].stalled && self.devices[d].act == act);
+        // "Cleared by a pause carried out on the host" (4.14 c): the device whose word stopped
+        // the expected activation, having won the race, was paused by the person after the
+        // expected press was made. (Put to the lead: S25's fourth round.)
+        //
+        // And, an accepted case put to the lead as a rule question (S25's fourth round): the
+        // expected press lost inside the window at a verdict made while the winner was SOUNDING
+        // at the server (a tie stays with the host, a1; or the winner's held-up report made its
+        // start look later), and the person had already paused the winner's activation, the
+        // pause still on its way. No verdict can see a pause that has not arrived. (Finding 1,
+        // where the winner was already quiet at the server, is not this case.)
+        let winner_paused = self.lost_to.is_some_and(|w| {
+            let winner = &self.devices[w];
+            winner.paused_at.is_some_and(|at| at >= self.expected_at || (self.lost_to_sounding && at >= winner.started_at))
+        });
+        // A command still in flight has not made its activation yet; at rest none are.
         if let Some((d, act)) = self.expected
+            && act.is_some()
             && !suspended
+            && !winner_paused
             && sounding != 1
         {
             return Err(format!("H2: a press that can play (device {d}, activation {act:?}) and {sounding} devices sound"));
@@ -778,6 +867,13 @@ fn a_delayed_pause_report_does_not_silence_a_later_press() {
     }
     world.apply(Action::Sound(1)).unwrap();
     assert_eq!(world.check_at_rest(), Ok(()));
+    // Counted directly: at rest, one device sounds.
+    let mut rest = world.clone();
+    rest.settle(None).unwrap();
+    rest.now += 1_000;
+    rest.judge(Happened::Tick);
+    rest.settle(None).unwrap();
+    assert_eq!(rest.devices.iter().filter(|d| d.sounding).count(), 1);
 }
 
 /// Replay a sequence, skipping actions that are not enabled; the first failure, if any.

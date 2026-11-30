@@ -1017,11 +1017,9 @@ fn a_stalled_take_is_not_a_holding_report() {
 
 /// a40, the lead's ruling 3 of 16:35: the press, pause and pick case. A presses and sounds,
 /// but its report is held up, so its start looks as late as everything that follows; it
-/// pauses; the pick starts B. All three reach the server in the same moment. B's start was
-/// made at the moment A went quiet, so it takes the quiet seat, and the music plays.
-///
-/// Because a host's quiet time is never earlier than its own start as the server sees it,
-/// this comparison only decides an exact tie with a quiet host.
+/// pauses; the pick starts B. All three reach the server in the same moment, and B takes the
+/// quiet seat. (Round 3's comparison, "made at or after the host went quiet", is subsumed by
+/// a41's rule for every fresh claim: a host's quiet time is never earlier than its start.)
 #[test]
 fn a_start_made_after_a_quiet_host_went_quiet_takes_its_seat() {
     let mut rig = Rig::new("AB");
@@ -1039,11 +1037,40 @@ fn a_start_made_after_a_quiet_host_went_quiet_takes_its_seat() {
     rig.at(300);
     rig.report('A', sounding(1).age(0));
     assert_eq!(rig.report('B', sounding(1).age(0)), d(8, Stop));
-    // Nor for an older start against a quiet host (a4).
+}
+
+/// a41, the re-check's MUST 1 (the lead's ruling of 19:20). A plays at 100 and pauses at 200,
+/// both reports held up; B is pressed at 300 and buffers; A's two reports arrive at 1300, so A
+/// is a quiet host whose start looks like 1300; B sounds at 1300, its start 300. B's is a fresh
+/// claim near a quiet host, a second earlier: it takes the seat, and a device plays. (The
+/// model's `a_delayed_pause_report_does_not_silence_a_later_press` counts the players at rest.)
+#[test]
+fn a_fresh_claim_near_a_quiet_host_takes_its_seat_even_a_little_earlier() {
     let mut rig = Rig::new("AB");
-    rig.at(300);
+    rig.at(1_300);
+    assert_eq!(rig.report('A', sounding(1).age(0)), d(5, Hosts));
+    assert_eq!(rig.report('A', quiet(1).age(1_100)), d(2, Nothing));
+    assert_eq!(rig.report('B', sounding(1).age(1_000)), d(8, Hosts));
+    assert_eq!(rig.host(), Some(('B', 1)));
+    rig.told('A', Some('B'), 2);
+    // More than three seconds earlier, it is the older start and stays out.
+    let mut rig = Rig::new("AB");
+    rig.at(s(10));
     rig.report('A', sounding(1).age(0));
-    rig.at(400);
+    rig.report('A', quiet(1).age(0));
+    assert_eq!(rig.report('B', sounding(1).age(3_001)), d(8, Stop));
+    // The activation that last lost on its line is not fresh: a4 and a9 hold.
+    let mut rig = Rig::hosted("AB", 'A', s(30));
+    rig.report('B', sounding(1).at(s(31)));
+    rig.report('B', quiet(1));
+    assert_eq!(rig.report('A', sounding(1).at(s(30))), d(8, Stop));
+    // An activation told to stop, reported again after the host went quiet, is not fresh.
+    let mut rig = Rig::hosted("AB", 'A', s(10));
+    assert_eq!(rig.report('B', sounding(1).at(s(9))), d(8, Stop));
     rig.report('A', quiet(1));
-    assert_eq!(rig.report('B', sounding(1).age(100)), d(8, Stop), "made at 300, before A went quiet at 400");
+    assert_eq!(rig.report('B', sounding(1).at(s(9))), d(8, Stop));
+    // On a new line it is a claim again.
+    rig.close('B', Cause::Transport, 0);
+    rig.open('B');
+    assert_eq!(rig.report('B', sounding(1).at(s(9))), d(8, Hosts));
 }
