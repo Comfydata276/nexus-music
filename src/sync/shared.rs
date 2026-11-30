@@ -55,6 +55,14 @@ pub(super) fn legacy_service_allowed() -> bool {
         || crate::nexus::link_account().is_some_and(|(_, capability)| capability == Some(true))
 }
 
+fn sharing_capability_note(capability: Option<bool>) -> &'static str {
+    match capability {
+        Some(false) => "Sharing is unavailable. This server doesn't offer device linking.",
+        None => "Sharing is waiting to check what your Nexus server offers.",
+        Some(true) => "",
+    }
+}
+
 pub(crate) fn mark_queue_scrub(settings: &Path, owner: crate::app_nexus_calls::JournalAccount) -> io::Result<()> {
     let path = profile::account_path(settings, owner.backend_id, owner.account);
     config::write_surely(&Store::queue_scrub_marker(&path), b"")
@@ -481,12 +489,13 @@ impl Controller {
                     if phase != Phase::Released {
                         self.reopen_released(&entry, Phase::Released);
                     }
+                    self.sync_says(sharing_capability_note(cap));
                 }
                 Mode::AwaitHello => {
                     if !self.sharing.released_active.get() {
                         self.fence_legacy_sharing();
                     }
-                    self.sync_says("Waiting to check what your Nexus server offers.");
+                    self.sync_says(sharing_capability_note(cap));
                 }
                 Mode::Paused => {
                     self.suspend_shared_network();
@@ -494,7 +503,7 @@ impl Controller {
                     use nexus_core::nexus::client::LineStatus;
                     self.sync_says(match cap {
                         Some(true) => LineStatus::Disabled.sharing_words(),
-                        _ => LineStatus::Unavailable.sharing_words(),
+                        _ => sharing_capability_note(cap),
                     });
                 }
                 Mode::Shared => {
@@ -1041,6 +1050,15 @@ fn record_idle(serial: u64) {
 mod tests {
     use super::*;
     use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
+
+    #[test]
+    fn account_explains_missing_sharing_capability_for_new_and_kept_profiles() {
+        assert_eq!(profile::mode(false, true, Some(false)), Mode::Released);
+        assert_eq!(profile::mode(true, true, Some(false)), Mode::Paused);
+        assert_eq!(sharing_capability_note(Some(false)), "Sharing is unavailable. This server doesn't offer device linking.");
+        assert!(sharing_capability_note(None).contains("waiting"));
+        assert!(sharing_capability_note(Some(true)).is_empty());
+    }
 
     #[test]
     fn recent_can_start_while_other_reads_and_a_previous_recent_are_pending() {

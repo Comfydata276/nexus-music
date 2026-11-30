@@ -2683,7 +2683,7 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        if Linked.available && (Settings.sync-note != "" || Settings.nexus-live != ""): Text {
+                        if Settings.sync-note != "" || (Linked.available && Settings.nexus-live != ""): Text {
                             text: Settings.sync-note != "" ? Settings.sync-note : Settings.nexus-live;
                             color: Theme.muted;
                             font-size: 13px;
