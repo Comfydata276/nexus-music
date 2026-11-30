@@ -1148,7 +1148,7 @@ fn stop_refused_for_walks() -> bool {
     let left = LEFT.get_or_init(|| AtomicU32::new(
         std::env::var("NEXUS_TEST_W20_STOP_REFUSALS").ok().and_then(|n| n.parse().ok()).unwrap_or(0),
     ));
-    let refused = left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok();
+    let refused = left.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok();
     if refused {
         crate::nexus::trace(format_args!("one-host: stop declined (test)"));
     }
