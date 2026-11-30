@@ -45,6 +45,19 @@ fn trace() -> bool {
     std::env::var("NEXUS_HARNESS_TRACE").is_ok_and(|v| v == "1")
 }
 
+/// How a device's app stops its player for the word (4.4).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum StopStyle {
+    /// `host_turn`, and the player stops at once.
+    #[default]
+    Sync,
+    /// `host_turn`, and the player finishes stopping a step later (`FinishStop`).
+    Async,
+    /// `host_stop_due`, the stop handed to the player, finished a step later, then
+    /// `host_stopped` (the calls W20 builds on).
+    Split,
+}
+
 #[derive(Debug, Default)]
 struct Player {
     queue: u64,
@@ -56,6 +69,12 @@ struct Player {
     refuse_stop: bool,
     /// A Pause from another device was carried out here.
     paused_by_command: bool,
+    style: StopStyle,
+    /// A Jump (or a Play of what it holds) while sounding goes on sounding with no gap.
+    gapless: bool,
+    /// A stop handed to the player and not finished yet; with the activation it is for (split).
+    stopping: bool,
+    stop_act: Option<Act>,
 }
 
 const AHEAD: [&str; 2] = ["a1", "a2"];
@@ -100,6 +119,11 @@ impl LivePlayer for Player {
                 Carried::Refused
             }
             Command::Pause | Command::Moved if !self.intends && !self.holding => Carried::AlreadySo,
+            // An asynchronous stop: handed over now, finished later.
+            Command::Moved if self.style == StopStyle::Async => {
+                self.stopping = true;
+                Carried::Changed
+            }
             Command::Pause | Command::Moved => {
                 self.paused_by_command |= matches!(command, Command::Pause);
                 self.intends = false;
@@ -108,7 +132,9 @@ impl LivePlayer for Player {
                 self.holding = false;
                 Carried::Changed
             }
-            // A Jump starts the chosen song, paused or not (the Windows player does).
+            // A Jump starts the chosen song, paused or not (the Windows player does); a gapless
+            // player that is sounding goes on sounding.
+            Command::Jump { .. } if self.gapless && self.sounding => Carried::Changed,
             Command::Jump { .. } => {
                 start(self);
                 Carried::Changed
@@ -189,6 +215,8 @@ pub(super) enum Action {
     Recover(usize),
     /// A start that never sounds: the player gives up.
     Fail(usize),
+    /// The player finishes a stop it was handed.
+    FinishStop(usize),
     RefuseStop(usize),
     FPlay(usize),
     FPause(usize),
@@ -224,12 +252,16 @@ struct Expect {
     device: usize,
     moving: bool,
     cancelled: bool,
+    /// The press's own identity (a follower's press or a move), for its words and notice.
+    press: Option<Nonce>,
     /// The device the expected music would play on, when known.
     on: Option<usize>,
     /// The device whose activation won against it, when the word stopped it: the family the
     /// judge cannot see stays accepted (S25, the lead's ruling of 20:52) when that winner is
     /// then ended outside the judge's sight.
     lost_to: Option<usize>,
+    /// That winner was then ended by the person (paused) or by its player (failed, stalled).
+    winner_ended: bool,
 }
 
 pub(super) struct World {
@@ -240,9 +272,9 @@ pub(super) struct World {
     peers: BTreeMap<(usize, usize), VecDeque<(LineId, line::Place, ToPeer)>>,
     nonces: u64,
     expected: Option<Expect>,
-    /// The person's follower Pause, since their last start: a move made now may find the
-    /// music paused when it lands, and is then a paused move.
-    paused_since_start: bool,
+    /// The person's follower Pause, since their last start, and the host it went to: a move
+    /// from that host made now may find the music paused when it lands, and is then paused.
+    paused_since_start: Option<usize>,
 }
 
 fn place(i: usize) -> line::Place {
@@ -261,13 +293,16 @@ impl World {
         let devs = (0..count).map(|i| {
             let here = if i == 0 { Here::Pc } else { Here::Phone };
             let device = LiveDevice::one_host(here, 0xC22 + i as u64);
+            // Each device's app stops its player its own way; two have gapless players.
+            let style = [StopStyle::Split, StopStyle::Async, StopStyle::Sync][i % 3];
+            let player = Player { style, gapless: i % 2 == 0, ..Player::default() };
             Dev {
-                device, player: Player::default(), place: place(i), sock: None,
+                device, player, place: place(i), sock: None,
                 policy: State::default(), told: (false, false),
                 works: VecDeque::new(), pulls: VecDeque::new(), marks: VecDeque::new(), pauses: VecDeque::new(),
             }
         }).collect();
-        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, paused_since_start: false }
+        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, paused_since_start: None }
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -315,9 +350,10 @@ impl World {
         let mut result = f(&mut dev.device, &mut LiveTurn { now_ms: now, authorized: &authorized, player: &mut dev.player });
         let effects = result.take();
         self.effects(i, effects);
-        // A pause carried out on the host clears what was expected (as the judge's model has it).
+        // A pause carried out on the host clears what was expected there (as the judge's model
+        // has it), and ends a winner that was paused.
         if std::mem::take(&mut self.devs[i].player.paused_by_command) {
-            self.cancel();
+            self.paused_on(i);
         }
         self.sync(i);
         result
@@ -353,11 +389,22 @@ impl World {
                 LiveEffect::LoadPull { id, .. } => self.devs[i].pulls.push_back(id),
                 LiveEffect::WriteMark(request) => self.devs[i].marks.push_back(request),
                 LiveEffect::PauseMarked(key) => self.devs[i].pauses.push_back(key),
+                // A move is resolved by its own answer, not by other words.
+                LiveEffect::Answered { id, answer } => {
+                    let failed = !matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Changed | LiveAnswer::AlreadySo | LiveAnswer::Added(_)) | None);
+                    if failed {
+                        self.press_failed(i, id.nonce);
+                    }
+                }
+                LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => self.press_failed(i, id.nonce),
                 LiveEffect::Say(words) => {
-                    if let Some(expect) = self.expected.as_mut().filter(|expect| expect.moving && expect.device == i)
-                        && !words.starts_with("Moving what's playing")
+                    // The words of a move that gave up here: it did not start in time.
+                    if words.contains("didn't start in time") || words.contains("couldn't load") || words.contains("queue never came")
+                        || words.contains("None of those songs") || words.contains("chosen here meanwhile") || words.contains("can't get")
                     {
-                        expect.cancelled = true;
+                        if let Some(expect) = self.expected.as_mut().filter(|expect| expect.moving && expect.device == i) {
+                            expect.cancelled = true;
+                        }
                     }
                 }
                 _ => {}
@@ -450,14 +497,66 @@ impl World {
     }
 
     fn expect(&mut self, device: usize, moving: bool) {
-        if moving && self.paused_since_start {
-            self.cancel();
-            return;
-        }
         if !moving {
-            self.paused_since_start = false;
+            self.paused_since_start = None;
         }
-        self.expected = Some(Expect { device, moving, cancelled: false, on: None, lost_to: None });
+        self.expected = Some(Expect { device, moving, cancelled: false, press: None, on: None, lost_to: None, winner_ended: false });
+    }
+
+    /// The expected press's own identity.
+    fn expect_press(&mut self, press: Nonce) {
+        if let Some(expect) = self.expected.as_mut() {
+            expect.press = Some(press);
+        }
+    }
+
+    /// The expected press's own request failed (refused, not delivered, unanswered).
+    fn press_failed(&mut self, i: usize, press: Nonce) {
+        if let Some(expect) = self.expected.as_mut().filter(|expect| expect.device == i && expect.press == Some(press)) {
+            expect.cancelled = true;
+        }
+    }
+
+    /// The music on device `d` was paused by the person: what was expected there is cancelled,
+    /// and a winner there is ended.
+    fn paused_on(&mut self, d: usize) {
+        if let Some(expect) = self.expected.as_mut() {
+            if expect.on == Some(d) {
+                expect.cancelled = true;
+            }
+            if expect.lost_to == Some(d) {
+                expect.winner_ended = true;
+            }
+        }
+    }
+
+    /// The word stopped the player on device `d` (its stop finished): if the expected music was
+    /// there, it lost to `winner`.
+    fn stopped_by_word(&mut self, d: usize, winner: Option<usize>, was_stalled: bool) {
+        if let Some(expect) = self.expected.as_mut().filter(|expect| expect.on == Some(d)) {
+            if was_stalled {
+                // A stall that never recovered, stopped by the word: none is expected (as the
+                // judge's model has it).
+                expect.cancelled = true;
+            } else if expect.lost_to.is_none() {
+                expect.lost_to = winner.filter(|winner| *winner != d);
+            }
+        }
+    }
+
+    fn word_host(&self, i: usize) -> Option<usize> {
+        match self.rule(i).map(|rule| rule.authority()) {
+            Some(crate::link::host::Authority::Host { device, .. }) => Some(device.get() as usize - 1),
+            _ => None,
+        }
+    }
+
+    /// The claim record of device `i`'s current socket, as `line_latest_claim` reads it.
+    fn latest_claims(&self, i: usize) -> impl Fn(LineId, Act) -> Option<u64> + use<> {
+        let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone()));
+        move |line: LineId, act: Act| record.as_ref()
+            .filter(|(id, _)| *id == line)
+            .and_then(|(_, claims)| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq))
     }
 
     /// Where the expected music plays.
@@ -531,6 +630,9 @@ impl World {
             if p.intends && !p.sounding && !p.stalled {
                 actions.push(Sound(i));
                 actions.push(Fail(i));
+            }
+            if p.stopping {
+                actions.push(FinishStop(i));
             }
             if p.sounding {
                 actions.push(Stall(i));
@@ -627,8 +729,22 @@ impl World {
             }
             Press(i) => self.start_here(i, false),
             Offer(i) => {
-                self.devs[i].device.host_clear_trouble();
-                self.start_here(i, true);
+                // Taken through core, as the apps take it: a plain Play on a player already
+                // sounding goes on sounding.
+                let Some(taken) = self.devs[i].device.host_take_offer(now) else { return Ok(()) };
+                let dev = &mut self.devs[i];
+                dev.device.counted(crate::ways::Owed { count: true, claim: true });
+                let keeps = taken.play.is_none() && dev.player.intends && dev.player.sounding;
+                if !keeps {
+                    dev.player.queue += 1;
+                    dev.player.intends = true;
+                    dev.player.sounding = false;
+                    dev.player.stalled = false;
+                    dev.player.holding = false;
+                }
+                self.sync(i);
+                self.expect(i, false);
+                self.expect_on(Some(i));
             }
             Pause(i) => {
                 let dev = &mut self.devs[i];
@@ -638,7 +754,7 @@ impl World {
                 dev.player.stalled = false;
                 dev.player.holding = false;
                 self.sync(i);
-                self.cancel();
+                self.paused_on(i);
             }
             Sound(i) => {
                 self.devs[i].player.sounding = true;
@@ -662,7 +778,31 @@ impl World {
                 dev.device.host_ended();
                 dev.told = (false, false);
                 self.sync(i);
-                self.cancel();
+                // A taker that never sounds ends what it expected; a winner that fails is ended.
+                if let Some(expect) = self.expected.as_mut() {
+                    if expect.on == Some(i) || (expect.moving && expect.device == i) {
+                        expect.cancelled = true;
+                    }
+                    if expect.lost_to == Some(i) {
+                        expect.winner_ended = true;
+                    }
+                }
+            }
+            FinishStop(i) => {
+                let winner = self.word_host(i);
+                let was_stalled = self.devs[i].player.stalled;
+                let dev = &mut self.devs[i];
+                dev.player.stopping = false;
+                dev.player.intends = false;
+                dev.player.sounding = false;
+                dev.player.stalled = false;
+                dev.player.holding = false;
+                self.sync(i);
+                if let Some(act) = self.devs[i].player.stop_act.take() {
+                    let latest = self.latest_claims(i);
+                    self.call(i, |device, _| device.host_stopped(act, true, &latest).map(|(_, effects)| effects).unwrap_or_default());
+                }
+                self.stopped_by_word(i, winner, was_stalled);
             }
             RefuseStop(i) => self.devs[i].player.refuse_stop = true,
             FPlay(i) | FPause(i) | FNext(i) | FVolume(i) | FJump(i) => {
@@ -673,18 +813,22 @@ impl World {
                     FVolume(_) => Key::Volume(0.3),
                     _ => Key::Jump(0),
                 };
+                let nonce = self.nonce();
+                let host = match self.route(i, Pressed::Transport) {
+                    Some(Route::Host(device)) => Some(device.get() as usize - 1),
+                    _ => None,
+                };
                 if matches!(action, FPause(_)) {
-                    self.cancel();
-                    self.paused_since_start = true;
+                    // Pausing the music there.
+                    if let Some(host) = host {
+                        self.paused_on(host);
+                    }
+                    self.paused_since_start = host;
                 } else if matches!(action, FPlay(_) | FJump(_)) {
                     self.expect(i, false);
-                    let host = match self.route(i, Pressed::Transport) {
-                        Some(Route::Host(device)) => Some(device.get() as usize - 1),
-                        _ => None,
-                    };
+                    self.expect_press(nonce);
                     self.expect_on(host);
                 }
-                let nonce = self.nonce();
                 let authorized = self.authorized(i);
                 let view = self.devs[i].device.view(now, &authorized);
                 self.call(i, |device, turn| device.press(view.as_ref(), press, nonce, turn));
@@ -692,6 +836,7 @@ impl World {
             FPlayThis(i) => {
                 let nonce = self.nonce();
                 self.expect(i, false);
+                self.expect_press(nonce);
                 let host = match self.route(i, Pressed::Song) {
                     Some(Route::Host(device)) => Some(device.get() as usize - 1),
                     _ => None,
@@ -707,8 +852,9 @@ impl World {
                 let nonce = self.nonce();
                 // A take of a paused host's music holds it: nothing is expected to sound.
                 let host = self.rule(i).and_then(|rule| rule.may_take_from()).map(|device| device.get() as usize - 1);
-                if host.is_some_and(|host| self.devs[host].player.intends) {
+                if host.is_some_and(|host| self.devs[host].player.intends && self.paused_since_start != Some(host)) {
                     self.expect(i, true);
+                    self.expect_press(nonce);
                     // Its music comes from that host: if the word stops it there first, the
                     // take finds it paused.
                     self.expect_on(host);
@@ -722,6 +868,8 @@ impl World {
                 let Some(target) = self.peer_of(i, j) else { return Ok(()) };
                 let nonce = self.nonce();
                 self.expect(i, true);
+                self.expect_press(nonce);
+                self.expect_on(Some(j));
                 // The public steering entry point, as an app could still call it.
                 self.call(i, |device, turn| device.give(target, nonce, turn).into_iter().collect::<Vec<_>>());
             }
@@ -729,8 +877,10 @@ impl World {
                 let Some(target) = self.peer_of(i, j) else { return Ok(()) };
                 let nonce = self.nonce();
                 // A start there, or a give of music that is playing; a paused give holds.
-                if !self.rule(i).is_some_and(|rule| rule.may_give()) || self.devs[i].player.intends {
+                if !self.rule(i).is_some_and(|rule| rule.may_give()) || (self.devs[i].player.intends && self.paused_since_start != Some(i)) {
                     self.expect(i, true);
+                    self.expect_press(nonce);
+                    self.expect_on(Some(j));
                 } else {
                     self.cancel();
                 }
@@ -797,26 +947,31 @@ impl World {
                 }
             }
             Turn(i) => {
-                // A stall that never recovered, stopped by the word: none is expected (as the
-                // judge's model has it).
-                let stalled = self.devs[i].player.stalled;
-                let winner = match self.rule(i).map(|rule| rule.authority()) {
-                    Some(crate::link::host::Authority::Host { device, .. }) => Some(device.get() as usize - 1),
-                    _ => None,
-                };
+                let winner = self.word_host(i);
+                let was_stalled = self.devs[i].player.stalled;
                 let was_playing = self.devs[i].player.intends;
-                let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone()));
-                let latest = move |line: LineId, act: Act| record.as_ref()
-                    .filter(|(id, _)| *id == line)
-                    .and_then(|(_, claims)| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq));
-                self.call(i, |device, turn| device.host_turn(turn, &latest).map(|(_, effects)| effects).unwrap_or_default());
-                if stalled && !self.devs[i].player.intends {
-                    self.cancel();
-                }
-                if was_playing && !self.devs[i].player.intends
-                    && let Some(expect) = self.expected.as_mut().filter(|expect| expect.on == Some(i) && expect.lost_to.is_none())
-                {
-                    expect.lost_to = winner.filter(|winner| *winner != i);
+                let latest = self.latest_claims(i);
+                match self.devs[i].player.style {
+                    StopStyle::Split => {
+                        // The stop is handed to the player; it finishes later (`FinishStop`).
+                        if !self.devs[i].player.stopping
+                            && let Some(stop) = self.devs[i].device.host_stop_due(&latest)
+                        {
+                            let player = &mut self.devs[i].player;
+                            if player.refuse_stop {
+                                player.refuse_stop = false;
+                            } else {
+                                player.stopping = true;
+                                player.stop_act = Some(stop.act);
+                            }
+                        }
+                    }
+                    StopStyle::Sync | StopStyle::Async => {
+                        self.call(i, |device, turn| device.host_turn(turn, &latest).map(|(_, effects)| effects).unwrap_or_default());
+                        if was_playing && !self.devs[i].player.intends {
+                            self.stopped_by_word(i, winner, was_stalled);
+                        }
+                    }
                 }
             }
             Housekeep(i) => {
@@ -931,6 +1086,9 @@ impl World {
                     self.apply(DeliverWord(i))?;
                 }
                 self.apply(Turn(i))?;
+                if self.devs[i].player.stopping {
+                    self.apply(FinishStop(i))?;
+                }
                 self.apply(Housekeep(i))?;
             }
             if self.fingerprint() == before && !self.in_flight() {
@@ -946,7 +1104,8 @@ impl World {
             || self.devs.iter().any(|dev| !(dev.works.is_empty() && dev.pulls.is_empty() && dev.marks.is_empty() && dev.pauses.is_empty())
                 || dev.sock.as_ref().is_some_and(|sock| !sock.ready || !sock.up.is_empty() || sock.slot.is_some() || sock.down.is_some()
                     || (sock.judging && sock.owed))
-                || (dev.player.intends && !dev.player.sounding && !dev.player.stalled))
+                || (dev.player.intends && !dev.player.sounding && !dev.player.stalled)
+                || dev.player.stopping)
     }
 
     /// No press waiting or in flight anywhere, and nothing waiting to be carried out.
@@ -1005,11 +1164,16 @@ impl World {
         // 2: after a press that can play, not cancelled, exactly one device sounds. A press
         // answered with words and the offer is the person's to take; a stall suspends it.
         let sounding = self.devs.iter().filter(|dev| dev.player.sounding).count();
-        let stalled = self.devs.iter().any(|dev| dev.player.stalled);
-        let troubled = (0..self.devs.len()).any(|i| self.trouble(i));
+        // Each excuse belongs to the expected press: a stall where its music is, its own
+        // notice, its winner ended outside the judge's sight.
+        let expect = self.expected;
+        let stalled = expect.and_then(|expect| expect.on).is_some_and(|d| self.devs[d].player.stalled);
+        let troubled = expect.is_some_and(|expect| expect.press.is_some()
+            && self.devs[expect.device].device.host_trouble_press() == expect.press);
         // The accepted family: the expected music lost to a winner the person or the player
         // then ended outside the judge's sight.
-        let winner_ended = self.expected.and_then(|expect| expect.lost_to).is_some_and(|winner| !self.devs[winner].player.sounding);
+        let winner_ended = expect.is_some_and(|expect| expect.winner_ended
+            || expect.lost_to.is_some_and(|winner| self.devs[winner].player.stalled));
         if self.expected.is_some_and(|expect| !expect.cancelled) && !stalled && !troubled && !winner_ended && sounding != 1 {
             return Err(format!("H2: a press that can play, not cancelled, and {sounding} devices sound"));
         }

@@ -558,6 +558,11 @@ impl LiveDevice {
         }
     }
 
+    /// The press the words under the controls belong to, if any.
+    pub fn host_trouble_press(&self) -> Option<Nonce> {
+        self.host.as_ref()?.trouble.borrow().as_ref().map(|shown| shown.press)
+    }
+
     /// The person took the offer, or the words were seen: they go.
     pub fn host_clear_trouble(&self) {
         if let Some(side) = self.host.as_ref() {
