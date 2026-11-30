@@ -50,6 +50,11 @@ static HTTP: std::sync::LazyLock<SharingWorkers> = std::sync::LazyLock::new(Shar
 
 pub(crate) type Opened = Option<(Entry, io::Result<Projection>, Option<(String, bool)>)>;
 
+pub(super) fn legacy_service_allowed() -> bool {
+    !crate::nexus::shared_state_enabled()
+        || crate::nexus::link_account().is_some_and(|(_, capability)| capability == Some(true))
+}
+
 pub(crate) fn mark_queue_scrub(settings: &Path, owner: crate::app_nexus_calls::JournalAccount) -> io::Result<()> {
     let path = profile::account_path(settings, owner.backend_id, owner.account);
     config::write_surely(&Store::queue_scrub_marker(&path), b"")
@@ -182,16 +187,8 @@ impl Entry {
         if profile.writer.stream.scope() != self.scope {
             profile.carry(self.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
         }
-        let planning = if profile.enabled {
-            profile.plan(now)
-        } else {
-            // Check admission while the released path can still be reopened.
-            // The optional, disabled profile keeps no seed or write numbers.
-            let mut trial = profile.clone();
-            trial.enabled = true;
-            trial.plan(now)
-        };
-        if let Err(reason) = planning {
+        profile.enabled = true;
+        if let Err(reason) = profile.plan(now) {
             let words = reason.words().to_owned();
             let refusal = SeedRefusal { source: profile.source_revision, words: words.clone() };
             let _ = config::write_surely(&self.refusal_path(), &serde_json::to_vec(&refusal)?);
@@ -201,6 +198,28 @@ impl Entry {
         Store::initialize(&self.path, profile)?;
         let _ = std::fs::remove_file(self.refusal_path());
         Ok(Cutover::Kept(projection))
+    }
+
+    fn enable_kept(&self, now: i64) -> io::Result<Cutover> {
+        if Store::queue_scrub_owed(&self.path) {
+            return Err(io::Error::other("The signed-out queue still needs to be removed"));
+        }
+        Store::with(&self.path, |store| {
+            if store.profile.writer.stream.scope() != self.scope {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Shared profile identity changed"));
+            }
+            if !store.profile.enabled {
+                let mut enabled = store.profile.clone();
+                enabled.enabled = true;
+                if let Err(reason) = enabled.plan(now) {
+                    return Ok(Cutover::Refused(reason.words().into()));
+                }
+                store.profile = enabled;
+                // Commit the seed and its writer reference together before any send.
+                store.keep()?;
+            }
+            Ok(Cutover::Kept(store.profile.projection()))
+        })
     }
 
     fn local_path(&self) -> PathBuf {
@@ -228,7 +247,6 @@ pub(crate) struct Sharing {
     network_serial: Cell<u64>,
     record_writing: Cell<bool>,
     record_waiting: Cell<bool>,
-    wanted_off: Cell<bool>,
     released_theme: RefCell<Option<String>>,
     carrying: Cell<bool>,
     source_healthy: RefCell<Arc<AtomicBool>>,
@@ -374,10 +392,8 @@ impl Controller {
         self.sharing.settle.stop();
         self.end_shared_queue();
         self.sharing.recent.clear();
-        self.sharing.wanted_off.set(false);
         self.sharing.record_waiting.set(false);
         self.sharing.seed_refusal.borrow_mut().take();
-        self.ui.global::<crate::ui::Settings>().set_nexus_refusal(false);
         self.sharing.carrying.set(false);
         if let Some(theme) = self.sharing.released_theme.borrow_mut().take() {
             self.settings.borrow_mut().theme = theme;
@@ -387,7 +403,6 @@ impl Controller {
         self.sharing.released_active.set(false);
         self.sharing.phase.set(Phase::Released);
         self.sharing.entry.borrow_mut().take();
-        self.ui.global::<crate::ui::Settings>().set_nexus_shared(false);
     }
 
     pub(crate) fn install_shared_profile(&self, profile: Opened) {
@@ -435,7 +450,7 @@ impl Controller {
         });
         if let Some(context) = current
             && context.verified && context.restore > entry.scope.restore && entry.kept
-            && self.sharing.phase.get() != Phase::Blocked
+            && !matches!(self.sharing.phase.get(), Phase::Blocked | Phase::Cutting)
         {
             return self.carry_shared_profile(entry, context.scope());
         }
@@ -448,12 +463,11 @@ impl Controller {
         // An account notice can arrive while the profile is still opening. Wait
         // for its music login before a Recent page can be resolved into songs.
         if mode == Mode::Shared && !matches!(phase, Phase::Opening | Phase::Refused | Phase::Blocked)
-            && self.shared_enabled() == Some(true) && !self.sharing.wanted_off.get()
+            && self.shared_enabled() == Some(true)
             && let Some(context) = current.filter(|context| context.verified && !context.offline)
         {
             self.start_shared_recent(context.scope());
         }
-        self.ui.global::<crate::ui::Settings>().set_nexus_shared(entry.kept);
         match phase {
             Phase::Blocked => self.sync_says("This account's shared choices couldn't be opened on this PC."),
             Phase::Refused => {
@@ -483,17 +497,18 @@ impl Controller {
                         _ => LineStatus::Unavailable.sharing_words(),
                     });
                 }
-                Mode::Shared if phase != Phase::Kept => self.begin_shared_cutover(entry),
                 Mode::Shared => {
-                    if let Some(context) = current.filter(|context| !context.offline && self.sharing.enabled.get() && !self.sharing.wanted_off.get()) {
-                        self.start_shared_network(context.scope());
+                    if let Some(context) = current.filter(|context| context.verified && !context.offline) {
+                        if phase != Phase::Kept {
+                            self.begin_shared_cutover(entry);
+                        } else if self.sharing.enabled.get() {
+                            self.start_shared_network(context.scope());
+                        } else {
+                            self.enable_kept_sharing(entry, context.scope());
+                        }
                     } else {
                         self.suspend_shared_network();
-                        self.sync_says(if current.is_some_and(|context| context.offline) {
-                            nexus_core::nexus::client::LineStatus::Offline.sharing_words()
-                        } else {
-                            ""
-                        });
+                        self.sync_says(nexus_core::nexus::client::LineStatus::Offline.sharing_words());
                     }
                 }
             }
@@ -510,8 +525,6 @@ impl Controller {
         self.settings.borrow_mut().show();
         let after = super::shown(&self.settings.borrow());
         self.tell(&super::Told { pins: before.0 != after.0, theme: before.1 != after.1, lists: before.2 != after.2, save: false });
-        self.ui.global::<crate::ui::Settings>().set_nexus_shared(false);
-        self.ui.global::<crate::ui::Settings>().set_sync(self.settings.borrow().sync);
         *self.added.borrow_mut() = crate::added::Added::load(self.paths.added.clone());
         self.legacy_sharing.open();
         self.start_sync();
@@ -562,7 +575,7 @@ impl Controller {
         let serial = self.sharing.serial.get();
         let healthy = self.sharing.source_healthy.borrow().clone();
         self.saver.transaction(move || {
-            let verified = crate::app_nexus_calls::current().is_some_and(|context| context.scope() == scope && context.verified)
+            let verified = crate::app_nexus_calls::current().is_some_and(|context| context.scope() == scope && context.verified && !context.offline)
                 && crate::nexus::sharing_supported(scope);
             if !verified {
                 post(move |ctl| {
@@ -601,6 +614,33 @@ impl Controller {
                 *ctl.sharing.entry.borrow_mut() = Some(kept);
                 ctl.sharing.phase.set(Phase::Kept);
                 ctl.draw_shared_profile(profile);
+                ctl.shared_session_changed();
+            });
+        });
+    }
+
+    fn enable_kept_sharing(self: &Rc<Self>, entry: Entry, scope: AppScope) {
+        self.sharing.phase.set(Phase::Cutting);
+        let serial = self.sharing.serial.get();
+        self.saver.transaction(move || {
+            let allowed = crate::app_nexus_calls::current()
+                .is_some_and(|now| now.scope() == scope && now.verified && !now.offline)
+                && crate::nexus::sharing_supported(scope);
+            let result = allowed.then(|| entry.enable_kept(chrono::Utc::now().timestamp()));
+            post(move |ctl| {
+                if ctl.sharing.serial.get() != serial {
+                    return;
+                }
+                ctl.sharing.phase.set(Phase::Kept);
+                match result {
+                    Some(Ok(Cutover::Kept(profile))) => ctl.draw_shared_profile(profile),
+                    Some(Ok(Cutover::Refused(words))) => {
+                        *ctl.sharing.seed_refusal.borrow_mut() = Some(words);
+                        ctl.sharing.phase.set(Phase::Blocked);
+                    }
+                    Some(Err(_)) => ctl.sharing.phase.set(Phase::Blocked),
+                    None => {}
+                }
                 ctl.shared_session_changed();
             });
         });
@@ -679,26 +719,6 @@ impl Controller {
             profile.choose(change, chrono::Utc::now().timestamp()).map(|()| true)
                 .map_err(|error| io::Error::other(format!("{error:?}")))
         }, applied, true);
-        true
-    }
-
-    pub(crate) fn switch_shared(self: &Rc<Self>, on: bool) -> bool {
-        if !self.local_profile() {
-            return false;
-        }
-        self.ui.global::<crate::ui::Settings>().set_sync(self.sharing.enabled.get());
-        self.sharing.wanted_off.set(!on);
-        self.update_sharing_waiting();
-        if !on {
-            self.suspend_shared_network();
-        }
-        self.change_profile(move |profile| {
-            profile.enabled = on;
-            if on && let Err(error) = profile.plan(chrono::Utc::now().timestamp()) {
-                return Err(io::Error::other(format!("Invalid shared seed: {error:?}")));
-            }
-            Ok(true)
-        });
         true
     }
 
@@ -981,7 +1001,6 @@ impl Controller {
         if dates && matches!(self.current_route(), Some(crate::controller::Route::Playlist(_))) {
             self.rebuild_tracks();
         }
-        self.ui.global::<crate::ui::Settings>().set_sync(profile.enabled);
         self.update_sharing_waiting();
     }
 
@@ -989,7 +1008,7 @@ impl Controller {
         let Some(current) = crate::app_nexus_calls::current() else { return };
         let scope = current.scope();
         let waiting = self.sharing.phase.get() == Phase::Kept
-            && self.sharing.enabled.get() && !self.sharing.wanted_off.get()
+            && self.sharing.enabled.get()
             && self.sharing.entry.borrow().as_ref().is_some_and(|entry| entry.matches(scope))
             && (self.sharing.record_waiting.get() || self.shared_queue_waiting());
         crate::nexus::sharing_waiting(scope, waiting);
@@ -1096,6 +1115,41 @@ mod tests {
             let kept = entry.read_refusal().unwrap();
             assert_eq!((kept.words.as_str(), kept.source), (reason.words(), draft.source_revision));
             assert!(Profile::read(&entry.draft()).unwrap().enabled);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_kept_off_profile_enables_once_and_keeps_its_writer_scope() {
+        let root = std::env::temp_dir().join(format!("w19-enable-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
+            device: DeviceId::new(1).unwrap(), restore: 0 };
+        let entry = Entry { scope, life: 1, path: root.join("owner.json"), legacy: None, kept: true };
+        let mut profile = Profile::adopt(scope, "owner", None, &config::Settings::default(), Default::default());
+        profile.enabled = false;
+        let writer = profile.writer.clone();
+        profile.choices.agreed.pins = vec!["fixture-pin".into()];
+        profile.choices.agreed.pins_at = 20;
+        Store::initialize(&entry.path, profile).unwrap();
+        let wrong = Entry { scope: Scope { account: AccountId::new(2).unwrap(), ..scope }, ..entry.clone() };
+        assert!(wrong.enable_kept(30).is_err());
+        let scrub = Store::queue_scrub_marker(&entry.path);
+        std::fs::write(&scrub, b"").unwrap();
+        assert!(entry.enable_kept(30).is_err());
+        std::fs::remove_file(scrub).unwrap();
+
+        for now in [30, 40] {
+            let Cutover::Kept(projected) = entry.enable_kept(now).unwrap() else { panic!("seed refused") };
+            assert!(projected.enabled);
+            assert_eq!(projected.choices.pins, ["fixture-pin"]);
+            Store::with(&entry.path, |store| {
+                assert!(store.profile.writer == writer);
+                assert_eq!(store.profile.outbox.pending().iter().filter(|edit| matches!(
+                    edit.item(), nexus_core::nexus::record::Item::Pin { key, .. } if key == "fixture-pin"
+                )).count(), 1);
+                Ok(())
+            }).unwrap();
         }
         std::fs::remove_dir_all(root).unwrap();
     }

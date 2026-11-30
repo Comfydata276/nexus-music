@@ -479,6 +479,7 @@ pub fn looked(id: &str, answer: ApiResult<Song>) -> Looked {
 impl Controller {
     fn sync_on(&self) -> bool {
         self.legacy_sharing.allowed() && self.settings.borrow().sync && self.client().is_some() && !self.is_offline()
+            && shared::legacy_service_allowed()
     }
 
     /// The name this device gives when it saves the queue, so it can tell its own from others'.
@@ -568,22 +569,6 @@ impl Controller {
         self.history_missing.borrow_mut().clear();
     }
 
-    /// "Keep my devices in step" was switched: off, nothing already on its way is applied
-    /// or sent; on, a look is made at once.
-    pub fn sync_switched(self: &Rc<Self>, on: bool) {
-        self.let_go();
-        if on {
-            self.look_elsewhere();
-        } else {
-            self.sync_timer.stop();
-            self.queue_timer.stop();
-            self.sync_says("");
-            // Nothing of another device's is offered while this is off: what was on offer
-            // would otherwise stay there to be pressed.
-            self.withdraw_offer();
-        }
-    }
-
     /// Whatever another device's queue was on offer no longer is.
     fn withdraw_offer(&self) {
         *self.elsewhere.borrow_mut() = None;
@@ -625,7 +610,7 @@ impl Controller {
 
     /// Something that's shared changed here: pass it on once things have settled.
     pub fn share_soon(&self) {
-        if self.legacy_sharing.allowed() && self.settings.borrow().sync {
+        if self.sync_on() {
             self.sync_timer.start(slint::TimerMode::SingleShot, SETTLE, || {
                 with(|ctl| {
                     ctl.share_now(false);
@@ -669,11 +654,10 @@ impl Controller {
         true
     }
 
-    /// What is said under "Keep my devices in step" when this PC isn't sharing as it should,
+    /// What is said in Account when this PC isn't sharing as it should,
     /// and noted in the diagnostics when it changes. Empty when all is well.
     fn sync_says(&self, words: &str) {
         let refusal = self.shared_seed_refusal();
-        self.ui.global::<crate::ui::Settings>().set_nexus_refusal(refusal.is_some());
         let words = refusal.as_deref().unwrap_or(words);
         if *self.sync_note.borrow() == words {
             return;
@@ -977,7 +961,7 @@ impl Controller {
 
     /// Saves the queue on the server once things have settled.
     fn save_queue_soon(&self) {
-        if self.legacy_sharing.allowed() && self.settings.borrow().sync {
+        if self.sync_on() {
             self.queue_timer.start(slint::TimerMode::SingleShot, SETTLE, || {
                 with(|ctl| ctl.upload_queue());
             });

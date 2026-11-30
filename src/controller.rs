@@ -3749,7 +3749,6 @@ impl Controller {
         );
         page.set_close_to_tray(settings.close_to_tray);
         page.set_check_updates(settings.check_updates);
-        page.set_sync(self.shared_enabled().unwrap_or(settings.sync));
         page.set_sync_note(self.sync_note.borrow().as_str().into());
         page.set_cache_limit(config::CACHE_LIMITS.iter().position(|limit| limit.1 == settings.cache_limit_mb).unwrap_or(0) as i32);
         page.set_cache_ahead(config::CACHE_AHEAD.iter().position(|songs| *songs == settings.cache_ahead).unwrap_or(0) as i32);
@@ -4251,14 +4250,6 @@ impl Controller {
         });
         settings.on_import_spotify(|| {
             with(|ctl| ctl.start_import());
-        });
-        settings.on_set_sync(|on| {
-            with(|ctl| {
-                if !ctl.switch_shared(on) {
-                    ctl.change_setting(true, |s| s.sync = on);
-                    ctl.sync_switched(on);
-                }
-            });
         });
         settings.on_set_check_updates(|on| {
             with(|ctl| {

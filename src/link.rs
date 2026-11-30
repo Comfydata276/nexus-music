@@ -176,7 +176,7 @@ impl Controller {
     }
 
     pub(crate) fn link_tick(self: &Rc<Self>) {
-        if !enabled() || !self.settings.borrow().link_my_devices {
+        if !enabled() {
             return;
         }
         self.link_account();
@@ -354,7 +354,7 @@ impl Controller {
 
     pub(crate) fn link_choice(&self) -> LinkChoice {
         let Some(device) = &self.link.device else { return LinkChoice::Local(None) };
-        if !self.settings.borrow().link_my_devices {
+        if self.is_offline() || !self.ui.global::<ui::Linked>().get_available() {
             return LinkChoice::Local(None);
         }
         let mut device = device.borrow_mut();
@@ -387,7 +387,7 @@ impl Controller {
     }
 
     pub(crate) fn link_audio_started(self: &Rc<Self>) {
-        if !enabled() || !self.settings.borrow().link_my_devices
+        if !enabled() || self.is_offline()
             || self.link.device.as_ref().is_none_or(|device| device.try_borrow().is_err())
         {
             return;
@@ -455,9 +455,6 @@ impl Controller {
     }
 
     pub(crate) fn link_continue_from(self: &Rc<Self>, source: DeviceId) -> bool {
-        if !self.settings.borrow().link_my_devices {
-            return false;
-        }
         let Some(effects) = self.link_with(&Songs::default(), |device, turn| device.continue_from(source, nonce(), turn)).flatten() else {
             return false;
         };
@@ -488,12 +485,10 @@ impl Controller {
         let capability = account.and_then(|(_, capability)| capability);
         let available = capability == Some(true);
         global.set_available(available);
-        global.set_on(available && self.settings.borrow().link_my_devices);
-        let settings = self.ui.global::<ui::Settings>();
-        settings.set_link_devices(self.settings.borrow().link_my_devices);
-        settings.set_nexus_linking_unavailable(capability == Some(false));
+        global.set_on(available);
         if !available {
             global.set_open(false);
+            self.link_let_go();
         }
     }
 
@@ -505,26 +500,11 @@ impl Controller {
         }
     }
 
-    fn set_link_devices(self: &Rc<Self>, enabled: bool) {
-        let Some((scope, Some(true))) = crate::nexus::link_account() else { return };
-        self.settings.borrow_mut().link_my_devices = enabled;
-        crate::nexus::set_steering(scope, enabled);
-        if !enabled {
-            self.ui.global::<ui::Linked>().set_open(false);
-            self.link_let_go();
-        }
-        self.link_account();
-        self.save_settings_in_passing();
-    }
-
     pub(crate) fn wire_link(&self) {
         if !enabled() {
             return;
         }
         let linked = self.ui.global::<ui::Linked>();
-        self.ui.global::<ui::Settings>().on_set_link_devices(|enabled| {
-            crate::controller::with(|ctl| ctl.set_link_devices(enabled));
-        });
         linked.on_opened(|| crate::nexus::request_link_devices());
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });

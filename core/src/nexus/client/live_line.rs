@@ -80,6 +80,10 @@ pub enum LineStatus {
 }
 
 impl LineStatus {
+    pub fn needs_attention(self) -> bool {
+        matches!(self, Self::Offline | Self::Away | Self::Opening | Self::Unavailable | Self::Reopening)
+    }
+
     pub fn sharing_words(self) -> &'static str {
         match self {
             Self::Disabled => "Sharing is paused on this PC.",

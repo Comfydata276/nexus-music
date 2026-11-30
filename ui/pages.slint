@@ -1819,8 +1819,7 @@ component NexusAccount inherits VerticalLayout {
         title: "Nexus server";
         detail: (Settings.nexus-who != "" ? "Signed in as " + Settings.nexus-who + (App.nexus-address != "" ? " at " + App.nexus-address : "") : App.nexus-address)
             + (Settings.nexus-row != "" ? ". " + Settings.nexus-row : "")
-            + (App.signed-in && Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "")
-            + (!Linked.available && Settings.nexus-live != "" ? "\n" + Settings.nexus-live : "");
+            + (App.signed-in && Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "");
         if !App.nexus-sign-in-wanted: TextButton {
             text: "Sign out";
             clicked => { App.sign-out(); }
@@ -2684,29 +2683,11 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        if Linked.available: SettingRow {
-                            title: "Link my devices";
-                            detail: "See and control your other devices signed in to this Nexus account."
-                                + (Settings.nexus-live != "" ? "\n" + Settings.nexus-live : "");
-                            Toggle {
-                                on: Settings.link-devices;
-                                label: "Link my devices";
-                                toggled(on) => { Settings.set-link-devices(on); }
-                            }
-                        }
-
-                        if Settings.nexus-linking-unavailable: SettingRow {
-                            title: "Device linking is unavailable.";
-                        }
-
-                        SettingRow {
-                            title: "Keep my devices in step";
-                            detail: "Your queue, Recently played, pinned playlists, each list's shuffle and sort, the dates songs were added and the theme follow you to Nexus Music on other devices." + (Settings.nexus-shared ? " Kept by your Nexus server. Sharing works with Link my devices off." : " Kept on your server in a playlist named “Nexus Music sync”, which other apps will show; leave it be.") + ((Settings.sync || Settings.nexus-shared || Settings.nexus-refusal) && Settings.sync-note != "" ? " " + Settings.sync-note : "");
-                            Toggle {
-                                on: Settings.sync;
-                                label: "Keep my devices in step";
-                                toggled(on) => { Settings.set-sync(on); }
-                            }
+                        if Linked.available && (Settings.sync-note != "" || Settings.nexus-live != ""): Text {
+                            text: Settings.sync-note != "" ? Settings.sync-note : Settings.nexus-live;
+                            color: Theme.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
                         }
 
                         SettingRow {

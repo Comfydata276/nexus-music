@@ -32,20 +32,18 @@ const REFUSAL_BYTES: usize = 4096;
 
 #[cfg(test)]
 #[test]
-fn the_line_keeps_both_preferences_through_either_users_change() {
+fn the_line_keeps_steering_during_scoped_sharing_changes() {
     let scope = AppScope {
         generation: 1, backend: nexus_core::nexus::proto::BackendId::from_bytes([1; 16]),
         account: account::AccountId::new(1).unwrap(), session: account::SessionId::new(1).unwrap(), restore: 1, life: 1,
     };
-    let mut driver = Driver::new(false);
+    let mut driver = Driver::new(true);
     driver.set_scope(Some(scope));
-    assert!(matches!(driver.preference(scope, Preference::Steering(true)), Some(LineEvent::Configure { steering: true, sharing: false, .. })));
-    assert!(matches!(driver.preference(scope, Preference::Sharing(true)), Some(LineEvent::Configure { steering: true, sharing: true, .. })));
-    assert!(matches!(driver.preference(scope, Preference::Steering(false)), Some(LineEvent::Configure { steering: false, sharing: true, .. })));
+    assert!(matches!(driver.policy(scope), LineEvent::Configure { steering: true, sharing: false, .. }));
+    assert!(matches!(driver.sharing(scope, true), Some(LineEvent::Configure { steering: true, sharing: true, .. })));
     let old = AppScope { generation: 0, ..scope };
-    assert!(driver.preference(old, Preference::Sharing(false)).is_none());
-    assert!(matches!(driver.preference(scope, Preference::Steering(true)), Some(LineEvent::Configure { steering: true, sharing: true, .. })));
-    assert!(matches!(driver.preference(scope, Preference::Sharing(false)), Some(LineEvent::Configure { steering: true, sharing: false, .. })));
+    assert!(driver.sharing(old, false).is_none());
+    assert!(matches!(driver.sharing(scope, false), Some(LineEvent::Configure { steering: true, sharing: false, .. })));
 }
 
 /// One clock for core's permits, callbacks and wakeups. It includes suspended time.
@@ -72,7 +70,6 @@ pub(super) fn now_ms() -> u64 {
 
 /// Transport state held under the account machine's lock. Only the worker owns I/O.
 pub(super) struct Driver {
-    default_steering: bool,
     steering: bool,
     sharing: bool,
     scope: Option<AppScope>,
@@ -82,14 +79,9 @@ pub(super) struct Driver {
     clock: Option<(LineId, clock::Observation)>,
 }
 
-pub(super) enum Preference {
-    Steering(bool),
-    Sharing(bool),
-}
-
 impl Driver {
     pub(super) fn new(steering: bool) -> Self {
-        Self { default_steering: steering, steering, sharing: false, scope: None, next_ms: None, opening: None, worker: None, clock: None }
+        Self { steering, sharing: false, scope: None, next_ms: None, opening: None, worker: None, clock: None }
     }
 
     pub(super) fn wake(&self) -> Option<(AppScope, u64)> {
@@ -103,7 +95,6 @@ impl Driver {
         }
         self.scope = scope;
         if fresh {
-            self.steering = self.default_steering;
             self.sharing = false;
         }
         fresh
@@ -116,19 +107,11 @@ impl Driver {
         }
     }
 
-    pub(super) fn preference(&mut self, scope: AppScope, preference: Preference) -> Option<LineEvent> {
+    pub(super) fn sharing(&mut self, scope: AppScope, sharing: bool) -> Option<LineEvent> {
         if self.scope != Some(scope) {
             return None;
         }
-        match preference {
-            Preference::Steering(steering) => {
-                self.steering = steering;
-                if crate::link::enabled() {
-                    self.default_steering = steering;
-                }
-            }
-            Preference::Sharing(sharing) => self.sharing = sharing,
-        }
+        self.sharing = sharing;
         Some(self.policy(scope))
     }
 

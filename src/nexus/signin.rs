@@ -191,10 +191,10 @@ pub(super) fn line_configuration(event: LineEvent) {
     }
 }
 
-pub(super) fn line_preference(scope: core::AppScope, preference: live::Preference) {
+pub(super) fn set_sharing(scope: core::AppScope, sharing: bool) {
     let mut machine = machine();
     if machine.started && !QUITTING.load(Ordering::SeqCst)
-        && let Some(event) = machine.line.as_mut().and_then(|driver| driver.preference(scope, preference))
+        && let Some(event) = machine.line.as_mut().and_then(|driver| driver.sharing(scope, sharing))
     {
         line_step(&mut machine, event, live::now_ms());
     }
@@ -664,9 +664,7 @@ pub fn install(ui: &ui::MainWindow) {
     OFFLINE.store(offline, Ordering::SeqCst);
     machine().app = Some(app());
     if super::shared_state_enabled() {
-        let steering = crate::link::enabled()
-            && crate::controller::with(|ctl| ctl.settings.borrow().link_my_devices).unwrap_or_default();
-        machine().line = Some(live::Driver::new(steering));
+        machine().line = Some(live::Driver::new(crate::link::enabled()));
         if std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock).is_err() {
             machine().line = None;
         }
@@ -869,10 +867,11 @@ fn perform_line(epoch: u64, effect: LineEffect) {
         LineEffect::Fetch { scope, fetch, kind, cursor } => {
             crate::controller::post(move |ctl| ctl.fetch_shared(scope, fetch, kind, cursor));
         }
-        LineEffect::Show { words, .. } if crate::link::enabled() => {
+        LineEffect::Show { status, words } if crate::link::enabled() => {
+            let notice = if status.needs_attention() { words } else { "" };
             on_window(epoch, move || {
                 crate::controller::with(|ctl| {
-                    ctl.ui.global::<ui::Settings>().set_nexus_live(words.into());
+                    ctl.ui.global::<ui::Settings>().set_nexus_live(notice.into());
                     ctl.link_account();
                 });
             });

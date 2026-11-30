@@ -195,7 +195,7 @@ impl Controller {
         }
         recent.loading.set(false);
         let scope = network.scope();
-        let active = network.active() && self.shared_enabled() == Some(true) && !self.sharing.wanted_off.get();
+        let active = network.active() && self.shared_enabled() == Some(true);
         let result = result.filter(|_| active && recent.accepts(scope));
         let revision = result.as_ref().map(|(revision, _)| *revision);
         if let Some(result) = result {
