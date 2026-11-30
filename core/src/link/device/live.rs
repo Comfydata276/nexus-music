@@ -77,6 +77,15 @@ pub trait LivePlayer {
     /// functions with Ways::begin(who, true). The core counts the effect once.
     /// Moved is a stop with Who::Nobody and must never claim the queue.
     fn carry_out(&mut self, command: &Command, ready: &Ready, who: Who) -> Carried;
+
+    /// One-host mode: "may be started from elsewhere" (D2 4.8): whether a remote Play could
+    /// start this player now (the phone: whether Android would let it). Said to followers as
+    /// `can_start`, so they show "can't be started from here" and do not send a Play that
+    /// cannot work; other commands are governed by `accepts_control` as before. By default,
+    /// `accepts_control`.
+    fn can_start(&self) -> bool {
+        self.facts().accepts_control
+    }
 }
 
 /// Player and exact ingress authority, from the same monotonic clock as C12.
@@ -178,6 +187,9 @@ struct Sent {
     tapped: Option<Adopt>,
     /// The state a command was made against (one-host mode moves waiting presses on with it).
     against: Option<Against>,
+    /// When the person pressed it (the send time unless it waited): "isn't answering" counts
+    /// from here (LATER 6).
+    pressed_ms: u64,
 }
 
 #[derive(Debug)]
@@ -455,8 +467,10 @@ impl LiveDevice {
         for (nonce, reply, tapped) in peer.unresolved.drain(..) {
             self.resolved_press(nonce, peer.device, reply, true, tapped);
         }
+        // One-host mode: a press to a place that has gone was not delivered, whether the roster or
+        // the server's "not there" arrives first; the later one finds nothing to resolve.
         for sent in [peer.outgoing, peer.look].into_iter().flatten() {
-            self.unsent(sent, false, out);
+            self.unsent(sent, self.one_host_mode(), out);
         }
     }
 
@@ -724,7 +738,7 @@ impl LiveDevice {
             can_set_volume: facts.can_set_volume,
             full: (want == Want::Full).then(|| turn.player.full()),
             queue: (want == Want::Queue).then(|| turn.player.handed()),
-            can_start: self.one_host_mode().then_some(facts.accepts_control),
+            can_start: self.one_host_mode().then(|| turn.player.can_start()),
             intends: self.one_host_mode().then_some(facts.playing),
         }
     }
@@ -1148,6 +1162,9 @@ impl LiveDevice {
             }
             let ask = LiveAsk::Do { command, against };
             if let Some((_, send)) = self.stage(target, ask, press.nonce, purpose, turn) {
+                if let Some(sent) = self.peer_mut(target).and_then(|peer| peer.outgoing.as_mut()) {
+                    sent.pressed_ms = press.pressed_ms;
+                }
                 out.push(send);
             } else {
                 out.push(LiveEffect::Say(words::steering_presses_dropped(&name, 1)));
@@ -1338,7 +1355,7 @@ impl LiveDevice {
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped, against: asked_against });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped, against: asked_against, pressed_ms: turn.now_ms });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -1813,7 +1830,8 @@ impl LiveDevice {
             // A take is an ordinary start here, deliberate, its age from the press. The giver
             // stops by the word, and nothing is sent to stop it (4.7).
             self.rule.moved();
-            self.took(pull.paused, pull.pressed_ms, pull.id.peer.device);
+            self.took(pull.paused, pull.pressed_ms, pull.id.peer.device, turn.now_ms);
+            self.sounding_if_player_is(turn.player.facts());
             return out;
         }
         self.rule.moved();

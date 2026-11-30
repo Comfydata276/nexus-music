@@ -51,6 +51,10 @@ struct Player {
     next_starts: bool,
     /// Nothing in the player.
     empty: bool,
+    /// The player finishes a stop later (`Moved` hands it over and returns).
+    async_stop: bool,
+    /// A remote Play could start it now (the phone in the background: no).
+    can_start: bool,
     applies: Vec<(Command, Who)>,
 }
 
@@ -62,6 +66,8 @@ impl Player {
             refuse_stop: false,
             next_starts: false,
             empty: false,
+            async_stop: false,
+            can_start: true,
             applies: Vec::new(),
         }
     }
@@ -85,6 +91,7 @@ impl LivePlayer for Player {
         Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
     }
     fn has_song(&self) -> bool { !self.empty }
+    fn can_start(&self) -> bool { self.can_start }
     fn entry_at(&self, _: usize) -> Option<String> { None }
     fn ahead(&self) -> Vec<String> { vec!["bay".into()] }
     fn to_come(&self) -> usize { 1 }
@@ -101,6 +108,7 @@ impl LivePlayer for Player {
                 Carried::Refused
             }
             Command::Pause | Command::Moved if !self.facts.playing => Carried::AlreadySo,
+            Command::Moved if self.async_stop => Carried::Changed,
             Command::Pause | Command::Moved => {
                 self.facts.playing = false;
                 self.facts.sounding_queue = None;
@@ -112,6 +120,8 @@ impl LivePlayer for Player {
                 self.facts.sounding_queue = None;
                 Carried::Changed
             }
+            // A Jump on a sounding player goes on sounding, with no gap.
+            Command::Jump { .. } if self.facts.playing && self.facts.sounding_queue == Some(self.facts.queue_number) => Carried::Changed,
             Command::Jump { .. } | Command::Next if !self.facts.playing && (self.next_starts || matches!(command, Command::Jump { .. })) => {
                 self.facts.playing = true;
                 self.facts.sounding_queue = None;
@@ -769,8 +779,12 @@ fn a_stop_is_committed_only_when_the_player_has_stopped() {
     assert!(node.player.facts.playing);
     assert_eq!(node.act(), Some(act), "not retired");
     assert!(!node.device.host_retired(act));
-    assert_eq!(node.device.host_report(NOW), None, "nothing reported");
-    assert_eq!(node.host_turn().map(|stop| stop.act), Some(act), "tried again on the next turn");
+    // (Round 3: the claim resumes, and the stop is tried again after a short wait.)
+    assert!(node.device.host_report(NOW).is_none_or(|state| state.act == Some(act) && state.claims()), "still claimed");
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let again = node.turn(NOW + super::one_host::STOP_RETRY_MS, |device, turn| device.host_turn(turn, &latest)).map(|(stop, _)| stop.act);
+    assert_eq!(again, Some(act), "tried again on a later turn");
     assert!(!node.player.facts.playing && node.device.host_retired(act));
     assert!(node.device.host_report(NOW).is_some_and(|state| state.act.is_none()));
 }
@@ -1144,4 +1158,333 @@ fn leaving_is_one_call_safe_twice() {
     node.device.ready(next, ready(&pc(), vec![phone(), tablet()]), NOW);
     node.device.host_sounding(true);
     assert!(node.device.host_report(NOW).is_some_and(|state| !state.leaving), "a new socket");
+}
+
+/// Round 3, MUST 1, the reviewer's sequence, through the split calls: P is the sounding host
+/// under Z1; the tablet wins and the word reaches P; the app starts its stop; the car connects
+/// before it completes; the player stops. The stop commits, and the car's report did not claim
+/// Z1, so the judge cannot seat a silent P.
+#[test]
+fn a_stop_handed_to_the_player_commits_whatever_arrives_meanwhile() {
+    let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let z1 = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let stop = node.device.host_stop_due(&latest).expect("due");
+    assert_eq!(stop.act, z1);
+    assert_eq!(node.device.host_stop_due(&latest).map(|stop| stop.act), Some(z1), "asked again: the same stop");
+    // The car connects before the stop completes: its report does not claim Z1.
+    node.device.host_car(true, NOW + 10);
+    let state = node.device.host_report(NOW + 10).expect("the car is reported");
+    assert!(state.car && !state.claims(), "{state:?}");
+    // The player stops: committed.
+    node.player.facts.playing = false;
+    node.player.facts.sounding_queue = None;
+    node.device.host_sounding(false);
+    node.device.host_paused();
+    let (stopped, _) = node.device.host_stopped(z1, true, &latest).expect("committed");
+    assert_eq!(stopped.act, z1);
+    assert!(node.device.host_retired(z1) && node.act().is_none());
+}
+
+/// The same window through `host_turn` with a player that stops a step later: the stop is
+/// sent once, not again on the next turn; a claim written meanwhile does not keep Z1 alive;
+/// the next turn after the player stopped commits it.
+#[test]
+fn an_asynchronous_stop_through_host_turn_is_sent_once_and_commits() {
+    let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    node.player.async_stop = true;
+    let z1 = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    assert_eq!(node.host_turn(), None, "handed over, not finished");
+    assert_eq!(node.host_turn(), None);
+    assert_eq!(node.player.applies.iter().filter(|(command, _)| *command == Command::Moved).count(), 1, "sent once");
+    node.device.host_car(true, NOW + 10);
+    assert!(node.device.host_report(NOW + 10).is_some_and(|state| !state.claims()));
+    node.player.facts.playing = false;
+    node.player.facts.sounding_queue = None;
+    assert_eq!(node.host_turn().map(|stop| stop.act), Some(z1));
+    assert!(node.device.host_retired(z1));
+}
+
+/// A new activation made while a stop is being carried out commits that stop first: the new
+/// music is not stopped by it.
+#[test]
+fn music_started_during_a_stop_is_a_new_activation_after_it() {
+    let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let z1 = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    node.device.host_stop_due(&latest).expect("due");
+    let z2 = node.device.activated(false, false, NOW + 20).unwrap();
+    assert!(node.device.host_retired(z1), "the stop committed first");
+    assert_eq!(node.act(), Some(z2));
+    assert!(node.device.host_stopped(z1, true, &latest).is_none(), "already committed");
+    assert_eq!(node.act(), Some(z2), "the new music plays on");
+}
+
+/// A declined stop is withdrawn (the claim resumes) and tried again after a short wait, not
+/// on every turn.
+#[test]
+fn a_declined_stop_is_tried_again_after_a_wait() {
+    let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let z1 = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    node.player.refuse_stop = true;
+    assert_eq!(node.host_turn(), None);
+    assert!(node.device.host_report(NOW).is_some_and(|state| state.claims()), "the claim resumes");
+    assert_eq!(node.device.host_deadline(), Some(NOW + super::one_host::STOP_RETRY_MS));
+    let applied = node.player.applies.len();
+    assert_eq!(node.host_turn(), None, "not before the wait");
+    assert_eq!(node.player.applies.len(), applied);
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let stopped = node.turn(NOW + super::one_host::STOP_RETRY_MS, |device, turn| device.host_turn(turn, &latest)).map(|(stop, _)| stop.act);
+    assert_eq!(stopped, Some(z1));
+}
+
+/// Round 3, MUST 2, the reviewer's trace: A is the sounding, named host under Z1; a follower's
+/// Jump is carried out at A with no gap in sound. The new activation is sounding from the
+/// start and claimed, so when the tablet is seated A is stopped by the word.
+#[test]
+fn a_jump_at_a_host_that_keeps_sounding_is_claimed_and_can_be_stopped() {
+    let mut a = host_node();
+    let z1 = a.host_here();
+    let (id, _) = work(&a.ask(&phone(), 1, Command::Jump { at: 0, id: "bay".into() }, 3));
+    assert_eq!(answer(&a.finish(id)), Some(LiveAnswer::Done));
+    assert!(a.player.facts.playing, "no gap");
+    let z2 = a.act().unwrap();
+    assert_ne!(z2, z1);
+    let seq = a.report().expect("reported at once");
+    assert!(a.claims.iter().any(|(act, at)| *act == z2 && *at == seq), "Z2 is claimed: {:?}", a.claims);
+    a.word(Some((tablet().device, Act::new(99).unwrap())), seq);
+    assert_eq!(a.host_turn().map(|stop| stop.act), Some(z2), "stopped by the word");
+    assert!(!a.player.facts.playing);
+}
+
+/// The same for taking the offer on a device that is already sounding: the deliberate start is
+/// sounding from the start.
+#[test]
+fn taking_the_offer_on_a_sounding_device_is_sounding_from_the_start() {
+    let mut node = host_node();
+    node.host_here();
+    let act = node.device.activated(true, false, NOW + 5).unwrap();
+    let state = node.device.host_report(NOW + 5).unwrap();
+    assert_eq!((state.act, state.sounding), (Some(act), true));
+}
+
+/// Loads a take of A's music on B at `load_ms`, B's press at NOW; returns B's node after it.
+fn take_loaded_at(load_ms: u64) -> (Node, Vec<LiveEffect>) {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 190);
+    let mut asked = b.turn(NOW, |device, turn| device.play_here(nonce(191), turn));
+    let mut reply = a.receive(&phone(), take_send(&mut asked));
+    let loaded = b.receive(&pc(), take_send(&mut reply));
+    let id = loaded.iter().find_map(|effect| match effect {
+        LiveEffect::LoadPull { id, .. } => Some(*id),
+        _ => None,
+    }).expect("loaded");
+    let effects = b.turn(load_ms, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+    (b, effects)
+}
+
+/// LATER 4: a take's twenty seconds to sound run from the load, at both edges; the whole move
+/// still has thirty seconds from the press to load.
+#[test]
+fn a_take_has_twenty_seconds_from_its_load_to_sound() {
+    // Loaded at once: given up at twenty seconds, not before.
+    let (mut b, _) = take_loaded_at(NOW);
+    assert!(b.turn(NOW + 19_999, |device, turn| device.poll(None, turn)).is_empty());
+    let late = b.turn(NOW + 20_000, |device, turn| device.poll(None, turn));
+    assert!(late.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("didn't start in time"))), "{late:?}");
+    // Loaded 21 s after the press: not given up 100 ms later, but twenty seconds after the load.
+    let (mut b, _) = take_loaded_at(NOW + 21_000);
+    assert!(b.act().is_some());
+    assert!(b.turn(NOW + 21_100, |device, turn| device.poll(None, turn)).is_empty());
+    assert!(b.player.facts.playing && b.act().is_some());
+    assert!(b.turn(NOW + 41_000, |device, turn| device.poll(None, turn)).iter().any(|effect| matches!(effect, LiveEffect::Say(_))));
+    // Loaded 30 s after the press: the whole move has run out, and nothing is loaded.
+    let (b, effects) = take_loaded_at(NOW + 30_000);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("nothing was moved"))), "{effects:?}");
+    assert_eq!(b.act(), None);
+}
+
+/// LATER 5: a give-up the player declines, or is still finishing, is not left past due: it is
+/// looked at again after a short wait, and the stop is handed to the player once.
+#[test]
+fn a_declined_or_unfinished_give_up_is_scheduled_not_left_past_due() {
+    let (mut b, _) = take_loaded_at(NOW);
+    b.player.async_stop = true;
+    b.turn(NOW + 20_000, |device, turn| device.poll(None, turn));
+    assert!(b.player.facts.playing, "still finishing");
+    assert_eq!(b.device.next_deadline_ms(), Some(NOW + 20_000 + super::one_host::STOP_RETRY_MS), "not the past deadline");
+    b.turn(NOW + 21_000, |device, turn| device.poll(None, turn));
+    assert_eq!(b.player.applies.iter().filter(|(command, _)| *command == Command::Moved).count(), 1, "handed once");
+    b.player.facts.playing = false;
+    let done = b.turn(NOW + 22_000, |device, turn| device.poll(None, turn));
+    assert!(done.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("didn't start in time"))));
+    assert_eq!(b.act(), None);
+}
+
+/// LATER 6: "isn't answering" counts five seconds from the press, also for a start still
+/// waiting unsent behind a host that said it was busy.
+#[test]
+fn isn_t_answering_counts_from_the_press() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 200);
+    // A Volume is out; a Play waits behind it.
+    let mut volume = b.turn(NOW, |device, turn| device.press(None, Press::Volume(0.2), nonce(201), turn));
+    take_send(&mut volume);
+    let waiting = b.turn(NOW + 100, |device, turn| device.press(None, Press::Play(true), nonce(202), turn));
+    assert!(sends(&waiting).is_empty(), "waits");
+    assert!(b.device.next_deadline_ms().is_some_and(|at| at <= NOW + 100 + crate::link::host::NO_ANSWER_MS));
+    b.turn(NOW + 5_099, |device, turn| device.poll(None, turn));
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "");
+    b.turn(NOW + 5_100, |device, turn| device.poll(None, turn));
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "Den isn't answering.");
+}
+
+/// LATER 7: a start queued for the old host is not answered with words and an offer on a
+/// device that has just begun to take the music (the take dominates; the offer would
+/// duplicate it).
+#[test]
+fn a_queued_start_behind_a_take_gets_no_offer() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    // No state of A's yet: the take waits for the Full, and a tapped song waits behind it.
+    assert!(sends(&b.turn(NOW, |device, turn| device.play_here(nonce(212), turn))).is_empty());
+    assert!(b.device.take_under_way());
+    b.turn(NOW, |device, turn| device.play(&["hill".into()], 0, "", nonce(213), turn)).unwrap();
+    // The Full comes: the take asks for the queue, and the song behind it is dropped.
+    let effects = look(&mut b, &mut a, 214);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Send { peer, .. } if String::from_utf8_lossy(peer.payload.bytes()).contains("queue"))), "{effects:?}");
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "", "no words and no offer");
+}
+
+/// W20's walk 1: a press sent to a host whose place goes from the roster before the server's
+/// "not there" is resolved as not delivered ("… didn't get that", with the offer); the late
+/// reply changes nothing.
+#[test]
+fn a_press_to_a_place_that_has_gone_did_not_get_there() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 220);
+    let mut pressed = b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(221), turn));
+    let LiveEffect::Send { peer: sent, .. } = take_send(&mut pressed) else { unreachable!() };
+    b.device.places(LINE, PlaceList::new(vec![phone()]).unwrap(), NOW + 10);
+    let view = b.device.host_view(NOW + 10, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Den didn't get that.", "Play on this phone"));
+    assert!(b.device.delivery(LINE, line::Reply { to: pc().place, nonce: sent.nonce, delivery: line::Delivery::NotThere }).is_empty());
+    assert_eq!(b.device.host_view(NOW + 20, &|_, _| true).unwrap().trouble, "Den didn't get that.");
+}
+
+/// W20's walk 2: while the view is held, the host's name and its last player view are kept,
+/// whether the host's place leaves the roster or this device's own line closes.
+#[test]
+fn a_held_view_keeps_the_host_s_player() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 230);
+    // The host's place leaves the roster; the word says it is away.
+    b.device.places(LINE, PlaceList::new(vec![phone()]).unwrap(), NOW + 10);
+    b.word_away(Some((pc().device, a_act)), 0, true);
+    let view = b.device.host_view(NOW + 10, &|_, _| true).unwrap();
+    assert!(view.dim && view.host_name.as_deref() == Some("Den"));
+    let player = view.host_player.expect("the host's last player");
+    assert_eq!(player.player.full.now.as_ref().map(|entry| entry.id.as_str()), Some("hill"));
+}
+
+/// W20's walk 3: trouble words and their offer go after fifteen seconds, when a later press
+/// succeeds, and when the shown host changes.
+#[test]
+fn trouble_words_do_not_linger() {
+    let setup = || {
+        let mut a = host_node();
+        let mut b = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+        let a_act = a.host_here();
+        b.word(Some((pc().device, a_act)), 0);
+        look(&mut b, &mut a, 240);
+        let mut pressed = b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(241), turn));
+        let LiveEffect::Send { peer: sent, .. } = take_send(&mut pressed) else { unreachable!() };
+        b.device.delivery(LINE, line::Reply { to: pc().place, nonce: sent.nonce, delivery: line::Delivery::NotThere });
+        assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "Den didn't get that.");
+        (a, b, a_act)
+    };
+    let words = |b: &Node, at: u64| b.device.host_view(at, &|_, _| true).unwrap().trouble;
+    // Fifteen seconds.
+    let (_, mut b, _) = setup();
+    b.turn(NOW + 1, |device, turn| device.poll(None, turn));
+    assert!(b.device.next_deadline_ms().is_some_and(|at| at <= NOW + 1 + super::one_host::TROUBLE_MS));
+    b.turn(NOW + 1 + super::one_host::TROUBLE_MS - 1, |device, turn| device.poll(None, turn));
+    assert_eq!(words(&b, NOW), "Den didn't get that.");
+    b.turn(NOW + 1 + super::one_host::TROUBLE_MS, |device, turn| device.poll(None, turn));
+    assert_eq!(words(&b, NOW), "", "and the offer with them");
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().offer, "");
+    // A later press that succeeds.
+    let (mut a, mut b, _) = setup();
+    look(&mut b, &mut a, 242);
+    let mut next = b.turn(NOW + 100, |device, turn| device.press(None, Press::Next, nonce(243), turn));
+    let (id, _) = work(&a.receive(&phone(), take_send(&mut next)));
+    let mut done = a.finish(id);
+    b.receive(&pc(), take_send(&mut done));
+    assert_eq!(words(&b, NOW), "");
+    // The shown host changes.
+    let (_, mut b, _) = setup();
+    b.word(Some((tablet().device, Act::new(77).unwrap())), 0);
+    assert_eq!(words(&b, NOW), "");
+}
+
+/// P23's walk: "may be started from elsewhere" is its own fact. A paused phone in the
+/// background that cannot be started says so; a follower's Play gets "can't be started from
+/// here" at once and nothing is sent; its other commands (Next) still go and are carried out.
+#[test]
+fn can_start_is_its_own_fact() {
+    let mut phone_host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut pc_follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = phone_host.host_here();
+    phone_host.player.facts.playing = false;
+    phone_host.player.facts.sounding_queue = None;
+    phone_host.device.host_paused();
+    phone_host.player.can_start = false;
+    let state = phone_host.turn(NOW, |device, turn| device.state(Want::Brief, turn));
+    assert_eq!((state.can_start, phone_host.player.facts.accepts_control), (Some(false), true));
+    pc_follower.word(Some((phone().device, act)), 0);
+    look(&mut pc_follower, &mut phone_host, 250);
+    let play = pc_follower.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(251), turn));
+    assert!(sends(&play).is_empty(), "no Play that cannot work is sent");
+    let view = pc_follower.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Pocket can't be started from here.", "Play on this computer"));
+    let mut next = pc_follower.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(252), turn));
+    let (id, _) = work(&phone_host.receive(&pc(), take_send(&mut next)));
+    assert_eq!(answer(&phone_host.finish(id)), Some(LiveAnswer::Done), "other commands go");
+    // A Play that reaches it anyway is refused at the host.
+    let (id, _) = work(&phone_host.ask(&pc(), 9, Command::Play, 3));
+    assert_eq!(answer(&phone_host.finish(id)), Some(LiveAnswer::Refused(Why::Cannot)));
+}
+
+/// P23's finding on the older head: a follower's Play while the host has never answered its
+/// look resolves to words and the offer, not to nothing.
+#[test]
+fn a_play_to_a_host_that_never_answered_its_look_gets_words_and_the_offer() {
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    b.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    let pressed = b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(254), turn));
+    assert!(sends(&pressed).iter().all(|sent| String::from_utf8_lossy(sent.payload.bytes()).contains("look")), "waits for state");
+    b.turn(NOW + crate::link::host::NO_ANSWER_MS, |device, turn| device.poll(None, turn));
+    let view = b.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Den isn't answering.", "Play on this phone"));
 }
