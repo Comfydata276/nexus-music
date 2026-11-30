@@ -1738,6 +1738,9 @@ export component HostConnectPanel inherits Rectangle {
 // One-host mode: the accent strip along the bottom of the window while another device is the
 // host (design D2 3.2), or carrying the words for a press that did not get through.
 export component DeviceStrip inherits Rectangle {
+    // Black on the accent: at least 4.9:1 in every theme (the theme's on-accent is 4.4:1 on
+    // Violet's accent, under the 4.5:1 small text needs).
+    property <color> ink: #000000;
     background: strip.has-hover && !Linked.dimmed ? Theme.accent.brighter(0.12) : Theme.accent;
     opacity: Linked.dimmed && Linked.offer == "" ? 0.5 : 1;
     accessible-role: button;
@@ -1775,7 +1778,7 @@ export component DeviceStrip inherits Rectangle {
 
     if keys.has-focus: Rectangle {
         border-width: 2px;
-        border-color: Theme.on-accent;
+        border-color: root.ink;
     }
 
     HorizontalLayout {
@@ -1789,14 +1792,14 @@ export component DeviceStrip inherits Rectangle {
             Icon {
                 source: Linked.playing-on.phone ? Icons.smartphone : Icons.monitor;
                 size: 13px;
-                tint: Theme.on-accent;
+                tint: root.ink;
             }
         }
 
         Text {
             text: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
             accessible-role: none;
-            color: Theme.on-accent;
+            color: root.ink;
             font-size: 12px;
             font-weight: 600;
             vertical-alignment: center;
@@ -1809,9 +1812,10 @@ export component DeviceStrip inherits Rectangle {
                 height: 18px;
                 width: offer-label.preferred-width + 16px;
                 border-radius: 9px;
-                background: offer.has-hover || offer-keys.has-focus ? Theme.on-accent.with-alpha(0.28) : Theme.on-accent.with-alpha(0.16);
+                // A dark pill with light words: at least 16:1 in every theme.
+                background: offer.has-hover || offer-keys.has-focus ? Theme.on-accent.brighter(0.8) : Theme.on-accent;
                 border-width: offer-keys.has-focus ? 1px : 0px;
-                border-color: Theme.on-accent;
+                border-color: Theme.text;
                 accessible-role: button;
                 accessible-label: Linked.offer;
                 accessible-action-default => { Linked.take-offer(); }
@@ -1833,7 +1837,7 @@ export component DeviceStrip inherits Rectangle {
                 offer-label := Text {
                     text: Linked.offer;
                     accessible-role: none;
-                    color: Theme.on-accent;
+                    color: Theme.text;
                     font-size: 12px;
                     font-weight: 700;
                 }
