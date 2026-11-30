@@ -654,9 +654,16 @@ impl Controller {
         };
         // The core retains the last view through its grace period.
         // On the PC the player and queue immediately show the local controls.
-        // One-host mode: the host core shows, there or held (its last view, dimmed), is what
-        // the player shows; steer mode shows a chosen peer only while it is reachable.
-        let steering = if one_host() { selected.is_some() } else { selected.is_some_and(|peer| authorized(peer, now_ms)) };
+        // One-host mode: the player shows core's `host_player`, the host there or held (its
+        // last view, dimmed); steer mode shows a chosen peer only while it is reachable.
+        let (view, steering) = if one_host() {
+            let player = device.borrow().host_view(now_ms, &authorized).and_then(|view| view.host_player);
+            let shown = player.is_some();
+            (player, shown)
+        } else {
+            let steering = selected.is_some_and(|peer| authorized(peer, now_ms));
+            (view, steering)
+        };
         let device_name = selection.as_ref().map(|selection| {
             let device = selected.or_else(|| view.as_ref().map(|view| view.peer));
             let duplicate = device.map(|peer| detail(peer.device.get(), selection))
@@ -738,7 +745,7 @@ impl Controller {
         let global = self.ui.global::<ui::Linked>();
         let device = device.borrow();
         let view = device.host_view(now_ms, &authorized);
-        let taking = device.play_here_pending();
+        let taking = device.take_under_way();
         // "This computer" takes the music only when core would send the take (4.7): another
         // device is the host by the word, and it is reachable on the line now.
         let may_take = device.host_rule().and_then(HostRule::may_take_from).is_some()
