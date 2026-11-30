@@ -6,8 +6,8 @@
 //! the server as before.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -104,7 +104,7 @@ impl Library {
     }
 
     pub fn load(path: &Path) -> Option<Library> {
-        let mut library: Library = serde_json::from_reader(BufReader::new(File::open(path).ok()?)).ok()?;
+        let mut library: Library = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         library.compact();
         Some(library)
     }
@@ -664,6 +664,22 @@ mod library {
         let old_reader: Library = serde_json::from_slice(&new_bytes).unwrap();
         assert_eq!(serde_json::to_vec(&old_reader).unwrap(), old_bytes);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_warm_index_accepts_reordered_fields_and_compacts_decoded_tracks() {
+        let path = std::env::temp_dir().join(format!("nexus-library-warm-{}.json", std::process::id()));
+        let title = "Álbum with a \"quote\" and a newline\n".repeat(500);
+        let track = Song { id: "s1".into(), title: title.clone(), ..Default::default() };
+        let song = serde_json::to_string(&track).unwrap();
+        fs::write(&path, format!(" {{\"songs\":[{song}],\"fetched\":42,\"count\":1}} \n")).unwrap();
+
+        let index = Index::new(Library::load(&path).unwrap());
+        assert_eq!(index.library.songs[0].title, title);
+        assert_eq!(index.library.songs.capacity(), 1);
+        assert_eq!(index.library.count, 1);
+        assert_eq!(index.library.fetched, 42);
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]
