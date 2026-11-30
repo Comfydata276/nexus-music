@@ -6,6 +6,8 @@
 //! the server as before.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
@@ -92,16 +94,15 @@ impl Library {
     }
 
     pub fn load(path: &Path) -> Option<Library> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+        serde_json::from_reader(BufReader::new(File::open(path).ok()?)).ok()
     }
 
     pub fn save(&self, path: &Path) {
-        if let Ok(json) = serde_json::to_vec(self) {
-            let temp = path.with_extension("tmp");
-            if std::fs::write(&temp, json).is_ok() {
-                let _ = std::fs::rename(&temp, path);
-            }
-        }
+        let _ = crate::config::write_in_passing_with(path, |file| {
+            let mut buffer = BufWriter::new(file);
+            serde_json::to_writer(&mut buffer, self)?;
+            buffer.flush()
+        });
     }
 }
 
@@ -552,6 +553,10 @@ mod library {
         library.save(&path);
         let whole = std::fs::read(&path).unwrap();
         assert!(Library::load(&path).is_some_and(|read| read.songs.len() == 1));
+        let mut damaged = whole.clone();
+        damaged.push(b'!');
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(Library::load(&path).is_none());
         // Renamed into place without being flushed: after a power cut it can hold nothing,
         // or part of the copy. Either is no copy, and a new one is fetched from the server.
         for cut in [&whole[..0], &whole[..whole.len() / 2], &whole[..whole.len() - 1]] {
@@ -559,6 +564,37 @@ mod library {
             assert!(Library::load(&path).is_none(), "{}", String::from_utf8_lossy(cut));
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn streaming_and_0415_library_files_are_interchangeable() {
+        let path = std::env::temp_dir().join(format!("nexus-library-compat-{}.json", std::process::id()));
+        let library = Library {
+            count: 1,
+            last_scan: "2026-11-30".into(),
+            fetched: 42,
+            songs: vec![Song {
+                id: "s1".into(),
+                title: "Une chanson — \"live\"".into(),
+                artists: vec![nexus_core::model::Credit { id: "ar1".into(), name: "Beyoncé".into() }],
+                genres: vec![nexus_core::model::SongGenre { name: "Pop".into() }],
+                ..Default::default()
+            }],
+            albums: vec![CardData { kind: Kind::Album, id: "a1".into(), title: "The album".into(), subtitle: "Beyoncé".into(), cover: "al-a1".into() }],
+            artists: vec![CardData { kind: Kind::Artist, id: "ar1".into(), title: "Beyoncé".into(), subtitle: String::new(), cover: String::new() }],
+        };
+        // These are the file writer and reader used by 0.41.5.
+        let old_bytes = serde_json::to_vec(&library).unwrap();
+        std::fs::write(&path, &old_bytes).unwrap();
+        let loaded = Library::load(&path).unwrap();
+        assert_eq!(serde_json::to_vec(&loaded).unwrap(), old_bytes);
+
+        loaded.save(&path);
+        let new_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(new_bytes, old_bytes);
+        let old_reader: Library = serde_json::from_slice(&new_bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&old_reader).unwrap(), old_bytes);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
