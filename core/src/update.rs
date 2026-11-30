@@ -68,6 +68,19 @@ pub fn version(text: &str) -> Option<Version> {
     Some((next()?, next()?, next()?))
 }
 
+/// A tag as the release scripts make it: "v" and three plain numbers, without leading zeros
+/// or anything after. The beta channel takes no other ("v0.41.006", "vv0.41.6", "v+0.41.6").
+pub fn canonical(tag: &str) -> Option<Version> {
+    let mut parts = tag.strip_prefix('v')?.split('.');
+    let mut next = || {
+        let part = parts.next()?;
+        let plain = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && (part == "0" || !part.starts_with('0'));
+        plain.then(|| part.parse::<u32>().ok()).flatten()
+    };
+    let found = (next()?, next()?, next()?);
+    parts.next().is_none().then_some(found)
+}
+
 /// The asset an installed copy can update itself with.
 pub fn is_installer(name: &str) -> bool {
     let name = name.to_lowercase();
@@ -92,6 +105,8 @@ pub struct Listed<'a> {
     pub prerelease: bool,
     pub draft: bool,
     pub assets: Vec<Asset<'a>>,
+    /// Its `html_url`; on the beta channel it must be this release's own page.
+    pub page: &'a str,
 }
 
 /// The release to offer: its place in the list, its version, whether it is a beta, and
@@ -130,7 +145,8 @@ pub fn beta_installer(entry: &Listed<'_>, version: Version) -> Option<usize> {
 /// count. With `beta` off (the stable channel's one latest release) the rules are those from
 /// before the channels: a release is offered even without an installer (its page opens).
 /// With `beta` on (the first page of all releases) releases and betas (GitHub's
-/// pre-releases) both count, but only with a valid installer (`beta_installer`).
+/// pre-releases) both count, but only with a canonical tag, their own page, and a valid
+/// installer (`beta_installer`).
 /// On a tie the release wins, then the earlier entry.
 pub fn choose(listed: &[Listed<'_>], installed: &str, beta: bool) -> Option<Chosen> {
     let installed = version(installed)?;
@@ -139,7 +155,13 @@ pub fn choose(listed: &[Listed<'_>], installed: &str, beta: bool) -> Option<Chos
         if entry.draft || (entry.prerelease && !beta) {
             continue;
         }
-        let Some(found) = version(entry.tag) else { continue };
+        let found = if beta {
+            let own_page = format!("https://github.com/{REPO}/releases/tag/{}", entry.tag);
+            canonical(entry.tag).filter(|_| entry.page == own_page)
+        } else {
+            version(entry.tag)
+        };
+        let Some(found) = found else { continue };
         if found <= installed {
             continue;
         }
@@ -181,11 +203,12 @@ mod tests {
             digest: Some(leak(format!("sha256:{}", "ab".repeat(32)))),
         };
         let portable = Asset { name: leak(format!("NexusMusic-{v}-portable.exe")), url: "https://github.com/x", size: 9, digest: None };
-        Listed { tag, prerelease, draft: false, assets: vec![portable, installer] }
+        let page = leak(format!("https://github.com/{REPO}/releases/tag/{tag}"));
+        Listed { tag, prerelease, draft: false, assets: vec![portable, installer], page }
     }
 
     fn bare(tag: &'static str, prerelease: bool) -> Listed<'static> {
-        Listed { tag, prerelease, draft: false, assets: vec![] }
+        Listed { assets: vec![], ..good(tag, prerelease) }
     }
 
     fn picked(list: &[Listed<'_>], installed: &str, beta: bool) -> Option<(usize, Version, bool)> {
@@ -279,6 +302,35 @@ mod tests {
             // The stable channel's rules are those from before the channels.
             assert_eq!(picked(&list, "0.41.5", false), None, "{what}");
         }
+    }
+
+    /// The review's cases: a tag that only reads as a version, or an entry whose own page is
+    /// another release's, would offer one release under another's name.
+    #[test]
+    fn on_beta_only_canonical_tags_with_their_own_page_count() {
+        let sound = good("v0.41.6", true);
+        for tag in ["v0.41.007", "v00.41.7", "v0.041.7", "vv0.41.7", "v+0.41.7", "v0.+41.7", "v0.41.+7", "0.41.7",
+            "V0.41.7", " v0.41.7", "v0.41.7 ", "v0.41.7\n", "v0. 41.7", "v0.41.7.", "v0..41.7", "v٠.41.7"] {
+            let mut odd = good("v0.41.7", true);
+            odd.tag = tag;
+            let page = leak(format!("https://github.com/{REPO}/releases/tag/{tag}"));
+            odd.page = page;
+            assert_eq!(picked(&[odd, sound.clone()], "0.41.5", true), Some((1, (0, 41, 6), true)), "{tag:?}");
+        }
+        for page in ["", "https://github.com/Comfydata276/nexus-music/releases/tag/v0.41.6",
+            "https://github.com/someone/else/releases/tag/v0.41.7", "https://github.com/Comfydata276/nexus-music/releases/tag/v0.41.7/",
+            "http://github.com/Comfydata276/nexus-music/releases/tag/v0.41.7"] {
+            let mut odd = good("v0.41.7", false);
+            odd.page = page;
+            assert_eq!(picked(&[odd, sound.clone()], "0.41.5", true), Some((1, (0, 41, 6), true)), "{page:?}");
+        }
+        assert_eq!(canonical("v0.41.10"), Some((0, 41, 10)));
+        assert_eq!(canonical("v10.0.0"), Some((10, 0, 0)));
+        assert_eq!(canonical("v0.41.06"), None);
+        // The stable channel reads its one release as before the channels.
+        let mut padded = good("v0.41.007", false);
+        padded.page = "";
+        assert_eq!(picked(&[padded], "0.41.5", false), Some((0, (0, 41, 7), false)));
     }
 
     #[test]

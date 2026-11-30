@@ -45,6 +45,7 @@ struct ListedRelease {
     release: ApiRelease,
     prerelease: bool,
     draft: bool,
+    html_url: String,
 }
 
 #[derive(Deserialize)]
@@ -85,14 +86,14 @@ fn agent() -> ureq::Agent {
     agent_config(RootCerts::PlatformVerifier).build().into()
 }
 
-fn listed(api: &ApiRelease, prerelease: bool, draft: bool) -> update::Listed<'_> {
+fn listed<'a>(api: &'a ApiRelease, prerelease: bool, draft: bool, page: &'a str) -> update::Listed<'a> {
     let assets = api.assets.iter().map(|asset| update::Asset {
         name: &asset.name,
         url: &asset.browser_download_url,
         size: asset.size,
         digest: asset.digest.as_deref(),
     });
-    update::Listed { tag: &api.tag_name, prerelease, draft, assets: assets.collect() }
+    update::Listed { tag: &api.tag_name, prerelease, draft, assets: assets.collect(), page }
 }
 
 /// The offer for the release core chose, with the installer core chose (by its place).
@@ -253,7 +254,7 @@ fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Durati
         }
         // GitHub's latest release is never a draft or a pre-release.
         let api = api.map_err(|_| CheckError::InvalidRelease)?;
-        let chosen = update::choose(&[listed(&api, false, false)], installed, false);
+        let chosen = update::choose(&[listed(&api, false, false, "")], installed, false);
         return Ok(chosen.map(|chosen| release_from(api, chosen)));
     }
     let list: Result<Vec<ListEntry>, _> = serde_json::from_reader(reader);
@@ -265,7 +266,7 @@ fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Durati
         .into_iter()
         .filter_map(|entry| match entry { ListEntry::Release(release) => Some(release), ListEntry::Other(_) => None })
         .collect();
-    let view: Vec<_> = list.iter().map(|entry| listed(&entry.release, entry.prerelease, entry.draft)).collect();
+    let view: Vec<_> = list.iter().map(|entry| listed(&entry.release, entry.prerelease, entry.draft, &entry.html_url)).collect();
     let Some(chosen) = update::choose(&view, installed, true) else { return Ok(None) };
     Ok(Some(release_from(list.swap_remove(chosen.index).release, chosen)))
 }
@@ -392,7 +393,7 @@ mod tests {
                  "digest":"sha256:ABCDEF"}]}"#,
         )
         .unwrap();
-        let chosen = update::choose(&[listed(&api, false, false)], "0.3.0", false).unwrap();
+        let chosen = update::choose(&[listed(&api, false, false, "")], "0.3.0", false).unwrap();
         let release = release_from(api, chosen);
         assert!(!release.beta);
         assert_eq!(release.version, "0.4.0");

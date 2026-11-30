@@ -165,13 +165,17 @@ fn the_beta_channel_reads_the_list_and_offers_the_highest_with_an_installer() {
 }
 
 #[test]
-fn the_beta_channel_passes_over_an_unsound_installer_for_a_sound_older_one() {
+fn the_beta_channel_passes_over_unsound_entries_for_a_sound_older_one() {
     let mut doubled = entry("v99.0.3", true);
     let twin = doubled["assets"][1].clone();
     doubled["assets"].as_array_mut().unwrap().push(twin);
     let mut elsewhere = entry("v99.0.2", true);
     elsewhere["assets"][1]["browser_download_url"] = format!("https://github.com/{REPO}/releases/download/v99.0.1/NexusMusic-Setup-99.0.2.exe").into();
-    let body = serde_json::json!([doubled, elsewhere, entry("v99.0.1", true)]).to_string();
+    let mut padded = entry("v99.0.04", true);
+    padded["html_url"] = format!("https://github.com/{REPO}/releases/tag/v99.0.4").into();
+    let mut foreign = entry("v99.0.5", true);
+    foreign["html_url"] = format!("https://github.com/{REPO}/releases/tag/v99.0.1").into();
+    let body = serde_json::json!([foreign, padded, doubled, elsewhere, entry("v99.0.1", true)]).to_string();
     let api = Server::new(move |i| match i {
         0 => answer("200 OK", "", &body),
         1 => answer("200 OK", "", "[]"),
