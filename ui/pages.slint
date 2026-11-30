@@ -2732,6 +2732,17 @@ export component SettingsPage inherits Rectangle {
                         }
 
                         SettingRow {
+                            title: "Update channel";
+                            detail: Settings.update-channel-detail;
+                            Segmented {
+                                label: "Update channel";
+                                options: ["Stable", "Beta"];
+                                selected: Settings.update-channel;
+                                chosen(index) => { Settings.set-update-channel(index); }
+                            }
+                        }
+
+                        SettingRow {
                             title: "Check for updates automatically";
                             detail: "Looks for a new version when the app opens and tells you when there is one. Nothing is installed until you choose to.";
                             Toggle {
