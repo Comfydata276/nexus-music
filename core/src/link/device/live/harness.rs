@@ -517,6 +517,15 @@ impl World {
         }
     }
 
+    /// A move that was not sent at all (another still outstanding, nothing heard of the row):
+    /// the words said then are its resolution.
+    fn unsent_move(&mut self, i: usize, press: Nonce) {
+        let sent = self.devs[i].device.host.as_ref().and_then(|side| side.moving_to.get()).is_some_and(|(_, moving, _)| moving == press);
+        if !sent {
+            self.press_failed(i, press);
+        }
+    }
+
     /// The music on device `d` was paused by the person: what was expected there is cancelled,
     /// and a winner there is ended.
     fn paused_on(&mut self, d: usize) {
@@ -764,11 +773,18 @@ impl World {
                 self.devs[i].player.sounding = false;
                 self.devs[i].player.stalled = true;
                 self.sync(i);
+                // A winner whose player stalls is ended outside the judge's sight, unless it recovers.
+                if let Some(expect) = self.expected.as_mut().filter(|expect| expect.lost_to == Some(i)) {
+                    expect.winner_ended = true;
+                }
             }
             Recover(i) => {
                 self.devs[i].player.sounding = true;
                 self.devs[i].player.stalled = false;
                 self.sync(i);
+                if let Some(expect) = self.expected.as_mut().filter(|expect| expect.lost_to == Some(i)) {
+                    expect.winner_ended = false;
+                }
             }
             Fail(i) => {
                 let dev = &mut self.devs[i];
@@ -872,6 +888,7 @@ impl World {
                 self.expect_on(Some(j));
                 // The public steering entry point, as an app could still call it.
                 self.call(i, |device, turn| device.give(target, nonce, turn).into_iter().collect::<Vec<_>>());
+                self.unsent_move(i, nonce);
             }
             Pick(i, j) => {
                 let Some(target) = self.peer_of(i, j) else { return Ok(()) };
@@ -885,6 +902,7 @@ impl World {
                     self.cancel();
                 }
                 self.call(i, |device, turn| device.choose(target, false, nonce, turn));
+                self.unsent_move(i, nonce);
             }
             CarOn(i) | CarOff(i) => {
                 let on = matches!(action, CarOn(_));
