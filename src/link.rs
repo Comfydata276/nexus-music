@@ -21,7 +21,7 @@ use nexus_core::link::{
     words::{self, Here},
 };
 use nexus_core::nexus::{
-    account::DeviceKind,
+    account::{DeviceId, DeviceKind},
     client::{DeviceRow, LineEffect, LineEvent},
     line::{Nonce, PlaceList},
 };
@@ -452,6 +452,18 @@ impl Controller {
                 device.choose(peer, false, nonce, turn)
             }
         });
+    }
+
+    pub(crate) fn link_continue_from(self: &Rc<Self>, source: DeviceId) -> bool {
+        if !self.settings.borrow().link_my_devices {
+            return false;
+        }
+        let Some(effects) = self.link_with(&Songs::default(), |device, turn| device.continue_from(source, nonce(), turn)).flatten() else {
+            return false;
+        };
+        self.link_effects(effects);
+        self.show_link();
+        true
     }
 
     pub(crate) fn link_let_go(self: &Rc<Self>) {

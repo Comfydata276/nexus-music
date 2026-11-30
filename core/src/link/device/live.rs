@@ -1210,6 +1210,28 @@ impl LiveDevice {
             .map(|(_, effect)| effect)
     }
 
+    /// A saved queue can identify its source by account device number. While
+    /// that exact device is live, request its current queue through Play here.
+    /// An unanswered or refused handover must never start the saved copy.
+    pub fn continue_from(&mut self, source: DeviceId, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Option<Vec<LiveEffect>> {
+        let session = self.session.as_ref()?;
+        let (&place, peer) = session.peers.iter().find(|(_, peer)| peer.device == source)?;
+        let target = LivePeer { line: session.line, place, device: source };
+        if !self.authorized(target, turn) {
+            return None;
+        }
+        let Some(nonce) = nonce else { return Some(vec![LiveEffect::Say(words::no_random(self.here))]) };
+        if let Some(heard) = &peer.state
+            && heard.state.speaks != SPEAKS
+        {
+            return Some(vec![LiveEffect::Say(words::update_to_move(&peer.name, heard.state.speaks, self.here))]);
+        }
+        if !self.steer(target, turn) {
+            return Some(vec![LiveEffect::Say(words::NOT_HERE.into())]);
+        }
+        Some(self.play_here(nonce, turn))
+    }
+
     pub fn play_here(&mut self, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(target) = self.selected_peer() else {
             return vec![LiveEffect::Say(words::NOT_HERE.into())];

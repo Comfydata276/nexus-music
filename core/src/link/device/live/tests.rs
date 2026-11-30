@@ -641,6 +641,30 @@ fn start_pull(giver: &mut Node, taker: &mut Node) -> AskId {
 }
 
 #[test]
+fn continue_here_uses_play_here_for_the_exact_live_queue_source() {
+    let (mut giver, mut taker) = pair();
+    let source = giver.own.device;
+    let absent = DeviceId::new(source.get() + 50).unwrap();
+    taker.hear(&mut giver, Want::Brief);
+    assert!(taker.turn(NOW, |device, turn| device.continue_from(absent, Some(nonce(9)), turn)).is_none());
+    let effects = taker.turn(NOW + 1, |device, turn| device.continue_from(source, Some(nonce(10)), turn)).unwrap();
+    assert!(effects.is_empty());
+    let peer = peer(taker.line, &giver.own);
+    assert_eq!(taker.device.selected_peer(), Some(peer));
+    assert!(taker.device.play_here_pending());
+    assert_eq!(taker.device.looks_due(NOW + 1), [(peer, Want::Full)]);
+
+    let full = taker.turn(NOW + 1, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(11), turn)).unwrap();
+    let reply = take_send(&mut giver.receive(&taker.own, full, NOW + 2));
+    let ask = take_send(&mut taker.receive(&giver.own, reply, NOW + 3));
+    assert!(matches!(&ask, LiveEffect::Send { peer, .. } if peer.nonce == nonce(10)
+        && matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(Want::Queue), _)))));
+    let reply = take_send(&mut giver.receive(&taker.own, ask, NOW + 4));
+    let effects = taker.receive(&giver.own, reply, NOW + 5);
+    assert_eq!(effects.iter().filter(|effect| matches!(effect, LiveEffect::LoadPull { .. })).count(), 1);
+}
+
+#[test]
 fn play_here_pressed_before_first_full_waits_and_pulls_once() {
     let (mut giver, mut taker) = pair();
     taker.hear(&mut giver, Want::Brief);

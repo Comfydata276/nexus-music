@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use nexus_core::{
-    nexus::queue::{self, AfterSave, Ownership, Queue, QueueClaim, SharingHere, SharingLook},
+    nexus::{account::DeviceId, queue::{self, AfterSave, Ownership, Queue, QueueClaim, SharingHere, SharingLook}},
     ways::Owed,
 };
 use crate::config::{QueuePlace, SavedQueue};
@@ -40,6 +40,7 @@ impl PlayerSharing {
 
 struct Offer {
     revision: u64,
+    source: DeviceId,
     claimed_at: i64,
     queue: Queue,
     resolved: Vec<Option<Song>>,
@@ -418,6 +419,7 @@ impl Controller {
         }
         self.clear_shared_offer();
         let claimed_at = offered.claimed_at.earliest;
+        let source = offered.authority.device;
         let queue = offered.authority.queue.clone();
         let client = self.client();
         let known = self.known_shared_songs();
@@ -435,7 +437,7 @@ impl Controller {
                 {
                     return;
                 }
-                let offer = Offer { revision, claimed_at, queue, resolved };
+                let offer = Offer { revision, source, claimed_at, queue, resolved };
                 let Some(title) = ctl.pickup_label(&offer) else {
                     player.last_resolved.set(0);
                     return;
@@ -476,7 +478,11 @@ impl Controller {
         let offer = self.sharing.player.offer.borrow_mut().take();
         if let Some(offer) = offer {
             self.ui.global::<crate::ui::Player>().set_elsewhere("".into());
-            self.pickup_queue(offer);
+            if self.link_continue_from(offer.source) {
+                self.sharing.player.dismissed.set(offer.revision);
+            } else {
+                self.pickup_queue(offer);
+            }
         }
         true
     }
