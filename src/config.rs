@@ -1501,21 +1501,38 @@ mod tests {
 
     #[test]
     fn a_change_is_on_the_disk_when_its_save_returns_whatever_else_is_being_written() {
+        use std::sync::mpsc;
+
         let dir = std::env::temp_dir().join(format!("nexus-save-now-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        // The queue's write, slow on its own thread (a stalled disk, a network drive).
+        let queue = dir.join("queue.json");
+
         let saver = crate::saver::Saver::new();
-        saver.write(dir.join("queue.json"), || {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            Some(b"[]".to_vec())
+        let (started, wait_for_start) = mpsc::channel();
+        let (release_queue, wait_for_release) = mpsc::channel();
+        let (finished, wait_for_finish) = mpsc::channel();
+        let queue_path = queue.clone();
+        saver.transaction(move || {
+            let result = write_in_passing_with(&queue_path, |file| {
+                started.send(()).map_err(std::io::Error::other)?;
+                wait_for_release.recv().map_err(std::io::Error::other)?;
+                std::io::Write::write_all(file, b"[]")
+            });
+            let _ = finished.send(result);
         });
-        let started = std::time::Instant::now();
-        Settings { theme: "Violet".into(), ..Default::default() }.save(&path);
-        assert!(path.exists(), "the settings weren't on the disk when their save returned");
+        // The queue's temporary file is open. Keep its write blocked through both saves.
+        wait_for_start.recv().unwrap();
+        Settings { theme: "Green".into(), ..Default::default() }.save(&path);
+        assert_eq!(Settings::read(&path).expect("read settings after save").theme, "Green");
         assert!(Settings { theme: "Ocean".into(), ..Default::default() }.save_surely(&path));
-        assert!(started.elapsed() < std::time::Duration::from_secs(1), "a save waited for another file's write");
+        assert_eq!(Settings::read(&path).expect("read settings after save_surely").theme, "Ocean");
+        assert!(!queue.try_exists().unwrap(), "the queue was written before its release");
+
+        release_queue.send(()).unwrap();
+        wait_for_finish.recv().unwrap().unwrap();
+        assert_eq!(fs::read(&queue).unwrap(), b"[]");
         let _ = fs::remove_dir_all(&dir);
     }
 
