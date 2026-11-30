@@ -28,6 +28,70 @@ pub struct LineCursors {
     pub recent: Option<u64>,
 }
 
+/// Current playback state, independent of any particular socket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineReport {
+    #[serde(deserialize_with = "read_activation")]
+    pub act: Option<line::Act>,
+    pub sounding: bool,
+    pub holding: bool,
+    pub car: bool,
+    pub deliberate: bool,
+    pub leaving: bool,
+    /// Start instant from the same sleep-inclusive monotonic clock as `at_ms`.
+    pub started_at_ms: Option<u64>,
+}
+
+fn read_activation<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<line::Act>, D::Error> {
+    Option::<u64>::deserialize(input)?.map(|number| {
+        line::Act::new(number).ok_or_else(|| serde::de::Error::custom("activation must be nonzero"))
+    }).transpose()
+}
+
+#[derive(Debug)]
+pub enum HostLineEvent {
+    /// One-host mode. Ordinary Configure selects Steer mode.
+    Configure {
+        scope: AppScope,
+        sharing: bool,
+        eligible_until_ms: Option<u64>,
+        cursors: LineCursors,
+        report: LineReport,
+    },
+    Report { scope: AppScope, report: LineReport },
+    /// The worker could not use a permit and did not attempt a socket write.
+    NotWritten { permit: LinePermit },
+    /// The worker finished writing a terminal report to the socket.
+    Written { permit: LinePermit },
+}
+
+/// Capability confirmed on this socket, independently of hello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineJudging {
+    Waiting,
+    Judging,
+    Unsupported,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostLineEffect {
+    Judging { line: LineId, status: LineJudging },
+    Word { line: LineId, word: line::Word },
+}
+
+/// A report granted to the socket writer. Record the claim before dispatching a word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LineReportWrite {
+    pub permit: LinePermit,
+    pub seq: u64,
+    pub report: LineReport,
+    /// A terminal send must complete before this exclusive deadline.
+    pub close_by_ms: Option<u64>,
+}
+
 #[derive(Debug)]
 pub enum LineEvent {
     /// A fresh session starts with both switches disabled. A driver's eligibility
@@ -126,6 +190,7 @@ pub struct LineOpening {
 pub enum LineSend {
     Upgrade(LineOpening),
     Text(Hidden),
+    Report { body: Hidden, write: LineReportWrite },
 }
 
 #[derive(Debug, Default)]
