@@ -67,7 +67,7 @@ fn reset(window: &MainWindow, mini: &MiniPlayer) {
     app.set_nexus_signed_in(true);
     app.set_nexus_on(true);
     app.set_server("https://music.example.org".into());
-    app.set_username("jeremy".into());
+    app.set_username("alex".into());
     app.set_app_version("0.41.5".into());
     app.set_page(Page::Home);
     app.set_queue_open(false);
@@ -102,7 +102,7 @@ fn reset(window: &MainWindow, mini: &MiniPlayer) {
     linked.set_note("".into());
     let settings = window.global::<Settings>();
     settings.set_tab(4);
-    settings.set_device_name("JEREMY-DESKTOP".into());
+    settings.set_device_name("STUDY-DESKTOP".into());
     settings.set_nexus_live("".into());
     settings.set_sync_note("".into());
     mini.set_has_track(true);
@@ -173,8 +173,8 @@ fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> boo
         "off-settings" => window.global::<App>().set_page(Page::Settings),
         "off-about" => about(window),
         "off-steering" => {
-            linked.set_steering("JEREMY-LAPTOP".into());
-            linked.set_chosen_device("JEREMY-LAPTOP".into());
+            linked.set_steering("STUDY-LAPTOP".into());
+            linked.set_chosen_device("STUDY-LAPTOP".into());
         }
         "off-mini" => mini.show().map(|_| ()).unwrap_or(()),
         #[cfg(not(w21_base))]
@@ -193,11 +193,11 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
     linked.set_one_host(true);
     // "@long": a 40-character name; "@wide": 38 wide characters.
     let (state, phone) = match state.split_once('@') {
-        Some((state, "long")) => (state, "Jeremy's Samsung Galaxy S26 Ultra (Work)"),
+        Some((state, "long")) => (state, "Alex's Pixel 9 Pro (Work)"),
         Some((state, "wide")) => (state, "ジェレミーのギャラクシーＳ２６ウルトラ・仕事用の電話・リビングルームの棚の上"),
-        Some((state, "huge")) => (state, "Jeremy's Samsung Galaxy S26 Ultra (Work) in the living room on the shelf by the TV"),
+        Some((state, "huge")) => (state, "Alex's Pixel 9 Pro (Work) in the living room on the shelf by the TV"),
         Some(_) => return false,
-        None => (state, "Jeremy's S26 Ultra"),
+        None => (state, "Alex's Pixel 9"),
     };
     let (state, fallback) = match state.strip_suffix("+fallback") {
         Some(state) => (state, true),
@@ -308,7 +308,7 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
             nobody();
             player.set_playing(false);
             player.set_elsewhere("Let You Down — NF".into());
-            player.set_elsewhere_device("JEREMY-LAPTOP".into());
+            player.set_elsewhere_device("STUDY-LAPTOP".into());
             open_queue(window, wide);
         }
         "on-settings" => {
