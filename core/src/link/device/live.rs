@@ -152,6 +152,8 @@ struct Peer {
     // A brief acknowledgement can confirm delivery but doesn't report
     // volume or position. Keep those projections until the next Full.
     confirming: Option<Against>,
+    /// One-host mode: starts dropped unsent, to be resolved under their own press (4.6).
+    unresolved: Vec<(Nonce, Reply, Option<Adopt>)>,
 }
 
 #[derive(Debug)]
@@ -169,9 +171,13 @@ struct Sent {
     until_ms: u64,
     purpose: Purpose,
     projection: Option<(Command, Against)>,
-    /// One-host mode: a press that starts music (Play, a tapped song or list, `start`), which
-    /// is resolved once with words and the offer when it does not get through (4.6).
+    /// One-host mode: a press that starts music (Play, a tapped song or list, `start`, a
+    /// Jump), which is resolved once with words and the offer when it does not get through
+    /// (4.6), and what was tapped.
     starts: bool,
+    tapped: Option<Adopt>,
+    /// The state a command was made against (one-host mode moves waiting presses on with it).
+    against: Option<Against>,
 }
 
 #[derive(Debug)]
@@ -182,7 +188,8 @@ enum Purpose {
     PlayThere { name: String, sent: usize, left: usize },
     Pause(String),
     Give { giving: Giving, player: PlayerVersion, sent: usize, left: usize, name: String },
-    Pull { player: PlayerVersion, name: String, continuing: bool },
+    /// `took_ms`: the press of "This phone", carried through the wait for a Full.
+    Pull { player: PlayerVersion, name: String, continuing: bool, took_ms: u64 },
     StopGiver { name: String, continuing: Option<AskId> },
 }
 
@@ -218,6 +225,23 @@ impl PressAction {
 
     fn needs_full(&self) -> bool {
         self.command().is_none()
+    }
+
+    /// A press that starts music: Play, a tapped song or list, `start`, a Jump to a song.
+    fn starts(&self) -> bool {
+        match self {
+            Self::Command(command, _) => starts(command),
+            Self::AfterFull(press) => matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_)),
+            Self::PlayHere(_) => false,
+        }
+    }
+
+    /// What was tapped, for the offer to play it here.
+    fn tapped(&self) -> Option<Adopt> {
+        match self {
+            Self::Command(Command::PlayThis(adopt), _) => Some(adopt.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -381,13 +405,19 @@ impl LiveDevice {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let mut retired = None;
         if let Some(session) = self.session.take() {
+            retired = Some(session.line);
             for peer in session.peers.into_values() {
                 self.retire_peer(peer, &mut out);
             }
         }
         self.discard_unreachable(now_ms, &mut out);
-        self.host_closed(line, now_ms);
+        // A close can overtake its replacement's Ready: the line retired is the session's,
+        // which is the one the host rule holds (review MUST 2).
+        for closed in retired.into_iter().chain(std::iter::once(line)) {
+            self.host_closed(closed, now_ms);
+        }
         out
     }
 
@@ -422,15 +452,28 @@ impl LiveDevice {
 
     fn retire_peer(&self, mut peer: Peer, out: &mut Vec<LiveEffect>) {
         Self::drop_waiting(&mut peer, out);
+        for (nonce, reply, tapped) in peer.unresolved.drain(..) {
+            self.resolved_press(nonce, peer.device, reply, true, tapped);
+        }
         for sent in [peer.outgoing, peer.look].into_iter().flatten() {
             self.unsent(sent, false, out);
         }
     }
 
     fn drop_waiting(peer: &mut Peer, out: &mut Vec<LiveEffect>) {
+        Self::drop_waiting_for(peer, out, Reply::NotDelivered);
+    }
+
+    /// Drop the presses waiting for this device; a start among them is kept aside to be
+    /// resolved under its own press, with `reply` (one-host mode; steer mode forgets it).
+    fn drop_waiting_for(peer: &mut Peer, out: &mut Vec<LiveEffect>, reply: Reply) {
         if !peer.pressed.is_empty() {
             out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, peer.pressed.len())));
-            peer.pressed.clear();
+            for press in peer.pressed.drain(..) {
+                if press.action.starts() {
+                    peer.unresolved.push((press.nonce, reply, press.action.tapped()));
+                }
+            }
         }
     }
 
@@ -682,6 +725,7 @@ impl LiveDevice {
             full: (want == Want::Full).then(|| turn.player.full()),
             queue: (want == Want::Queue).then(|| turn.player.handed()),
             can_start: self.one_host_mode().then_some(facts.accepts_control),
+            intends: self.one_host_mode().then_some(facts.playing),
         }
     }
 
@@ -700,12 +744,20 @@ impl LiveDevice {
             return Vec::new();
         }
         let id = |number| AskId { peer, number, nonce: frame.nonce };
-        match (decoded, frame.number) {
+        // Steer mode reads a state exactly as it always has: one-host mode's members are not its.
+        let steer = !self.one_host_mode();
+        let plain = |state: Option<LiveState>| state.map(|state| if steer { LiveState { can_start: None, intends: None, ..state } } else { state });
+        let decoded = match decoded {
+            PeerPayload::Answer(answer, state) => PeerPayload::Answer(answer, plain(state)),
+            PeerPayload::State(state) => PeerPayload::State(plain(state)),
+            other => other,
+        };
+        let out = match (decoded, frame.number) {
             (PeerPayload::Ask(ask), Some(number)) => self.receive_ask(id(number), frame, ask, turn),
             (PeerPayload::Answer(answer, state), Some(number)) => {
                 // `done` and `not_host` are one-host words: steer mode reads them as it always
                 // has, as an answer it cannot read.
-                let (answer, state) = if !self.one_host_mode() && matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Refused(Why::NotHost))) {
+                let (answer, state) = if !self.one_host_mode() && matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Refused(Why::NotHost | Why::Empty))) {
                     (None, None)
                 } else {
                     (answer, state)
@@ -719,7 +771,9 @@ impl LiveDevice {
                 Vec::new()
             }
             _ => Vec::new(),
-        }
+        };
+        self.resolve_dropped();
+        out
     }
 
     fn receive_ask(&mut self, id: AskId, frame: FromPeer, ask: Option<(LiveAsk, u64)>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -959,11 +1013,18 @@ impl LiveDevice {
             // A held view: the transport is not pressable, so nothing is swallowed (3.1).
             return Vec::new();
         }
+        let starting = matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_));
         let Some(target) = self.selected_peer().filter(|peer| self.authorized(*peer, turn)) else {
+            // One-host mode: a start with no host to send it to is resolved under its own press.
+            self.unsendable(nonce, Reply::NotDelivered, starting);
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         if view.is_some_and(|view| view.peer != target) {
+            self.unsendable(nonce, Reply::Refused, starting);
             return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+        }
+        if starting && self.host_cannot_start(target, nonce, turn.now_ms) {
+            return Vec::new();
         }
         if wait_for_full && self.selection.as_ref().is_some_and(|selection| selection.last_view.is_none())
             && matches!(press, Press::Toggle | Press::Next | Press::Previous | Press::Shuffle | Press::Repeat)
@@ -984,6 +1045,8 @@ impl LiveDevice {
             _ => view.filter(|view| !view.stale).and_then(|view| press.command(&view.player)),
         };
         let Some(command) = command else {
+            // (A Play to a player already playing has nothing to resolve.)
+            self.unsendable(nonce, Reply::Refused, starting && !matches!(press, Press::Play(true)));
             return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
         };
         // Row indices and track-relative positions belong to the version the
@@ -991,13 +1054,19 @@ impl LiveDevice {
         let original = match command {
             Command::Jump { .. } | Command::Remove { .. } | Command::Move { .. }
             | Command::Seek { .. } | Command::Clear { .. } => view.map(|view| view.against),
+            // One-host mode: every press is made against the host's state as the person saw
+            // it, so an older Pause delayed behind a newer start there is refused, not re-based
+            // onto it (a39).
+            _ if self.one_host_mode() => self.fresh_selected(turn.now_ms, turn.authorized).map(|heard| heard.state.against),
             _ => None,
         };
         self.enqueue(target, PressAction::Command(command, Purpose::Command(name)), original, nonce, turn)
     }
 
     fn enqueue(&mut self, target: LivePeer, action: PressAction, original: Option<Against>, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        let starting = action.starts();
         if !self.authorized(target, turn) {
+            self.unsendable(nonce, Reply::NotDelivered, starting);
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         }
         let Some(peer) = self.peer_mut(target) else { return Vec::new() };
@@ -1005,13 +1074,17 @@ impl LiveDevice {
             peer.pressed.retain(|earlier| earlier.action.command().is_none_or(|earlier| earlier.name() != command.name()));
         }
         if peer.pressed.len() >= MOST_PRESSED {
-            return vec![LiveEffect::Say(words::steering_presses_full(&peer.name))];
+            let full = words::steering_presses_full(&peer.name);
+            self.unsendable(nonce, Reply::Refused, starting);
+            return vec![LiveEffect::Say(full)];
         }
         peer.pressed.push_back(Pressed {
             action, original, pressed_ms: turn.now_ms, nonce, until_ms: turn.now_ms.saturating_add(MOVE_MS),
         });
+        self.note_press(nonce, starting);
         let mut out = Vec::new();
         self.send_waiting(target, turn, &mut out);
+        self.resolve_dropped();
         out
     }
 
@@ -1023,7 +1096,7 @@ impl LiveDevice {
             return;
         }
         if !live || peer.pressed.front().is_some_and(|press| turn.now_ms >= press.until_ms) {
-            Self::drop_waiting(peer, out);
+            Self::drop_waiting_for(peer, out, if live { Reply::NoAnswer } else { Reply::NotDelivered });
             return;
         }
         if peer.outgoing.is_some() {
@@ -1031,7 +1104,7 @@ impl LiveDevice {
         }
         let Some(heard) = peer.state.as_ref().filter(|heard| heard.fresh(turn.now_ms)) else { return };
         if heard.state.speaks != speaks {
-            Self::drop_waiting(peer, out);
+            Self::drop_waiting_for(peer, out, Reply::Refused);
             return;
         }
         if heard.state.busy {
@@ -1046,19 +1119,26 @@ impl LiveDevice {
             let press = peer.pressed.pop_front().unwrap();
             if press.original.is_some_and(|old| old.queue_number != against.queue_number || old.at.generation != against.at.generation) {
                 out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
+                if press.action.starts() {
+                    peer.unresolved.push((press.nonce, Reply::Refused, press.action.tapped()));
+                }
                 continue;
             }
+            let (starting, tapped) = (press.action.starts(), press.action.tapped());
             let (command, purpose) = match press.action {
                 PressAction::Command(command, purpose) => (command, purpose),
                 PressAction::AfterFull(input) => {
                     let Some(command) = heard.view.as_ref().and_then(|view| input.command(&view.player)) else {
                         out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
+                        if starting {
+                            peer.unresolved.push((press.nonce, Reply::Refused, tapped));
+                        }
                         continue;
                     };
                     (command, Purpose::Command(name.clone()))
                 }
                 PressAction::PlayHere(player) => {
-                    self.ask_pull(target, player, press.nonce, false, turn, out);
+                    self.ask_pull(target, player, press.nonce, false, press.pressed_ms, turn, out);
                     return;
                 }
             };
@@ -1178,6 +1258,7 @@ impl LiveDevice {
 
     fn ask_selection(&mut self, command: Command, purpose: Purpose, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(target) = self.selected_peer() else {
+            self.unsendable(nonce, Reply::NotDelivered, starts(&command));
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         self.enqueue(target, PressAction::Command(command, purpose), None, nonce, turn)
@@ -1241,17 +1322,32 @@ impl LiveDevice {
             peer.last_look = Some((turn.now_ms, want));
         }
         let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_), .. }) { MOVE_MS } else { WAIT_MS };
-        let starts = matches!(ask, LiveAsk::Do { command: Command::Play | Command::PlayThis(_) | Command::Start, .. });
+        let asked_against = match &ask {
+            LiveAsk::Do { against, .. } => Some(*against),
+            LiveAsk::Look(_) => None,
+        };
+        let (starts, tapped) = match &ask {
+            LiveAsk::Do { command, .. } => (starts(command), match command {
+                Command::PlayThis(adopt) => Some(adopt.clone()),
+                _ => None,
+            }),
+            LiveAsk::Look(_) => (false, None),
+        };
         let projection = match ask {
             LiveAsk::Do { command, against } if RemoteView::projects(&command) => Some((command, against)),
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped, against: asked_against });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
     pub fn give(&mut self, target: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Option<LiveEffect> {
+        if self.one_host_mode() {
+            // One-host mode gives by the one-host path: an `adopt`, and only the judge's word
+            // ends this device's sound (review MUST 7).
+            return self.one_host_give(target, nonce, turn).into_iter().find(|effect| matches!(effect, LiveEffect::Send { .. }));
+        }
         self.catch_up(turn);
         let facts = turn.player.facts();
         if facts.sounding_queue != Some(facts.queue_number) || !facts.playing || self.selection.is_some() {
@@ -1262,7 +1358,8 @@ impl LiveDevice {
     }
 
     fn give_queue(&mut self, target: LivePeer, nonce: Nonce, handed: Handed, turn: &LiveTurn<'_>) -> Option<LiveEffect> {
-        if self.rule.busy(turn.now_ms) || self.mark.is_some() {
+        // The steering give marks and then pauses this device; never in one-host mode.
+        if self.one_host_mode() || self.rule.busy(turn.now_ms) || self.mark.is_some() {
             return None;
         }
         let (adopt, left) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context)?;
@@ -1279,17 +1376,20 @@ impl LiveDevice {
             .map(|(_, effect)| effect)
     }
 
-    fn ask_pull(&mut self, target: LivePeer, player: PlayerVersion, nonce: Nonce, continuing: bool,
+    #[allow(clippy::too_many_arguments)]
+    fn ask_pull(&mut self, target: LivePeer, player: PlayerVersion, nonce: Nonce, continuing: bool, took_ms: u64,
         turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         let Some(peer) = self.peer_mut(target) else { return };
         peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
         let name = peer.name.clone();
-        let pull = Purpose::Pull { player, name: name.clone(), continuing };
+        let pull = Purpose::Pull { player, name: name.clone(), continuing, took_ms };
         if let Some((_, send)) = self.stage(target, LiveAsk::Look(Want::Queue), nonce, pull, turn) {
             out.push(send);
             out.push(LiveEffect::Say(words::moving(self.here.this_lower())));
             if let Some(peer) = self.peer_mut(target) {
-                Self::drop_waiting(peer, out);
+                // What waited behind the take was not sent: a start among it is resolved under
+                // its own press, with the offer of what was tapped.
+                Self::drop_waiting_for(peer, out, Reply::Refused);
             }
             self.let_go();
         } else {
@@ -1321,7 +1421,8 @@ impl LiveDevice {
         self.catch_up(turn);
         let player = self.player_version(turn.player.facts().queue_number);
         let mut out = Vec::new();
-        self.ask_pull(target, player, nonce, true, turn, &mut out);
+        let now_ms = turn.now_ms;
+        self.ask_pull(target, player, nonce, true, now_ms, turn, &mut out);
         Some(out)
     }
 
@@ -1364,12 +1465,14 @@ impl LiveDevice {
             }
             self.unsent(sent, true, &mut out);
         }
+        self.resolve_dropped();
         out
     }
 
     fn unsent(&self, sent: Sent, not_delivered: bool, out: &mut Vec<LiveEffect>) {
         if !sent.purpose.reads() {
-            self.resolved(sent.id.peer.device, if not_delivered { Reply::NotDelivered } else { Reply::NoAnswer }, true);
+            self.resolved_press(sent.id.nonce, sent.id.peer.device, if not_delivered { Reply::NotDelivered } else { Reply::NoAnswer },
+                sent.starts, sent.tapped.clone());
         }
         let outcome = if not_delivered {
             out.push(LiveEffect::NotDelivered(sent.id));
@@ -1426,7 +1529,7 @@ impl LiveDevice {
                 out.push(LiveEffect::Say(words::gave(gave, name, *left, *songs, self.here)));
             } else {
                 if let Some(peer) = self.peer_mut(id.peer) && (!look || peer.outgoing.is_none()) {
-                    Self::drop_waiting(peer, &mut out);
+                    Self::drop_waiting_for(peer, &mut out, Reply::NoAnswer);
                 }
                 self.unsent(sent, false, &mut out);
             }
@@ -1440,12 +1543,12 @@ impl LiveDevice {
                 self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, None);
                 self.send_waiting(id.peer, turn, &mut out);
             } else if let Some(peer) = self.peer_mut(id.peer) && peer.outgoing.is_none() {
-                Self::drop_waiting(peer, &mut out);
+                Self::drop_waiting_for(peer, &mut out, Reply::Refused);
             }
             return out;
         }
-        if let Purpose::Pull { player, name, continuing } = sent.purpose {
-            self.pull_reply(sent.id, sent.sent_ms, player, name, continuing, state, turn, &mut out);
+        if let Purpose::Pull { player, name, continuing, took_ms } = sent.purpose {
+            self.pull_reply(sent.id, sent.sent_ms, took_ms, player, name, continuing, state, turn, &mut out);
             return out;
         }
         let outcome = match answer {
@@ -1453,7 +1556,20 @@ impl LiveDevice {
             Some(LiveAnswer::Refused(why)) => Outcome::Refused(why),
             None => return out,
         };
-        self.resolved(id.peer.device, if outcome == Outcome::Done { Reply::Done } else { Reply::Refused }, sent.starts);
+        self.resolved_press(id.nonce, id.peer.device, if outcome == Outcome::Done { Reply::Done } else { Reply::Refused }, sent.starts, sent.tapped.clone());
+        // One-host mode: a change this device's own command made is no reason to refuse the
+        // presses that waited behind it; they move on to the state it left.
+        if self.one_host_mode()
+            && outcome == Outcome::Done
+            && let (Some(before), Some(after)) = (sent.against, state.as_ref().map(|state| state.against))
+            && let Some(peer) = self.peer_mut(id.peer)
+        {
+            for press in &mut peer.pressed {
+                if press.original.is_some_and(|old| old.queue_number == before.queue_number && old.at.generation == before.at.generation) {
+                    press.original = Some(after);
+                }
+            }
+        }
         if let Some(state) = state {
             let confirmed = sent.projection.filter(|(command, before)| {
                 // Rebase a following seek only over a specific acknowledged
@@ -1473,8 +1589,17 @@ impl LiveDevice {
             peer.confirming = None;
             peer.last_look = None;
         }
+        let one_host = self.one_host_mode();
         if let Some(peer) = self.peer_mut(id.peer) {
-            if outcome != Outcome::Done {
+            if outcome != Outcome::Done && one_host {
+                // One-host mode: a start waiting behind this refused command is its own press,
+                // not part of the refusal; it is kept, and sent on fresh state (review MUST 5).
+                let waiting = peer.pressed.len();
+                peer.pressed.retain(|press| press.action.starts());
+                if peer.pressed.len() < waiting {
+                    out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, waiting - peer.pressed.len())));
+                }
+            } else if outcome != Outcome::Done {
                 Self::drop_waiting(peer, &mut out);
             } else if !peer.pressed.is_empty() && peer.state.as_ref().is_none_or(|heard| !heard.fresh(turn.now_ms)) {
                 // An ambient look may have been sampled before this command.
@@ -1611,7 +1736,7 @@ impl LiveDevice {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn pull_reply(&mut self, id: AskId, pressed_ms: u64, player: PlayerVersion, name: String, continuing: bool,
+    fn pull_reply(&mut self, id: AskId, pressed_ms: u64, took_ms: u64, player: PlayerVersion, name: String, continuing: bool,
         state: Option<LiveState>, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         self.catch_up(turn);
         // (In one-host mode the selection is the host being followed, not a choice here.)
@@ -1641,9 +1766,13 @@ impl LiveDevice {
             return;
         };
         let source = state.against;
-        let paused = !state.playing;
+        // One-host mode: a host that means to play (buffering, or a stall) is given as playing.
+        let paused = !state.intends.filter(|_| self.one_host_mode()).unwrap_or(state.playing);
         self.hear_state(id.peer, state, pressed_ms, turn.now_ms, None);
         out.push(LiveEffect::LoadPull { id, queue: handed.clone() });
+        // One-host mode times the take, and its deadline, from the press (review MUST 6); the
+        // send time stays the evidence's age. Steer mode is as it was.
+        let pressed_ms = if self.one_host_mode() { took_ms } else { pressed_ms };
         self.pull = Some(Pull { id, name, source, handed, player, pressed_ms, continuing, paused });
     }
 
@@ -1684,7 +1813,7 @@ impl LiveDevice {
             // A take is an ordinary start here, deliberate, its age from the press. The giver
             // stops by the word, and nothing is sent to stop it (4.7).
             self.rule.moved();
-            self.took(pull.paused, pull.pressed_ms);
+            self.took(pull.paused, pull.pressed_ms, pull.id.peer.device);
             return out;
         }
         self.rule.moved();
@@ -1697,6 +1826,13 @@ impl LiveDevice {
     }
 
     fn begin_mark(&mut self, handoff: Handoff, player: PlayerVersion, until_ms: u64, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+        if self.one_host_mode() {
+            // No durable mark and no pause in one-host mode: only the word ends a sound.
+            if let Handoff::Pull(work) = handoff {
+                self.rule.refuse(work.reservation);
+            }
+            return;
+        }
         let serial = self.last_mark.checked_add(1);
         let id = handoff.id();
         let key = MarkKey { serial: serial.unwrap_or_default(), line: id.peer.line, player };
@@ -1841,7 +1977,7 @@ impl LiveDevice {
                 if !live || sent.is_some() || (look.is_some() && peer.outgoing.is_none())
                     || peer.pressed.front().is_some_and(|press| now >= press.until_ms)
                 {
-                    Self::drop_waiting(peer, &mut out);
+                    Self::drop_waiting_for(peer, &mut out, if live { Reply::NoAnswer } else { Reply::NotDelivered });
                 }
                 expired.extend([sent, look].into_iter().flatten());
             }
@@ -1851,6 +1987,7 @@ impl LiveDevice {
         }
 
         self.host_poll(now);
+        self.host_move_deadline(turn, &mut out);
         self.expire_work(turn, &mut out);
         let mark_ended = self.mark.as_ref().and_then(|mark| self.check_mark(mark, turn).err());
         if let Some(why) = mark_ended && let Some(mark) = self.mark.take() {
@@ -1866,6 +2003,7 @@ impl LiveDevice {
         self.poll_adopt(turn, &mut out);
         self.poll_pull(stop_nonce, turn, &mut out);
         self.expire_selection(now, &mut out);
+        self.resolve_dropped();
         out
     }
 
@@ -1982,6 +2120,9 @@ impl LiveDevice {
             .chain(self.pull.as_ref().map(|pull| pull.pressed_ms.saturating_add(MOVE_MS)))
             .chain(self.loaded_pull.as_ref().map(|loaded| loaded.pull.pressed_ms.saturating_add(MOVE_MS).saturating_add(1)))
             .chain(self.selection.as_ref().and_then(|selection| selection.lost_ms).map(|lost| lost.saturating_add(LOST_MS)))
+            .chain(self.host_answer_deadline())
+            .chain(self.host_arriving_deadline())
+            .chain(self.host_deadline())
             .min()
     }
 }
@@ -1998,8 +2139,14 @@ impl Peer {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
+            unresolved: Vec::new(),
         }
     }
+}
+
+/// A command that starts music, for the resolution of a follower's press (4.6).
+fn starts(command: &Command) -> bool {
+    matches!(command, Command::Play | Command::PlayThis(_) | Command::Start | Command::Jump { .. })
 }
 
 fn state_order(against: Against) -> (u64, u64, u64) {
@@ -2062,7 +2209,7 @@ fn send(target: LivePeer, nonce: Nonce, kind: PeerKind, number: Option<RequestId
 }
 
 mod one_host;
-pub use one_host::{HostRow, HostView, nexus_latest_claim};
+pub use one_host::{HostRow, HostView, OfferPlay, OfferTaken, nexus_latest_claim};
 
 #[cfg(test)]
 mod tests;

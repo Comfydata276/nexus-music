@@ -321,10 +321,15 @@ impl Command {
         }
     }
 
-    /// Reads [`Command::value`] back, with the same checks as [`Command::read`] (and, for the
-    /// one-host commands an app is handed in that mode, [`Command::read_speaking`]).
+    /// Reads [`Command::value`] back, with the same checks as [`Command::read`]: the steering
+    /// set, as before.
     pub fn from_value(value: &Value) -> Option<Command> {
-        // (The one-host set includes every steering command, read the same way.)
+        Command::read(value.get("do")?.as_str()?, value.get("with"))
+    }
+
+    /// Reads [`Command::value`] back as one-host mode's app reads what it is handed: the
+    /// steering set and `play_this`, `start` and a paused `adopt`.
+    pub fn from_value_one_host(value: &Value) -> Option<Command> {
         Command::read_speaking(value.get("do")?.as_str()?, value.get("with"), SPEAKS_ONE_HOST)
     }
 

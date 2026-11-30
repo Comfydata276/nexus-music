@@ -249,7 +249,7 @@ fn start_only_when_the_word_says_nobody() {
     hear(&mut rule, line(1), word(2, Some((PC, 6)), 0), 0);
     assert_eq!(rule.admits(Asked::Start), Err(NotHost));
     hear(&mut rule, line(1), word(3, Some((ME, 6)), 0), 0);
-    assert_eq!(rule.admits(Asked::Start), Ok(()), "the host plays what its player holds");
+    assert_eq!(rule.admits(Asked::Start), Err(NotHost), "only with nobody the host, even when it is this device");
 }
 
 #[test]
@@ -262,6 +262,10 @@ fn adopt_only_from_the_host() {
     // Away, the host is still the host named.
     hear(&mut rule, line(1), Word { away: true, ..word(3, Some((PC, 6)), 0) }, 0);
     assert_eq!(rule.admits(Asked::Adopt { from: dev(PC) }), Ok(()));
+    // This device the host: an adopt from a device that has lost the seat is refused.
+    hear(&mut rule, line(1), word(4, Some((ME, 6)), 0), 0);
+    assert_eq!(rule.admits(Asked::Adopt { from: dev(PC) }), Err(NotHost));
+    assert_eq!(rule.admits(Asked::Other), Ok(()));
 }
 
 /// Section 6: `play_this` delivered to a device that has stopped being host.

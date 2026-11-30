@@ -275,7 +275,8 @@ struct Car {
 /// One device's side of the one-host rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
-    me: DeviceId,
+    /// This device, once a Ready has said who it is. Before that the player's facts are kept.
+    me: Option<DeviceId>,
     line: Option<Current>,
     dropped: Option<Dropped>,
     play: Option<Playing>,
@@ -284,6 +285,9 @@ pub struct Rule {
     owed: bool,
     /// The last state handed to the line named an activation.
     reported: bool,
+    /// The app is closing the line on purpose (quit, sign-out): every state handed over says
+    /// `leaving` until the next socket's Ready.
+    leave: bool,
     renew_at: Option<u64>,
 }
 
@@ -293,11 +297,27 @@ fn newer(line: LineId, than: LineId) -> bool {
 
 impl Rule {
     pub fn new(me: DeviceId) -> Self {
-        Self { me, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, renew_at: None }
+        Self { me: Some(me), ..Self::unnamed() }
     }
 
-    pub fn me(&self) -> DeviceId {
+    /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
+    /// handed over, until the line says who this device is.
+    pub fn unnamed() -> Self {
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, leave: false, renew_at: None }
+    }
+
+    pub fn me(&self) -> Option<DeviceId> {
         self.me
+    }
+
+    /// The line says who this device is. Another device (a new sign-in) forgets the lines and
+    /// words of the old one; the player's facts are this device's and stay.
+    pub fn named(&mut self, me: DeviceId) {
+        if self.me.is_some_and(|known| known != me) {
+            self.line = None;
+            self.dropped = None;
+        }
+        self.me = Some(me);
     }
 
     fn current(&self, line: LineId) -> Option<&Current> {
@@ -313,6 +333,7 @@ impl Rule {
                         self.drop_line(old, now_ms);
                     }
                     self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None });
+                    self.leave = false;
                 }
             }
             Heard::NotJudging(line) => {
@@ -342,7 +363,7 @@ impl Rule {
     }
 
     fn drop_line(&mut self, old: Current, now_ms: u64) {
-        let host = old.newest.and_then(|word| word.device).filter(|host| *host != self.me);
+        let host = old.newest.and_then(|word| word.device).filter(|host| Some(*host) != self.me);
         self.dropped = host.map(|host| Dropped { at_ms: now_ms, host });
     }
 
@@ -451,10 +472,10 @@ impl Rule {
                 holding: play.holding && !play.sounding,
                 car: self.car.in_car,
                 deliberate: play.deliberate,
-                leaving: false,
+                leaving: self.leave,
                 started_at_ms: Some(play.started_ms),
             },
-            None => State { act: None, sounding: false, holding: false, car: self.car.in_car, deliberate: false, leaving: false, started_at_ms: None },
+            None => State { act: None, sounding: false, holding: false, car: self.car.in_car, deliberate: false, leaving: self.leave, started_at_ms: None },
         }
     }
 
@@ -489,6 +510,15 @@ impl Rule {
         State { leaving: true, ..self.state() }
     }
 
+    /// The app closes its line on purpose (quit, sign-out; the lead's ruling of 1 Dec): from
+    /// now until the next socket's Ready, the state handed over says `leaving`. Safe to call
+    /// twice: the same state again.
+    pub fn leave(&mut self) -> State {
+        self.leave = true;
+        self.owed = true;
+        self.leaving()
+    }
+
     /// The current line, if any.
     pub fn line(&self) -> Option<LineId> {
         self.line.as_ref().map(|current| current.id)
@@ -516,7 +546,7 @@ impl Rule {
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
         let claim = latest_claim(current.id, play.act)?;
-        let named = word.device == Some(self.me) && word.act == Some(play.act);
+        let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
         (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
     }
 
@@ -560,7 +590,7 @@ impl Rule {
             return Shown::Nobody;
         }
         match self.authority() {
-            Authority::Host { device, .. } if device == self.me => Shown::Here,
+            Authority::Host { device, .. } if Some(device) == self.me => Shown::Here,
             Authority::Host { device, away: true, .. } => Shown::Held { device },
             Authority::Host { device, car, .. } => Shown::There { device, car },
             Authority::Nobody => Shown::Nobody,
@@ -577,11 +607,13 @@ impl Rule {
     /// The command fence (4.5), checked at admission and again at the final apply.
     pub fn admits(&self, asked: Asked) -> Result<(), NotHost> {
         let Some(word) = self.newest() else { return Err(NotHost) };
+        // `start` and `adopt` are their own cases, ahead of "this device is the host": a
+        // `start` only when the word names nobody, an `adopt` only from the host it names.
         let allowed = match (word.device, asked) {
-            (Some(host), _) if host == self.me => true,
-            (None, Asked::Start) => true,
-            (Some(host), Asked::Adopt { from }) => host == from,
-            _ => false,
+            (host, Asked::Start) => host.is_none(),
+            (host, Asked::Adopt { from }) => host == Some(from) && Some(from) != self.me,
+            (Some(host), Asked::Other) => Some(host) == self.me,
+            (None, Asked::Other) => false,
         };
         if allowed { Ok(()) } else { Err(NotHost) }
     }
@@ -616,8 +648,9 @@ impl Rule {
         Some(Notice { trouble, host, offer: self.offer() })
     }
 
-    /// The offer is not shown while the newest word says the host holds the car's lease.
-    fn offer(&self) -> bool {
+    /// The offer is not shown while the newest word says the host holds the car's lease; it is
+    /// asked again of every newest word, so it appears when a lease lapses.
+    pub fn offer(&self) -> bool {
         !matches!(self.authority(), Authority::Host { car: true, .. })
     }
 
@@ -625,14 +658,14 @@ impl Rule {
     /// named by the authority.
     pub fn may_take_from(&self) -> Option<DeviceId> {
         match self.authority() {
-            Authority::Host { device, .. } if device != self.me => Some(device),
+            Authority::Host { device, .. } if Some(device) != self.me => Some(device),
             _ => None,
         }
     }
 
     /// Whether this device may give its music to another (4.7): it is the host.
     pub fn may_give(&self) -> bool {
-        matches!(self.authority(), Authority::Host { device, .. } if device == self.me)
+        matches!(self.authority(), Authority::Host { device, .. } if Some(device) == self.me)
     }
 
     /// Stage A's list of devices (3.1): rows other than this device are tappable only when
