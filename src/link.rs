@@ -654,7 +654,9 @@ impl Controller {
         };
         // The core retains the last view through its grace period.
         // On the PC the player and queue immediately show the local controls.
-        let steering = selected.is_some_and(|peer| authorized(peer, now_ms));
+        // One-host mode: the host core shows, there or held (its last view, dimmed), is what
+        // the player shows; steer mode shows a chosen peer only while it is reachable.
+        let steering = if one_host() { selected.is_some() } else { selected.is_some_and(|peer| authorized(peer, now_ms)) };
         let device_name = selection.as_ref().map(|selection| {
             let device = selected.or_else(|| view.as_ref().map(|view| view.peer));
             let duplicate = device.map(|peer| detail(peer.device.get(), selection))
