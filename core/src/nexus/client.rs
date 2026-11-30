@@ -877,6 +877,9 @@ pub struct Shown {
     pub who: Option<String>,
     /// A sentence about the music login, when there is something to say (6.3, 9.4).
     pub music: Option<String>,
+    /// A music sign-in problem the person can act on now.
+    #[serde(skip)]
+    pub music_needs_attention: bool,
     /// The car's short line while a login is set aside (6.3): "Online music is unavailable
     /// until your sign-in is renewed".
     pub car: Option<String>,
@@ -1089,7 +1092,7 @@ struct Live {
     renewal: Renewal,
     devices: Devices,
     password: PasswordShown,
-    music_words: Option<String>,
+    music_state: Option<words::Music>,
     /// The handed music server's address leads inside and the permission is not held.
     music_blocked: bool,
     /// The music login's number this device knows of: the one held, or the one an answer
@@ -1529,7 +1532,7 @@ impl Client {
             renewal: Renewal::default(),
             devices: Devices::not_asked(),
             password: PasswordShown::idle(),
-            music_words: None,
+            music_state: None,
             music_blocked: false,
             music_seen,
             too_old: None,

@@ -733,7 +733,7 @@ impl Controller {
         self.show_toast(text.into(), "", Duration::from_millis(3200), false);
     }
 
-    pub(crate) fn toast_link(&self, text: impl Into<SharedString>) {
+    pub(crate) fn toast_note(&self, text: impl Into<SharedString>) {
         self.show_toast(text.into(), "", Duration::from_millis(5200), true);
     }
 

@@ -1658,7 +1658,11 @@ fn show(shown: Shown) {
     }
     settings.set_nexus_row(shown.row.as_str().into());
     settings.set_nexus_who(shown.who.clone().unwrap_or_default().into());
-    settings.set_nexus_music(shown.music.clone().unwrap_or_default().into());
+    let music_message = shown.music.as_deref().unwrap_or_default();
+    if shown.music_needs_attention && app.get_signed_in() && settings.get_nexus_music() != music_message {
+        crate::controller::with(|ctl| ctl.toast_note(music_message));
+    }
+    settings.set_nexus_music(music_message.into());
     let rows: Vec<ui::DeviceRow> = shown
         .devices
         .rows
@@ -1890,7 +1894,7 @@ mod tests {
         let found = literals(no_music);
         let (heading, body) = ("You're signed in", "Your admin hasn't set your music sign-in yet. Ask them to set it on the Nexus server's admin page.");
         assert_eq!(format!("{heading}. {body}"), "You're signed in. Your admin hasn't set your music sign-in yet. Ask them to set it on the Nexus server's admin page.");
-        let allowed = [heading, body, "Checking…", "Check now", "Offline mode is on.", "Turn off Offline mode"];
+        let allowed = [heading, body, "", "Checking…", "Check now", "Offline mode is on.", "Turn off Offline mode"];
         for literal in &found {
             assert!(allowed.contains(&literal.as_str()), "not one of the words: {literal:?}");
         }

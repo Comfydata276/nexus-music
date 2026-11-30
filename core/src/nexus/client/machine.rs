@@ -525,7 +525,7 @@ impl Client {
             live.renewal = Renewal::default();
             live.devices = Devices::not_asked();
             live.password = PasswordShown::idle();
-            live.music_words = None;
+            live.music_state = None;
             live.reach = Reach::Unknown;
             live.check_due = false;
             live.stranger = false;
@@ -802,7 +802,7 @@ impl Client {
             && refused.is_some()
         {
             live.renewal.refused = refused;
-            live.music_words = Some(words::music(words::Music::SignInToRenew));
+            live.music_state = Some(words::Music::SignInToRenew);
         }
     }
 
@@ -940,7 +940,7 @@ impl Client {
             live.sending.reset();
             live.diagnostics.drop_read();
             if live.renewal.refused.is_some() {
-                live.music_words = Some(words::music(words::Music::SignInToRenew));
+                live.music_state = Some(words::Music::SignInToRenew);
             }
         }
         self.set_form(SignInState::StartAgain, 0);
@@ -1035,7 +1035,7 @@ impl Client {
             MusicLoginResult::NoneSetYet => (None, Some(words::Music::NoneSet)),
             MusicLoginResult::UnusableNow => (None, Some(words::Music::UnusableNow)),
         };
-        live.music_words = none.map(words::music);
+        live.music_state = none;
         live.music_seen = music.as_ref().map_or(seen.music_count, |login| login.count);
         let prior_notice_version = highest_notice(&live.notice_seen, JournalAccount { backend_id, account: signed.person.id });
         let saved = Saved {
@@ -1147,7 +1147,7 @@ impl Client {
                     // Newer: put in place in one step, and handed over at once, so that the
                     // car goes back to the music server and what waited is tried once more.
                     live.renewal.refused = None;
-                    live.music_words = None;
+                    live.music_state = None;
                     live.music_seen = login.count;
                     if let Some(saved) = live.saved.as_mut() {
                         saved.music = Some(copy(&login));
@@ -1157,7 +1157,7 @@ impl Client {
                 } else if live.renewal.refused.is_some() {
                     // Nothing newer than the refused one: it stays set aside, and is renewed
                     // again only when the network comes back or the number moves.
-                    live.music_words = Some(words::music(words::Music::NoNewer));
+                    live.music_state = Some(words::Music::NoNewer);
                 }
             }
             Outcome::Done(none, seen) => {
@@ -1165,7 +1165,7 @@ impl Client {
                 // 9.4: none to hand: the person stays signed in, and is told which.
                 live.music_seen = live.music_seen.max(seen.music_count);
                 let which = if matches!(none, MusicLoginResult::UnusableNow) { words::Music::UnusableNow } else { words::Music::NoneSet };
-                live.music_words = Some(words::music(which));
+                live.music_state = Some(which);
             }
             Outcome::Refused(..) | Outcome::Nothing => {
                 // Unanswered, a stamped "busy" included: owed, and asked again only when the
@@ -1173,7 +1173,7 @@ impl Client {
                 live.renewal.owed = Some((count, refused));
                 live.renewal.owed_now = true;
                 if live.renewal.refused.is_some() {
-                    live.music_words = Some(words::music(words::Music::WhenReachable));
+                    live.music_state = Some(words::Music::WhenReachable);
                 }
             }
         }
@@ -1274,7 +1274,7 @@ impl Client {
                 if let Some(live) = self.live.as_mut() {
                     live.renewal.owed = Some((count, refused));
                     if live.renewal.refused.is_some() {
-                        live.music_words = Some(words::music(words::Music::WhenReachable));
+                        live.music_state = Some(words::Music::WhenReachable);
                     }
                 }
             }
@@ -1341,7 +1341,7 @@ impl Client {
         live.sending.reset();
         live.diagnostics.drop_read();
         if live.renewal.refused.is_some() && live.renewal.owed.is_some() {
-            live.music_words = Some(words::music(words::Music::WhenOnline));
+            live.music_state = Some(words::Music::WhenOnline);
         }
         if form {
             self.set_form(SignInState::Offline, 0);
@@ -1373,19 +1373,19 @@ impl Client {
         live.renewal.refused = Some(count);
         out.push(Do::Hand(Hand::Refused { count, generation }));
         if live.renewal.refreshed == Some(count) {
-            live.music_words = Some(words::music(words::Music::NoNewer));
+            live.music_state = Some(words::Music::NoNewer);
             return;
         }
         if !live.signed_in() || live.stranger {
-            live.music_words = Some(words::music(words::Music::SignInToRenew));
+            live.music_state = Some(words::Music::SignInToRenew);
             return;
         }
         if live.offline {
             live.renewal.owed = Some((count, true));
-            live.music_words = Some(words::music(words::Music::WhenOnline));
+            live.music_state = Some(words::Music::WhenOnline);
             return;
         }
-        live.music_words = Some(words::music(words::Music::Renewing));
+        live.music_state = Some(words::Music::Renewing);
         if live.waiting(|what| matches!(what, Purpose::Music { .. })) {
             // A renewal is under way already (the number moved): its answer serves.
             return;
@@ -1395,7 +1395,7 @@ impl Client {
             && live.renewal.owed.is_some()
             && !live.waiting(|what| matches!(what, Purpose::Verify { .. }))
         {
-            live.music_words = Some(words::music(words::Music::WhenReachable));
+            live.music_state = Some(words::Music::WhenReachable);
         }
     }
 
@@ -1430,7 +1430,8 @@ impl Client {
             },
             row,
             who: signed.map(|saved| format!("{} ({})", saved.name, saved.email)),
-            music: if live.music_blocked && live.music_words.is_none() { Some(words::music(words::Music::NeedsPermission)) } else { live.music_words.clone() },
+            music: live.music_state.or(live.music_blocked.then_some(words::Music::NeedsPermission)).map(words::music),
+            music_needs_attention: live.music_state.is_some_and(words::Music::needs_attention),
             music_ask_permission: live.music_blocked,
             ask_permission: live.backend_blocked,
             car: live.renewal.refused.map(|_| words::car()),

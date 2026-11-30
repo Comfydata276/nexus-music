@@ -232,7 +232,7 @@ impl Controller {
                 LiveEffect::UndoMark(key) => self.undo_link_mark(key),
                 LiveEffect::Say(words) => {
                     self.ui.global::<ui::Linked>().set_note(words.as_str().into());
-                    self.toast_link(words);
+                    self.toast_note(words);
                 }
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
             }
@@ -443,7 +443,7 @@ impl Controller {
 
     fn link_choose(self: &Rc<Self>, key: &str, pause: bool) {
         let peer = self.link.rows.borrow().iter().find(|(place, _)| key == place).map(|(_, peer)| *peer);
-        let Some(peer) = peer else { return self.toast_link(words::STEERING_VIEW_CHANGED) };
+        let Some(peer) = peer else { return self.toast_note(words::STEERING_VIEW_CHANGED) };
         self.link_turn(|device, turn| {
             let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
             if pause {

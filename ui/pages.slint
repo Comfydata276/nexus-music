@@ -1819,7 +1819,7 @@ component NexusAccount inherits VerticalLayout {
         title: "Nexus server";
         detail: (Settings.nexus-who != "" ? "Signed in as " + Settings.nexus-who + (App.nexus-address != "" ? " at " + App.nexus-address : "") : App.nexus-address)
             + (Settings.nexus-row != "" ? ". " + Settings.nexus-row : "")
-            + (Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "")
+            + (App.signed-in && Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "")
             + (!Linked.available && Settings.nexus-live != "" ? "\n" + Settings.nexus-live : "");
         if !App.nexus-sign-in-wanted: TextButton {
             text: "Sign out";
@@ -2670,18 +2670,6 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        if Settings.nexus-server != "" && Settings.nexus-for == (App.signed-in ? App.server + "\n" + App.username : ""): SettingRow {
-                            nested: true;
-                            title: "Looked for";
-                            detail: Settings.nexus-server;
-                        }
-
-                        if App.signed-in: SettingRow {
-                            title: "Music server";
-                            detail: "Your Nexus server gave this PC its sign-in at " + App.server + ", as " + App.username + (App.server-version != "" ? ", Navidrome " + App.server-version : "")
-                                + ". No music password is kept on this PC." + (Settings.connection != "" ? " " + Settings.connection : "");
-                        }
-
                         SettingRow {
                             title: "This PC's name";
                             detail: "What it is called in your list of devices. It is sent the next time you sign in.";
@@ -3209,7 +3197,8 @@ export component NoMusicPage inherits Rectangle {
                     }
 
                     Text {
-                        text: "Your admin hasn't set your music sign-in yet. Ask them to set it on the Nexus server's admin page.";
+                        text: Settings.nexus-music != "" ? Settings.nexus-music
+                            : "Your admin hasn't set your music sign-in yet. Ask them to set it on the Nexus server's admin page.";
                         color: Theme.muted;
                         font-size: 14px;
                         wrap: word-wrap;

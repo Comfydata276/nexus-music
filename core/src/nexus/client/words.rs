@@ -181,6 +181,7 @@ pub(super) fn time_of_day(ms: u64, offset_minutes: i32) -> String {
 }
 
 /// What is said of the music login (6.3).
+#[derive(Clone, Copy)]
 pub(super) enum Music {
     /// Refused, and being renewed now.
     Renewing,
@@ -198,6 +199,12 @@ pub(super) enum Music {
     UnusableNow,
     /// The music server is on the home network and the phone lacks the permission (6.4).
     NeedsPermission,
+}
+
+impl Music {
+    pub(super) fn needs_attention(self) -> bool {
+        matches!(self, Self::NoneSet | Self::NoNewer | Self::SignInToRenew)
+    }
 }
 
 pub(super) fn music(music: Music) -> String {
