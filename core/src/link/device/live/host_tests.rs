@@ -45,6 +45,8 @@ fn song(id: &str) -> Entry {
 struct Player {
     facts: LiveFacts,
     holding: bool,
+    /// Declines the next stop, as the player interface allows.
+    refuse_stop: bool,
     applies: Vec<(Command, Who)>,
 }
 
@@ -53,6 +55,7 @@ impl Player {
         Self {
             facts: LiveFacts { queue_number: 42, playing: false, sounding_queue: None, can_set_volume: true, accepts_control: true },
             holding: false,
+            refuse_stop: false,
             applies: Vec::new(),
         }
     }
@@ -86,6 +89,10 @@ impl LivePlayer for Player {
             Command::Play => {
                 self.facts.playing = true;
                 Carried::Changed
+            }
+            Command::Pause | Command::Moved if self.refuse_stop => {
+                self.refuse_stop = false;
+                Carried::Refused
             }
             Command::Pause | Command::Moved if !self.facts.playing => Carried::AlreadySo,
             Command::Pause | Command::Moved => {
@@ -736,4 +743,23 @@ fn a_close_that_overtakes_its_replacement_s_ready_retires_the_line_the_rule_hold
     let next = LineId { line_generation: LINE.line_generation + 2, ..LINE };
     phone_node.device.ready(next, ready(&phone(), vec![pc()]), NOW + 10_000);
     assert_eq!(phone_node.device.host_rule().and_then(|rule| rule.line()), Some(next));
+}
+
+/// Review MUST 3, the reviewer's trace: A and B sound; B wins and A's word has seen A's claim.
+/// A's player declines the stop: nothing is retired or reported, and the stop is tried again
+/// on the next turn, which ends it.
+#[test]
+fn a_stop_is_committed_only_when_the_player_has_stopped() {
+    let mut node = host_node();
+    let act = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    node.player.refuse_stop = true;
+    assert_eq!(node.host_turn(), None, "declined");
+    assert!(node.player.facts.playing);
+    assert_eq!(node.act(), Some(act), "not retired");
+    assert!(!node.device.host_retired(act));
+    assert_eq!(node.device.host_report(NOW), None, "nothing reported");
+    assert_eq!(node.host_turn().map(|stop| stop.act), Some(act), "tried again on the next turn");
+    assert!(!node.player.facts.playing && node.device.host_retired(act));
+    assert!(node.device.host_report(NOW).is_some_and(|state| state.act.is_none()));
 }

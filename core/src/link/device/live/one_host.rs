@@ -217,11 +217,18 @@ impl LiveDevice {
     /// `latest_claim` is the line client's record ([`nexus_latest_claim`]), read now. A
     /// deliberate start that lost (a stale take) says "The music moved somewhere else
     /// meanwhile." (4.7).
+    /// The stop is committed (retired, reported) only once the player's intent has ended; a
+    /// stop the player declines stays due and is tried again on the next turn (review MUST 3).
     pub fn host_turn(&mut self, turn: &mut LiveTurn<'_>, latest_claim: LatestClaim<'_>) -> Option<(Stop, Vec<LiveEffect>)> {
-        let stop = self.host_rule_mut()?.turn(latest_claim)?;
-        if turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody) == Carried::Changed {
+        self.host_rule()?.due(latest_claim)?;
+        let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
+        if carried == Carried::Changed {
             self.rule.moved();
         }
+        if carried == Carried::Refused || turn.player.facts().playing {
+            return None;
+        }
+        let stop = self.host_rule_mut()?.turn(latest_claim)?;
         let said = stop.deliberate.then(|| LiveEffect::Say(words::MOVED_ELSEWHERE.into()));
         Some((stop, said.into_iter().collect()))
     }
