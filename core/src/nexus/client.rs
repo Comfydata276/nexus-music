@@ -433,9 +433,8 @@ impl Saved {
     pub fn recording_scope(&self) -> RecordingScope {
         match self.highest_recording_acknowledgement().map(|seen| seen.version) {
             None => RecordingScope::None,
-            Some(1) => RecordingScope::Listening,
-            // Version 2 added genres. Later notices can keep the same field scope.
-            _ => RecordingScope::ListeningWithGenres,
+            Some(version) if version >= account::Notice::GENRES_VERSION => RecordingScope::ListeningWithGenres,
+            Some(_) => RecordingScope::Listening,
         }
     }
 
@@ -893,6 +892,9 @@ pub struct Shown {
     pub car: Option<String>,
     /// What this server records (13.6), to be shown until seen.
     pub notice: Option<String>,
+    /// Version read from the verified server for the current account's About page.
+    #[serde(skip)]
+    pub recording_notice_version: Option<u32>,
     pub devices: DevicesShown,
     pub password: PasswordShown,
     /// The phone is to show its screen that explains and asks for the local-network
@@ -1080,6 +1082,7 @@ struct Live {
     device_secret: Option<DeviceKey>,
     saved: Option<Saved>,
     notice_seen: Vec<NoticeSeen>,
+    offered_notice_version: Option<u32>,
     notes: Vec<Note>,
     flight: Vec<Flight>,
     form: Form,
@@ -1528,6 +1531,7 @@ impl Client {
             device_secret,
             saved,
             notice_seen,
+            offered_notice_version: None,
             notes: kept_notes,
             flight: Vec::new(),
             form,

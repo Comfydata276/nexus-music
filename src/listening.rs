@@ -86,7 +86,6 @@ thread_local! {
 
 pub(crate) fn install(window: &ui::MainWindow) {
     let pane = window.global::<ui::Listening>();
-    pane.set_recording_copies(stats::RECORDING_COPIES.into());
     pane.set_delete_label(stats::DELETE_HISTORY.into());
     pane.on_show_recording(|| with(|ctl| {
         ctl.ui.global::<ui::Listening>().set_page("recording".into());

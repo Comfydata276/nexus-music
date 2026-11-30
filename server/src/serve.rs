@@ -175,7 +175,7 @@ impl Shell {
 
     /// As [`Shell::new`], with the admin's page's own origin (S10a's tests).
     pub fn new_with_public_origin(proxy: IpAddr, hello: &Hello, public_origin: Option<&str>) -> Arc<Self> {
-        let stub = [proto::HELLO, crate::admin::PAGE, crate::admin::SIGN_IN];
+        let stub = [proto::HELLO, crate::admin::PAGE, crate::admin::SIGN_IN, crate::admin::ROOT_REDIRECT];
         let routes = head::ROUTES.iter().copied().filter(|route| stub.contains(&route.path)).collect();
         Self::with_routes(proxy, router_with_public_origin(hello, public_origin), routes)
     }
@@ -281,6 +281,7 @@ fn router_with_public_origin(hello: &Hello, public_origin: Option<&str>) -> Rout
                 async move { ([(CONTENT_TYPE, "application/json")], body) }
             }),
         )
+        .route(crate::admin::ROOT_REDIRECT, get(crate::admin::redirect))
         .route(crate::admin::PAGE, get(crate::admin::document))
         .route(crate::admin::SIGN_IN, axum::routing::post(move |headers| {
             let public_origin = public_origin.clone();
@@ -306,6 +307,7 @@ fn base_router(hello: &Hello, diagnostics: Arc<crate::accounts::desk::Diagnostic
                 async move { ([(CONTENT_TYPE, "application/json")], body) }
             }),
         )
+        .route(crate::admin::ROOT_REDIRECT, get(crate::admin::redirect))
         .route(crate::admin::PAGE, get(crate::admin::document))
         .fallback(|| async { StatusCode::NOT_FOUND })
 }
@@ -545,7 +547,7 @@ async fn connection(
             }
             let service = {
                 let shell = shell.clone();
-                let admin_path = head.target.starts_with(crate::admin::PAGE);
+                let admin_path = head.target.starts_with(crate::admin::PAGE) || head.target == crate::admin::ROOT_REDIRECT;
                 let sign_in = head.target == account::SIGN_IN;
                 hyper::service::service_fn(move |request| {
                     let shell = shell.clone();

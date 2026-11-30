@@ -1755,8 +1755,15 @@ fn many_events(keeper: &mut Keeper, account: u64, device: u64, n: u32, now: u64)
         .write_data(now, |tx| {
             let mut insert = tx.prepare("INSERT INTO listening_events (account, device, event_id, at_ms, is_start, line) VALUES (?1, ?2, ?3, ?4, 1, ?5)")?;
             for i in 0..n {
-                let line = format!(r#"{{"kind":"start","song_id":"made-up-{i}","title":"A made-up song title {i}","artist":"A made-up artist {}","album":"A made-up album {}","from":{{"kind":"queue"}},"began":"pressed_here","sound":"streamed","position_ms":0,"note":"{}"}}"#, i % 97, i % 400, "x".repeat(180));
-                insert.execute(rusqlite::params![account as i64, device as i64, format!("{account:04x}{now:016x}{i:012x}"), (now - u64::from(n) + u64::from(i)) as i64, line])?;
+                let id = format!("{account:04x}{now:016x}{i:012x}");
+                let at = now - u64::from(n) + u64::from(i);
+                let detail = "x".repeat(160);
+                let artist = i % 97;
+                let album = i % 400;
+                let line = format!(
+                    r#"{{"id":"{id}","at_ms":{at},"sequence":{i},"event":{{"kind":"start","song_id":"made-up-{i}","title":"A made-up song title {i}","artist":"A made-up artist {artist} {detail}","album":"A made-up album {album}","from":{{"kind":"queue"}},"began":"pressed_here","sound":"streamed","position_ms":0}}}}"#,
+                );
+                insert.execute(rusqlite::params![account as i64, device as i64, id, at as i64, line])?;
             }
             Ok(((), true))
         })
@@ -1839,6 +1846,10 @@ fn a_history_of_1000_or_20000_plays_is_deleted_with_no_temporary_storage_anywher
         assert!(outcome.starts_with("Ok"), "{n} plays, the account deleted: {outcome}");
         let (keeper, _) = settled(&root, T0 + 20 * MINUTE);
         assert_eq!((keeper.account_named(email(BOB)).unwrap(), events(&keeper, BOB), events(&keeper, ALICE)), (None, 0, 3));
+        let retained: i64 = keeper.data().connection().query_row(
+            "SELECT count(*) FROM removed_plays", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(retained, i64::from(n) + 3);
         keeper.close();
         // And a change of form that sorts every event to index them.
         let (root, _) = world_with_plays(&format!("no-temp-index-{n}"), n);
@@ -2747,6 +2758,7 @@ fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
     let root = Root::new("start-genre-form");
     let backend = BackendId::from_bytes([12; 16]);
     let prior = &data::MIGRATIONS[..6];
+    let seven = &data::MIGRATIONS[..7];
     Data::create_with(&root.data(), &backend, T0, prior).unwrap().close();
     let path = data::place(&root.data());
     let row = |db: &rusqlite::Connection| db.query_row(
@@ -2757,7 +2769,7 @@ fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
     let line = row(&original);
     drop(original);
 
-    let data::Opened::Open(upgraded) = Data::open(&root.data(), T0 + MINUTE).unwrap() else { panic!("missing data"); };
+    let data::Opened::Open(upgraded) = Data::open_with(&root.data(), T0 + MINUTE, seven).unwrap() else { panic!("missing data"); };
     assert_eq!(upgraded.form().unwrap(), 7);
     assert_eq!(row(upgraded.connection()), line);
     let event = nexus_core::nexus::events::Placed::read(line.as_bytes()).unwrap();
@@ -2768,12 +2780,50 @@ fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
     let error = Data::open_with(&root.data(), T0 + 2 * MINUTE, prior).err().unwrap();
     assert!(error.contains("in form 7") && error.contains("knows form 6"));
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    let data::Opened::Open(again) = Data::open(&root.data(), T0 + 3 * MINUTE).unwrap() else { panic!("missing data"); };
+    let data::Opened::Open(again) = Data::open_with(&root.data(), T0 + 3 * MINUTE, seven).unwrap() else { panic!("missing data"); };
     assert_eq!(row(again.connection()), line);
     again.close();
     assert_eq!(before_form_copies(&root), 1);
 }
 
+
+#[test]
+fn form_8_adds_empty_archives_keeps_form_7_listening_and_fences_old_writers() {
+    let root = Root::new("removed-listening-form");
+    let backend = BackendId::from_bytes([13; 16]);
+    let seven = &data::MIGRATIONS[..7];
+    let data_dir = root.data();
+    Data::create_with(&data_dir, &backend, T0, seven).unwrap().close();
+    let path = data::place(&data_dir);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("fixtures/form-6-listening.sql")).unwrap();
+    db.execute("UPDATE listening_events SET line = json_set(line, '$.event.genres', json('[\"Rock\"]'))", []).unwrap();
+    let line = |db: &rusqlite::Connection| db.query_row(
+        "SELECT line FROM listening_events WHERE row_id = 1", [], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let expected = line(&db);
+    drop(db);
+
+    let data::Opened::Open(upgraded) = Data::open(&data_dir, T0 + MINUTE).unwrap() else { panic!("data missing") };
+    assert_eq!(upgraded.form().unwrap(), 8);
+    assert_eq!(line(upgraded.connection()), expected);
+    let count: i64 = upgraded.connection().query_row("SELECT count(*) FROM removed_plays", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0, "only actual removals create anonymous entries");
+    upgraded.close();
+    let copy = copies::folder(&data_dir).join(format!("before-form-8-7-{}.db", T0 + MINUTE));
+    let old_copy = rusqlite::Connection::open(copy).unwrap();
+    assert_eq!(line(&old_copy), expected);
+    assert_eq!(before_form_copies(&root), 1);
+
+    let bytes = fs::read(&path).unwrap();
+    let refusal = Data::open_with(&data_dir, T0 + 2 * MINUTE, seven).err().unwrap();
+    assert!(refusal.contains("in form 8") && refusal.contains("knows form 7"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let data::Opened::Open(reopened) = Data::open(&data_dir, T0 + 3 * MINUTE).unwrap() else { panic!("data missing") };
+    assert_eq!(line(reopened.connection()), expected);
+    reopened.close();
+    assert_eq!(before_form_copies(&root), 1);
+}
 
 #[test]
 fn the_nightly_job_expires_migration_copies_at_seven_nights_on_the_test_clock() {
@@ -2785,7 +2835,7 @@ fn the_nightly_job_expires_migration_copies_at_seven_nights_on_the_test_clock() 
     connection.execute_batch(include_str!("fixtures/form-6-listening.sql")).unwrap();
     drop(connection);
     let migrated_at = T0 + MINUTE;
-    let data::Opened::Open(upgraded) = Data::open(&data_dir, migrated_at).unwrap() else { panic!("missing store") };
+    let data::Opened::Open(upgraded) = Data::open_with(&data_dir, migrated_at, &data::MIGRATIONS[..7]).unwrap() else { panic!("missing store") };
     assert_eq!(upgraded.form().unwrap(), 7);
     upgraded.close();
 

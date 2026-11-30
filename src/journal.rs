@@ -15,7 +15,6 @@ use nexus_core::nexus::{
 };
 use nexus_core::nexus::events::continuation::RestoredPlay;
 use serde::{Deserialize, Serialize};
-use slint::ComponentHandle;
 
 pub(crate) type SearchTicket = EventId;
 
@@ -174,9 +173,6 @@ fn change_scope(scope: Option<Scope>, why: Stopped) {
     PLAY.with_borrow_mut(|play| *play = Play::new());
     GENERATION.set(GENERATION.get().wrapping_add(1));
     SCOPE.set(scope);
-    crate::controller::with(|ctl| {
-        ctl.ui.global::<crate::ui::Settings>().set_nexus_records_listening(scope.is_some());
-    });
     if let Some(service) = SERVICE.get() {
         service.change(reader::ChangeRequest {
             update: reader::Update::ScopeChanged(scope), finished: None,

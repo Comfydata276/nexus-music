@@ -1685,6 +1685,11 @@ fn show(shown: Shown) {
     if PASSWORD_RESULT.with(|last| last.replace(result)) != result && !shown.password.words.is_empty() {
         crate::controller::with(|ctl| ctl.toast(shown.password.words.as_str()));
     }
+    let recording = shown.recording_notice_version.map(account::Notice::recording_at);
+    let recording_body = recording.as_ref()
+        .and_then(|notice| notice.as_str().split_once("\n\n").map(|(_, body)| body))
+        .unwrap_or_default();
+    ui.global::<ui::Listening>().set_recording_notice(recording_body.into());
     // What this server records (13.6): shown whole, in a surface of its own that scrolls,
     // for as long as the machine holds it as not seen; seen only by the person's press (W7c
     // item 10). Whatever sign-in it comes with, the same words included.

@@ -191,6 +191,19 @@ pub(super) fn make_account(
 }
 
 impl Accounts {
+    pub async fn delete_removed_history(&self, session: account::Session, request: admin::DeleteRemovedHistory) -> Answer {
+        let hash = match self.admin_hash(&session, &request.head) {
+            Ok(hash) => hash,
+            Err(refusal) => return refused(refusal),
+        };
+        let clock = self.clock.clone();
+        let admission = self.admission.clone();
+        flatten(self.desk.ask(move |keeper| {
+            spend(keeper, &request, &hash, clock(), None, &admission.seen, None)?;
+            Ok(answer(Reply::Done(Applied {})))
+        }).await)
+    }
+
     pub(super) fn admin_hash(&self, session: &account::Session, head: &RequestHead) -> Result<Fingerprint, Refusal> {
         let hash = Fingerprint::of(session.expose_bytes());
         self.admin_live(&head.speaks, head.restore, &hash)?;

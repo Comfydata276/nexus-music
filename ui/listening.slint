@@ -6,7 +6,7 @@ export global Listening {
     in-out property <string> page;
     in property <bool> busy;
     in property <bool> can-delete;
-    in property <string> recording-copies;
+    in property <string> recording-notice;
     in property <string> delete-label;
     in-out property <string> result;
 
@@ -62,13 +62,8 @@ export component ListeningOverlay inherits Rectangle {
                     padding-right: 10px;
                     spacing: 10px;
 
-                    if Listening.page == "recording": VerticalLayout {
-                        alignment: start;
-                        spacing: 12px;
-                        ListeningText { text: "Your Nexus server records the songs you start, with their titles, artists and albums. It records when you played them, what you played them from, which device played them, how long you listened, and when you skipped, paused or moved within a song."; }
-                        ListeningText { text: "It also records the words you type into search, including searches that find nothing, when you open the app, and kinds of errors."; }
-                        ListeningText { text: Listening.recording-copies; }
-                        ListeningText { text: "This PC also sends Diagnostics unless you turn them off in About. The separate Diagnostics report contains counts and kinds of app activity and errors."; }
+                    if Listening.page == "recording": ListeningText {
+                        text: Listening.recording-notice;
                     }
 
                     if Listening.page == "delete": VerticalLayout {

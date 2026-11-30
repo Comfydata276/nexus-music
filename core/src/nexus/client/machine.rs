@@ -908,17 +908,21 @@ impl Client {
             return;
         }
         // A verified backend can announce new recording terms for a kept login.
-        let version = account::Notice::version_at(&hello);
-        if ours == Some(true) && hello.speaks.meets(&SPEAKS) && hello.does(proto::HAS_ACCOUNTS)
-            && let Some(saved) = live.saved.as_mut().filter(|saved| saved.notice_version < version)
-            && let Some(current) = saved.recording_notice()
-        {
-            let acknowledged = saved.recording_notice_acknowledged().map_or(0, |seen| seen.version);
-            saved.prior_notice_version = saved.prior_notice_version.max(acknowledged)
-                .max(highest_notice(&live.notice_seen, current.owner));
-            saved.notice_version = version;
-            saved.notice = (saved.prior_notice_version < version).then(|| account::Notice::recording().as_str().to_owned());
-            out.push(Do::Keep(Keep::Saved(saved.copy())));
+        if active {
+            let version = account::Notice::version_at(&hello);
+            let usable = ours == Some(true) && hello.speaks.meets(&SPEAKS) && hello.does(proto::HAS_ACCOUNTS);
+            live.offered_notice_version = usable.then_some(version);
+            if usable
+                && let Some(saved) = live.saved.as_mut().filter(|saved| saved.notice_version < version)
+                && let Some(current) = saved.recording_notice()
+            {
+                let acknowledged = saved.highest_recording_acknowledgement().map_or(0, |seen| seen.version);
+                saved.prior_notice_version = acknowledged.max(highest_notice(&live.notice_seen, current.owner));
+                saved.notice_version = version;
+                saved.notice = (saved.prior_notice_version < version)
+                    .then(|| account::Notice::recording_at(version).as_str().to_owned());
+                out.push(Do::Keep(Keep::Saved(saved.copy())));
+            }
         }
         // Reached: what was waiting for it is asked now ([`Client::settle`]). Only the
         // active backend's reachability is what the row shows.
@@ -1048,7 +1052,13 @@ impl Client {
             restore: signed.restore,
             life: seen.life,
             change: seen.change,
-            notice: (prior_notice_version < notice_version).then(|| signed.notice.as_str().to_owned()),
+            notice: (prior_notice_version < notice_version).then(|| {
+                if notice_version >= account::Notice::RECORDING_VERSION {
+                    account::Notice::recording_at(notice_version).as_str().to_owned()
+                } else {
+                    signed.notice.as_str().to_owned()
+                }
+            }),
             notice_version,
             prior_notice_version,
             session: Some(signed.session),
@@ -1070,6 +1080,7 @@ impl Client {
             None => {}
         }
         live.saved = Some(saved);
+        live.offered_notice_version = Some(notice_version);
         live.diagnostics.signed_in(given.now_ms, out);
         self.set_form(SignInState::Idle, 0);
     }
@@ -1436,6 +1447,8 @@ impl Client {
             ask_permission: live.backend_blocked,
             car: live.renewal.refused.map(|_| words::car()),
             notice: signed.and_then(|saved| saved.notice.clone()),
+            recording_notice_version: self.app_session().filter(|session| session.verified)
+                .and(live.offered_notice_version),
             devices: DevicesShown { state: live.devices.state, rows: live.devices.rows.clone(), words: live.devices.words.clone() },
             password: live.password.clone(),
             plays: live.held_count().is_some(),

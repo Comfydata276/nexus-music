@@ -35,6 +35,38 @@ macro_rules! object {
     };
 }
 
+/// Anonymous listeners live in a disjoint namespace from SQLite account numbers
+/// while reusing the admin-only Listening filter and its pagination.
+pub const REMOVED_SCOPE: u64 = 1 << 63;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct RemovedId(u64);
+
+impl RemovedId {
+    pub fn new(id: u64) -> Option<Self> {
+        (id > 0 && id < REMOVED_SCOPE).then_some(Self(id))
+    }
+
+    pub fn get(self) -> u64 { self.0 }
+
+    pub fn scope(self) -> AccountId {
+        AccountId::new(REMOVED_SCOPE | self.0).expect("nonzero removed scope")
+    }
+
+    pub fn from_scope(scope: AccountId) -> Option<Self> {
+        (scope.get() >= REMOVED_SCOPE).then(|| Self::new(scope.get() - REMOVED_SCOPE)).flatten()
+    }
+
+    pub fn label(self) -> String { format!("A removed account ({})", self.0) }
+}
+
+impl wire::Value for RemovedId {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        Self::new(wire::plain_json(raw.get())?).ok_or(BadMessage::Form)
+    }
+}
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(transparent)]
 pub struct Days(u64);
@@ -87,13 +119,15 @@ impl wire::Value for Cursor {
 pub enum Page {
     People(Cursor),
     Recent(Cursor),
+    Removed(Option<RemovedId>),
 }
 
 impl wire::Value for Page {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        match Fields::read(raw)?.select(&["people", "recent"])? {
+        match Fields::read(raw)?.select(&["people", "recent", "removed"])? {
             ("people", raw) => Cursor::read(raw).map(Self::People),
             ("recent", raw) => Cursor::read(raw).map(Self::Recent),
+            ("removed", raw) => Option::<RemovedId>::read(raw).map(Self::Removed),
             _ => Err(BadMessage::Form),
         }
     }
@@ -187,6 +221,8 @@ object! {
     }
 }
 
+object! { RemovedPage { rows: Rows<RemovedId, PAGE_SIZE>, next: Option<RemovedId> } }
+impl ResultBody for RemovedPage {}
 impl ResultBody for Overview { const MAX_BYTES: usize = super::LIST_REPLY_MAX_BYTES; }
 impl ResultBody for PeoplePage { const MAX_BYTES: usize = super::LIST_REPLY_MAX_BYTES; }
 impl ResultBody for RecentPage { const MAX_BYTES: usize = super::LIST_REPLY_MAX_BYTES; }

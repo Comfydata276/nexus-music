@@ -3368,45 +3368,57 @@ fn an_upgraded_backend_shows_the_new_recording_notice_to_an_existing_sign_in() {
     let legacy = serde_json::json!({"backend_id": owner.backend_id.to_hex(), "account": owner.account});
     let legacy: NoticeSeen = serde_json::from_value(legacy).unwrap();
     assert_eq!(legacy.version, 1);
-    let version = Notice::RECORDING_VERSION;
-    let verified = || hello_from(owner.backend_id, &[proto::HAS_ACCOUNTS, Notice::RECORDING_CAPABILITY]);
+    for (prior, capability, version, scope) in [
+        (legacy, Notice::GENRES_CAPABILITY, Notice::GENRES_VERSION, RecordingScope::Listening),
+        (legacy, Notice::RECORDING_CAPABILITY, Notice::RECORDING_VERSION, RecordingScope::Listening),
+        (NoticeSeen { version: Notice::GENRES_VERSION, ..legacy }, Notice::RECORDING_CAPABILITY,
+            Notice::RECORDING_VERSION, RecordingScope::ListeningWithGenres),
+    ] {
+        let verified = || hello_from(owner.backend_id, &[proto::HAS_ACCOUNTS, capability]);
+        let mut old = kept_signed_in(1);
+        old.saved.as_mut().unwrap().notice_version = prior.version;
+        old.notice_seen = vec![prior];
 
-    let mut rig = Rig::new(DeviceKind::Pc);
-    let start = rig.start(Kept { notice_seen: vec![legacy], ..kept_signed_in(1) });
-    let ask = ask_to(&start, proto::HELLO).id;
-    let updated = rig.reply(ask, verified());
-    let kept = kept_saved(&updated);
-    let upgraded = kept.last().unwrap();
-    assert_eq!(upgraded.notice_version, version);
-    assert_eq!(upgraded.recording_scope(), RecordingScope::Listening);
-    assert!(!upgraded.recording_genres_acknowledged());
-    assert_eq!(rig.shown().notice.as_deref(), Some(Notice::recording().as_str()));
-    rig.happen(Happened::Tick);
-    assert!(rig.shown().notice.is_some());
+        let mut rig = Rig::new(DeviceKind::Pc);
+        let start = rig.start(old);
+        assert_eq!(rig.shown().recording_notice_version, None);
+        let updated = rig.reply(ask_to(&start, proto::HELLO).id, verified());
+        let kept = kept_saved(&updated);
+        let upgraded = kept.last().unwrap();
+        assert_eq!(upgraded.notice_version, version);
+        assert_eq!(upgraded.recording_scope(), scope);
+        assert_eq!(rig.shown().recording_notice_version, Some(version));
+        assert_eq!(rig.shown().notice.as_deref(), Some(Notice::recording_at(version).as_str()));
+        rig.happen(Happened::Tick);
+        assert!(rig.shown().notice.is_some());
 
-    let pending = serde_json::to_value(upgraded).unwrap();
-    let mut client = Client::default();
-    let started = call(&mut client, &start_json(pending));
-    assert!(started.get("recording_notice_acknowledged").is_none());
-    assert_eq!(client.live.as_ref().unwrap().saved.as_ref().unwrap().recording_scope(), RecordingScope::Listening);
-    let accepted = call(&mut client, &serde_json::json!({"happened": {
-        "event": {"pressed": {"notice_seen": {}}}, "given": {"now_ms": START_MS}
-    }}));
-    assert_eq!(accepted["recording_notice_acknowledged"], serde_json::json!({
-        "backend_id": owner.backend_id.to_hex(), "account": owner.account, "version": version,
-    }));
-    let accepted = rig.press(Press::NoticeSeen);
-    let kept = kept_saved(&accepted);
-    assert!(kept[0].recording_genres_acknowledged());
-    assert_eq!(kept[0].recording_scope(), RecordingScope::ListeningWithGenres);
-    let seen = kept[0].recording_notice_acknowledged().unwrap();
-    let mut saved = saved(1);
-    saved.notice_version = version;
-    let mut rig = Rig::new(DeviceKind::Pc);
-    let start = rig.start(Kept { saved: Some(saved), notice_seen: vec![legacy, seen], ..Kept::default() });
-    let ask = ask_to(&start, proto::HELLO).id;
-    rig.reply(ask, verified());
-    assert!(rig.shown().notice.is_none());
+        let pending = serde_json::to_value(upgraded).unwrap();
+        let mut client = Client::default();
+        let started = call(&mut client, &start_json(pending));
+        assert!(started.get("recording_notice_acknowledged").is_none());
+        let pending = client.live.as_ref().unwrap().saved.as_ref().unwrap();
+        assert!(pending.notice.is_some());
+        assert_eq!(pending.recording_scope(), scope);
+        let accepted = call(&mut client, &serde_json::json!({"happened": {
+            "event": {"pressed": {"notice_seen": {}}}, "given": {"now_ms": START_MS}
+        }}));
+        assert_eq!(accepted["recording_notice_acknowledged"], serde_json::json!({
+            "backend_id": owner.backend_id.to_hex(), "account": owner.account, "version": version,
+        }));
+        assert_eq!(client.live.as_ref().unwrap().saved.as_ref().unwrap().recording_scope(),
+            RecordingScope::ListeningWithGenres);
+
+        let accepted = rig.press(Press::NoticeSeen);
+        let kept = kept_saved(&accepted);
+        let seen = kept[0].recording_notice_acknowledged().unwrap();
+        let mut saved = saved(1);
+        saved.notice_version = version;
+        let mut rig = Rig::new(DeviceKind::Pc);
+        let start = rig.start(Kept { saved: Some(saved), notice_seen: vec![prior, seen], ..Kept::default() });
+        rig.reply(ask_to(&start, proto::HELLO).id, verified());
+        assert!(rig.shown().notice.is_none());
+        assert_eq!(rig.shown().recording_notice_version, Some(version));
+    }
 }
 
 #[test]
@@ -3432,6 +3444,32 @@ fn a_new_notice_preserves_the_highest_acknowledgement_for_this_account_only() {
     let mut saved = kept[0].copy();
     saved.session = None;
     assert_eq!(saved.recording_scope(), RecordingScope::None);
+}
+
+#[test]
+fn notice_three_uses_verified_hello_on_sign_in_and_keeps_notice_two_compatible() {
+    for (capabilities, expected) in [
+        (vec![proto::HAS_ACCOUNTS], Notice::INITIAL_VERSION),
+        (vec![proto::HAS_ACCOUNTS, Notice::GENRES_CAPABILITY], Notice::GENRES_VERSION),
+        (vec![proto::HAS_ACCOUNTS, Notice::GENRES_CAPABILITY, Notice::RECORDING_CAPABILITY], Notice::RECORDING_VERSION),
+    ] {
+        let mut rig = Rig::new(DeviceKind::Pc);
+        rig.start(Kept::default());
+        let ask = ask_to(&rig.sign_in_press(), proto::HELLO).id;
+        let send = ask_to(&rig.reply(ask, hello_from(backend(), &capabilities)), account::SIGN_IN).id;
+        let out = rig.reply(send, signed_in_body(1));
+        let saved = kept_saved(&out);
+        assert_eq!(saved[0].notice_version, expected);
+        assert_eq!(rig.shown().recording_notice_version, Some(expected));
+        assert_eq!(saved[0].recording_scope(), RecordingScope::None);
+        assert_eq!(
+            rig.shown().notice.as_deref().unwrap().contains(Notice::REMOVED_HISTORY_SENTENCE),
+            expected == Notice::RECORDING_VERSION,
+        );
+        let accepted = rig.press(Press::NoticeSeen);
+        assert_eq!(kept_saved(&accepted)[0].recording_genres_acknowledged(),
+            expected >= Notice::GENRES_VERSION);
+    }
 }
 
 #[test]

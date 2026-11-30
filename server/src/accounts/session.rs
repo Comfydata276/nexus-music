@@ -624,10 +624,10 @@ impl Accounts {
             .ask(move |keeper| -> Result<Answer, Refusal> {
                 let now = clock();
                 let hash = Fingerprint::of(bearer.expose_bytes());
-                let (number, _, account, kind) = arrived(keeper, &head, &hash, Access::Read, now)?;
+                let (_, device, account, kind) = arrived(keeper, &head, &hash, Access::Read, now)?;
                 // Never to the admin's page: by the session's kind (core's), and, stricter, never
                 // to a call that came from a browser at all.
-                let result = if page { MusicLoginResult::NoneSetYet } else { super::music::hand(keeper, number, account.state(), kind, &internal) };
+                let result = if page { MusicLoginResult::NoneSetYet } else { super::music::hand_to_device(keeper, device, account.state(), kind, &internal, now) };
                 let receipt = receipt(keeper, account.state())?;
                 Ok(answer!(Reply::Done { result, receipt }))
             })
@@ -861,9 +861,9 @@ fn finish_sign_in(
         restore: keeper.restore(),
         // 9.4: a salt made now and its token, or why not; never to the admin's page (core's
         // `hand_out` by the session's kind; 7.3).
-        music: super::music::hand(keeper, number, &state, granted.kind, internal),
+        music: super::music::hand_to_device(keeper, device, &state, granted.kind, internal, now),
         // 13.6: what this backend records, in core's words.
-        notice: Notice::recording(),
+        notice: Notice::recording_at(Notice::GENRES_VERSION),
     };
     let receipt = receipt(keeper, &state)?;
     Ok(answer!(Reply::Done { result: answer, receipt }))
