@@ -27,7 +27,8 @@
 //! for an updated state. `line_send.report` carries the body and the claim's
 //! `write` metadata. Return `{"host":{"written":{"permit":PERMIT}}}` after
 //! a terminal send, or `{"host":{"not_written":{"permit":PERMIT}}}` when
-//! the worker could not attempt a report write.
+//! the worker could not attempt a report write. `{"line_latest_claim":{"line":LINE_ID,
+//! "act":ACT}}` gives `{"seq":NUMBER_OR_NULL}` for the current socket and activation.
 //!
 //! EVENT: {"pressed":PRESS}
 //!        {"app_post":{"request":9,"scope":SCOPE,"path":"…","body":"<the typed request as text>"}}
@@ -148,6 +149,7 @@ enum Call<'a> {
     },
     Stop {},
     Line { event: LineIn, at_ms: u64, given: GivenIn },
+    LineLatestClaim { line: LineId, act: u64 },
     WaitsFor(WaitIn),
 }
 
@@ -720,6 +722,11 @@ impl Client {
             Call::Line { event, at_ms, given: given_in } => {
                 let (Some(event), Ok(given)) = (event.checked(), given(given_in)) else { return error() };
                 self.line_happened(event, at_ms, &given)
+            }
+            Call::LineLatestClaim { line, act } => {
+                let Some(act) = crate::nexus::line::Act::new(act) else { return error() };
+                return serde_json::to_vec(&serde_json::json!({ "seq": self.line_latest_claim(line, act) }))
+                    .unwrap_or_else(|_| error());
             }
             Call::WaitsFor(check) => {
                 let mut line = None;

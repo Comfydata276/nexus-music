@@ -83,6 +83,35 @@ fn no_report_before_the_first_word() {
 }
 
 #[test]
+fn the_current_socket_owns_claims_before_words_and_after_partial_acknowledgements() {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+    let act = line::Act::new(1).unwrap();
+    let other = line::Act::new(2).unwrap();
+    let first = first_report(&mut client, open);
+    assert_eq!(client.line_latest_claim(open.line, act), None, "unsent ticket");
+    grant(&mut client, first, 3);
+    assert_eq!(client.line_latest_claim(open.line, act), Some(1));
+    let held = LineReport { holding: true, sounding: false, ..play(1, 0) };
+    let second = send(&report(&mut client, scope, 103, held));
+    grant(&mut client, second, 103);
+    word(&mut client, open.line, 104, 2, 1);
+    assert_eq!(client.line_latest_claim(open.line, act), Some(2), "latest claim beats older seen");
+    let retry = send(&host_event(&mut client, 105, HostLineEvent::NotWritten { permit: second }));
+    assert_eq!(client.line_latest_claim(open.line, act), Some(1));
+    let stalled = LineReport { sounding: false, deliberate: true, ..play(2, 206) };
+    assert!(sends(&report(&mut client, scope, 206, stalled)).is_empty());
+    grant(&mut client, retry, 207);
+    assert_eq!(client.line_latest_claim(open.line, other), None, "a stalled start is no claim");
+    assert_eq!(client.line_latest_claim(open.line, act), Some(1));
+    let query = json!({"line_latest_claim":{"line":open.line,"act":1}});
+    let answer = client.call_json(&serde_json::to_vec(&query).unwrap());
+    assert_eq!(serde_json::from_slice::<Value>(&answer).unwrap(), json!({"seq":1}));
+    let closed = drive(&mut client, 208, LineEvent::Closed { line: open.line });
+    assert!(cancelled(&closed, open.line));
+    assert_eq!(client.line_latest_claim(open.line, act), None);
+}
+
+#[test]
 fn only_the_latest_unsent_state_is_written() {
     let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
     let pending = first_report(&mut client, open);

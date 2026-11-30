@@ -5,7 +5,7 @@ use super::*;
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use crate::nexus::wire::Value;
 use serde::Deserialize;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 const JUDGE_WITHIN_MS: u64 = 5_000;
 const REPORT_WITHIN_MS: u64 = 5_000;
@@ -89,7 +89,7 @@ pub enum HostLineEvent {
         report: LineReport,
     },
     Report { scope: AppScope, report: LineReport },
-    /// No write was attempted, even if the worker received a grant.
+    /// No write was attempted. Return unused grants before requesting another.
     NotWritten { permit: LinePermit },
     /// The worker finished writing a terminal report to the socket.
     Written { permit: LinePermit },
@@ -111,7 +111,7 @@ pub enum HostLineEffect {
     Word { line: LineId, word: line::Word },
 }
 
-/// A report granted to the socket writer. Record the claim before dispatching a word.
+/// A report granted to the socket writer. Core records any claim at this grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct LineReportWrite {
     pub permit: LinePermit,
@@ -280,6 +280,7 @@ struct ReportTicket {
 struct UnseenReport {
     ticket: ReportTicket,
     owed_since: u64,
+    claim: Option<line::Act>,
 }
 
 struct HostSocket {
@@ -290,6 +291,7 @@ struct HostSocket {
     owed_since: Option<u64>,
     pending: Option<ReportTicket>,
     unseen: VecDeque<UnseenReport>,
+    seen_claims: HashMap<line::Act, u64>,
     closing: Option<(LinePermit, u64)>,
 }
 
@@ -303,6 +305,7 @@ impl HostSocket {
             owed_since: None,
             pending: None,
             unseen: VecDeque::new(),
+            seen_claims: HashMap::new(),
             closing: None,
         }
     }
@@ -330,10 +333,17 @@ impl HostSocket {
         self.unseen.back().map_or(self.last_seen, |report| report.ticket.seq)
     }
 
+    fn latest_claim(&self, act: line::Act) -> Option<u64> {
+        self.unseen.iter().rev().find(|report| report.claim == Some(act)).map(|report| report.ticket.seq)
+            .or_else(|| self.seen_claims.get(&act).copied())
+    }
+
     fn acknowledge(&mut self, seen: u64) {
         self.last_seen = self.last_seen.max(seen);
-        while self.unseen.front().is_some_and(|report| report.ticket.seq <= seen) {
-            self.unseen.pop_front();
+        while let Some(report) = self.unseen.pop_front_if(|report| report.ticket.seq <= seen) {
+            if let Some(act) = report.claim {
+                self.seen_claims.insert(act, report.ticket.seq);
+            }
         }
     }
 
@@ -793,7 +803,8 @@ impl Client {
                 let body = ClientFrame::Sound(report.sound(ticket.seq, at_ms)).encode().ok()?;
                 let text = std::str::from_utf8(body.bytes()).ok()?;
                 host.owed_since = None;
-                host.unseen.push_back(UnseenReport { ticket, owed_since });
+                let claim = report.act.filter(|_| report.sounding || report.holding);
+                host.unseen.push_back(UnseenReport { ticket, owed_since, claim });
                 host.closing = close_by_ms.map(|deadline| (permit, deadline));
                 *sent = at_ms;
                 return Some(LineSend::Report {
@@ -846,6 +857,12 @@ impl Client {
             && self.line.policy.as_ref().is_some_and(|policy| {
                 policy.steering && policy.eligible(at_ms) && line.account_generation == policy.scope.generation
             })
+    }
+
+    /// Read the latest claim under the account driver lock, including grants
+    /// after the word being checked. A replaced socket has no claims.
+    pub fn line_latest_claim(&self, line: LineId, act: line::Act) -> Option<u64> {
+        self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?.latest_claim(act)
     }
 
     /// True only while this exact epoch can still deliver to the steering layer.
