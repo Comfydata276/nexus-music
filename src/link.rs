@@ -1079,6 +1079,9 @@ impl LivePlayer for Player<'_> {
 
     fn carry_out(&mut self, command: &Command, ready: &Ready, who: Who) -> Carried {
         let ctl = self.ctl;
+        if matches!(command, Command::Moved) && stop_refused_for_walks() {
+            return Carried::Refused;
+        }
         let last = self.to_come().saturating_sub(1);
         let already = {
             let pb = ctl.playback.borrow();
@@ -1130,6 +1133,24 @@ impl LivePlayer for Player<'_> {
         }
         if ctl.ways.taken() { Carried::Changed } else { Carried::Refused }
     }
+}
+
+/// Debug builds: `NEXUS_TEST_W20_STOP_REFUSALS=<n>` makes the player decline its first `n`
+/// stops, so that a walk can see a stop still under way when something else arrives.
+fn stop_refused_for_walks() -> bool {
+    use std::sync::atomic::AtomicU32;
+    static LEFT: OnceLock<AtomicU32> = OnceLock::new();
+    if !cfg!(debug_assertions) {
+        return false;
+    }
+    let left = LEFT.get_or_init(|| AtomicU32::new(
+        std::env::var("NEXUS_TEST_W20_STOP_REFUSALS").ok().and_then(|n| n.parse().ok()).unwrap_or(0),
+    ));
+    let refused = left.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok();
+    if refused {
+        crate::nexus::trace(format_args!("one-host: stop declined (test)"));
+    }
+    refused
 }
 
 struct MarkAttempt {
@@ -1817,9 +1838,9 @@ impl Controller {
         let (playing, tokens, sample) = self.link_output();
         let (sounding, output) = fresh_output(host.output.get(), playing, tokens, sample, turn.now_ms);
         host.output.set(output);
-        // While a stop is still being carried out, its sound is not a new start.
-        let stopping = host.fence.get().is_some() && !host.fence_committed.get();
-        let what = observed(seen, now, pressed, sounding && !stopping, turn.now_ms);
+        // A stop core has asked for and the player has not carried out keeps its activation
+        // (core holds it until `host_stopped`): its sound is told as it is.
+        let what = observed(seen, now, pressed, sounding, turn.now_ms);
         // The offer taken: core made that start; its music arriving here is not another one.
         let offered = host.offer_start.get().is_some_and(|act| now.act == Some(act));
         if let Some(pressed_ms) = what.activate.filter(|_| !offered)
