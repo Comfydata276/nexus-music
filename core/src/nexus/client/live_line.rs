@@ -721,7 +721,9 @@ impl Client {
         let ConnState::Ready { place, device, places, heard, .. } = &mut conn.state else { return };
         *heard = at;
         match frame {
-            ServerFrame::Ready(_) => self.line.lost(given, true),
+            // A word comes only to a line that asked for one (D2, 4.10). Until this client
+            // asks (slice C21), one is a frame it cannot read, as it was before words existed.
+            ServerFrame::Ready(_) | ServerFrame::Host(_) => self.line.lost(given, true),
             ServerFrame::Places(new) => {
                 if new.places.find(*place).is_none_or(|own| own.device != *device) {
                     self.line.lost(given, true);

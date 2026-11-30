@@ -16,6 +16,10 @@ pub const METHOD: &str = "GET";
 pub const AUTHORIZATION_HEADER: &str = "Authorization";
 pub const SPEAKS_HEADER: &str = "X-Nexus-Speaks";
 pub const RESTORE_HEADER: &str = "X-Nexus-Restore";
+/// A device in one-host mode adds this header, with [`HOST_VALUE`], to the request that opens
+/// its line (design D2, 4.10). A server that judges answers with a `host` word after Ready.
+pub const HOST_HEADER: &str = "X-Nexus-Host";
+pub const HOST_VALUE: &str = "1";
 pub const MAX_LINES: usize = 256;
 pub const MAX_PLACES: usize = 12;
 pub const PLACE_BYTES: usize = 16;
@@ -94,6 +98,10 @@ macro_rules! hex_id {
 
 hex_id!(PlaceId);
 hex_id!(Nonce);
+// An app's run: a random id made when the app starts (D2, 4.1).
+hex_id!(RunId);
+// The server's run: a random id made when the server starts (D2, 4.2).
+hex_id!(Epoch);
 
 fn exact(raw: &RawValue, members: usize) -> Result<Fields<'_>, BadMessage> {
     let fields = Fields::read(raw)?;
@@ -238,6 +246,205 @@ object!(ToPeer { to: PlaceId, nonce: Nonce, kind: PeerKind, number: Option<Reque
 object!(FromPeer { from: PlaceId, device: DeviceId, nonce: Nonce, kind: PeerKind, number: Option<RequestId>, payload: Payload });
 object!(Reply { to: PlaceId, nonce: Nonce, delivery: Delivery });
 
+/// An activation, or a press that starts: the run it was made in and its number in that run,
+/// counted from 1 (D2, 4.1). As a retired mark it means "up to and including this number".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct Press {
+    pub run: RunId,
+    pub n: u64,
+}
+
+impl Value for Press {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = exact(raw, 2)?;
+        let press = Self { run: fields.get("run")?, n: fields.get("n")? };
+        if press.n == 0 { Err(BadMessage::Form) } else { Ok(press) }
+    }
+}
+
+/// A press made on another device (the follower's press that caused a sound, or the press
+/// made at the list of devices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct Remote {
+    pub device: DeviceId,
+    pub run: RunId,
+    pub n: u64,
+}
+
+impl Remote {
+    pub fn press(self) -> Press {
+        Press { run: self.run, n: self.n }
+    }
+}
+
+impl Value for Remote {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = exact(raw, 3)?;
+        let remote = Self { device: fields.get("device")?, run: fields.get("run")?, n: fields.get("n")? };
+        if remote.n == 0 { Err(BadMessage::Form) } else { Ok(remote) }
+    }
+}
+
+/// A move's one identity (D2, 4.7): the server's epoch and seat revision at the press, the
+/// source with its activation and line, the destination, and the taker's activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MoveId {
+    pub epoch: Epoch,
+    pub rev: u64,
+    pub source: DeviceId,
+    pub source_act: Press,
+    pub source_line: PlaceId,
+    pub to: DeviceId,
+    pub taker: Press,
+}
+
+impl Value for MoveId {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = exact(raw, 7)?;
+        Ok(Self {
+            epoch: fields.get("epoch")?,
+            rev: fields.get("rev")?,
+            source: fields.get("source")?,
+            source_act: fields.get("source_act")?,
+            source_line: fields.get("source_line")?,
+            to: fields.get("to")?,
+            taker: fields.get("taker")?,
+        })
+    }
+}
+
+/// A start from the list of devices (D2, 4.5): the epoch and seat revision at which the
+/// sender saw nobody, and the press made at the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Picked {
+    pub epoch: Epoch,
+    pub rev: u64,
+    pub press: Remote,
+}
+
+impl Value for Picked {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = exact(raw, 3)?;
+        Ok(Self { epoch: fields.get("epoch")?, rev: fields.get("rev")?, press: fields.get("press")? })
+    }
+}
+
+/// A press taken from the offer (D2, 4.6): the seat it stands in for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Offer {
+    pub epoch: Epoch,
+    pub device: DeviceId,
+    pub act: Press,
+}
+
+impl Value for Offer {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = exact(raw, 3)?;
+        Ok(Self { epoch: fields.get("epoch")?, device: fields.get("device")?, act: fields.get("act")? })
+    }
+}
+
+words!(SoundState { Pending => "pending", Sounding => "sounding", Quiet => "quiet", Sent => "sent" });
+
+/// A device's report to the judge (D2, 4.2 and 5.2). Every member is always written; an
+/// absent one is `null` or `false`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Sound {
+    /// This report's number on this line, from 1.
+    pub seq: u64,
+    pub press: Option<Press>,
+    pub state: Option<SoundState>,
+    /// The press's age, worked out when the frame is written to the socket.
+    pub age_ms: Option<u64>,
+    /// The serial of the last word received on this line, and how long before this write.
+    pub heard: u64,
+    pub since_ms: u64,
+    pub car: bool,
+    #[serde(rename = "move")]
+    pub moving: Option<MoveId>,
+    pub picked: Option<Picked>,
+    pub offer: Option<Offer>,
+    pub by: Option<Remote>,
+    pub release: bool,
+    pub leaving: bool,
+}
+
+impl Value for Sound {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = exact(raw, 13)?;
+        Ok(Self {
+            seq: fields.get("seq")?,
+            press: fields.get("press")?,
+            state: fields.get("state")?,
+            age_ms: fields.get("age_ms")?,
+            heard: fields.get("heard")?,
+            since_ms: fields.get("since_ms")?,
+            car: fields.get("car")?,
+            moving: fields.get("move")?,
+            picked: fields.get("picked")?,
+            offer: fields.get("offer")?,
+            by: fields.get("by")?,
+            release: fields.get("release")?,
+            leaving: fields.get("leaving")?,
+        })
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        let identities = [self.moving.is_some(), self.picked.is_some(), self.offer.is_some()];
+        let ok = self.seq != 0 && self.heard != 0
+            && self.press.is_some() == self.state.is_some()
+            && (self.press.is_some() || (identities == [false; 3] && self.by.is_none() && self.age_ms.is_none()))
+            // A press carries a move's identity, a list's, or the offer's, never two.
+            && identities.iter().filter(|&&has| has).count() <= 1
+            // A press sent to another device carries none of them.
+            && (self.state != Some(SoundState::Sent) || (identities == [false; 3] && self.by.is_none()))
+            // The follower's press that caused this sound comes with the sound.
+            && (self.by.is_none() || self.state == Some(SoundState::Sounding));
+        if ok { Ok(()) } else { Err(BadMessage::Form) }
+    }
+}
+
+/// The server's word about the host, to one line (D2, 4.2 and 5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Word {
+    /// This word's serial on this socket, from 1.
+    pub n: u64,
+    pub epoch: Epoch,
+    /// The seat revision, shared by the account's lines in this epoch.
+    pub rev: u64,
+    pub device: Option<DeviceId>,
+    pub act: Option<Press>,
+    pub away: bool,
+    pub car: bool,
+    /// The number of the last report from this line the server has dealt with, 0 for none.
+    pub seen: u64,
+    /// This device's retired mark: every activation of that run up to that number is retired.
+    pub retired: Option<Press>,
+}
+
+impl Value for Word {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = exact(raw, 9)?;
+        Ok(Self {
+            n: fields.get("n")?,
+            epoch: fields.get("epoch")?,
+            rev: fields.get("rev")?,
+            device: fields.get("device")?,
+            act: fields.get("act")?,
+            away: fields.get("away")?,
+            car: fields.get("car")?,
+            seen: fields.get("seen")?,
+            retired: fields.get("retired")?,
+        })
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        let ok = self.n != 0 && self.device.is_some() == self.act.is_some()
+            && (self.device.is_some() || (!self.away && !self.car));
+        if ok { Ok(()) } else { Err(BadMessage::Form) }
+    }
+}
+
 impl ToPeer {
     /// Call after admission and target lookup, with the source from the server registry.
     pub fn forward(self, source: &Place) -> FromPeer {
@@ -250,6 +457,8 @@ impl ToPeer {
 pub enum ClientFrame {
     Peer(ToPeer),
     Heartbeat {},
+    /// Only on a line opened with [`HOST_HEADER`], and only after the first word on it.
+    Sound(Sound),
 }
 
 #[derive(Debug, Serialize)]
@@ -263,6 +472,8 @@ pub enum ServerFrame {
     Reply(Reply),
     End(End),
     Heartbeat {},
+    /// Only on a line opened with [`HOST_HEADER`].
+    Host(Word),
 }
 
 fn peer_number(kind: PeerKind, number: Option<RequestId>) -> Result<(), BadMessage> {
@@ -271,9 +482,10 @@ fn peer_number(kind: PeerKind, number: Option<RequestId>) -> Result<(), BadMessa
 
 impl Value for ClientFrame {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let (word, value) = exact(raw, 1)?.select(&["peer", "heartbeat"])?;
+        let (word, value) = exact(raw, 1)?.select(&["peer", "heartbeat", "sound"])?;
         match word {
             "peer" => ToPeer::read(value).map(Self::Peer),
+            "sound" => Sound::read(value).map(Self::Sound),
             _ => { exact(value, 0)?; Ok(Self::Heartbeat {}) }
         }
     }
@@ -282,13 +494,14 @@ impl Value for ClientFrame {
         match self {
             Self::Peer(peer) => peer_number(peer.kind, peer.number),
             Self::Heartbeat {} => Ok(()),
+            Self::Sound(sound) => sound.check(),
         }
     }
 }
 
 impl Value for ServerFrame {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        const WORDS: &[&str] = &["ready", "notice", "places", "fetch_all", "peer", "reply", "end", "heartbeat"];
+        const WORDS: &[&str] = &["ready", "notice", "places", "fetch_all", "peer", "reply", "end", "heartbeat", "host"];
         let (word, value) = exact(raw, 1)?.select(WORDS)?;
         match word {
             "ready" => Ready::read(value).map(Self::Ready),
@@ -297,6 +510,7 @@ impl Value for ServerFrame {
             "peer" => FromPeer::read(value).map(Self::Peer),
             "reply" => Reply::read(value).map(Self::Reply),
             "end" => End::read(value).map(Self::End),
+            "host" => Word::read(value).map(Self::Host),
             "fetch_all" => { exact(value, 0)?; Ok(Self::FetchAll {}) }
             _ => { exact(value, 0)?; Ok(Self::Heartbeat {}) }
         }
@@ -306,6 +520,7 @@ impl Value for ServerFrame {
         match self {
             Self::Ready(ready) if ready.places.find(ready.place).is_none() => Err(BadMessage::Form),
             Self::Peer(peer) => peer_number(peer.kind, peer.number),
+            Self::Host(word) => word.check(),
             _ => Ok(()),
         }
     }

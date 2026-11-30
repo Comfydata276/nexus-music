@@ -15,6 +15,7 @@ pub mod client;
 pub mod compare;
 pub mod diag;
 pub mod events;
+pub mod host;
 pub mod kept;
 pub mod line;
 pub mod music;
