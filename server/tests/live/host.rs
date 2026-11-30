@@ -395,3 +395,39 @@ async fn a_host_whose_frames_cannot_be_written_is_nobody_at_once() {
     }
     assert!(nobody, "the stalled host's line was dropped and nobody is the host");
 }
+
+#[tokio::test]
+async fn fifteen_minutes_quiet_make_nobody_on_a_driven_clock() {
+    let rig = Rig::new("host-quiet", 2, &[2], false).await;
+    let mut a = rig.open_host(0).await;
+    let mut b = rig.open_host(1).await;
+    a.report(Some(1), SOUNDING).await;
+    assert_eq!(b.word().await.device, Some(rig.devices[0].device));
+    a.report(Some(1), QUIET).await;
+    tokio::time::pause();
+    // Both lines keep talking, and the host's later quiet reports do not move its first quiet.
+    for step in 0..44 {
+        tokio::time::advance(Duration::from_secs(20)).await;
+        a.wire.client(ClientFrame::Heartbeat {}).await.unwrap();
+        b.wire.client(ClientFrame::Heartbeat {}).await.unwrap();
+        if step % 10 == 0 {
+            let sound = a.sound(Some(1), QUIET, false);
+            a.send(sound).await;
+        }
+    }
+    // 880 seconds: still the host. Then past 900.
+    let rig_host = rig.devices[0].device;
+    assert_eq!(a.report(None, None).await.device, Some(rig_host), "not before fifteen minutes");
+    tokio::time::advance(Duration::from_secs(25)).await;
+    tokio::time::resume();
+    let mut nobody = None;
+    for _ in 0..10 {
+        let word = b.word().await;
+        if word.device.is_none() {
+            nobody = Some(word);
+            break;
+        }
+        assert_eq!(word.device, Some(rig_host));
+    }
+    assert!(nobody.is_some(), "nobody fifteen minutes after the first quiet");
+}
