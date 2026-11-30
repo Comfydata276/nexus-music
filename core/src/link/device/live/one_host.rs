@@ -579,12 +579,14 @@ impl LiveDevice {
         if reply != Reply::Done && side.moving_to.get().is_some_and(|(_, moving, _)| moving == press) {
             side.moving_to.set(None);
         }
-        // A start that did not get through, on a device that is now the host or whose own take
-        // is under way: the words would name a host it has replaced and the offer would
-        // duplicate its music (LATER 7). Nothing is said.
-        if starts && reply != Reply::Done
-            && (side.rule.as_ref().is_some_and(|rule| rule.shown() == Shown::Here) || self.take_under_way())
-        {
+        // A start that did not get through, on a device whose own take is under way, or (a plain
+        // Play or Jump) on a device that is now the host and sounding: the words would name a
+        // host it has replaced and the offer would duplicate its music (LATER 7). Nothing is
+        // said. A tapped song keeps its words and its offer (it is different music), and so
+        // does a host holding paused music (the offer is the person's way to play).
+        let duplicate = tapped.is_none()
+            && side.rule.as_ref().is_some_and(|rule| rule.shown() == Shown::Here && rule.state().sounding);
+        if starts && reply != Reply::Done && (duplicate || self.take_under_way()) {
             return;
         }
         let newest = if starts { side.newest_press.get() } else { side.newest_any.get() };
