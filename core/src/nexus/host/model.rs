@@ -28,7 +28,9 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::*;
+use crate::link::host::{Asked, Heard, Pressed, Route, Rule};
 use crate::nexus::account::{DeviceId, SessionId};
+use crate::nexus::client;
 use crate::nexus::line::{Act, Sound, Word};
 
 const NEAR_MS: Time = 3_000;
@@ -81,11 +83,7 @@ pub(super) enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
     id: LineId,
-    first_word: bool,
     seq: u64,
-    /// The latest report on this line that claimed the device's current activation (as
-    /// sounding or as holding). See [`stops`]: the design says the first such report.
-    claim: Option<u64>,
     /// Reports written and not yet delivered; each age was worked out at its write.
     outbox: VecDeque<Sound>,
     /// The server's one slot for the line, and the one word being written.
@@ -97,7 +95,11 @@ struct Line {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Device {
     phone: bool,
+    /// As the device rule reports it: on at once, off after five seconds of staying off.
     in_car: bool,
+    /// The real device rule, core's `link/host.rs` (slice C22): what it reports and when, the
+    /// stopping rule, the command fence, where a press goes.
+    rule: Rule,
     line: Option<Line>,
     /// It left on purpose: its line stays closed until it reconnects by choice.
     left: bool,
@@ -163,14 +165,20 @@ fn session(i: usize) -> SessionId {
     SessionId::new(i as u64 + 100).unwrap()
 }
 
+/// The judge's line, as the device's line client names it.
+fn client_line(line: LineId) -> client::LineId {
+    client::LineId { account_generation: 1, line_generation: line.0 }
+}
+
 impl World {
     pub(super) fn new(devices: &str, ages: Ages) -> Self {
         let mut world = World {
             kept: Kept::new(),
             now: 0,
-            devices: devices.chars().map(|kind| Device {
+            devices: devices.chars().enumerate().map(|(i, kind)| Device {
                 phone: kind == 'P' || kind == 'Q',
                 in_car: false,
+                rule: Rule::new(device_id(i)),
                 line: None,
                 left: false,
                 act: None,
@@ -224,30 +232,24 @@ impl World {
         told
     }
 
-    /// The device writes a report of how it stands, if its line has had its first word.
+    /// The device writes the report its rule owes now, if any, or its leaving report. The
+    /// rule says what and when (none before the line's first word); the line numbers it and
+    /// works out its age at the write, and tells the rule which number it went out under.
     fn report(&mut self, i: usize, leaving: bool) {
         let now = self.now;
         let unknown = self.ages == Ages::Unknown || (self.ages == Ages::Mixed && i % 2 == 1);
         let device = &mut self.devices[i];
         let Some(line) = device.line.as_mut() else { return };
-        if !line.first_word {
-            return;
-        }
+        let state = if leaving { device.rule.leaving() } else { device.rule.report(now as u64) };
+        let Some(state) = state else { return };
         line.seq += 1;
-        let claims = device.act.is_some() && (device.sounding || device.holding);
-        if claims {
-            line.claim = Some(line.seq);
+        let mut sound = state.sound(line.seq, now as u64);
+        if unknown {
+            sound.age_ms = None;
         }
-        line.outbox.push_back(Sound {
-            seq: line.seq,
-            act: device.act,
-            sounding: device.sounding,
-            age_ms: device.act.filter(|_| !unknown).map(|_| (now - device.started_at) as u64),
-            car: device.in_car,
-            deliberate: device.act.is_some() && device.deliberate,
-            holding: device.act.is_some() && device.holding,
-            leaving,
-        });
+        line.outbox.push_back(sound);
+        let written = Heard::Written { line: client_line(line.id), seq: line.seq, state };
+        device.rule.heard(written, now as u64);
     }
 
     /// The person made a press that can play, on device `i`.
@@ -277,10 +279,8 @@ impl World {
         device.sounded = false;
         // A device that intends to play, or holds a move, may hold a line (4.8): it opens one.
         device.left = false;
-        if let Some(line) = device.line.as_mut() {
-            line.claim = None;
-        }
         let act = device.act.expect("a new activation");
+        device.rule.activate(act, now as u64, deliberate, paused);
         if paused {
             // A paused take: the person moved the music paused; none is expected, and the
             // activation is one the person has paused from its making.
@@ -304,8 +304,18 @@ impl World {
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
-        self.devices[i].line = Some(Line { id, first_word: false, seq: 0, claim: None, outbox: VecDeque::new(), slot: None, wire: None, newest: None });
+        self.devices[i].line = Some(Line { id, seq: 0, outbox: VecDeque::new(), slot: None, wire: None, newest: None });
+        let now = self.now;
+        self.devices[i].rule.heard(Heard::Ready(client_line(id)), now as u64);
         self.judge(Happened::Opened { line: id, device: device_id(i), session: session(i) });
+    }
+
+    fn close_line(&mut self, i: usize, cause: Cause) {
+        if let Some(line) = self.devices[i].line.take() {
+            let now = self.now;
+            self.devices[i].rule.heard(Heard::Closed(client_line(line.id)), now as u64);
+            self.judge(Happened::Closed { line: line.id, cause, heard_at: now });
+        }
     }
 
     fn write_word(&mut self, i: usize) {
@@ -320,26 +330,25 @@ impl World {
         let device = &mut self.devices[i];
         let Some(line) = device.line.as_mut() else { return Ok(()) };
         let Some(word) = line.wire.take() else { return Ok(()) };
-        let first = !line.first_word;
-        line.first_word = true;
-        line.newest = Some(word);
-        if first {
-            // After the first word on a socket, the device says how it stands (4.2).
-            self.report(i, false);
-        }
+        line.newest = Some(word.clone());
+        let heard = Heard::Word(client_line(line.id), word);
+        let now = self.now;
+        device.rule.heard(heard, now as u64);
+        // After the first word on a socket the rule owes how it stands (4.2).
+        self.report(i, false);
         Ok(())
     }
 
-    /// Whether the player's turn would stop the device's activation now.
+    /// Whether the player's turn would stop the device's activation now: the real rule.
     fn would_stop(&self, i: usize) -> bool {
         let device = &self.devices[i];
-        device.line.as_ref().is_some_and(|line| line.newest.as_ref().is_some_and(|word| stops(device.act, line.claim, word, device_id(i))))
+        device.line.is_some() && device.rule.due().is_some()
     }
 
     /// 4.4, on the player's turn: checked against the current line, the activation playing
     /// now, the newest word and the latest claim.
     fn player_turn(&mut self, i: usize) {
-        if !self.would_stop(i) {
+        if self.devices[i].line.is_none() || self.devices[i].rule.turn().is_none() {
             return;
         }
         // A stalled player stopped here: its activation ended by the player, not by a person.
@@ -370,9 +379,8 @@ impl World {
         device.sounding = false;
         device.stalled = false;
         device.holding = false;
-        if let Some(line) = device.line.as_mut() {
-            line.claim = None;
-        }
+        // The rule owes a report: it has no activation now (4.2, "when it stops sounding").
+        self.report(i, false);
     }
 
     fn deliver_report(&mut self, i: usize) -> Result<(), String> {
@@ -412,13 +420,23 @@ impl World {
         Ok(())
     }
 
-    /// 4.5: a command is carried out only if the device's own newest word allows it.
+    /// 4.5: a command is carried out only if the device's own newest word allows it: the
+    /// real fence.
     fn allowed(&self, i: usize, command: Command) -> bool {
-        let host = self.word_host(i);
-        match command {
-            Command::Play => host == Some(Some(i)),
-            Command::Start => host == Some(None),
-            Command::Adopt { from, .. } => host == Some(Some(from)),
+        let asked = match command {
+            Command::Play => Asked::Other,
+            Command::Start => Asked::Start,
+            Command::Adopt { from, .. } => Asked::Adopt { from: device_id(from) },
+        };
+        self.devices[i].rule.admits(asked).is_ok()
+    }
+
+    /// Where a Play pressed on device `i` goes, by the real rule: the host it names, if not
+    /// this device.
+    fn routed(&self, i: usize) -> Option<usize> {
+        match self.devices[i].rule.route(Pressed::Transport) {
+            Route::Host(host) => Some(host.get() as usize - 1).filter(|host| *host != i),
+            Route::Here | Route::Disabled => None,
         }
     }
 
@@ -469,13 +487,15 @@ impl World {
         let count = self.devices.len();
         for (i, device) in self.devices.iter().enumerate() {
             let line = device.line.as_ref();
-            let other_host = self.word_host(i).flatten().filter(|h| *h != i);
+            let taking_from = device.rule.may_take_from();
             actions.push(Action::Press(i));
             if device.intends && !device.sounding && !device.stalled {
                 actions.push(Action::Sound(i));
             }
-            if other_host.is_some() {
+            if self.routed(i).is_some() {
                 actions.push(Action::Follower(i));
+            }
+            if taking_from.is_some() {
                 actions.push(Action::Take(i));
                 actions.push(Action::TakePaused(i));
             }
@@ -554,10 +574,11 @@ impl World {
                 let device = &mut self.devices[i];
                 device.sounding = true;
                 device.sounded = true;
+                device.rule.sounding(true);
                 self.report(i, false);
             }
             Action::Follower(i) => {
-                if let Some(Some(host)) = self.word_host(i) {
+                if let Some(host) = self.routed(i) {
                     self.devices[host].commands.push_back(Command::Play);
                     self.expect(host, None);
                 }
@@ -588,12 +609,14 @@ impl World {
                     device.ended.push((act, self.now));
                 }
                 device.stalled = false;
+                device.rule.paused();
                 self.report(i, false);
             }
             Action::Stall(i) => {
                 // A stall suspends the expectation until it recovers (checked at rest).
                 self.devices[i].sounding = false;
                 self.devices[i].stalled = true;
+                self.devices[i].rule.sounding(false);
                 self.report(i, false);
             }
             Action::Fail(i) => {
@@ -606,9 +629,7 @@ impl World {
                 }
                 device.intends = false;
                 device.act = None;
-                if let Some(line) = device.line.as_mut() {
-                    line.claim = None;
-                }
+                device.rule.ended();
                 // It says how it now stands (4.2): no activation. To the judge that changes
                 // nothing, unless the device was itself the host under an older activation.
                 self.report(i, false);
@@ -620,21 +641,21 @@ impl World {
             Action::Recover(i) => {
                 self.devices[i].sounding = true;
                 self.devices[i].stalled = false;
+                self.devices[i].rule.sounding(true);
                 self.report(i, false);
             }
             Action::CarOn(i) => {
-                self.devices[i].in_car = true;
+                let now = self.now;
+                self.devices[i].rule.car(true, now as u64);
+                self.devices[i].in_car = self.devices[i].rule.in_car();
                 self.report(i, false);
             }
             Action::CarOff(i) => {
-                self.devices[i].in_car = false;
-                self.report(i, false);
+                // Taken as "not in the car" by the rule after five seconds of staying so.
+                let now = self.now;
+                self.devices[i].rule.car(false, now as u64);
             }
-            Action::Close(i, cause) => {
-                if let Some(line) = self.devices[i].line.take() {
-                    self.judge(Happened::Closed { line: line.id, cause, heard_at: self.now });
-                }
-            }
+            Action::Close(i, cause) => self.close_line(i, cause),
             Action::Reconnect(i) => self.reconnect(i),
             Action::Leave(i) => {
                 self.report(i, true);
@@ -642,15 +663,16 @@ impl World {
                 while self.devices[i].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
                     self.deliver_report(i)?;
                 }
-                if let Some(line) = self.devices[i].line.take() {
-                    self.judge(Happened::Closed { line: line.id, cause: Cause::DeviceClosed, heard_at: self.now });
-                }
+                self.close_line(i, Cause::DeviceClosed);
                 self.devices[i].left = true;
             }
             Action::Restart => {
                 self.kept = Kept::new();
+                let now = self.now;
                 for device in &mut self.devices {
-                    device.line = None;
+                    if let Some(line) = device.line.take() {
+                        device.rule.heard(Heard::Closed(client_line(line.id)), now as u64);
+                    }
                 }
             }
             Action::DeliverReport(i) => self.deliver_report(i)?,
@@ -666,13 +688,13 @@ impl World {
             Action::Advance(step) => {
                 self.now += step;
                 self.judge(Happened::Tick);
-                // A phone sounding in the car renews its lease every five seconds.
-                if step >= 5_000 {
-                    for i in 0..self.devices.len() {
-                        if self.devices[i].in_car && self.devices[i].sounding {
-                            self.report(i, false);
-                        }
-                    }
+                // The rule's own time: the car's five seconds, the renewal every five seconds
+                // while sounding in the car, a held view's ten.
+                let now = self.now;
+                for i in 0..self.devices.len() {
+                    self.devices[i].rule.tick(now as u64);
+                    self.devices[i].in_car = self.devices[i].rule.in_car();
+                    self.report(i, false);
                 }
             }
         }
@@ -776,6 +798,12 @@ impl World {
     }
 
     fn properties(&self) -> Result<(), String> {
+        // The model's player and the real rule agree on the activation each device holds.
+        for (i, device) in self.devices.iter().enumerate() {
+            if device.act != device.rule.act() {
+                return Err(format!("device {i}: the player holds {:?}, the rule {:?}", device.act, device.rule.act()));
+            }
+        }
         // A stalled player is not sounding; when it recovers it reports and is judged.
         let intending = self.devices.iter().filter(|d| d.intends && !d.stalled).count();
         if intending > 1 {
@@ -833,35 +861,10 @@ impl World {
     }
 }
 
-/// The device rule of 4.4, as the model applies it (the real one is core's `link`, slice
-/// C22): a device stops activation Z when its newest word does not name it the host under Z
-/// and has seen the **latest** report in which the device claimed Z on this line (as sounding
-/// or holding).
-///
-/// The design's 4.4 says the **first** such report. The model found that rule failing H2:
-/// a phone's ordinary report ties with an older start and is answered "stop"; its car report
-/// of the same activation, already written, then takes the seat (line 6) and stops the other
-/// device; the phone has stopped on the first answer, so neither plays, and the server names
-/// a host that does not hold its activation. With the latest claim the phone waits for the
-/// answer to its car report. (The lead's sketch of the fifth round said "latest"; put to the
-/// lead by S25.) A renewal cannot put a stop off for long: each is answered at once.
-fn stops(act: Option<Act>, claim: Option<u64>, word: &Word, me: DeviceId) -> bool {
-    match (act, claim) {
-        (Some(act), Some(claim)) => word.seen >= claim && !(word.device == Some(me) && word.act == Some(act)),
-        _ => false,
-    }
-}
-
-/// a7, against the model's device rule.
+/// a7, in the model with the real device rule (`link/host.rs` has its own a7 and a8): on the
+/// player's turn, a sounding device and the two words in turn.
 #[test]
 fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
-    let me = device_id(0);
-    let other = Word { n: 5, device: Some(device_id(1)), act: Act::new(77), away: false, car: false, seen: 6 };
-    assert!(!stops(Act::new(11), Some(7), &other, me), "the word has not seen the claim");
-    assert!(stops(Act::new(11), Some(7), &Word { seen: 7, ..other.clone() }, me));
-    let mine = Word { device: Some(me), act: Act::new(11), seen: 9, ..other };
-    assert!(!stops(Act::new(11), Some(7), &mine, me), "a word naming it under its activation");
-    // In the model, on the player's turn: a sounding device and the two words in turn.
     let mut world = World::new("AB", Ages::Known);
     world.apply(Action::Press(0)).unwrap();
     world.apply(Action::Sound(0)).unwrap();
@@ -880,21 +883,10 @@ fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
     world.write_word(0);
     world.deliver_word(0).unwrap();
     assert!(world.devices[0].intends, "not before the player's turn");
+    assert!(world.would_stop(0));
     world.player_turn(0);
     assert!(!world.devices[0].intends, "stopped on its turn, on the word that has seen its claim");
-}
-
-/// a8, against the model's device rule.
-#[test]
-fn a_stop_never_touches_a_newer_local_activation() {
-    let me = device_id(0);
-    let word = Word { n: 5, device: Some(device_id(1)), act: Act::new(77), away: false, car: false, seen: 9 };
-    // The first activation, claimed in report 8, is over.
-    assert!(stops(Act::new(11), Some(8), &word, me));
-    // The new one, claimed in report 10, plays on.
-    assert!(!stops(Act::new(21), Some(10), &word, me));
-    // A new one not yet claimed on the line plays on too.
-    assert!(!stops(Act::new(21), None, &word, me));
+    assert!(world.devices[0].rule.retired(Act::new(10).unwrap()), "the writer is fenced for it");
 }
 
 /// The re-check's finding 1, in the model: A plays and pauses, both reports held up; B is

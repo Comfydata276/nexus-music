@@ -273,6 +273,8 @@ pub struct Rule {
     car: Car,
     retired: VecDeque<Act>,
     owed: bool,
+    /// The last report taken on this line named an activation.
+    reported: bool,
     renew_at: Option<u64>,
 }
 
@@ -282,7 +284,7 @@ fn newer(line: LineId, than: LineId) -> bool {
 
 impl Rule {
     pub fn new(me: DeviceId) -> Self {
-        Self { me, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, renew_at: None }
+        Self { me, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, renew_at: None }
     }
 
     pub fn me(&self) -> DeviceId {
@@ -302,6 +304,7 @@ impl Rule {
                         self.drop_line(old, now_ms);
                     }
                     self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None, claim: None });
+                    self.reported = false;
                 }
             }
             Heard::NotJudging(line) => {
@@ -351,13 +354,16 @@ impl Rule {
     /// A new activation (4.1): a press here, a command carried out here that starts sound or
     /// different music, a move taken, the car. `started_ms` is when the person pressed (a
     /// take) or when this device began to carry the command out. `paused`: a paused move or
-    /// a pick held paused, which holds. Nothing is reported until it sounds, unless it holds.
+    /// a pick held paused, which holds. A new press is not reported until it sounds, unless
+    /// it holds; but if the last report named an activation, the server's picture of this
+    /// device names one it no longer holds (that sound has stopped, or that hold or pause is
+    /// over), and the new one is reported at once (4.2; the model's M1 and M2).
     pub fn activate(&mut self, act: Act, started_ms: u64, deliberate: bool, paused: bool) {
         self.play = Some(Playing { act, started_ms, deliberate, sounding: false, holding: paused });
         if let Some(current) = self.line.as_mut() {
             current.claim = None;
         }
-        if paused {
+        if paused || self.reported {
             self.owed = true;
         }
     }
@@ -473,7 +479,9 @@ impl Rule {
         }
         self.owed = false;
         self.renew_at = self.renewing().then(|| now_ms.saturating_add(RENEW_MS));
-        Some(self.state())
+        let state = self.state();
+        self.reported = state.act.is_some();
+        Some(state)
     }
 
     /// Hand the owed report, if any, to the line.
