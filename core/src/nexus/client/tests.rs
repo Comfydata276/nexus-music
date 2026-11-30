@@ -3294,8 +3294,8 @@ fn password_confirmation_is_live_and_requires_a_nonempty_exact_match() {
     use words::PasswordConfirmation as Confirmation;
     for (two, choice, words, can_submit) in [
         ("", Confirmation::Empty, "", false),
-        ("chosen", Confirmation::Mismatch, "Passwords don’t match.", false),
-        ("Chosen ", Confirmation::Mismatch, "Passwords don’t match.", false),
+        ("chosen", Confirmation::Mismatch, "The new password and its confirmation don't match.", false),
+        ("Chosen ", Confirmation::Mismatch, "The new password and its confirmation don't match.", false),
         ("Chosen", Confirmation::Match, "Passwords match.", true),
     ] {
         let result = Confirmation::compare("Chosen", two);

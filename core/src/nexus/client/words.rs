@@ -26,7 +26,7 @@ impl PasswordConfirmation {
     pub fn words(self) -> &'static str {
         match self {
             Self::Empty => "",
-            Self::Mismatch => "Passwords don’t match.",
+            Self::Mismatch => "The new password and its confirmation don't match.",
             Self::Match => "Passwords match.",
         }
     }
@@ -137,9 +137,9 @@ pub(super) fn password(state: PasswordState, wait_s: u64, offline: bool) -> Stri
     match state {
         PasswordState::Idle | PasswordState::Working => String::new(),
         PasswordState::Changed => "Your password is changed. Your other devices are signed out.".to_owned(),
-        PasswordState::WrongCurrent => "That isn't your present password.".to_owned(),
+        PasswordState::WrongCurrent => "That isn't your current password.".to_owned(),
         PasswordState::NotAllowed => password_rule(),
-        PasswordState::Differ => "The two new passwords are not the same.".to_owned(),
+        PasswordState::Differ => "The new password and its confirmation don't match.".to_owned(),
         PasswordState::Busy => busy(wait_s),
         PasswordState::TooManyTries => too_many_tries(wait_s),
         PasswordState::CantReach if offline => "Offline mode is on. Turn it off to change your password.".to_owned(),
