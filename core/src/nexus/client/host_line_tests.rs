@@ -96,10 +96,12 @@ fn the_current_socket_owns_claims_before_words_and_after_partial_acknowledgement
     grant(&mut client, second, 103);
     word(&mut client, open.line, 104, 2, 1);
     assert_eq!(client.line_latest_claim(open.line, act), Some(2), "latest claim beats older seen");
-    let retry = send(&host_event(&mut client, 105, HostLineEvent::NotWritten { permit: second }));
+    let retry = host_event(&mut client, 105, HostLineEvent::NotWritten { permit: second });
+    assert_eq!(retry.next_ms, Some(203));
     assert_eq!(client.line_latest_claim(open.line, act), Some(1));
-    let stalled = LineReport { sounding: false, deliberate: true, ..play(2, 206) };
-    assert!(sends(&report(&mut client, scope, 206, stalled)).is_empty());
+    let stalled = LineReport { sounding: false, deliberate: true, ..play(2, 202) };
+    assert!(sends(&report(&mut client, scope, 202, stalled)).is_empty());
+    let retry = send(&drive(&mut client, 203, LineEvent::Tick { scope }));
     grant(&mut client, retry, 207);
     assert_eq!(client.line_latest_claim(open.line, other), None, "a stalled start is no claim");
     assert_eq!(client.line_latest_claim(open.line, act), Some(1));
@@ -130,9 +132,9 @@ fn the_age_is_worked_out_at_the_write() {
     let (mut client, scope, open) = start_host(u64::MAX, play(1, 1));
     let pending = first_report(&mut client, open);
     assert_eq!(grant(&mut client, pending, 900).0.age_ms, Some(899));
-    let pending = send(&report(&mut client, scope, 901, play(2, 1_000)));
-    assert_eq!(grant(&mut client, pending, 950).0.age_ms, None);
-    word(&mut client, open.line, 951, 2, 2);
+    let pending = send(&report(&mut client, scope, 1_000, play(2, 1_200)));
+    assert_eq!(grant(&mut client, pending, 1_050).0.age_ms, None);
+    word(&mut client, open.line, 1_051, 2, 2);
     let pending = send(&report(&mut client, scope, 25_000, play(3, 1_000)));
     // A much later clock sample includes suspend time, but keeps the original instant.
     assert_eq!(grant(&mut client, pending, 25_900).0.age_ms, Some(24_900));
@@ -150,10 +152,12 @@ fn denied_and_expired_reports_retry_the_latest_state_with_new_numbers() {
     assert_eq!((sound.seq, sound.act), (3, line::Act::new(4)));
     // The driver can deny the write even after grant, provided no socket write was attempted.
     assert!(sends(&host_event(&mut client, 1_006, HostLineEvent::NotWritten { permit: first })).is_empty());
-    let fourth = send(&host_event(&mut client, 1_006, HostLineEvent::NotWritten { permit: third }));
-    let (sound, _) = grant(&mut client, fourth, 1_007);
+    let retry = host_event(&mut client, 1_006, HostLineEvent::NotWritten { permit: third });
+    assert_eq!(retry.next_ms, Some(1_105));
+    let fourth = send(&drive(&mut client, 1_105, LineEvent::Tick { scope }));
+    let (sound, _) = grant(&mut client, fourth, 1_107);
     assert_eq!((sound.seq, sound.act), (4, line::Act::new(4)));
-    word(&mut client, open.line, 1_008, 2, 4);
+    word(&mut client, open.line, 1_108, 2, 4);
     assert!(!cancelled(&drive(&mut client, 5_002, LineEvent::Tick { scope }), open.line));
 }
 
@@ -188,6 +192,37 @@ fn partial_acknowledgement_does_not_clear_or_extend_the_newer_report_deadline() 
     assert_eq!(received.next_ms, Some(7_000));
     assert!(!cancelled(&text(&mut client, open.line, 6_999, HEARTBEAT), open.line));
     assert!(cancelled(&word(&mut client, open.line, 7_000, 3, 2), open.line));
+}
+
+#[test]
+fn a_burst_of_two_hundred_states_is_paced_and_the_latest_is_acknowledged() {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+    let first = first_report(&mut client, open);
+    grant(&mut client, first, 3);
+    word(&mut client, open.line, 4, 2, 1);
+    let mut writes = vec![3];
+    let mut wake = None;
+    for index in 0..200 {
+        let at = 4 + index * 2;
+        let update = report(&mut client, scope, at, play(index + 2, at));
+        wake = update.next_ms;
+        if let [permit] = sends(&update)[..] {
+            let (sound, _) = grant(&mut client, permit, at);
+            writes.push(at);
+            word(&mut client, open.line, at, sound.seq + 1, sound.seq);
+        }
+    }
+    let at = wake.unwrap();
+    let last = send(&drive(&mut client, at, LineEvent::Tick { scope }));
+    let (sound, _) = grant(&mut client, last, at);
+    assert_eq!(sound.act, line::Act::new(201));
+    writes.push(at);
+    assert!(writes.len() < line::MAX_MESSAGES_PER_SECOND);
+    assert!(writes.windows(2).all(|pair| pair[1] - pair[0] >= 100));
+    let ack = word(&mut client, open.line, at + 1, sound.seq + 1, sound.seq);
+    assert!(matches!(&ack.effects[..], [LineEffect::Host(HostLineEffect::Word { word, .. })]
+        if word.seen == sound.seq));
+    assert!(!cancelled(&drive(&mut client, at + 5_001, LineEvent::Tick { scope }), open.line));
 }
 
 #[test]
@@ -326,9 +361,9 @@ fn resuming_during_terminal_leave_keeps_or_reopens_the_line() {
     let (sound, written) = grant(&mut client, pending, 8_002);
     assert!(sound.sounding && !sound.leaving && written.close_by_ms.is_none());
     word(&mut client, open.line, 8_003, 3, 2);
-    let quiet = send(&host_config(&mut client, scope, 8_004, 20_000, LineReport::default()));
-    grant(&mut client, quiet, 8_006);
-    word(&mut client, open.line, 8_007, 4, 3);
+    let quiet = send(&host_config(&mut client, scope, 8_104, 20_000, LineReport::default()));
+    grant(&mut client, quiet, 8_106);
+    word(&mut client, open.line, 8_107, 4, 3);
     let terminal = send(&drive(&mut client, 18_000, LineEvent::Tick { scope }));
     assert!(grant(&mut client, terminal, 18_001).0.leaving);
     let newer = play(3, 18_002);
@@ -393,12 +428,12 @@ fn explicit_leaving_with_an_open_ended_policy_has_a_bounded_write() {
     grant(&mut client, first, 3);
     word(&mut client, open.line, 4, 2, 1);
     let request = LineReport { leaving: true, ..LineReport::default() };
-    let permit = send(&report(&mut client, scope, 5, request));
-    let (sound, write) = grant(&mut client, permit, 6);
+    let permit = send(&report(&mut client, scope, 103, request));
+    let (sound, write) = grant(&mut client, permit, 104);
     assert!(sound.leaving);
-    assert_eq!(write.close_by_ms, Some(5_005));
-    assert!(cancelled(&host_event(&mut client, 7, HostLineEvent::Written { permit }), open.line));
-    assert!(opens(&report(&mut client, scope, 8, play(1, 8))));
+    assert_eq!(write.close_by_ms, Some(5_103));
+    assert!(cancelled(&host_event(&mut client, 105, HostLineEvent::Written { permit }), open.line));
+    assert!(opens(&report(&mut client, scope, 106, play(1, 106))));
 }
 
 #[test]

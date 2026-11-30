@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 const JUDGE_WITHIN_MS: u64 = 5_000;
 const REPORT_WITHIN_MS: u64 = 5_000;
 const REPORT_PERMIT_MS: u64 = 1_000;
+const REPORT_SPACING_MS: u64 = 100;
 const LEAVE_BEFORE_MS: u64 = 2_000;
 const MAX_UNSEEN_REPORTS: usize = line::MAX_MESSAGES_PER_SECOND * (REPORT_WITHIN_MS as usize / 1_000);
 // A Sound has two u64s, an optional u64 age, and five booleans.
@@ -292,6 +293,7 @@ struct HostSocket {
     pending: Option<ReportTicket>,
     unseen: VecDeque<UnseenReport>,
     seen_claims: HashMap<line::Act, u64>,
+    next_report_at: u64,
     closing: Option<(LinePermit, u64)>,
 }
 
@@ -306,6 +308,7 @@ impl HostSocket {
             pending: None,
             unseen: VecDeque::new(),
             seen_claims: HashMap::new(),
+            next_report_at: 0,
             closing: None,
         }
     }
@@ -366,11 +369,16 @@ impl HostSocket {
         self.closing.is_some() || self.report_due().is_some_and(|due| at_ms >= due)
     }
 
-    fn next_ms(&self) -> Option<u64> {
+    fn can_stage_report(&self) -> bool {
+        self.owed_since.is_some() && self.pending.is_none() && self.unseen.len() < MAX_UNSEEN_REPORTS
+    }
+
+    fn next_ms(&self, at_ms: u64) -> Option<u64> {
         if let Some((_, deadline)) = self.closing {
             return Some(deadline);
         }
-        [self.first_by, self.report_due(), self.pending.map(|ticket| ticket.expires)]
+        let pacing = (self.can_stage_report() && self.next_report_at > at_ms).then_some(self.next_report_at);
+        [self.first_by, self.report_due(), self.pending.map(|ticket| ticket.expires), pacing]
             .into_iter().flatten().min()
     }
 }
@@ -803,6 +811,7 @@ impl Client {
                 let body = ClientFrame::Sound(report.sound(ticket.seq, at_ms)).encode().ok()?;
                 let text = std::str::from_utf8(body.bytes()).ok()?;
                 host.owed_since = None;
+                host.next_report_at = at_ms.saturating_add(REPORT_SPACING_MS);
                 let claim = report.act.filter(|_| report.sounding || report.holding);
                 host.unseen.push_back(UnseenReport { ticket, owed_since, claim });
                 host.closing = close_by_ms.map(|deadline| (permit, deadline));
@@ -1253,7 +1262,7 @@ impl Client {
         if leaving {
             host.owe(at);
         }
-        if host.owed_since.is_none() || host.pending.is_some() || host.unseen.len() >= MAX_UNSEEN_REPORTS {
+        if !host.can_stage_report() || at < host.next_report_at {
             return;
         }
         let line = *id;
@@ -1311,7 +1320,7 @@ impl Client {
         });
         let frame_expiry = self.line.frames.iter().map(|frame| frame.expires).min();
         let host = self.line.connection.as_ref().and_then(|conn| conn.host.as_ref());
-        let host_due = host.and_then(HostSocket::next_ms);
+        let host_due = host.and_then(|host| host.next_ms(at));
         let leave = host.filter(|host| host.status == LineJudging::Judging && host.closing.is_none())
             .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
         [deadline, connection, self.line.reopen_at, self.line.reconcile_at,
