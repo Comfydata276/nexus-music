@@ -74,45 +74,89 @@ pub fn is_installer(name: &str) -> bool {
     name.contains("setup") && name.ends_with(".exe")
 }
 
-/// One release as GitHub lists it: its tag, its two flags and its assets' names.
+/// One asset of a release as GitHub lists it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Asset<'a> {
+    pub name: &'a str,
+    /// Its `browser_download_url`.
+    pub url: &'a str,
+    pub size: u64,
+    /// "sha256:<hex>", when GitHub gives one.
+    pub digest: Option<&'a str>,
+}
+
+/// One release as GitHub lists it: its tag, its two flags and its assets.
 #[derive(Debug, Clone, Default)]
 pub struct Listed<'a> {
     pub tag: &'a str,
     pub prerelease: bool,
     pub draft: bool,
-    pub assets: Vec<&'a str>,
+    pub assets: Vec<Asset<'a>>,
 }
 
-/// The release to offer: its place in the list, its version and whether it is a beta.
+/// The release to offer: its place in the list, its version, whether it is a beta, and
+/// the asset to install (its place in `assets`), if there is one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chosen {
     pub index: usize,
     pub version: Version,
     pub beta: bool,
+    pub installer: Option<usize>,
+}
+
+/// The installer a release offers on the stable channel, as before the channels: the first
+/// asset that looks like one. Its checksum is required later, by the download.
+fn first_installer(entry: &Listed<'_>) -> Option<usize> {
+    entry.assets.iter().position(|asset| is_installer(asset.name))
+}
+
+/// On the beta channel a release counts only with exactly one installer, and that one
+/// named for its version, with a size, a SHA-256 and this repository's download address.
+pub fn beta_installer(entry: &Listed<'_>, version: Version) -> Option<usize> {
+    let mut installers = entry.assets.iter().enumerate().filter(|(_, asset)| is_installer(asset.name));
+    let (index, asset) = installers.next()?;
+    if installers.next().is_some() {
+        return None;
+    }
+    let (major, minor, patch) = version;
+    let name = format!("NexusMusic-Setup-{major}.{minor}.{patch}.exe");
+    let url = format!("https://github.com/{REPO}/releases/download/v{major}.{minor}.{patch}/{name}");
+    let digest = asset.digest.and_then(|digest| digest.strip_prefix("sha256:"));
+    let hex = digest.is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    (asset.name == name && asset.url == url && asset.size > 0 && hex).then_some(index)
 }
 
 /// The highest version above `installed` among `listed`. Drafts and unreadable tags never
-/// count; betas (GitHub's pre-releases) count only when `beta` (the channel) is on, and
-/// only with an installer.
-/// A release keeps today's rule: offered even without one (its page is opened instead).
+/// count. With `beta` off (the stable channel's one latest release) the rules are those from
+/// before the channels: a release is offered even without an installer (its page opens).
+/// With `beta` on (the first page of all releases) releases and betas (GitHub's
+/// pre-releases) both count, but only with a valid installer (`beta_installer`).
 /// On a tie the release wins, then the earlier entry.
 pub fn choose(listed: &[Listed<'_>], installed: &str, beta: bool) -> Option<Chosen> {
     let installed = version(installed)?;
     let mut best: Option<Chosen> = None;
     for (index, entry) in listed.iter().enumerate() {
-        if entry.draft || (entry.prerelease && !(beta && entry.assets.iter().any(|a| is_installer(a)))) {
+        if entry.draft || (entry.prerelease && !beta) {
             continue;
         }
         let Some(found) = version(entry.tag) else { continue };
         if found <= installed {
             continue;
         }
+        let installer = if beta {
+            match beta_installer(entry, found) {
+                Some(installer) => Some(installer),
+                None => continue,
+            }
+        } else {
+            first_installer(entry)
+        };
         let better = match best {
             None => true,
             Some(best) => found > best.version || (found == best.version && best.beta && !entry.prerelease),
         };
         if better {
-            best = Some(Chosen { index, version: found, beta: entry.prerelease });
+            best = Some(Chosen { index, version: found, beta: entry.prerelease, installer });
         }
     }
     best
@@ -122,53 +166,75 @@ pub fn choose(listed: &[Listed<'_>], installed: &str, beta: bool) -> Option<Chos
 mod tests {
     use super::*;
 
-    fn listed<'a>(tag: &'a str, prerelease: bool, assets: &[&'a str]) -> Listed<'a> {
-        Listed { tag, prerelease, draft: false, assets: assets.to_vec() }
+    fn leak(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
     }
 
-    const SETUP: &[&str] = &["NexusMusic-0.0.0-portable.exe", "NexusMusic-Setup-0.0.0.exe"];
+    /// A release or beta as the release scripts publish it: a portable copy and an installer.
+    fn good(tag: &'static str, prerelease: bool) -> Listed<'static> {
+        let v = tag.trim_start_matches('v');
+        let name = leak(format!("NexusMusic-Setup-{v}.exe"));
+        let installer = Asset {
+            name,
+            url: leak(format!("https://github.com/{REPO}/releases/download/{tag}/{name}")),
+            size: 9,
+            digest: Some(leak(format!("sha256:{}", "ab".repeat(32)))),
+        };
+        let portable = Asset { name: leak(format!("NexusMusic-{v}-portable.exe")), url: "https://github.com/x", size: 9, digest: None };
+        Listed { tag, prerelease, draft: false, assets: vec![portable, installer] }
+    }
+
+    fn bare(tag: &'static str, prerelease: bool) -> Listed<'static> {
+        Listed { tag, prerelease, draft: false, assets: vec![] }
+    }
+
+    fn picked(list: &[Listed<'_>], installed: &str, beta: bool) -> Option<(usize, Version, bool)> {
+        choose(list, installed, beta).map(|c| (c.index, c.version, c.beta))
+    }
 
     #[test]
     fn only_releases_offer_the_highest_above_the_installed_one() {
-        let list = [listed("v0.41.5", false, SETUP), listed("v0.41.4", false, SETUP)];
+        let list = [good("v0.41.5", false), good("v0.41.4", false)];
         for on in [false, true] {
-            assert_eq!(choose(&list, "0.41.4", on), Some(Chosen { index: 0, version: (0, 41, 5), beta: false }));
+            assert_eq!(choose(&list, "0.41.4", on), Some(Chosen { index: 0, version: (0, 41, 5), beta: false, installer: Some(1) }));
             assert_eq!(choose(&list, "0.41.5", on), None);
             // Never down: an installed beta above every release is left alone.
             assert_eq!(choose(&list, "0.41.6", on), None);
         }
-        // A release without an installer is still offered, as today (its page opens).
-        assert_eq!(choose(&[listed("v0.41.6", false, &[])], "0.41.5", false).map(|c| c.index), Some(0));
+        // On stable, as before: a release without an installer is still offered (its page opens).
+        assert_eq!(choose(&[bare("v0.41.6", false)], "0.41.5", false).map(|c| (c.index, c.installer)), Some((0, None)));
+        // On beta every candidate needs its installer.
+        assert_eq!(choose(&[bare("v0.41.6", false)], "0.41.5", true), None);
     }
 
     #[test]
     fn a_newer_beta_is_offered_only_on_the_beta_channel() {
-        let list = [listed("v0.41.6", true, SETUP), listed("v0.41.5", false, SETUP)];
-        assert_eq!(choose(&list, "0.41.4", true), Some(Chosen { index: 0, version: (0, 41, 6), beta: true }));
-        assert_eq!(choose(&list, "0.41.5", true), Some(Chosen { index: 0, version: (0, 41, 6), beta: true }));
-        assert_eq!(choose(&list, "0.41.4", false), Some(Chosen { index: 1, version: (0, 41, 5), beta: false }));
-        assert_eq!(choose(&list, "0.41.5", false), None);
+        let list = [good("v0.41.6", true), good("v0.41.5", false)];
+        assert_eq!(picked(&list, "0.41.4", true), Some((0, (0, 41, 6), true)));
+        assert_eq!(picked(&list, "0.41.5", true), Some((0, (0, 41, 6), true)));
+        assert_eq!(picked(&list, "0.41.4", false), Some((1, (0, 41, 5), false)));
+        assert_eq!(picked(&list, "0.41.5", false), None);
     }
 
     #[test]
     fn a_beta_older_than_the_latest_release_loses_to_it() {
-        let list = [listed("v0.41.7", false, SETUP), listed("v0.41.6", true, SETUP)];
-        assert_eq!(choose(&list, "0.41.5", true), Some(Chosen { index: 0, version: (0, 41, 7), beta: false }));
+        let list = [good("v0.41.7", false), good("v0.41.6", true)];
+        assert_eq!(picked(&list, "0.41.5", true), Some((0, (0, 41, 7), false)));
         // In whatever order GitHub lists them.
-        let list = [listed("v0.41.6", true, SETUP), listed("v0.41.7", false, SETUP)];
-        assert_eq!(choose(&list, "0.41.5", true), Some(Chosen { index: 1, version: (0, 41, 7), beta: false }));
+        let list = [good("v0.41.6", true), good("v0.41.7", false)];
+        assert_eq!(picked(&list, "0.41.5", true), Some((1, (0, 41, 7), false)));
         // The same version as both: the release.
-        let list = [listed("v0.41.7", true, SETUP), listed("v0.41.7", false, SETUP)];
-        assert_eq!(choose(&list, "0.41.5", true).map(|c| (c.index, c.beta)), Some((1, false)));
+        let list = [good("v0.41.7", true), good("v0.41.7", false)];
+        assert_eq!(picked(&list, "0.41.5", true).map(|c| (c.0, c.2)), Some((1, false)));
     }
 
     #[test]
     fn drafts_never_count() {
-        let mut draft = listed("v0.42.0", false, SETUP);
+        let mut draft = good("v0.42.0", false);
         draft.draft = true;
-        let mut beta_draft = listed("v0.42.1", true, SETUP);
+        let mut beta_draft = good("v0.42.1", true);
         beta_draft.draft = true;
-        let list = [beta_draft, draft, listed("v0.41.5", false, SETUP)];
+        let list = [beta_draft, draft, good("v0.41.5", false)];
         for on in [false, true] {
             assert_eq!(choose(&list, "0.41.4", on).map(|c| c.version), Some((0, 41, 5)));
         }
@@ -176,20 +242,51 @@ mod tests {
 
     #[test]
     fn a_beta_without_an_installer_is_passed_over() {
-        let list = [
-            listed("v0.41.8", true, &[]),
-            listed("v0.41.7", true, &["NexusMusic-0.41.7-portable.exe", "notes.txt", "Setup.zip"]),
-            listed("v0.41.6", true, &["nexusmusic-SETUP-0.41.6.EXE"]),
+        let mut portable_only = good("v0.41.8", true);
+        portable_only.assets.truncate(1);
+        let list = [bare("v0.41.9", true), portable_only, good("v0.41.6", true)];
+        assert_eq!(picked(&list, "0.41.5", true), Some((2, (0, 41, 6), true)));
+    }
+
+    /// The review's cases: a wrong, doubled or unverifiable installer must not win, and must
+    /// not hide an older beta that is sound.
+    #[test]
+    fn only_one_sound_installer_named_for_its_version_makes_a_candidate() {
+        let sound = good("v0.41.6", true);
+        assert_eq!(choose(&[sound.clone()], "0.41.5", true).map(|c| c.installer), Some(Some(1)));
+        let spoilt: Vec<(&str, Box<dyn Fn(&mut Listed<'static>)>)> = vec![
+            ("another version's name", Box::new(|l| l.assets[1].name = "NexusMusic-Setup-0.41.6.exe")),
+            ("a name merely containing setup", Box::new(|l| l.assets[1].name = "setup.exe")),
+            ("a lower-case name", Box::new(|l| l.assets[1].name = "nexusmusic-setup-0.41.7.exe")),
+            ("two installers", Box::new(|l| { let twin = l.assets[1]; l.assets.push(twin) })),
+            ("a second, differently named installer", Box::new(|l| l.assets.push(Asset { name: "Other-Setup.exe", ..l.assets[1] }))),
+            ("no digest", Box::new(|l| l.assets[1].digest = None)),
+            ("a digest of another kind", Box::new(|l| l.assets[1].digest = Some("sha512:abcd"))),
+            ("a short digest", Box::new(|l| l.assets[1].digest = Some("sha256:abcd"))),
+            ("a digest that isn't hex", Box::new(|l| l.assets[1].digest = Some(leak(format!("sha256:{}", "zz".repeat(32)))))),
+            ("size zero", Box::new(|l| l.assets[1].size = 0)),
+            ("another tag's download", Box::new(|l| l.assets[1].url = leak(format!(
+                "https://github.com/{REPO}/releases/download/v0.41.6/NexusMusic-Setup-0.41.7.exe")))),
+            ("another repository", Box::new(|l| l.assets[1].url = "https://github.com/someone/else/releases/download/v0.41.7/NexusMusic-Setup-0.41.7.exe")),
+            ("another host", Box::new(|l| l.assets[1].url = leak(format!(
+                "https://objects.githubusercontent.com/{REPO}/releases/download/v0.41.7/NexusMusic-Setup-0.41.7.exe")))),
         ];
-        assert_eq!(choose(&list, "0.41.5", true).map(|c| (c.index, c.version)), Some((2, (0, 41, 6))));
+        for (what, spoil) in spoilt {
+            let mut newer = good("v0.41.7", true);
+            spoil(&mut newer);
+            let list = [newer, sound.clone()];
+            assert_eq!(picked(&list, "0.41.5", true), Some((1, (0, 41, 6), true)), "{what}");
+            // The stable channel's rules are those from before the channels.
+            assert_eq!(picked(&list, "0.41.5", false), None, "{what}");
+        }
     }
 
     #[test]
     fn malformed_tags_are_passed_over() {
         let list = [
-            listed("nightly", true, SETUP), listed("v0.42", true, SETUP), listed("v0.42.0-rc1", true, SETUP),
-            listed("v0.42.0.1", false, SETUP), listed("", false, SETUP), listed("v-1.0.0", false, SETUP),
-            listed("v99999999999.0.0", false, SETUP), listed("v0.41.6", true, SETUP),
+            good("nightly", true), good("v0.42", true), good("v0.42.0-rc1", true),
+            good("v0.42.0.1", false), good("", false), good("v-1.0.0", false),
+            good("v99999999999.0.0", false), good("v0.41.6", true),
         ];
         assert_eq!(choose(&list, "0.41.5", true).map(|c| c.index), Some(7));
         assert_eq!(choose(&list, "0.41.5", false), None);
@@ -199,20 +296,19 @@ mod tests {
 
     #[test]
     fn versions_compare_as_numbers() {
-        let list = [listed("v0.41.9", true, SETUP), listed("v0.41.10", true, SETUP), listed("v0.9.99", false, SETUP)];
+        let list = [good("v0.41.9", true), good("v0.41.10", true), good("v0.9.99", false)];
         assert_eq!(choose(&list, "0.41.8", true).map(|c| c.version), Some((0, 41, 10)));
         assert_eq!(choose(&list, "0.41.9", true).map(|c| c.index), Some(1));
-        assert_eq!(choose(&[listed("v1.0.0", false, SETUP)], "0.99.99", false).map(|c| c.version), Some((1, 0, 0)));
-        assert_eq!(choose(&[listed("v0.41.9", false, SETUP)], "0.41.10", true), None);
+        assert_eq!(choose(&[good("v1.0.0", false)], "0.99.99", false).map(|c| c.version), Some((1, 0, 0)));
+        assert_eq!(choose(&[good("v0.41.9", false)], "0.41.10", true), None);
     }
 
     #[test]
-    fn a_first_page_full_of_beta_still_finds_the_highest() {
+    fn a_first_page_full_of_betas_still_finds_the_highest() {
         // More than a page of betas since the last release: the page holds the newest,
         // which are the highest, and the release beyond it is lower anyway.
-        let tags: Vec<String> = (0..LIST_PAGE).map(|n| format!("v0.42.{}", 20 - n)).collect();
-        let list: Vec<Listed> = tags.iter().map(|tag| listed(tag, true, SETUP)).collect();
-        assert_eq!(choose(&list, "0.41.5", true).map(|c| (c.index, c.version)), Some((0, (0, 42, 20))));
+        let list: Vec<Listed> = (0..LIST_PAGE).map(|n| good(leak(format!("v0.42.{}", 20 - n)), true)).collect();
+        assert_eq!(picked(&list, "0.41.5", true), Some((0, (0, 42, 20), true)));
         assert_eq!(choose(&list, "0.41.5", false), None);
         assert_eq!(choose(&[], "0.41.5", true), None);
     }
@@ -226,7 +322,7 @@ mod tests {
         let newer = |a: &str, b: &str| matches!((version(a), version(b)), (Some(a), Some(b)) if a > b);
         assert!(newer("v0.4.0", "0.3.0") && newer("0.10.0", "0.9.5") && newer("1.0.0", "0.99.99"));
         assert!(!newer("0.3.0", "0.3.0") && !newer("0.2.9", "0.3.0") && !newer("nightly", "0.3.0"));
-        assert!(is_installer("NexusMusic-Setup-0.4.0.exe"));
+        assert!(is_installer("NexusMusic-Setup-0.4.0.exe") && is_installer("nexusmusic-SETUP-0.41.6.EXE"));
         assert!(!is_installer("NexusMusic-0.4.0-portable.exe"));
     }
 

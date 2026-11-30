@@ -124,24 +124,40 @@ impl Drop for Server {
     }
 }
 
-const LIST: &str = r#"[
-    {"tag_name":"v99.2.0","prerelease":true,"draft":true,"assets":[{"name":"NexusMusic-Setup-99.2.0.exe","browser_download_url":"https://x/d.exe","size":1}]},
-    {"tag_name":"v99.1.5","prerelease":true,"draft":false,"assets":[{"name":"NexusMusic-99.1.5-portable.exe","browser_download_url":"https://x/p.exe","size":1}]},
-    7, {"tag_name":"v99.1.9"}, {"tag_name":"v99.1.8","prerelease":"yes","draft":false},
-    {"tag_name":"v99.1.0","prerelease":true,"draft":false,"assets":[
-        {"name":"NexusMusic-Setup-99.1.0.exe","browser_download_url":"https://x/s.exe","size":9,"digest":"sha256:AB"}]},
-    {"tag_name":"v99.0.0","prerelease":false,"draft":false,"assets":[]}
-]"#;
+/// A release as `scripts/release-beta` publishes it, as the list gives it.
+fn entry(tag: &str, prerelease: bool) -> serde_json::Value {
+    let v = tag.trim_start_matches('v');
+    serde_json::json!({
+        "tag_name": tag, "prerelease": prerelease, "draft": false,
+        "html_url": format!("https://github.com/{REPO}/releases/tag/{tag}"),
+        "assets": [
+            {"name": format!("NexusMusic-{v}-portable.exe"), "size": 1,
+             "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/NexusMusic-{v}-portable.exe")},
+            {"name": format!("NexusMusic-Setup-{v}.exe"), "size": 9, "digest": format!("sha256:{}", "AB".repeat(32)),
+             "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/NexusMusic-Setup-{v}.exe")}]})
+}
+
+fn list() -> String {
+    let mut draft = entry("v99.2.0", true);
+    draft["draft"] = true.into();
+    let mut portable_only = entry("v99.1.5", true);
+    portable_only["assets"].as_array_mut().unwrap().pop();
+    serde_json::json!([draft, portable_only, 7, {"tag_name": "v99.1.9"},
+        {"tag_name": "v99.1.8", "prerelease": "yes", "draft": false}, entry("v99.1.0", true), entry("v99.0.0", false)])
+        .to_string()
+}
 
 #[test]
 fn the_beta_channel_reads_the_list_and_offers_the_highest_with_an_installer() {
-    let api = Server::new(|_| answer("200 OK", "", LIST));
+    let api = Server::new(|_| answer("200 OK", "", &list()));
     let release = api.check_beta().unwrap().unwrap();
     assert_eq!(release.version, "99.1.0");
     assert!(release.beta);
     assert_eq!(release.page, format!("https://github.com/{REPO}/releases/tag/v99.1.0"));
     let installer = release.installer.unwrap();
-    assert_eq!((installer.url.as_str(), installer.size, installer.sha256.as_deref()), ("https://x/s.exe", 9, Some("ab")));
+    assert_eq!(installer.url, format!("https://github.com/{REPO}/releases/download/v99.1.0/NexusMusic-Setup-99.1.0.exe"));
+    assert_eq!((installer.name.as_str(), installer.size), ("NexusMusic-Setup-99.1.0.exe", 9));
+    assert_eq!(installer.sha256, Some("ab".repeat(32)));
     let log = api.requests.lock().unwrap();
     assert_eq!(log.len(), 1);
     assert!(log[0].starts_with("GET /releases?per_page=10 HTTP/1.1\r\n"));
@@ -149,15 +165,20 @@ fn the_beta_channel_reads_the_list_and_offers_the_highest_with_an_installer() {
 }
 
 #[test]
-fn the_beta_channel_takes_the_release_over_an_older_beta_and_refuses_a_non_list() {
-    let api = Server::new(|i| match i {
-        0 => answer("200 OK", "", r#"[{"tag_name":"v99.0.1","prerelease":true,"draft":false,"assets":[{"name":"Setup.exe","browser_download_url":"https://x/s.exe","size":1}]},
-            {"tag_name":"v99.0.2","prerelease":false,"draft":false}]"#),
+fn the_beta_channel_passes_over_an_unsound_installer_for_a_sound_older_one() {
+    let mut doubled = entry("v99.0.3", true);
+    let twin = doubled["assets"][1].clone();
+    doubled["assets"].as_array_mut().unwrap().push(twin);
+    let mut elsewhere = entry("v99.0.2", true);
+    elsewhere["assets"][1]["browser_download_url"] = format!("https://github.com/{REPO}/releases/download/v99.0.1/NexusMusic-Setup-99.0.2.exe").into();
+    let body = serde_json::json!([doubled, elsewhere, entry("v99.0.1", true)]).to_string();
+    let api = Server::new(move |i| match i {
+        0 => answer("200 OK", "", &body),
         1 => answer("200 OK", "", "[]"),
         _ => answer("200 OK", "", RELEASE),
     });
     let release = api.check_beta().unwrap().unwrap();
-    assert_eq!((release.version.as_str(), release.beta, release.installer.is_none()), ("99.0.2", false, true));
+    assert_eq!((release.version.as_str(), release.beta), ("99.0.1", true));
     assert_eq!(api.check_beta(), Ok(None));
     assert_eq!(api.check_beta(), Err(CheckError::InvalidRelease));
 }

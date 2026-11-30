@@ -86,29 +86,30 @@ fn agent() -> ureq::Agent {
 }
 
 fn listed(api: &ApiRelease, prerelease: bool, draft: bool) -> update::Listed<'_> {
-    update::Listed {
-        tag: &api.tag_name,
-        prerelease,
-        draft,
-        assets: api.assets.iter().map(|asset| asset.name.as_str()).collect(),
-    }
+    let assets = api.assets.iter().map(|asset| update::Asset {
+        name: &asset.name,
+        url: &asset.browser_download_url,
+        size: asset.size,
+        digest: asset.digest.as_deref(),
+    });
+    update::Listed { tag: &api.tag_name, prerelease, draft, assets: assets.collect() }
 }
 
-fn release_from(api: ApiRelease, beta: bool) -> Option<Release> {
-    let (major, minor, patch) = update::version(&api.tag_name)?;
+/// The offer for the release core chose, with the installer core chose (by its place).
+fn release_from(api: ApiRelease, chosen: update::Chosen) -> Release {
+    let (major, minor, patch) = chosen.version;
     let version = format!("{major}.{minor}.{patch}");
     let page = format!("https://github.com/{REPO}/releases/tag/v{version}");
-    let installer = api
-        .assets
-        .into_iter()
-        .find(|asset| update::is_installer(&asset.name))
+    let installer = chosen
+        .installer
+        .and_then(|index| api.assets.into_iter().nth(index))
         .map(|asset| Installer {
             sha256: asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase),
             url: asset.browser_download_url,
             name: asset.name,
             size: asset.size,
         });
-    Some(Release { version, page, installer, beta })
+    Release { version, page, installer, beta: chosen.beta }
 }
 
 #[derive(Debug, PartialEq)]
@@ -253,7 +254,7 @@ fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Durati
         // GitHub's latest release is never a draft or a pre-release.
         let api = api.map_err(|_| CheckError::InvalidRelease)?;
         let chosen = update::choose(&[listed(&api, false, false)], installed, false);
-        return Ok(chosen.and_then(|_| release_from(api, false)));
+        return Ok(chosen.map(|chosen| release_from(api, chosen)));
     }
     let list: Result<Vec<ListEntry>, _> = serde_json::from_reader(reader);
     if Instant::now() >= deadline {
@@ -266,7 +267,7 @@ fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Durati
         .collect();
     let view: Vec<_> = list.iter().map(|entry| listed(&entry.release, entry.prerelease, entry.draft)).collect();
     let Some(chosen) = update::choose(&view, installed, true) else { return Ok(None) };
-    Ok(release_from(list.swap_remove(chosen.index).release, chosen.beta))
+    Ok(Some(release_from(list.swap_remove(chosen.index).release, chosen)))
 }
 
 const NO_CHECKSUM: &str =
@@ -391,7 +392,8 @@ mod tests {
                  "digest":"sha256:ABCDEF"}]}"#,
         )
         .unwrap();
-        let release = release_from(api, false).unwrap();
+        let chosen = update::choose(&[listed(&api, false, false)], "0.3.0", false).unwrap();
+        let release = release_from(api, chosen);
         assert!(!release.beta);
         assert_eq!(release.version, "0.4.0");
         let installer = release.installer.unwrap();
