@@ -654,3 +654,41 @@ fn steer_mode_does_not_read_one_host_answers() {
         node.turn(NOW + 60_000, |device, turn| device.poll(None, turn));
     }
 }
+
+/// Review MUST 1, the reviewer's trace: a steering device asks for a Full; a speaking-2 peer
+/// answers with an otherwise valid Full that carries `"can_start": null` and a member nobody
+/// knows. The steering device reads it and its view is updated, as before.
+#[test]
+fn a_speaking_2_full_with_unknown_members_is_read_in_steer_mode() {
+    let mut node = Node::new(&pc(), vec![phone()], Mode::Steer);
+    let mut other = Node::new(&phone(), vec![pc()], Mode::Steer);
+    let phone_peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    let look = node.turn(NOW, |device, turn| device.ask(phone_peer, LiveAsk::Look(Want::Full), nonce(90), turn)).unwrap();
+    let LiveEffect::Send { peer: asked, .. } = look else { unreachable!() };
+    let state = other.turn(NOW, |device, turn| device.state(Want::Full, turn));
+    let mut body: serde_json::Value = serde_json::from_slice(state.payload().unwrap().bytes()).unwrap();
+    body["can_start"] = serde_json::Value::Null;
+    body["elsewhere"] = serde_json::json!({"x": 1});
+    let reply = ToPeer { to: node.own.place, nonce: asked.nonce, kind: PeerKind::Answer, number: asked.number,
+        payload: line::Payload::read(body.to_string().as_bytes()).unwrap() };
+    let effects = node.turn(NOW, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, reply.forward(&phone())), turn));
+    assert!(matches!(&effects[..], [LiveEffect::Answered { answer: None, .. }]), "{effects:?}");
+    let heard = node.device.peer(phone_peer).and_then(|peer| peer.state.as_ref()).expect("the Full was read");
+    assert!(heard.view.is_some() && heard.state.can_start.is_none());
+}
+
+/// Steer mode does not keep one-host mode's members, even when a peer says them.
+#[test]
+fn steer_mode_drops_one_host_members_it_is_sent() {
+    let mut node = Node::new(&pc(), vec![phone()], Mode::Steer);
+    let mut other = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let phone_peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    let look = node.turn(NOW, |device, turn| device.ask(phone_peer, LiveAsk::Look(Want::Brief), nonce(91), turn)).unwrap();
+    let LiveEffect::Send { peer: asked, .. } = look else { unreachable!() };
+    let state = other.turn(NOW, |device, turn| device.state(Want::Brief, turn));
+    assert_eq!(state.can_start, Some(true));
+    let reply = ToPeer { to: node.own.place, nonce: asked.nonce, kind: PeerKind::Answer, number: asked.number, payload: state.payload().unwrap() };
+    node.turn(NOW, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, reply.forward(&phone())), turn));
+    let heard = node.device.peer(phone_peer).and_then(|peer| peer.state.as_ref()).expect("read, with the update row's number");
+    assert_eq!((heard.state.speaks, heard.state.can_start), (3, None));
+}

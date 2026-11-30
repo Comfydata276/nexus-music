@@ -700,6 +700,14 @@ impl LiveDevice {
             return Vec::new();
         }
         let id = |number| AskId { peer, number, nonce: frame.nonce };
+        // Steer mode reads a state exactly as it always has: one-host mode's members are not its.
+        let steer = !self.one_host_mode();
+        let plain = |state: Option<LiveState>| state.map(|state| if steer { LiveState { can_start: None, ..state } } else { state });
+        let decoded = match decoded {
+            PeerPayload::Answer(answer, state) => PeerPayload::Answer(answer, plain(state)),
+            PeerPayload::State(state) => PeerPayload::State(plain(state)),
+            other => other,
+        };
         match (decoded, frame.number) {
             (PeerPayload::Ask(ask), Some(number)) => self.receive_ask(id(number), frame, ask, turn),
             (PeerPayload::Answer(answer, state), Some(number)) => {

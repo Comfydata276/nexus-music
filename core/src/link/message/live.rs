@@ -159,10 +159,9 @@ impl LiveState {
                 Some(queue) => Some(Handed::read(queue)?),
                 None => None,
             },
-            can_start: match fields.get("can_start") {
-                Some(can_start) => Some(can_start.as_bool()?),
-                None => None,
-            },
+            // One-host mode's member: never a reason to refuse a state (a steering reader ignored
+            // every member it did not know); a value that is not a flag is as good as absent.
+            can_start: fields.get("can_start").and_then(Value::as_bool),
         })
     }
 }
@@ -227,6 +226,8 @@ impl LiveAnswer {
                 usize::try_from(count.as_u64()?).ok()
                     .filter(|count| (1..=super::super::command::MOST_ADDED).contains(count))?,
             )),
+            // `not_host` is one-host mode's; the steering reader of `Why` does not know it.
+            (key, Value::String(why)) if key == "refused" && why == "not_host" => Some(Self::Refused(Why::NotHost)),
             (key, Value::String(why)) if key == "refused" => Some(Self::Refused(Why::read(why)?)),
             _ => None,
         }?;
@@ -243,5 +244,54 @@ impl serde::Serialize for At {
 impl serde::Serialize for Why {
     fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
         out.serialize_str(self.text())
+    }
+}
+
+/// Review MUST 1: what steer mode writes and reads is as it was before one-host mode.
+#[cfg(test)]
+mod steer_is_unchanged {
+    use super::*;
+
+    fn against() -> Against {
+        Against { at: At { generation: 3, minute: 7 }, queue_number: 9 }
+    }
+
+    #[test]
+    fn a_steering_ask_is_written_byte_for_byte_as_before() {
+        for command in [Command::Play, Command::Seek { to: 12.5 }, Command::Adopt(super::super::super::command::Adopt::fitted(&["a".into(), "b".into()], 1, 0, 3.0, "c").unwrap().0)] {
+            // The encoding before one-host mode: the relay's `do`, with the queue number.
+            let mut before = Value::Object(fields(Ask::Do { command: command.clone(), at: against().at }.text().as_bytes()).unwrap());
+            before["queue_number"] = json!(against().queue_number);
+            let ask = LiveAsk::Do { command, against: against() };
+            assert_eq!(ask.payload().unwrap().bytes(), before.to_string().as_bytes());
+        }
+        let look = LiveAsk::Look(Want::Full);
+        assert_eq!(look.payload().unwrap().bytes(), json!({"t": "look", "want": "full", "speaks": SPEAKS}).to_string().as_bytes());
+    }
+
+    #[test]
+    fn a_state_with_members_it_does_not_know_is_read() {
+        let state = json!({"speaks": 2, "at": [3, 7], "queue_number": 9, "can_set_volume": true, "busy": false,
+            "playing": true, "title": "t", "artist": "a", "steering": "", "can_start": null, "elsewhere": [1, 2]});
+        let read = LiveState::read(&Payload::read(state.to_string().as_bytes()).unwrap()).unwrap();
+        assert_eq!((read.speaks, read.playing, read.can_start), (2, true, None));
+        let flagged = json!({"speaks": 2, "at": [3, 7], "queue_number": 9, "can_set_volume": true, "busy": false,
+            "playing": true, "title": "t", "artist": "a", "steering": "", "can_start": "yes"});
+        assert!(LiveState::read(&Payload::read(flagged.to_string().as_bytes()).unwrap()).is_some_and(|state| state.can_start.is_none()));
+    }
+
+    #[test]
+    fn one_host_words_are_not_steering_words() {
+        // The application's command reader is the steering set; one-host mode's is its own.
+        assert_eq!(Command::from_value(&json!({"do": "start"})), None);
+        assert_eq!(Command::from_value_one_host(&json!({"do": "start"})), Some(Command::Start));
+        let adopt = super::super::super::command::Adopt::fitted(&["a".into()], 0, 0, 0.0, "").unwrap().0;
+        let paused = Command::AdoptPaused(adopt.clone()).value();
+        assert_eq!(Command::from_value(&paused), Some(Command::Adopt(adopt.clone())), "as before: `paused` is not known");
+        assert_eq!(Command::from_value_one_host(&paused), Some(Command::AdoptPaused(adopt)));
+        // `not_host` is read only as a live answer's refusal; the relay's reader does not know it.
+        assert_eq!(Why::read("not_host"), None);
+        let refused = Payload::read(br#"{"refused":"not_host"}"#).unwrap();
+        assert_eq!(LiveAnswer::read(&refused), Some(LiveAnswer::Refused(Why::NotHost)));
     }
 }
