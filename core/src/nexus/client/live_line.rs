@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
-use crate::nexus::wire::Value;
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 
@@ -71,8 +70,11 @@ impl LineReport {
         }
     }
 
-    fn valid(self) -> bool {
-        self.sound(1, Some(u64::MAX)).check().is_ok()
+    fn normalized(self) -> Self {
+        if self.act.is_none() {
+            return Self { car: self.car, leaving: self.leaving, ..Self::default() };
+        }
+        Self { holding: self.holding && !self.sounding, ..self }
     }
 }
 
@@ -925,8 +927,8 @@ impl Client {
         let mut update = LineUpdate::default();
         self.fence_line();
         let current = match &event {
-            LineEvent::Host(HostLineEvent::Configure { scope, report, .. } | HostLineEvent::Report { scope, report }) =>
-                self.same_line_scope(*scope) && report.valid(),
+            LineEvent::Host(HostLineEvent::Configure { scope, .. } | HostLineEvent::Report { scope, .. }) =>
+                self.same_line_scope(*scope),
             LineEvent::Host(HostLineEvent::NotWritten { permit } | HostLineEvent::Written { permit }) => self.line.accepts(permit.line),
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
             | LineEvent::CheckHello { scope } | LineEvent::SharingWaiting { scope, .. } | LineEvent::Refresh { scope }
@@ -944,9 +946,9 @@ impl Client {
                     self.line.configure(Policy { scope, steering, sharing, until: eligible_until_ms, report: None }, cursors);
                 }
                 LineEvent::Host(HostLineEvent::Configure { scope, sharing, eligible_until_ms, cursors, report }) => {
-                    self.line.configure(Policy { scope, steering: true, sharing, until: eligible_until_ms, report: Some(report) }, cursors);
+                    self.line.configure(Policy { scope, steering: true, sharing, until: eligible_until_ms, report: Some(report.normalized()) }, cursors);
                 }
-                LineEvent::Host(HostLineEvent::Report { report, .. }) => self.line.update_report(report),
+                LineEvent::Host(HostLineEvent::Report { report, .. }) => self.line.update_report(report.normalized()),
                 LineEvent::Host(HostLineEvent::NotWritten { permit }) => {
                     if let Some(host) = self.line.host_mut() {
                         host.not_written(permit);

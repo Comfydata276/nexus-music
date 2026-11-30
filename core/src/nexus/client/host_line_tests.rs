@@ -462,6 +462,38 @@ fn explicit_leaving_with_an_open_ended_policy_has_a_bounded_write() {
 }
 
 #[test]
+fn a_stop_with_leftover_start_fields_is_sent_as_a_stop() {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+    let first = first_report(&mut client, open);
+    grant(&mut client, first, 3);
+    word(&mut client, open.line, 4, 2, 1);
+    let stop = LineReport { act: None, car: true, deliberate: true, started_at_ms: Some(0), ..LineReport::default() };
+    let pending = send(&report(&mut client, scope, 103, stop));
+    let (sound, written) = grant(&mut client, pending, 104);
+    assert_eq!(written.report, LineReport { car: true, ..LineReport::default() });
+    assert!(sound.car && !sound.sounding && !sound.holding && !sound.deliberate);
+    assert_eq!((sound.act, sound.age_ms), (None, None));
+    let answer = word(&mut client, open.line, 105, 3, sound.seq);
+    assert!(matches!(&answer.effects[..], [LineEffect::Host(HostLineEffect::Word { word, .. })]
+        if word.seen == sound.seq));
+}
+
+#[test]
+fn contradictory_report_flags_are_tidied_in_configuration_and_updates() {
+    let invalid = LineReport { act: None, holding: true, ..play(1, 0) };
+    let (mut client, scope, open) = start_host(u64::MAX, invalid);
+    let first = first_report(&mut client, open);
+    assert_eq!(grant(&mut client, first, 3).1.report, LineReport::default());
+    word(&mut client, open.line, 4, 2, 1);
+    let invalid = LineReport { holding: true, ..play(2, 103) };
+    let next = send(&report(&mut client, scope, 103, invalid));
+    let (sound, written) = grant(&mut client, next, 104);
+    assert!(sound.sounding && !sound.holding);
+    assert_eq!(written.report, play(2, 103));
+    assert_eq!(client.line_latest_claim(open.line, line::Act::new(2).unwrap()), Some(sound.seq));
+}
+
+#[test]
 fn json_one_host_events_and_report_grants_are_typed() {
     let mut client = Client::default();
     start(&mut client, 10, true);
