@@ -54,6 +54,8 @@ struct Player {
     holding: bool,
     /// Refuses the next stop (`Pause` or `Moved`), which the player interface allows.
     refuse_stop: bool,
+    /// A Pause from another device was carried out here.
+    paused_by_command: bool,
 }
 
 const AHEAD: [&str; 2] = ["a1", "a2"];
@@ -99,6 +101,7 @@ impl LivePlayer for Player {
             }
             Command::Pause | Command::Moved if !self.intends && !self.holding => Carried::AlreadySo,
             Command::Pause | Command::Moved => {
+                self.paused_by_command |= matches!(command, Command::Pause);
                 self.intends = false;
                 self.sounding = false;
                 self.stalled = false;
@@ -312,6 +315,10 @@ impl World {
         let mut result = f(&mut dev.device, &mut LiveTurn { now_ms: now, authorized: &authorized, player: &mut dev.player });
         let effects = result.take();
         self.effects(i, effects);
+        // A pause carried out on the host clears what was expected (as the judge's model has it).
+        if std::mem::take(&mut self.devs[i].player.paused_by_command) {
+            self.cancel();
+        }
         self.sync(i);
         result
     }
@@ -469,6 +476,9 @@ impl World {
     fn start_here(&mut self, i: usize, deliberate: bool) {
         let now = self.now;
         let dev = &mut self.devs[i];
+        // A choice made on the player here: the order of choices moves on, as the app's Ways
+        // tell the device.
+        dev.device.counted(crate::ways::Owed { count: true, claim: true });
         dev.player.queue += 1;
         dev.player.intends = true;
         dev.player.sounding = false;
@@ -622,6 +632,7 @@ impl World {
             }
             Pause(i) => {
                 let dev = &mut self.devs[i];
+                dev.device.counted(crate::ways::Owed { count: true, claim: true });
                 dev.player.intends = false;
                 dev.player.sounding = false;
                 dev.player.stalled = false;
@@ -681,6 +692,11 @@ impl World {
             FPlayThis(i) => {
                 let nonce = self.nonce();
                 self.expect(i, false);
+                let host = match self.route(i, Pressed::Song) {
+                    Some(Route::Host(device)) => Some(device.get() as usize - 1),
+                    _ => None,
+                };
+                self.expect_on(host);
                 let ids = ["t1".to_string(), "t2".to_string()];
                 // None: the app plays it here, as a start of its own.
                 if self.call(i, |device, turn| device.play(&ids, 0, "Tapped", nonce, turn)).is_none() {
@@ -693,6 +709,9 @@ impl World {
                 let host = self.rule(i).and_then(|rule| rule.may_take_from()).map(|device| device.get() as usize - 1);
                 if host.is_some_and(|host| self.devs[host].player.intends) {
                     self.expect(i, true);
+                    // Its music comes from that host: if the word stops it there first, the
+                    // take finds it paused.
+                    self.expect_on(host);
                 } else {
                     // A later act of the person's: what an earlier press expected is replaced.
                     self.cancel();
@@ -914,11 +933,20 @@ impl World {
                 self.apply(Turn(i))?;
                 self.apply(Housekeep(i))?;
             }
-            if self.fingerprint() == before {
+            if self.fingerprint() == before && !self.in_flight() {
                 return Ok(());
             }
         }
         Err("the harness did not come to rest".into())
+    }
+
+    /// Anything on the wire or waiting to be delivered or carried out.
+    fn in_flight(&self) -> bool {
+        self.peers.values().any(|queue| !queue.is_empty())
+            || self.devs.iter().any(|dev| !(dev.works.is_empty() && dev.pulls.is_empty() && dev.marks.is_empty() && dev.pauses.is_empty())
+                || dev.sock.as_ref().is_some_and(|sock| !sock.ready || !sock.up.is_empty() || sock.slot.is_some() || sock.down.is_some()
+                    || (sock.judging && sock.owed))
+                || (dev.player.intends && !dev.player.sounding && !dev.player.stalled))
     }
 
     /// No press waiting or in flight anywhere, and nothing waiting to be carried out.
@@ -945,6 +973,15 @@ impl World {
     /// Rest with healthy lines and check the properties of the judge's model there.
     fn rest(&mut self) -> Result<(), String> {
         self.settle()?;
+        // At rest no press is waiting: time passes (a follower's periodic look) until none is.
+        for _ in 0..60 {
+            if self.quiet() {
+                break;
+            }
+            self.now += 1_000;
+            self.judge(Happened::Tick);
+            self.settle()?;
+        }
         self.now += 1_000;
         self.judge(Happened::Tick);
         self.settle()?;
@@ -1177,6 +1214,21 @@ fn the_live_device_survey() {
 #[ignore]
 fn the_live_device_traced() {
     use Action::*;
-    let result = replay(2, &[Press(1), Rest, Pause(1), Rest, Take(0), DeliverPeer(0, 1), FNext(0), DeliverPeer(1, 0), Take(0), Housekeep(0), FJump(0), Rest]);
+    let mut world = World::new(2);
+    for action in [Press(1), Rest, CarOn(1), CarOff(1), Stall(1), Rest, Advance(13000), FJump(0)] {
+        world.apply(action).unwrap();
+    }
+    for peer in world.devs[0].device.session.as_ref().unwrap().peers.values() {
+        eprintln!("before rest: pressed {} outgoing {:?} look {:?}", peer.pressed.len(), peer.outgoing.as_ref().map(|s| s.id.nonce), peer.look.as_ref().map(|s| s.id.nonce));
+    }
+    eprintln!("route {:?}", world.route(0, Pressed::Transport));
+    let result = world.apply(Rest);
+    for peer in world.devs[0].device.session.as_ref().unwrap().peers.values() {
+        eprintln!("after rest: pressed {:?} outgoing {:?} look {:?} state {:?}", peer.pressed.iter().map(|p| (p.original, p.until_ms)).collect::<Vec<_>>(),
+            peer.outgoing.as_ref().map(|s| s.id.nonce), peer.look.as_ref().map(|s| s.id.nonce),
+            peer.state.as_ref().map(|h| (h.state.against, h.state.busy, h.since_ms, h.view.is_some())));
+    }
+    let authorized = world.authorized(0);
+    eprintln!("view {:?}", world.devs[0].device.host_view(world.now, &authorized).map(|v| (v.trouble, v.shown)));
     eprintln!("{result:?}");
 }
