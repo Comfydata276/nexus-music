@@ -1385,3 +1385,21 @@ fn a_press_to_a_place_that_has_gone_did_not_get_there() {
     assert!(b.device.delivery(LINE, line::Reply { to: pc().place, nonce: sent.nonce, delivery: line::Delivery::NotThere }).is_empty());
     assert_eq!(b.device.host_view(NOW + 20, &|_, _| true).unwrap().trouble, "Den didn't get that.");
 }
+
+/// W20's walk 2: while the view is held, the host's name and its last player view are kept,
+/// whether the host's place leaves the roster or this device's own line closes.
+#[test]
+fn a_held_view_keeps_the_host_s_player() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 230);
+    // The host's place leaves the roster; the word says it is away.
+    b.device.places(LINE, PlaceList::new(vec![phone()]).unwrap(), NOW + 10);
+    b.word_away(Some((pc().device, a_act)), 0, true);
+    let view = b.device.host_view(NOW + 10, &|_, _| true).unwrap();
+    assert!(view.dim && view.host_name.as_deref() == Some("Den"));
+    let player = view.host_player.expect("the host's last player");
+    assert_eq!(player.player.full.now.as_ref().map(|entry| entry.id.as_str()), Some("hill"));
+}

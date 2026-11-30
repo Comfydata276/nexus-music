@@ -130,6 +130,9 @@ pub struct HostView {
     pub offer_play: Option<OfferPlay>,
     /// The muted line in Settings, when the server does not judge.
     pub settings: String,
+    /// The host's player as last seen (song, place, queue), to show behind the controls: kept
+    /// while the view is held, after the host's place has left the roster (W20 walk 2).
+    pub host_player: Option<RemoteView>,
 }
 
 /// A fixed mixing function: a new number from the run's random seed for each activation.
@@ -879,6 +882,7 @@ impl LiveDevice {
             offer,
             offer_play,
             settings: if rule.judging() == Judging::No { words::SERVER_DOES_NOT_JUDGE.into() } else { String::new() },
+            host_player: shown_host.and_then(|_| self.view(now_ms, authorized)),
         })
     }
 
