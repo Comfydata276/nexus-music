@@ -847,7 +847,8 @@ impl World {
                         self.paused_on(host);
                     }
                     self.paused_since_start = host;
-                } else if matches!(action, FPlay(_) | FJump(_)) {
+                } else if matches!(action, FPlay(_) | FJump(_)) && !self.devs[i].device.take_under_way() {
+                    // (While this device's own take is under way the take is what it expects.)
                     self.expect(i, false);
                     self.expect_press(nonce);
                     self.expect_on(host);
@@ -858,13 +859,18 @@ impl World {
             }
             FPlayThis(i) => {
                 let nonce = self.nonce();
-                self.expect(i, false);
-                self.expect_press(nonce);
+                let taking = self.devs[i].device.take_under_way();
+                if !taking {
+                    self.expect(i, false);
+                    self.expect_press(nonce);
+                }
                 let host = match self.route(i, Pressed::Song) {
                     Some(Route::Host(device)) => Some(device.get() as usize - 1),
                     _ => None,
                 };
-                self.expect_on(host);
+                if !taking {
+                    self.expect_on(host);
+                }
                 let ids = ["t1".to_string(), "t2".to_string()];
                 // None: the app plays it here, as a start of its own.
                 if self.call(i, |device, turn| device.play(&ids, 0, "Tapped", nonce, turn)).is_none() {

@@ -579,6 +579,14 @@ impl LiveDevice {
         if reply != Reply::Done && side.moving_to.get().is_some_and(|(_, moving, _)| moving == press) {
             side.moving_to.set(None);
         }
+        // A start that did not get through, on a device that is now the host or whose own take
+        // is under way: the words would name a host it has replaced and the offer would
+        // duplicate its music (LATER 7). Nothing is said.
+        if starts && reply != Reply::Done
+            && (side.rule.as_ref().is_some_and(|rule| rule.shown() == Shown::Here) || self.take_under_way())
+        {
+            return;
+        }
         let newest = if starts { side.newest_press.get() } else { side.newest_any.get() };
         if newest != Some(press) {
             return;
@@ -622,6 +630,14 @@ impl LiveDevice {
         side.newest_press.set(Some(press));
         *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped: None });
         true
+    }
+
+    /// This device is taking the music from the host: its press waits, its queue is asked for,
+    /// or it is loading.
+    pub fn take_under_way(&self) -> bool {
+        self.pull.is_some() || self.session.as_ref().is_some_and(|session| session.peers.values().any(|peer|
+            peer.look.as_ref().is_some_and(|sent| matches!(sent.purpose, Purpose::Pull { .. }))
+                || peer.pressed.iter().any(|press| matches!(press.action, PressAction::PlayHere(_)))))
     }
 
     /// A press towards the host was made: it is the newest.

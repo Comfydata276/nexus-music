@@ -1347,3 +1347,22 @@ fn isn_t_answering_counts_from_the_press() {
     b.turn(NOW + 5_100, |device, turn| device.poll(None, turn));
     assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "Den isn't answering.");
 }
+
+/// LATER 7: a start queued for the old host is not answered with words and an offer on a
+/// device that has just begun to take the music (the take dominates; the offer would
+/// duplicate it).
+#[test]
+fn a_queued_start_behind_a_take_gets_no_offer() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    // No state of A's yet: the take waits for the Full, and a tapped song waits behind it.
+    assert!(sends(&b.turn(NOW, |device, turn| device.play_here(nonce(212), turn))).is_empty());
+    assert!(b.device.take_under_way());
+    b.turn(NOW, |device, turn| device.play(&["hill".into()], 0, "", nonce(213), turn)).unwrap();
+    // The Full comes: the take asks for the queue, and the song behind it is dropped.
+    let effects = look(&mut b, &mut a, 214);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Send { peer, .. } if String::from_utf8_lossy(peer.payload.bytes()).contains("queue"))), "{effects:?}");
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "", "no words and no offer");
+}
