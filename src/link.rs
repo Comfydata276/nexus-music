@@ -1338,7 +1338,7 @@ mod tests {
             judging: nexus_core::link::host::Judging::Yes, shown, host_name: Some("Study PC".into()), line: line.into(), dim,
             playing_on: Some(core_row("Study PC", 2, false)), nothing_playing: String::new(), plays_here: String::new(),
             play_on: vec![core_row("Tablet", 3, true)], not_here: Vec::new(), trouble: "Study PC isn't answering.".into(),
-            offer: "Play on this computer".into(), offer_play: None, settings: String::new(),
+            offer: "Play on this computer".into(), offer_play: None, settings: String::new(), host_player: None,
         }
     }
 
