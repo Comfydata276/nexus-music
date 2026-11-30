@@ -580,6 +580,12 @@ impl Controller {
         let account = crate::nexus::link_account();
         let generation = account.map(|(scope, _)| scope.generation);
         if self.link.account.replace(generation) != generation {
+            // One account's stop never fences another's saves (round-2 review LATER 4).
+            let fenced = self.link.host.fence.get().is_some();
+            self.link.host.account_changed();
+            if fenced {
+                post(|ctl| ctl.resume_shared_queue_if_running());
+            }
             self.link.devices.borrow_mut().clear();
             self.ui.global::<ui::Linked>().set_note("".into());
             self.link_let_go();
@@ -1549,7 +1555,14 @@ pub(crate) struct HostDrive {
 impl HostDrive {
     /// The account changed (sign-out, another account): one account's stop does not fence
     /// another's saves, and nothing of the old one's player turn carries over.
-    fn account_changed(&self) {}
+    fn account_changed(&self) {
+        self.fence.set(None);
+        self.fenced.store(false, Ordering::Release);
+        self.fence_committed.set(false);
+        self.offer_start.set(None);
+        self.pressed.set(None);
+        self.seen.set(None);
+    }
 
     /// A press was sent to the host: an offer still loading here is cancelled.
     fn sent_to_host(&self) {}
@@ -1901,8 +1914,13 @@ impl Controller {
     }
 
     fn link_host_fence(&self, act: Option<Act>) {
+        let lifted = act.is_none() && self.link.host.fence.get().is_some();
         self.link.host.fence.set(act);
         self.link.host.fenced.store(act.is_some(), Ordering::Release);
+        if lifted {
+            // The shared saves stopped at the fence start again (round-2 review LATER 4).
+            post(|ctl| ctl.resume_shared_queue_if_running());
+        }
     }
 
     /// A queue writer that would run now is stopped by the fence (traced for the walks).

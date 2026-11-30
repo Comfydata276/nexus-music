@@ -212,6 +212,13 @@ impl Controller {
         }
     }
 
+    /// The one-host fence has lifted: the shared saves resume if the shared session is running.
+    pub(crate) fn resume_shared_queue_if_running(self: &Rc<Self>) {
+        if self.sharing.network.borrow().as_ref().is_some_and(Session::active) {
+            self.resume_shared_queue();
+        }
+    }
+
     pub(super) fn resume_shared_queue(self: &Rc<Self>) {
         let player = &self.sharing.player;
         if self.link_handed_queue() {
