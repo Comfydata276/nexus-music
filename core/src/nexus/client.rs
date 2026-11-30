@@ -146,7 +146,10 @@ mod json;
 mod app_calls;
 pub use app_calls::{AppResult, AppScope, AppSession};
 mod live_line;
-pub use live_line::{LineCursors, LineEffect, LineEvent, LineId, LineOpening, LinePage, LinePermit, LineSend, LineStatus, LineUpdate};
+pub use live_line::{
+    HostLineEffect, HostLineEvent, LineCursors, LineEffect, LineEvent, LineId, LineJudging, LineOpening, LinePage, LinePermit,
+    LineReport, LineReportWrite, LineSend, LineStatus, LineUpdate,
+};
 mod machine;
 mod sending;
 pub mod words;

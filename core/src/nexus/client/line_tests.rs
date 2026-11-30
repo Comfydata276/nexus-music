@@ -825,3 +825,6 @@ fn authenticated_session_end_before_ready_signs_out_only_the_current_line() {
     assert!(client.app_session().is_none());
     assert!(text(&mut client, permit.line, 1_003, END).things.is_empty());
 }
+
+#[path = "host_line_tests.rs"]
+mod host_line_tests;
