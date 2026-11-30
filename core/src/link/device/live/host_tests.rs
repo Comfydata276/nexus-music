@@ -1366,3 +1366,22 @@ fn a_queued_start_behind_a_take_gets_no_offer() {
     assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Send { peer, .. } if String::from_utf8_lossy(peer.payload.bytes()).contains("queue"))), "{effects:?}");
     assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "", "no words and no offer");
 }
+
+/// W20's walk 1: a press sent to a host whose place goes from the roster before the server's
+/// "not there" is resolved as not delivered ("… didn't get that", with the offer); the late
+/// reply changes nothing.
+#[test]
+fn a_press_to_a_place_that_has_gone_did_not_get_there() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 220);
+    let mut pressed = b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(221), turn));
+    let LiveEffect::Send { peer: sent, .. } = take_send(&mut pressed) else { unreachable!() };
+    b.device.places(LINE, PlaceList::new(vec![phone()]).unwrap(), NOW + 10);
+    let view = b.device.host_view(NOW + 10, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Den didn't get that.", "Play on this phone"));
+    assert!(b.device.delivery(LINE, line::Reply { to: pc().place, nonce: sent.nonce, delivery: line::Delivery::NotThere }).is_empty());
+    assert_eq!(b.device.host_view(NOW + 20, &|_, _| true).unwrap().trouble, "Den didn't get that.");
+}

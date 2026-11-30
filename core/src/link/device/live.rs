@@ -458,8 +458,10 @@ impl LiveDevice {
         for (nonce, reply, tapped) in peer.unresolved.drain(..) {
             self.resolved_press(nonce, peer.device, reply, true, tapped);
         }
+        // One-host mode: a press to a place that has gone was not delivered, whether the roster or
+        // the server's "not there" arrives first; the later one finds nothing to resolve.
         for sent in [peer.outgoing, peer.look].into_iter().flatten() {
-            self.unsent(sent, false, out);
+            self.unsent(sent, self.one_host_mode(), out);
         }
     }
 
