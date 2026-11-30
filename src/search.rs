@@ -18,6 +18,8 @@ use crate::subsonic::{ApiResult, Client, ScanStatus, Song};
 
 /// How many of each kind to ask the server for at a time.
 const PAGE: u32 = 500;
+/// Bound the up-front allocation based on the server's advisory count.
+const TRACK_RESERVE_LIMIT: usize = 64 * 1024 * 1024 / std::mem::size_of::<Song>();
 /// A scan that didn't change the number of songs may still have changed tags, but isn't
 /// worth fetching everything again for more often than this (seconds).
 const RESCAN_AFTER: i64 = 15 * 60;
@@ -80,6 +82,10 @@ impl Library {
             songs = songs && found.songs.len() as u32 == PAGE;
             library.artists.extend(found.artists.iter().map(CardData::artist));
             library.albums.extend(found.albums.iter().map(CardData::album));
+            if page == 0 && songs {
+                let expected = status.count.min(TRACK_RESERVE_LIMIT as u64) as usize;
+                let _ = library.songs.try_reserve_exact(expected);
+            }
             library.songs.extend(found.songs);
             page += 1;
         }
@@ -90,11 +96,21 @@ impl Library {
         if changed {
             library.count = u64::MAX;
         }
+        library.compact();
         Ok(library)
     }
 
     pub fn load(path: &Path) -> Option<Library> {
-        serde_json::from_reader(BufReader::new(File::open(path).ok()?)).ok()
+        let mut library: Library = serde_json::from_reader(BufReader::new(File::open(path).ok()?)).ok()?;
+        library.compact();
+        Some(library)
+    }
+
+    fn compact(&mut self) {
+        self.songs.shrink_to_fit();
+        self.albums.shrink_to_fit();
+        self.artists.shrink_to_fit();
+        self.songs.iter_mut().for_each(Song::compact_lists);
     }
 
     pub fn save(&self, path: &Path) {
@@ -391,6 +407,7 @@ mod tests {
         let library = renew(&client, None).expect("fetched");
         assert_eq!(ids(&library), shelf.lock().unwrap().songs);
         assert_eq!((library.count, library.last_scan.as_str()), (700, "1"));
+        assert_eq!(library.songs.capacity(), 700);
         assert!(renew(&client, Some(&library)).is_none());
         assert_eq!(shelf.lock().unwrap().pages, [0, 500]);
     }
@@ -588,6 +605,11 @@ mod library {
         std::fs::write(&path, &old_bytes).unwrap();
         let loaded = Library::load(&path).unwrap();
         assert_eq!(serde_json::to_vec(&loaded).unwrap(), old_bytes);
+        assert_eq!(loaded.songs.capacity(), 1);
+        assert_eq!(loaded.albums.capacity(), 1);
+        assert_eq!(loaded.artists.capacity(), 1);
+        assert_eq!(loaded.songs[0].artists.capacity(), 1);
+        assert_eq!(loaded.songs[0].genres.capacity(), 1);
 
         loaded.save(&path);
         let new_bytes = std::fs::read(&path).unwrap();
