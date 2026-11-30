@@ -284,9 +284,12 @@ struct Prepared {
     event: Result<StoredEvent, Outcome>,
 }
 
+pub(super) const STREAM_EVIDENCE_MS: u64 = 24 * 60 * 60 * 1000;
+
 struct StoredEvent {
     at_ms: u64,
     is_start: bool,
+    streamed: bool,
     line: String,
 }
 
@@ -297,6 +300,7 @@ fn prepare(batch: IncomingBatch) -> (RequestHead, u64, Vec<Prepared>) {
             Ok(StoredEvent {
                 at_ms: placed.record().at_ms(),
                 is_start: matches!(placed.record().kind(), events::Kind::Start { .. }),
+                streamed: matches!(placed.record().kind(), events::Kind::Start { sound: events::Sound::Streamed, .. }),
                 line,
             })
         });
@@ -326,7 +330,9 @@ async fn send(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Re
             let access = if life == current_life { Access::WriteHistory } else { Access::Read };
             arrive(keeper, &head, &hash, device, &mut account, access, now)?;
             let (answers, started) = if life == current_life {
-                keeper.write_data(now, |tx| insert(tx, number, device, current_life, life, budget, rows))
+                // Receipt time is for human display and comparison with UTC
+                // playback times, without the authorization restart allowance.
+                keeper.write_data(now, |tx| insert(tx, number, device, current_life, life, budget, rows, now))
                     .map_err(unavailable)?
             } else {
                 // The client's core reader interprets the stamp as LifeMoved before
@@ -372,15 +378,26 @@ fn insert(
     life: u64,
     budget: u64,
     rows: Vec<Prepared>,
+    received: u64,
 ) -> rusqlite::Result<((Vec<Answered>, bool), bool)> {
     let account = sql(account)?;
     let device = sql(device.get())?;
     let mut size = tx.prepare(DATA_BYTES)?;
     let mut room = measured_bytes(&mut size)? < budget;
     let mut find = tx.prepare("SELECT device FROM listening_events WHERE account = ?1 AND event_id = ?2")?;
+    let address: Option<(i64, i64)> = tx.query_row(
+        "SELECT max(meta.music_apps_since, devices.music_address_given_ms), meta.music_apps_revision
+         FROM devices JOIN meta ON meta.one = 1
+         WHERE devices.id = ?1 AND devices.music_address_revision = meta.music_apps_revision
+           AND devices.music_address_given_ms IS NOT NULL AND meta.music_public IS NOT NULL",
+        [device], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let received_ms = sql(received)?;
+    let oldest_stream_ms = sql(received.saturating_sub(STREAM_EVIDENCE_MS))?;
+    let latest_stream_ms = sql(received.saturating_add(60_000))?;
     let mut add = tx.prepare(
-        "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line, stream_received_ms, stream_address_revision)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     let mut answers = Vec::with_capacity(rows.len());
     let mut changed = false;
@@ -402,7 +419,13 @@ fn insert(
                         // Keep prior accepted rows if this insert needs a page beyond
                         // the budget. An SQL error still rolls back the entire batch.
                         tx.execute_batch("SAVEPOINT listening_event")?;
-                        add.execute(params![account, device, event_id, sql(event.at_ms)?, event.is_start, event.line])?;
+                        let at_ms = sql(event.at_ms)?;
+                        let stream_revision = address
+                            .filter(|(since, _)| event.streamed
+                                && ((*since).max(oldest_stream_ms)..=latest_stream_ms).contains(&at_ms))
+                            .map(|(_, revision)| revision);
+                        add.execute(params![account, device, event_id, at_ms, event.is_start, event.line,
+                            stream_revision.map(|_| received_ms), stream_revision])?;
                         let used = measured_bytes(&mut size)?;
                         room = used < budget;
                         if used <= budget {

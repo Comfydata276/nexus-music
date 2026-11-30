@@ -2,16 +2,18 @@
 
 use axum::http::header::{CONTENT_TYPE, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Redirect};
 pub(crate) use nexus_core::nexus::{
     account::SIGN_IN,
     admin::PAGE,
 };
 
+pub(crate) const ROOT_REDIRECT: &str = "/";
+
 const DOCUMENT: &str = include_str!("../admin/index.html");
 const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-V5THc6wxGd3NcIKOZWHTM84St76MLVAHwNYCIWxC9Rc='; ",
+    "script-src 'sha256-bK7DvX1cPsQNcdO4jCwuEt9u/GaYggiw8dDuXqcJy3U='; ",
     "style-src 'sha256-Jbn9wnQguE0ObNXz8mAX21/OGDL++6wVw+8Me1Wwz8g='; ",
     // The page's two typefaces are subsets written into its hashed stylesheet: fonts may come
     // from data: and from nowhere else.
@@ -29,6 +31,10 @@ pub(crate) const PAGE_HEADERS: [(&str, &str); 6] = [
     ("cross-origin-opener-policy", "same-origin"),
     ("strict-transport-security", "max-age=31536000"),
 ];
+
+pub(crate) async fn redirect() -> Redirect {
+    Redirect::temporary(PAGE)
+}
 
 pub(crate) async fn document() -> impl IntoResponse {
     ([(CONTENT_TYPE, "text/html; charset=utf-8")], DOCUMENT)
@@ -141,6 +147,30 @@ mod tests {
             &format!("{HTTPS}Content-Length: {}\r\n", BODY_MAX_BYTES + 1), ""),
             serve::bare_response(StatusCode::PAYLOAD_TOO_LARGE, true));
         assert_eq!(split(&server.request(PROXY, "GET", PAGE, HTTPS, "")).0.status, 200);
+    }
+
+    #[test]
+    fn root_redirects_only_get_and_head_from_the_https_proxy() {
+        let server = Server::start(Some(PUBLIC_ORIGIN));
+        for method in ["GET", "HEAD"] {
+            let (head, body) = split(&server.request(PROXY, method, ROOT_REDIRECT, HTTPS, ""));
+            assert_eq!(head.status, 307);
+            assert_eq!(head.one("location"), Some(PAGE));
+            assert!(body.is_empty());
+            assert_protected_headers(&head);
+            assert_eq!(server.request(PROXY, method, ROOT_REDIRECT, "", ""), serve::bare(serve::GATE));
+            for from in ["127.0.0.3", "127.0.0.1"] {
+                assert!(server.request(from, method, ROOT_REDIRECT, HTTPS, "").is_empty());
+            }
+        }
+        for (method, target) in [("POST", "/"), ("GET", "/?page=admin"), ("GET", "//")] {
+            assert_eq!(server.request(PROXY, method, target, HTTPS, ""), serve::bare(StatusCode::BAD_REQUEST));
+        }
+        let (head, _) = split(&server.request(PROXY, "GET", nexus_core::nexus::proto::HELLO, HTTPS, ""));
+        assert_eq!(head.status, 200);
+        assert_eq!(head.one("location"), None);
+        assert_eq!(server.request(PROXY, "HEAD", nexus_core::nexus::proto::HELLO, HTTPS, ""),
+            serve::bare(StatusCode::METHOD_NOT_ALLOWED));
     }
 
     #[test]

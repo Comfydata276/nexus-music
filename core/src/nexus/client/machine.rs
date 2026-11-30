@@ -915,7 +915,7 @@ impl Client {
         {
             saved.notice_version = version;
             let seen = NoticeSeen { version, ..current };
-            saved.notice = (!live.notice_seen.contains(&seen)).then(|| account::Notice::recording().as_str().to_owned());
+            saved.notice = (!live.notice_seen.contains(&seen)).then(|| account::Notice::recording_at(version).as_str().to_owned());
             out.push(Do::Keep(Keep::Saved(saved.copy())));
         }
         // Reached: what was waiting for it is asked now ([`Client::settle`]). Only the
@@ -1047,7 +1047,13 @@ impl Client {
             change: seen.change,
             notice: (!live.notice_seen.contains(&NoticeSeen {
                 owner: JournalAccount { backend_id, account: signed.person.id }, version: notice_version,
-            })).then(|| signed.notice.as_str().to_owned()),
+            })).then(|| {
+                if notice_version >= account::Notice::RECORDING_VERSION {
+                    account::Notice::recording_at(notice_version).as_str().to_owned()
+                } else {
+                    signed.notice.as_str().to_owned()
+                }
+            }),
             notice_version,
             session: Some(signed.session),
             sign_out: Some(signed.sign_out),

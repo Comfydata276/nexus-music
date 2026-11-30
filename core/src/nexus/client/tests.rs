@@ -3405,6 +3405,28 @@ fn an_upgraded_backend_shows_the_new_recording_notice_to_an_existing_sign_in() {
 }
 
 #[test]
+fn notice_three_uses_verified_hello_on_sign_in_and_keeps_notice_two_compatible() {
+    for (capabilities, expected) in [
+        (vec![proto::HAS_ACCOUNTS, Notice::GENRES_CAPABILITY], Notice::GENRES_VERSION),
+        (vec![proto::HAS_ACCOUNTS, Notice::GENRES_CAPABILITY, Notice::RECORDING_CAPABILITY], Notice::RECORDING_VERSION),
+    ] {
+        let mut rig = Rig::new(DeviceKind::Pc);
+        rig.start(Kept::default());
+        let ask = ask_to(&rig.sign_in_press(), proto::HELLO).id;
+        let send = ask_to(&rig.reply(ask, hello_from(backend(), &capabilities)), account::SIGN_IN).id;
+        let out = rig.reply(send, signed_in_body(1));
+        let saved = kept_saved(&out);
+        assert_eq!(saved[0].notice_version, expected);
+        assert_eq!(
+            rig.shown().notice.as_deref().unwrap().contains(Notice::REMOVED_HISTORY_SENTENCE),
+            expected == Notice::RECORDING_VERSION,
+        );
+        let accepted = rig.press(Press::NoticeSeen);
+        assert!(kept_saved(&accepted)[0].recording_genres_acknowledged());
+    }
+}
+
+#[test]
 fn pressing_sign_out_while_already_signed_out_does_not_change_offline_mode() {
     let mut rig = Rig::new(DeviceKind::Pc);
     rig.start(Kept { offline: true, ..Kept::default() });

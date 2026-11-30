@@ -658,28 +658,55 @@ pub struct Notice(String);
 
 impl Notice {
     pub const INITIAL_VERSION: u32 = 1;
-    pub const RECORDING_VERSION: u32 = 2;
-    pub const RECORDING_CAPABILITY: &str = "recording_notice_2";
+    pub const GENRES_VERSION: u32 = 2;
+    pub const GENRES_CAPABILITY: &str = "recording_notice_2";
+    pub const RECORDING_VERSION: u32 = 3;
+    pub const RECORDING_CAPABILITY: &str = "recording_notice_3";
+    pub const REMOVED_HISTORY_SENTENCE: &str =
+        "When your account is removed, this server keeps your plays without your name, so delete your history first if you want those plays gone.";
 
     pub(crate) fn version_at(hello: &super::proto::Hello) -> u32 {
-        if hello.does(Self::RECORDING_CAPABILITY) { Self::RECORDING_VERSION } else { Self::INITIAL_VERSION }
+        if hello.does(Self::RECORDING_CAPABILITY) {
+            Self::RECORDING_VERSION
+        } else if hello.does(Self::GENRES_CAPABILITY) {
+            Self::GENRES_VERSION
+        } else {
+            Self::INITIAL_VERSION
+        }
     }
 
-    /// The §13.6 sign-in notice for a backend that records listening events.
+    /// The current §13.6 notice for a backend that records listening events.
     pub fn recording() -> Self {
-        Self(concat!(
+        Self::recording_at(Self::RECORDING_VERSION)
+    }
+
+    /// Sign-in keeps sending the v2 text for old apps. A v3-aware app selects
+    /// the new text after verifying the backend's hello.
+    pub fn recording_at(version: u32) -> Self {
+        let mut text = String::from(concat!(
             "What this server records\n\n",
             "Every song you start, when, from which device, and what you were playing it from. ",
-            "The song's genres, when your music library has them. ",
+        ));
+        if version >= Self::GENRES_VERSION {
+            text.push_str("The song's genres, when your music library has them. ");
+        }
+        text.push_str(concat!(
             "How long you listened, and whether you skipped, paused or moved within it. ",
             "The words you type into search, including searches that find nothing. ",
             "When you open the app, and when it goes wrong.\n\n",
             "Whoever runs this server can see all of it and can keep a copy. You can delete ",
             "yours under Settings. That does not reach a copy already taken, or the server's ",
-            "own backups for the seven nights it keeps them.\n\n",
-            "This device also sends its Diagnostics page, unless you turn that off there. ",
+            "own backups for the seven nights it keeps them.",
+        ));
+        if version >= Self::RECORDING_VERSION {
+            text.push(' ');
+            text.push_str(Self::REMOVED_HISTORY_SENTENCE);
+        }
+        text.push_str(concat!(
+            "\n\nThis device also sends its Diagnostics page, unless you turn that off there. ",
             "That is a separate thing. The Diagnostics page says nothing of what you play.",
-        ).into())
+        ));
+        Self(text)
     }
 
     pub fn new(text: &str) -> Option<Self> {

@@ -190,7 +190,7 @@ impl Route {
 ///
 /// | Route | Callers |
 /// |---|---|
-/// | `hello`, the page's document, `signin`, `set-up` | anyone (no session) |
+/// | `hello`, the page's document and root redirect, `signin`, `set-up` | anyone (no session) |
 /// | `signout` | a session of either kind, or none (a note alone can end its session) |
 /// | every `/nexus/api/admin/…` (the grant included) | the admin's page's session only |
 /// | every other `/nexus/api/…` (devices, force-out, change-password, music-login, grant, delete-listening-data, events, Diagnostics, and requests) | an app's session only |
@@ -206,7 +206,8 @@ impl Callers {
     /// By the path alone, so that a route added later is the page's if it is under
     /// `/nexus/api/admin/` and an app's otherwise, unless it is one of the few without a session.
     pub const fn of(path: &str) -> Callers {
-        if same(path, proto::HELLO) || same(path, crate::admin::PAGE) || same(path, account::SIGN_IN) || same(path, account::SET_UP) {
+        if same(path, proto::HELLO) || same(path, crate::admin::PAGE) || same(path, crate::admin::ROOT_REDIRECT)
+            || same(path, account::SIGN_IN) || same(path, account::SET_UP) {
             Callers::Anyone
         } else if same(path, account::SIGN_OUT) {
             Callers::EitherOrNone
@@ -291,6 +292,8 @@ pub(crate) fn live_head(head: &Head) -> Option<(nexus_core::nexus::account::Requ
 /// takes. A call that carries a password takes 4 KiB at most (7.2, the slice notes' S8).
 pub const ROUTES: &[Route] = &[
     Route::new(proto::HELLO, "GET", BODY_MAX_BYTES),
+    Route::new(crate::admin::ROOT_REDIRECT, "GET", 0),
+    Route::new(crate::admin::ROOT_REDIRECT, "HEAD", 0),
     Route::new(crate::admin::PAGE, "GET", BODY_MAX_BYTES),
     Route::new(account::SIGN_IN, "POST", account::PASSWORD_REQUEST_MAX_BYTES),
     Route::new(account::SET_UP, "POST", account::SET_UP_MAX_BYTES),
@@ -332,6 +335,7 @@ pub const ROUTES: &[Route] = &[
     Route::new(admin::FORCE_OUT, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::SET_DIAGNOSTICS_DEFAULT, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::DELETE_ACCOUNT, "POST", account::GRANTED_CHANGE_MAX_BYTES),
+    Route::new(admin::DELETE_REMOVED_HISTORY, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::SET_ADMIN, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::RESET_PASSWORD, "POST", account::GRANTED_CHANGE_MAX_BYTES),
 ];
@@ -355,15 +359,16 @@ pub fn judge(peer: Peer, head: &Head, routes: &[Route]) -> Verdict {
         _ => {}
     }
     // The target, every byte of it, before anything is made of it.
-    if proto::plain(&head.target).is_err() {
+    let root_redirect = head.target == crate::admin::ROOT_REDIRECT && matches!(head.method.as_str(), "GET" | "HEAD");
+    if !root_redirect && proto::plain(&head.target).is_err() {
         return Verdict::Refused(StatusCode::BAD_REQUEST, Refusal::NotPlain);
     }
-    let Some(&Route { method, body_max, .. }) = routes.iter().find(|route| route.path == head.target) else {
+    let Some(&Route { body_max, .. }) = routes.iter().find(|route| route.path == head.target && route.method == head.method) else {
+        if routes.iter().any(|route| route.path == head.target) {
+            return Verdict::Refused(StatusCode::METHOD_NOT_ALLOWED, Refusal::NotAllowed);
+        }
         return Verdict::Refused(if head.method == "GET" { StatusCode::NOT_FOUND } else { StatusCode::METHOD_NOT_ALLOWED }, Refusal::NoSuchPath);
     };
-    if head.method != method {
-        return Verdict::Refused(StatusCode::METHOD_NOT_ALLOWED, Refusal::NotAllowed);
-    }
     // The body: counted, and no larger than its bound. The proxy sends every body with a
     // Content-Length (experiment E2.4: it takes a chunked body whole and sends it counted),
     // so no other framing is taken; nor `Expect`, which would have hyper ask for the body.

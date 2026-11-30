@@ -394,7 +394,7 @@ impl Saved {
     }
 
     pub fn recording_genres_acknowledged(&self) -> bool {
-        self.recording_notice_acknowledged().is_some_and(|seen| seen.version >= account::Notice::RECORDING_VERSION)
+        self.recording_notice_acknowledged().is_some_and(|seen| seen.version >= account::Notice::GENRES_VERSION)
     }
 
 }
