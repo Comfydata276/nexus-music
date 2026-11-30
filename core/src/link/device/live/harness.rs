@@ -641,7 +641,10 @@ impl World {
                 let nonce = self.nonce();
                 self.expect(i, false);
                 let ids = ["t1".to_string(), "t2".to_string()];
-                self.call(i, |device, turn| device.play(&ids, 0, "Tapped", nonce, turn).unwrap_or_default());
+                // None: the app plays it here, as a start of its own.
+                if self.call(i, |device, turn| device.play(&ids, 0, "Tapped", nonce, turn)).is_none() {
+                    self.start_here(i, false);
+                }
             }
             Take(i) => {
                 let nonce = self.nonce();
@@ -902,6 +905,12 @@ trait Effects {
 impl Effects for Vec<LiveEffect> {
     fn take(&mut self) -> Vec<LiveEffect> {
         std::mem::take(self)
+    }
+}
+
+impl Effects for Option<Vec<LiveEffect>> {
+    fn take(&mut self) -> Vec<LiveEffect> {
+        self.as_mut().map(std::mem::take).unwrap_or_default()
     }
 }
 

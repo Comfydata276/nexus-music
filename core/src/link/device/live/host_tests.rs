@@ -800,3 +800,105 @@ fn a_jump_that_starts_a_paused_host_makes_a_new_activation() {
     assert!(node.player.facts.playing);
     assert_eq!(node.act(), Some(new), "no activation for Next");
 }
+
+/// Brings `follower` a fresh Full of `host`; what the follower then does.
+fn look(follower: &mut Node, host: &mut Node, number: u8) -> Vec<LiveEffect> {
+    let host_peer = LivePeer { line: LINE, place: host.own.place, device: host.own.device };
+    let asked = follower.turn(NOW, |device, turn| device.ask(host_peer, LiveAsk::Look(Want::Full), nonce(number), turn)).unwrap();
+    let mut reply = host.receive(&follower.own, asked);
+    follower.receive(&host.own, reply.remove(0))
+}
+
+/// Review MUST 5, the reviewer's trace: B follows quiet host A and sends Volume. A carries
+/// out C's Add first. B taps a song while Volume is outstanding; it waits. A refuses the
+/// stale Volume (`changed`). The song is not thrown away: it is sent on fresh state and A
+/// plays it.
+#[test]
+fn a_queued_start_survives_an_earlier_unrelated_refusal() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let a_act = a.host_here();
+    a.player.facts.playing = false;
+    a.player.facts.sounding_queue = None;
+    a.device.host_paused();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 100);
+    let mut volume = b.turn(NOW, |device, turn| device.press(None, Press::Volume(0.2), nonce(101), turn));
+    let volume = take_send(&mut volume);
+    // C's Add is carried out first: A's generation moves on.
+    let (id, _) = work(&a.ask(&tablet(), 1, Command::Add { ids: vec!["bay".into()], next: false }, 3));
+    a.finish(id);
+    // B taps a song: it waits behind the Volume.
+    let tapped = b.turn(NOW, |device, turn| device.play(&["hill".into(), "bay".into()], 0, "Evening", nonce(102), turn)).unwrap();
+    assert!(sends(&tapped).is_empty(), "waiting behind the outstanding Volume");
+    let mut refused = a.receive(&phone(), volume);
+    assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::Changed)));
+    let mut after = b.receive(&pc(), take_send(&mut refused));
+    // The song is kept: a look for fresh state goes first, then the song.
+    let mut sent_song = None;
+    for round in 0..3 {
+        if let Some(at) = after.iter().position(|effect| matches!(effect, LiveEffect::Send { peer, .. } if String::from_utf8_lossy(peer.payload.bytes()).contains("play_this"))) {
+            sent_song = Some(after.remove(at));
+            break;
+        }
+        after = look(&mut b, &mut a, 110 + round);
+    }
+    let song = sent_song.expect("the tapped song is sent");
+    let (id, _) = work(&a.receive(&phone(), song));
+    assert_eq!(answer(&a.finish(id)), Some(LiveAnswer::Done));
+    assert!(a.player.facts.playing, "A plays it");
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "", "nothing to say");
+}
+
+/// MUST 5, the other half: a start that cannot be sent is resolved under its own press with
+/// the words and the offer, which carries what was tapped.
+#[test]
+fn a_start_that_cannot_be_sent_gets_the_words_and_the_offer_of_what_was_tapped() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 100);
+    let mut volume = b.turn(NOW, |device, turn| device.press(None, Press::Volume(0.2), nonce(101), turn));
+    take_send(&mut volume);
+    b.turn(NOW, |device, turn| device.play(&["hill".into(), "bay".into()], 1, "Evening", nonce(102), turn)).unwrap();
+    // A's place goes from the roster before anything is answered.
+    b.device.places(LINE, PlaceList::new(vec![phone()]).unwrap(), NOW);
+    let view = b.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Den didn't get that.", "Play on this phone"));
+    let offer = view.offer_play.expect("what was tapped");
+    assert_eq!((offer.songs, offer.index), (vec!["hill".to_string(), "bay".to_string()], 1));
+}
+
+/// Part 3: the notice belongs to its press. A late answer to an older press does not replace
+/// it; the offer follows the newest word's lease.
+#[test]
+fn the_notice_is_keyed_to_its_press_and_the_offer_follows_the_lease() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 100);
+    let mut next = b.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(101), turn));
+    let next = take_send(&mut next);
+    // A newer press, a Play, which A refuses (A is no longer the host).
+    let (id, _) = work(&a.receive(&phone(), next));
+    let mut answered = a.finish(id);
+    let next_answer = take_send(&mut answered);
+    a.word(Some((tablet().device, Act::new(99).unwrap())), a.seq);
+    let mut play = b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(102), turn));
+    // The Next's answer arrives late, then the Play goes and is refused. Once it is out, the
+    // device has a wake-up for its five seconds.
+    play.extend(b.receive(&pc(), next_answer));
+    let at = play.iter().position(|effect| matches!(effect, LiveEffect::Send { .. })).expect("the Play is sent");
+    assert!(b.device.next_deadline_ms().is_some_and(|at| at <= NOW + crate::link::host::NO_ANSWER_MS));
+    let mut refused = a.receive(&phone(), play.remove(at));
+    assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::NotHost)));
+    b.receive(&pc(), take_send(&mut refused));
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "Den couldn't do that.");
+    // The host holds a car lease: no offer; the lease lapses: the offer is back.
+    b.device.host_heard(Heard::Word { line: LINE, word: line::Word { n: 50, device: Some(pc().device), act: Some(a_act), away: false, car: true, seen: 0 } }, NOW);
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().offer, "");
+    b.device.host_heard(Heard::Word { line: LINE, word: line::Word { n: 51, device: Some(pc().device), act: Some(a_act), away: false, car: false, seen: 0 } }, NOW);
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().offer, "Play on this phone");
+}

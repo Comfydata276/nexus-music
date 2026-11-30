@@ -22,9 +22,33 @@ pub(super) struct HostSide {
     pub(super) rule: Option<HostRule>,
     seed: u64,
     minted: u64,
-    /// What a follower's press came to, when it did not get through (4.6). (A cell: the
-    /// paths that give a press up read the device, they do not change it.)
-    pub(super) trouble: std::cell::Cell<Option<Notice>>,
+    /// What a follower's press came to, when it did not get through (4.6), keyed to that press.
+    /// (Cells: the paths that give a press up read the device, they do not change it.)
+    pub(super) trouble: std::cell::RefCell<Option<PressNotice>>,
+    /// The person's newest press sent towards a host: only its resolution is shown.
+    pub(super) newest_press: std::cell::Cell<Option<Nonce>>,
+    /// The names of devices last seen, for the words while a host is held or gone (Part 3).
+    pub(super) names: BTreeMap<DeviceId, String>,
+}
+
+/// The line under the controls, for one press (Part 3 of the second round: keyed to the press,
+/// so a late answer or another request cannot overwrite it).
+#[derive(Debug, Clone)]
+pub(super) struct PressNotice {
+    press: Nonce,
+    notice: Notice,
+    /// What was tapped, for the offer to play it here; none for a plain Play.
+    tapped: Option<Adopt>,
+}
+
+/// What the offer plays here: what was tapped, or (none) this device's own player.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OfferPlay {
+    pub songs: Vec<String>,
+    pub index: usize,
+    pub queued: usize,
+    pub position: f64,
+    pub context: String,
 }
 
 /// A press's command as the fence sees it.
@@ -72,6 +96,9 @@ pub struct HostView {
     /// The line under the controls for a press that did not get through, and its action.
     pub trouble: String,
     pub offer: String,
+    /// What taking the offer plays here: what was tapped; none for a plain Play (this
+    /// device's own player).
+    pub offer_play: Option<OfferPlay>,
     /// The muted line in Settings, when the server does not judge.
     pub settings: String,
 }
@@ -90,7 +117,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: std::cell::Cell::new(None) });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), names: BTreeMap::new() });
         device
     }
 
@@ -240,6 +267,11 @@ impl LiveDevice {
 
     /// In one-host mode the selection is the host the rule shows: never set by a tap.
     pub(super) fn sync_selection(&mut self) {
+        let seen: Vec<(DeviceId, String)> = self.session.iter()
+            .flat_map(|session| session.peers.values().map(|peer| (peer.device, peer.name.clone()))).collect();
+        if let Some(side) = self.host.as_mut() {
+            side.names.extend(seen);
+        }
         let Some(rule) = self.host_rule() else { return };
         let wanted = match rule.shown() {
             Shown::There { device, .. } | Shown::Held { device } => Some(device),
@@ -328,17 +360,85 @@ impl LiveDevice {
 
     /// What a follower's press sent to the host came to (4.6), for the line under the
     /// controls. `starts`: Play, or a tapped song or list. Steer mode: nothing.
-    pub(super) fn resolved(&self, host: DeviceId, reply: Reply, starts: bool) {
+    /// Only the person's newest press is resolved on screen; a resolution that is not a
+    /// trouble removes the words only if they were this press's.
+    pub(super) fn resolved_press(&self, press: Nonce, host: DeviceId, reply: Reply, starts: bool, tapped: Option<Adopt>) {
         let Some(side) = self.host.as_ref() else { return };
-        let notice = side.rule.as_ref().and_then(|rule| rule.resolve(host, reply, starts));
-        side.trouble.set(notice);
+        if side.newest_press.get() != Some(press) {
+            return;
+        }
+        match side.rule.as_ref().and_then(|rule| rule.resolve(host, reply, starts)) {
+            Some(notice) => *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped }),
+            None => {
+                let mut trouble = side.trouble.borrow_mut();
+                if trouble.as_ref().is_some_and(|shown| shown.press == press) {
+                    *trouble = None;
+                }
+            }
+        }
+    }
+
+    /// A start that could not even be queued for the host (no host reachable, a view of
+    /// another device): resolved under its own press at once.
+    pub(super) fn unsendable(&self, press: Nonce, reply: Reply, starts: bool) {
+        if !starts || !self.one_host_mode() {
+            return;
+        }
+        let host = self.host_rule().and_then(|rule| match rule.authority() {
+            Authority::Host { device, .. } => Some(device),
+            _ => None,
+        }).or_else(|| self.selection.as_ref().map(|selection| selection.device));
+        if let Some(host) = host {
+            self.note_press(press);
+            self.resolved_press(press, host, reply, true, None);
+        }
+    }
+
+    /// A paused host that says it cannot be started from elsewhere: the words and the offer at
+    /// once, and nothing is sent (3.1).
+    pub(super) fn host_cannot_start(&self, target: LivePeer, press: Nonce, now_ms: u64) -> bool {
+        let (Some(side), Some(rule)) = (self.host.as_ref(), self.host_rule()) else { return false };
+        let Some(heard) = self.peer(target).and_then(|peer| peer.state.as_ref()).filter(|heard| heard.fresh(now_ms)) else { return false };
+        let Some(notice) = rule.before_start(target.device, heard.state.can_start.unwrap_or(true), heard.state.playing) else { return false };
+        side.newest_press.set(Some(press));
+        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped: None });
+        true
+    }
+
+    /// A press towards the host was made: it is the newest.
+    pub(super) fn note_press(&self, press: Nonce) {
+        if let Some(side) = self.host.as_ref() {
+            side.newest_press.set(Some(press));
+        }
+    }
+
+    /// Starts dropped unsent are resolved under their own press (review MUST 5).
+    pub(super) fn resolve_dropped(&mut self) {
+        let Some(session) = self.session.as_mut() else { return };
+        let dropped: Vec<_> = session.peers.values_mut()
+            .flat_map(|peer| { let device = peer.device; peer.unresolved.drain(..).map(move |(n, r, t)| (device, n, r, t)) })
+            .collect();
+        for (device, nonce, reply, tapped) in dropped {
+            self.resolved_press(nonce, device, reply, true, tapped);
+        }
     }
 
     /// The person took the offer, or the words were seen: they go.
     pub fn host_clear_trouble(&self) {
         if let Some(side) = self.host.as_ref() {
-            side.trouble.set(None);
+            *side.trouble.borrow_mut() = None;
         }
+    }
+
+    /// The five seconds of "isn't answering" (4.6): when the next one is due.
+    pub(super) fn host_answer_deadline(&self) -> Option<u64> {
+        let session = self.session.as_ref().filter(|_| self.one_host_mode())?;
+        let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
+        session.peers.values()
+            .filter_map(|peer| peer.outgoing.as_ref())
+            .filter(|sent| sent.starts && showing != Some(sent.id.nonce))
+            .map(|sent| sent.sent_ms.saturating_add(NO_ANSWER_MS))
+            .min()
     }
 
     /// One-host mode, on the poll: a press that starts music, sent to the host and not
@@ -348,9 +448,9 @@ impl LiveDevice {
         let Some(session) = self.session.as_ref().filter(|_| self.one_host_mode()) else { return };
         for peer in session.peers.values() {
             if let Some(sent) = peer.outgoing.as_ref().filter(|sent| sent.starts && now_ms >= sent.sent_ms.saturating_add(NO_ANSWER_MS)) {
-                let showing = self.host.as_ref().and_then(|side| side.trouble.get());
-                if showing.is_none_or(|notice| notice.host != sent.id.peer.device) {
-                    self.resolved(sent.id.peer.device, Reply::NoAnswer, true);
+                let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
+                if showing != Some(sent.id.nonce) {
+                    self.resolved_press(sent.id.nonce, sent.id.peer.device, Reply::NoAnswer, true, sent.tapped.clone());
                 }
             }
         }
@@ -438,7 +538,8 @@ impl LiveDevice {
         };
         let name_of = |device: DeviceId| self.session.as_ref()
             .and_then(|session| session.peers.values().find(|peer| peer.device == device))
-            .map(|peer| peer.name.clone());
+            .map(|peer| peer.name.clone())
+            .or_else(|| self.host.as_ref().and_then(|side| side.names.get(&device).cloned()));
         let shown_host = match shown {
             Shown::There { device, .. } | Shown::Held { device } => Some(device),
             _ => None,
@@ -468,13 +569,18 @@ impl LiveDevice {
                 }
             }
         }
-        let trouble = self.host.as_ref().and_then(|side| side.trouble.get());
-        let (trouble_words, offer) = match trouble {
-            Some(notice) => {
-                let name = name_of(notice.host).unwrap_or_default();
-                (words::trouble(notice.trouble, &name), if notice.offer { words::play_on_this(self.here).to_string() } else { String::new() })
+        let trouble = self.host.as_ref().and_then(|side| side.trouble.borrow().clone());
+        // The offer's visibility is asked of the newest word now (it appears when a lease lapses).
+        let (trouble_words, offer, offer_play) = match trouble {
+            Some(shown) => {
+                let name = name_of(shown.notice.host).unwrap_or_default();
+                let offer = if rule.offer() { words::play_on_this(self.here).to_string() } else { String::new() };
+                let play = shown.tapped.map(|adopt| OfferPlay {
+                    songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context,
+                });
+                (words::trouble(shown.notice.trouble, &name), offer, play)
             }
-            None => (String::new(), String::new()),
+            None => (String::new(), String::new(), None),
         };
         Some(HostView {
             judging: rule.judging(),
@@ -489,6 +595,7 @@ impl LiveDevice {
             not_here,
             trouble: trouble_words,
             offer,
+            offer_play,
             settings: if rule.judging() == Judging::No { words::SERVER_DOES_NOT_JUDGE.into() } else { String::new() },
         })
     }

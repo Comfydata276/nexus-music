@@ -152,6 +152,8 @@ struct Peer {
     // A brief acknowledgement can confirm delivery but doesn't report
     // volume or position. Keep those projections until the next Full.
     confirming: Option<Against>,
+    /// One-host mode: starts dropped unsent, to be resolved under their own press (4.6).
+    unresolved: Vec<(Nonce, Reply, Option<Adopt>)>,
 }
 
 #[derive(Debug)]
@@ -169,9 +171,11 @@ struct Sent {
     until_ms: u64,
     purpose: Purpose,
     projection: Option<(Command, Against)>,
-    /// One-host mode: a press that starts music (Play, a tapped song or list, `start`), which
-    /// is resolved once with words and the offer when it does not get through (4.6).
+    /// One-host mode: a press that starts music (Play, a tapped song or list, `start`, a
+    /// Jump), which is resolved once with words and the offer when it does not get through
+    /// (4.6), and what was tapped.
     starts: bool,
+    tapped: Option<Adopt>,
 }
 
 #[derive(Debug)]
@@ -218,6 +222,23 @@ impl PressAction {
 
     fn needs_full(&self) -> bool {
         self.command().is_none()
+    }
+
+    /// A press that starts music: Play, a tapped song or list, `start`, a Jump to a song.
+    fn starts(&self) -> bool {
+        match self {
+            Self::Command(command, _) => starts(command),
+            Self::AfterFull(press) => matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_)),
+            Self::PlayHere(_) => false,
+        }
+    }
+
+    /// What was tapped, for the offer to play it here.
+    fn tapped(&self) -> Option<Adopt> {
+        match self {
+            Self::Command(Command::PlayThis(adopt), _) => Some(adopt.clone()),
+            _ => None,
+        }
     }
 }
 
@@ -428,15 +449,28 @@ impl LiveDevice {
 
     fn retire_peer(&self, mut peer: Peer, out: &mut Vec<LiveEffect>) {
         Self::drop_waiting(&mut peer, out);
+        for (nonce, reply, tapped) in peer.unresolved.drain(..) {
+            self.resolved_press(nonce, peer.device, reply, true, tapped);
+        }
         for sent in [peer.outgoing, peer.look].into_iter().flatten() {
             self.unsent(sent, false, out);
         }
     }
 
     fn drop_waiting(peer: &mut Peer, out: &mut Vec<LiveEffect>) {
+        Self::drop_waiting_for(peer, out, Reply::NotDelivered);
+    }
+
+    /// Drop the presses waiting for this device; a start among them is kept aside to be
+    /// resolved under its own press, with `reply` (one-host mode; steer mode forgets it).
+    fn drop_waiting_for(peer: &mut Peer, out: &mut Vec<LiveEffect>, reply: Reply) {
         if !peer.pressed.is_empty() {
             out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, peer.pressed.len())));
-            peer.pressed.clear();
+            for press in peer.pressed.drain(..) {
+                if press.action.starts() {
+                    peer.unresolved.push((press.nonce, reply, press.action.tapped()));
+                }
+            }
         }
     }
 
@@ -714,7 +748,7 @@ impl LiveDevice {
             PeerPayload::State(state) => PeerPayload::State(plain(state)),
             other => other,
         };
-        match (decoded, frame.number) {
+        let out = match (decoded, frame.number) {
             (PeerPayload::Ask(ask), Some(number)) => self.receive_ask(id(number), frame, ask, turn),
             (PeerPayload::Answer(answer, state), Some(number)) => {
                 // `done` and `not_host` are one-host words: steer mode reads them as it always
@@ -733,7 +767,9 @@ impl LiveDevice {
                 Vec::new()
             }
             _ => Vec::new(),
-        }
+        };
+        self.resolve_dropped();
+        out
     }
 
     fn receive_ask(&mut self, id: AskId, frame: FromPeer, ask: Option<(LiveAsk, u64)>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -973,11 +1009,18 @@ impl LiveDevice {
             // A held view: the transport is not pressable, so nothing is swallowed (3.1).
             return Vec::new();
         }
+        let starting = matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_));
         let Some(target) = self.selected_peer().filter(|peer| self.authorized(*peer, turn)) else {
+            // One-host mode: a start with no host to send it to is resolved under its own press.
+            self.unsendable(nonce, Reply::NotDelivered, starting);
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         if view.is_some_and(|view| view.peer != target) {
+            self.unsendable(nonce, Reply::Refused, starting);
             return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
+        }
+        if starting && self.host_cannot_start(target, nonce, turn.now_ms) {
+            return Vec::new();
         }
         if wait_for_full && self.selection.as_ref().is_some_and(|selection| selection.last_view.is_none())
             && matches!(press, Press::Toggle | Press::Next | Press::Previous | Press::Shuffle | Press::Repeat)
@@ -1024,8 +1067,10 @@ impl LiveDevice {
         peer.pressed.push_back(Pressed {
             action, original, pressed_ms: turn.now_ms, nonce, until_ms: turn.now_ms.saturating_add(MOVE_MS),
         });
+        self.note_press(nonce);
         let mut out = Vec::new();
         self.send_waiting(target, turn, &mut out);
+        self.resolve_dropped();
         out
     }
 
@@ -1037,7 +1082,7 @@ impl LiveDevice {
             return;
         }
         if !live || peer.pressed.front().is_some_and(|press| turn.now_ms >= press.until_ms) {
-            Self::drop_waiting(peer, out);
+            Self::drop_waiting_for(peer, out, if live { Reply::NoAnswer } else { Reply::NotDelivered });
             return;
         }
         if peer.outgoing.is_some() {
@@ -1045,7 +1090,7 @@ impl LiveDevice {
         }
         let Some(heard) = peer.state.as_ref().filter(|heard| heard.fresh(turn.now_ms)) else { return };
         if heard.state.speaks != speaks {
-            Self::drop_waiting(peer, out);
+            Self::drop_waiting_for(peer, out, Reply::Refused);
             return;
         }
         if heard.state.busy {
@@ -1060,13 +1105,20 @@ impl LiveDevice {
             let press = peer.pressed.pop_front().unwrap();
             if press.original.is_some_and(|old| old.queue_number != against.queue_number || old.at.generation != against.at.generation) {
                 out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
+                if press.action.starts() {
+                    peer.unresolved.push((press.nonce, Reply::Refused, press.action.tapped()));
+                }
                 continue;
             }
+            let (starting, tapped) = (press.action.starts(), press.action.tapped());
             let (command, purpose) = match press.action {
                 PressAction::Command(command, purpose) => (command, purpose),
                 PressAction::AfterFull(input) => {
                     let Some(command) = heard.view.as_ref().and_then(|view| input.command(&view.player)) else {
                         out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
+                        if starting {
+                            peer.unresolved.push((press.nonce, Reply::Refused, tapped));
+                        }
                         continue;
                     };
                     (command, Purpose::Command(name.clone()))
@@ -1255,13 +1307,19 @@ impl LiveDevice {
             peer.last_look = Some((turn.now_ms, want));
         }
         let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_), .. }) { MOVE_MS } else { WAIT_MS };
-        let starts = matches!(ask, LiveAsk::Do { command: Command::Play | Command::PlayThis(_) | Command::Start, .. });
+        let (starts, tapped) = match &ask {
+            LiveAsk::Do { command, .. } => (starts(command), match command {
+                Command::PlayThis(adopt) => Some(adopt.clone()),
+                _ => None,
+            }),
+            LiveAsk::Look(_) => (false, None),
+        };
         let projection = match ask {
             LiveAsk::Do { command, against } if RemoteView::projects(&command) => Some((command, against)),
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -1303,7 +1361,8 @@ impl LiveDevice {
             out.push(send);
             out.push(LiveEffect::Say(words::moving(self.here.this_lower())));
             if let Some(peer) = self.peer_mut(target) {
-                Self::drop_waiting(peer, out);
+                // The person took the music here: what waited for the host needs no offer.
+                Self::drop_waiting_for(peer, out, Reply::Done);
             }
             self.let_go();
         } else {
@@ -1378,12 +1437,14 @@ impl LiveDevice {
             }
             self.unsent(sent, true, &mut out);
         }
+        self.resolve_dropped();
         out
     }
 
     fn unsent(&self, sent: Sent, not_delivered: bool, out: &mut Vec<LiveEffect>) {
         if !sent.purpose.reads() {
-            self.resolved(sent.id.peer.device, if not_delivered { Reply::NotDelivered } else { Reply::NoAnswer }, true);
+            self.resolved_press(sent.id.nonce, sent.id.peer.device, if not_delivered { Reply::NotDelivered } else { Reply::NoAnswer },
+                sent.starts, sent.tapped.clone());
         }
         let outcome = if not_delivered {
             out.push(LiveEffect::NotDelivered(sent.id));
@@ -1440,7 +1501,7 @@ impl LiveDevice {
                 out.push(LiveEffect::Say(words::gave(gave, name, *left, *songs, self.here)));
             } else {
                 if let Some(peer) = self.peer_mut(id.peer) && (!look || peer.outgoing.is_none()) {
-                    Self::drop_waiting(peer, &mut out);
+                    Self::drop_waiting_for(peer, &mut out, Reply::NoAnswer);
                 }
                 self.unsent(sent, false, &mut out);
             }
@@ -1454,7 +1515,7 @@ impl LiveDevice {
                 self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, None);
                 self.send_waiting(id.peer, turn, &mut out);
             } else if let Some(peer) = self.peer_mut(id.peer) && peer.outgoing.is_none() {
-                Self::drop_waiting(peer, &mut out);
+                Self::drop_waiting_for(peer, &mut out, Reply::Refused);
             }
             return out;
         }
@@ -1467,7 +1528,7 @@ impl LiveDevice {
             Some(LiveAnswer::Refused(why)) => Outcome::Refused(why),
             None => return out,
         };
-        self.resolved(id.peer.device, if outcome == Outcome::Done { Reply::Done } else { Reply::Refused }, sent.starts);
+        self.resolved_press(id.nonce, id.peer.device, if outcome == Outcome::Done { Reply::Done } else { Reply::Refused }, sent.starts, sent.tapped.clone());
         if let Some(state) = state {
             let confirmed = sent.projection.filter(|(command, before)| {
                 // Rebase a following seek only over a specific acknowledged
@@ -1487,8 +1548,17 @@ impl LiveDevice {
             peer.confirming = None;
             peer.last_look = None;
         }
+        let one_host = self.one_host_mode();
         if let Some(peer) = self.peer_mut(id.peer) {
-            if outcome != Outcome::Done {
+            if outcome != Outcome::Done && one_host {
+                // One-host mode: a start waiting behind this refused command is its own press,
+                // not part of the refusal; it is kept, and sent on fresh state (review MUST 5).
+                let waiting = peer.pressed.len();
+                peer.pressed.retain(|press| press.action.starts());
+                if peer.pressed.len() < waiting {
+                    out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, waiting - peer.pressed.len())));
+                }
+            } else if outcome != Outcome::Done {
                 Self::drop_waiting(peer, &mut out);
             } else if !peer.pressed.is_empty() && peer.state.as_ref().is_none_or(|heard| !heard.fresh(turn.now_ms)) {
                 // An ambient look may have been sampled before this command.
@@ -1855,7 +1925,7 @@ impl LiveDevice {
                 if !live || sent.is_some() || (look.is_some() && peer.outgoing.is_none())
                     || peer.pressed.front().is_some_and(|press| now >= press.until_ms)
                 {
-                    Self::drop_waiting(peer, &mut out);
+                    Self::drop_waiting_for(peer, &mut out, if live { Reply::NoAnswer } else { Reply::NotDelivered });
                 }
                 expired.extend([sent, look].into_iter().flatten());
             }
@@ -1880,6 +1950,7 @@ impl LiveDevice {
         self.poll_adopt(turn, &mut out);
         self.poll_pull(stop_nonce, turn, &mut out);
         self.expire_selection(now, &mut out);
+        self.resolve_dropped();
         out
     }
 
@@ -1996,6 +2067,8 @@ impl LiveDevice {
             .chain(self.pull.as_ref().map(|pull| pull.pressed_ms.saturating_add(MOVE_MS)))
             .chain(self.loaded_pull.as_ref().map(|loaded| loaded.pull.pressed_ms.saturating_add(MOVE_MS).saturating_add(1)))
             .chain(self.selection.as_ref().and_then(|selection| selection.lost_ms).map(|lost| lost.saturating_add(LOST_MS)))
+            .chain(self.host_answer_deadline())
+            .chain(self.host_deadline())
             .min()
     }
 }
@@ -2012,8 +2085,14 @@ impl Peer {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
+            unresolved: Vec::new(),
         }
     }
+}
+
+/// A command that starts music, for the resolution of a follower's press (4.6).
+fn starts(command: &Command) -> bool {
+    matches!(command, Command::Play | Command::PlayThis(_) | Command::Start | Command::Jump { .. })
 }
 
 fn state_order(against: Against) -> (u64, u64, u64) {
@@ -2076,7 +2155,7 @@ fn send(target: LivePeer, nonce: Nonce, kind: PeerKind, number: Option<RequestId
 }
 
 mod one_host;
-pub use one_host::{HostRow, HostView, nexus_latest_claim};
+pub use one_host::{HostRow, HostView, OfferPlay, nexus_latest_claim};
 
 #[cfg(test)]
 mod tests;

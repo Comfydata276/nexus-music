@@ -633,8 +633,9 @@ impl Rule {
         Some(Notice { trouble, host, offer: self.offer() })
     }
 
-    /// The offer is not shown while the newest word says the host holds the car's lease.
-    fn offer(&self) -> bool {
+    /// The offer is not shown while the newest word says the host holds the car's lease; it is
+    /// asked again of every newest word, so it appears when a lease lapses.
+    pub fn offer(&self) -> bool {
         !matches!(self.authority(), Authority::Host { car: true, .. })
     }
 
