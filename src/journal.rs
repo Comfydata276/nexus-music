@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use nexus_core::nexus::{
     account::AccountId,
-    client::{Happened, JournalAccount, JournalDo, Saved}, events::{self, DeviceKind, EventId, Kind, LossCounts}, proto::BackendId,
+    client::{Happened, JournalAccount, JournalDo, RecordingScope, Saved}, events::{self, DeviceKind, EventId, Kind, LossCounts}, proto::BackendId,
 };
 use nexus_core::nexus::events::continuation::RestoredPlay;
 use serde::{Deserialize, Serialize};
@@ -147,12 +147,13 @@ thread_local! {
 
 /// Publish the current authenticated state after its recording notice has been seen.
 pub(crate) fn publish_account(saved: Option<&Saved>) {
-    let signed_in = saved
-        .filter(|saved| saved.session.is_some() && saved.notice.is_none())
-        .and_then(|saved| Some((saved, BackendId::from_hex(&saved.backend_id)?)));
-    RECORD_GENRES.set(signed_in.is_some_and(|(saved, _)| saved.recording_genres_acknowledged()));
-    crate::diagnostics::publish_account(signed_in.map(|(saved, backend)| (saved.nexus.as_str(), backend)));
-    publish(signed_in.map(|(saved, backend_id)| Scope::new(JournalAccount {
+    let signed_in = saved.and_then(|saved| Some((saved, BackendId::from_hex(&saved.backend_id)?)));
+    let scope = saved.map_or(RecordingScope::None, Saved::recording_scope);
+    RECORD_GENRES.set(scope == RecordingScope::ListeningWithGenres);
+    crate::diagnostics::publish_account(signed_in
+        .filter(|(saved, _)| saved.recording_notice_acknowledged().is_some())
+        .map(|(saved, backend)| (saved.nexus.as_str(), backend)));
+    publish(signed_in.filter(|_| scope != RecordingScope::None).map(|(saved, backend_id)| Scope::new(JournalAccount {
         backend_id,
         account: saved.account,
     }, saved.life)));

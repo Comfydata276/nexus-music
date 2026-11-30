@@ -913,9 +913,11 @@ impl Client {
             && let Some(saved) = live.saved.as_mut().filter(|saved| saved.notice_version < version)
             && let Some(current) = saved.recording_notice()
         {
+            let acknowledged = saved.recording_notice_acknowledged().map_or(0, |seen| seen.version);
+            saved.prior_notice_version = saved.prior_notice_version.max(acknowledged)
+                .max(highest_notice(&live.notice_seen, current.owner));
             saved.notice_version = version;
-            let seen = NoticeSeen { version, ..current };
-            saved.notice = (!live.notice_seen.contains(&seen)).then(|| account::Notice::recording().as_str().to_owned());
+            saved.notice = (saved.prior_notice_version < version).then(|| account::Notice::recording().as_str().to_owned());
             out.push(Do::Keep(Keep::Saved(saved.copy())));
         }
         // Reached: what was waiting for it is asked now ([`Client::settle`]). Only the
@@ -1035,6 +1037,7 @@ impl Client {
         };
         live.music_words = none.map(words::music);
         live.music_seen = music.as_ref().map_or(seen.music_count, |login| login.count);
+        let prior_notice_version = highest_notice(&live.notice_seen, JournalAccount { backend_id, account: signed.person.id });
         let saved = Saved {
             nexus: origin.origin().to_string(),
             backend_id: backend_id.to_hex(),
@@ -1045,10 +1048,9 @@ impl Client {
             restore: signed.restore,
             life: seen.life,
             change: seen.change,
-            notice: (!live.notice_seen.contains(&NoticeSeen {
-                owner: JournalAccount { backend_id, account: signed.person.id }, version: notice_version,
-            })).then(|| signed.notice.as_str().to_owned()),
+            notice: (prior_notice_version < notice_version).then(|| signed.notice.as_str().to_owned()),
             notice_version,
+            prior_notice_version,
             session: Some(signed.session),
             sign_out: Some(signed.sign_out),
             music,

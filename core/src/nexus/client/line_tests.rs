@@ -37,6 +37,7 @@ fn start_saved_as(client: &mut Client, account: u64, kind: DeviceKind) -> Vec<Do
             change: 1,
             notice: None,
             notice_version: 1,
+            prior_notice_version: 0,
             session: Some(Session::from_bytes([if account == 10 { 7 } else { 9 }; 32])),
             sign_out: Some(SignOutNote { session: SessionId::new(account + 20).unwrap(), secret: account::SignOutSecret::from_bytes([8; 32]) }),
             music: None,

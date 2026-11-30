@@ -455,6 +455,7 @@ fn read_saved(value: &serde_json::Value) -> Option<Saved> {
         change: number("change")?,
         notice: text("notice"),
         notice_version: number("notice_version").and_then(|n| n.try_into().ok()).unwrap_or_else(core::initial_notice_version),
+        prior_notice_version: number("prior_notice_version").and_then(|n| n.try_into().ok()).unwrap_or(0),
         session: text("session").and_then(|hex| Session::from_hex(&hex)),
         sign_out: value.get("sign_out").and_then(revoke),
         music,
@@ -542,7 +543,7 @@ fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
         }
     }
     let mut notice_seen = read_notices(paths);
-    if let Some(account) = saved.as_ref().and_then(Saved::recording_notice_acknowledged)
+    if let Some(account) = saved.as_ref().and_then(Saved::highest_recording_acknowledgement)
         && !notice_seen.contains(&account)
     {
         // The previous build kept this acknowledgement in the active session only.
@@ -1269,7 +1270,7 @@ fn keep_saved(paths: &config::Paths, epoch: u64, saved: Saved, cause: &Cause) ->
     };
     let record = SignedIn { saved: Some(value), folder, handed_at };
     let Ok(text) = serde_json::to_string(&record).map(Zeroizing::new) else { return false };
-    if let Some(account) = saved.recording_notice_acknowledged() {
+    if let Some(account) = saved.highest_recording_acknowledgement() {
         let mut seen = read_notices(paths);
         if !seen.contains(&account) {
             seen.push(account);
@@ -1729,6 +1730,7 @@ mod tests {
             change: 1,
             notice: Some("n".repeat(2048)),
             notice_version: core::initial_notice_version(),
+            prior_notice_version: 0,
             session: Session::from_hex(&"ab".repeat(32)),
             sign_out: Some(SignOutNote { session: SessionId::new(4).unwrap(), secret: SignOutSecret::from_hex(&"cd".repeat(32)).unwrap() }),
             music: Some(music),

@@ -307,6 +307,8 @@ struct SavedIn<'a> {
     #[serde(default = "initial_notice_version")]
     notice_version: u32,
     #[serde(default)]
+    prior_notice_version: u32,
+    #[serde(default)]
     session: Option<Hex>,
     #[serde(default)]
     sign_out: Option<RevokeIn>,
@@ -497,6 +499,7 @@ fn saved(raw: &RawValue) -> Option<Saved> {
         change: saved.change,
         notice: saved.notice,
         notice_version: saved.notice_version,
+        prior_notice_version: saved.prior_notice_version,
         session: match saved.session {
             Some(hex) => Some(Session::from_hex(&hex.0)?),
             None => None,

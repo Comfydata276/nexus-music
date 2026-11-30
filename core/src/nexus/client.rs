@@ -371,6 +371,9 @@ pub struct Saved {
     pub notice: Option<String>,
     #[serde(skip_serializing_if = "is_initial_notice_version")]
     pub notice_version: u32,
+    /// Highest previous recording notice accepted on this device for this account.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub prior_notice_version: u32,
     /// The session. `None` after "the server's data was put back": the music login stays,
     /// and plays, until the person signs in again.
     pub session: Option<Session>,
@@ -378,6 +381,21 @@ pub struct Saved {
     pub sign_out: Option<SignOutNote>,
     /// The music login, with its number (9.4).
     pub music: Option<MusicLogin>,
+}
+
+fn is_zero(version: &u32) -> bool {
+    *version == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingScope {
+    None,
+    Listening,
+    ListeningWithGenres,
+}
+
+fn highest_notice(seen: &[NoticeSeen], owner: JournalAccount) -> u32 {
+    seen.iter().filter(|seen| seen.owner == owner).map(|seen| seen.version).max().unwrap_or(0)
 }
 
 impl Saved {
@@ -393,8 +411,28 @@ impl Saved {
         self.recording_notice().filter(|_| self.notice.is_none())
     }
 
+    /// The terms this account has accepted so far, even when the next notice waits.
+    pub fn highest_recording_acknowledgement(&self) -> Option<NoticeSeen> {
+        let current = self.recording_notice()?;
+        let version = if self.notice.is_none() {
+            self.prior_notice_version.max(current.version)
+        } else {
+            self.prior_notice_version
+        };
+        (version != 0).then_some(NoticeSeen { version, ..current })
+    }
+
+    pub fn recording_scope(&self) -> RecordingScope {
+        match self.highest_recording_acknowledgement().map(|seen| seen.version) {
+            None => RecordingScope::None,
+            Some(1) => RecordingScope::Listening,
+            // Version 2 added genres. Later notices can keep the same field scope.
+            _ => RecordingScope::ListeningWithGenres,
+        }
+    }
+
     pub fn recording_genres_acknowledged(&self) -> bool {
-        self.recording_notice_acknowledged().is_some_and(|seen| seen.version >= account::Notice::RECORDING_VERSION)
+        self.recording_scope() == RecordingScope::ListeningWithGenres
     }
 
 }
@@ -1297,6 +1335,7 @@ impl Saved {
             change: self.change,
             notice: self.notice.clone(),
             notice_version: self.notice_version,
+            prior_notice_version: self.prior_notice_version,
             session: self.session.clone(),
             sign_out: self.sign_out.as_ref().map(copy_note),
             music: self.music.as_ref().map(copy),
@@ -1435,12 +1474,14 @@ impl Client {
         if let Some(found) = saved.as_mut().filter(|saved| saved.session.is_some())
             && let Some(key) = found.recording_notice()
         {
-            if notice_seen.contains(&key) {
-                if found.notice.take().is_some() {
-                    out.push(Do::Keep(Keep::Saved(found.copy())));
-                }
-            } else if found.notice.is_none() {
+            let highest = highest_notice(&notice_seen, key.owner).max(found.prior_notice_version);
+            let closed = highest >= key.version && found.notice.take().is_some();
+            if found.notice.is_none() && !notice_seen.contains(&key) {
                 notice_seen.push(key);
+            }
+            if closed || (found.notice.is_some() && highest > found.prior_notice_version) {
+                found.prior_notice_version = highest;
+                out.push(Do::Keep(Keep::Saved(found.copy())));
             }
         }
         // A note that cannot be told, is too old to matter, or is past the four newest, is
