@@ -1673,16 +1673,17 @@ fn one_account_records_past_10000_plays_with_no_temporary_storage() {
     // Before S22, recording one account's plays failed (503) at about 2,000 to 4,000 of them
     // on a machine with no temporary folder: each event is kept under a savepoint, and the
     // savepoint's journal spills to a temporary file once a page split makes it large.
-    let fixture = Fixture::new("no-temp-recording");
+    let mut fixture = Fixture::new("no-temp-recording");
     let code = fixture.set_up();
-    let mut server = Command::new(std::env::current_exe().unwrap())
+    // Kept in the fixture, which stops and reaps it whatever happens below.
+    fixture.child = Some(Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "no_temp_server_child", "--nocapture", "--test-threads=1"])
         .env("S22_ROOT", &fixture.root)
         .env("S22_PORT", fixture.port.to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap();
+        .unwrap());
     fixture.wait_until_ready();
     let (who, stamp) = fixture.sign_in(with_code(code), 1);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
@@ -1701,8 +1702,7 @@ fn one_account_records_past_10000_plays_with_no_temporary_storage() {
         }
         assert_outcomes((status, body), &sent, &vec![Outcome::Taken; rows.len()]);
     }
-    let _ = server.kill();
-    let _ = server.wait();
+    fixture.stop();
     assert_eq!(refused, None, "recording was refused (play, HTTP status)");
     assert_eq!(count(&fixture, "listening_events"), 10_500);
 }

@@ -445,15 +445,20 @@ fn run(scenario: &str, root: &Root) -> Result<(), String> {
             let known: Vec<Migration> = data::MIGRATIONS.iter().copied().chain([INDEXED]).collect();
             Data::open_with(&root.data(), now, &known).map(|_| ())
         }
-        // S22: SQLite held to 4 MiB (it only ever lowers): the same change of form is refused,
-        // and nothing of it is kept.
-        "an index made by a change of form, in little memory" => {
-            let probe = rusqlite::Connection::open_in_memory().map_err(|why| why.to_string())?;
-            let _: i64 = probe.query_row("PRAGMA hard_heap_limit = 4194304", [], |row| row.get(0)).map_err(|why| why.to_string())?;
-            drop(probe);
-            const INDEXED: Migration = Migration { form: data::FORM + 1, sql: "CREATE INDEX s22_by_line ON listening_events (line, at_ms);" };
-            let known: Vec<Migration> = data::MIGRATIONS.iter().copied().chain([INDEXED]).collect();
-            Data::open_with(&root.data(), now, &known).map(|_| ())
+        // S22: the production cap, as the first connection the program opens sets it; then,
+        // lowered to 4 MiB in this process (SQLite's limit only ever lowers), an index over every
+        // event refused for want of memory; and this same process writing on afterwards.
+        "the memory cap" => {
+            let mut keeper = keeper();
+            let cap: i64 = keeper.data().connection().query_row("PRAGMA hard_heap_limit", [], |row| row.get(0)).map_err(|why| why.to_string())?;
+            let index = data::connect(&data::place(&root.data()), rusqlite::OpenFlags::default()).map_err(|why| why.to_string())?;
+            let _: i64 = keeper.data().connection().query_row("PRAGMA hard_heap_limit = 4194304", [], |row| row.get(0)).map_err(|why| why.to_string())?;
+            let built = index.execute_batch("CREATE INDEX s22_by_line ON listening_events (line, at_ms);");
+            let refused = built.err().map(|error| format!("{:?}", error.sqlite_error_code())).unwrap_or_else(|| "built".into());
+            drop(index);
+            let wrote = an_event(&mut keeper, BOB, ids.b1, 7, now).map_err(failed)?;
+            keeper.close();
+            Err(format!("cap={cap} index={refused} wrote={wrote}"))
         }
         // S22's control: the statement that failed before S22, on a connection as every one
         // was opened before it (temporary storage in files): Alice's life moved on in one
@@ -1845,13 +1850,14 @@ fn a_history_of_1000_or_20000_plays_is_deleted_with_no_temporary_storage_anywher
 #[test]
 fn a_statement_past_sqlites_memory_is_refused_and_nothing_of_it_is_kept() {
     let (root, _) = world_with_plays("heap-limit", 20_000);
-    let outcome = without_temp("an index made by a change of form, in little memory", &root);
-    assert!(outcome.starts_with("Err"), "{outcome}");
+    let outcome = without_temp("the memory cap", &root);
+    assert!(outcome.contains(&format!("cap={} index=Some(OutOfMemory) wrote=true", data::SQLITE_MEMORY_MAX_BYTES)), "{outcome}");
     let (keeper, _) = settled(&root, T0 + 20 * MINUTE);
     assert_eq!(keeper.data().form().unwrap(), data::FORM);
-    assert_eq!((events(&keeper, ALICE), events(&keeper, BOB)), (20_000, 3));
+    assert_eq!((events(&keeper, ALICE), events(&keeper, BOB)), (20_000, 4), "the refused index's step kept nothing, the write after it everything");
+    let indexed: i64 = keeper.data().connection().query_row("SELECT count(*) FROM sqlite_master WHERE name = 's22_by_line'", [], |row| row.get(0)).unwrap();
     let check: String = keeper.data().connection().query_row("PRAGMA quick_check", [], |row| row.get(0)).unwrap();
-    assert_eq!(check, "ok");
+    assert_eq!((indexed, check.as_str()), (0, "ok"));
     keeper.close();
 }
 

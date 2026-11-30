@@ -575,16 +575,16 @@ const RECENT_SCAN_ROWS: u32 = 10_000;
 /// Life changes erase these rows in the same store commit. The caller has checked
 /// ReadHistory, so rows held after an interrupted deletion cannot be projected.
 pub(crate) fn recent_page(db: &Connection, account: u64, revision: u64) -> rusqlite::Result<RecentPage> {
-    // S22: streamed newest first from the index `listening_recent`, with no sort of the whole
-    // selection; only starts with the same time are put in song order, as the earlier query's
-    // `ORDER BY at_ms DESC, song` had them. It stops as soon as `recent_ordered` has its
-    // stretches.
     let mut query = db.prepare(
-        "SELECT json_extract(line, '$.event.song_id'), at_ms FROM listening_events
-         WHERE account = ?1 AND is_start = 1
-         ORDER BY at_ms DESC, row_id DESC LIMIT ?2",
+        "SELECT json_extract(line, '$.event.song_id') AS song, at_ms
+         FROM (
+             SELECT line, at_ms FROM listening_events
+             WHERE account = ?1 AND is_start = 1
+             ORDER BY at_ms DESC, row_id DESC LIMIT ?2
+         )
+         ORDER BY at_ms DESC, song COLLATE BINARY ASC",
     )?;
-    let mut rows = query.query_map(params![sql(account)?, RECENT_SCAN_ROWS], |row| {
+    let rows = query.query_map(params![sql(account)?, RECENT_SCAN_ROWS], |row| {
         let at_ms: i64 = row.get(1)?;
         Ok(Start {
             song: row.get(0)?,
@@ -592,35 +592,13 @@ pub(crate) fn recent_page(db: &Connection, account: u64, revision: u64) -> rusql
         })
     })?;
     let mut failure = None;
-    let mut ahead: Option<Start> = None;
-    let mut ready = Vec::new().into_iter();
-    let mut pull = |failure: &mut Option<rusqlite::Error>| match rows.next() {
-        Some(Ok(start)) => Some(start),
-        Some(Err(error)) => {
-            *failure = Some(error);
+    let starts = recent_ordered(rows.map_while(|row| match row {
+        Ok(start) => Some(start),
+        Err(error) => {
+            failure = Some(error);
             None
         }
-        None => None,
-    };
-    let stream = std::iter::from_fn(|| loop {
-        if let Some(start) = ready.next() {
-            return Some(start);
-        }
-        let first = ahead.take().or_else(|| pull(&mut failure))?;
-        let mut group = vec![first];
-        loop {
-            match pull(&mut failure) {
-                Some(start) if start.at_ms == group[0].at_ms => group.push(start),
-                other => {
-                    ahead = other;
-                    break;
-                }
-            }
-        }
-        group.sort_by(|a, b| a.song.cmp(&b.song));
-        ready = group.into_iter();
-    });
-    let starts = recent_ordered(stream).map_err(|_| rusqlite::Error::InvalidQuery)?;
+    })).map_err(|_| rusqlite::Error::InvalidQuery)?;
     if let Some(error) = failure {
         return Err(error);
     }
