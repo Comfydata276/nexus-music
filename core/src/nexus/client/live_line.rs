@@ -612,7 +612,11 @@ impl LiveLine {
             Some(ConnState::Ready { ready_since, .. }) => Some(*ready_since),
             _ => None,
         };
-        let stable = ready_since.is_some_and(|since| self.at_ms.saturating_sub(since) >= line::REOPEN_STABLE_MS);
+        // A line that came back whole resets the back-off (C25, X6 fault 5): it held Ready a few
+        // seconds, or (a judging line) its first word came. A line that reaches Ready and drops
+        // at once keeps growing it, so a server that accepts and closes does not cause a storm.
+        let judged = self.connection.as_ref().and_then(|conn| conn.host.as_ref()).is_some_and(|host| host.status == LineJudging::Judging);
+        let stable = judged || ready_since.is_some_and(|since| self.at_ms.saturating_sub(since) >= line::REOPEN_SETTLED_MS);
         let series = self.retry_delay.filter(|_| !stable);
         self.cancel();
         if retryable && (ready_since.is_some() || series.is_some()) {

@@ -1513,3 +1513,31 @@ fn the_live_device_traced() {
         world.devs.iter().map(|dev| (dev.player.intends, dev.player.sounding, dev.player.stalled, dev.device.host_rule().and_then(|r| r.act()))).collect::<Vec<_>>());
     eprintln!("{result:?}");
 }
+
+/// C25 (X6 fault 1), the library's side: the device that was following has its line go away;
+/// a start is made there (a press, the car's Play) while it is away; the line reopens. The
+/// first report after the next Ready claims the start as sounding, the judge seats it, and the
+/// old host is stopped: exactly one device sounds.
+#[test]
+fn a_start_made_while_the_line_is_away_is_claimed_on_the_next_line() {
+    use Action::*;
+    for (name, actions) in [
+        ("a press", vec![TryStart(0), Rest, Close(1), Press(1), Sound(1), Advance(1_000), Rest]),
+        ("the car's Play", vec![TryStart(0), Rest, Close(1), CarOn(1), Press(1), Sound(1), Advance(1_000), Rest]),
+        ("a press during a close that overtook its replacement", vec![TryStart(0), Rest, Flap(1), Press(1), Sound(1), Advance(1_000), Rest]),
+        ("a press long after the drop", vec![TryStart(0), Rest, Close(1), Advance(13_000), Press(1), Sound(1), Rest]),
+        ("a press while both lines are down (the server restarted)", vec![TryStart(0), Rest, Close(0), Close(1), Press(1), Sound(1), Advance(1_000), Rest]),
+    ] {
+        let mut world = World::new(2);
+        for action in &actions {
+            if let Err(why) = world.apply(*action) {
+                panic!("{name}: {why}");
+            }
+        }
+        let seat = world.kept.seat().map(|seat| seat.device);
+        let sounding: Vec<usize> = (0..2).filter(|i| world.devs[*i].player.sounding).collect();
+        eprintln!("{name}: seat {seat:?}, sounding {sounding:?}");
+        assert_eq!(sounding, vec![1], "{name}: only the start made while away plays");
+        assert_eq!(seat, Some(world.devs[1].place.device), "{name}: and it is the host");
+    }
+}

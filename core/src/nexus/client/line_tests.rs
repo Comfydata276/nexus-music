@@ -758,6 +758,30 @@ fn short_ready_lines_keep_backing_off_and_a_minute_ready_resets_it() {
     assert_eq!(drop.next_ms, Some(stable_drop + line::REOPEN_FIRST_MS));
 }
 
+/// C25 (X6 fault 5), steer mode: after a long outage has grown the back-off, a line that comes
+/// back and holds (here twenty seconds, as in the walk) resets it, so a later short drop is
+/// followed by a reopen in about a second, not about a minute.
+#[test]
+fn a_line_that_came_back_and_held_resets_the_back_off() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let mut permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    let mut now = 1;
+    // A long outage: the line drops at once, again and again, and the delay grows.
+    for delay in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000] {
+        ready(&mut client, permit, now);
+        let drop = drive(&mut client, now + 20, LineEvent::Closed { line: permit.line });
+        assert_eq!(drop.next_ms, Some(now + 20 + delay));
+        now = drop.next_ms.unwrap();
+        permit = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
+    }
+    // It comes back and holds twenty seconds, then a short cut.
+    ready(&mut client, permit, now);
+    let cut = now + 20_000;
+    let drop = drive(&mut client, cut, LineEvent::Closed { line: permit.line });
+    assert_eq!(drop.next_ms, Some(cut + line::REOPEN_FIRST_MS), "back in a second, not after the grown delay");
+}
+
 #[test]
 fn membership_fences_a_departed_sender_before_the_player_consumes_places() {
     let mut client = Client::default();
