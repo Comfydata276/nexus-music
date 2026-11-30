@@ -1,9 +1,9 @@
 // The parts of the window that stay put: library sidebar, top bar, queue and the player bar.
 
-import { ListView, ScrollView } from "std-widgets.slint";
+import { ListView, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { App, Player, Linked, View, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
+import { App, Player, Linked, HostDevice, View, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
 import { Icon, IconButton, Cover, Slider, LinkText, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton } from "widgets.slint";
 
 // Rows stop `gutter` short of a list's right edge, leaving the scrollbar a lane of its own.
@@ -831,7 +831,7 @@ component QueueRow inherits Rectangle {
     background: touch.has-hover || reorder.dragging || self.focused ? Theme.hover : transparent;
     border-width: self.focused ? 1px : 0px;
     border-color: Theme.accent;
-    opacity: reorder.dragging ? 0.55 : root.track.unavailable || Linked.stale ? 0.4 : 1;
+    opacity: reorder.dragging ? 0.55 : root.track.unavailable || Linked.stale || (Linked.one-host && Linked.dimmed) ? 0.4 : 1;
 
     reorder := Reorder {
         enabled: root.can-reorder;
@@ -1097,7 +1097,9 @@ export component QueuePanel inherits Rectangle {
         }
 
         // Another device has been playing since this one did anything: offer to pick it up.
-        if App.queue-tab == 0 && Linked.steering == "" && Player.elsewhere != "": Rectangle {
+        // One-host mode: only with nobody the host, reworded (design D2 3.1, 3.2).
+        if App.queue-tab == 0 && Linked.steering == "" && Player.elsewhere != ""
+            && (!Linked.one-host || (Linked.host-name == "" && !Linked.host-here)): Rectangle {
             height: 58px;
             Rectangle {
                 x: 4px;
@@ -1115,10 +1117,13 @@ export component QueuePanel inherits Rectangle {
                         horizontal-stretch: 1;
                         alignment: center;
                         Text {
-                            text: "Playing on another device";
+                            text: !Linked.one-host ? "Playing on another device"
+                                : "Last played on " + (Player.elsewhere-device == "" ? "another device" : Player.elsewhere-device);
                             color: Theme.muted;
                             font-size: 11px;
                             font-weight: 600;
+                            // (Steer mode keeps today's layout, which overflows at 820 wide.)
+                            overflow: Linked.one-host ? elide : clip;
                         }
 
                         Text {
@@ -1132,7 +1137,8 @@ export component QueuePanel inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         TextButton {
-                            text: "Continue here";
+                            text: Linked.one-host ? "Play here" : "Continue here";
+                            compact: Linked.one-host;
                             clicked => { Player.continue-here(); }
                         }
                     }
@@ -1184,7 +1190,7 @@ export component QueuePanel inherits Rectangle {
                 overflow: elide;
             }
 
-            if Player.queue.length > 0 && Player.queued == 0 && Linked.steering == "": VerticalLayout {
+            if Player.queue.length > 0 && Player.queued == 0 && Linked.steering == "" && !(Linked.one-host && Linked.host-name != ""): VerticalLayout {
                 alignment: center;
                 LinkText {
                     text: "Save";
@@ -1241,7 +1247,7 @@ export component QueuePanel inherits Rectangle {
                             overflow: elide;
                         }
 
-                        if Linked.steering == "": VerticalLayout {
+                        if Linked.steering == "" && !(Linked.one-host && Linked.host-name != ""): VerticalLayout {
                             alignment: center;
                             LinkText {
                                 text: "Save";
@@ -1262,7 +1268,7 @@ export component QueuePanel inherits Rectangle {
                         x: 0;
                         width: parent.width - Lane.gutter;
                         track: track;
-                        can-reorder: !Linked.stale;
+                        can-reorder: !Linked.stale && !(Linked.one-host && Linked.dimmed);
                         index: index;
                         count: Player.queue.length;
                         focused: App.keys-in-queue && index == Player.queue-cursor;
@@ -1483,6 +1489,303 @@ export component ConnectPanel inherits Rectangle {
     }
 }
 
+// One-host mode (design D2 3.2): a row of Connect's list.
+component HostRowView inherits Rectangle {
+    in property <HostDevice> device;
+    // The top of the list: the host, in accent, with a tick.
+    in property <bool> top;
+    // Seen, but not reachable now.
+    in property <bool> away;
+    callback clicked;
+
+    property <bool> can-click: root.device.tappable && !root.device.moving && !root.top;
+    height: root.device.update == "" && root.device.about == "" ? 44px : root.device.update == "" ? 54px : 78px;
+    background: row.has-hover && root.can-click ? Theme.hover : transparent;
+    border-radius: 7px;
+    opacity: root.away ? 0.55 : 1;
+    accessible-role: button;
+    accessible-label: root.device.name + (root.device.about == "" ? "" : ", " + root.device.about)
+        + (root.device.update == "" ? "" : ". " + root.device.update) + (root.top ? ", playing here" : "");
+    accessible-enabled: root.can-click;
+    accessible-action-default => { if root.can-click { root.clicked(); } }
+
+    row := TouchArea {
+        enabled: root.can-click;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 10px;
+
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: root.device.phone ? Icons.smartphone : Icons.monitor;
+                size: 18px;
+                tint: root.top ? Theme.accent-bright : Theme.muted;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.device.name;
+                // A row that cannot be clicked is muted; "This computer" (no place) never is.
+                color: root.top ? Theme.accent-bright : root.device.tappable || root.away || root.device.place == "" ? Theme.text : Theme.muted;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            if root.device.about != "": Text {
+                text: root.device.about;
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
+            if root.device.update != "": Text {
+                text: root.device.update;
+                color: Theme.muted;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+        }
+
+        if root.top: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: Icons.check;
+                size: 16px;
+                tint: Theme.accent-bright;
+            }
+        }
+
+        if root.device.moving: VerticalLayout {
+            alignment: center;
+            Spinner {
+                width: 17px;
+                height: 17px;
+                indeterminate: true;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+// One-host mode: Connect as the list of devices in three groups (design D2 3.2). It takes the
+// queue panel's place, as `ConnectPanel` does in steer mode.
+export component HostConnectPanel inherits Rectangle {
+    in property <bool> over;
+    background: Theme.panel;
+    border-radius: Theme.radius;
+    border-width: self.over ? 1px : 0px;
+    border-color: Theme.line;
+    drop-shadow-blur: self.over ? 28px : 0px;
+    drop-shadow-color: self.over ? #000000a0 : transparent;
+    clip: true;
+
+    TouchArea { }
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            height: 36px;
+            Text {
+                text: "Connect";
+                color: Theme.text;
+                font-family: Theme.display;
+                font-size: 18px;
+                font-weight: 700;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            IconButton {
+                icon: Icons.x;
+                label: "Close";
+                clicked => { Linked.open = false; }
+            }
+        }
+
+        ScrollView {
+            VerticalLayout {
+                width: parent.width;
+                spacing: 4px;
+                padding-right: 4px;
+
+                // Where the music is.
+                Rectangle {
+                    height: top.preferred-height;
+                    border-radius: 8px;
+                    background: Theme.raised;
+                    opacity: Linked.dimmed ? 0.55 : 1;
+
+                    top := VerticalLayout {
+                        padding: 4px;
+                        if Linked.host-name != "": HostRowView {
+                            device: Linked.playing-on;
+                            top: true;
+                        }
+                        if Linked.host-name == "" && Linked.host-here: HostRowView {
+                            device: {
+                                name: "This computer",
+                                about: Player.has-track ? Player.track.title + " — " + Player.track.artist : "",
+                            };
+                            top: true;
+                        }
+                        if Linked.host-name == "" && !Linked.host-here: VerticalLayout {
+                            padding: 8px;
+                            spacing: 2px;
+                            Text {
+                                text: Linked.nothing-playing;
+                                color: Theme.text;
+                                font-size: 14px;
+                                font-weight: 600;
+                                wrap: word-wrap;
+                            }
+                            Text {
+                                text: Linked.plays-here;
+                                color: Theme.muted;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    height: 30px;
+                    text: "Play on";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: bottom;
+                }
+
+                if !Linked.host-here: HostRowView {
+                    device: { name: "This computer", tappable: Linked.here-tappable, moving: Linked.here-moving };
+                    clicked => { Linked.pick-here(); }
+                }
+
+                for device in Linked.play-on: HostRowView {
+                    device: device;
+                    clicked => { Linked.pick(device.place); }
+                }
+
+                if Linked.host-here && Linked.play-on.length == 0: Text {
+                    height: 30px;
+                    text: "No other device is here just now.";
+                    color: Theme.faint;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
+                }
+
+                if Linked.not-here.length > 0: Text {
+                    height: 30px;
+                    text: "Not here just now";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: bottom;
+                }
+
+                for device in Linked.not-here: HostRowView {
+                    device: device;
+                    away: true;
+                }
+            }
+        }
+
+        if Linked.note != "": Text {
+            text: Linked.note;
+            color: Theme.text;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// One-host mode: the accent strip along the bottom of the window while another device is the
+// host (design D2 3.2), or carrying the words for a press that did not get through.
+export component DeviceStrip inherits Rectangle {
+    background: Theme.accent;
+    opacity: Linked.dimmed && Linked.offer == "" ? 0.5 : 1;
+    accessible-role: button;
+    accessible-label: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
+    accessible-enabled: !Linked.dimmed;
+    accessible-action-default => {
+        if !Linked.dimmed {
+            Linked.open = true;
+            Linked.opened();
+        }
+    }
+
+    strip := TouchArea {
+        enabled: !Linked.dimmed;
+        mouse-cursor: pointer;
+        clicked => {
+            Linked.open = true;
+            Linked.opened();
+        }
+    }
+
+    HorizontalLayout {
+        alignment: end;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: Linked.playing-on.phone ? Icons.smartphone : Icons.monitor;
+                size: 13px;
+                tint: Theme.on-accent;
+            }
+        }
+
+        Text {
+            text: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
+            accessible-role: none;
+            color: Theme.on-accent;
+            font-size: 12px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        if Linked.offer != "": VerticalLayout {
+            alignment: center;
+            Rectangle {
+                height: 18px;
+                width: offer-label.preferred-width + 16px;
+                border-radius: 9px;
+                background: offer.has-hover ? Theme.on-accent.with-alpha(0.28) : Theme.on-accent.with-alpha(0.16);
+                accessible-role: button;
+                accessible-label: Linked.offer;
+                accessible-action-default => { Linked.take-offer(); }
+                offer := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { Linked.take-offer(); }
+                }
+                offer-label := Text {
+                    text: Linked.offer;
+                    accessible-role: none;
+                    color: Theme.on-accent;
+                    font-size: 12px;
+                    font-weight: 700;
+                }
+            }
+        }
+    }
+}
+
 export component PlayerBar inherits Rectangle {
     // The window has room for the queue beside the page; otherwise it opens over the page.
     in property <bool> wide: true;
@@ -1571,14 +1874,29 @@ export component PlayerBar inherits Rectangle {
 
                 now-format := Text {
                     property <string> waiting: Player.reconnecting ? "Reconnecting…" : Player.stalled ? "Buffering…" : "";
-                    text: Linked.steering != "" ? (Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status) : self.waiting != "" ? self.waiting : Player.format;
-                    color: self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
+                    // One-host mode: nothing while another device is the host; in the fallback
+                    // to the strip, the device line in accent.
+                    property <bool> elsewhere: Linked.one-host && Linked.host-name != "";
+                    text: self.elsewhere ? (Linked.no-strip ? Linked.device-line : "")
+                        : Linked.steering != "" ? (Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status) : self.waiting != "" ? self.waiting : Player.format;
+                    color: self.elsewhere ? Theme.accent-bright : self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
+                    opacity: self.elsewhere && Linked.dimmed ? 0.5 : 1;
                     font-size: 11px;
                     font-weight: 600;
                     max-height: 26px;
-                    wrap: Linked.steering != "" ? word-wrap : no-wrap;
+                    wrap: Linked.steering != "" || self.elsewhere ? word-wrap : no-wrap;
                     overflow: elide;
-                    accessible-label: Linked.steering != "" ? self.text : self.waiting != "" ? self.waiting : "Audio format: " + Player.format;
+                    accessible-label: self.elsewhere || Linked.steering != "" ? self.text : self.waiting != "" ? self.waiting : "Audio format: " + Player.format;
+
+                    // The fallback's device line opens Connect, as the strip does.
+                    if self.elsewhere && Linked.no-strip: TouchArea {
+                        enabled: !Linked.dimmed;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            Linked.open = true;
+                            Linked.opened();
+                        }
+                    }
                 }
             }
 
@@ -1611,8 +1929,9 @@ export component PlayerBar inherits Rectangle {
 
     // Transport.
     transport := Rectangle {
-        property <bool> can-transport: Linked.awaiting-full || (Player.has-track && !Linked.stale);
-        opacity: Linked.stale && !Linked.awaiting-full ? 0.5 : 1;
+        property <bool> held: Linked.one-host && Linked.dimmed;
+        property <bool> can-transport: self.held ? false : Linked.awaiting-full || (Player.has-track && !Linked.stale);
+        opacity: self.held || (Linked.stale && !Linked.awaiting-full) ? 0.5 : 1;
         x: 8px + root.side;
         width: root.width - 2 * root.side - 20px;
 
@@ -1630,6 +1949,7 @@ export component PlayerBar inherits Rectangle {
                         icon: Icons.shuffle;
                         icon-size: 17px;
                         active: Player.shuffle;
+                        enabled: !transport.held;
                         label: Player.shuffle ? "Turn off shuffle" : "Shuffle";
                         clicked => { Player.toggle-shuffle(); }
                     }
@@ -1688,6 +2008,7 @@ export component PlayerBar inherits Rectangle {
                         icon: Player.repeat == 2 ? Icons.repeat-1 : Icons.repeat;
                         icon-size: 17px;
                         active: Player.repeat != 0;
+                        enabled: !transport.held;
                         label: Player.repeat == 0 ? "Repeat" : Player.repeat == 1 ? "Repeat one" : "Turn off repeat";
                         clicked => { Player.cycle-repeat(); }
                     }
@@ -1702,7 +2023,29 @@ export component PlayerBar inherits Rectangle {
                 horizontal-alignment: center;
             }
 
-            if Linked.transport-waiting == "": HorizontalLayout {
+            // One-host mode, the fallback to the strip: the words for a press that did not get
+            // through, and the offer, under the controls.
+            if Linked.one-host && Linked.no-strip && Linked.trouble != "": HorizontalLayout {
+                height: 18px;
+                spacing: 10px;
+                alignment: center;
+                Text {
+                    text: Linked.trouble;
+                    color: Theme.accent-bright;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if Linked.offer != "": LinkText {
+                    text: Linked.offer;
+                    font-size: 12px;
+                    ink: Theme.text;
+                    font-weight: 600;
+                    clicked => { Linked.take-offer(); }
+                }
+            }
+
+            if Linked.transport-waiting == "" && !(Linked.one-host && Linked.no-strip && Linked.trouble != ""): HorizontalLayout {
                 spacing: 8px;
                 alignment: center;
 
@@ -1718,7 +2061,7 @@ export component PlayerBar inherits Rectangle {
                 seek := Slider {
                     width: clamp(root.width - 2 * root.side - 140px, 120px, 640px);
                     value: root.progress;
-                    enabled: Player.has-track && Player.duration > 0 && !Linked.stale;
+                    enabled: Player.has-track && Player.duration > 0 && !Linked.stale && !transport.held;
                     label: "Seek";
                     released(value) => { Player.seek(value * Player.duration); }
                 }
@@ -1805,12 +2148,12 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            if Linked.on: VerticalLayout {
+            if Linked.on || Linked.one-host: VerticalLayout {
                 alignment: center;
                 IconButton {
                     icon: Icons.monitor-speaker;
                     icon-size: 17px;
-                    active: Linked.open || Linked.steering != "";
+                    active: Linked.open || Linked.steering != "" || (Linked.one-host && Linked.host-name != "");
                     label: "Connect";
                     clicked => {
                         Linked.open = !Linked.open;
@@ -1824,6 +2167,7 @@ export component PlayerBar inherits Rectangle {
                 IconButton {
                     icon: Player.muted || Player.volume == 0 ? Icons.volume-x : Player.volume < 0.5 ? Icons.volume-1 : Icons.volume-2;
                     icon-size: 17px;
+                    enabled: !transport.held;
                     label: Player.muted ? "Unmute" : "Mute";
                     clicked => { Player.toggle-mute(); }
                 }
@@ -1832,8 +2176,9 @@ export component PlayerBar inherits Rectangle {
             if Linked.can-set-volume: VerticalLayout {
                 alignment: center;
                 Slider {
-                    width: clamp(root.side - (Linked.on ? 252px : 218px), 60px, 110px);
+                    width: clamp(root.side - (Linked.on || Linked.one-host ? 252px : 218px), 60px, 110px);
                     value: Player.muted ? 0 : Player.volume;
+                    enabled: !transport.held;
                     label: "Volume";
                     moved(value) => { Player.set-volume(value); }
                     scrolled(delta) => {

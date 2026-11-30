@@ -8,14 +8,14 @@ import "fonts/BricolageGrotesque-ExtraBold.ttf";
 
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { Drag, App, View, Player, Linked, LinkedDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine } from "types.slint";
+import { Drag, App, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine } from "types.slint";
 import { PageStatus, IconButton } from "widgets.slint";
-import { Sidebar, TopBar, QueuePanel, ConnectPanel, PlayerBar, SearchOverlay } from "chrome.slint";
+import { Sidebar, TopBar, QueuePanel, ConnectPanel, HostConnectPanel, DeviceStrip, PlayerBar, SearchOverlay } from "chrome.slint";
 import { StackPage, TrackListPage, GridPage, LyricsPage, NowPlayingPage, SettingsPage, LoginPage, NoMusicPage } from "pages.slint";
 import { MenuOverlay, PromptOverlay, ToastOverlay, NoticeOverlay } from "overlays.slint";
 import { Listening, ListeningOverlay } from "listening.slint";
 
-export { Theme, App, View, Player, Linked, LinkedDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, Listening }
+export { Theme, App, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Icons, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine, Listening }
 
 // The icon in the notification area, shown while closing the window keeps the app running.
 export component Tray inherits SystemTrayIcon {
@@ -170,9 +170,12 @@ export component MiniPlayer inherits Window {
                 }
 
                 Text {
+                    // One-host mode: the host's name in accent in place of the artist.
                     text: root.transport-waiting != "" ? root.transport-waiting
+                        : root.device-line != "" ? root.device-line
                         : root.steering != "" ? "Steering " + root.steering : root.artist;
-                    color: Theme.muted;
+                    color: root.transport-waiting == "" && root.device-line != "" ? Theme.accent-bright : Theme.muted;
+                    opacity: root.dimmed ? 0.5 : 1;
                     font-size: 13px;
                     overflow: elide;
                 }
@@ -232,7 +235,7 @@ export component MiniPlayer inherits Window {
                 IconButton {
                     icon: Icons.prev-fill;
                     icon-size: 16px;
-                    enabled: root.has-track || root.awaiting-full;
+                    enabled: (root.has-track || root.awaiting-full) && !root.dimmed;
                     label: "Previous";
                     clicked => { root.previous(); }
                 }
@@ -241,7 +244,7 @@ export component MiniPlayer inherits Window {
                     icon: root.playing ? Icons.pause-fill : Icons.play-fill;
                     icon-size: 20px;
                     tint: Theme.text;
-                    enabled: root.has-track || root.awaiting-full;
+                    enabled: (root.has-track || root.awaiting-full) && !root.dimmed;
                     label: root.playing ? "Pause" : "Play";
                     clicked => { root.toggle(); }
                 }
@@ -249,7 +252,7 @@ export component MiniPlayer inherits Window {
                 IconButton {
                     icon: Icons.next-fill;
                     icon-size: 16px;
-                    enabled: root.has-track || root.awaiting-full;
+                    enabled: (root.has-track || root.awaiting-full) && !root.dimmed;
                     label: "Next";
                     clicked => { root.next(); }
                 }
@@ -296,7 +299,7 @@ export component MainWindow inherits Window {
             App.queue-over = false;
         }
     }
-    property <bool> queue-usable: !Linked.open && !Linked.stale && (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
+    property <bool> queue-usable: !Linked.open && !Linked.stale && !(Linked.one-host && Linked.dimmed) && (self.wide ? App.queue-open : App.queue-over) && App.queue-tab == 0 && Player.queue.length > 0;
     // The account in use, as one value: a change to it is called out after the Rust side has
     // finished publishing it.
     // (Only for the Nexus server's component, and only once it is switched on: until then
@@ -316,7 +319,7 @@ export component MainWindow inherits Window {
                 Linked.open = false;
                 return accept;
             }
-            if Linked.on && event.modifiers.control && event.modifiers.shift && (event.text == "D" || event.text == "d") {
+            if (Linked.on || Linked.one-host) && event.modifiers.control && event.modifiers.shift && (event.text == "D" || event.text == "d") {
                 Linked.open = !Linked.open;
                 if Linked.open {
                     Linked.opened();
@@ -509,16 +512,18 @@ export component MainWindow inherits Window {
         if App.signed-in: Rectangle {
             property <length> gap: Theme.gap;
             property <length> bar: 84px;
+            // One-host mode: the accent strip under the player bar (design D2 3.2); none otherwise.
+            property <length> strip: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "") ? 22px : 0px;
             // The top bar's height: panels start below it.
             property <length> top: 60px;
             property <length> side: clamp(root.width * 0.22, 220px, 300px);
             // The panel at the side holds the queue. In a window too narrow to leave the page room beside it, the panel lies over
             // the page's right-hand side instead of squeezing it, and only when asked for.
-            property <bool> connect-shown: Linked.on && Linked.open;
+            property <bool> connect-shown: (Linked.on || Linked.one-host) && Linked.open;
             property <bool> queue-shown: !self.connect-shown && (root.wide ? App.queue-open : App.queue-over);
             property <length> queue: self.queue-shown || self.connect-shown ? clamp(root.width * 0.26, 280px, 360px) : 0px;
             property <bool> queue-beside: (self.queue-shown || self.connect-shown) && root.wide;
-            property <length> body: root.height - self.bar - self.top;
+            property <length> body: root.height - self.bar - self.strip - self.top;
 
             Sidebar {
                 x: parent.gap;
@@ -585,7 +590,15 @@ export component MainWindow inherits Window {
                 over: !parent.queue-beside;
             }
 
-            if self.connect-shown: ConnectPanel {
+            if self.connect-shown && !Linked.one-host: ConnectPanel {
+                x: root.width - parent.queue - parent.gap;
+                y: parent.top;
+                width: parent.queue;
+                height: parent.body;
+                over: !parent.queue-beside;
+            }
+
+            if self.connect-shown && Linked.one-host: HostConnectPanel {
                 x: root.width - parent.queue - parent.gap;
                 y: parent.top;
                 width: parent.queue;
@@ -596,8 +609,15 @@ export component MainWindow inherits Window {
             PlayerBar {
                 wide: root.wide;
                 x: 0;
-                y: root.height - parent.bar;
+                y: root.height - parent.bar - parent.strip;
                 width: root.width;
+            }
+
+            if self.strip > 0: DeviceStrip {
+                x: 0;
+                y: root.height - parent.strip;
+                width: root.width;
+                height: parent.strip;
             }
         }
 
@@ -620,11 +640,12 @@ export component MainWindow inherits Window {
         }
 
         ToastOverlay {
-            property <length> open-space: Toast.wrap-note && Linked.on && Linked.open
+            property <length> open-space: Toast.wrap-note && (Linked.on || Linked.one-host) && Linked.open
                 ? root.width - clamp(root.width * 0.26, 280px, 360px) - Theme.gap : root.width;
             available-width: min(560px, self.open-space - 32px);
             x: (self.open-space - self.width) / 2;
-            y: root.height - self.height - (App.signed-in ? 100px : 32px);
+            y: root.height - self.height - (App.signed-in ? 100px : 32px)
+                - (App.signed-in && Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "") ? 22px : 0px);
         }
 
         // What's being dragged, following the pointer.
