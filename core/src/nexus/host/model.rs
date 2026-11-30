@@ -740,6 +740,9 @@ pub(super) fn exhaustive(devices: &str, ages: Ages, depth: usize) -> usize {
         if depth == 0 || !seen.insert(world.key()) {
             return;
         }
+        if seen.len() % 1_000_000 == 0 {
+            eprintln!("  {} states so far", seen.len());
+        }
         for action in world.enabled() {
             let mut next = world.clone();
             path.push(action);
