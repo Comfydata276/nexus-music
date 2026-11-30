@@ -2537,6 +2537,44 @@ fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
 
 
 #[test]
+fn form_8_adds_empty_archives_keeps_form_7_listening_and_fences_old_writers() {
+    let root = Root::new("removed-listening-form");
+    let backend = BackendId::from_bytes([13; 16]);
+    let seven = &data::MIGRATIONS[..7];
+    let data_dir = root.data();
+    Data::create_with(&data_dir, &backend, T0, seven).unwrap().close();
+    let path = data::place(&data_dir);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(include_str!("fixtures/form-6-listening.sql")).unwrap();
+    db.execute("UPDATE listening_events SET line = json_set(line, '$.event.genres', json('[\"Rock\"]'))", []).unwrap();
+    let line = |db: &rusqlite::Connection| db.query_row(
+        "SELECT line FROM listening_events WHERE row_id = 1", [], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let expected = line(&db);
+    drop(db);
+
+    let data::Opened::Open(upgraded) = Data::open(&data_dir, T0 + MINUTE).unwrap() else { panic!("data missing") };
+    assert_eq!(upgraded.form().unwrap(), 8);
+    assert_eq!(line(upgraded.connection()), expected);
+    let count: i64 = upgraded.connection().query_row("SELECT count(*) FROM removed_plays", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0, "only actual removals create anonymous entries");
+    upgraded.close();
+    let copy = copies::folder(&data_dir).join(format!("before-form-8-7-{}.db", T0 + MINUTE));
+    let old_copy = rusqlite::Connection::open(copy).unwrap();
+    assert_eq!(line(&old_copy), expected);
+    assert_eq!(before_form_copies(&root), 1);
+
+    let bytes = fs::read(&path).unwrap();
+    let refusal = Data::open_with(&data_dir, T0 + 2 * MINUTE, seven).err().unwrap();
+    assert!(refusal.contains("in form 8") && refusal.contains("knows form 7"));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let data::Opened::Open(reopened) = Data::open(&data_dir, T0 + 3 * MINUTE).unwrap() else { panic!("data missing") };
+    assert_eq!(line(reopened.connection()), expected);
+    reopened.close();
+    assert_eq!(before_form_copies(&root), 1);
+}
+
+#[test]
 fn the_nightly_job_expires_migration_copies_at_seven_nights_on_the_test_clock() {
     let root = Root::new("start-genre-copy-age");
     let old = &data::MIGRATIONS[..6];

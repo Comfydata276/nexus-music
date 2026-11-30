@@ -403,6 +403,7 @@ function adminStandIn() {
     const target = {
       create_account: () => data.change.email,
       delete_account: () => data.change.account,
+      delete_removed_history: () => data.change.listener,
       reset_password: () => data.change.account,
       set_music_login: () => data.change.account,
       set_music_server: () => data.change.public,
@@ -546,7 +547,7 @@ test("all changes show a confirmation and spend one grant on the exact wire targ
   await confirm();
 
   page.press("accounts-list", "Remove account");
-  assert.match(page.from("grant-summary").textContent, /listening history/);
+  assert.match(page.from("grant-summary").textContent, /delete their history in the app before you remove them/);
   await confirm();
   assert.equal(page.from("accounts-list").children.length, 0);
 
@@ -1065,6 +1066,52 @@ test("recent plays isolate direction in the title, album, listener and time", as
   assert.equal(who.className, "listening-who");
   assert.equal(who.children[0].tag, "bdi");
   assert.equal(who.textContent, examplePlay.name);
+});
+
+test("removed accounts have distinct labels and a password-bound delete outside the period filter", async () => {
+  const standIn = adminStandIn();
+  let removed = [1, 2];
+  const page = loadPage(async (path, options) => {
+    if (path === "/nexus/api/admin/listening") {
+      const request = JSON.parse(options.body);
+      if (request.page && Object.hasOwn(request.page, "removed")) {
+        assert.equal(request.account, null);
+        return doneListening({ rows: removed, next: null });
+      }
+      const result = listeningOverview(0, request.days);
+      return doneListening(result);
+    }
+    const result = await standIn.fetch(path, options);
+    if (path === "/nexus/api/admin/delete-removed-history" && result.ok) {
+      const { change } = JSON.parse(options.body);
+      removed = removed.filter(id => id !== change.listener);
+    }
+    return result;
+  });
+  await page.signIn("owner@example.test", adminPassword);
+  page.go("listening");
+  await settle();
+  const details = page.from("listening-removed");
+  details.open = true;
+  details.events.get("toggle")();
+  await settle();
+  assert.match(textOf(page.from("listening-removed-list")), /A removed account \(1\).*A removed account \(2\)/);
+  const first = page.from("listening-removed-list").children[0];
+  const button = first.children[1].children[0];
+  page.focusOn(button);
+  button.events.get("click")();
+  assert.match(page.from("grant-summary").textContent, /A removed account \(1\)/);
+  assert.equal(page.from("grant-commit").className, "danger-solid");
+  await page.submit("grant-form", { "grant-password": "incorrect" });
+  assert.match(page.from("grant-error").textContent, /password/i);
+  assert.deepEqual(removed, [1, 2]);
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.deepEqual(removed, [2]);
+  assert.deepEqual(standIn.calls.at(-1), { phase: "change", action: "delete_removed_history", payload: { listener: 1 } });
+  assert.doesNotMatch(textOf(page.from("listening-removed-list")), /A removed account \(1\)/);
+  assert.match(textOf(page.from("listening-removed-list")), /A removed account \(2\)/);
+  assert.equal(page.context.document.activeElement, page.from("listening-removed-summary"));
 });
 
 test("listening refuses out-of-order rankings before drawing meters", async () => {

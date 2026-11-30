@@ -384,11 +384,12 @@ fn insert(
     let mut size = tx.prepare(DATA_BYTES)?;
     let mut room = measured_bytes(&mut size)? < budget;
     let mut find = tx.prepare("SELECT device FROM listening_events WHERE account = ?1 AND event_id = ?2")?;
-    let address: Option<(u64, i64)> = tx.query_row(
+    let address: Option<(i64, i64)> = tx.query_row(
         "SELECT music_apps_since, music_apps_revision FROM meta WHERE one = 1 AND music_public IS NOT NULL",
         [], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let received_ms = sql(received)?;
+    let oldest_stream_ms = sql(received.saturating_sub(STREAM_EVIDENCE_MS))?;
     let mut add = tx.prepare(
         "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line, stream_received_ms, stream_address_revision)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -413,11 +414,12 @@ fn insert(
                         // Keep prior accepted rows if this insert needs a page beyond
                         // the budget. An SQL error still rolls back the entire batch.
                         tx.execute_batch("SAVEPOINT listening_event")?;
+                        let at_ms = sql(event.at_ms)?;
                         let stream_revision = address
                             .filter(|(since, _)| event.streamed
-                                && ((*since).max(received.saturating_sub(STREAM_EVIDENCE_MS))..=received).contains(&event.at_ms))
+                                && ((*since).max(oldest_stream_ms)..=received_ms).contains(&at_ms))
                             .map(|(_, revision)| revision);
-                        add.execute(params![account, device, event_id, sql(event.at_ms)?, event.is_start, event.line,
+                        add.execute(params![account, device, event_id, at_ms, event.is_start, event.line,
                             stream_revision.map(|_| received_ms), stream_revision])?;
                         let used = measured_bytes(&mut size)?;
                         room = used < budget;

@@ -1429,6 +1429,211 @@ mod listening {
         assert_eq!(fixture.post_with(admin::DELETE_ACCOUNT, Some(who), BROWSER, body.bytes()).0, 200);
     }
 
+    fn admin_grant(
+        fixture: &Fixture, who: &SignedIn, stamp: &Stamp, action: admin::Action,
+    ) -> (RequestId, account::GrantSecret) {
+        let request_id = RequestId::new(42).unwrap();
+        let body = admin::encode(&admin::RequestGrant {
+            head: head(stamp), password: Password::presented(PASSWORD).unwrap(),
+            change: admin::NamedChange { request_id, action },
+        }).unwrap();
+        let (status, body) = fixture.post_with(admin::REQUEST_GRANT, Some(who), BROWSER, body.bytes());
+        let admin::Reply::Done(GrantIssued { grant }) = admin::read_reply(status, &body).unwrap()
+            else { panic!("grant refused"); };
+        (request_id, grant)
+    }
+
+    #[test]
+    fn removal_archives_only_projected_plays_and_a_put_back_never_restores_identity() {
+        use nexus_music_server::store::{apart, copies, data, keeper};
+        let mut fixture = Fixture::new("removed-history");
+        let code = fixture.set_up();
+        let member_code = fixture.other();
+        fixture.start();
+        let (owner, owner_stamp) = fixture.sign_in(with_code(code), 1);
+        let (member, member_stamp) = fixture.sign_in(with_code(member_code), 2);
+        let (page, stamp) = fixture.sign_in_with(with_password(), 3, BROWSER);
+        let now = now();
+        let search = Record::new(id(63), now - 3, Kind::Search {
+            words: "Private phrase from removed person".into(), found: 0, where_: events::SearchedIn::Library,
+        }).unwrap().place(63).unwrap();
+        let play = Record::new(id(62), now - 4, Kind::Start {
+            song_id: "private-library-key".into(), title: "Harbour Lights".into(),
+            artist: "Jetty Club".into(), album: "Night Ferry".into(), genres: vec!["Rock".into()],
+            from: PlayedFrom::Playlist { id: "private-playlist-key".into() },
+            began: Began::PressedHere, sound: Sound::Download, position_ms: 0,
+        }).unwrap().place(62).unwrap();
+        let incoming = batch(&member_stamp, &[play, search]);
+        assert_outcomes(send(&fixture, &member, &incoming), &incoming, &[Outcome::Taken; 2]);
+        let owner_batch = batch(&owner_stamp, &[song(64, now - 4, "Harbour Lights", "Jetty Club")]);
+        assert_outcomes(send(&fixture, &owner, &owner_batch), &owner_batch, &[Outcome::Taken]);
+        upload(&fixture, &member, &member_stamp, 1, &report(1, false));
+        let previous = overview(&fixture, &page, &stamp, Some(member.person.id), 7);
+        let data_dir = fixture.root.join("data");
+        let state_dir = fixture.root.join("state");
+        let before = copies::nightly(&data_dir, now).unwrap();
+        let member_id = member.person.id;
+        delete_account(&fixture, &page, &stamp, member_id);
+        assert_ne!(send(&fixture, &member, &incoming).0, 200);
+        assert_eq!(count(&fixture, "diagnostic_reports"), 0);
+        assert_eq!(count(&fixture, "listening_events"), 1);
+        let apart::Reading::Found(apart) = apart::read(&state_dir) else { panic!("apart store missing") };
+        let tombstone = &apart.accounts[&member_id.get()];
+        assert_eq!(tombstone.apart.account.status, nexus_core::nexus::kept::Status::Deleted);
+        assert_eq!(tombstone.name, [0; 32]);
+        assert!(tombstone.apart.devices.is_empty());
+
+        let all = overview(&fixture, &page, &stamp, None, 7);
+        assert_eq!(all.starts, 2);
+        assert_eq!(all.artists.as_slice()[0].starts, 2);
+        let archived = all.people.rows.as_slice().iter().find(|p| p.account != owner.person.id).unwrap();
+        assert_eq!(archived.name.as_str(), "A removed account (1)");
+        let removed = wire::RemovedId::from_scope(archived.account).unwrap();
+        assert_ne!(archived.account, member_id);
+        let scoped = overview(&fixture, &page, &stamp, Some(removed.scope()), 7);
+        assert_eq!(scoped.starts, 1);
+        assert_ne!(scoped.recent.rows.as_slice()[0].id, previous.recent.rows.as_slice()[0].id);
+        assert_eq!(overview(&fixture, &page, &stamp, Some(member_id), 7).starts, 0);
+        assert_eq!(super::overview(&fixture, &owner, &owner_stamp, now - DAY, now + DAY).0.starts, 1);
+
+        let (status, body) = query(&fixture, &page, &stamp, None, 7, None);
+        assert_eq!(status, 200);
+        let public_read = std::str::from_utf8(&body).unwrap();
+        let absent = [OTHER, "Other owner", "Private phrase", "private-library-key", "private-playlist-key"];
+        for word in absent { assert!(!public_read.contains(word)); }
+
+        let after = copies::nightly(&data_dir, now + 1).unwrap();
+        let copy = data::open_to_read(&after.path, "Test copy").unwrap();
+        let stored: (String, String, String, String) = copy.query_row(
+            "SELECT title, artist, album, genres FROM removed_plays", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(stored, ("Harbour Lights".into(), "Jetty Club".into(), "Night Ferry".into(), "[\"Rock\"]".into()));
+        let raw = std::fs::read(&after.path).unwrap();
+        for word in absent { assert!(!raw.windows(word.len()).any(|w| w == word.as_bytes())); }
+        drop(copy);
+
+        let (rid, grant) = admin_grant(&fixture, &page, &stamp, admin::Action::CreateAccount(Email::new(OTHER).unwrap()));
+        let created = admin::encode(&admin::CreateAccount {
+            head: head(&stamp), request_id: rid, grant,
+            change: admin::NewAccount { email: Email::new(OTHER).unwrap(), name: Name::new("New listener").unwrap() },
+        }).unwrap();
+        let (status, body) = fixture.post_with(admin::CREATE_ACCOUNT, Some(&page), BROWSER, created.bytes());
+        let admin::Reply::Done(admin::AccountCreated { account: new_id, code: admin::CodeDelivery::Issued(code), .. }) =
+            admin::read_reply(status, &body).unwrap() else { panic!("could not add the same email again"); };
+        assert_ne!(new_id, member_id);
+        let (replacement, replacement_stamp) = fixture.sign_in(with_code(code), 4);
+        assert_eq!(replacement.person.id, new_id);
+        assert_eq!(super::overview(&fixture, &replacement, &replacement_stamp, now - DAY, now + DAY).0.starts, 0);
+        delete_history(&fixture, &replacement, &replacement_stamp);
+        delete_account(&fixture, &page, &stamp, new_id);
+        let (status, body) = query(&fixture, &page, &stamp, None, 7, Some(wire::Page::Removed(None)));
+        let admin::Reply::Done(removed_page) = admin::read_reply::<wire::RemovedPage>(status, &body).unwrap()
+            else { panic!("archive list refused"); };
+        assert_eq!(removed_page.rows.as_slice(), [removed]);
+        let log = fixture.stop();
+        for word in absent { assert!(!log.contains(word)); }
+
+        // A pre-removal copy still contains a name and raw events. The current
+        // authority erases those rows before serving, without creating an archive.
+        keeper::put_back(&state_dir, &data_dir, &before.path, now + 180_000).unwrap();
+        fixture.start();
+        let (page, stamp) = fixture.sign_in_with(with_password(), 3, BROWSER);
+        assert_eq!(overview(&fixture, &page, &stamp, None, 7).starts, 1);
+        assert_eq!(count(&fixture, "removed_listeners"), 0);
+        assert_eq!(count(&fixture, "accounts"), 1);
+        fixture.stop();
+
+        // Restoring a copy that contains the archive takes back only the
+        // already-projected play, under the same independent archive label.
+        keeper::put_back(&state_dir, &data_dir, &after.path, now + 360_000).unwrap();
+        fixture.start();
+        let (page, stamp) = fixture.sign_in_with(with_password(), 3, BROWSER);
+        assert_eq!(overview(&fixture, &page, &stamp, Some(removed.scope()), 7).starts, 1);
+        let (rid, grant) = admin_grant(&fixture, &page, &stamp, admin::Action::DeleteRemovedHistory(removed));
+        let erase = |listener| admin::encode(&admin::DeleteRemovedHistory {
+            head: head(&stamp), request_id: rid, grant: account::GrantSecret::from_bytes(*grant.expose_bytes()),
+            change: admin::DeleteRemovedTarget { listener },
+        }).unwrap();
+        assert_eq!(fixture.post_with(admin::DELETE_REMOVED_HISTORY, Some(&page), BROWSER,
+            erase(wire::RemovedId::new(2).unwrap()).bytes()).0, 403);
+        let (rid, grant) = admin_grant(&fixture, &page, &stamp, admin::Action::DeleteRemovedHistory(removed));
+        let body = admin::encode(&admin::DeleteRemovedHistory {
+            head: head(&stamp), request_id: rid, grant, change: admin::DeleteRemovedTarget { listener: removed },
+        }).unwrap();
+        assert_eq!(fixture.post_with(admin::DELETE_REMOVED_HISTORY, Some(&page), BROWSER, body.bytes()).0, 200);
+        assert_eq!(count(&fixture, "removed_plays"), 0);
+        assert_eq!(overview(&fixture, &page, &stamp, None, 7).starts, 1);
+    }
+
+    #[test]
+    fn only_recent_accepted_streams_for_the_current_address_count_as_evidence() {
+        use admin::{CheckMusicServer, MusicCheckTarget, MusicReach, MusicServerChecked, MusicServerAddress};
+        let mut fixture = Fixture::new("apps-address-play-evidence");
+        let code = fixture.set_up();
+        let clock = fixture.start_with_clock();
+        let (app, stamp) = fixture.sign_in(with_code(code), 1);
+        let (page, page_stamp) = fixture.sign_in_with(with_password(), 2, BROWSER);
+        // A local port with no server needs neither a DNS response nor a
+        // connection outside the fixture.
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let address = |suffix| account::MusicAddress::new(&format!("https://127.0.0.1:{port}/{suffix}")).unwrap();
+        let set = |suffix| {
+            let public = address(suffix);
+            let (request_id, grant) = admin_grant(&fixture, &page, &page_stamp, admin::Action::SetMusicServer(public.clone()));
+            let body = admin::encode(&admin::SetMusicServer {
+                head: head(&page_stamp), request_id, grant, change: MusicServerAddress { public },
+            }).unwrap();
+            assert_eq!(fixture.post_with(admin::SET_MUSIC_SERVER, Some(&page), BROWSER, body.bytes()).0, 200);
+        };
+        let check = |target| {
+            let body = admin::encode(&CheckMusicServer { head: head(&page_stamp), target }).unwrap();
+            let (status, body) = fixture.post_with(admin::CHECK_MUSIC_SERVER, Some(&page), BROWSER, body.bytes());
+            let admin::Reply::Done(result) = admin::read_reply::<MusicServerChecked>(status, &body).unwrap()
+                else { panic!("check refused"); };
+            result
+        };
+        assert_eq!(check(MusicCheckTarget::Apps).reach, MusicReach::NotSet);
+        let initial = clock.load(Ordering::SeqCst);
+        set("a");
+        assert_eq!(check(MusicCheckTarget::Apps).reach, MusicReach::Unreachable);
+        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, None);
+        clock.fetch_add(10, Ordering::SeqCst);
+        let at = initial + 1;
+        let played = |n, when, sound| Record::new(id(n), when, Kind::Start {
+            song_id: "music".into(), title: "Song".into(), artist: "Artist".into(), album: "".into(),
+            genres: Vec::new(), from: PlayedFrom::Queue, began: Began::PressedHere, sound, position_ms: 0,
+        }).unwrap().place(n).unwrap();
+        let send_one = |play| {
+            let batch = batch(&stamp, &[play]);
+            assert_outcomes(send(&fixture, &app, &batch), &batch, &[Outcome::Taken]);
+        };
+        send_one(played(1, at, Sound::Download));
+        send_one(played(2, at, Sound::KeptCopy));
+        send_one(played(3, initial - 1, Sound::Streamed));
+        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, None);
+        send_one(played(4, at, Sound::Streamed));
+        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, Some(initial + 10));
+        set("a");
+        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, Some(initial + 10));
+        set("b");
+        set("a");
+        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, None);
+        send_one(played(4, at, Sound::Streamed)); // a retry of a previously accepted start
+        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, None);
+        send_one(played(5, initial + 10, Sound::Streamed));
+        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, Some(initial + 10));
+
+        // Re-sign into the page after the idle limit, then check expiry.
+        clock.fetch_add(DAY + 1, Ordering::SeqCst);
+        let (page, stamp) = fixture.sign_in_with(with_password(), 2, BROWSER);
+        let body = admin::encode(&CheckMusicServer { head: head(&stamp), target: MusicCheckTarget::Apps }).unwrap();
+        let (status, body) = fixture.post_with(admin::CHECK_MUSIC_SERVER, Some(&page), BROWSER, body.bytes());
+        let admin::Reply::Done(result) = admin::read_reply::<MusicServerChecked>(status, &body).unwrap()
+            else { panic!("check refused"); };
+        assert_eq!(result.last_stream_received_ms, None);
+    }
+
     #[test]
     fn a_demoted_administrator_cannot_continue_listening_pages() {
         let mut fixture = Fixture::new("listening-demotion");
@@ -1501,6 +1706,7 @@ mod listening {
         keeper.close();
         // The store must index existing starts when it upgrades form 2.
         let db = fixture.db();
+        db.execute_batch(include_str!("fixtures/remove-form-8-test-schema.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-6-test-columns.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-5-test-tables.sql")).unwrap();
         db.execute_batch(
@@ -1582,7 +1788,7 @@ mod listening {
         let removed = account::AccountId::new(accounts[25]).unwrap();
         delete_account(&fixture, &page_session, &stamp, removed);
         assert_eq!(overview(&fixture, &page_session, &stamp, Some(removed), 30).starts, 0);
-        assert_eq!(overview(&fixture, &page_session, &stamp, None, 30).starts, 51);
+        assert_eq!(overview(&fixture, &page_session, &stamp, None, 30).starts, 53);
     }
 
     #[test]

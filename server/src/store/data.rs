@@ -894,7 +894,7 @@ pub enum Change<'a> {
     ManagedMusicOwner { account: u64, id: &'a str, proof: [u8; 32] },
     MusicLogin { account: u64, install: &'a MusicInstallation },
     /// The music server's address people use (9.3), backend-wide. Made by `persist` only.
-    MusicPublic { address: &'a str },
+    MusicPublic { address: &'a str, at: u64 },
     /// The admin's default for Diagnostics (14), backend-wide (`hello` says it). `persist` only.
     DiagnosticsDefault { on: bool },
     /// The identifier of a checked key seal, or none after an unchecked save.
@@ -1122,7 +1122,7 @@ impl Change<'_> {
                     params![number(account)?, number(binding.count)?, binding.name.as_str(), install.sealed.as_bytes(), binding.internal.as_str()],
                 )?;
             }
-            Change::MusicPublic { address } => {
+            Change::MusicPublic { address, at } => {
                 step.execute(
                     "UPDATE meta SET music_public = ?1, music_apps_since = ?2, music_apps_revision = music_apps_revision + 1
                      WHERE one = 1 AND music_public IS NOT ?1",

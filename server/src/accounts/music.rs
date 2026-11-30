@@ -600,8 +600,9 @@ impl Accounts {
                    AND accounts.history_held = 0
                  ORDER BY stream_received_ms DESC LIMIT 1",
                 rusqlite::params![current.revision, from, crate::events::sql(now).map_err(not_dealt_with)?],
-                |row| row.get(0),
-            ).optional().map_err(not_dealt_with)
+                |row| row.get::<_, i64>(0),
+            ).optional().map_err(not_dealt_with)?
+                .map(u64::try_from).transpose().map_err(not_dealt_with)
         }).await.map_err(|_| busy())??;
         Ok(answer(Reply::Done(MusicServerChecked { target, reach, last_stream_received_ms })))
     }

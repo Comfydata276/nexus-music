@@ -990,7 +990,7 @@ impl Keeper {
                 DataChange::EraseHistory => {}
                 DataChange::InstallMusicLogin(install) => changes.push(Change::MusicLogin { account: number, install }),
                 DataChange::ApplyAdmin { action, target } => match (action, target) {
-                    (AdminAction::SetMusicAddress(address), AdminTarget::Backend) => changes.push(Change::MusicPublic { address: address.as_str() }),
+                    (AdminAction::SetMusicAddress(address), AdminTarget::Backend) => changes.push(Change::MusicPublic { address: address.as_str(), at }),
                     (AdminAction::DeleteRemovedHistory(id), AdminTarget::Backend) => changes.push(Change::EraseRemovedPlays { listener: id.get() }),
                     (AdminAction::SetDiagnosticsDefault(on), AdminTarget::Backend) => changes.push(Change::DiagnosticsDefault { on: *on }),
                     // What these change is the account's state, in `Install` (and the store).
