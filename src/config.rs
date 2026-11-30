@@ -216,6 +216,9 @@ pub struct Settings {
     /// Closing the window leaves the app running in the notification area.
     pub close_to_tray: bool,
     pub check_updates: bool,
+    /// "stable" (GitHub's latest release) or "beta" (its pre-releases too). Kept on this PC
+    /// only. Anything else reads as stable.
+    pub update_channel: String,
     /// The newest version the user has already been told about.
     pub update_notified: String,
     /// The person has been told that the settings folder's drive can't make hard links
@@ -281,6 +284,7 @@ impl Default for Settings {
             ui_scale: 1.0,
             close_to_tray: true,
             check_updates: true,
+            update_channel: UPDATE_CHANNELS[0].into(),
             update_notified: String::new(),
             said_no_links: false,
             sign_in_address: String::new(),
@@ -384,6 +388,9 @@ pub const VOLUME_LEVELS: [(&str, f32); 3] = [("Quiet", -1.0), ("Normal", 4.0), (
 /// How volume is evened out: by song, by album, or whichever suits what's playing.
 pub const LEVEL_MODES: [&str; 3] = ["Auto", "Song", "Album"];
 
+/// The update channels as kept in the settings file, in the order Settings shows them.
+pub const UPDATE_CHANNELS: [&str; 2] = ["stable", "beta"];
+
 /// Equaliser presets: name and the gain in dB for each of the six bands.
 pub const EQ_PRESETS: [(&str, [f32; 6]); 10] = [
     ("Flat", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
@@ -399,6 +406,11 @@ pub const EQ_PRESETS: [(&str, [f32; 6]); 10] = [
 ];
 
 impl Settings {
+    /// Whether the updater looks at betas as well as releases.
+    pub fn beta_channel(&self) -> bool {
+        self.update_channel == UPDATE_CHANNELS[1]
+    }
+
     /// Reads the settings, for a look at one of them. See `load_checked`.
     pub fn load(path: &Path) -> Settings {
         Settings::read(path).or_else(|| Settings::read(&backup_of(path))).unwrap_or_default()
@@ -1229,6 +1241,20 @@ mod tests {
         let settings: Settings = serde_json::from_str(r#"{"link_my_devices":false,"sync":false}"#).unwrap();
         let saved = serde_json::to_value(settings).unwrap();
         assert!(saved.get("link_my_devices").is_none());
+    }
+
+    #[test]
+    fn the_update_channel_is_stable_unless_beta_was_chosen_here() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        assert!(!Settings::default().beta_channel());
+        // A file from before the channels, and one from a later version's unknown channel.
+        assert!(!read(r#"{"check_updates":true}"#).beta_channel());
+        assert!(!read(r#"{"update_channel":"nightly"}"#).beta_channel());
+        let beta = read(r#"{"update_channel":"beta"}"#);
+        assert!(beta.beta_channel());
+        assert_eq!(serde_json::to_value(&beta).unwrap()["update_channel"], "beta");
+        // Kept on this PC: not among the choices shared with other devices.
+        assert!(!serde_json::to_string(&beta.choices).unwrap().contains("beta"));
     }
 
     #[test]

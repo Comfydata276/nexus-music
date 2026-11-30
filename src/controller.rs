@@ -870,7 +870,8 @@ impl Controller {
 
     fn start(self: &Rc<Self>) {
         let app = self.ui.global::<ui::App>();
-        app.set_app_version(env!("CARGO_PKG_VERSION").into());
+        let beta = if crate::update::built_as_beta() { " (beta)" } else { "" };
+        app.set_app_version(format!("{}{beta}", env!("CARGO_PKG_VERSION")).into());
         let settings = self.settings.borrow().clone();
         app.set_server(settings.server.as_str().into());
         app.set_username(settings.username.as_str().into());
@@ -1233,10 +1234,15 @@ impl Controller {
         if manual {
             page.set_update_status("Checking…".into());
         }
+        let beta = self.settings.borrow().beta_channel();
         self.api_pool.spawn(move || {
-            let result = crate::update::check();
+            let result = crate::update::check(beta);
             post(move |ctl| {
                 let page = ctl.ui.global::<ui::Settings>();
+                // Stable was chosen while this looked at betas: what it found is not offered.
+                if beta && !ctl.settings.borrow().beta_channel() {
+                    return;
+                }
                 if let Err(reason) = &result {
                     diagnostics::fault(FaultPlace::Updates, reason.fault_shape());
                 }
@@ -1244,16 +1250,16 @@ impl Controller {
                     Ok(Some(release)) => {
                         page.set_update_download_failed(false);
                         page.set_update_version(release.version.as_str().into());
-                        page.set_update_status(
-                            format!("Version {} is available.", release.version).into(),
-                        );
+                        let named = if release.beta { "Beta" } else { "Version" };
+                        page.set_update_status(format!("{named} {} is available.", release.version).into());
                         ctl.ui.global::<ui::App>().set_update_available(true);
                         // Mention each new version once; after that the dot on the cog is enough.
                         if ctl.settings.borrow().update_notified != release.version {
                             ctl.settings.borrow_mut().update_notified = release.version.clone();
                             ctl.save_settings_in_passing();
+                            let beta = if release.beta { "beta " } else { "" };
                             ctl.toast(format!(
-                                "Nexus Music {} is available. Open Settings to update.",
+                                "Nexus Music {beta}{} is available. Open Settings to update.",
                                 release.version
                             ));
                         }
@@ -1272,6 +1278,21 @@ impl Controller {
                 }
             });
         });
+    }
+
+    /// Beta is looked at from the next check. Stable takes back a beta on offer at once and
+    /// never goes down: the release on offer, if any, stays.
+    fn set_update_channel(self: &Rc<Self>, beta: bool) {
+        self.change_setting(true, |s| s.update_channel = config::UPDATE_CHANNELS[beta as usize].into());
+        let offered_beta = self.update.borrow().as_ref().is_some_and(|release| release.beta);
+        if !beta && offered_beta && !self.update_busy.get() {
+            *self.update.borrow_mut() = None;
+            let page = self.ui.global::<ui::Settings>();
+            page.set_update_version("".into());
+            page.set_update_status("".into());
+            page.set_update_download_failed(false);
+            self.ui.global::<ui::App>().set_update_available(false);
+        }
     }
 
     /// Downloads the new version's installer and hands over to it.
@@ -3757,6 +3778,12 @@ impl Controller {
         );
         page.set_close_to_tray(settings.close_to_tray);
         page.set_check_updates(settings.check_updates);
+        page.set_update_channel(settings.beta_channel() as i32);
+        let mut channel = String::from("Beta builds arrive more often and may have faults.");
+        if !settings.beta_channel() && crate::update::built_as_beta() {
+            channel.push_str(" You stay on this build until a newer stable one is released.");
+        }
+        page.set_update_channel_detail(channel.into());
         page.set_sync_note(self.sync_note.borrow().as_str().into());
         page.set_cache_limit(config::CACHE_LIMITS.iter().position(|limit| limit.1 == settings.cache_limit_mb).unwrap_or(0) as i32);
         page.set_cache_ahead(config::CACHE_AHEAD.iter().position(|songs| *songs == settings.cache_ahead).unwrap_or(0) as i32);
@@ -4266,6 +4293,9 @@ impl Controller {
                     ctl.check_for_updates(false);
                 }
             });
+        });
+        settings.on_set_update_channel(|index| {
+            with(|ctl| ctl.set_update_channel(index == 1));
         });
         settings.on_check_updates_now(|| {
             with(|ctl| ctl.check_for_updates(true));

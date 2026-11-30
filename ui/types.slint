@@ -706,6 +706,10 @@ export global Settings {
     in property <bool> update-download-failed;
     // This copy was installed, so it can replace itself. A portable copy opens the download page.
     in property <bool> can-self-update;
+    // 0 stable, 1 beta (GitHub's pre-releases too); and the line under that choice.
+    in property <int> update-channel;
+    in property <string> update-channel-detail;
+    callback set-update-channel(index: int);
 
     callback set-quality(index: int);
     // `save` is false while a slider is being dragged and true when it's let go.
