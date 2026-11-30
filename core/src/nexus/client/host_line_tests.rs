@@ -195,7 +195,6 @@ fn no_first_word_by_five_seconds_leaves_sharing_available() {
     let timeout = drive(&mut client, 5_001, LineEvent::Tick { scope });
     assert!(matches!(&timeout.effects[..], [LineEffect::Host(HostLineEffect::Judging { line, status: LineJudging::Unsupported })]
         if *line == open.line));
-    assert!(word(&mut client, open.line, 5_002, 2, 0).effects.is_empty());
     assert!(report(&mut client, scope, 5_003, play(2, 5_003)).effects.is_empty());
     assert!(text(&mut client, open.line, 5_004, fixture!("peer-in.json")).effects.is_empty());
     assert!(client.line_place(scope, 5_004).is_some());
@@ -203,6 +202,49 @@ fn no_first_word_by_five_seconds_leaves_sharing_available() {
         assert!(fetches(&fetched(&mut client, scope, 5_005, fetch, revision)).is_empty());
     }
     assert_eq!(fetches(&drive(&mut client, 5_006, LineEvent::Refresh { scope })).len(), 3);
+}
+
+#[test]
+fn the_first_word_starts_judging_before_or_after_the_fallback() {
+    for (first_at, late) in [(4_901, false), (5_101, true), (60_001, true)] {
+        let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+        ready(&mut client, open, 1);
+        assert!(sends(&report(&mut client, scope, 4_900, play(2, 4_900))).is_empty());
+        let current = if late {
+            let timeout = drive(&mut client, 5_001, LineEvent::Tick { scope });
+            assert!(matches!(&timeout.effects[..], [LineEffect::Host(HostLineEffect::Judging {
+                line, status: LineJudging::Unsupported,
+            })] if *line == open.line));
+            let current = play(3, 5_002);
+            assert!(sends(&report(&mut client, scope, 5_002, current)).is_empty());
+            if first_at == 60_001 {
+                let heartbeat = drive(&mut client, 30_001, LineEvent::Tick { scope });
+                assert!(matches!(client.waits_for_line(send(&heartbeat), 30_001), Some(LineSend::Text(_))));
+            }
+            current
+        } else {
+            play(2, 4_900)
+        };
+        let update = word(&mut client, open.line, first_at, 1, 0);
+        assert!(matches!(&update.effects[..3], [
+            LineEffect::Host(HostLineEffect::Judging { line, status: LineJudging::Judging }),
+            LineEffect::Host(HostLineEffect::Word { line: word_line, .. }), LineEffect::Send { .. },
+        ] if *line == open.line && *word_line == open.line));
+        let (sound, write) = grant(&mut client, sends(&update)[0], first_at);
+        assert_eq!((sound.seq, write.report), (1, current));
+    }
+}
+
+#[test]
+fn a_late_first_word_reports_both_transitions_when_the_timer_could_not_run() {
+    let (mut client, _, open) = start_host(u64::MAX, LineReport::default());
+    ready(&mut client, open, 1);
+    let update = word(&mut client, open.line, 5_101, 1, 0);
+    assert!(matches!(&update.effects[..], [
+        LineEffect::Host(HostLineEffect::Judging { line, status: LineJudging::Unsupported }),
+        LineEffect::Host(HostLineEffect::Judging { line: judged, status: LineJudging::Judging }),
+        LineEffect::Host(HostLineEffect::Word { line: word_line, .. }), LineEffect::Send { .. },
+    ] if *line == open.line && *judged == open.line && *word_line == open.line));
 }
 
 #[test]

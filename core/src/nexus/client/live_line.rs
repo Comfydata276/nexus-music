@@ -307,6 +307,14 @@ impl HostSocket {
         }
     }
 
+    fn check_first_word(&mut self, line: LineId, at_ms: u64, effects: &mut Vec<LineEffect>) {
+        if self.first_by.is_some_and(|due| at_ms >= due) {
+            self.first_by = None;
+            self.status = LineJudging::Unsupported;
+            effects.push(LineEffect::Host(HostLineEffect::Judging { line, status: self.status }));
+        }
+    }
+
     fn owe(&mut self, at_ms: u64) {
         if self.status == LineJudging::Judging && self.closing.is_none() {
             self.owed_since.get_or_insert(at_ms);
@@ -1051,14 +1059,12 @@ impl Client {
                     self.line.lost(given, true);
                     return;
                 };
-                if host.status == LineJudging::Unsupported || host.first_by.is_some_and(|due| at >= due) {
-                    return;
-                }
                 if word.seen > host.latest_grant() {
                     self.line.lost(given, true);
                     return;
                 }
-                if host.status == LineJudging::Waiting {
+                host.check_first_word(id, at, &mut update.effects);
+                if host.status != LineJudging::Judging {
                     host.status = LineJudging::Judging;
                     host.first_by = None;
                     host.owe(at);
@@ -1226,11 +1232,7 @@ impl Client {
         let at = self.line.at_ms;
         let leaving = self.line.policy.as_ref().is_some_and(|p| p.leaving(at));
         let Some(Conn { id, host: Some(host), .. }) = &mut self.line.connection else { return };
-        if host.first_by.is_some_and(|due| at >= due) {
-            host.first_by = None;
-            host.status = LineJudging::Unsupported;
-            effects.push(LineEffect::Host(HostLineEffect::Judging { line: *id, status: host.status }));
-        }
+        host.check_first_word(*id, at, effects);
         if leaving {
             host.owe(at);
         }
