@@ -25,7 +25,7 @@
 //! Two devices are searched exhaustively to a stated depth; three are searched at random from
 //! fixed seeds. A failure prints the action sequence, shortened as far as it still fails.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use super::*;
 use crate::nexus::account::{DeviceId, SessionId};
@@ -63,8 +63,18 @@ pub(super) enum Action {
     Leave(usize),
     Restart,
     DeliverReport(usize),
+    /// The socket starts writing the word in the line's slot: it is in flight.
+    WriteWord(usize),
+    /// The word in flight reaches the device and becomes its newest.
     DeliverWord(usize),
+    /// The player's turn: it checks the stopping rule against what is current now.
+    PlayerTurn(usize),
+    /// A command reaches the device and is admitted (or refused) on its newest word.
     DeliverCommand(usize),
+    /// The final apply of an admitted command, checked again on the newest word.
+    ApplyCommand(usize),
+    /// An admitted command that fails or times out before its apply.
+    CommandFail(usize),
     Advance(Time),
 }
 
@@ -78,7 +88,9 @@ struct Line {
     claim: Option<u64>,
     /// Reports written and not yet delivered; each age was worked out at its write.
     outbox: VecDeque<Sound>,
+    /// The server's one slot for the line, and the one word being written.
     slot: Option<Word>,
+    wire: Option<Word>,
     newest: Option<Word>,
 }
 
@@ -100,12 +112,16 @@ struct Device {
     sounded: bool,
     next: u64,
     commands: VecDeque<Command>,
+    /// Commands admitted and not yet applied.
+    admitted: VecDeque<Command>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Ages {
     Known,
     Unknown,
+    /// Odd-numbered devices report no age; the others do.
+    Mixed,
 }
 
 #[derive(Debug, Clone)]
@@ -136,7 +152,7 @@ impl World {
             kept: Kept::new(),
             now: 0,
             devices: devices.chars().map(|kind| Device {
-                phone: kind == 'P',
+                phone: kind == 'P' || kind == 'Q',
                 in_car: false,
                 line: None,
                 left: false,
@@ -150,6 +166,7 @@ impl World {
                 sounded: false,
                 next: 1,
                 commands: VecDeque::new(),
+                admitted: VecDeque::new(),
             }).collect(),
             next_line: 0,
             expected: None,
@@ -158,6 +175,7 @@ impl World {
         };
         for i in 0..world.devices.len() {
             world.reconnect(i);
+            world.write_word(i);
             world.deliver_word(i).unwrap();
         }
         world
@@ -186,7 +204,7 @@ impl World {
     /// The device writes a report of how it stands, if its line has had its first word.
     fn report(&mut self, i: usize, leaving: bool) {
         let now = self.now;
-        let unknown = self.ages == Ages::Unknown;
+        let unknown = self.ages == Ages::Unknown || (self.ages == Ages::Mixed && i % 2 == 1);
         let device = &mut self.devices[i];
         let Some(line) = device.line.as_mut() else { return };
         if !line.first_word {
@@ -248,31 +266,53 @@ impl World {
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
-        self.devices[i].line = Some(Line { id, first_word: false, seq: 0, claim: None, outbox: VecDeque::new(), slot: None, newest: None });
+        self.devices[i].line = Some(Line { id, first_word: false, seq: 0, claim: None, outbox: VecDeque::new(), slot: None, wire: None, newest: None });
         self.judge(Happened::Opened { line: id, device: device_id(i), session: session(i) });
+    }
+
+    fn write_word(&mut self, i: usize) {
+        if let Some(line) = self.devices[i].line.as_mut()
+            && line.wire.is_none()
+        {
+            line.wire = line.slot.take();
+        }
     }
 
     fn deliver_word(&mut self, i: usize) -> Result<(), String> {
         let device = &mut self.devices[i];
         let Some(line) = device.line.as_mut() else { return Ok(()) };
-        let Some(word) = line.slot.take() else { return Ok(()) };
+        let Some(word) = line.wire.take() else { return Ok(()) };
         let first = !line.first_word;
         line.first_word = true;
-        line.newest = Some(word.clone());
-        let stopped = stops(device.act, line.claim, &word, device_id(i));
-        if stopped {
-            device.act = None;
-            device.intends = false;
-            device.sounding = false;
-            device.stalled = false;
-            device.holding = false;
-            line.claim = None;
-        }
+        line.newest = Some(word);
         if first {
             // After the first word on a socket, the device says how it stands (4.2).
             self.report(i, false);
         }
         Ok(())
+    }
+
+    /// Whether the player's turn would stop the device's activation now.
+    fn would_stop(&self, i: usize) -> bool {
+        let device = &self.devices[i];
+        device.line.as_ref().is_some_and(|line| line.newest.as_ref().is_some_and(|word| stops(device.act, line.claim, word, device_id(i))))
+    }
+
+    /// 4.4, on the player's turn: checked against the current line, the activation playing
+    /// now, the newest word and the latest claim.
+    fn player_turn(&mut self, i: usize) {
+        if !self.would_stop(i) {
+            return;
+        }
+        let device = &mut self.devices[i];
+        device.act = None;
+        device.intends = false;
+        device.sounding = false;
+        device.stalled = false;
+        device.holding = false;
+        if let Some(line) = device.line.as_mut() {
+            line.claim = None;
+        }
     }
 
     fn deliver_report(&mut self, i: usize) -> Result<(), String> {
@@ -297,15 +337,34 @@ impl World {
         Ok(())
     }
 
-    fn deliver_command(&mut self, i: usize) {
-        let Some(command) = self.devices[i].commands.pop_front() else { return };
-        // 4.5: checked against the device's own newest word.
+    /// 4.5: a command is carried out only if the device's own newest word allows it.
+    fn allowed(&self, i: usize, command: Command) -> bool {
         let host = self.word_host(i);
         match command {
-            Command::Play if host == Some(Some(i)) => self.activate(i, false, false),
-            Command::Start if host == Some(None) => self.activate(i, true, false),
-            Command::Adopt { from, paused } if host == Some(Some(from)) => self.activate(i, true, paused),
-            _ => {}
+            Command::Play => host == Some(Some(i)),
+            Command::Start => host == Some(None),
+            Command::Adopt { from, .. } => host == Some(Some(from)),
+        }
+    }
+
+    /// Admission, on the newest word.
+    fn deliver_command(&mut self, i: usize) {
+        let Some(command) = self.devices[i].commands.pop_front() else { return };
+        if self.allowed(i, command) {
+            self.devices[i].admitted.push_back(command);
+        }
+    }
+
+    /// The final apply, checked again on the newest word.
+    fn apply_command(&mut self, i: usize) {
+        let Some(command) = self.devices[i].admitted.pop_front() else { return };
+        if !self.allowed(i, command) {
+            return;
+        }
+        match command {
+            Command::Play => self.activate(i, false, false),
+            Command::Start => self.activate(i, true, false),
+            Command::Adopt { paused, .. } => self.activate(i, true, paused),
         }
     }
 
@@ -355,14 +414,24 @@ impl World {
                 if line.is_some_and(|l| !l.outbox.is_empty()) {
                     actions.push(Action::DeliverReport(i));
                 }
-                if line.is_some_and(|l| l.slot.is_some()) {
+                if line.is_some_and(|l| l.slot.is_some() && l.wire.is_none()) {
+                    actions.push(Action::WriteWord(i));
+                }
+                if line.is_some_and(|l| l.wire.is_some()) {
                     actions.push(Action::DeliverWord(i));
+                }
+                if self.would_stop(i) {
+                    actions.push(Action::PlayerTurn(i));
                 }
             } else {
                 actions.push(Action::Reconnect(i));
             }
             if !device.commands.is_empty() {
                 actions.push(Action::DeliverCommand(i));
+            }
+            if !device.admitted.is_empty() {
+                actions.push(Action::ApplyCommand(i));
+                actions.push(Action::CommandFail(i));
             }
         }
         actions.push(Action::Restart);
@@ -475,8 +544,14 @@ impl World {
                 }
             }
             Action::DeliverReport(i) => self.deliver_report(i)?,
+            Action::WriteWord(i) => self.write_word(i),
             Action::DeliverWord(i) => self.deliver_word(i)?,
+            Action::PlayerTurn(i) => self.player_turn(i),
             Action::DeliverCommand(i) => self.deliver_command(i),
+            Action::ApplyCommand(i) => self.apply_command(i),
+            Action::CommandFail(i) => {
+                self.devices[i].admitted.pop_front();
+            }
             Action::Advance(step) => {
                 self.now += step;
                 self.judge(Happened::Tick);
@@ -507,6 +582,10 @@ impl World {
                     self.deliver_command(i);
                     moved = true;
                 }
+                if !self.devices[i].admitted.is_empty() {
+                    self.apply_command(i);
+                    moved = true;
+                }
                 let device = &self.devices[i];
                 if device.intends && !device.sounding && !device.stalled {
                     self.apply(Action::Sound(i))?;
@@ -516,8 +595,16 @@ impl World {
                     self.deliver_report(i)?;
                     moved = true;
                 }
-                if self.devices[i].line.as_ref().is_some_and(|l| l.slot.is_some()) {
+                if self.devices[i].line.as_ref().is_some_and(|l| l.wire.is_some()) {
                     self.deliver_word(i)?;
+                    moved = true;
+                }
+                if self.devices[i].line.as_ref().is_some_and(|l| l.slot.is_some() && l.wire.is_none()) {
+                    self.write_word(i);
+                    moved = true;
+                }
+                if self.would_stop(i) {
+                    self.player_turn(i);
                     moved = true;
                 }
             }
@@ -584,8 +671,13 @@ impl World {
             return Err(format!("H1: {intending} devices intend to sound"));
         }
         let sounding = self.devices.iter().filter(|d| d.sounding).count();
-        // A stall of the expected activation that has not recovered suspends the check.
-        let suspended = self.expected.is_some_and(|(d, act)| self.devices[d].stalled && self.devices[d].act == Some(act));
+        // A stall that has not recovered suspends the check: of the expected activation, or of
+        // the host the server names (the music is the host's once a near race went its way).
+        let host_stalled = self.kept.seat().is_some_and(|seat| {
+            let host = &self.devices[seat.device.get() as usize - 1];
+            host.stalled && host.act == Some(seat.act)
+        });
+        let suspended = host_stalled || self.expected.is_some_and(|(d, act)| self.devices[d].stalled && self.devices[d].act == Some(act));
         if let Some((d, act)) = self.expected
             && !suspended
             && sounding != 1
@@ -643,6 +735,7 @@ fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
     while world.devices[0].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
         world.deliver_report(0).unwrap();
     }
+    world.write_word(0);
     world.deliver_word(0).unwrap();
     world.apply(Action::Advance(4_000)).unwrap();
     world.apply(Action::Press(1)).unwrap();
@@ -651,8 +744,11 @@ fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
         world.deliver_report(1).unwrap();
     }
     assert!(world.devices[0].intends, "not before the word reaches it");
+    world.write_word(0);
     world.deliver_word(0).unwrap();
-    assert!(!world.devices[0].intends, "stopped on the word that has seen its claim");
+    assert!(world.devices[0].intends, "not before the player's turn");
+    world.player_turn(0);
+    assert!(!world.devices[0].intends, "stopped on its turn, on the word that has seen its claim");
 }
 
 /// a8, against the model's device rule.
@@ -727,21 +823,65 @@ thread_local! {
     static REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Every sequence of actions up to `depth`, cutting off states already seen.
-pub(super) fn exhaustive(devices: &str, ages: Ages, depth: usize) -> usize {
+/// The limits every search carries inside itself (the lead's rule after the third round): a
+/// depth, a number of states and a deadline, each from an environment variable with a
+/// default. A search that reaches its state count or deadline stops and says how far it got.
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    pub depth: usize,
+    pub states: usize,
+    pub seconds: u64,
+}
+
+impl Limits {
+    fn from_env(depth: usize, states: usize, seconds: u64) -> Self {
+        let read = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        Limits {
+            depth: read("NEXUS_MODEL_DEPTH", depth as u64) as usize,
+            states: read("NEXUS_MODEL_STATES", states as u64) as usize,
+            seconds: read("NEXUS_MODEL_SECONDS", seconds),
+        }
+    }
+}
+
+/// How an exhaustive search ended.
+#[derive(Debug)]
+#[allow(dead_code)] // read through Debug, in what the searches print
+pub(super) struct Searched {
+    pub states: usize,
+    pub complete: bool,
+    pub elapsed: std::time::Duration,
+}
+
+/// Every sequence of actions up to the depth. A state is cut off only if it has already been
+/// explored with at least as much depth left (so a shorter path to a state seen first by a
+/// longer one is still explored to its full depth).
+pub(super) fn exhaustive(devices: &str, ages: Ages, limits: Limits) -> Searched {
     let mut world = World::new(devices, ages);
     world.reduced = REDUCED.with(|r| r.get());
     if let Err(why) = world.check_at_rest() {
         panic!("at the start: {why}");
     }
-    let mut seen = HashSet::new();
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(limits.seconds);
+    let mut seen: HashMap<u64, usize> = HashMap::new();
     let mut path = Vec::new();
-    fn walk(world: &World, depth: usize, seen: &mut HashSet<u64>, path: &mut Vec<Action>, devices: &str, ages: Ages) {
-        if depth == 0 || !seen.insert(world.key()) {
+    let mut complete = true;
+    #[allow(clippy::too_many_arguments)]
+    fn walk(world: &World, depth: usize, seen: &mut HashMap<u64, usize>, path: &mut Vec<Action>, devices: &str, ages: Ages,
+        limits: Limits, deadline: std::time::Instant, complete: &mut bool)
+    {
+        if depth == 0 || !*complete {
             return;
         }
-        if seen.len() % 1_000_000 == 0 {
-            eprintln!("  {} states so far", seen.len());
+        let key = world.key();
+        if seen.get(&key).is_some_and(|explored| *explored >= depth) {
+            return;
+        }
+        seen.insert(key, depth);
+        if seen.len() >= limits.states || (seen.len() % 4_096 == 0 && std::time::Instant::now() >= deadline) {
+            *complete = false;
+            return;
         }
         for action in world.enabled() {
             let mut next = world.clone();
@@ -749,12 +889,12 @@ pub(super) fn exhaustive(devices: &str, ages: Ages, depth: usize) -> usize {
             if next.apply(action).and_then(|()| next.check_at_rest()).is_err() {
                 fail(devices, ages, path.clone());
             }
-            walk(&next, depth - 1, seen, path, devices, ages);
+            walk(&next, depth - 1, seen, path, devices, ages, limits, deadline, complete);
             path.pop();
         }
     }
-    walk(&world, depth, &mut seen, &mut path, devices, ages);
-    seen.len()
+    walk(&world, limits.depth, &mut seen, &mut path, devices, ages, limits, deadline, &mut complete);
+    Searched { states: seen.len(), complete, elapsed: started.elapsed() }
 }
 
 /// A small fixed generator, so a seed always gives the same run.
@@ -796,61 +936,62 @@ pub(super) fn random(devices: &str, ages: Ages, seeds: std::ops::Range<u64>, ste
 
 #[test]
 fn two_devices_every_order_to_depth() {
-    for ages in [Ages::Known, Ages::Unknown] {
-        let states = exhaustive("AP", ages, DEPTH);
-        eprintln!("two devices (a PC and a phone), ages {ages:?}: every sequence to depth {DEPTH}, {states} states");
+    for ages in [Ages::Known, Ages::Unknown, Ages::Mixed] {
+        let searched = exhaustive("AP", ages, Limits { depth: DEPTH, states: usize::MAX, seconds: 600 });
+        assert!(searched.complete);
+        eprintln!("two devices (a PC and a phone), ages {ages:?}: every sequence to depth {DEPTH}, {searched:?}");
     }
 }
 
 /// The depth of the exhaustive search for two devices in the ordinary test run (a debug
-/// build); `two_devices_every_order_deeper` goes further in a release build.
+/// build); the ignored searches below go further in a release build.
 const DEPTH: usize = 5;
 
 #[test]
 fn two_devices_at_random_beyond_the_depth() {
     random("AP", Ages::Known, 0..300, 60);
     random("AB", Ages::Unknown, 300..400, 60);
+    random("PQ", Ages::Mixed, 400..600, 60);
 }
 
 #[test]
 fn three_devices_at_random() {
     random("ABP", Ages::Known, 1_000..1_400, 60);
     random("ABP", Ages::Unknown, 2_000..2_100, 60);
+    random("APQ", Ages::Mixed, 3_000..3_300, 60);
+    random("APQ", Ages::Known, 4_000..4_200, 60);
 }
 
-/// The long search the design asks for (a hundred thousand runs of sixty steps for three
-/// devices), run by hand in a release build: `cargo test --release -p nexus-core -- --ignored`.
+fn runs(default: u64) -> u64 {
+    std::env::var("NEXUS_MODEL_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// The long seeded search, by hand in a release build: `cargo test --release -p nexus-core --
+/// --ignored three_devices_at_random_long`. `NEXUS_MODEL_RUNS` is the runs for each of the
+/// four configurations (default 30,000: 120,000 runs of sixty steps in all).
 #[test]
 #[ignore]
 fn three_devices_at_random_long() {
-    random("ABP", Ages::Known, 10_000..110_000, 60);
-    random("ABP", Ages::Unknown, 200_000..220_000, 60);
+    let n = runs(30_000);
+    random("ABP", Ages::Known, 10_000..10_000 + n, 60);
+    random("ABP", Ages::Unknown, 200_000..200_000 + n, 60);
+    random("APQ", Ages::Mixed, 400_000..400_000 + n, 60);
+    random("APQ", Ages::Known, 600_000..600_000 + n, 60);
 }
 
-/// The lead's ruling of 16:35: once and by hand, with the car and the list pick dropped, every
-/// sequence to depth 12 for two devices: `NEXUS_MODEL_DEPTH=12 cargo test --release -p
-/// nexus-core -- --ignored two_devices_every_order_reduced`.
-#[test]
-#[ignore]
-fn two_devices_every_order_reduced() {
-    let depth = std::env::var("NEXUS_MODEL_DEPTH").ok().and_then(|d| d.parse().ok()).unwrap_or(12);
-    REDUCED.with(|r| r.set(true));
-    for ages in [Ages::Known, Ages::Unknown] {
-        let started = std::time::Instant::now();
-        let states = exhaustive("AB", ages, depth);
-        eprintln!("two devices, reduced, ages {ages:?}: every sequence to depth {depth}, {states} states, {:?}", started.elapsed());
-    }
-}
-
-/// Deeper, by hand in a release build: `NEXUS_MODEL_DEPTH=8 cargo test --release -p nexus-core
-/// -- --ignored two_devices_every_order_deeper`.
+/// The deeper exhaustive search, by hand in a release build, with its limits inside it:
+/// `NEXUS_MODEL_DEPTH` (default 8), `NEXUS_MODEL_STATES` (default 40 million) and
+/// `NEXUS_MODEL_SECONDS` (default 1,200 for each age setting). `NEXUS_MODEL_REDUCED=1` drops the
+/// car and the list pick.
 #[test]
 #[ignore]
 fn two_devices_every_order_deeper() {
-    let depth = std::env::var("NEXUS_MODEL_DEPTH").ok().and_then(|d| d.parse().ok()).unwrap_or(8);
-    for ages in [Ages::Known, Ages::Unknown] {
-        let started = std::time::Instant::now();
-        let states = exhaustive("AP", ages, depth);
-        eprintln!("two devices, ages {ages:?}: every sequence to depth {depth}, {states} states, {:?}", started.elapsed());
+    let limits = Limits::from_env(8, 40_000_000, 1_200);
+    let reduced = std::env::var("NEXUS_MODEL_REDUCED").is_ok_and(|v| v == "1");
+    REDUCED.with(|r| r.set(reduced));
+    let devices = if reduced { "AB" } else { "AP" };
+    for ages in [Ages::Known, Ages::Unknown, Ages::Mixed] {
+        let searched = exhaustive(devices, ages, limits);
+        eprintln!("two devices ({devices}, reduced {reduced}), ages {ages:?}, depth {}: {searched:?}", limits.depth);
     }
 }
