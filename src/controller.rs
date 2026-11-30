@@ -1101,6 +1101,10 @@ impl Controller {
     pub fn sync_mini(&self) {
         let mini = self.mini.borrow();
         let Some(mini) = mini.as_ref() else { return };
+        let scale = mini.window().scale_factor();
+        let edge = (mini.get_art_size() * scale).ceil() as i32;
+        let old_request = (200.0 * scale.max(1.0)) as i32;
+        let picture = |id: &str| self.covers.get(self, id, edge, old_request);
         if self.link_steering() {
             let player = self.ui.global::<ui::Player>();
             let linked = self.ui.global::<ui::Linked>();
@@ -1117,7 +1121,7 @@ impl Controller {
             mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
             mini.set_elapsed(if player.get_has_track() { clock(position as u32).into() } else { "".into() });
             mini.set_total(if length > 0.0 { clock(length as u32).into() } else { "".into() });
-            mini.set_picture(if track.cover.is_empty() { slint::Image::default() } else { self.covers.get(self, &track.cover, 200) });
+            mini.set_picture(picture(&track.cover));
             return;
         }
         mini.set_steering("".into());
@@ -1134,9 +1138,7 @@ impl Controller {
         mini.set_progress(if length > 0.0 { (pb.position / length) as f32 } else { 0.0 });
         mini.set_elapsed(if song.is_some() { clock(pb.position as u32).into() } else { "".into() });
         mini.set_total(if length > 0.0 { clock(length as u32).into() } else { "".into() });
-        // The picture arrives a moment after it's first asked for; asking again finds it.
-        let cover = song.map(|song| song.cover_art.clone()).unwrap_or_default();
-        mini.set_picture(if cover.is_empty() { slint::Image::default() } else { self.covers.get(self, &cover, 200) });
+        mini.set_picture(picture(song.map(|song| song.cover_art.as_str()).unwrap_or_default()));
     }
 
     /// Whether closing the window should leave the app running in the notification area.
@@ -4048,8 +4050,8 @@ impl Controller {
         });
 
         let covers = self.ui.global::<ui::Covers>();
-        covers.on_get(|id, size, _rev| {
-            with(|ctl| ctl.covers.get(ctl, &id, size)).unwrap_or_default()
+        covers.on_get(|id, edge, old_request, _rev| {
+            with(|ctl| ctl.covers.get(ctl, &id, edge, old_request)).unwrap_or_default()
         });
         covers.on_tint(|id, _rev| with(|ctl| ctl.covers.tint(&id)).unwrap_or_default());
 

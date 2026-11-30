@@ -125,7 +125,7 @@ export struct LyricLine {
 // Cover art, loaded lazily by the Rust side. Bindings pass `rev` so they re-run when art arrives.
 export global Covers {
     in property <int> rev;
-    pure callback get(id: string, size: int, rev: int) -> image;
+    pure callback get(id: string, edge: int, old-request: int, rev: int) -> image;
     pure callback tint(id: string, rev: int) -> color;
 }
 

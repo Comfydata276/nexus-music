@@ -393,7 +393,7 @@ export component Cover inherits Rectangle {
     in property <string> art;
     in property <bool> round;
     in property <image> placeholder: Icons.music;
-    // Edge length used to pick an image resolution; defaults to the rendered width.
+    // The previous resolution hint keeps this view in the same cache group.
     in property <length> detail: self.width;
 
     border-radius: self.round ? self.width / 2 : clamp(self.width * 0.06, 3px, 8px);
@@ -410,7 +410,8 @@ export component Cover inherits Rectangle {
         width: 100%;
         height: 100%;
         image-fit: cover;
-        source: Covers.get(root.art, root.detail / 1px, Covers.rev);
+        source: Covers.get(root.art, ceil(max(self.width, self.height) / 1phx),
+            max(root.detail / 1phx, root.detail / 1px), Covers.rev);
         accessible-role: none;
     }
 }
@@ -997,7 +998,6 @@ export component MediaCard inherits Rectangle {
                 round: root.card.kind == CardKind.artist || root.card.kind == CardKind.outside-artist;
                 placeholder: root.card.kind == CardKind.artist || root.card.kind == CardKind.outside-artist ? Icons.user-round
                     : root.card.kind == CardKind.playlist ? Icons.list-music : Icons.disc-3;
-                // Cards are all drawn at one resolution so a resize doesn't refetch art.
                 detail: 200px;
             }
 

@@ -12,27 +12,31 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use image::GenericImageView;
+use nexus_core::cover::{CoverSize, FALLBACK_BUCKETS, MEDIUM};
 use slint::{Color, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 
 use crate::controller::{Controller, post};
 use crate::subsonic::Client;
 use crate::ui;
 
-/// Decoded pixels kept in memory at most.
-const MEMORY_BUDGET: usize = 64 * 1024 * 1024;
+/// Charge each entry for the pixels the same picture used to hold, preserving the eviction
+/// points as pictures get smaller.
+const CACHE_WEIGHT_LIMIT: usize = 64 * 1024 * 1024;
 
 type Key = (String, u32);
 
 struct Entry {
     image: Image,
-    bytes: usize,
+    edge: u32,
+    weight: usize,
     used: u64,
 }
 
 pub struct Covers {
     dir: PathBuf,
     cache: RefCell<HashMap<Key, Entry>>,
-    bytes: Cell<usize>,
+    weight: Cell<usize>,
     clock: Cell<u64>,
     pending: RefCell<HashSet<Key>>,
     /// Pictures that couldn't be fetched, and when: each is left alone for `RETRY_AFTER`.
@@ -46,24 +50,6 @@ pub struct Covers {
 /// reason is usually the connection, and that comes back.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// The sizes pictures are kept at. Thumbnails are cut down locally from `MEDIUM`, so a cover
-/// seen as a card needs nothing more from the server to appear in a track row or the player.
-const SMALL: u32 = 96;
-const MEDIUM: u32 = 320;
-const LARGE: u32 = 640;
-
-/// Picks the stored resolution for an on-screen size, counting real pixels on scaled displays.
-fn bucket(size: i32, scale: f32) -> u32 {
-    let pixels = size as f32 * scale.max(1.0);
-    if pixels <= 110.0 {
-        SMALL
-    } else if pixels <= 420.0 {
-        MEDIUM
-    } else {
-        LARGE
-    }
-}
-
 /// Files being downloaded right now, so two requests for one picture share a single fetch.
 static IN_FLIGHT: (Mutex<Option<HashSet<PathBuf>>>, Condvar) = (Mutex::new(None), Condvar::new());
 
@@ -72,7 +58,7 @@ impl Covers {
         Covers {
             dir,
             cache: RefCell::default(),
-            bytes: Cell::new(0),
+            weight: Cell::new(0),
             clock: Cell::new(0),
             pending: RefCell::default(),
             failed: RefCell::default(),
@@ -86,31 +72,34 @@ impl Covers {
         &self.dir
     }
 
-    pub fn get(&self, ctl: &Controller, id: &str, size: i32) -> Image {
-        if id.is_empty() {
+    pub fn get(&self, ctl: &Controller, id: &str, edge: i32, old_request: i32) -> Image {
+        if id.is_empty() || edge <= 0 {
             return Image::default();
         }
-        let key = (id.to_string(), bucket(size, ctl.ui.window().scale_factor()));
+        let size = CoverSize::new(edge as u32, old_request.max(0) as u32);
+        let key = (id.to_string(), size.bucket());
         let now = self.clock.get() + 1;
         self.clock.set(now);
-        if let Some(entry) = self.cache.borrow_mut().get_mut(&key) {
+        if let Some(entry) = self.cache.borrow_mut().get_mut(&key).filter(|entry| entry.edge >= size.edge()) {
             entry.used = now;
             return entry.image.clone();
         }
         let resting = self.failed.borrow().get(&key).is_some_and(|at| at.elapsed() < RETRY_AFTER);
-        if !resting && self.pending.borrow_mut().insert(key.clone()) {
-            if let Some(client) = ctl.client() {
-                let dir = self.dir.clone();
-                ctl.art_pool.spawn(move || {
-                    let loaded = load(&client, &dir, &key.0, key.1);
-                    post(move |ctl| ctl.covers.finish(ctl, key, loaded));
-                });
-            }
+        if !resting && let Some(client) = ctl.client()
+            && self.pending.borrow_mut().insert(key.clone())
+        {
+            let dir = self.dir.clone();
+            ctl.art_pool.spawn(move || {
+                let loaded = load(&client, &dir, &key.0, size);
+                post(move |ctl| ctl.covers.finish(ctl, key, size, loaded));
+            });
         }
-        // While the right size loads, any other size of the same picture beats a blank.
+        // Other uses can lend an image if it already has enough pixels.
         let mut cache = self.cache.borrow_mut();
-        for other in [MEDIUM, LARGE, SMALL] {
-            if let Some(entry) = cache.get_mut(&(id.to_string(), other)) {
+        for other in FALLBACK_BUCKETS {
+            if let Some(entry) = cache.get_mut(&(id.to_string(), other))
+                .filter(|entry| entry.image.size().width.min(entry.image.size().height) >= size.edge())
+            {
                 entry.used = now;
                 return entry.image.clone();
             }
@@ -123,21 +112,21 @@ impl Covers {
         self.tints.borrow().get(id).copied().unwrap_or(Color::from_rgb_u8(0x3a, 0x30, 0x52))
     }
 
-    fn finish(&self, ctl: &Controller, key: Key, loaded: Option<Loaded>) {
+    fn finish(&self, ctl: &Controller, key: Key, size: CoverSize, loaded: Option<Loaded>) {
         self.pending.borrow_mut().remove(&key);
         match loaded {
             Some(loaded) => {
-                let bytes = loaded.pixels.as_bytes().len();
                 let [r, g, b] = loaded.tint;
                 self.tints.borrow_mut().insert(key.0.clone(), Color::from_rgb_u8(r, g, b));
                 let entry = Entry {
-                    image: Image::from_rgba8(loaded.pixels),
-                    bytes,
+                    image: Image::from_rgba8_premultiplied(loaded.pixels),
+                    edge: size.edge(),
+                    weight: loaded.weight,
                     used: self.clock.get(),
                 };
                 self.failed.borrow_mut().remove(&key);
-                self.cache.borrow_mut().insert(key, entry);
-                self.bytes.set(self.bytes.get() + bytes);
+                let replaced = self.cache.borrow_mut().insert(key, entry);
+                self.weight.set(self.weight.get() + loaded.weight - replaced.map_or(0, |entry| entry.weight));
                 self.evict();
             }
             None => {
@@ -172,28 +161,28 @@ impl Covers {
     }
 
     fn evict(&self) {
-        if self.bytes.get() <= MEMORY_BUDGET {
+        if self.weight.get() <= CACHE_WEIGHT_LIMIT {
             return;
         }
         let mut cache = self.cache.borrow_mut();
         let mut by_age: Vec<(u64, Key)> = cache.iter().map(|(k, e)| (e.used, k.clone())).collect();
         by_age.sort_unstable_by_key(|(used, _)| *used);
-        let mut total = self.bytes.get();
+        let mut total = self.weight.get();
         for (_, key) in by_age {
-            if total <= MEMORY_BUDGET * 3 / 4 {
+            if total <= CACHE_WEIGHT_LIMIT * 3 / 4 {
                 break;
             }
             if let Some(entry) = cache.remove(&key) {
-                total -= entry.bytes;
+                total -= entry.weight;
             }
         }
-        self.bytes.set(total);
+        self.weight.set(total);
     }
 
     /// Forgets everything, e.g. after signing in to a different server.
     pub fn reset(&self) {
         self.cache.borrow_mut().clear();
-        self.bytes.set(0);
+        self.weight.set(0);
         self.failed.borrow_mut().clear();
         self.tints.borrow_mut().clear();
     }
@@ -211,6 +200,7 @@ impl Covers {
 struct Loaded {
     pixels: SharedPixelBuffer<Rgba8Pixel>,
     tint: [u8; 3],
+    weight: usize,
 }
 
 fn file_name(id: &str, bucket: u32) -> String {
@@ -252,11 +242,7 @@ fn cover_file(client: &Client, dir: &Path, id: &str, size: u32) -> Option<(Vec<u
     let address = if remote { id.to_string() } else { client.cover_url(id, size) };
     let fetched = client.fetch_bytes(&address, 16 * 1024 * 1024).ok();
     if let Some(bytes) = &fetched {
-        // Write beside it and rename, so nobody reads a half-written file.
-        let partial = path.with_extension("part");
-        if fs::write(&partial, bytes).is_ok() {
-            let _ = fs::rename(&partial, &path);
-        }
+        let _ = crate::config::write_in_passing(&path, bytes);
     }
     if let Some(set) = lock.lock().unwrap().as_mut() {
         set.remove(&path);
@@ -265,24 +251,39 @@ fn cover_file(client: &Client, dir: &Path, id: &str, size: u32) -> Option<(Vec<u
     fetched.map(|bytes| (bytes, path))
 }
 
-fn load(client: &Client, dir: &Path, id: &str, bucket: u32) -> Option<Loaded> {
-    let source = if bucket == SMALL { MEDIUM } else { bucket };
-    let (bytes, path) = cover_file(client, dir, id, source)?;
+fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Option<Loaded> {
+    let source = size.source();
+    let (bytes, path) = cover_file(client, dir, id, source).or_else(|| {
+        (source != size.old_source()).then(|| cover_file(client, dir, id, size.old_source())).flatten()
+    })?;
     let Ok(decoded) = image::load_from_memory(&bytes) else {
         let _ = fs::remove_file(&path);
         return None;
     };
-    // Never hold more pixels than the bucket needs; servers may also ignore the size hint.
-    let decoded = if decoded.width().max(decoded.height()) > bucket + bucket / 4 {
-        decoded.thumbnail(bucket, bucket)
-    } else {
-        decoded
-    };
-    let rgba = decoded.to_rgba8();
-    let tint = dominant_colour(&rgba);
-    let pixels =
-        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height());
-    Some(Loaded { pixels, tint })
+    let legacy = size.old_thumbnail(decoded.width(), decoded.height())
+        .map(|edge| decoded.thumbnail(edge, edge));
+    let old_image = legacy.as_ref().unwrap_or(&decoded);
+    let tint = dominant_colour(old_image);
+    let weight = old_image.width() as usize * old_image.height() as usize * 4;
+    let (width, height) = size.dimensions(decoded.width(), decoded.height());
+    let mut rgba = decoded.into_rgba8();
+    for pixel in rgba.pixels_mut() {
+        let alpha = u16::from(pixel.0[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+    if (width, height) != rgba.dimensions() {
+        rgba = image::imageops::resize(&rgba, width, height, image::imageops::FilterType::Lanczos3);
+        for pixel in rgba.pixels_mut() {
+            let alpha = pixel.0[3];
+            for channel in &mut pixel.0[..3] {
+                *channel = (*channel).min(alpha);
+            }
+        }
+    }
+    let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), width, height);
+    Some(Loaded { pixels, tint, weight })
 }
 
 /// Makes sure a cover is in the disk cache and returns where. Used for the Windows media
@@ -293,7 +294,7 @@ pub fn ensure_file(client: &Client, dir: &Path, id: &str) -> Option<PathBuf> {
 
 /// A representative colour for the artwork, weighted towards its vivid pixels and adjusted so
 /// white text stays readable on top of it.
-fn dominant_colour(image: &image::RgbaImage) -> [u8; 3] {
+fn dominant_colour(image: &image::DynamicImage) -> [u8; 3] {
     let step = (image.width().max(image.height()) / 32).max(1) as usize;
     let (mut r, mut g, mut b, mut weight) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
     for y in (0..image.height()).step_by(step) {
@@ -351,6 +352,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_shrunk_cover_keeps_its_previous_share_of_the_cache() {
+        let dir = std::env::temp_dir().join(format!("nexus-covers-weight-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file_name("al-1", MEDIUM));
+        image::RgbImage::from_pixel(320, 320, image::Rgb([40, 90, 130]))
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let client = Client::new("http://127.0.0.1:9", "tester", "");
+
+        let grid = load(&client, &dir, "al-1", CoverSize::new(192, 200)).unwrap();
+        let album = load(&client, &dir, "al-1", CoverSize::new(232, 232)).unwrap();
+        assert_eq!(grid.pixels.width(), 192);
+        assert_eq!(album.pixels.width(), 232);
+        assert_eq!(grid.weight, 320 * 320 * 4);
+        assert_eq!(grid.weight, album.weight);
+        assert_eq!(grid.tint, album.tint);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_cover_cut_short_is_not_shown_and_is_fetched_again() {
         let dir = std::env::temp_dir().join(format!("nexus-covers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -363,7 +384,7 @@ mod tests {
         for cut in [&b""[..], &b"\xff\xd8\xff\xe0\x00\x10JFIF"[..]] {
             let path = dir.join(file_name("al-1", MEDIUM));
             fs::write(&path, cut).unwrap();
-            assert!(load(&client, &dir, "al-1", MEDIUM).is_none());
+            assert!(load(&client, &dir, "al-1", CoverSize::new(192, 200)).is_none());
             assert!(!path.exists());
         }
         let _ = fs::remove_dir_all(&dir);

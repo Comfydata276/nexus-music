@@ -79,6 +79,7 @@ export component MiniPlayer inherits Window {
     in property <bool> awaiting-full;
     in property <string> transport-waiting;
     in property <image> picture;
+    out property <length> art-size: 100px;
     in property <bool> has-track;
     in property <bool> playing;
     in property <bool> starred;
@@ -128,8 +129,8 @@ export component MiniPlayer inherits Window {
         spacing: 14px;
 
         Rectangle {
-            width: 100px;
-            height: 100px;
+            width: root.art-size;
+            height: root.art-size;
             border-radius: 8px;
             background: Theme.raised;
             clip: true;
