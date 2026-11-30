@@ -25,8 +25,12 @@ pub(super) struct HostSide {
     /// What a follower's press came to, when it did not get through (4.6), keyed to that press.
     /// (Cells: the paths that give a press up read the device, they do not change it.)
     pub(super) trouble: std::cell::RefCell<Option<PressNotice>>,
-    /// The person's newest press sent towards a host: only its resolution is shown.
+    /// The person's newest press that starts music, sent towards a host: only its resolution
+    /// is shown for a start.
     pub(super) newest_press: std::cell::Cell<Option<Nonce>>,
+    /// The person's newest press of any kind: a press that does not start music has its words
+    /// shown only if it is the newest and no start's words are showing.
+    pub(super) newest_any: std::cell::Cell<Option<Nonce>>,
     /// The names of devices last seen, for the words while a host is held or gone (Part 3).
     pub(super) names: BTreeMap<DeviceId, String>,
 }
@@ -117,7 +121,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), names: BTreeMap::new() });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new() });
         device
     }
 
@@ -367,7 +371,11 @@ impl LiveDevice {
     /// trouble removes the words only if they were this press's.
     pub(super) fn resolved_press(&self, press: Nonce, host: DeviceId, reply: Reply, starts: bool, tapped: Option<Adopt>) {
         let Some(side) = self.host.as_ref() else { return };
-        if side.newest_press.get() != Some(press) {
+        let newest = if starts { side.newest_press.get() } else { side.newest_any.get() };
+        if newest != Some(press) {
+            return;
+        }
+        if !starts && side.trouble.borrow().as_ref().is_some_and(|shown| shown.press != press) {
             return;
         }
         match side.rule.as_ref().and_then(|rule| rule.resolve(host, reply, starts)) {
@@ -392,7 +400,7 @@ impl LiveDevice {
             _ => None,
         }).or_else(|| self.selection.as_ref().map(|selection| selection.device));
         if let Some(host) = host {
-            self.note_press(press);
+            self.note_press(press, true);
             self.resolved_press(press, host, reply, true, None);
         }
     }
@@ -409,9 +417,12 @@ impl LiveDevice {
     }
 
     /// A press towards the host was made: it is the newest.
-    pub(super) fn note_press(&self, press: Nonce) {
+    pub(super) fn note_press(&self, press: Nonce, starts: bool) {
         if let Some(side) = self.host.as_ref() {
-            side.newest_press.set(Some(press));
+            side.newest_any.set(Some(press));
+            if starts {
+                side.newest_press.set(Some(press));
+            }
         }
     }
 

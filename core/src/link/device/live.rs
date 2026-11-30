@@ -176,6 +176,8 @@ struct Sent {
     /// (4.6), and what was tapped.
     starts: bool,
     tapped: Option<Adopt>,
+    /// The state a command was made against (one-host mode moves waiting presses on with it).
+    against: Option<Against>,
 }
 
 #[derive(Debug)]
@@ -1043,6 +1045,8 @@ impl LiveDevice {
             _ => view.filter(|view| !view.stale).and_then(|view| press.command(&view.player)),
         };
         let Some(command) = command else {
+            // (A Play to a player already playing has nothing to resolve.)
+            self.unsendable(nonce, Reply::Refused, starting && !matches!(press, Press::Play(true)));
             return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
         };
         // Row indices and track-relative positions belong to the version the
@@ -1050,13 +1054,19 @@ impl LiveDevice {
         let original = match command {
             Command::Jump { .. } | Command::Remove { .. } | Command::Move { .. }
             | Command::Seek { .. } | Command::Clear { .. } => view.map(|view| view.against),
+            // One-host mode: every press is made against the host's state as the person saw
+            // it, so an older Pause delayed behind a newer start there is refused, not re-based
+            // onto it (a39).
+            _ if self.one_host_mode() => self.fresh_selected(turn.now_ms, turn.authorized).map(|heard| heard.state.against),
             _ => None,
         };
         self.enqueue(target, PressAction::Command(command, Purpose::Command(name)), original, nonce, turn)
     }
 
     fn enqueue(&mut self, target: LivePeer, action: PressAction, original: Option<Against>, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        let starting = action.starts();
         if !self.authorized(target, turn) {
+            self.unsendable(nonce, Reply::NotDelivered, starting);
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         }
         let Some(peer) = self.peer_mut(target) else { return Vec::new() };
@@ -1064,12 +1074,14 @@ impl LiveDevice {
             peer.pressed.retain(|earlier| earlier.action.command().is_none_or(|earlier| earlier.name() != command.name()));
         }
         if peer.pressed.len() >= MOST_PRESSED {
-            return vec![LiveEffect::Say(words::steering_presses_full(&peer.name))];
+            let full = words::steering_presses_full(&peer.name);
+            self.unsendable(nonce, Reply::Refused, starting);
+            return vec![LiveEffect::Say(full)];
         }
         peer.pressed.push_back(Pressed {
             action, original, pressed_ms: turn.now_ms, nonce, until_ms: turn.now_ms.saturating_add(MOVE_MS),
         });
-        self.note_press(nonce);
+        self.note_press(nonce, starting);
         let mut out = Vec::new();
         self.send_waiting(target, turn, &mut out);
         self.resolve_dropped();
@@ -1246,6 +1258,7 @@ impl LiveDevice {
 
     fn ask_selection(&mut self, command: Command, purpose: Purpose, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(target) = self.selected_peer() else {
+            self.unsendable(nonce, Reply::NotDelivered, starts(&command));
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         self.enqueue(target, PressAction::Command(command, purpose), None, nonce, turn)
@@ -1309,6 +1322,10 @@ impl LiveDevice {
             peer.last_look = Some((turn.now_ms, want));
         }
         let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_), .. }) { MOVE_MS } else { WAIT_MS };
+        let asked_against = match &ask {
+            LiveAsk::Do { against, .. } => Some(*against),
+            LiveAsk::Look(_) => None,
+        };
         let (starts, tapped) = match &ask {
             LiveAsk::Do { command, .. } => (starts(command), match command {
                 Command::PlayThis(adopt) => Some(adopt.clone()),
@@ -1321,7 +1338,7 @@ impl LiveDevice {
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped, against: asked_against });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -1370,8 +1387,9 @@ impl LiveDevice {
             out.push(send);
             out.push(LiveEffect::Say(words::moving(self.here.this_lower())));
             if let Some(peer) = self.peer_mut(target) {
-                // The person took the music here: what waited for the host needs no offer.
-                Self::drop_waiting_for(peer, out, Reply::Done);
+                // What waited behind the take was not sent: a start among it is resolved under
+                // its own press, with the offer of what was tapped.
+                Self::drop_waiting_for(peer, out, Reply::Refused);
             }
             self.let_go();
         } else {
@@ -1539,6 +1557,19 @@ impl LiveDevice {
             None => return out,
         };
         self.resolved_press(id.nonce, id.peer.device, if outcome == Outcome::Done { Reply::Done } else { Reply::Refused }, sent.starts, sent.tapped.clone());
+        // One-host mode: a change this device's own command made is no reason to refuse the
+        // presses that waited behind it; they move on to the state it left.
+        if self.one_host_mode()
+            && outcome == Outcome::Done
+            && let (Some(before), Some(after)) = (sent.against, state.as_ref().map(|state| state.against))
+            && let Some(peer) = self.peer_mut(id.peer)
+        {
+            for press in &mut peer.pressed {
+                if press.original.is_some_and(|old| old.queue_number == before.queue_number && old.at.generation == before.at.generation) {
+                    press.original = Some(after);
+                }
+            }
+        }
         if let Some(state) = state {
             let confirmed = sent.projection.filter(|(command, before)| {
                 // Rebase a following seek only over a specific acknowledged

@@ -231,6 +231,9 @@ pub(super) struct World {
     peers: BTreeMap<(usize, usize), VecDeque<(LineId, line::Place, ToPeer)>>,
     nonces: u64,
     expected: Option<Expect>,
+    /// The person's follower Pause, since their last start: a move made now may find the
+    /// music paused when it lands, and is then a paused move.
+    paused_since_start: bool,
 }
 
 fn place(i: usize) -> line::Place {
@@ -255,7 +258,7 @@ impl World {
                 works: VecDeque::new(), pulls: VecDeque::new(), marks: VecDeque::new(), pauses: VecDeque::new(),
             }
         }).collect();
-        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None }
+        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, paused_since_start: false }
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -314,6 +317,7 @@ impl World {
     }
 
     fn effects(&mut self, i: usize, effects: Vec<LiveEffect>) {
+        let mut not_there = Vec::new();
         for effect in effects {
             if trace() {
                 match &effect {
@@ -325,8 +329,11 @@ impl World {
                 LiveEffect::Send { line, peer } => {
                     let from = self.current_place(i).filter(|_| self.devs[i].sock.as_ref().is_some_and(|sock| sock.id == line));
                     let to = self.devs.iter().position(|dev| dev.sock.as_ref().is_some_and(|sock| sock.place == peer.to));
-                    if let (Some(from), Some(j)) = (from, to) {
-                        self.peers.entry((i, j)).or_default().push_back((line, from, peer));
+                    match (from, to) {
+                        (Some(from), Some(j)) => self.peers.entry((i, j)).or_default().push_back((line, from, peer)),
+                        // No such place now: the server says so to the sender.
+                        (Some(_), None) => not_there.push((line, line::Reply { to: peer.to, nonce: peer.nonce, delivery: line::Delivery::NotThere })),
+                        _ => {}
                     }
                 }
                 LiveEffect::Work { id, .. } => self.devs[i].works.push_back(id),
@@ -342,6 +349,9 @@ impl World {
                 }
                 _ => {}
             }
+        }
+        for (line, reply) in not_there {
+            self.call(i, |device, _| device.delivery(line, reply));
         }
     }
 
@@ -427,6 +437,13 @@ impl World {
     }
 
     fn expect(&mut self, device: usize, moving: bool) {
+        if moving && self.paused_since_start {
+            self.cancel();
+            return;
+        }
+        if !moving {
+            self.paused_since_start = false;
+        }
         self.expected = Some(Expect { device, moving, cancelled: false });
     }
 
@@ -629,6 +646,7 @@ impl World {
                 };
                 if matches!(action, FPause(_)) {
                     self.cancel();
+                    self.paused_since_start = true;
                 } else if matches!(action, FPlay(_) | FJump(_)) {
                     self.expect(i, false);
                 }
@@ -652,6 +670,9 @@ impl World {
                 let host = self.rule(i).and_then(|rule| rule.may_take_from()).map(|device| device.get() as usize - 1);
                 if host.is_some_and(|host| self.devs[host].player.intends) {
                     self.expect(i, true);
+                } else {
+                    // A later act of the person's: what an earlier press expected is replaced.
+                    self.cancel();
                 }
                 self.call(i, |device, turn| device.play_here(nonce, turn));
             }
@@ -668,6 +689,8 @@ impl World {
                 // A start there, or a give of music that is playing; a paused give holds.
                 if !self.rule(i).is_some_and(|rule| rule.may_give()) || self.devs[i].player.intends {
                     self.expect(i, true);
+                } else {
+                    self.cancel();
                 }
                 self.call(i, |device, turn| device.choose(target, false, nonce, turn));
             }
@@ -760,9 +783,18 @@ impl World {
             }
             Rest => self.rest()?,
             TryStart(i) => {
-                // Tried at rest: everything delivered, and more than three seconds after any
-                // other start.
+                // Tried at rest: everything delivered, no press of anyone's still waiting or in
+                // flight (a late command may take the seat, b5), and more than three seconds
+                // after any other start.
                 self.settle()?;
+                for _ in 0..120 {
+                    if self.quiet() {
+                        break;
+                    }
+                    self.now += 1_000;
+                    self.judge(Happened::Tick);
+                    self.settle()?;
+                }
                 self.now += 4_000;
                 self.judge(Happened::Tick);
                 self.settle()?;
@@ -848,6 +880,15 @@ impl World {
             }
         }
         Err("the harness did not come to rest".into())
+    }
+
+    /// No press waiting or in flight anywhere, and nothing waiting to be carried out.
+    fn quiet(&self) -> bool {
+        self.devs.iter().all(|dev| {
+            dev.works.is_empty() && dev.pulls.is_empty() && dev.device.pending.is_none() && dev.device.pull.is_none()
+                && dev.device.session.as_ref().is_none_or(|session| session.peers.values()
+                    .all(|peer| peer.pressed.is_empty() && peer.outgoing.is_none()))
+        }) && self.peers.values().all(VecDeque::is_empty)
     }
 
     fn fingerprint(&self) -> String {
@@ -1094,6 +1135,6 @@ fn the_live_device_survey() {
 #[ignore]
 fn the_live_device_traced() {
     use Action::*;
-    let result = replay(2, &[Press(1), Rest, FPause(0), DeliverPeer(0, 1), Finish(1), FJump(0), Rest]);
+    let result = replay(2, &[Press(1), Rest, Advance(5000), FPlay(0), FPause(0), Housekeep(0), Rest, Press(1), Advance(13000), Rest]);
     eprintln!("{result:?}");
 }
