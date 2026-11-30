@@ -439,6 +439,23 @@ export struct LinkedDevice {
     selected: bool,
 }
 
+// A row of Connect in one-host mode (core's `HostRow`).
+export struct HostDevice {
+    // The row's key for `Linked.pick`, as `LinkedDevice.place`.
+    place: string,
+    // With the duplicate detail already added, e.g. "Study PC (PC · 3F2A)".
+    name: string,
+    // The song on it, or when it was last seen.
+    about: string,
+    // The icon: a phone, else a computer.
+    phone: bool,
+    tappable: bool,
+    // The music is being moved there: a spinner until it has moved.
+    moving: bool,
+    // The update words, for a device on another version.
+    update: string,
+}
+
 export global Linked {
     in property <bool> available;
     in property <bool> on;
@@ -458,6 +475,45 @@ export global Linked {
     callback pause(place: string);
     callback play-here();
     callback stop-steering();
+
+    // ---- One-host mode (design D2 3.2), read from core's `HostView`. ----
+    // The one switch, off by default. Off: nothing below is read and every screen is today's.
+    // On: the steering properties above are not read by the new screens (leave them empty).
+    in property <bool> one-host;
+    // Another device is the host (shown, or held while it is away): its name; else empty.
+    in property <string> host-name;
+    // This device is the host.
+    in property <bool> host-here;
+    // `HostView.line`: "Playing on {name}" while another device is the host; else empty.
+    in property <string> device-line;
+    // `HostView.dim`: the transport, the strip and the devices button are dimmed and disabled.
+    in property <bool> dimmed;
+    // Connect's top: another device's row while it is the host (name empty otherwise), or,
+    // with nobody the host, `HostView.nothing_playing` and `plays_here`.
+    in property <HostDevice> playing-on;
+    in property <string> nothing-playing;
+    in property <string> plays-here;
+    // "Play on": "This computer" first (the app's own row), then `HostView.play_on`.
+    in property <bool> here-tappable;
+    in property <bool> here-moving;
+    in property <[HostDevice]> play-on;
+    // "Not here just now": never tappable.
+    in property <[HostDevice]> not-here;
+    // A press that did not get through: the words, and the offer's label ("Play on this
+    // computer"; empty for no offer).
+    in property <string> trouble;
+    in property <string> offer;
+    // The design's fallback for the strip (3.2): the device line in the format line's place
+    // and no strip. Built both ways for the lead to pick; W20 leaves it at its default.
+    in property <bool> no-strip;
+    // Settings, Account: the one muted line when the server has linking off or cannot judge.
+    in property <string> settings-line;
+    // A row under "Play on" was clicked (its `place`).
+    callback pick(place: string);
+    // "This computer" was clicked: take the music here.
+    callback pick-here();
+    // The offer was taken (it belongs to the press that did not get through).
+    callback take-offer();
 }
 
 export global Player {
@@ -518,6 +574,9 @@ export global Player {
     // What another device is playing ("Song — Artist"), when that's more recent than
     // anything done here; empty otherwise.
     in property <string> elsewhere;
+    // One-host mode: the device it was last played on, for "Last played on …" (empty reads
+    // "another device").
+    in property <string> elsewhere-device;
     callback continue-here();
     callback choose-sleep(x: length, y: length);
     // The queue row at `index` was dragged `delta` places down (or up, when negative).
