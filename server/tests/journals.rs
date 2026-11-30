@@ -1276,6 +1276,38 @@ mod listening {
         assert_eq!(scoped.people.rows.as_slice()[0].account, member.person.id);
     }
 
+    #[test]
+    fn listening_shows_nothing_of_an_account_set_aside_for_damaged_rows() {
+        // S22, ruling E: a member's row damaged (a negative life) while their plays are kept:
+        // the admin's Listening neither names nor counts nor ranks them, scoped or not.
+        let mut fixture = Fixture::new("listening-set-aside");
+        let code = fixture.set_up();
+        let member_code = fixture.other();
+        let clock = fixture.start_with_clock();
+        let (owner, owner_stamp) = fixture.sign_in(with_code(code), 1);
+        let (member, member_stamp) = fixture.sign_in(with_code(member_code), 2);
+        let end = clock.load(Ordering::SeqCst);
+        let sent = batch(&owner_stamp, &[song(1, end - 1, "Owner song", "Owner artist")]);
+        assert_outcomes(send(&fixture, &owner, &sent), &sent, &[Outcome::Taken]);
+        let sent = batch(&member_stamp, &[song(2, end - 2, "Member song", "Member artist"), song(3, end - 3, "Member song", "Member artist")]);
+        assert_outcomes(send(&fixture, &member, &sent), &sent, &[Outcome::Taken; 2]);
+        let (page_session, stamp) = fixture.sign_in_with(with_password(), 3, BROWSER);
+        assert_eq!(overview(&fixture, &page_session, &stamp, None, 7).starts, 3);
+        fixture.stop();
+        fixture.db().execute("UPDATE accounts SET life = -1 WHERE number = ?1", [member.person.id.get() as i64]).unwrap();
+        fixture.start_with_clock();
+        let everyone = overview(&fixture, &page_session, &stamp, None, 7);
+        assert_eq!(everyone.starts, 1);
+        assert_eq!(everyone.people.rows.as_slice().len(), 1);
+        assert_eq!(everyone.people.rows.as_slice()[0].account, owner.person.id);
+        assert!(everyone.recent.rows.as_slice().iter().all(|play| play.account == owner.person.id));
+        let (_, result) = query(&fixture, &page_session, &stamp, None, 7, None);
+        assert!(!String::from_utf8_lossy(&result).contains("Member"), "the set-aside member's plays were shown");
+        let scoped = overview(&fixture, &page_session, &stamp, Some(member.person.id), 7);
+        assert_eq!((scoped.starts, scoped.people.rows.as_slice().len(), scoped.recent.rows.as_slice().len()), (0, 0, 0));
+        fixture.stop();
+    }
+
     fn open_store(fixture: &Fixture, now: u64) -> Keeper {
         Keeper::open(&fixture.root.join("state"), &fixture.root.join("data"), now)
             .unwrap_or_else(|why| panic!("{why}")).0

@@ -580,12 +580,6 @@ impl Data {
         &self.connection
     }
 
-    /// The highest event row there is (0: none): a deletion's floor (S22). Rows are numbered
-    /// upwards and never again (`AUTOINCREMENT`), so every event kept later is above it.
-    pub fn highest_event(&self) -> rusqlite::Result<u64> {
-        self.connection.query_row("SELECT coalesce(max(row_id), 0) FROM listening_events", [], |row| unsigned(row.get(0)?))
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -718,15 +712,6 @@ pub fn meta_of(connection: &Connection) -> rusqlite::Result<Meta> {
             restored_from: optional(6)?,
         })
     })
-}
-
-/// Up to `limit` of `account`'s events at or below `floor` (its earlier life) gone: one batch
-/// of a deletion (S22). Rows above the floor are the new life's and are never touched. How many.
-pub fn purge(step: &rusqlite::Transaction<'_>, account: u64, floor: u64, limit: u32) -> rusqlite::Result<usize> {
-    step.execute(
-        "DELETE FROM listening_events WHERE row_id IN (SELECT row_id FROM listening_events WHERE account = ?1 AND row_id <= ?2 LIMIT ?3)",
-        params![number(account)?, number(floor)?, i64::from(limit)],
-    )
 }
 
 /// Whether an error reading an account's rows is that one row's damage (a value its column's
@@ -946,12 +931,14 @@ pub enum Change<'a> {
     /// An account's whole history: its row and everything of it (12.5).
     Erase { account: u64 },
     /// `Install`, for the deletion of the account's listening history (S22): its life moves on
-    /// and its events stay, for `Purge` to take. Only under the store's note (`apart::Erasing`).
+    /// while `EraseHistory`, in the same step, takes its events. Only under the store's note
+    /// (`apart::Erasing`).
     InstallErasing { number: u64, rows: &'a Rows, apart: &'a Apart, at: u64 },
-    /// A deletion of an account's listening history begun in the data (S22), under the store's
-    /// note: its life at least `to`, its history no longer held, its count of starts gone (the
-    /// new life counts from nothing). Its events stay, for `Purge`. Done twice, it is the same.
-    EraseBegins { account: u64, to: u64 },
+    /// A deletion of an account's listening history (S22), under the store's note: every event
+    /// of the account and their count gone by plain deletes (which need no statement journal,
+    /// so no temporary storage), its life at least `to`, its history no longer held. In one step
+    /// with whatever else the deletion changes. Done twice, it is the same.
+    EraseHistory { account: u64, to: u64 },
 
     /// An account's password (or none: it waits for one to be chosen).
     Password { account: u64, password: Option<&'a Password> },
@@ -987,7 +974,7 @@ impl std::fmt::Debug for Change<'_> {
             Change::Heard { device, at } => f.debug_struct("Heard").field("device", device).field("at", at).finish(),
             Change::Erase { account } => f.debug_struct("Erase").field("account", account).finish(),
             Change::InstallErasing { number, at, .. } => f.debug_struct("InstallErasing").field("number", number).field("at", at).finish_non_exhaustive(),
-            Change::EraseBegins { account, to } => f.debug_struct("EraseBegins").field("account", account).field("to", to).finish(),
+            Change::EraseHistory { account, to } => f.debug_struct("EraseHistory").field("account", account).field("to", to).finish(),
 
             Change::Password { account, password } => f.debug_struct("Password").field("account", account).field("set", &password.is_some()).finish(),
             Change::Code { account, number, made_at, until, .. } => f.debug_struct("Code").field("account", account).field("number", number).field("made_at", made_at).field("until", until).finish_non_exhaustive(),
@@ -1036,12 +1023,11 @@ fn recovery_word(recovery: Option<MusicRecovery>) -> Option<&'static str> {
 
 /// An account's row as `state` has it. S22: it never deletes the account's events. The form 3
 /// trigger `listening_erase_life` would, in this one UPDATE, whenever the life rises and the
-/// history is not held: all of them, holding the one writer for as long as that takes, with a
-/// statement journal as large as the history. So a rising life is written with the history
-/// held (the trigger's condition false) and the hold is then set as `state` says. The events
-/// of an earlier life go only by `Change::Purge`, a bounded batch at a time, under the store's
-/// note of the deletion (`apart::Erasing`). A life that rises with its history not held other
-/// than in that deletion (`keeping`) is refused: nothing else may move a life on.
+/// history is not held, with a statement journal as large as the history (in a temporary file
+/// before S22). So a rising life is written with the history held (the trigger's condition
+/// false) and the hold is then set as `state` says. An earlier life's events go only by
+/// `Change::EraseHistory`, by plain deletes, in the same step (`keeping`: the deletion's own
+/// `InstallErasing`). A life that rises with its history not held other than so is refused.
 fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountState, keeping: bool) -> rusqlite::Result<usize> {
     let was: Option<i64> = step.query_row("SELECT life FROM accounts WHERE number = ?1", [number(account)?], |row| row.get(0)).optional()?;
     let rising = was.is_some_and(|life| life < number(state.life).unwrap_or(i64::MAX));
@@ -1151,12 +1137,13 @@ impl Change<'_> {
                 }
                 step.execute("DELETE FROM accounts WHERE number = ?1", [number(account)?])?;
             }
-            Change::EraseBegins { account, to } => {
-                // The life first with the history held (the trigger's condition false), then
-                // the hold let go: no event goes in this step.
+            Change::EraseHistory { account, to } => {
+                step.execute("DELETE FROM listening_events WHERE account = ?1", [number(account)?])?;
+                step.execute("DELETE FROM listening_totals WHERE account = ?1", [number(account)?])?;
+                // The life with the history held (the form 3 trigger's condition false: it finds
+                // nothing now anyway), then the hold let go.
                 step.execute("UPDATE accounts SET history_held = 1, life = max(life, ?2) WHERE number = ?1", params![number(account)?, number(to)?])?;
                 step.execute("UPDATE accounts SET history_held = 0 WHERE number = ?1", [number(account)?])?;
-                step.execute("DELETE FROM listening_totals WHERE account = ?1", [number(account)?])?;
             }
 
             Change::Password { account, password } => {

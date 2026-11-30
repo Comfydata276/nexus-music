@@ -18,7 +18,6 @@
 //! decides who may do what; what a restore does to an account is `Account::restore`'s.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
@@ -45,14 +44,6 @@ pub const MARK_EVERY_MS: u64 = 60_000;
 /// Maximum number of expired rows per cleanup batch.
 pub const EXPIRED_PER_IDLE: i64 = 500;
 
-/// How long one turn of a deletion's purge may hold the thread that writes, at most (S22,
-/// ruling 4): batches go on until it has passed (the last batch, and the step's commit, may
-/// take it a little past). Another write waits for one turn at most.
-pub const PURGE_TURN: Duration = Duration::from_millis(10);
-/// Events taken in one batch of a purge's turn.
-pub const PURGE_BATCH: u32 = 100;
-/// After a failed purge turn, the next is tried this much later.
-pub const PURGE_REST_MS: u64 = 5_000;
 
 /// What a new account starts with ([`Keeper::make_account`]).
 #[derive(Debug, Clone, Copy)]
@@ -148,13 +139,6 @@ pub struct Keeper {
     /// How many accounts' deletions of their listening history this start found left
     /// unfinished, or held, and took up again (S22).
     finished: usize,
-    /// No purge turn before this time, after one failed (S22).
-    purge_rest_until: u64,
-    /// How long a purge turn may take (`PURGE_TURN`; tests make it one batch).
-    purge_time: Duration,
-    /// The longest a purge turn has held the thread that writes, commit and store write
-    /// included (S22: what another write may have waited for).
-    purge_longest: Duration,
     /// Accounts whose rows in the data are damaged, set aside (S22, ruling 3).
     set_aside: BTreeSet<u64>,
     pub(crate) live_registry: crate::live::RegistrySlot,
@@ -278,8 +262,11 @@ fn put_in_place(folder: &Path) -> Result<(), Refused> {
 fn planned(store: &Store, rows: &rusqlite::Connection, new: u64, mode: RestoreMode, pending: Pending, clock: Clock) -> Result<Store, Refused> {
     let names = data::names_of(rows).map_err(|error| unreadable(&error))?;
     let meta = data::meta_of(rows).map_err(|error| unreadable(&error))?;
+    // S22: an account whose rows in this very data are damaged is left out of the plan, its
+    // record kept as it is (damage is not absence); it is set aside when that data is used.
+    let damaged = data::damaged_of(rows).map_err(|error| unreadable(&error))?;
     let mut next = store.clone();
-    for number in store.accounts.keys().copied().collect::<Vec<_>>() {
+    for number in store.accounts.keys().copied().filter(|number| !damaged.contains(number)).collect::<Vec<_>>() {
         let rows = data::rows_of(rows, &meta, number).map_err(|error| unreadable(&error))?;
         let Some(record) = store.apart(number, names.get(&number)) else { continue };
         if record.account.status == Status::Deleted {
@@ -326,7 +313,7 @@ impl Keeper {
         let sharing_clock = SharingClock::new(high_water);
         // S22, ruling 3: an account whose rows are damaged is set aside, not the whole start.
         let set_aside = data.damaged().map_err(|error| unreadable(&error))?;
-        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, sharing_clock, loaded, broken: false, finished: 0, purge_rest_until: 0, purge_time: PURGE_TURN, purge_longest: Duration::ZERO, set_aside, live_registry: Default::default() })
+        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, sharing_clock, loaded, broken: false, finished: 0, set_aside, live_registry: Default::default() })
     }
 
     /// Opens both stores in `state` and `folder` (`NEXUS_STATE`, `NEXUS_DATA`) at `now`, and
@@ -413,17 +400,37 @@ impl Keeper {
         self.data.names()
     }
 
-    /// The two stores as `compare` reads them, without the accounts set aside (S22, ruling 3:
-    /// a damaged account is neither made to agree nor taken for a sign of age), and without
-    /// each account with a deletion under way (rulings 1 and 2: between its two stores' writes
-    /// it differs by design; `resolve_erasing` brings it together after the comparison).
+    /// The two stores as `compare` reads them, before anything is written (S22). Without the
+    /// accounts set aside (ruling 3: a damaged account is neither made to agree nor taken for a
+    /// sign of age). And for each account with a deletion's note, with only what that note
+    /// explains left out: its life in either store at the note's, or exactly one deletion
+    /// behind it, is read as the note's; its history's hold and the grants the deletion spends
+    /// as the deletion leaves them. Anything else of that account, and everything of every
+    /// other account and the mark, is compared as ever, so a put-back copy is still found.
     fn views(&self) -> Result<(compare::StoreView, compare::DataView), rusqlite::Error> {
         let names = self.names()?;
         let mut store = self.store.view(&names);
         let mut data = self.data.view()?;
-        for number in self.set_aside.iter().chain(self.store.erasing.keys()) {
+        for number in &self.set_aside {
             store.accounts.remove(number);
             data.accounts.remove(number);
+        }
+        for (number, erasing) in &self.store.erasing {
+            let (Some(kept), Some(rows)) = (store.accounts.get_mut(number), data.accounts.get_mut(number)) else { continue };
+            let explained = |life: u64| life == erasing.to || life.checked_add(1) == Some(erasing.to);
+            if kept.account.status == Status::Deleted || !explained(kept.account.life) || !explained(rows.account.life) {
+                continue;
+            }
+            kept.account.life = erasing.to;
+            rows.account.life = erasing.to;
+            kept.account.history_held = false;
+            rows.account.history_held = false;
+            for (id, device) in kept.devices.iter_mut() {
+                let spent = rows.devices.get(id).and_then(|row| row.session.as_ref()).is_some_and(|session| session.leave.is_none());
+                if let Some(permit) = device.permit.as_mut().filter(|_| spent) {
+                    permit.leave = None;
+                }
+            }
         }
         Ok((store, data))
     }
@@ -652,20 +659,22 @@ impl Keeper {
         Err(failed)
     }
 
-    /// S22, the lead's rulings 1 and 4: a person deletes their listening history. The store
-    /// kept apart first hears only that a deletion is under way (`Erasing`: the life it moves
-    /// the account to, and the floor: the highest event row the data has now). Then the data,
-    /// in one short step: the account as decided (its new life, the grant spent), its events
-    /// kept, their count gone, so that from this step on its history reads as empty and new
-    /// listening is kept in the new life (above the floor). Then the store: the account as
-    /// decided, the note kept. Its earlier life's events go afterwards, a bounded batch at a
-    /// time between other work (`purge_turn`), and the note last. The store's life never goes
-    /// back: it moves only after the data has committed the new life.
+    /// S22: a person deletes their listening history. Three writes, in this order:
     ///
-    /// A failure before the data's step is committed takes the note back and changes nothing
-    /// else (the life, the grant: the same press may be tried again). Any later failure, or a
-    /// cut anywhere, is finished forward from the note: by `heal`, or by the next start, before
-    /// the two stores are compared (`resolve_erasing`).
+    /// 1. N, the note, in the store kept apart first: only that a deletion to this life is
+    ///    under way (`Erasing`). The account's record there is not changed.
+    /// 2. D, ONE data transaction: the account as decided (its new life, the grant spent), and
+    ///    every event of it and their count gone by plain deletes. Before its commit the rows
+    ///    are there and the life is the old one; after it they are gone and the life is the new
+    ///    one. No reader ever sees anything between.
+    /// 3. R, the store's record as decided, and the note gone, in one write of the store. The
+    ///    store's life rises only here, after the data has committed, and never goes back.
+    ///
+    /// A failure known to be before D's commit (the data's change count did not move) takes
+    /// the note back and changes nothing else (the grant stays unspent: the same press may be
+    /// tried again). Any later failure, or a cut anywhere, is finished forward from the note:
+    /// by `heal`, or by the next start, after the two stores are compared (`resolve_erasing`).
+    /// The one writer is held for D's whole length: about half a second per 100,000 events.
     fn persist_erase(&mut self, effects: &Effects, added: Vec<Change<'_>>, navidrome: Option<super::navidrome::Settings>, high_water: u64) -> Result<(), Failed> {
         let [update] = effects.updates.as_slice() else {
             return Err(Failed("A deletion of listening history came with other changes; nothing was kept.".into()));
@@ -675,7 +684,6 @@ impl Keeper {
             return Err(Failed("A deletion of this account's listening history is under way; nothing more was kept.".into()));
         }
         let to = update.apart_last.account.life;
-        let floor = self.data.highest_event().map_err(|error| Failed(data_failed(&error)))?;
         // 1. The note, in the store first.
         let mut next = self.store.clone();
         if let Some(navidrome) = navidrome {
@@ -683,7 +691,7 @@ impl Keeper {
         }
         next.high_water = high_water;
         next.mark = self.changes;
-        next.erasing.insert(number, Erasing { to, floor });
+        next.erasing.insert(number, Erasing { to });
         let fence = self.live_registry.get().map(|lines| lines.fence(effects));
         if let Err(failed) = self.write_store(next) {
             return self.erase_taken_back(number, failed);
@@ -691,11 +699,11 @@ impl Keeper {
         if let Some(fence) = fence {
             fence.confirm();
         }
-        // 2. The data, in one short step.
+        // 2. The data, in one transaction.
         let at = self.store.high_water;
         let mut changes = vec![
             Change::InstallErasing { number, rows: &update.data, apart: &update.apart_last, at },
-            Change::EraseBegins { account: number, to },
+            Change::EraseHistory { account: number, to },
             Change::Codes { account: number, keep: live(update.data.account.code) },
         ];
         changes.extend(added);
@@ -708,11 +716,12 @@ impl Keeper {
             }
             return self.broke(failed);
         }
-        // 3. The store: the account as decided. The note stays until the purge is done.
+        // 3. The store: the account as decided, and the note gone.
         let mut next = self.store.clone();
         if let Some(entry) = next.accounts.get_mut(&number) {
             entry.apart = update.apart_last.clone();
         }
+        next.erasing.remove(&number);
         next.pending = None;
         next.mark = self.changes;
         next.mark_at = at;
@@ -737,88 +746,79 @@ impl Keeper {
         }
     }
 
-    /// S22 (rulings 1 and 2): every deletion the store's notes say is under way is brought to
-    /// where both stores have it begun: the data's life at the note's, its history not held,
-    /// its count gone (data first: that gives recording back); then the store's the same. A
-    /// note whose account is gone is dropped. Done at every start and in `heal`, BEFORE the two
-    /// stores are compared, so that a cut between them is never taken for a put-back copy.
-    /// Safe to do any number of times. The events themselves go by `purge_turn`.
+    /// S22: every deletion the store's notes say is under way is finished, after the two stores
+    /// have been compared (a put-back found by the comparison is restored first, its sessions
+    /// ended as always). By rule, for each note:
+    /// - its account gone (deleted, or no row in the data): the note is cleared;
+    /// - the data's life behind the note's, or its history held: this person asked for the
+    ///   deletion and the data now in place has not got it. The same one transaction as a
+    ///   deletion (`EraseHistory`: every event of the account and their count gone, the life
+    ///   moved) is run on it;
+    /// - the data's life at the note's: it has it.
+    ///
+    /// Then both stores as they load together with the note's life, the store first (loading
+    /// only takes away: here a grant of the earlier life), the note cleared in that same write.
+    /// Safe to do any number of times. Nothing is served before it.
     fn resolve_erasing(&mut self) -> Result<(), Failed> {
         if self.store.erasing.is_empty() {
             return Ok(());
         }
         let failed = |error: rusqlite::Error| Failed(data_failed(&error));
+        let names = self.names().map_err(failed)?;
         let meta = self.data.meta().map_err(failed)?;
-        let (mut gone, mut begin) = (Vec::new(), Vec::new());
+        let mut next = self.store.clone();
+        // Each account as both stores load it once its deletion is done: written to the data in
+        // ONE transaction with the deletion (if the data has not got it), then to the store with
+        // the note cleared: the same order as the deletion itself.
+        let mut finishing: Vec<(u64, u64, bool, Rows, Apart)> = Vec::new();
         for (&number, erasing) in &self.store.erasing {
             if self.set_aside.contains(&number) {
                 continue;
             }
             let deleted = self.store.accounts.get(&number).is_none_or(|account| account.apart.account.status == Status::Deleted);
-            match if deleted { None } else { self.data.rows(&meta, number).map_err(failed)? } {
-                None => gone.push(number),
-                Some(rows) if rows.account.life < erasing.to || rows.account.history_held => begin.push((number, erasing.to)),
-                Some(_) => {}
-            }
-        }
-        if !begin.is_empty() {
-            let changes: Vec<Change<'_>> = begin.iter().map(|&(account, to)| Change::EraseBegins { account, to }).collect();
-            self.apply_changes(&changes, self.store.high_water).map_err(failed)?;
-        }
-        let mut next = self.store.clone();
-        let mut changed = false;
-        for number in gone {
-            next.erasing.remove(&number);
-            changed = true;
-        }
-        // Each as the two load together with the note's life, written to both as loaded, the
-        // store first (as `bring_up` does: loading only takes away; here a grant of the earlier
-        // life, which the new one does not honour).
-        let mut installs: Vec<(u64, Rows, Apart)> = Vec::new();
-        let names = self.names().map_err(failed)?;
-        let meta = self.data.meta().map_err(failed)?;
-        for (&number, erasing) in &self.store.erasing {
-            let Some(entry) = next.accounts.get_mut(&number) else { continue };
-            if entry.apart.account.status == Status::Deleted || self.set_aside.contains(&number) {
+            let rows = if deleted { None } else { self.data.rows(&meta, number).map_err(failed)? };
+            let (Some(mut rows), Some(mut record)) = (rows, self.store.apart(number, names.get(&number))) else {
+                next.erasing.remove(&number);
                 continue;
-            }
-            let Some(rows) = self.data.rows(&meta, number).map_err(failed)? else { continue };
-            let Some(mut record) = self.store.apart(number, names.get(&number)) else { continue };
+            };
+            let behind = rows.account.life < erasing.to || rows.account.history_held;
+            rows.account.life = rows.account.life.max(erasing.to);
+            rows.account.history_held = false;
             record.account.life = record.account.life.max(erasing.to);
             record.account.history_held = false;
             let loaded = Decided::load(&record, Some(&rows));
-            let (apart, up) = (loaded.apart(), loaded.rows());
-            if entry.apart != apart {
-                entry.apart = apart.clone();
-                changed = true;
-            }
-            if up != rows {
-                installs.push((number, up, apart));
-            }
+            finishing.push((number, erasing.to, behind, loaded.rows(), loaded.apart()));
         }
-        if changed {
-            next.mark = self.changes;
-            next.mark_at = self.store.high_water;
-            self.write_store(next)?;
-        }
-        if !installs.is_empty() {
-            let at = self.store.high_water;
-            let mut changes: Vec<Change<'_>> = Vec::new();
-            for (number, rows, apart) in &installs {
-                changes.push(Change::Install { number: *number, rows, apart, at });
-                Self::tidied(*number, &rows.account, &mut changes);
+        let at = self.store.high_water;
+        let mut changes: Vec<Change<'_>> = Vec::new();
+        for (number, to, behind, rows, apart) in &finishing {
+            if *behind {
+                changes.push(Change::EraseHistory { account: *number, to: *to });
             }
+            changes.push(Change::Install { number: *number, rows, apart, at });
+            Self::tidied(*number, &rows.account, &mut changes);
+        }
+        if !changes.is_empty() {
             self.apply_changes(&changes, at).map_err(failed)?;
         }
+        for (number, _, _, _, apart) in &finishing {
+            if let Some(entry) = next.accounts.get_mut(number) {
+                entry.apart = apart.clone();
+            }
+            next.erasing.remove(number);
+        }
+        next.mark = self.changes;
+        next.mark_at = at;
+        self.write_store(next)?;
+        self.finished += finishing.len();
         Ok(())
     }
 
-    /// S22 (rulings 2 and 3 of the first round): every account whose listening history is
-    /// held, as both stores load it (a deletion an earlier build left held after failing in the
-    /// data, one cut between the two stores before S22, or listening data a person deleted
-    /// after the copy that was put back: 12.4 step 5), has its deletion taken up again: a note
-    /// for it in the store first, then `resolve_erasing`. From then on it records and reads
-    /// again, and the purge takes its earlier events. How many it took up.
+    /// S22: every account whose listening history is held, as both stores load it (a deletion
+    /// an earlier build left held after failing in the data, one cut between the two stores
+    /// before S22, or listening data a person deleted after the copy that was put back: 12.4
+    /// step 5), has its deletion finished: a note for it in the store first, then
+    /// `resolve_erasing`. How many.
     fn finish_held(&mut self) -> Result<usize, Failed> {
         let failed = |error: rusqlite::Error| Failed(data_failed(&error));
         let names = self.names().map_err(failed)?;
@@ -836,108 +836,28 @@ impl Keeper {
             }
         }
         if !found.is_empty() {
-            let floor = self.data.highest_event().map_err(failed)?;
             let mut next = self.store.clone();
             for &(number, to) in &found {
-                next.erasing.insert(number, Erasing { to, floor });
+                next.erasing.insert(number, Erasing { to });
             }
             self.write_store(next)?;
-            self.finished += found.len();
         }
         self.resolve_erasing()?;
         Ok(found.len())
     }
 
-    /// What this start took up again, and what it set aside, for the log (no names).
+    /// What this start finished, for the log (no names: accounts are counted).
     pub fn finished_said(&self) -> Option<String> {
         (self.finished > 0).then(|| format!(
-            "{} accounts' deletion of their listening history, left unfinished or held, was taken up again: they record again now, and their earlier events are being removed.",
+            "{} accounts' deletion of their listening history, left unfinished or held, was finished now: their events are gone and they record again.",
             self.finished
         ))
     }
 
-    /// Whether a deletion's purge has work now (S22): a note in the store, and no rest after a
-    /// failed turn.
-    pub fn purge_due(&self, now: u64) -> bool {
-        !self.broken && now >= self.purge_rest_until && self.store.erasing.keys().any(|number| !self.set_aside.contains(number))
-    }
-
-    /// One turn of a deletion's purge (S22, ruling 4): the earlier life's events of one account
-    /// at or below its note's floor, in batches of `PURGE_BATCH`, in one short step that ends
-    /// once `PURGE_TURN` has passed. The thread that writes does one turn between pieces of
-    /// other work, so that no other write waits for more than one turn. When none is left, the
-    /// note goes from the store. A failed turn is tried again after `PURGE_REST_MS`. Whether
-    /// more is due.
-    pub fn purge_turn(&mut self, now: u64) -> Result<bool, Failed> {
-        let began = Instant::now();
-        let turn = self.purge_once(now);
-        self.purge_longest = self.purge_longest.max(began.elapsed());
-        if turn.is_err() {
-            self.purge_rest_until = now.saturating_add(PURGE_REST_MS);
-        }
-        turn.map(|()| self.purge_due(now))
-    }
-
-    fn purge_once(&mut self, now: u64) -> Result<(), Failed> {
-        self.heal()?;
-        let Some((number, erasing)) = self.store.erasing.iter().find(|(number, _)| !self.set_aside.contains(number)).map(|(&number, &erasing)| (number, erasing)) else {
-            return Ok(());
-        };
-        if self.store.accounts.get(&number).is_some_and(|account| account.apart.account.life < erasing.to || account.apart.account.history_held) {
-            self.resolve_erasing()?;
-        }
-        let deadline = Instant::now() + self.purge_time;
-        let done = self.write_data(now, |step| {
-            let mut gone = 0;
-            loop {
-                let batch = data::purge(step, number, erasing.floor, PURGE_BATCH)?;
-                gone += batch;
-                if batch < PURGE_BATCH as usize {
-                    return Ok((true, gone > 0));
-                }
-                if Instant::now() >= deadline {
-                    return Ok((false, true));
-                }
-            }
-        })?;
-        if done {
-            let mut next = self.store.clone();
-            next.erasing.remove(&number);
-            self.write_store(next)?;
-        }
-        Ok(())
-    }
-
-    /// The longest a purge turn has held the thread that writes so far.
-    pub fn purge_longest(&self) -> Duration {
-        self.purge_longest
-    }
-
-    /// How long each purge turn may take from now on (tests: `Duration::ZERO`, one batch).
-    pub fn set_purge_turn(&mut self, time: Duration) {
-        self.purge_time = time;
-    }
-
-    /// Every turn of every deletion under way, back to back, until none is left or a turn
-    /// fails (as the thread that writes does them between other work).
-    pub fn purge_all(&mut self, now: u64) -> Result<usize, Failed> {
-        let mut turns = 0;
-        while self.purge_due(now) {
-            self.purge_turn(now)?;
-            turns += 1;
-        }
-        Ok(turns)
-    }
-
-    /// The floor of `account`'s deletion under way: its events at or below it are of the
-    /// earlier life, and no read shows them (S22).
-    pub fn erasing_floor(&self, account: u64) -> Option<u64> {
-        self.store.erasing.get(&account).map(|erasing| erasing.floor)
-    }
-
-    /// Every deletion under way's floor, by account.
-    pub fn erasing_floors(&self) -> BTreeMap<u64, u64> {
-        self.store.erasing.iter().map(|(&account, erasing)| (account, erasing.floor)).collect()
+    /// Whether a deletion of `account`'s listening history is noted in the store and not yet
+    /// recorded done (only for its instant, or after a cut in it).
+    pub fn deletion_under_way(&self, account: u64) -> bool {
+        self.store.erasing.contains_key(&account)
     }
 
     /// The accounts whose rows in the data are damaged (S22, ruling 3): set aside at this start,

@@ -79,7 +79,7 @@ async fn listening(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) 
                 backend: keeper.backend(),
                 restore: keeper.restore(),
                 now: keeper.clock(now).effective(),
-                floors: keeper.erasing_floors(),
+                aside: keeper.set_aside().clone(),
                 key: derive(&keeper.seal_key(), b"Nexus Music listening cursor key v1\0"),
             })
         }).await.map_err(|_| busy())??;
@@ -118,8 +118,8 @@ struct Reader {
     backend: BackendId,
     restore: u64,
     now: u64,
-    /// S22: each deletion under way's floor, by account: those events are not shown.
-    floors: std::collections::BTreeMap<u64, u64>,
+    /// S22, ruling 3: the accounts set aside for damaged rows: nothing of theirs is shown.
+    aside: std::collections::BTreeSet<u64>,
     key: Zeroizing<[u8; 32]>,
 }
 
@@ -304,7 +304,7 @@ fn scan(db: &Connection, scope: &Scope<'_>, mode: Mode, mut window: Window) -> R
             continue;
         }
         let account = AccountId::new(number(row, 1)?).ok_or(Refusal::NotDealtWith)?;
-        if scope.reader.floors.get(&account.get()).is_some_and(|&floor| row_id <= floor) {
+        if scope.reader.aside.contains(&account.get()) {
             continue;
         }
         let person = match found.people.entry(account) {

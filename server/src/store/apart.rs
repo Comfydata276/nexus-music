@@ -43,15 +43,13 @@ pub const GROWTH_MAX_BYTES: u64 = FILE_MAX_BYTES - 1024 * 1024;
 /// An account's switch for requests (step 4) and its own revision, which a grant to change it
 /// is bound to. Kept here alone (authority): a copy of the data put back never brings back an
 /// old one. An account never switched: on, revision 0.
-/// A deletion of an account's listening history under way (S22, the lead's rulings 1 and 4):
-/// written here before anything of it is done in the data, and kept until the last of the
-/// earlier life's events is gone. `to`: the life it moves the account to. `floor`: the highest
-/// event row the data had when it was written; every row of the account at or below it is of
-/// the earlier life, and every row above it of the new one.
+/// A deletion of an account's listening history under way (S22): written here before anything
+/// of it is done in the data, and gone with the store's write that records it done. There is
+/// one only for the instant of a deletion, or after a cut in the middle of one. `to`: the life
+/// it moves the account to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Erasing {
     pub to: u64,
-    pub floor: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +106,8 @@ pub struct Store {
     pub accounts: BTreeMap<u64, Account>,
     /// Each account's switch for requests, if it was ever set.
     pub requests: BTreeMap<u64, RequestsSwitch>,
-    /// Each account's history deletion under way, if any (S22). Written only while one is:
-    /// a store with none is the same text as before S22.
+    /// Each account's history deletion under way, if any (S22). Written only for the instant
+    /// of one (or after a cut in it): a store with none is the same text as before S22.
     pub erasing: BTreeMap<u64, Erasing>,
     pub lidarr: LidarrKept,
     pub(crate) navidrome: super::navidrome::Settings,
@@ -247,7 +245,7 @@ impl Store {
             line(format!("requests {number} {} {}", u8::from(switch.enabled), switch.revision));
         }
         for (number, erasing) in &self.erasing {
-            line(format!("erasing {number} to {} floor {}", erasing.to, erasing.floor));
+            line(format!("erasing {number} to {}", erasing.to));
         }
         for (number, account) in &self.accounts {
             let a = &account.apart.account;
@@ -346,9 +344,9 @@ impl Store {
             line = lines.next()?;
         }
         while let Some(rest) = line.strip_prefix("erasing ") {
-            let [n, "to", to, "floor", floor] = rest.split(' ').collect::<Vec<_>>()[..] else { return None };
+            let [n, "to", to] = rest.split(' ').collect::<Vec<_>>()[..] else { return None };
             let n = number(n)?;
-            if n == 0 || n >= next_account || store.erasing.insert(n, Erasing { to: number(to)?, floor: number(floor)? }).is_some() {
+            if n == 0 || n >= next_account || store.erasing.insert(n, Erasing { to: number(to)? }).is_some() {
                 return None;
             }
             line = lines.next()?;
@@ -838,7 +836,7 @@ mod tests {
         store.accounts.insert(1, Account { name: name_fingerprint("alice@example.org"), apart: alice });
         store.accounts.insert(2, Account { name: name_fingerprint("bob@example.org"), apart: Apart { account: state(2, Status::Deleted), devices: BTreeMap::new() } });
         store.pending = Some(Pending::Change { accounts: vec![1, 2] });
-        store.erasing.insert(1, Erasing { to: 4, floor: 77 });
+        store.erasing.insert(1, Erasing { to: 4 });
         store
     }
 

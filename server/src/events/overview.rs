@@ -28,8 +28,6 @@ struct Snapshot {
     restore: u64,
     account: u64,
     life: u64,
-    /// S22: the account's deletion under way's floor (0: none).
-    floor: u64,
 }
 
 fn owner(keeper: &mut Keeper, head: &RequestHead, hash: &Fingerprint, now: u64) -> Result<(u64, Account), Refusal> {
@@ -100,7 +98,6 @@ pub(super) async fn overview(State(calls): State<Calls>, headers: HeaderMap, bod
                 restore: keeper.restore(),
                 account: number,
                 life: account.state().life,
-                floor: keeper.erasing_floor(number).unwrap_or(0),
             })
         }).await??;
 
@@ -136,18 +133,16 @@ impl Snapshot {
         if meta.backend != self.backend || meta.restore != self.restore {
             return Err(Refusal::NotSignedIn(account::NotSignedIn::DataPutBack));
         }
-        read(&snapshot, self.account, self.floor, span, deadline)
+        read(&snapshot, self.account, span, deadline)
     }
 }
 
-/// S22: `floor` hides a deletion's earlier life while its purge is under way (0: nothing).
-fn read(db: &Connection, account: u64, floor: u64, span: stats::Span, deadline: Instant) -> Result<stats::Overview, Refusal> {
+fn read(db: &Connection, account: u64, span: stats::Span, deadline: Instant) -> Result<stats::Overview, Refusal> {
     let account = super::sql(account).map_err(unavailable)?;
-    let floor = super::sql(floor).map_err(unavailable)?;
     let first = db.query_row(
-        "SELECT at_ms FROM listening_events WHERE account = ?1 AND is_start = 1 AND row_id > ?2
+        "SELECT at_ms FROM listening_events WHERE account = ?1 AND is_start = 1
          ORDER BY at_ms ASC, row_id ASC LIMIT 1",
-        params![account, floor], |row| row.get::<_, i64>(0),
+        [account], |row| row.get::<_, i64>(0),
     ).optional().map_err(unavailable)?.map(|first| first as u64);
 
     // Select the period by the start time. Stops can arrive later or outside
@@ -156,12 +151,12 @@ fn read(db: &Connection, account: u64, floor: u64, span: stats::Span, deadline: 
     let mut statement = db.prepare(
         "WITH starts AS MATERIALIZED (
             SELECT event_id, device, at_ms, row_id, line FROM listening_events
-            WHERE account = ?1 AND is_start = 1 AND at_ms >= ?2 AND at_ms < ?3 AND row_id > ?6
+            WHERE account = ?1 AND is_start = 1 AND at_ms >= ?2 AND at_ms < ?3
             ORDER BY at_ms DESC, row_id DESC LIMIT ?4
          ), heard AS MATERIALIZED (
             SELECT starts.event_id, starts.device, MIN(?5, SUM(json_extract(stop.line, '$.event.heard_ms'))) AS ms
             FROM listening_events AS stop CROSS JOIN starts
-            WHERE stop.account = ?1 AND stop.is_start = 0 AND stop.row_id > ?6
+            WHERE stop.account = ?1 AND stop.is_start = 0
               AND json_extract(stop.line, '$.event.kind') = 'stop'
               AND starts.event_id = json_extract(stop.line, '$.event.start')
               AND starts.device = stop.device
@@ -172,7 +167,7 @@ fn read(db: &Connection, account: u64, floor: u64, span: stats::Span, deadline: 
     ).map_err(unavailable)?;
     let from = super::sql(span.from_ms).map_err(unavailable)?;
     let before = super::sql(span.before_ms).map_err(unavailable)?;
-    let mut rows = statement.query(params![account, from, before, stats::START_LIMIT as i64 + 1, events::PLAY_MAX_MS, floor]).map_err(unavailable)?;
+    let mut rows = statement.query(params![account, from, before, stats::START_LIMIT as i64 + 1, events::PLAY_MAX_MS]).map_err(unavailable)?;
     let mut tally = stats::Tally::default();
     loop {
         let Some(row) = rows.next().map_err(|error| {
