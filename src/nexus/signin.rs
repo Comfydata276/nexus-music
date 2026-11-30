@@ -917,6 +917,7 @@ fn perform_line(epoch: u64, effect: LineEffect) {
                 crate::controller::with(|ctl| {
                     ctl.ui.global::<ui::Settings>().set_nexus_live(notice.into());
                     ctl.link_account();
+                    ctl.link_host_line_status(status);
                 });
             });
         }

@@ -989,6 +989,12 @@ fn host_lines(view: &HostView, may_take: bool, taking: bool) -> HostLines {
     }
 }
 
+/// The line client's status (`LineEffect::Show`) as core's one-host device hears it: Settings'
+/// muted line says when the server has linking switched off (C25; X6 fault 6).
+fn host_status(device: &mut LiveDevice, status: nexus_core::nexus::client::LineStatus) {
+    device.host_line_status(status);
+}
+
 /// Connect's rows changed in place when there are as many as before, so the row holding the
 /// keyboard stays (W21); a new model only when the count changes. `Some`: set this model.
 fn rows_in_place(current: &ModelRc<ui::HostDevice>, rows: Vec<ui::HostDevice>) -> Option<ModelRc<ui::HostDevice>> {
@@ -1372,6 +1378,15 @@ mod tests {
 
     fn row(name: &str, moving: bool) -> ui::HostDevice {
         ui::HostDevice { name: name.into(), moving, tappable: true, ..Default::default() }
+    }
+
+    #[test]
+    fn settings_say_when_the_server_has_linking_switched_off() {
+        let mut device = LiveDevice::one_host(Here::Pc, 7);
+        host_status(&mut device, nexus_core::nexus::client::LineStatus::Unsupported);
+        let view = device.host_view(0, &|_, _| false).expect("a one-host view");
+        let lines = host_lines(&view, false, false);
+        assert_eq!(lines.settings, words::SERVER_LINKING_OFF);
     }
 
     #[test]
@@ -1909,6 +1924,19 @@ impl Controller {
         });
         // Kept (stopped once done); replaced, outside its own call, by the next leave.
         *self.link.host.leave.borrow_mut() = Some(timer);
+    }
+
+    /// The line client's status, for Settings' line in one-host mode (`HostView.settings`).
+    pub(crate) fn link_host_line_status(self: &Rc<Self>, status: nexus_core::nexus::client::LineStatus) {
+        if !one_host() {
+            return;
+        }
+        if let Some(device) = &self.link.device
+            && let Ok(mut device) = device.try_borrow_mut()
+        {
+            host_status(&mut device, status);
+        }
+        self.show_link();
     }
 
     /// The saved-queue writer may not save or resume: this computer's activation was
