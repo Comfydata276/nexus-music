@@ -57,6 +57,7 @@ pub(crate) struct Link {
     account: Cell<Option<u64>>,
     mark: RefCell<Option<MarkAttempt>>,
     lookup: Cell<bool>,
+    applying_continue: Cell<bool>,
     news: RefCell<News>,
     telling: RefCell<VecDeque<LivePeer>>,
 }
@@ -76,6 +77,7 @@ impl Link {
             account: Cell::new(None),
             mark: RefCell::default(),
             lookup: Cell::new(false),
+            applying_continue: Cell::new(false),
             news: RefCell::default(),
             telling: RefCell::default(),
         }
@@ -227,6 +229,8 @@ impl Controller {
                 LiveEffect::Work { id, command: Command::Adopt(adopt) } => self.link_find(id, adopt.songs, Find::Adopt),
                 LiveEffect::Work { id, .. } => self.link_finish(id, Find::Add, Songs::default()),
                 LiveEffect::LoadPull { id, queue } => self.link_find(id, queue.songs, Find::Pull),
+                LiveEffect::ContinueSaved(id) => self.shared_queue_continued(id.nonce, true),
+                LiveEffect::Continued(id) => self.shared_queue_continued(id.nonce, false),
                 LiveEffect::WriteMark(request) => self.write_link_mark(request),
                 LiveEffect::PauseMarked(key) => self.link_turn(|device, turn| device.pause_marked(key, turn)),
                 LiveEffect::UndoMark(key) => self.undo_link_mark(key),
@@ -237,13 +241,20 @@ impl Controller {
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
             }
         }
+        if let Some(nonce) = self.shared_queue_continuing()
+            && !self.link.device.as_ref().is_some_and(|device| device.borrow().continuing(nonce))
+        {
+            self.shared_queue_continue_ended(nonce);
+        }
     }
 
     fn link_finish(self: &Rc<Self>, id: AskId, purpose: Find, songs: Songs) {
+        self.link.applying_continue.set(matches!(purpose, Find::Pull) && self.shared_queue_continuing() == Some(id.nonce));
         let effects = self.link_with(&songs, |device, turn| match purpose {
             Find::Add | Find::Adopt => device.finish(id, &songs, &[], turn),
             Find::Pull => device.finish_pull(id, &songs, turn),
         });
+        self.link.applying_continue.set(false);
         if let Some(effects) = effects {
             self.link_effects(effects);
         }
@@ -454,13 +465,22 @@ impl Controller {
         });
     }
 
-    pub(crate) fn link_continue_from(self: &Rc<Self>, source: DeviceId) -> bool {
-        let Some(effects) = self.link_with(&Songs::default(), |device, turn| device.continue_from(source, nonce(), turn)).flatten() else {
+    pub(crate) fn link_continue_from(self: &Rc<Self>, source: DeviceId, revision: u64) -> bool {
+        let nonce = nonce();
+        let Some(effects) = self.link_with(&Songs::default(), |device, turn| device.continue_from(source, nonce, turn)).flatten() else {
+            self.show_link();
             return false;
         };
+        if let Some(nonce) = nonce {
+            self.shared_queue_continue_started(nonce, revision);
+        }
         self.link_effects(effects);
         self.show_link();
         true
+    }
+
+    pub(crate) fn link_applying_continue(&self) -> bool {
+        self.link.applying_continue.get()
     }
 
     pub(crate) fn link_let_go(self: &Rc<Self>) {

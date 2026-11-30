@@ -647,21 +647,56 @@ fn continue_here_uses_play_here_for_the_exact_live_queue_source() {
     let absent = DeviceId::new(source.get() + 50).unwrap();
     taker.hear(&mut giver, Want::Brief);
     assert!(taker.turn(NOW, |device, turn| device.continue_from(absent, Some(nonce(9)), turn)).is_none());
-    let effects = taker.turn(NOW + 1, |device, turn| device.continue_from(source, Some(nonce(10)), turn)).unwrap();
-    assert!(effects.is_empty());
-    let peer = peer(taker.line, &giver.own);
-    assert_eq!(taker.device.selected_peer(), Some(peer));
-    assert!(taker.device.play_here_pending());
-    assert_eq!(taker.device.looks_due(NOW + 1), [(peer, Want::Full)]);
-
-    let full = taker.turn(NOW + 1, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(11), turn)).unwrap();
-    let reply = take_send(&mut giver.receive(&taker.own, full, NOW + 2));
-    let ask = take_send(&mut taker.receive(&giver.own, reply, NOW + 3));
+    let ask = take_send(&mut taker.turn(NOW + 1, |device, turn| device.continue_from(source, Some(nonce(10)), turn)).unwrap());
+    assert_eq!(taker.device.selected_peer(), None);
+    assert!(taker.device.continuing(nonce(10)));
     assert!(matches!(&ask, LiveEffect::Send { peer, .. } if peer.nonce == nonce(10)
         && matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(Want::Queue), _)))));
-    let reply = take_send(&mut giver.receive(&taker.own, ask, NOW + 4));
-    let effects = taker.receive(&giver.own, reply, NOW + 5);
-    assert_eq!(effects.iter().filter(|effect| matches!(effect, LiveEffect::LoadPull { .. })).count(), 1);
+    let reply = take_send(&mut giver.receive(&taker.own, ask, NOW + 2));
+    let effects = taker.receive(&giver.own, reply, NOW + 3);
+    let load = effects.iter().find_map(|effect| match effect {
+        LiveEffect::LoadPull { id, .. } => Some(*id),
+        _ => None,
+    }).unwrap();
+    assert!(taker.device.continuing(nonce(10)));
+    taker.turn(NOW + 4, |device, turn| device.finish_pull(load, &LibraryHere, turn));
+    taker.player.sound();
+    let stop = take_send(&mut taker.poll(NOW + 5));
+    assert!(taker.device.continuing(nonce(10)));
+    let stop_work = work(&giver.receive(&taker.own, stop, NOW + 6));
+    let request = mark_request(&mut giver.finish(stop_work, NOW + 7));
+    let key = request.key();
+    giver.turn(NOW + 8, |device, turn| device.mark_finished(request, MarkResult::Written, turn));
+    let stopped = take_send(&mut giver.turn(NOW + 9, |device, turn| device.pause_marked(key, turn)));
+    let reported = taker.receive(&giver.own, stopped, NOW + 10);
+    assert!(reported.iter().any(|effect| matches!(effect, LiveEffect::Continued(id) if *id == load)));
+    assert!(!taker.device.continuing(nonce(10)));
+    assert!(!giver.player.facts.playing && taker.player.facts.playing);
+}
+
+#[test]
+fn continue_here_can_retry_after_a_failed_handover_and_does_not_steer() {
+    let (mut giver, mut taker) = pair();
+    let source = peer(taker.line, &giver.own);
+    taker.turn(NOW, |device, turn| assert!(device.steer(source, turn)));
+    let press = nonce(10);
+    let ask = take_send(&mut taker.turn(NOW, |device, turn| device.continue_from(source.device, Some(press), turn)).unwrap());
+    assert_eq!(taker.device.selected_peer(), None);
+    let expired = taker.poll(NOW + WAIT_MS);
+    assert!(expired.iter().any(|effect| matches!(effect, LiveEffect::Say(_))));
+    assert!(!expired.iter().any(|effect| matches!(effect, LiveEffect::Continued(_) | LiveEffect::ContinueSaved(_))));
+    assert!(!taker.device.continuing(press));
+    let late = take_send(&mut giver.receive(&taker.own, ask, NOW + WAIT_MS + 1));
+    assert!(taker.receive(&giver.own, late, NOW + WAIT_MS + 2).is_empty());
+    assert_eq!(taker.device.selected_peer(), None);
+
+    giver.player.facts.playing = false;
+    let now = NOW + WAIT_MS + 3;
+    let retry = take_send(&mut taker.turn(now, |device, turn| device.continue_from(source.device, Some(nonce(11)), turn)).unwrap());
+    let reply = take_send(&mut giver.receive(&taker.own, retry, now));
+    let effects = taker.receive(&giver.own, reply, now + 1);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::ContinueSaved(id) if id.nonce == nonce(11))));
+    assert_eq!(taker.device.selected_peer(), None);
 }
 
 #[test]

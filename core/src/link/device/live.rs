@@ -98,6 +98,8 @@ pub enum LiveEffect {
     PauseMarked(MarkKey),
     UndoMark(MarkKey),
     LoadPull { id: AskId, queue: Handed },
+    ContinueSaved(AskId),
+    Continued(AskId),
     Answered { id: AskId, answer: Option<LiveAnswer> },
     NotDelivered(AskId),
     Unknown(AskId),
@@ -176,8 +178,8 @@ enum Purpose {
     PlayThere { name: String, sent: usize, left: usize },
     Pause(String),
     Give { giving: Giving, player: PlayerVersion, sent: usize, left: usize, name: String },
-    Pull { player: PlayerVersion, name: String },
-    StopGiver(String),
+    Pull { player: PlayerVersion, name: String, continuing: bool },
+    StopGiver { name: String, continuing: Option<AskId> },
 }
 
 impl Purpose {
@@ -245,6 +247,7 @@ struct Adoption {
 #[derive(Debug)]
 struct Pull {
     id: AskId,
+    continuing: bool,
     name: String,
     source: Against,
     handed: Handed,
@@ -990,18 +993,7 @@ impl LiveDevice {
                     (command, Purpose::Command(name.clone()))
                 }
                 PressAction::PlayHere(player) => {
-                    peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
-                    let pull = Purpose::Pull { player, name: name.clone() };
-                    if let Some((_, send)) = self.stage(target, LiveAsk::Look(Want::Queue), press.nonce, pull, turn) {
-                        out.push(send);
-                        out.push(LiveEffect::Say(words::moving(self.here.this_lower())));
-                        if let Some(peer) = self.peer_mut(target) {
-                            Self::drop_waiting(peer, out);
-                        }
-                        self.let_go();
-                    } else {
-                        out.push(LiveEffect::Say(words::steering_presses_dropped(&name, 1)));
-                    }
+                    self.ask_pull(target, player, press.nonce, false, turn, out);
                     return;
                 }
             };
@@ -1210,10 +1202,30 @@ impl LiveDevice {
             .map(|(_, effect)| effect)
     }
 
+    fn ask_pull(&mut self, target: LivePeer, player: PlayerVersion, nonce: Nonce, continuing: bool,
+        turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+        let Some(peer) = self.peer_mut(target) else { return };
+        peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
+        let name = peer.name.clone();
+        let pull = Purpose::Pull { player, name: name.clone(), continuing };
+        if let Some((_, send)) = self.stage(target, LiveAsk::Look(Want::Queue), nonce, pull, turn) {
+            out.push(send);
+            out.push(LiveEffect::Say(words::moving(self.here.this_lower())));
+            if let Some(peer) = self.peer_mut(target) {
+                Self::drop_waiting(peer, out);
+            }
+            self.let_go();
+        } else {
+            let note = if continuing { words::queue_never_came(&name) } else { words::steering_presses_dropped(&name, 1) };
+            out.push(LiveEffect::Say(note));
+        }
+    }
+
     /// A saved queue can identify its source by account device number. While
     /// that exact device is live, request its current queue through Play here.
     /// An unanswered or refused handover must never start the saved copy.
     pub fn continue_from(&mut self, source: DeviceId, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Option<Vec<LiveEffect>> {
+        self.let_go();
         let session = self.session.as_ref()?;
         let (&place, peer) = session.peers.iter().find(|(_, peer)| peer.device == source)?;
         let target = LivePeer { line: session.line, place, device: source };
@@ -1229,10 +1241,23 @@ impl LiveDevice {
             }
         }
         let Some(nonce) = nonce else { return Some(vec![LiveEffect::Say(words::no_random(self.here))]) };
-        if !self.steer(target, turn) {
-            return Some(vec![LiveEffect::Say(words::NOT_HERE.into())]);
-        }
-        Some(self.play_here(nonce, turn))
+        self.catch_up(turn);
+        let player = self.player_version(turn.player.facts().queue_number);
+        let mut out = Vec::new();
+        self.ask_pull(target, player, nonce, true, turn, &mut out);
+        Some(out)
+    }
+
+    pub fn continuing(&self, nonce: Nonce) -> bool {
+        let pending = |pull: &Pull| pull.continuing && pull.id.nonce == nonce;
+        self.pull.as_ref().is_some_and(pending)
+            || self.loaded_pull.as_ref().is_some_and(|loaded| pending(&loaded.pull))
+            || self.session.as_ref().is_some_and(|session| session.peers.values().any(|peer| {
+                peer.look.as_ref().is_some_and(|sent| sent.id.nonce == nonce && matches!(sent.purpose, Purpose::Pull { continuing: true, .. }))
+                    || peer.outgoing.as_ref().is_some_and(|sent| matches!(sent.purpose, Purpose::StopGiver {
+                        continuing: Some(id), ..
+                    } if id.nonce == nonce))
+            }))
     }
 
     pub fn play_here(&mut self, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -1278,7 +1303,7 @@ impl LiveDevice {
                 if not_delivered { Gave::NotReached } else { Gave::Unknown }, &name, left, sent, self.here,
             )),
             Purpose::Pull { name, .. } => Some(words::queue_never_came(&name)),
-            Purpose::StopGiver(name) => Some(words::took(outcome, &name)),
+            Purpose::StopGiver { name, .. } => Some(words::took(outcome, &name)),
             Purpose::Pause(name) | Purpose::Command(name) | Purpose::Add { name, .. }
             | Purpose::PlayThere { name, .. } => Some(words::outcome(outcome, &name)),
             _ => None,
@@ -1339,8 +1364,8 @@ impl LiveDevice {
             }
             return out;
         }
-        if let Purpose::Pull { player, name } = sent.purpose {
-            self.pull_reply(sent.id, sent.sent_ms, player, name, state, turn, &mut out);
+        if let Purpose::Pull { player, name, continuing } = sent.purpose {
+            self.pull_reply(sent.id, sent.sent_ms, player, name, continuing, state, turn, &mut out);
             return out;
         }
         let outcome = match answer {
@@ -1401,7 +1426,12 @@ impl LiveDevice {
             } else {
                 words::outcome(outcome, &name)
             })),
-            Purpose::StopGiver(name) => out.push(LiveEffect::Say(words::took(outcome, &name))),
+            Purpose::StopGiver { name, continuing } => {
+                if outcome == Outcome::Done && let Some(id) = continuing {
+                    out.push(LiveEffect::Continued(id));
+                }
+                out.push(LiveEffect::Say(words::took(outcome, &name)));
+            }
             Purpose::Add { name, requested, sent } if matches!(answer, Some(LiveAnswer::Added(_))) => {
                 if let Some(LiveAnswer::Added(count)) = answer {
                     out.push(LiveEffect::Say(words::added_from_list(count, sent, requested, &name)));
@@ -1499,7 +1529,7 @@ impl LiveDevice {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn pull_reply(&mut self, id: AskId, pressed_ms: u64, player: PlayerVersion, name: String,
+    fn pull_reply(&mut self, id: AskId, pressed_ms: u64, player: PlayerVersion, name: String, continuing: bool,
         state: Option<LiveState>, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         self.catch_up(turn);
         if player != self.player_version(turn.player.facts().queue_number) || self.selection.is_some() {
@@ -1514,6 +1544,10 @@ impl LiveDevice {
             out.push(LiveEffect::Say(words::update_to_move(&name, state.speaks, self.here)));
             return;
         }
+        if continuing && !state.playing {
+            out.push(LiveEffect::ContinueSaved(id));
+            return;
+        }
         if state.busy || !state.playing {
             out.push(LiveEffect::Say(words::cannot_get_playing_queue(&name)));
             return;
@@ -1525,7 +1559,7 @@ impl LiveDevice {
         let source = state.against;
         self.hear_state(id.peer, state, pressed_ms, turn.now_ms, None);
         out.push(LiveEffect::LoadPull { id, queue: handed.clone() });
-        self.pull = Some(Pull { id, name, source, handed, player, pressed_ms });
+        self.pull = Some(Pull { id, name, source, handed, player, pressed_ms, continuing });
     }
 
     pub fn finish_pull(&mut self, id: AskId, library: &dyn Library, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -1811,8 +1845,9 @@ impl LiveDevice {
         match result {
             Took::Pause(_) => {
                 let name = loaded.pull.name;
+                let continuing = loaded.pull.continuing.then_some(id);
                 let ask = LiveAsk::Do { command: Command::Moved, against: loaded.pull.source };
-                if let Some((_, effect)) = nonce.and_then(|nonce| self.stage(id.peer, ask, nonce, Purpose::StopGiver(name.clone()), turn)) {
+                if let Some((_, effect)) = nonce.and_then(|nonce| self.stage(id.peer, ask, nonce, Purpose::StopGiver { name: name.clone(), continuing }, turn)) {
                     out.push(effect);
                 } else {
                     out.push(LiveEffect::Say(words::took(Outcome::Unknown, &name)));
