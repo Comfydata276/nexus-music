@@ -1767,8 +1767,10 @@ dialog .choice { border-color: #ffffff24; }
               errorBoxes.delete(key);
               if (listeningPerson.value === optionKey) listeningPerson.value = "";
               byId("listening-removed-summary").focus();
-              void loadRemoved();
-              void loadListening();
+              clearTimeout(listeningTimer);
+              void loadRemoved().then(() => {
+                if (session === current && area === "listening") return loadListening();
+              });
             } }), "danger");
         remove.ariaLabel = "Delete history for " + label;
         item.append(element("div", "actions", remove), errorBox(key));
@@ -1979,7 +1981,8 @@ dialog .choice { border-color: #ffffff24; }
     if (!session || area !== "listening") return;
     listeningTimer = setTimeout(() => {
       const view = listening;
-      if (session && area === "listening" && !document.hidden && view?.top && !view.paged) void loadListening(true);
+      if (session && area === "listening" && !document.hidden && view?.top && !view.paged &&
+          removedMore.ariaDisabled !== "true") void loadListening(true);
       else armListening();
     }, 20_000);
   }

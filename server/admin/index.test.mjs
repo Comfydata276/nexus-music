@@ -1071,15 +1071,22 @@ test("recent plays isolate direction in the title, album, listener and time", as
 test("removed accounts have distinct labels and a password-bound delete outside the period filter", async () => {
   const standIn = adminStandIn();
   let removed = [1, 2];
+  let reading = false;
   const page = loadPage(async (path, options) => {
     if (path === "/nexus/api/admin/listening") {
-      const request = JSON.parse(options.body);
-      if (request.page && Object.hasOwn(request.page, "removed")) {
-        assert.equal(request.account, null);
-        return doneListening({ rows: removed, next: null });
+      assert.equal(reading, false, "the server gives Listening one reader at a time");
+      reading = true;
+      try {
+        await new Promise(resolve => setImmediate(resolve));
+        const request = JSON.parse(options.body);
+        if (request.page && Object.hasOwn(request.page, "removed")) {
+          assert.equal(request.account, null);
+          return doneListening({ rows: removed, next: null });
+        }
+        return doneListening(listeningOverview(0, request.days));
+      } finally {
+        reading = false;
       }
-      const result = listeningOverview(0, request.days);
-      return doneListening(result);
     }
     const result = await standIn.fetch(path, options);
     if (path === "/nexus/api/admin/delete-removed-history" && result.ok) {
