@@ -467,6 +467,12 @@ async fn recent_is_current_life_only_and_projects_committed_starts_across_device
     let (_, deleted): (SignedOut, _) = done(account::read_reply(status, &bytes).unwrap());
     assert_eq!(deleted.stamp.life, 1);
     recent_notice(&mut observer, deleted.stamp.change).await;
+    // S22: the earlier life's rows go in bounded turns after the answer (reads already show
+    // none of them, below); within moments they are gone.
+    let gone = std::time::Instant::now();
+    while starts() != 0 && gone.elapsed() < std::time::Duration::from_secs(5) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert_eq!(starts(), 0);
     let (empty, stamp) = recent(&rig, 1, Some(view.revision)).await;
     assert!(empty.starts.is_empty());
