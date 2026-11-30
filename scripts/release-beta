@@ -123,7 +123,9 @@ for file in "${files[@]}"; do [ -s "$file" ] || fail "The build left no $file. N
 
 # The tag is made on GitHub only if there is none, at this commit; if one appeared during
 # the build, nothing is published.
-"${claim[@]}" >/dev/null 2>&1 \
+# Only a tag this push created counts ("*" in git's report); an identical tag already there
+# is reported as up to date ("="), and that is someone else's too.
+claimed="$("${claim[@]}" 2>/dev/null)" && grep -q "^\*	$commit:refs/tags/$tag	" <<<"$claimed" \
   || fail "Version $version's tag appeared on GitHub during the build, or couldn't be made. Nothing was published."
 [ "$(remote_tag)" = "$commit" ] || fail "GitHub's tag $tag isn't at $commit. Nothing was published."
 "${publish[@]}" || fail "The tag $tag is on GitHub at $commit, but the release wasn't made. Run gh release create for that tag by hand, or bump the version."
