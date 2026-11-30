@@ -1839,6 +1839,7 @@ impl Controller {
     /// Quit or sign-out (MUST 6): core's `leaving` state goes to the line, which writes it,
     /// bounded, and closes; this waits for that close at most [`LEAVE_MS`]. Nothing to wait for
     /// with no line (Offline, signed out, switch off). Safe twice.
+    #[cfg_attr(not(windows), allow(dead_code))] // Windows session end only.
     pub(crate) fn link_host_leave(&self) {
         if !self.link_host_leave_start() {
             return;
