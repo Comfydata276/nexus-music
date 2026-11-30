@@ -45,6 +45,8 @@ pub(super) struct HostSide {
     pub(super) stop_sent: std::cell::Cell<Option<Act>>,
     /// A declined stop is tried again from this time.
     pub(super) stop_retry_at: std::cell::Cell<Option<u64>>,
+    /// The line client's status, as the app last handed it (C25: "linking switched off").
+    pub(super) line_status: Option<crate::nexus::client::LineStatus>,
 }
 
 /// A stop the player declined is tried again this long after.
@@ -155,7 +157,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default() });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default(), line_status: None });
         device
     }
 
@@ -264,6 +266,15 @@ impl LiveDevice {
         // A move that reached sound has arrived.
         if sounding && let Some(side) = self.host.as_mut() && side.arriving.is_some_and(|(arriving, ..)| Some(arriving) == act) {
             side.arriving = None;
+        }
+    }
+
+    /// The line client's status (`LineEffect::Show`), handed on by the app: a server with
+    /// device linking switched off (`LineStatus::Unsupported`) is said in Settings (C25, X6
+    /// fault 6).
+    pub fn host_line_status(&mut self, status: crate::nexus::client::LineStatus) {
+        if let Some(side) = self.host.as_mut() {
+            side.line_status = Some(status);
         }
     }
 
@@ -918,7 +929,15 @@ impl LiveDevice {
             trouble: trouble_words,
             offer,
             offer_play,
-            settings: if rule.judging() == Judging::No { words::SERVER_DOES_NOT_JUDGE.into() } else { String::new() },
+            // Settings' muted line (3.1): linking switched off at the server, or a server that
+            // does not judge.
+            settings: if self.host.as_ref().is_some_and(|side| side.line_status == Some(crate::nexus::client::LineStatus::Unsupported)) {
+                words::SERVER_LINKING_OFF.into()
+            } else if rule.judging() == Judging::No {
+                words::SERVER_DOES_NOT_JUDGE.into()
+            } else {
+                String::new()
+            },
             host_player: shown_host.and_then(|_| self.view(now_ms, authorized)),
         })
     }

@@ -1488,3 +1488,19 @@ fn a_play_to_a_host_that_never_answered_its_look_gets_words_and_the_offer() {
     let view = b.device.host_view(NOW, &|_, _| true).unwrap();
     assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Den isn't answering.", "Play on this phone"));
 }
+
+/// C25 (X6 fault 6): Settings' line for a server with linking switched off, and for one that
+/// cannot judge, both carried by the view the apps read.
+#[test]
+fn settings_say_when_the_server_has_linking_off_or_cannot_judge() {
+    use crate::nexus::client::LineStatus;
+    let mut node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    assert_eq!(node.device.host_view(NOW, &|_, _| true).unwrap().settings, "");
+    node.device.host_line_status(LineStatus::Unsupported);
+    assert_eq!(node.device.host_view(NOW, &|_, _| true).unwrap().settings,
+        "Your Nexus server has device linking switched off. Each device plays by itself.");
+    node.device.host_line_status(LineStatus::Ready);
+    node.device.host_heard(Heard::NotJudging(LINE), NOW + 5_000);
+    assert_eq!(node.device.host_view(NOW, &|_, _| true).unwrap().settings,
+        "Your Nexus server needs an update before your devices can be linked. Each device plays by itself.");
+}
