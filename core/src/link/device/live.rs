@@ -1814,6 +1814,7 @@ impl LiveDevice {
             // stops by the word, and nothing is sent to stop it (4.7).
             self.rule.moved();
             self.took(pull.paused, pull.pressed_ms, pull.id.peer.device);
+            self.sounding_if_player_is(turn.player.facts());
             return out;
         }
         self.rule.moved();

@@ -218,11 +218,30 @@ impl LiveDevice {
     /// A person's act here that starts sound or different music (4.1): a press, a tapped song,
     /// the offer taken (`deliberate`), Play in the car. `started_ms` is the press, on the clock
     /// that counts through sleep. The activation is for the writer's fence.
+    ///
+    /// Made while the player is sounding (as core last heard), the new activation is sounding
+    /// from the start, and is reported so (round 3, MUST 2): the app tells core
+    /// `host_sounding(false)` if the player stopped sounding for it.
     pub fn activated(&mut self, deliberate: bool, paused: bool, started_ms: u64) -> Option<Act> {
         let act = self.mint()?;
-        self.host_rule_mut()?.activate(act, started_ms, deliberate, paused);
+        let sounding = self.host_rule()?.state().sounding;
+        let rule = self.host_rule_mut()?;
+        rule.activate(act, started_ms, deliberate, paused);
+        if sounding && !paused {
+            rule.sounding(true);
+        }
         self.host_clear_trouble();
         Some(act)
+    }
+
+    /// An activation core made while the player's facts say it is sounding its queue is
+    /// sounding from the start (round 3, MUST 2: a Jump with no gap in sound).
+    pub(super) fn sounding_if_player_is(&mut self, facts: LiveFacts) {
+        if facts.playing && facts.sounding_queue == Some(facts.queue_number)
+            && let Some(rule) = self.host_rule_mut()
+        {
+            rule.sounding(true);
+        }
     }
 
     /// The player confirms sound, or has lost it.
@@ -670,6 +689,7 @@ impl LiveDevice {
         if changed {
             let now_playing = turn.player.facts().playing;
             self.carried_activation(&work.command, facts.playing, now_playing, work.admitted_ms, id.peer.device, turn.now_ms);
+            self.sounding_if_player_is(turn.player.facts());
         }
         let answer = match (carried, ready) {
             _ if loads && !changed => LiveAnswer::Refused(Why::Cannot),

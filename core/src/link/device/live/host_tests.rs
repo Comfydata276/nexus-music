@@ -116,6 +116,8 @@ impl LivePlayer for Player {
                 self.facts.sounding_queue = None;
                 Carried::Changed
             }
+            // A Jump on a sounding player goes on sounding, with no gap.
+            Command::Jump { .. } if self.facts.playing && self.facts.sounding_queue == Some(self.facts.queue_number) => Carried::Changed,
             Command::Jump { .. } | Command::Next if !self.facts.playing && (self.next_starts || matches!(command, Command::Jump { .. })) => {
                 self.facts.playing = true;
                 self.facts.sounding_queue = None;
@@ -1237,4 +1239,34 @@ fn a_declined_stop_is_tried_again_after_a_wait() {
     let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     let stopped = node.turn(NOW + super::one_host::STOP_RETRY_MS, |device, turn| device.host_turn(turn, &latest)).map(|(stop, _)| stop.act);
     assert_eq!(stopped, Some(z1));
+}
+
+/// Round 3, MUST 2, the reviewer's trace: A is the sounding, named host under Z1; a follower's
+/// Jump is carried out at A with no gap in sound. The new activation is sounding from the
+/// start and claimed, so when the tablet is seated A is stopped by the word.
+#[test]
+fn a_jump_at_a_host_that_keeps_sounding_is_claimed_and_can_be_stopped() {
+    let mut a = host_node();
+    let z1 = a.host_here();
+    let (id, _) = work(&a.ask(&phone(), 1, Command::Jump { at: 0, id: "bay".into() }, 3));
+    assert_eq!(answer(&a.finish(id)), Some(LiveAnswer::Done));
+    assert!(a.player.facts.playing, "no gap");
+    let z2 = a.act().unwrap();
+    assert_ne!(z2, z1);
+    let seq = a.report().expect("reported at once");
+    assert!(a.claims.iter().any(|(act, at)| *act == z2 && *at == seq), "Z2 is claimed: {:?}", a.claims);
+    a.word(Some((tablet().device, Act::new(99).unwrap())), seq);
+    assert_eq!(a.host_turn().map(|stop| stop.act), Some(z2), "stopped by the word");
+    assert!(!a.player.facts.playing);
+}
+
+/// The same for taking the offer on a device that is already sounding: the deliberate start is
+/// sounding from the start.
+#[test]
+fn taking_the_offer_on_a_sounding_device_is_sounding_from_the_start() {
+    let mut node = host_node();
+    node.host_here();
+    let act = node.device.activated(true, false, NOW + 5).unwrap();
+    let state = node.device.host_report(NOW + 5).unwrap();
+    assert_eq!((state.act, state.sounding), (Some(act), true));
 }
