@@ -73,6 +73,8 @@ struct State {
     parked: HashMap<AccountId, Kept>,
     /// The number the judge gives the next line that asks for words.
     next_line: u64,
+    /// A test fixture: devices whose next judged line holds its host words back.
+    hold: Vec<(AccountId, DeviceId)>,
     // Keep a device's last second through replacement or reconnect, even if
     // it was closed for going over the limit.
     rates: HashMap<(AccountId, DeviceId), VecDeque<Instant>>,
@@ -171,6 +173,24 @@ impl Registry {
         let registry = Arc::downgrade(self);
         let wake = self.wake.clone();
         tokio::spawn(run_timer(registry, wake));
+    }
+
+    /// A test fixture, inert unless a test calls it: the next judged line this device opens
+    /// keeps its host words in the slot, unwritten, until [`Self::release_words`]. Nothing in
+    /// the socket loop knows of it.
+    #[doc(hidden)]
+    pub fn hold_words(&self, account: AccountId, device: DeviceId) {
+        self.state().hold.push((account, device));
+    }
+
+    /// A test fixture: let the device's held host words go.
+    #[doc(hidden)]
+    pub fn release_words(&self, account: AccountId, device: DeviceId) {
+        let mut state = self.state();
+        state.hold.retain(|held| *held != (account, device));
+        if let Some(entry) = state.accounts.get(&account).and_then(|lines| lines.places.get(&device)) {
+            entry.output.hold_words(false);
+        }
     }
 
     /// The earliest deadline of any account with lines.
@@ -277,6 +297,9 @@ impl Registry {
         let key = LineKey { account, device, session, restore, place: place.place };
         let output = Arc::new(Mailbox::default());
         output.heard(Instant::now());
+        if host && state.hold.contains(&(account, device)) {
+            output.hold_words(true);
+        }
         let line = match host {
             false => None,
             // The judge's line numbers have an end: past it, no new judged line opens.

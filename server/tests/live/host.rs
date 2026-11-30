@@ -57,6 +57,28 @@ async fn nothing_yet(wire: &mut Wire) -> bool {
     }
 }
 
+/// With the clock paused and held: let every task run, then take the word that must already
+/// be on the line, without letting time move. A wake one millisecond late finds nothing.
+async fn word_now(line: &mut HostLine) -> Word {
+    loop {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            tokio::time::timeout(Duration::ZERO, line.wire.0.fill_buf()).await.is_ok(),
+            "the word was not there at the instant",
+        );
+        match line.wire.frame().await {
+            Some(ServerFrame::Host(word)) => {
+                line.last = Some(word.clone());
+                return word;
+            }
+            Some(ServerFrame::Places(_) | ServerFrame::Heartbeat {}) => {}
+            other => panic!("a word, not {other:?}"),
+        }
+    }
+}
+
 fn act_of(index: usize, n: u64) -> Option<Act> {
     Act::new(1_000 * (index as u64 + 1) + n)
 }
@@ -195,31 +217,37 @@ async fn report_numbers_must_rise() {
 #[tokio::test]
 async fn no_report_is_read_before_the_first_word_is_written() {
     let rig = Rig::new("host-first-word-gate", 2, &[2], false).await;
-    // Without the gate the socket would choose at random between writing the first word and
-    // reading the report already waiting; sixteen openings, eight on each of two devices (the
-    // server limits how often one device reopens), make a lucky pass about one in 65,000.
-    for round in 0..16 {
-        let index = round % 2;
-        let mut wire = Wire::connect(rig.at, None).await;
-        let head = wire.request(&host_opening(&rig.devices[index].bearer)).await;
-        assert_eq!(head.status, 101);
-        // The report goes out at once, before the client has read anything at all.
-        let sound = Sound { seq: 1, act: act_of(index, round as u64 + 1), sounding: true, age_ms: Some(0), car: false, deliberate: false, holding: false, leaving: false };
-        wire.client(ClientFrame::Sound(sound)).await.unwrap();
-        let Some(ServerFrame::Ready(_)) = wire.frame().await else { panic!("ready is first") };
-        // Had the server read the report first, its answer would have taken the first word's
-        // place in the slot. The first word was written, and only then the report was read.
-        let Some(ServerFrame::Host(first)) = wire.frame().await else { panic!("the first word") };
-        assert_eq!(first.seen, 0, "the first word was written before the report was read");
-        let answer = loop {
-            match wire.frame().await {
-                Some(ServerFrame::Places(_)) => {}
-                other => break other,
-            }
-        };
-        let Some(ServerFrame::Host(answer)) = answer else { panic!("round {round}: the answer, not {answer:?}") };
-        assert_eq!(answer.seen, 1);
+    let mut b = rig.open_host(1).await;
+    // A's first word is held in its slot, unwritten (a fixture of the registry; the socket
+    // loop knows nothing of it).
+    let a = &rig.devices[0];
+    rig.registry().hold_words(a.account, a.device);
+    let mut wire = Wire::connect(rig.at, None).await;
+    let head = wire.request(&host_opening(&a.bearer)).await;
+    assert_eq!(head.status, 101);
+    let Some(ServerFrame::Ready(_)) = wire.frame().await else { panic!("ready is first") };
+    let sound = Sound { seq: 1, act: act_of(0, 1), sounding: true, age_ms: Some(0), car: false, deliberate: false, holding: false, leaving: false };
+    wire.client(ClientFrame::Sound(sound)).await.unwrap();
+    // The report waits unread: B hears of no host.
+    loop {
+        match b.wire.frame_within(Duration::from_millis(300)).await {
+            Err(_) => break,
+            Ok(Some(ServerFrame::Places(_))) => {}
+            other => panic!("the report was read before A's first word was written: {other:?}"),
+        }
     }
+    rig.registry().release_words(a.account, a.device);
+    let Some(ServerFrame::Host(first)) = wire.frame().await else { panic!("the first word") };
+    assert_eq!((first.seen, first.device), (0, None), "the first word, then the report");
+    let answer = loop {
+        match wire.frame().await {
+            Some(ServerFrame::Places(_)) => {}
+            other => break other,
+        }
+    };
+    let Some(ServerFrame::Host(answer)) = answer else { panic!("the answer, not {answer:?}") };
+    assert_eq!((answer.seen, answer.device), (1, rig.device(0)));
+    assert_eq!(b.word().await.device, rig.device(0));
 }
 
 #[tokio::test]
@@ -244,7 +272,7 @@ async fn the_host_s_line_closed_comes_back_inside_ten_seconds() {
     tokio::time::advance(Duration::from_millis(AWAY_MS as u64 - 1)).await;
     assert!(nothing_yet(&mut b.wire).await, "not before ten seconds");
     tokio::time::advance(Duration::from_millis(1)).await;
-    let gone = b.word().await;
+    let gone = word_now(&mut b).await;
     tokio::time::resume();
     assert_eq!((gone.device, gone.away), (None, false));
 }
@@ -263,7 +291,7 @@ async fn the_lease_lapses_at_its_instant() {
     tokio::time::advance(Duration::from_millis(LEASE_MS as u64 - 1)).await;
     assert!(nothing_yet(&mut b.wire).await, "fresh until 12 seconds");
     tokio::time::advance(Duration::from_millis(1)).await;
-    let lapsed = b.word().await;
+    let lapsed = word_now(&mut b).await;
     tokio::time::resume();
     assert_eq!((lapsed.car, lapsed.device), (false, rig.device(0)), "the host stays, without the lease");
 }
@@ -277,25 +305,20 @@ async fn fifteen_minutes_quiet_make_nobody_at_that_instant() {
     assert_eq!(b.word().await.device, rig.device(0));
     tokio::time::pause();
     a.report(Some(1), false).await;
-    // Both lines keep talking; the host's later quiet reports do not move its first quiet.
-    for step in 0..44 {
+    // The server judged the quiet report at this instant: the clock is held.
+    let quiet_at = Instant::now();
+    let deadline = quiet_at + Duration::from_millis(QUIET_MS as u64);
+    // Both lines keep talking (heartbeats only, so nothing waits on the clock).
+    while Instant::now() + Duration::from_secs(20) < deadline {
         tokio::time::advance(Duration::from_secs(20)).await;
         a.wire.client(ClientFrame::Heartbeat {}).await.unwrap();
         b.wire.client(ClientFrame::Heartbeat {}).await.unwrap();
-        if step % 10 == 0 {
-            a.report(Some(1), false).await;
-        }
     }
-    let left = Duration::from_millis(QUIET_MS as u64) - Duration::from_secs(44 * 20);
-    tokio::time::advance(left - Duration::from_millis(1)).await;
-    assert_eq!(a.report(Some(1), false).await.device, rig.device(0), "not before fifteen minutes");
+    tokio::time::advance(deadline - Instant::now() - Duration::from_millis(1)).await;
+    assert!(nothing_yet(&mut b.wire).await, "not before fifteen minutes");
     tokio::time::advance(Duration::from_millis(1)).await;
-    loop {
-        let word = b.word().await;
-        if word.device.is_none() {
-            break;
-        }
-    }
+    let gone = word_now(&mut b).await;
+    assert_eq!(gone.device, None, "nobody, at the instant");
     tokio::time::resume();
 }
 

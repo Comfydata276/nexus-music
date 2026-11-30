@@ -77,6 +77,8 @@ struct Queue {
     said_first: bool,
     /// A word has been written to the line: until then no report is read from it (4.2).
     word_written: bool,
+    /// A test fixture: host words wait in the slot and are not written while this is set.
+    held: bool,
     /// When a frame was last read on the line.
     heard: Option<Instant>,
 }
@@ -160,6 +162,7 @@ impl Mailbox {
                 let mut queue = self.queue();
                 if queue.writing.is_none() && !queue.writing_word {
                     if queue.said_first
+                        && !queue.held
                         && let Some(text) = queue.word.take()
                     {
                         queue.writing_word = true;
@@ -199,6 +202,12 @@ impl Mailbox {
             return;
         }
         queue.word = Some(text);
+        self.ready.notify_one();
+    }
+
+    /// Test fixture: hold the line's host words in the slot, or let them go.
+    pub(super) fn hold_words(&self, held: bool) {
+        self.queue().held = held;
         self.ready.notify_one();
     }
 
@@ -390,6 +399,56 @@ mod tests {
         assert!(!registry.is_current(account, judged.key.device, judged.key.place));
         assert!(registry.is_current(account, old_style.key.device, old_style.key.place), "a line that did not ask is untouched");
         assert_eq!(registry.state().accounts[&account].judge.as_ref().and_then(Kept::seat), None);
+    }
+
+    /// The re-check's finding 6: the account's timer makes the lease's word at its instant.
+    /// The clock is held; the queued word is read from the line's slot, so a wake one
+    /// millisecond late fails.
+    #[tokio::test(start_paused = true)]
+    async fn the_lease_word_is_queued_at_its_instant() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use nexus_core::nexus::account::{AccountId, DeviceId, DeviceKind, Name, SessionId};
+        use nexus_core::nexus::host::LEASE_MS;
+        use nexus_core::nexus::line::{Act, Place, PlaceId, Revisions, Sound, Word};
+        use nexus_core::nexus::proto::SPEAKS;
+        use super::super::Registry;
+
+        let registry = Arc::new(Registry::new(2));
+        registry.keep_time();
+        let account = AccountId::new(1).unwrap();
+        let line = registry.register_line(
+            account, SessionId::new(1).unwrap(), 0,
+            Place {
+                place: PlaceId::from_bytes([1; 16]),
+                device: DeviceId::new(1).unwrap(),
+                name: Name::new("Fixture phone").unwrap(),
+                kind: DeviceKind::Phone,
+                speaks: SPEAKS,
+            },
+            Revisions { record: 0, queue: 0, recent: 0 },
+            true,
+        ).unwrap();
+        let slot = |output: &Mailbox| -> Word {
+            let text = output.queue().word.clone().expect("a word in the slot");
+            let ServerFrame::Host(word) = ServerFrame::read(&text).unwrap() else { panic!("a host word") };
+            word
+        };
+        let settle = || async {
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+        };
+        settle().await;
+        let sound = Sound { seq: 1, act: Act::new(5), sounding: true, age_ms: Some(0), car: true, deliberate: false, holding: false, leaving: false };
+        assert!(registry.report(line.key, sound));
+        assert!(slot(&line.output).car);
+        tokio::time::advance(Duration::from_millis(LEASE_MS as u64 - 1)).await;
+        settle().await;
+        assert!(slot(&line.output).car, "fresh until twelve seconds");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert!(!slot(&line.output).car, "the lapse is queued at the instant");
     }
 
     #[tokio::test]
