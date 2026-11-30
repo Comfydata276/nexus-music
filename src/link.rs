@@ -1257,6 +1257,15 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_stop_is_retried_only_for_the_activation_the_word_stopped() {
+        // The player refused the stop: it still plays the stopped one, so try again.
+        assert_eq!(stop_step(true, None), StopStep::Retry);
+        // The person started B meanwhile: B is not stopped by A's word.
+        assert_eq!(stop_step(true, Act::new(9)), StopStep::Replaced);
+        assert_eq!(stop_step(false, None), StopStep::Confirmed);
+    }
+
+    #[test]
     fn the_offer_replays_the_press_it_belongs_to() {
         // Song A is tapped and its answer is delayed; song B is tapped meanwhile; A is refused.
         let mut offers = Offers::default();
@@ -1390,8 +1399,13 @@ pub(crate) struct HostDrive {
     deliberate: Cell<bool>,
     /// A stop the player did not carry out: it is tried again on the next turn.
     stopping: Cell<Option<Act>>,
-    /// The saved-queue writer's fence, in memory: the activation stopped by the word.
+    /// The saved-queue writers' fence, in memory: the activation stopped by the word. The flag
+    /// is the same fence for the writers' worker threads.
     fence: Cell<Option<Act>>,
+    fenced: Arc<AtomicBool>,
+    /// The retired state core owes the line, held back while the stop is not yet carried out:
+    /// until then the server's picture stays what the player really does.
+    held_report: Cell<Option<nexus_core::nexus::client::LineReport>>,
     /// A take or a give carried out here, and when it gives up if it never sounds.
     taking: Cell<Option<(Act, u64)>>,
     /// A press here that started the player before core could make its activation: its
@@ -1505,6 +1519,26 @@ fn fresh_output(last: Option<Output>, playing: bool, tokens: [u64; 2], sample: O
     (sounding, next)
 }
 
+/// A stop the word ordered, on a later player turn (the lead's ruling 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopStep {
+    /// The player has stopped.
+    Confirmed,
+    /// It still plays the stopped activation: stop it again.
+    Retry,
+    /// A newer start here replaced it: that start is not stopped.
+    Replaced,
+}
+
+/// `current` is core's activation now: none while only the stopped one is in the player.
+fn stop_step(playing: bool, current: Option<Act>) -> StopStep {
+    match (current, playing) {
+        (Some(_), _) => StopStep::Replaced,
+        (None, true) => StopStep::Retry,
+        (None, false) => StopStep::Confirmed,
+    }
+}
+
 /// How long a press sent to the host is kept for the offer: core's own limit for it.
 const OFFER_KEPT_MS: u64 = nexus_core::link::moving::MOVE_MS;
 
@@ -1562,7 +1596,7 @@ impl Controller {
             self.link.host.pressed.set(Some(crate::nexus::link_now_ms()));
         }
         if claim {
-            self.link.host.fence.set(None);
+            self.link_host_fence(None);
         }
     }
 
@@ -1714,9 +1748,24 @@ impl Controller {
     /// The saved-queue writer may not save or resume: this computer's activation was
     /// stopped by the word and nothing newer was pressed here (the lead's ruling, 2).
     pub(crate) fn link_host_fenced(&self) -> bool {
-        let fenced = one_host() && self.link.host.fence.get().is_some();
+        one_host() && self.link.host.fence.get().is_some()
+    }
+
+    /// The fence for a queue writer's own thread, checked at its last moment before sending.
+    pub(crate) fn link_host_fence_flag(&self) -> Arc<AtomicBool> {
+        self.link.host.fenced.clone()
+    }
+
+    fn link_host_fence(&self, act: Option<Act>) {
+        self.link.host.fence.set(act);
+        self.link.host.fenced.store(act.is_some(), Ordering::Release);
+    }
+
+    /// A queue writer that would run now is stopped by the fence (traced for the walks).
+    pub(crate) fn link_host_fenced_save(&self, which: &str) -> bool {
+        let fenced = self.link_host_fenced();
         if fenced {
-            crate::nexus::trace(format_args!("one-host: saved queue fenced"));
+            crate::nexus::trace(format_args!("one-host: saved queue fenced ({which})"));
         }
         fenced
     }
@@ -1746,7 +1795,18 @@ impl Controller {
                 (out, device.host_report(turn.now_ms))
             });
             if let Some((effects, report)) = effects {
+                let host = &self.link.host;
+                let report = if host.stopping.get().is_some() {
+                    // Retired, but the player has not stopped yet: not said until it has.
+                    if report.is_some() {
+                        host.held_report.set(report);
+                    }
+                    None
+                } else {
+                    report.or_else(|| host.held_report.take())
+                };
                 if let Some(report) = report {
+                    host.held_report.set(None);
                     crate::nexus::trace(format_args!("one-host: report {report:?}"));
                     crate::nexus::link_host_report(report);
                 }
@@ -1794,6 +1854,12 @@ impl Controller {
             host.unjudged.set(None);
         }
         let state = device.host_rule().map(HostRule::state);
+        // A newer activation here (a press, a command carried out, a take) ends the fence.
+        if let Some(act) = state.and_then(|state| state.act)
+            && host.fence.get().is_some_and(|fenced| fenced != act && !device.host_retired(act))
+        {
+            self.link_host_fence(None);
+        }
         if what.core_made && let Some(state) = state.filter(|state| state.deliberate && !state.holding && !state.sounding) {
             // A take or a give that never sounds gives up at the sound deadline (4.7).
             host.taking.set(state.act.map(|act| (act, turn.now_ms.saturating_add(START_MS))));
@@ -1831,31 +1897,54 @@ impl Controller {
     /// written to disk afterwards, and the audio never waits for it.
     fn host_stop(self: &Rc<Self>, device: &mut LiveDevice, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         let host = &self.link.host;
-        if host.stopping.get().is_some() {
-            if turn.player.facts().playing {
-                turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
-            }
-            if !turn.player.facts().playing {
-                host.stopping.set(None);
+        if let Some(act) = host.stopping.get() {
+            // Only the activation the word stopped: a newer start here has replaced it.
+            let current = device.host_rule().and_then(HostRule::act);
+            match stop_step(turn.player.facts().playing, current) {
+                StopStep::Retry => {
+                    turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
+                    if !turn.player.facts().playing {
+                        self.host_stopped(act);
+                    }
+                }
+                StopStep::Confirmed => self.host_stopped(act),
+                StopStep::Replaced => {
+                    host.stopping.set(None);
+                    host.held_report.set(None);
+                }
             }
         }
         let latest_claim = |line, act| crate::nexus::link_latest_claim(line, act);
-        let Some((stop, effects)) = device.host_turn(turn, &latest_claim) else { return };
-        out.extend(effects);
-        host.fence.set(Some(stop.act));
-        host.taking.set(None);
+        // The fence goes up before the stop's own pause can reach any queue writer.
+        let Some(due) = device.host_rule().and_then(|rule| rule.due(&latest_claim)) else { return };
+        let before = host.fence.get();
+        self.link_host_fence(Some(due.act));
         self.fence_shared_queue_handoff();
+        let Some((stop, effects)) = device.host_turn(turn, &latest_claim) else {
+            self.link_host_fence(before);
+            return;
+        };
+        out.extend(effects);
+        self.link_host_fence(Some(stop.act));
+        host.taking.set(None);
         let stopped = !turn.player.facts().playing;
-        if !stopped {
-            host.stopping.set(Some(stop.act));
-        }
         if let Some(seen) = host.seen.get() {
             host.seen.set(Some(Seen { playing: turn.player.facts().playing, act: None, ..seen }));
         }
         crate::nexus::trace(format_args!(
             "one-host: stopped {} holding {} deliberate {} player stopped {stopped}", stop.act.get(), stop.holding, stop.deliberate,
         ));
-        let act = stop.act;
+        host.stopping.set(Some(stop.act));
+        if stopped {
+            self.host_stopped(stop.act);
+        }
+    }
+
+    /// The player has carried the stop out: the retired state may be said, and "handed on"
+    /// is written afterwards.
+    fn host_stopped(self: &Rc<Self>, act: Act) {
+        self.link.host.stopping.set(None);
+        crate::nexus::trace(format_args!("one-host: stop of {} carried out", act.get()));
         post(move |ctl| ctl.link_host_handed_on(act));
     }
 
@@ -1865,12 +1954,23 @@ impl Controller {
         if self.link.host.fence.get() != Some(act) {
             return;
         }
+        self.queue_owner.taken_up(nexus_core::handover::HANDED.into());
         if cfg!(debug_assertions) && std::env::var_os("NEXUS_TEST_W20_HANDED_FAILS").is_some() {
             crate::nexus::trace(format_args!("one-host: handed on {} not written (test)", act.get()));
             return;
         }
-        self.queue_owner.taken_up(nexus_core::handover::HANDED.into());
-        self.save_queue();
-        crate::nexus::trace(format_args!("one-host: handed on {} written", act.get()));
+        // Only the mark, in the place file already on disk for this account's queue, behind
+        // every earlier write and ahead of any later one on the same writer.
+        let Some((_, place, _)) = self.queue_files() else { return };
+        self.saver.transaction(move || {
+            let written = (|| {
+                let mut kept = QueuePlace::load(&place)?;
+                kept.taken = Some(nexus_core::handover::HANDED.into());
+                config::write_surely(&place, &serde_json::to_vec(&kept).ok()?).ok()
+            })().is_some();
+            crate::nexus::trace(format_args!(
+                "one-host: handed on {} {}", act.get(), if written { "written" } else { "not written" },
+            ));
+        });
     }
 }

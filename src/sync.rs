@@ -712,6 +712,7 @@ impl Controller {
             self.queue_owner.look_sent();
         }
         let permit = self.legacy_sharing.permit();
+        let fenced = self.link_host_fence_flag();
         self.api_pool.spawn(move || {
             let answers = read_legacy(&client, |playlists| {
                 // The list of playlists, as the sidebar and the pages show it: what a look
@@ -993,7 +994,7 @@ impl Controller {
     /// for, the sign-in the same and sharing on. A save that can't be made now is still
     /// owed: the next look at the server's queue finds this one newer, and comes back here.
     fn upload_queue(self: &Rc<Self>) {
-        if !self.sync_on() {
+        if !self.sync_on() || self.link_host_fenced_save("legacy queue") {
             return;
         }
         let here = self.here();
@@ -1009,6 +1010,7 @@ impl Controller {
         let (session, live) = (self.session.load(Ordering::SeqCst), self.session.clone());
         let prepared = self.queue_owner.prepared();
         let permit = self.legacy_sharing.permit();
+        let fenced = self.link_host_fence_flag();
         self.api_pool.spawn(move || {
             // Steps 1 and 2.
             let (go, clock) = match handover::first(&here) {
@@ -1023,7 +1025,7 @@ impl Controller {
                 },
             };
             // Step 3.
-            if go && live.load(Ordering::SeqCst) == session && prepared.still() {
+            if go && live.load(Ordering::SeqCst) == session && prepared.still() && !fenced.load(Ordering::Acquire) {
                 let _ = client.save_play_queue(&here.device, &saved.ids, &saved.current, saved.position);
             }
             post(move |ctl| {
@@ -1053,6 +1055,7 @@ impl Controller {
         self.queue_owner.look_sent();
         self.legacy_sharing.queue_read_started();
         let permit = self.legacy_sharing.permit();
+        let fenced = self.link_host_fence_flag();
         self.api_pool.spawn(move || {
             let theirs = permit.load(Ordering::Acquire).then(|| client.play_queue_timed());
             post(move |ctl| {

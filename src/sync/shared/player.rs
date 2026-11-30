@@ -256,7 +256,7 @@ impl Controller {
     }
 
     pub(crate) fn save_shared_queue(self: &Rc<Self>) {
-        if self.link_handed_queue() {
+        if self.link_host_fenced_save("shared queue") || self.link_handed_queue() {
             return;
         }
         let player = &self.sharing.player;

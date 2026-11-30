@@ -2172,7 +2172,8 @@ impl Controller {
     // ---- remembering the queue between runs ----------------------------------------------------
 
     pub fn save_queue(&self) {
-        if self.link_mark_pending() {
+        // One-host mode: after a stop by the word only the "handed on" mark is written.
+        if self.link_mark_pending() || self.link_host_fenced_save("queue files") {
             return;
         }
         let pb = self.playback.borrow();
