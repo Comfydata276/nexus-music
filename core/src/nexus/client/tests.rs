@@ -3381,7 +3381,8 @@ fn an_upgraded_backend_shows_the_new_recording_notice_to_an_existing_sign_in() {
 
         let mut rig = Rig::new(DeviceKind::Pc);
         let start = rig.start(old);
-        assert_eq!(rig.shown().recording_notice_version, None);
+        assert_eq!(rig.shown().recording_notice_version, Some(prior.version));
+        assert!(rig.shown().recording_notice_last_known);
         let updated = rig.reply(ask_to(&start, proto::HELLO).id, verified());
         let kept = kept_saved(&updated);
         let upgraded = kept.last().unwrap();
@@ -3418,6 +3419,10 @@ fn an_upgraded_backend_shows_the_new_recording_notice_to_an_existing_sign_in() {
         rig.reply(ask_to(&start, proto::HELLO).id, verified());
         assert!(rig.shown().notice.is_none());
         assert_eq!(rig.shown().recording_notice_version, Some(version));
+        assert!(!rig.shown().recording_notice_last_known);
+        rig.happen(Happened::Offline(true));
+        assert_eq!(rig.shown().recording_notice_version, Some(version));
+        assert!(rig.shown().recording_notice_last_known);
     }
 }
 

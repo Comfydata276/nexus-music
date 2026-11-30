@@ -892,9 +892,11 @@ pub struct Shown {
     pub car: Option<String>,
     /// What this server records (13.6), to be shown until seen.
     pub notice: Option<String>,
-    /// Version read from the verified server for the current account's About page.
+    /// Version for the current account's About page.
     #[serde(skip)]
     pub recording_notice_version: Option<u32>,
+    #[serde(skip)]
+    pub recording_notice_last_known: bool,
     pub devices: DevicesShown,
     pub password: PasswordShown,
     /// The phone is to show its screen that explains and asks for the local-network

@@ -1429,6 +1429,9 @@ impl Client {
             (Some(saved), Reach::Unknown) => words::row(Row::SignedIn(&saved.email)),
             (Some(_), Reach::Down { since_ms }) => words::row(Row::Down { since: words::time_of_day(since_ms, given.local_offset_minutes) }),
         };
+        let verified_notice = self.app_session().filter(|session| session.verified && !session.offline)
+            .and(live.offered_notice_version);
+        let last_known_notice = signed.map(|saved| saved.notice_version);
         let shown = Shown {
             screen,
             sign_in: SignInShown {
@@ -1447,8 +1450,8 @@ impl Client {
             ask_permission: live.backend_blocked,
             car: live.renewal.refused.map(|_| words::car()),
             notice: signed.and_then(|saved| saved.notice.clone()),
-            recording_notice_version: self.app_session().filter(|session| session.verified)
-                .and(live.offered_notice_version),
+            recording_notice_version: verified_notice.or(last_known_notice),
+            recording_notice_last_known: verified_notice.is_none() && last_known_notice.is_some(),
             devices: DevicesShown { state: live.devices.state, rows: live.devices.rows.clone(), words: live.devices.words.clone() },
             password: live.password.clone(),
             plays: live.held_count().is_some(),

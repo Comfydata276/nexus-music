@@ -1689,6 +1689,11 @@ fn show(shown: Shown) {
     let recording_body = recording.as_ref()
         .and_then(|notice| notice.as_str().split_once("\n\n").map(|(_, body)| body))
         .unwrap_or_default();
+    let recording_body = if shown.recording_notice_last_known && !recording_body.is_empty() {
+        format!("Last known version\n\n{recording_body}")
+    } else {
+        recording_body.to_owned()
+    };
     ui.global::<ui::Listening>().set_recording_notice(recording_body.into());
     // What this server records (13.6): shown whole, in a surface of its own that scrolls,
     // for as long as the machine holds it as not seen; seen only by the person's press (W7c
