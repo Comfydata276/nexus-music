@@ -502,6 +502,7 @@ impl Accounts {
         hash: &Fingerprint,
         shown: Shown,
         config: &LiveConfig,
+        host: bool,
     ) -> Result<(Registration, Caller), Answer> {
         self.live(&head, hash).map_err(refused)?;
         let caller = before_body(Callers::App, shown)?.ok_or_else(|| refused(ended()))?;
@@ -526,7 +527,7 @@ impl Accounts {
                 speaks: head.speaks,
             };
             let revisions = read_revisions(keeper, caller.account)?;
-            let line = registry.register(caller.account, caller.session, head.restore, place, revisions)?;
+            let line = registry.register_line(caller.account, caller.session, head.restore, place, revisions, host)?;
             Ok((line, caller))
         }).await.map_err(Refusal::from).and_then(|answer| answer).map_err(refused)
     }

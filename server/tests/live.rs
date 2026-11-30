@@ -33,6 +33,8 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
+#[path = "live/host.rs"]
+mod host;
 #[path = "live/queue.rs"]
 mod queue_routes;
 #[path = "live/record.rs"]

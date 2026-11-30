@@ -10,10 +10,11 @@ use tokio::time::Instant;
 
 use axum::body::Bytes;
 use nexus_core::nexus::account::{AccountId, DeviceId, Refusal, SessionId};
+use nexus_core::nexus::host::{self, Happened, Kept, LineId, Time};
 use nexus_core::nexus::kept::{Effects, SessionKind, Status};
 use nexus_core::nexus::line::{
-    Delivery, End, Kind, MAX_LINES, MAX_MESSAGES_PER_SECOND, MAX_PLACES, Notice, Place, PlaceId, PlaceList, Places,
-    Ready, Reply, Revisions, ServerFrame, ToPeer,
+    Delivery, End, Epoch, Kind, MAX_LINES, MAX_MESSAGES_PER_SECOND, MAX_PLACES, Notice, Place, PlaceId, PlaceList, Places,
+    Ready, Reply, Revisions, ServerFrame, Sound, ToPeer,
 };
 
 use crate::store::keeper::Keeper;
@@ -36,7 +37,21 @@ impl Config {
 
 pub struct Registry {
     cap: usize,
+    clock: Clock,
     state: Mutex<State>,
+}
+
+/// The judge's time: milliseconds since this registry was made, and the server's epoch.
+#[derive(Clone, Copy)]
+struct Clock {
+    base: Instant,
+    epoch: Epoch,
+}
+
+impl Clock {
+    fn at(&self, instant: Instant) -> Time {
+        Time::try_from(instant.saturating_duration_since(self.base).as_millis()).unwrap_or(Time::MAX)
+    }
 }
 
 pub(crate) type RegistrySlot = Arc<OnceLock<Arc<Registry>>>;
@@ -44,6 +59,11 @@ pub(crate) type RegistrySlot = Arc<OnceLock<Arc<Registry>>>;
 #[derive(Default)]
 struct State {
     accounts: HashMap<AccountId, AccountLines>,
+    /// The judge's record of an account with no line open now. It lasts for the epoch, so a
+    /// retired activation stays retired however its lines come and go (D2, 4.3).
+    parked: HashMap<AccountId, Kept>,
+    /// The number the judge gives the next line that asks for words.
+    next_line: u64,
     // Keep a device's last second through replacement or reconnect, even if
     // it was closed for going over the limit.
     rates: HashMap<(AccountId, DeviceId), VecDeque<Instant>>,
@@ -56,12 +76,18 @@ const RATE_DEVICES_MAX: usize = MAX_LINES * 4;
 struct AccountLines {
     places: BTreeMap<DeviceId, Entry>,
     revisions: Revisions,
+    /// The judge's record (D2, 4.3). Only lines that sent `X-Nexus-Host` are in it.
+    judge: Option<Kept>,
+    clock: Clock,
 }
 
 struct Entry {
     key: LineKey,
     place: Place,
     output: Arc<Mailbox>,
+    /// The judge's number for a line that asked for words; None for a line that did not,
+    /// which is never sent a word and never judged.
+    host: Option<LineId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -78,11 +104,14 @@ pub(crate) struct Registration {
     pub key: LineKey,
     place: Place,
     output: Arc<Mailbox>,
+    /// The line asked for words with `X-Nexus-Host`.
+    pub host: bool,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.registry.close(self.key);
+        // A line that was never served: its connection failed after the opening.
+        self.registry.close(self.key, Stop::Transport);
     }
 }
 
@@ -103,7 +132,7 @@ impl Drop for SessionFence {
     fn drop(&mut self) {
         for (output, _) in &self.endings {
             // An unconfirmed ending retires the transport without signing the app out.
-            output.ended(Stop::Silent);
+            output.ended(Stop::Refused);
         }
     }
 }
@@ -116,7 +145,15 @@ impl Registry {
     /// The setting parser bounds the cap. A direct construction must use the same range.
     pub fn new(cap: usize) -> Self {
         assert!((1..=MAX_LINES).contains(&cap));
-        Self { cap, state: Mutex::default() }
+        let mut epoch = [0; nexus_core::nexus::line::PLACE_BYTES];
+        getrandom::fill(&mut epoch).expect("the system's random source");
+        let clock = Clock { base: Instant::now(), epoch: Epoch::from_bytes(epoch) };
+        Self { cap, clock, state: Mutex::default() }
+    }
+
+    /// The server's epoch: a random id made when it starts (D2, 4.2).
+    pub fn epoch(&self) -> Epoch {
+        self.clock.epoch
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -153,6 +190,7 @@ impl Registry {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn register(
         self: &Arc<Self>,
         account: AccountId,
@@ -161,7 +199,22 @@ impl Registry {
         place: Place,
         revisions: Revisions,
     ) -> Result<Registration, Refusal> {
+        self.register_line(account, session, restore, place, revisions, false)
+    }
+
+    /// As [`Self::register`]; a line with `host` asked for words (D2, 4.10). It is judged,
+    /// and its first word is queued after Ready under the same lock.
+    pub(crate) fn register_line(
+        self: &Arc<Self>,
+        account: AccountId,
+        session: SessionId,
+        restore: u64,
+        place: Place,
+        revisions: Revisions,
+        host: bool,
+    ) -> Result<Registration, Refusal> {
         let mut state = self.state();
+        let state = &mut *state;
         let accounts = &mut state.accounts;
         let device = place.device;
         let old = accounts.get(&account);
@@ -174,41 +227,74 @@ impl Registry {
         if old.is_some_and(|lines| lines.places.values().any(|entry| entry.key.place == place.place)) {
             return Err(Refusal::NotDealtWith);
         }
+        let clock = self.clock;
+        let parked = &mut state.parked;
         let lines = accounts.entry(account).or_insert_with(|| AccountLines {
             places: BTreeMap::new(),
             revisions: revisions.clone(),
+            judge: parked.remove(&account),
+            clock,
         });
         lines.revisions.record = lines.revisions.record.max(revisions.record);
         lines.revisions.queue = lines.revisions.queue.max(revisions.queue);
         lines.revisions.recent = lines.revisions.recent.max(revisions.recent);
         let key = LineKey { account, device, session, restore, place: place.place };
         let output = Arc::new(Mailbox::default());
-        let entry = Entry { key, place: place.clone(), output: output.clone() };
+        output.heard(Instant::now());
+        let line = host.then(|| {
+            state.next_line += 1;
+            LineId(state.next_line)
+        });
+        let entry = Entry { key, place: place.clone(), output: output.clone(), host: line };
         if let Some(old) = lines.places.insert(device, entry) {
-            old.output.stop(Stop::Silent);
+            old.output.stop(Stop::Replaced);
+            lines.judge_closed(&old, Stop::Replaced);
         }
         // Ready and the roster are queued under the same lock as notices and forwarding.
         lines.publish_places(Some(device));
         if lines.current(key).is_none() {
-            if lines.places.is_empty() {
-                accounts.remove(&account);
-            }
+            park_if_empty(accounts, &mut state.parked, account);
             return Err(Refusal::NotDealtWith);
         }
-        Ok(Registration { registry: self.clone(), key, place, output })
+        if let Some(line) = line {
+            // The first word goes into the slot after Ready (D2, 4.10).
+            lines.judge(Happened::Opened { line, device, place: place.place });
+        }
+        Ok(Registration { registry: self.clone(), key, place, output, host })
     }
 
-    fn close(&self, key: LineKey) {
+    fn close(&self, key: LineKey, stop: Stop) {
         let mut state = self.state();
+        let state = &mut *state;
         let accounts = &mut state.accounts;
         let Some(lines) = accounts.get_mut(&key.account) else { return };
         if lines.current(key).is_none() {
             return;
         }
-        lines.remove(key.device, Stop::Silent);
+        lines.remove(key.device, stop);
         lines.publish_places(None);
-        if lines.places.is_empty() {
-            accounts.remove(&key.account);
+        park_if_empty(accounts, &mut state.parked, key.account);
+    }
+
+    /// A report on a line (D2, 4.2). False if the line did not ask for words: the frame is
+    /// one it may not send, and the line is closed as for a frame the server cannot read.
+    fn report(&self, key: LineKey, sound: Sound) -> bool {
+        let mut state = self.state();
+        let Some(lines) = state.accounts.get_mut(&key.account) else { return true };
+        let Some(entry) = lines.current(key) else { return true };
+        let Some(line) = entry.host else { return false };
+        let cited_at = entry.output.written(sound.heard).map(|at| lines.clock.at(at));
+        lines.judge(Happened::Reported { line, sound, cited_at });
+        true
+    }
+
+    /// Time passing for a judged line's account: the judge is called when something is due.
+    fn tick(&self, key: LineKey) {
+        let mut state = self.state();
+        let Some(lines) = state.accounts.get_mut(&key.account) else { return };
+        let now = lines.clock.at(Instant::now());
+        if lines.judge.as_ref().and_then(Kept::due).is_some_and(|due| due <= now) {
+            lines.judge(Happened::Tick);
         }
     }
 
@@ -216,6 +302,7 @@ impl Registry {
         let ToPeer { to, nonce, .. } = peer;
         let text = encode(ServerFrame::Peer(peer.forward(&sender.place)));
         let mut state = self.state();
+        let state = &mut *state;
         let accounts = &mut state.accounts;
         let Some(lines) = accounts.get_mut(&sender.key.account) else { return };
         let Some(source) = lines.current(sender.key) else { return };
@@ -237,17 +324,15 @@ impl Registry {
             .is_some_and(|reply| source.push(OutputKind::Other, reply));
         let stalled_peer = stalled.filter(|device| *device != sender.key.device);
         if let Some(device) = stalled_peer {
-            lines.remove(device, Stop::Silent);
+            lines.remove(device, Stop::Stalled);
         }
         if !queued {
-            lines.remove(sender.key.device, Stop::Silent);
+            lines.remove(sender.key.device, Stop::Stalled);
         }
         if stalled_peer.is_some() || !queued {
             lines.publish_places(None);
         }
-        if lines.places.is_empty() {
-            accounts.remove(&sender.key.account);
-        }
+        park_if_empty(accounts, &mut state.parked, sender.key.account);
     }
 
     fn heartbeat(&self, key: LineKey) -> bool {
@@ -285,12 +370,15 @@ impl Registry {
     /// the store kept apart. Register also runs in that writer's turn.
     pub(crate) fn fence(&self, effects: &Effects) -> SessionFence {
         let mut state = self.state();
-        let accounts = &mut state.accounts;
+        let state_ = &mut *state;
+        let accounts = &mut state_.accounts;
+        let parked = &mut state_.parked;
         let mut fence = SessionFence::default();
         for update in &effects.updates {
             let state = &update.apart_first.account;
             let Some(lines) = accounts.get_mut(&state.id) else { continue };
             let mut changed = false;
+            let mut ended = Vec::new();
             lines.places.retain(|device, entry| {
                 let permit = update.apart_first.devices.get(device).and_then(|row| row.permit.as_ref());
                 let kept = update.data.devices.get(device).and_then(|row| row.session.as_ref());
@@ -306,27 +394,45 @@ impl Registry {
                 };
                 entry.output.discard();
                 fence.endings.push((entry.output.clone(), reason));
+                ended.extend(entry.host.map(|line| (line, entry.output.last_heard())));
                 changed = true;
                 false
             });
+            for (line, heard) in ended {
+                lines.judge_line_closed(line, Stop::Ended(End::SessionEnded), heard);
+            }
             if changed {
                 lines.publish_places(None);
             }
-            if lines.places.is_empty() {
-                accounts.remove(&state.id);
-            }
+            park_if_empty(accounts, parked, state.id);
         }
         fence
     }
 
     pub(crate) fn restore(&self) {
         let mut state = self.state();
+        let state = &mut *state;
         state.rates.clear();
-        for (_, lines) in state.accounts.drain() {
-            for entry in lines.places.values() {
+        for (account, mut lines) in state.accounts.drain() {
+            let places = std::mem::take(&mut lines.places);
+            for entry in places.values() {
                 entry.output.stop(Stop::Ended(End::DataPutBack));
+                lines.judge_closed(entry, Stop::Ended(End::DataPutBack));
+            }
+            if let Some(judge) = lines.judge {
+                state.parked.insert(account, judge);
             }
         }
+    }
+}
+
+/// An account with no line left keeps its judge's record, parked, for the epoch.
+fn park_if_empty(accounts: &mut HashMap<AccountId, AccountLines>, parked: &mut HashMap<AccountId, Kept>, account: AccountId) {
+    if accounts.get(&account).is_some_and(|lines| lines.places.is_empty())
+        && let Some(lines) = accounts.remove(&account)
+        && let Some(judge) = lines.judge
+    {
+        parked.insert(account, judge);
     }
 }
 
@@ -338,19 +444,50 @@ impl AccountLines {
     fn remove(&mut self, device: DeviceId, reason: Stop) {
         if let Some(entry) = self.places.remove(&device) {
             entry.output.stop(reason);
+            self.judge_closed(&entry, reason);
         }
     }
 
     fn keep_places(&mut self, opening: Option<DeviceId>, mut keep: impl FnMut(&Mailbox) -> bool) -> bool {
         let before = self.places.len();
+        let mut stalled = Vec::new();
         self.places.retain(|device, entry| {
             if Some(*device) == opening || keep(&entry.output) {
                 return true;
             }
-            entry.output.stop(Stop::Silent);
+            entry.output.stop(Stop::Stalled);
+            stalled.extend(entry.host.map(|line| (line, entry.output.last_heard())));
             false
         });
+        for (line, heard) in stalled {
+            self.judge_line_closed(line, Stop::Stalled, heard);
+        }
         self.places.len() == before
+    }
+
+    fn judge_closed(&mut self, entry: &Entry, reason: Stop) {
+        if let Some(line) = entry.host {
+            self.judge_line_closed(line, reason, entry.output.last_heard());
+        }
+    }
+
+    fn judge_line_closed(&mut self, line: LineId, reason: Stop, heard: Option<Instant>) {
+        let heard_at = heard.map_or(Time::MIN, |at| self.clock.at(at));
+        self.judge(Happened::Closed { line, cause: reason.cause(), heard_at });
+    }
+
+    /// Call the judge for this account, then put each word it makes in its line's slot.
+    fn judge(&mut self, happened: Happened) {
+        let now = self.clock.at(Instant::now());
+        let kept = self.judge.take().unwrap_or_else(|| Kept::new(self.clock.epoch));
+        let (kept, told) = host::judge(kept, happened, now);
+        self.judge = Some(kept);
+        for (line, word) in told.words {
+            let Some(entry) = self.places.values().find(|entry| entry.host == Some(line)) else { continue };
+            if let Some(text) = encode(ServerFrame::Host(word.clone())) {
+                entry.output.word(word.n, text);
+            }
+        }
     }
 
     fn publish_places(&mut self, opening: Option<DeviceId>) {
@@ -380,7 +517,7 @@ impl AccountLines {
                     revisions: self.revisions.clone(),
                 }));
                 if !ready.is_some_and(|text| entry.output.push(OutputKind::Other, text)) {
-                    self.remove(device, Stop::Silent);
+                    self.remove(device, Stop::Stalled);
                     continue;
                 }
             }

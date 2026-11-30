@@ -1537,7 +1537,11 @@ mod every_order_ends_with_one {
         }
 
         fn act(&mut self, i: usize, action: u8) {
-            self.tick();
+            // Presses are a second apart; deliveries take no time, so two orders that reach
+            // the same state are the same state.
+            if action == 0 {
+                self.tick();
+            }
             let now = self.now;
             let device = &mut self.devices[i];
             match action {
@@ -1627,6 +1631,7 @@ mod every_order_ends_with_one {
         let mut rests = 0;
         explore(World::new(names, presses, ages, car), &mut seen, &mut rests);
         assert!(rests > 0);
+        eprintln!("{names} x{presses} {ages:?}: {} states, {rests} at rest", seen.len());
         rests
     }
 

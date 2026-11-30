@@ -13,7 +13,7 @@ use nexus_core::nexus::line::{
     SILENCE_MS, ServerFrame,
 };
 use tokio::sync::{Notify, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout, timeout_at};
 
 use super::{Config, Registration, encode, mailbox::{Mailbox, Stop}};
 use crate::accounts::admit::{Caller, Shown};
@@ -24,6 +24,9 @@ const HEARTBEAT: Duration = Duration::from_millis(HEARTBEAT_MS);
 const SILENCE: Duration = Duration::from_millis(SILENCE_MS);
 const REVALIDATE: Duration = Duration::from_millis(REVALIDATE_MS);
 const TOUCH: Duration = Duration::from_secs(60 * 60);
+/// How often a judged line lets the judge see time pass: the ten seconds away, the fifteen
+/// minutes quiet and the car lease end within this of when they are due.
+const JUDGE_TICK: Duration = Duration::from_millis(250);
 
 pub(crate) struct Live {
     pub accounts: Arc<Accounts>,
@@ -38,12 +41,13 @@ impl Live {
         hash: Fingerprint,
         shown: Shown,
         released: Arc<Notify>,
+        host: bool,
     ) -> Response<Body> {
         let (mut parts, _) = request.into_parts();
         let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
             return crate::serve::refusal(StatusCode::BAD_REQUEST);
         };
-        let opening = self.accounts.open_line(head, &hash, shown, &self.config);
+        let opening = self.accounts.open_line(head, &hash, shown, &self.config, host);
         let (line, caller) = match timeout(ANSWER_DEADLINE, opening).await {
             Ok(Ok(line)) => line,
             Ok(Err(answer)) => return crate::serve::session_response(answer),
@@ -73,7 +77,7 @@ async fn serve_line(
 ) {
     let mut stopped = line.output.subscribe();
     let stop = run(&mut socket, &line, accounts, caller, hash, &mut stopped).await;
-    line.registry.close(line.key);
+    line.registry.close(line.key, stop);
     match stop {
         Stop::Ended(reason) => {
             let Some(end) = encode(ServerFrame::End(reason)).and_then(|bytes| bytes.try_into().ok()) else { return };
@@ -86,12 +90,13 @@ async fn serve_line(
             // The WebSocket library queued its close response while reading.
             let _ = timeout(LIVE_WRITE_DEADLINE, socket.recv()).await;
         }
-        Stop::Silent => {}
+        // Every other cause closes the socket without a word, as before they were told apart.
+        _ => {}
     }
 }
 
 fn ending_if_known(stopped: &watch::Receiver<Option<Stop>>) -> Stop {
-    stopped.borrow().unwrap_or(Stop::Silent)
+    stopped.borrow().unwrap_or(Stop::Silence)
 }
 
 async fn ending(stopped: &mut watch::Receiver<Option<Stop>>) -> Stop {
@@ -100,7 +105,7 @@ async fn ending(stopped: &mut watch::Receiver<Option<Stop>>) -> Stop {
             return stop;
         }
         if stopped.changed().await.is_err() {
-            return Stop::Silent;
+            return Stop::Transport;
         }
     }
 }
@@ -110,14 +115,14 @@ async fn discarded_ending(output: &Mailbox, stopped: &mut watch::Receiver<Option
         return None;
     }
     // The keeper has retired the place. Its durable fence may still be writing.
-    Some(timeout(LIVE_WRITE_DEADLINE, ending(stopped)).await.unwrap_or(Stop::Silent))
+    Some(timeout(LIVE_WRITE_DEADLINE, ending(stopped)).await.unwrap_or(Stop::Refused))
 }
 
 fn stop_for(refusal: Refusal) -> Stop {
     match refusal {
         Refusal::NotSignedIn(NotSignedIn::SessionEnded) => Stop::Ended(End::SessionEnded),
         Refusal::NotSignedIn(NotSignedIn::DataPutBack) => Stop::Ended(End::DataPutBack),
-        _ => Stop::Silent,
+        _ => Stop::Refused,
     }
 }
 
@@ -136,6 +141,8 @@ async fn run(
     let mut heartbeat = interval_at(opened + HEARTBEAT, HEARTBEAT);
     let mut check_by = opened + REVALIDATE;
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut judge_tick = interval(JUDGE_TICK);
+    judge_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let check = || accounts.admission.check_line(line.key.restore, caller).map_err(stop_for);
     if let Err(stop) = check() {
@@ -148,7 +155,7 @@ async fn run(
         let now = Instant::now();
         let silent_at = heard + SILENCE;
         if now >= silent_at {
-            return Stop::Silent;
+            return Stop::Silence;
         }
         if now >= check_by {
             if let Err(stop) = check() {
@@ -162,9 +169,10 @@ async fn run(
             _ = sleep_until(check_by) => {}
             _ = heartbeat.tick() => {
                 if !line.registry.heartbeat(line.key) {
-                    return discarded_ending(&line.output, stopped).await.unwrap_or(Stop::Silent);
+                    return discarded_ending(&line.output, stopped).await.unwrap_or(Stop::Stalled);
                 }
             }
+            _ = judge_tick.tick(), if line.host => line.registry.tick(line.key),
             text = line.output.next() => {
                 if let Some(stop) = discarded_ending(&line.output, stopped).await {
                     return stop;
@@ -172,7 +180,7 @@ async fn run(
                 let now = Instant::now();
                 let write_by = (now + LIVE_WRITE_DEADLINE).min(silent_at);
                 if now >= write_by {
-                    return Stop::Silent;
+                    return Stop::Silence;
                 }
                 // A write under backpressure must not postpone the next session check.
                 if write_by >= check_by {
@@ -181,20 +189,21 @@ async fn run(
                     }
                     check_by = now + REVALIDATE;
                 }
-                let Ok(text) = text.try_into() else { return Stop::Silent };
+                let Ok(text) = text.try_into() else { return Stop::Transport };
                 let mut started = false;
                 tokio::select! {
                     biased;
                     stop = ending(stopped) => {
-                        // A write already on the wire must not be flushed with End.
-                        return if started { Stop::Silent } else { stop };
+                        // A write already on the wire must not be flushed with End. Whoever
+                        // ended the line has already told the judge why.
+                        return if started { Stop::Transport } else { stop };
                     }
                     written = timeout_at(write_by, async {
                         started = true;
                         socket.send(Message::Text(text)).await
                     }) => {
                         if !matches!(written, Ok(Ok(()))) {
-                            return Stop::Silent;
+                            return Stop::Transport;
                         }
                     }
                 }
@@ -211,19 +220,20 @@ async fn run(
                 }
                 check_by = now + REVALIDATE;
                 if !line.registry.count_input(line.key, now) {
-                    return discarded_ending(&line.output, stopped).await.unwrap_or(Stop::Silent);
+                    return discarded_ending(&line.output, stopped).await.unwrap_or(Stop::TooMany);
                 }
                 let frame = match message {
                     Some(Ok(Message::Text(text))) => match ClientFrame::read(text.as_bytes()) {
                         Ok(frame) => frame,
-                        Err(_) => return Stop::Silent,
+                        Err(_) => return Stop::Unreadable,
                     },
                     // Tungstenite handles the protocol pong as the next read/write is polled.
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     Some(Ok(Message::Close(_))) => return Stop::PeerClosed,
-                    _ => return Stop::Silent,
+                    _ => return Stop::Transport,
                 };
                 heard = now;
+                line.output.heard(now);
                 if now >= touch_at {
                     tokio::select! {
                         biased;
@@ -232,13 +242,21 @@ async fn run(
                             match touched {
                                 Ok(Ok(())) => touch_at = now + TOUCH,
                                 Ok(Err(refusal)) => return stop_for(refusal),
-                                Err(_) => return Stop::Silent,
+                                Err(_) => return Stop::Transport,
                             }
                         }
                     }
                 }
-                if let ClientFrame::Peer(peer) = frame {
-                    line.registry.deliver(line, peer);
+                match frame {
+                    ClientFrame::Peer(peer) => line.registry.deliver(line, peer),
+                    // A line that did not ask for words may not report: as a frame the server
+                    // cannot read, the way it was before reports existed.
+                    ClientFrame::Sound(sound) => {
+                        if !line.registry.report(line.key, sound) {
+                            return Stop::Unreadable;
+                        }
+                    }
+                    ClientFrame::Heartbeat {} => {}
                 }
             }
         }
@@ -270,6 +288,6 @@ mod tests {
         let unconfirmed = Mailbox::default();
         let mut stop = unconfirmed.subscribe();
         unconfirmed.discard();
-        assert!(matches!(discarded_ending(&unconfirmed, &mut stop).await, Some(Stop::Silent)));
+        assert!(matches!(discarded_ending(&unconfirmed, &mut stop).await, Some(Stop::Refused)));
     }
 }

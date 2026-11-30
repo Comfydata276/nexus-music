@@ -250,8 +250,10 @@ impl From<(&'static str, &'static str)> for Route {
 /// Added to the ordinary table only when the live listener is enabled.
 pub const LIVE_ROUTE: Route = Route::new(nexus_core::nexus::line::LIVE, nexus_core::nexus::line::METHOD, 0);
 
-/// The whole WebSocket opening is made before a live place is allocated.
-pub(crate) fn live_head(head: &Head) -> Option<nexus_core::nexus::account::RequestHead> {
+/// The whole WebSocket opening is made before a live place is allocated. The flag is a
+/// device's `X-Nexus-Host: 1` (D2, 4.10): absent, the line is as it always was; once with
+/// that value, it asks for words; anything else is a bad opening.
+pub(crate) fn live_head(head: &Head) -> Option<(nexus_core::nexus::account::RequestHead, bool)> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use nexus_core::nexus::line;
 
@@ -277,7 +279,12 @@ pub(crate) fn live_head(head: &Head) -> Option<nexus_core::nexus::account::Reque
     {
         return None;
     }
-    line::read_head(one(head, "x-nexus-speaks")?, one(head, "x-nexus-restore")?)
+    let name = line::HOST_HEADER.to_ascii_lowercase();
+    let host = head.all(&name).next().is_some();
+    if host && one(head, &name)? != line::HOST_VALUE {
+        return None;
+    }
+    Some((line::read_head(one(head, "x-nexus-speaks")?, one(head, "x-nexus-restore")?)?, host))
 }
 
 /// Every path the backend answers, the one method each answers, and the largest body each

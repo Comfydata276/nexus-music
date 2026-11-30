@@ -521,10 +521,10 @@ async fn connection(
                     let admit = shell.admit.clone();
                     hyper::service::service_fn(move |request| {
                         let (live, hash, released, admit) = (live.clone(), hash.clone(), released.clone(), admit.clone());
-                        let opening = account::RequestHead { speaks: opening.speaks, restore: opening.restore };
+                        let (opening, host) = (account::RequestHead { speaks: opening.0.speaks, restore: opening.0.restore }, opening.1);
                         async move {
                             let mut response = match hash {
-                                Some(hash) => ADMITTED.scope(admitted, live.upgrade(request, opening, hash, shown, released)).await,
+                                Some(hash) => ADMITTED.scope(admitted, live.upgrade(request, opening, hash, shown, released, host)).await,
                                 None => session_response(crate::accounts::session::refused(
                                     account::Refusal::NotSignedIn(account::NotSignedIn::SessionEnded),
                                 )),
