@@ -1270,3 +1270,59 @@ fn taking_the_offer_on_a_sounding_device_is_sounding_from_the_start() {
     let state = node.device.host_report(NOW + 5).unwrap();
     assert_eq!((state.act, state.sounding), (Some(act), true));
 }
+
+/// Loads a take of A's music on B at `load_ms`, B's press at NOW; returns B's node after it.
+fn take_loaded_at(load_ms: u64) -> (Node, Vec<LiveEffect>) {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 190);
+    let mut asked = b.turn(NOW, |device, turn| device.play_here(nonce(191), turn));
+    let mut reply = a.receive(&phone(), take_send(&mut asked));
+    let loaded = b.receive(&pc(), take_send(&mut reply));
+    let id = loaded.iter().find_map(|effect| match effect {
+        LiveEffect::LoadPull { id, .. } => Some(*id),
+        _ => None,
+    }).expect("loaded");
+    let effects = b.turn(load_ms, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+    (b, effects)
+}
+
+/// LATER 4: a take's twenty seconds to sound run from the load, at both edges; the whole move
+/// still has thirty seconds from the press to load.
+#[test]
+fn a_take_has_twenty_seconds_from_its_load_to_sound() {
+    // Loaded at once: given up at twenty seconds, not before.
+    let (mut b, _) = take_loaded_at(NOW);
+    assert!(b.turn(NOW + 19_999, |device, turn| device.poll(None, turn)).is_empty());
+    let late = b.turn(NOW + 20_000, |device, turn| device.poll(None, turn));
+    assert!(late.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("didn't start in time"))), "{late:?}");
+    // Loaded 21 s after the press: not given up 100 ms later, but twenty seconds after the load.
+    let (mut b, _) = take_loaded_at(NOW + 21_000);
+    assert!(b.act().is_some());
+    assert!(b.turn(NOW + 21_100, |device, turn| device.poll(None, turn)).is_empty());
+    assert!(b.player.facts.playing && b.act().is_some());
+    assert!(b.turn(NOW + 41_000, |device, turn| device.poll(None, turn)).iter().any(|effect| matches!(effect, LiveEffect::Say(_))));
+    // Loaded 30 s after the press: the whole move has run out, and nothing is loaded.
+    let (b, effects) = take_loaded_at(NOW + 30_000);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("nothing was moved"))), "{effects:?}");
+    assert_eq!(b.act(), None);
+}
+
+/// LATER 5: a give-up the player declines, or is still finishing, is not left past due: it is
+/// looked at again after a short wait, and the stop is handed to the player once.
+#[test]
+fn a_declined_or_unfinished_give_up_is_scheduled_not_left_past_due() {
+    let (mut b, _) = take_loaded_at(NOW);
+    b.player.async_stop = true;
+    b.turn(NOW + 20_000, |device, turn| device.poll(None, turn));
+    assert!(b.player.facts.playing, "still finishing");
+    assert_eq!(b.device.next_deadline_ms(), Some(NOW + 20_000 + super::one_host::STOP_RETRY_MS), "not the past deadline");
+    b.turn(NOW + 21_000, |device, turn| device.poll(None, turn));
+    assert_eq!(b.player.applies.iter().filter(|(command, _)| *command == Command::Moved).count(), 1, "handed once");
+    b.player.facts.playing = false;
+    let done = b.turn(NOW + 22_000, |device, turn| device.poll(None, turn));
+    assert!(done.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("didn't start in time"))));
+    assert_eq!(b.act(), None);
+}

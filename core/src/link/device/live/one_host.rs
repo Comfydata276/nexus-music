@@ -36,6 +36,8 @@ pub(super) struct HostSide {
     /// A move taken here (a take, or an `adopt` carried out) that has not sounded yet, the
     /// device it came from, and when it gives up (4.7, "a taker's sound within 20 s").
     pub(super) arriving: Option<(Act, Option<DeviceId>, u64)>,
+    /// The player has been handed the give-up of that move (sent once; LATER 5).
+    pub(super) arriving_stop_sent: bool,
     /// A move from here to a row, under way: the row's device, the press, and until when the
     /// row shows it as moving.
     pub(super) moving_to: std::cell::Cell<Option<(DeviceId, Nonce, u64)>>,
@@ -144,7 +146,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default() });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default() });
         device
     }
 
@@ -324,16 +326,29 @@ impl LiveDevice {
             }
             return;
         }
-        let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
-        if carried == Carried::Changed {
-            self.rule.moved();
+        // As with a stop: given up only once the player has stopped. The give-up is handed to
+        // the player once; a declined one is tried again after a short wait, and one the player
+        // is still finishing is looked at again then, never at the past deadline (LATER 5).
+        let sent = self.host.as_ref().is_some_and(|side| side.arriving_stop_sent);
+        if !sent {
+            let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
+            if carried == Carried::Changed {
+                self.rule.moved();
+            }
+            if let Some(side) = self.host.as_mut() {
+                side.arriving_stop_sent = carried != Carried::Refused;
+            }
         }
-        // As with a stop: given up only once the player has stopped; else tried again.
-        if carried == Carried::Refused || turn.player.facts().playing {
+        if turn.player.facts().playing {
+            let again = turn.now_ms.saturating_add(STOP_RETRY_MS);
+            if let Some(side) = self.host.as_mut() {
+                side.arriving = Some((act, from, again));
+            }
             return;
         }
         if let Some(side) = self.host.as_mut() {
             side.arriving = None;
+            side.arriving_stop_sent = false;
         }
         if let Some(rule) = self.host_rule_mut() {
             rule.ended();
@@ -535,18 +550,22 @@ impl LiveDevice {
             if matches!(command, Command::Adopt(_)) && let Some(side) = self.host.as_mut() {
                 // The sound is due 20 s after the loading began.
                 side.arriving = Some((act, Some(from), now_ms.saturating_add(START_MS)));
+                side.arriving_stop_sent = false;
             }
         }
     }
 
-    /// A take ("This phone") loaded here: a deliberate start, its age from the press (4.7).
-    pub(super) fn took(&mut self, paused: bool, pressed_ms: u64, from: DeviceId) {
+    /// A take ("This phone") loaded here: a deliberate start, its age from the press (4.7). Its
+    /// twenty seconds to sound run from the load, as a give's do (LATER 4); the load itself
+    /// comes within the thirty seconds of the whole move from the press (`finish_pull`).
+    pub(super) fn took(&mut self, paused: bool, pressed_ms: u64, from: DeviceId, loaded_ms: u64) {
         if let Some(act) = self.mint()
             && let Some(rule) = self.host_rule_mut()
         {
             rule.activate(act, pressed_ms, true, paused);
             if !paused && let Some(side) = self.host.as_mut() {
-                side.arriving = Some((act, Some(from), pressed_ms.saturating_add(START_MS)));
+                side.arriving = Some((act, Some(from), loaded_ms.saturating_add(START_MS)));
+                side.arriving_stop_sent = false;
             }
         }
     }
