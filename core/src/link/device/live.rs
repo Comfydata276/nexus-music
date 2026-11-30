@@ -1220,12 +1220,15 @@ impl LiveDevice {
         if !self.authorized(target, turn) {
             return None;
         }
-        let Some(nonce) = nonce else { return Some(vec![LiveEffect::Say(words::no_random(self.here))]) };
-        if let Some(heard) = &peer.state
-            && heard.state.speaks != SPEAKS
-        {
-            return Some(vec![LiveEffect::Say(words::update_to_move(&peer.name, heard.state.speaks, self.here))]);
+        if let Some(heard) = &peer.state {
+            if heard.state.speaks != SPEAKS {
+                return Some(vec![LiveEffect::Say(words::update_to_move(&peer.name, heard.state.speaks, self.here))]);
+            }
+            if heard.fresh(turn.now_ms) && !heard.state.playing {
+                return None;
+            }
         }
+        let Some(nonce) = nonce else { return Some(vec![LiveEffect::Say(words::no_random(self.here))]) };
         if !self.steer(target, turn) {
             return Some(vec![LiveEffect::Say(words::NOT_HERE.into())]);
         }

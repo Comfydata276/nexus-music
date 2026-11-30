@@ -665,6 +665,32 @@ fn continue_here_uses_play_here_for_the_exact_live_queue_source() {
 }
 
 #[test]
+fn continue_here_uses_the_saved_queue_when_the_source_is_paused_or_gone() {
+    let (mut giver, mut taker) = pair();
+    giver.player.facts.playing = false;
+    taker.hear(&mut giver, Want::Brief);
+
+    let source = giver.own.device;
+    assert!(taker.turn(NOW, |device, turn| device.continue_from(source, Some(nonce(10)), turn)).is_none());
+    assert_eq!(taker.device.selected_peer(), None);
+    let absent = DeviceId::new(source.get() + 50).unwrap();
+    assert!(taker.turn(NOW, |device, turn| device.continue_from(absent, Some(nonce(11)), turn)).is_none());
+}
+
+#[test]
+fn continue_here_reports_an_incompatible_source_without_starting_the_saved_queue() {
+    let (mut giver, mut taker) = pair();
+    taker.hear(&mut giver, Want::Brief);
+    let source = peer(taker.line, &giver.own);
+    let heard = taker.device.peer_mut(source).unwrap().state.as_mut().unwrap();
+    heard.state.speaks = SPEAKS + 1;
+
+    let effects = taker.turn(NOW, |device, turn| device.continue_from(source.device, Some(nonce(10)), turn)).unwrap();
+    assert!(matches!(&effects[..], [LiveEffect::Say(note)] if note.contains("update") || note.contains("Update")));
+    assert_eq!(taker.device.selected_peer(), None);
+}
+
+#[test]
 fn play_here_pressed_before_first_full_waits_and_pulls_once() {
     let (mut giver, mut taker) = pair();
     taker.hear(&mut giver, Want::Brief);
