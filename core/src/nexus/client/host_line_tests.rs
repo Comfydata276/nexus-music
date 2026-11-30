@@ -129,15 +129,38 @@ fn only_the_latest_unsent_state_is_written() {
 
 #[test]
 fn the_age_is_worked_out_at_the_write() {
-    let (mut client, scope, open) = start_host(u64::MAX, play(1, 1));
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
     let pending = first_report(&mut client, open);
-    assert_eq!(grant(&mut client, pending, 900).0.age_ms, Some(899));
-    let pending = send(&report(&mut client, scope, 1_000, play(2, 1_200)));
-    assert_eq!(grant(&mut client, pending, 1_050).0.age_ms, None);
+    assert_eq!(grant(&mut client, pending, 900).0.age_ms, Some(900));
+    let pending = send(&report(&mut client, scope, 1_000, play(2, 1_040)));
+    assert_eq!(grant(&mut client, pending, 1_050).0.age_ms, None, "future when reported, even after the clock catches up");
     word(&mut client, open.line, 1_051, 2, 2);
     let pending = send(&report(&mut client, scope, 25_000, play(3, 1_000)));
     // A much later clock sample includes suspend time, but keeps the original instant.
     assert_eq!(grant(&mut client, pending, 25_900).0.age_ms, Some(24_900));
+}
+
+#[test]
+fn a_regressed_clock_cannot_make_an_old_sample_look_like_a_start_from_this_boot() {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 5));
+    let pending = first_report(&mut client, open);
+    report(&mut client, scope, 200, play(1, 5));
+    let (sound, write) = grant(&mut client, pending, 20);
+    assert_eq!(sound.age_ms, None);
+    assert_eq!(write.write_by_ms, 2_020);
+}
+
+#[test]
+fn every_report_grant_has_a_write_limit_inside_the_watchdog() {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+    let initial = first_report(&mut client, open);
+    let retried = send(&drive(&mut client, 4_500, LineEvent::Tick { scope }));
+    assert_ne!(initial, retried);
+    let (sound, write) = grant(&mut client, retried, 4_700);
+    assert_eq!(sound.age_ms, Some(4_700));
+    assert_eq!(write.write_by_ms, 5_002);
+    assert_eq!(write.close_by_ms, None);
+    assert!(cancelled(&drive(&mut client, write.write_by_ms, LineEvent::Tick { scope }), open.line));
 }
 
 #[test]
@@ -341,6 +364,7 @@ fn leaving_is_written_before_close_and_uses_the_eligibility_deadline() {
     let permit = send(&leaving);
     let (sound, write) = grant(&mut client, permit, until - 1_999);
     assert!(sound.leaving);
+    assert_eq!(write.write_by_ms, until);
     assert_eq!(write.close_by_ms, Some(until));
     assert!(drive(&mut client, until - 1_998, LineEvent::Tick { scope }).effects.is_empty());
     let closed = host_event(&mut client, until - 1_997, HostLineEvent::Written { permit });
@@ -431,7 +455,8 @@ fn explicit_leaving_with_an_open_ended_policy_has_a_bounded_write() {
     let permit = send(&report(&mut client, scope, 103, request));
     let (sound, write) = grant(&mut client, permit, 104);
     assert!(sound.leaving);
-    assert_eq!(write.close_by_ms, Some(5_103));
+    assert_eq!(write.write_by_ms, 2_104);
+    assert_eq!(write.close_by_ms, Some(write.write_by_ms));
     assert!(cancelled(&host_event(&mut client, 105, HostLineEvent::Written { permit }), open.line));
     assert!(opens(&report(&mut client, scope, 106, play(1, 106))));
 }
@@ -458,6 +483,7 @@ fn json_one_host_events_and_report_grants_are_typed() {
     let send = &grant["line_send"]["report"];
     assert_eq!(send["write"]["permit"], json!(first));
     assert_eq!(send["write"]["seq"], 1);
+    assert_eq!(send["write"]["write_by_ms"], 2_101);
     assert_eq!(send["write"]["report"], json!(play(1, 0)));
     assert!(matches!(ClientFrame::read(send["body"].as_str().unwrap().as_bytes()),
         Ok(ClientFrame::Sound(line::Sound { seq: 1, age_ms: Some(101), .. }))));

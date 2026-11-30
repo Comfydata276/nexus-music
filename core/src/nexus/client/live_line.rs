@@ -1,5 +1,5 @@
-//! Live-line authority beside the ordinary request machine. All times with an
-//! `at_ms` suffix come from one monotonic clock supplied by the driver.
+//! Live-line authority beside the ordinary request machine. All monotonic
+//! milliseconds use the driver's clock for this boot that counts through sleep.
 
 use super::*;
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
@@ -11,6 +11,7 @@ const JUDGE_WITHIN_MS: u64 = 5_000;
 const REPORT_WITHIN_MS: u64 = 5_000;
 const REPORT_PERMIT_MS: u64 = 1_000;
 const REPORT_SPACING_MS: u64 = 100;
+const REPORT_WRITE_MS: u64 = 2_000;
 const LEAVE_BEFORE_MS: u64 = 2_000;
 const MAX_UNSEEN_REPORTS: usize = line::MAX_MESSAGES_PER_SECOND * (REPORT_WITHIN_MS as usize / 1_000);
 // A Sound has two u64s, an optional u64 age, and five booleans.
@@ -50,18 +51,20 @@ pub struct LineReport {
     pub car: bool,
     pub deliberate: bool,
     pub leaving: bool,
-    /// Start instant from the same sleep-inclusive monotonic clock as `at_ms`.
+    /// Start from this boot's sleep-inclusive clock, as for every line `at_ms`.
+    /// Use Android `elapsedRealtime` or Windows `GetTickCount64`. Use `None`
+    /// if the boot or clock cannot be established, including a restored sample.
     pub started_at_ms: Option<u64>,
 }
 
 impl LineReport {
-    fn sound(self, seq: u64, at_ms: u64) -> line::Sound {
+    fn sound(self, seq: u64, at_ms: Option<u64>) -> line::Sound {
         line::Sound {
             seq,
             act: self.act,
             sounding: self.sounding,
             holding: self.holding,
-            age_ms: self.started_at_ms.and_then(|started| at_ms.checked_sub(started)),
+            age_ms: at_ms.zip(self.started_at_ms).and_then(|(now, started)| now.checked_sub(started)),
             car: self.car,
             deliberate: self.deliberate,
             leaving: self.leaving,
@@ -69,7 +72,7 @@ impl LineReport {
     }
 
     fn valid(self) -> bool {
-        self.sound(1, u64::MAX).check().is_ok()
+        self.sound(1, Some(u64::MAX)).check().is_ok()
     }
 }
 
@@ -118,7 +121,10 @@ pub struct LineReportWrite {
     pub permit: LinePermit,
     pub seq: u64,
     pub report: LineReport,
-    /// A terminal send must complete before this exclusive deadline.
+    /// Finish writing before this exclusive instant on the same clock as the grant.
+    /// Return NotWritten if no write was attempted. Close on an incomplete write.
+    pub write_by_ms: u64,
+    /// A terminal send closes by the same deadline as its write.
     pub close_by_ms: Option<u64>,
 }
 
@@ -782,11 +788,14 @@ impl Client {
 
     /// Test and consume one live send permit. Each worker must call this under
     /// the account driver lock immediately before its actual upgrade or write.
+    /// Sample the sleep-inclusive line clock in that turn.
     pub fn waits_for_line(&mut self, permit: LinePermit, at_ms: u64) -> Option<LineSend> {
         if !self.line.accepts(permit.line) {
             return None;
         }
-        self.line.at_ms = self.line.at_ms.max(at_ms);
+        let sampled_at = at_ms;
+        let age_at = (sampled_at >= self.line.at_ms).then_some(sampled_at);
+        self.line.at_ms = self.line.at_ms.max(sampled_at);
         let at_ms = self.line.at_ms;
         let allowed_at_write = self.steering_allowed(permit.line, at_ms);
         let policy = self.line.policy.as_ref()?;
@@ -804,11 +813,15 @@ impl Client {
                 let mut report = policy.report?;
                 let owed_since = host.owed_since?;
                 report.leaving = policy.leaving(at_ms);
-                let close_by_ms = report.leaving.then(|| {
-                    policy.until.filter(|until| *until != u64::MAX)
-                        .unwrap_or_else(|| owed_since.saturating_add(REPORT_WITHIN_MS))
-                });
-                let body = ClientFrame::Sound(report.sound(ticket.seq, at_ms)).encode().ok()?;
+                let eligible_until = policy.until?;
+                let limit = if report.leaving && eligible_until != u64::MAX {
+                    eligible_until
+                } else {
+                    host.report_due()?
+                };
+                let write_by_ms = sampled_at.saturating_add(REPORT_WRITE_MS).min(eligible_until).min(limit);
+                let close_by_ms = report.leaving.then_some(write_by_ms);
+                let body = ClientFrame::Sound(report.sound(ticket.seq, age_at)).encode().ok()?;
                 let text = std::str::from_utf8(body.bytes()).ok()?;
                 host.owed_since = None;
                 host.next_report_at = at_ms.saturating_add(REPORT_SPACING_MS);
@@ -818,7 +831,7 @@ impl Client {
                 *sent = at_ms;
                 return Some(LineSend::Report {
                     body: Hidden(Zeroizing::new(text.to_owned())),
-                    write: LineReportWrite { permit, seq: ticket.seq, report, close_by_ms },
+                    write: LineReportWrite { permit, seq: ticket.seq, report, write_by_ms, close_by_ms },
                 });
             }
         }
@@ -905,7 +918,10 @@ impl Client {
             })
     }
 
-    pub fn line_happened(&mut self, event: LineEvent, at_ms: u64, given: &Given) -> LineUpdate {
+    pub fn line_happened(&mut self, mut event: LineEvent, at_ms: u64, given: &Given) -> LineUpdate {
+        if let LineEvent::Host(HostLineEvent::Configure { report, .. } | HostLineEvent::Report { report, .. }) = &mut event {
+            report.started_at_ms = report.started_at_ms.filter(|started| *started <= at_ms);
+        }
         let mut update = LineUpdate::default();
         self.fence_line();
         let current = match &event {
