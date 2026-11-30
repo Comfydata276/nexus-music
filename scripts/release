@@ -21,6 +21,18 @@ if gh release view "v$version" >/dev/null 2>&1; then
   echo "Version $version is already released. Bump the version in Cargo.toml." >&2
   exit 1
 fi
+# A beta (a pre-release) holds its tag too, and so does a tag with no release.
+set +e
+git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null
+tagged=$?
+set -e
+if [ "$tagged" -eq 0 ]; then
+  echo "Version $version already has a tag on GitHub (a beta, perhaps). Bump the version in Cargo.toml." >&2
+  exit 1
+elif [ "$tagged" -ne 2 ]; then
+  echo "Couldn't ask GitHub for its tags. Nothing was published." >&2
+  exit 1
+fi
 
 # Nothing is published that doesn't build cleanly and pass its tests.
 scripts/check

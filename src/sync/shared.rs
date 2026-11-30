@@ -823,7 +823,9 @@ impl Controller {
     }
 
     fn suspend_shared_network(&self) {
-        if let Some(network) = self.sharing.network.borrow_mut().take() {
+        // Taken first: no borrow of the cell is held while the rest is cleared.
+        let network = self.sharing.network.borrow_mut().take();
+        if let Some(network) = network {
             network.stop();
             crate::nexus::set_sharing(network.scope(), false);
             self.sharing.network_serial.set(self.sharing.network_serial.get().wrapping_add(1));

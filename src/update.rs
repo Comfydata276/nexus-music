@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use nexus_core::update::{DETAILS, INSTALLER, REPO, Source};
+use nexus_core::update::{self, DETAILS, INSTALLER, REPO, Source};
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use serde::Deserialize;
@@ -18,6 +18,9 @@ pub struct Release {
     /// The release's page on GitHub, for copies that can't update themselves.
     pub page: String,
     pub installer: Option<Installer>,
+    /// A GitHub pre-release, offered on the beta channel only.
+    pub beta: bool,
+    pub chosen: update::Version,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +39,23 @@ struct ApiRelease {
     assets: Vec<ApiAsset>,
 }
 
+/// An entry of the releases list. One GitHub sends without its flags is passed over.
+#[derive(Deserialize)]
+struct ListedRelease {
+    #[serde(flatten)]
+    release: ApiRelease,
+    prerelease: bool,
+    draft: bool,
+    html_url: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ListEntry {
+    Release(ListedRelease),
+    Other(serde::de::IgnoredAny),
+}
+
 #[derive(Deserialize)]
 struct ApiAsset {
     name: String,
@@ -43,6 +63,11 @@ struct ApiAsset {
     size: u64,
     #[serde(default)]
     digest: Option<String>,
+}
+
+/// This copy was built by `scripts/release-beta`.
+pub fn built_as_beta() -> bool {
+    option_env!("NEXUS_BUILD_CHANNEL") == Some("beta")
 }
 
 /// The updater always sees redirects itself. Its agent carries no account credentials.
@@ -62,38 +87,31 @@ fn agent() -> ureq::Agent {
     agent_config(RootCerts::PlatformVerifier).build().into()
 }
 
-/// Splits "v1.2.3" into its numbers.
-fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = text.trim().trim_start_matches('v').splitn(3, '.');
-    let mut next = || parts.next()?.trim().parse::<u32>().ok();
-    Some((next()?, next()?, next()?))
+fn listed<'a>(api: &'a ApiRelease, prerelease: bool, draft: bool, page: &'a str) -> update::Listed<'a> {
+    let assets = api.assets.iter().map(|asset| update::Asset {
+        name: &asset.name,
+        url: &asset.browser_download_url,
+        size: asset.size,
+        digest: asset.digest.as_deref(),
+    });
+    update::Listed { tag: &api.tag_name, prerelease, draft, assets: assets.collect(), page }
 }
 
-pub fn is_newer(candidate: &str, current: &str) -> bool {
-    match (parse_version(candidate), parse_version(current)) {
-        (Some(candidate), Some(current)) => candidate > current,
-        _ => false,
-    }
-}
-
-fn release_from(api: ApiRelease) -> Option<Release> {
-    let (major, minor, patch) = parse_version(&api.tag_name)?;
+/// The offer for the release core chose, with the installer core chose (by its place).
+fn release_from(api: ApiRelease, chosen: update::Chosen) -> Release {
+    let (major, minor, patch) = chosen.version;
     let version = format!("{major}.{minor}.{patch}");
     let page = format!("https://github.com/{REPO}/releases/tag/v{version}");
-    let installer = api
-        .assets
-        .into_iter()
-        .find(|asset| {
-            let name = asset.name.to_lowercase();
-            name.contains("setup") && name.ends_with(".exe")
-        })
+    let installer = chosen
+        .installer
+        .and_then(|index| api.assets.into_iter().nth(index))
         .map(|asset| Installer {
             sha256: asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).map(str::to_lowercase),
             url: asset.browser_download_url,
             name: asset.name,
             size: asset.size,
         });
-    Some(Release { version, page, installer })
+    Release { version, page, installer, beta: chosen.beta, chosen: chosen.version }
 }
 
 #[derive(Debug, PartialEq)]
@@ -205,12 +223,22 @@ fn get(
     }
 }
 
-/// The newest published release, if it is newer than this copy.
-pub fn check() -> Result<Option<Release>, CheckError> {
-    check_at(&agent(), DETAILS, &format!("https://api.github.com/repos/{REPO}/releases/latest"), Duration::from_secs(20))
+/// Where a check starts: the latest release on the stable channel (as before the channels),
+/// the first page of all releases on the beta channel.
+fn check_url(beta: bool) -> String {
+    if beta {
+        format!("https://api.github.com/repos/{REPO}/releases?per_page={}", update::LIST_PAGE)
+    } else {
+        format!("https://api.github.com/repos/{REPO}/releases/latest")
+    }
 }
 
-fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Duration) -> Result<Option<Release>, CheckError> {
+/// The newest published release, if it is newer than this copy. `beta` is the channel.
+pub fn check(beta: bool) -> Result<Option<Release>, CheckError> {
+    check_at(&agent(), DETAILS, &check_url(beta), Duration::from_secs(20), beta)
+}
+
+fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Duration, beta: bool) -> Result<Option<Release>, CheckError> {
     let deadline = Instant::now() + budget;
     let response = get(agent, source, start, deadline, None)?;
     match response.status().as_u16() {
@@ -218,12 +246,30 @@ fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Durati
         200 => {}
         status => return Err(CheckError::Status(status)),
     }
-    let api = serde_json::from_reader(response.into_body().into_reader());
+    let reader = response.into_body().into_reader();
+    let installed = env!("CARGO_PKG_VERSION");
+    if !beta {
+        let api: Result<ApiRelease, _> = serde_json::from_reader(reader);
+        if Instant::now() >= deadline {
+            return Err(CheckError::TimedOut);
+        }
+        // GitHub's latest release is never a draft or a pre-release.
+        let api = api.map_err(|_| CheckError::InvalidRelease)?;
+        let chosen = update::choose(&[listed(&api, false, false, "")], installed, false);
+        return Ok(chosen.map(|chosen| release_from(api, chosen)));
+    }
+    let list: Result<Vec<ListEntry>, _> = serde_json::from_reader(reader);
     if Instant::now() >= deadline {
         return Err(CheckError::TimedOut);
     }
-    let release = release_from(api.map_err(|_| CheckError::InvalidRelease)?);
-    Ok(release.filter(|release| is_newer(&release.version, env!("CARGO_PKG_VERSION"))))
+    let mut list: Vec<ListedRelease> = list
+        .map_err(|_| CheckError::InvalidRelease)?
+        .into_iter()
+        .filter_map(|entry| match entry { ListEntry::Release(release) => Some(release), ListEntry::Other(_) => None })
+        .collect();
+    let view: Vec<_> = list.iter().map(|entry| listed(&entry.release, entry.prerelease, entry.draft, &entry.html_url)).collect();
+    let Some(chosen) = update::choose(&view, installed, true) else { return Ok(None) };
+    Ok(Some(release_from(list.swap_remove(chosen.index).release, chosen)))
 }
 
 const NO_CHECKSUM: &str =
@@ -331,13 +377,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compares_versions_by_number() {
-        assert!(is_newer("v0.4.0", "0.3.0"));
-        assert!(is_newer("0.10.0", "0.9.5"));
-        assert!(is_newer("1.0.0", "0.99.99"));
-        assert!(!is_newer("0.3.0", "0.3.0"));
-        assert!(!is_newer("0.2.9", "0.3.0"));
-        assert!(!is_newer("nightly", "0.3.0"));
+    fn the_stable_channel_asks_for_what_it_asked_before() {
+        assert_eq!(check_url(false), "https://api.github.com/repos/Comfydata276/nexus-music/releases/latest");
+        assert_eq!(check_url(true), "https://api.github.com/repos/Comfydata276/nexus-music/releases?per_page=10");
+        for beta in [false, true] {
+            assert_eq!(DETAILS.start(&check_url(beta)).unwrap().wire(), check_url(beta));
+        }
     }
 
     #[test]
@@ -349,7 +394,9 @@ mod tests {
                  "digest":"sha256:ABCDEF"}]}"#,
         )
         .unwrap();
-        let release = release_from(api).unwrap();
+        let chosen = update::choose(&[listed(&api, false, false, "")], "0.3.0", false).unwrap();
+        let release = release_from(api, chosen);
+        assert!(!release.beta);
         assert_eq!(release.version, "0.4.0");
         let installer = release.installer.unwrap();
         assert_eq!(installer.name, "NexusMusic-Setup-0.4.0.exe");
