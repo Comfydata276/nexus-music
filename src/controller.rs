@@ -1080,6 +1080,7 @@ impl Controller {
             return self.toast("The mini player couldn't be opened.");
         }
         self.mini_open.set(true);
+        self.sync_mini();
         // The colours of its title bar can only be set once it's on screen.
         self.apply_theme();
         self.ui.window().set_minimized(true);

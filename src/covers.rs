@@ -2,7 +2,7 @@
 //! in-memory cache.
 //!
 //! The interface asks for art from inside property bindings, so `get` must answer at once.
-//! A miss returns nothing, starts a load, and bumps `Covers.rev` when the picture is ready,
+//! A miss lends whatever copy is ready and starts a load. When the new picture arrives it bumps `Covers.rev`,
 //! which makes every binding that reads it ask again.
 
 use std::cell::{Cell, RefCell};
@@ -80,9 +80,9 @@ impl Covers {
         let key = (id.to_string(), size.bucket());
         let now = self.clock.get() + 1;
         self.clock.set(now);
-        if let Some(entry) = self.cache.borrow_mut().get_mut(&key).filter(|entry| entry.edge >= size.edge()) {
-            entry.used = now;
-            return entry.image.clone();
+        let (picture, ready) = self.remembered(&key, size, now);
+        if ready {
+            return picture;
         }
         let resting = self.failed.borrow().get(&key).is_some_and(|at| at.elapsed() < RETRY_AFTER);
         if !resting && let Some(client) = ctl.client()
@@ -94,17 +94,30 @@ impl Covers {
                 post(move |ctl| ctl.covers.finish(ctl, key, size, loaded));
             });
         }
-        // Other uses can lend an image if it already has enough pixels.
+        picture
+    }
+
+    fn remembered(&self, key: &Key, size: CoverSize, now: u64) -> (Image, bool) {
         let mut cache = self.cache.borrow_mut();
-        for other in FALLBACK_BUCKETS {
-            if let Some(entry) = cache.get_mut(&(id.to_string(), other))
-                .filter(|entry| entry.image.size().width.min(entry.image.size().height) >= size.edge())
-            {
-                entry.used = now;
-                return entry.image.clone();
-            }
+        if let Some(entry) = cache.get_mut(key).filter(|entry| entry.edge >= size.edge()) {
+            entry.used = now;
+            return (entry.image.clone(), true);
         }
-        Image::default()
+
+        // A cached cover stays visible across a resize or a move to another display.
+        let best = FALLBACK_BUCKETS.into_iter()
+            .map(|bucket| (key.0.clone(), bucket))
+            .filter_map(|variant| {
+                let extent = cache.get(&variant)?.image.size();
+                Some((extent.width.min(extent.height), variant))
+            })
+            .max_by_key(|(edge, _)| *edge);
+        if let Some((_, variant)) = best {
+            let entry = cache.get_mut(&variant).unwrap();
+            entry.used = now;
+            return (entry.image.clone(), false);
+        }
+        (Image::default(), false)
     }
 
     /// The wash colour for a cover, or a neutral plum until it has loaded.
@@ -352,6 +365,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cover_stays_visible_when_the_window_grows_shrinks_or_changes_scale() {
+        let covers = Covers::new(PathBuf::new());
+        let key = ("album".to_owned(), MEDIUM);
+        let pixels = SharedPixelBuffer::<Rgba8Pixel>::new(192, 192);
+        covers.cache.borrow_mut().insert(key.clone(), Entry {
+            image: Image::from_rgba8(pixels), edge: 192, weight: 0, used: 0,
+        });
+        for (edge, ready) in [(190, true), (193, false), (180, true), (240, false)] {
+            let size = CoverSize::new(edge, 200);
+            let (image, already_large_enough) = covers.remembered(&key, size, 1);
+            assert_eq!(image.size().width, 192);
+            assert_eq!(already_large_enough, ready);
+        }
+        let size = CoverSize::new(420, 440);
+        let (image, ready) = covers.remembered(&("album".into(), size.bucket()), size, 2);
+        assert_eq!(image.size().width, 192);
+        assert!(!ready);
+    }
+
+    #[test]
     fn a_shrunk_cover_keeps_its_previous_share_of_the_cache() {
         let dir = std::env::temp_dir().join(format!("nexus-covers-weight-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -364,7 +397,7 @@ mod tests {
         let grid = load(&client, &dir, "al-1", CoverSize::new(192, 200)).unwrap();
         let album = load(&client, &dir, "al-1", CoverSize::new(232, 232)).unwrap();
         assert_eq!(grid.pixels.width(), 192);
-        assert_eq!(album.pixels.width(), 232);
+        assert_eq!(album.pixels.width(), 256);
         assert_eq!(grid.weight, 320 * 320 * 4);
         assert_eq!(grid.weight, album.weight);
         assert_eq!(grid.tint, album.tint);

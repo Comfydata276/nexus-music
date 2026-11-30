@@ -1,5 +1,6 @@
 //! Decoded artwork for a square destination. Sizes here are in physical pixels.
 
+const EDGE_STEP: u32 = 32;
 const THUMBNAIL: u32 = 96;
 pub const MEDIUM: u32 = 320;
 const LARGE: u32 = 640;
@@ -19,6 +20,7 @@ impl CoverSize {
             111..=420 => MEDIUM,
             _ => LARGE,
         };
+        let edge = edge.checked_next_multiple_of(EDGE_STEP).unwrap_or(u32::MAX);
         Self { edge, bucket }
     }
 
@@ -66,16 +68,16 @@ mod tests {
 
     #[test]
     fn the_grid_uses_enough_physical_pixels_at_each_scale() {
-        for (drawing, old_request, supply) in [
-            (192, 200, 320),
-            (240, 250, 320),
-            (288, 300, 320),
-            (384, 400, 640),
+        for (drawing, old_request, supply, decoded) in [
+            (192, 200, 320, 192),
+            (240, 250, 320, 256),
+            (288, 300, 320, 288),
+            (384, 400, 640, 384),
         ] {
             let size = CoverSize::new(drawing, old_request);
             assert_eq!(size.bucket(), MEDIUM);
             assert_eq!(size.source(), supply);
-            assert_eq!(size.dimensions(supply, supply), (drawing, drawing));
+            assert_eq!(size.dimensions(supply, supply), (decoded, decoded));
         }
     }
 
@@ -84,10 +86,10 @@ mod tests {
         let large = CoverSize::new(1040, 1280);
         assert_eq!(large.source(), 1280);
         assert_eq!(large.dimensions(640, 640), (640, 640));
-        assert_eq!(large.dimensions(1540, 1280), (1252, 1040));
+        assert_eq!(large.dimensions(1540, 1280), (1271, 1056));
         let small = CoverSize::new(56, 64);
         assert_eq!(small.source(), 320);
-        assert_eq!(small.dimensions(321, 240), (75, 56));
+        assert_eq!(small.dimensions(321, 240), (86, 64));
         assert_eq!(small.old_thumbnail(320, 320), Some(96));
     }
 }
