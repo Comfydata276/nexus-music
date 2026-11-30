@@ -184,9 +184,200 @@ pub fn choose(listed: &[Listed<'_>], installed: &str, beta: bool) -> Option<Chos
     best
 }
 
+/// An offer on screen: its version, whether it is a beta, and a number of its own, so a
+/// download for an offer that was withdrawn and made again is still a stale one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Offer {
+    pub version: Version,
+    pub beta: bool,
+    serial: u64,
+}
+
+/// What a check's answer did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answered {
+    /// The channel changed after the check began: the answer is dropped.
+    Stale,
+    /// This is on offer now; `new` when it wasn't already.
+    Offered { offer: Offer, new: bool },
+    /// Nothing newer: no offer.
+    Latest,
+}
+
+/// What became of a finished download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Downloaded {
+    /// Still the offer, and allowed on the chosen channel: run it.
+    Install,
+    /// Withdrawn, replaced or no longer allowed: delete the file; run nothing and open no
+    /// page. `held_busy` when this download was still the one marked as running.
+    Superseded { held_busy: bool },
+}
+
+/// The offer, the checks and the download, as one: what may be installed is decided here.
+#[derive(Debug, Default)]
+pub struct Offers {
+    offer: Option<Offer>,
+    serials: u64,
+    /// Bumped by every change of channel; a check carries the value it began with.
+    generation: u64,
+    downloading: Option<u64>,
+}
+
+impl Offers {
+    pub fn offer(&self) -> Option<Offer> {
+        self.offer
+    }
+
+    /// A download is running for the offer.
+    pub fn busy(&self) -> bool {
+        self.downloading.is_some()
+    }
+
+    /// What a check starting now carries back with its answer.
+    pub fn ticket(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn answered(&mut self, ticket: u64, found: Option<(Version, bool)>) -> Answered {
+        if ticket != self.generation {
+            return Answered::Stale;
+        }
+        let Some((version, beta)) = found else {
+            self.offer = None;
+            return Answered::Latest;
+        };
+        if let Some(offer) = self.offer.filter(|offer| offer.version == version && offer.beta == beta) {
+            return Answered::Offered { offer, new: false };
+        }
+        self.serials += 1;
+        let offer = Offer { version, beta, serial: self.serials };
+        self.offer = Some(offer);
+        Answered::Offered { offer, new: true }
+    }
+
+    /// Either channel chosen: checks under way are dropped when they answer, and choosing
+    /// Stable takes back a beta on offer, even one being downloaded. True when it did.
+    pub fn channel_changed(&mut self, beta: bool) -> bool {
+        self.generation += 1;
+        let withdraw = !beta && self.offer.is_some_and(|offer| offer.beta);
+        if withdraw {
+            self.offer = None;
+            self.downloading = None;
+        }
+        withdraw
+    }
+
+    /// Whether `offer` may be installed or its page opened while `beta_channel` is chosen.
+    pub fn allowed(&self, offer: Offer, beta_channel: bool) -> bool {
+        self.offer == Some(offer) && (!offer.beta || beta_channel)
+    }
+
+    /// The offer to download, unless one is running or it isn't allowed.
+    pub fn start_download(&mut self, beta_channel: bool) -> Option<Offer> {
+        let offer = self.offer.filter(|offer| self.downloading.is_none() && self.allowed(*offer, beta_channel))?;
+        self.downloading = Some(offer.serial);
+        Some(offer)
+    }
+
+    /// A download for `fetched` ended (verified or not); checked on the window's thread
+    /// immediately before anything is run or shown for it.
+    pub fn download_done(&mut self, fetched: Offer, beta_channel: bool) -> Downloaded {
+        let held_busy = self.downloading == Some(fetched.serial);
+        if held_busy {
+            self.downloading = None;
+        }
+        if held_busy && self.allowed(fetched, beta_channel) {
+            Downloaded::Install
+        } else {
+            Downloaded::Superseded { held_busy }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn offered(offers: &mut Offers, version: Version, beta: bool) -> Offer {
+        match offers.answered(offers.ticket(), Some((version, beta))) {
+            Answered::Offered { offer, .. } => offer,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The review's case: fetched under Beta, Stable chosen during the download, nothing runs
+    /// and no page opens for it.
+    #[test]
+    fn a_beta_fetched_before_stable_was_chosen_is_never_installed() {
+        let mut offers = Offers::default();
+        let beta = offered(&mut offers, (0, 41, 7), true);
+        assert_eq!(offers.start_download(true), Some(beta));
+        assert!(offers.busy());
+        assert!(offers.channel_changed(false));
+        assert!(!offers.busy() && offers.offer().is_none());
+        assert_eq!(offers.download_done(beta, false), Downloaded::Superseded { held_busy: false });
+        assert!(!offers.allowed(beta, false) && !offers.allowed(beta, true));
+        // Beta chosen again and the same beta offered again: the old download is still stale.
+        offers.channel_changed(true);
+        let again = offered(&mut offers, (0, 41, 7), true);
+        assert_ne!(again, beta);
+        assert_eq!(offers.download_done(beta, true), Downloaded::Superseded { held_busy: false });
+        // Stable chosen after the download finished, before the window's turn: still nothing.
+        assert_eq!(offers.start_download(true), Some(again));
+        offers.channel_changed(false);
+        assert_eq!(offers.download_done(again, false), Downloaded::Superseded { held_busy: false });
+    }
+
+    #[test]
+    fn a_beta_on_offer_is_not_started_on_stable_and_a_release_carries_on() {
+        let mut offers = Offers::default();
+        let beta = offered(&mut offers, (0, 41, 7), true);
+        // However Stable came to be chosen, the install action refuses a beta.
+        assert_eq!(offers.start_download(false), None);
+        assert!(!offers.allowed(beta, false));
+        // A release on offer is not withdrawn by either choice and installs.
+        let mut offers = Offers::default();
+        let release = offered(&mut offers, (0, 41, 6), false);
+        assert_eq!(offers.start_download(false), Some(release));
+        assert!(!offers.channel_changed(true));
+        assert!(!offers.channel_changed(false));
+        assert_eq!(offers.download_done(release, false), Downloaded::Install);
+        assert!(!offers.busy());
+    }
+
+    #[test]
+    fn a_check_that_began_before_a_change_of_channel_is_dropped() {
+        let mut offers = Offers::default();
+        let stable_check = offers.ticket();
+        offers.channel_changed(true);
+        let beta = offered(&mut offers, (0, 41, 7), true);
+        // The late Stable answer neither replaces nor withdraws the beta.
+        assert_eq!(offers.answered(stable_check, None), Answered::Stale);
+        assert_eq!(offers.answered(stable_check, Some(((0, 41, 6), false))), Answered::Stale);
+        assert_eq!(offers.offer(), Some(beta));
+        // A late Beta answer after Stable is chosen offers nothing.
+        let beta_check = offers.ticket();
+        offers.channel_changed(false);
+        assert_eq!(offers.answered(beta_check, Some(((0, 41, 7), true))), Answered::Stale);
+        assert_eq!(offers.offer(), None);
+    }
+
+    #[test]
+    fn a_new_offer_during_a_download_makes_it_stale_and_the_same_one_does_not() {
+        let mut offers = Offers::default();
+        let first = offered(&mut offers, (0, 41, 6), false);
+        assert_eq!(offers.start_download(false), Some(first));
+        assert_eq!(offers.start_download(false), None, "one download at a time");
+        assert_eq!(offers.answered(offers.ticket(), Some(((0, 41, 6), false))), Answered::Offered { offer: first, new: false });
+        assert_eq!(offers.download_done(first, false), Downloaded::Install);
+        assert_eq!(offers.start_download(false), Some(first));
+        offered(&mut offers, (0, 41, 7), false);
+        assert_eq!(offers.download_done(first, false), Downloaded::Superseded { held_busy: true });
+        assert!(!offers.busy());
+        assert_eq!(offers.answered(offers.ticket(), None), Answered::Latest);
+        assert_eq!(offers.offer(), None);
+    }
 
     fn leak(text: String) -> &'static str {
         Box::leak(text.into_boxed_str())

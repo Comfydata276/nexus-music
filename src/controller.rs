@@ -13,6 +13,7 @@ use crate::diagnostics::{self, FaultPlace, FaultShape};
 use crate::audio::engine::Engine;
 use crate::audio::dsp::{EQ_BANDS, EQ_RANGE};
 use crate::config::{self, EQ_PRESETS, Paths, QUALITIES, Settings, VOLUME_LEVELS};
+use nexus_core::update::{Answered, Downloaded};
 use crate::covers::Covers;
 use crate::pages::{self, CardData, Kind, PageData};
 use crate::playback::Playback;
@@ -469,7 +470,7 @@ pub struct Controller {
     pub devices: RefCell<Vec<(String, String)>>,
     /// The newer release found by the last check, if any.
     update: RefCell<Option<crate::update::Release>>,
-    update_busy: Cell<bool>,
+    offers: RefCell<nexus_core::update::Offers>,
     #[cfg(windows)]
     tray: RefCell<Option<ui::Tray>>,
     /// The small player's window, once it's been opened, and whether it's showing.
@@ -635,7 +636,7 @@ impl Controller {
             output_exclusive: Cell::new(false),
             devices: RefCell::default(),
             update: RefCell::new(None),
-            update_busy: Cell::new(false),
+            offers: RefCell::new(Default::default()),
             #[cfg(windows)]
             tray: RefCell::new(None),
             mini: RefCell::new(None),
@@ -1227,7 +1228,7 @@ impl Controller {
         if !manual && (!self.settings.borrow().check_updates || self.settings.borrow().offline) {
             return;
         }
-        if self.update_busy.get() {
+        if self.offers.borrow().busy() {
             return;
         }
         let page = self.ui.global::<ui::Settings>();
@@ -1235,19 +1236,33 @@ impl Controller {
             page.set_update_status("Checking…".into());
         }
         let beta = self.settings.borrow().beta_channel();
+        let ticket = self.offers.borrow().ticket();
         self.api_pool.spawn(move || {
             let result = crate::update::check(beta);
             post(move |ctl| {
                 let page = ctl.ui.global::<ui::Settings>();
-                // Stable was chosen while this looked at betas: what it found is not offered.
-                if beta && !ctl.settings.borrow().beta_channel() {
-                    return;
-                }
                 if let Err(reason) = &result {
                     diagnostics::fault(FaultPlace::Updates, reason.fault_shape());
                 }
-                match result {
-                    Ok(Some(release)) => {
+                let found = match &result {
+                    Ok(release) => release.as_ref().map(|release| (release.chosen, release.beta)),
+                    Err(_) => {
+                        // Errors change no offer; a check begun before a change of channel says nothing.
+                        if ctl.offers.borrow().ticket() != ticket {
+                            return;
+                        }
+                        if let Err(reason) = result {
+                            if manual || reason == crate::update::CheckError::Refused {
+                                page.set_update_status(format!("Couldn't check for updates. {reason}").into());
+                            }
+                        }
+                        return;
+                    }
+                };
+                let answered = ctl.offers.borrow_mut().answered(ticket, found);
+                match (answered, result) {
+                    (Answered::Stale, _) => {}
+                    (Answered::Offered { .. }, Ok(Some(release))) => {
                         page.set_update_download_failed(false);
                         page.set_update_version(release.version.as_str().into());
                         let named = if release.beta { "Beta" } else { "Version" };
@@ -1265,39 +1280,47 @@ impl Controller {
                         }
                         *ctl.update.borrow_mut() = Some(release);
                     }
-                    Ok(None) => {
-                        *ctl.update.borrow_mut() = None;
-                        page.set_update_version("".into());
+                    _ => {
+                        ctl.clear_update_offer();
                         page.set_update_status("You have the latest version.".into());
-                        ctl.ui.global::<ui::App>().set_update_available(false);
                     }
-                    Err(reason) if manual || reason == crate::update::CheckError::Refused => {
-                        page.set_update_status(format!("Couldn't check for updates. {reason}").into());
-                    }
-                    Err(_) => {}
                 }
             });
         });
     }
 
-    /// Beta is looked at from the next check. Stable takes back a beta on offer at once and
-    /// never goes down: the release on offer, if any, stays.
+    /// No offer on screen: no version, no button, no dot on the cog.
+    fn clear_update_offer(&self) {
+        *self.update.borrow_mut() = None;
+        let page = self.ui.global::<ui::Settings>();
+        page.set_update_version("".into());
+        page.set_update_status("".into());
+        page.set_update_download_failed(false);
+        page.set_update_busy(false);
+        self.ui.global::<ui::App>().set_update_available(false);
+    }
+
+    /// Beta is looked at from the next check. Stable takes back a beta on offer at once, even
+    /// one being downloaded, and never goes down: a release on offer stays. Either choice
+    /// drops the answers of checks already under way.
     fn set_update_channel(self: &Rc<Self>, beta: bool) {
         self.change_setting(true, |s| s.update_channel = config::UPDATE_CHANNELS[beta as usize].into());
-        let offered_beta = self.update.borrow().as_ref().is_some_and(|release| release.beta);
-        if !beta && offered_beta && !self.update_busy.get() {
-            *self.update.borrow_mut() = None;
-            let page = self.ui.global::<ui::Settings>();
-            page.set_update_version("".into());
+        let page = self.ui.global::<ui::Settings>();
+        if self.offers.borrow_mut().channel_changed(beta) {
+            self.clear_update_offer();
+        } else if page.get_update_status() == "Checking…" {
             page.set_update_status("".into());
-            page.set_update_download_failed(false);
-            self.ui.global::<ui::App>().set_update_available(false);
         }
     }
 
-    /// Downloads the new version's installer and hands over to it.
+    /// Downloads the new version's installer and hands over to it. Only the offer on screen,
+    /// and a beta only while Beta is chosen (`Offers` decides), is run or opened.
     fn install_update(self: &Rc<Self>) {
         let Some(release) = self.update.borrow().clone() else { return };
+        let beta = self.settings.borrow().beta_channel();
+        let Some(offer) = self.offers.borrow().offer().filter(|offer| self.offers.borrow().allowed(*offer, beta)) else {
+            return self.clear_update_offer();
+        };
         let page = self.ui.global::<ui::Settings>();
         if page.get_update_download_failed() {
             return crate::update::open_in_browser(&release.page);
@@ -1307,7 +1330,7 @@ impl Controller {
             // A portable copy, or a release without an installer: show where to get it.
             _ => return crate::update::open_in_browser(&release.page),
         };
-        if self.update_busy.replace(true) {
+        if self.offers.borrow_mut().start_download(beta) != Some(offer) {
             return;
         }
         page.set_update_busy(true);
@@ -1319,19 +1342,32 @@ impl Controller {
                 if percent != last {
                     last = percent;
                     post(move |ctl| {
-                        let text = format!("Downloading the update… {percent}%");
-                        ctl.ui.global::<ui::Settings>().set_update_status(text.into());
+                        if ctl.offers.borrow().offer() == Some(offer) {
+                            let text = format!("Downloading the update… {percent}%");
+                            ctl.ui.global::<ui::Settings>().set_update_status(text.into());
+                        }
                     });
                 }
             });
             post(move |ctl| {
                 let page = ctl.ui.global::<ui::Settings>();
+                // Checked here, on the window's thread, immediately before anything is run.
+                let beta = ctl.settings.borrow().beta_channel();
+                let done = ctl.offers.borrow_mut().download_done(offer, beta);
+                if let Downloaded::Superseded { held_busy } = done {
+                    if let Ok(path) = &result {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    if held_busy {
+                        page.set_update_busy(false);
+                    }
+                    return;
+                }
+                page.set_update_busy(false);
                 let path = match result {
                     Ok(path) => path,
                     Err(error) => {
                         diagnostics::fault(FaultPlace::Updates, error.shape);
-                        ctl.update_busy.set(false);
-                        page.set_update_busy(false);
                         page.set_update_download_failed(true);
                         page.set_update_status("The update couldn't be downloaded. Get it from the release page.".into());
                         return;
@@ -1345,8 +1381,6 @@ impl Controller {
                     Ok(()) => ctl.quit(),
                     Err(reason) => {
                         diagnostics::fault(FaultPlace::Updates, FaultShape::Unavailable);
-                        ctl.update_busy.set(false);
-                        page.set_update_busy(false);
                         // Don't leave the user stuck: the same file is one click away in a browser.
                         page.set_update_status(format!("Couldn't start the installer: {reason} The download page has been opened instead.").into());
                         if let Some(release) = ctl.update.borrow().as_ref() {

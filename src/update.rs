@@ -20,6 +20,7 @@ pub struct Release {
     pub installer: Option<Installer>,
     /// A GitHub pre-release, offered on the beta channel only.
     pub beta: bool,
+    pub chosen: update::Version,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,7 +111,7 @@ fn release_from(api: ApiRelease, chosen: update::Chosen) -> Release {
             name: asset.name,
             size: asset.size,
         });
-    Release { version, page, installer, beta: chosen.beta }
+    Release { version, page, installer, beta: chosen.beta, chosen: chosen.version }
 }
 
 #[derive(Debug, PartialEq)]
