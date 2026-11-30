@@ -496,11 +496,11 @@ export component Field inherits Rectangle {
     in property <string> hide-secret-label: App.hide-password-words;
     property <bool> secret: self.input-type == InputType.password;
     property <bool> revealed;
-    property <bool> has-secret-focus: input.has-focus || eye.has-focus;
     property <int> wipe: App.form-wipe;
-    changed has-secret-focus => {
-        if !self.has-secret-focus { self.revealed = false; }
+    changed input-focus => {
+        if !self.input-focus { self.revealed = false; }
     }
+    property <bool> input-focus: input.has-focus;
     changed text => {
         if self.text == "" { self.revealed = false; }
     }
@@ -523,8 +523,7 @@ export component Field inherits Rectangle {
 
     HorizontalLayout {
         padding-left: 14px;
-        padding-right: root.secret ? 5px : 14px;
-        spacing: root.secret ? 6px : 0px;
+        padding-right: root.secret ? 45px : 14px;
 
         // A field is as wide as its place in the layout, whatever is typed in it: long
         // text scrolls inside the field and never pushes the layout wider.
@@ -599,41 +598,31 @@ export component Field inherits Rectangle {
             }
         }
 
-        eye := FocusScope {
-            visible: root.secret;
-            enabled: root.secret;
-            width: root.secret ? 34px : 0px;
-            height: 34px;
-            focus-on-click: false;
-            accessible-role: button;
-            accessible-label: root.revealed ? root.hide-secret-label : root.show-secret-label;
-            accessible-action-default => { self.toggle(); }
-            function toggle() {
-                self.focus();
-                if root.text != "" { root.revealed = !root.revealed; }
-            }
-            key-pressed(event) => {
-                if event.text == " " || event.text == Key.Return {
-                    self.toggle();
-                    return accept;
-                }
-                return reject;
-            }
+    }
 
-            Rectangle {
-                border-radius: 6px;
-                border-width: eye.has-focus ? 1px : 0px;
-                border-color: Theme.accent-bright;
-                background: peek.has-hover ? Theme.hover : transparent;
-                Icon {
-                    source: root.revealed ? Icons.eye-off : Icons.eye;
-                    tint: eye.has-focus || peek.has-hover ? Theme.text : Theme.muted;
-                }
-                peek := TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { eye.toggle(); }
-                }
-            }
+    eye := Rectangle {
+        visible: root.secret;
+        width: 34px;
+        height: 34px;
+        x: parent.width - self.width - 5px;
+        y: (parent.height - self.height) / 2;
+        border-radius: 6px;
+        background: peek.has-hover ? Theme.hover : transparent;
+        accessible-role: button;
+        accessible-label: root.revealed ? root.hide-secret-label : root.show-secret-label;
+        accessible-action-default => { self.toggle(); }
+        function toggle() {
+            input.focus();
+            if root.text != "" { root.revealed = !root.revealed; }
+        }
+        Icon {
+            source: root.revealed ? Icons.eye-off : Icons.eye;
+            tint: peek.has-hover ? Theme.text : Theme.muted;
+        }
+        peek := TouchArea {
+            enabled: root.secret;
+            mouse-cursor: pointer;
+            clicked => { eye.toggle(); }
         }
     }
 }

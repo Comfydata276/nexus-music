@@ -31,7 +31,7 @@ pub const TOP_SONGS_TITLE: &str = "Top songs";
 pub const UNNAMED_PLAYLIST: &str = "Playlist name unavailable";
 pub const UPDATE_SERVER: &str = "Update your Nexus server to see account-wide stats.";
 pub const CAPABILITY: &str = "stats_overview";
-pub const RECORDING_COPIES: &str = "Your server's admin can see what you listened to and keep a copy. You can delete your listening history from Your stats. The server keeps its nightly backups for seven nights. Copies already taken stay with whoever took them.";
+pub const RECORDING_COPIES: &str = "Your server's admin can see what you listened to and keep a copy. You can delete your listening history in Settings under Account. The server keeps its nightly backups for seven nights. Copies already taken stay with whoever took them.";
 pub const CHECKING: &str = "Getting your stats from your Nexus server…";
 pub const UNREACHABLE: &str = "Couldn't reach your Nexus server. Try again when it's available.";
 pub const OFFLINE: &str = "Turn off Offline mode to see your stats.";
@@ -71,6 +71,12 @@ fn midnight<T: TimeZone>(day: NaiveDate, zone: &T) -> u64 {
         let local = midnight.checked_add_signed(TimeDelta::minutes(minute))?;
         zone.from_local_datetime(&local).earliest()
     }).map_or(0, |at| at.timestamp_millis().max(0) as u64)
+}
+
+/// The signed change mark advances on listening writes from any device. The
+/// account-management revision in StatsPage does not track those writes.
+pub fn overview_changed(cached_change: u64, observed_change: u64) -> bool {
+    observed_change > cached_change
 }
 
 /// Use the viewer's local calendar, including its offset at each boundary.
@@ -425,4 +431,17 @@ mod tests {
         }
     }
 
+}
+
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::overview_changed;
+
+    #[test]
+    fn only_a_newer_checked_store_revision_needs_another_overview() {
+        assert!(!overview_changed(11, 10));
+        assert!(!overview_changed(11, 11));
+        assert!(overview_changed(11, 12));
+    }
 }

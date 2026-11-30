@@ -397,6 +397,10 @@ export component MainWindow inherits Window {
             if event.modifiers.control || event.modifiers.meta {
                 return reject;
             }
+            // Settings fields use normal Tab traversal even while the queue is visible.
+            if event.text == Key.Tab && App.route == "settings" {
+                return reject;
+            }
             // Tab or F6 moves the arrow keys between the page and the queue panel.
             if (event.text == Key.Tab || event.text == Key.F6) && !event.modifiers.alt && root.queue-usable {
                 App.keys-in-queue = !App.keys-in-queue;

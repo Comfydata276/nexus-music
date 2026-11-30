@@ -46,7 +46,7 @@ pub(super) enum Mode {
 pub(super) fn mode(kept: bool, development: bool, capability: Option<bool>) -> Mode {
     match (kept, development, capability) {
         (_, true, Some(true)) => Mode::Shared,
-        (true, _, _) => Mode::Paused,
+        (true, _, _) | (false, true, Some(false)) => Mode::Paused,
         (false, true, None) => Mode::AwaitHello,
         _ => Mode::Released,
     }
@@ -291,11 +291,11 @@ impl Profile {
     ) -> Self {
         let tag = released.account();
         if !Self::inherits(scope, folder, decision, released) {
-            return Self::new(scope, step::Choices::default(), notes::Kept::default(), released.sync);
+            return Self::new(scope, step::Choices::default(), notes::Kept::default(), true);
         }
         let mut choices = released.choices.clone();
         choices.waiting.retain(|edit| edit.account == tag);
-        let mut profile = Self::new(scope, choices, added, released.sync);
+        let mut profile = Self::new(scope, choices, added, true);
         profile.released_tag = Some(tag);
         profile
     }

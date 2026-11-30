@@ -209,6 +209,14 @@ pub struct App {
     pub device_name: Name,
 }
 
+impl App {
+    pub fn pc_name(chosen: &str, computer: &str) -> Name {
+        [chosen.trim(), computer.trim(), "Windows PC"].into_iter()
+            .find_map(Name::new).expect("the default device name is valid")
+    }
+}
+
+
 /// Handed in with every call: the time, and fresh random bytes.
 #[derive(Debug, Clone)]
 pub struct Given {
@@ -371,6 +379,9 @@ pub struct Saved {
     pub notice: Option<String>,
     #[serde(skip_serializing_if = "is_initial_notice_version")]
     pub notice_version: u32,
+    /// Highest previous recording notice accepted on this device for this account.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub prior_notice_version: u32,
     /// The session. `None` after "the server's data was put back": the music login stays,
     /// and plays, until the person signs in again.
     pub session: Option<Session>,
@@ -378,6 +389,21 @@ pub struct Saved {
     pub sign_out: Option<SignOutNote>,
     /// The music login, with its number (9.4).
     pub music: Option<MusicLogin>,
+}
+
+fn is_zero(version: &u32) -> bool {
+    *version == 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordingScope {
+    None,
+    Listening,
+    ListeningWithGenres,
+}
+
+fn highest_notice(seen: &[NoticeSeen], owner: JournalAccount) -> u32 {
+    seen.iter().filter(|seen| seen.owner == owner).map(|seen| seen.version).max().unwrap_or(0)
 }
 
 impl Saved {
@@ -393,8 +419,27 @@ impl Saved {
         self.recording_notice().filter(|_| self.notice.is_none())
     }
 
+    /// The terms this account has accepted so far, even when the next notice waits.
+    pub fn highest_recording_acknowledgement(&self) -> Option<NoticeSeen> {
+        let current = self.recording_notice()?;
+        let version = if self.notice.is_none() {
+            self.prior_notice_version.max(current.version)
+        } else {
+            self.prior_notice_version
+        };
+        (version != 0).then_some(NoticeSeen { version, ..current })
+    }
+
+    pub fn recording_scope(&self) -> RecordingScope {
+        match self.highest_recording_acknowledgement().map(|seen| seen.version) {
+            None => RecordingScope::None,
+            Some(version) if version >= account::Notice::GENRES_VERSION => RecordingScope::ListeningWithGenres,
+            Some(_) => RecordingScope::Listening,
+        }
+    }
+
     pub fn recording_genres_acknowledged(&self) -> bool {
-        self.recording_notice_acknowledged().is_some_and(|seen| seen.version >= account::Notice::GENRES_VERSION)
+        self.recording_scope() == RecordingScope::ListeningWithGenres
     }
 
 }
@@ -839,11 +884,19 @@ pub struct Shown {
     pub who: Option<String>,
     /// A sentence about the music login, when there is something to say (6.3, 9.4).
     pub music: Option<String>,
+    /// A music sign-in problem the person can act on now.
+    #[serde(skip)]
+    pub music_needs_attention: bool,
     /// The car's short line while a login is set aside (6.3): "Online music is unavailable
     /// until your sign-in is renewed".
     pub car: Option<String>,
     /// What this server records (13.6), to be shown until seen.
     pub notice: Option<String>,
+    /// Version for the current account's About page.
+    #[serde(skip)]
+    pub recording_notice_version: Option<u32>,
+    #[serde(skip)]
+    pub recording_notice_last_known: bool,
     pub devices: DevicesShown,
     pub password: PasswordShown,
     /// The phone is to show its screen that explains and asks for the local-network
@@ -1031,6 +1084,7 @@ struct Live {
     device_secret: Option<DeviceKey>,
     saved: Option<Saved>,
     notice_seen: Vec<NoticeSeen>,
+    offered_notice_version: Option<u32>,
     notes: Vec<Note>,
     flight: Vec<Flight>,
     form: Form,
@@ -1051,7 +1105,7 @@ struct Live {
     renewal: Renewal,
     devices: Devices,
     password: PasswordShown,
-    music_words: Option<String>,
+    music_state: Option<words::Music>,
     /// The handed music server's address leads inside and the permission is not held.
     music_blocked: bool,
     /// The music login's number this device knows of: the one held, or the one an answer
@@ -1297,6 +1351,7 @@ impl Saved {
             change: self.change,
             notice: self.notice.clone(),
             notice_version: self.notice_version,
+            prior_notice_version: self.prior_notice_version,
             session: self.session.clone(),
             sign_out: self.sign_out.as_ref().map(copy_note),
             music: self.music.as_ref().map(copy),
@@ -1435,12 +1490,14 @@ impl Client {
         if let Some(found) = saved.as_mut().filter(|saved| saved.session.is_some())
             && let Some(key) = found.recording_notice()
         {
-            if notice_seen.contains(&key) {
-                if found.notice.take().is_some() {
-                    out.push(Do::Keep(Keep::Saved(found.copy())));
-                }
-            } else if found.notice.is_none() {
+            let highest = highest_notice(&notice_seen, key.owner).max(found.prior_notice_version);
+            let closed = highest >= key.version && found.notice.take().is_some();
+            if found.notice.is_none() && !notice_seen.contains(&key) {
                 notice_seen.push(key);
+            }
+            if closed || (found.notice.is_some() && highest > found.prior_notice_version) {
+                found.prior_notice_version = highest;
+                out.push(Do::Keep(Keep::Saved(found.copy())));
             }
         }
         // A note that cannot be told, is too old to matter, or is past the four newest, is
@@ -1476,6 +1533,7 @@ impl Client {
             device_secret,
             saved,
             notice_seen,
+            offered_notice_version: None,
             notes: kept_notes,
             flight: Vec::new(),
             form,
@@ -1488,7 +1546,7 @@ impl Client {
             renewal: Renewal::default(),
             devices: Devices::not_asked(),
             password: PasswordShown::idle(),
-            music_words: None,
+            music_state: None,
             music_blocked: false,
             music_seen,
             too_old: None,

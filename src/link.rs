@@ -21,7 +21,7 @@ use nexus_core::link::{
     words::{self, Here},
 };
 use nexus_core::nexus::{
-    account::DeviceKind,
+    account::{DeviceId, DeviceKind},
     client::{DeviceRow, LineEffect, LineEvent},
     line::{Nonce, PlaceList},
 };
@@ -57,6 +57,7 @@ pub(crate) struct Link {
     account: Cell<Option<u64>>,
     mark: RefCell<Option<MarkAttempt>>,
     lookup: Cell<bool>,
+    applying_continue: Cell<bool>,
     news: RefCell<News>,
     telling: RefCell<VecDeque<LivePeer>>,
 }
@@ -76,6 +77,7 @@ impl Link {
             account: Cell::new(None),
             mark: RefCell::default(),
             lookup: Cell::new(false),
+            applying_continue: Cell::new(false),
             news: RefCell::default(),
             telling: RefCell::default(),
         }
@@ -176,7 +178,7 @@ impl Controller {
     }
 
     pub(crate) fn link_tick(self: &Rc<Self>) {
-        if !enabled() || !self.settings.borrow().link_my_devices {
+        if !enabled() {
             return;
         }
         self.link_account();
@@ -227,23 +229,32 @@ impl Controller {
                 LiveEffect::Work { id, command: Command::Adopt(adopt) } => self.link_find(id, adopt.songs, Find::Adopt),
                 LiveEffect::Work { id, .. } => self.link_finish(id, Find::Add, Songs::default()),
                 LiveEffect::LoadPull { id, queue } => self.link_find(id, queue.songs, Find::Pull),
+                LiveEffect::ContinueSaved(id) => self.shared_queue_continued(id.nonce, true),
+                LiveEffect::Continued(id) => self.shared_queue_continued(id.nonce, false),
                 LiveEffect::WriteMark(request) => self.write_link_mark(request),
                 LiveEffect::PauseMarked(key) => self.link_turn(|device, turn| device.pause_marked(key, turn)),
                 LiveEffect::UndoMark(key) => self.undo_link_mark(key),
                 LiveEffect::Say(words) => {
                     self.ui.global::<ui::Linked>().set_note(words.as_str().into());
-                    self.toast_link(words);
+                    self.toast_note(words);
                 }
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
             }
         }
+        if let Some(nonce) = self.shared_queue_continuing()
+            && !self.link.device.as_ref().is_some_and(|device| device.borrow().continuing(nonce))
+        {
+            self.shared_queue_continue_ended(nonce);
+        }
     }
 
     fn link_finish(self: &Rc<Self>, id: AskId, purpose: Find, songs: Songs) {
+        self.link.applying_continue.set(matches!(purpose, Find::Pull) && self.shared_queue_continuing() == Some(id.nonce));
         let effects = self.link_with(&songs, |device, turn| match purpose {
             Find::Add | Find::Adopt => device.finish(id, &songs, &[], turn),
             Find::Pull => device.finish_pull(id, &songs, turn),
         });
+        self.link.applying_continue.set(false);
         if let Some(effects) = effects {
             self.link_effects(effects);
         }
@@ -354,7 +365,7 @@ impl Controller {
 
     pub(crate) fn link_choice(&self) -> LinkChoice {
         let Some(device) = &self.link.device else { return LinkChoice::Local(None) };
-        if !self.settings.borrow().link_my_devices {
+        if self.is_offline() || !self.ui.global::<ui::Linked>().get_available() {
             return LinkChoice::Local(None);
         }
         let mut device = device.borrow_mut();
@@ -387,7 +398,7 @@ impl Controller {
     }
 
     pub(crate) fn link_audio_started(self: &Rc<Self>) {
-        if !enabled() || !self.settings.borrow().link_my_devices
+        if !enabled() || self.is_offline()
             || self.link.device.as_ref().is_none_or(|device| device.try_borrow().is_err())
         {
             return;
@@ -443,7 +454,7 @@ impl Controller {
 
     fn link_choose(self: &Rc<Self>, key: &str, pause: bool) {
         let peer = self.link.rows.borrow().iter().find(|(place, _)| key == place).map(|(_, peer)| *peer);
-        let Some(peer) = peer else { return self.toast_link(words::STEERING_VIEW_CHANGED) };
+        let Some(peer) = peer else { return self.toast_note(words::STEERING_VIEW_CHANGED) };
         self.link_turn(|device, turn| {
             let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
             if pause {
@@ -452,6 +463,24 @@ impl Controller {
                 device.choose(peer, false, nonce, turn)
             }
         });
+    }
+
+    pub(crate) fn link_continue_from(self: &Rc<Self>, source: DeviceId, revision: u64) -> bool {
+        let nonce = nonce();
+        let Some(effects) = self.link_with(&Songs::default(), |device, turn| device.continue_from(source, nonce, turn)).flatten() else {
+            self.show_link();
+            return false;
+        };
+        if let Some(nonce) = nonce {
+            self.shared_queue_continue_started(nonce, revision);
+        }
+        self.link_effects(effects);
+        self.show_link();
+        true
+    }
+
+    pub(crate) fn link_applying_continue(&self) -> bool {
+        self.link.applying_continue.get()
     }
 
     pub(crate) fn link_let_go(self: &Rc<Self>) {
@@ -476,12 +505,10 @@ impl Controller {
         let capability = account.and_then(|(_, capability)| capability);
         let available = capability == Some(true);
         global.set_available(available);
-        global.set_on(available && self.settings.borrow().link_my_devices);
-        let settings = self.ui.global::<ui::Settings>();
-        settings.set_link_devices(self.settings.borrow().link_my_devices);
-        settings.set_nexus_linking_unavailable(capability == Some(false));
+        global.set_on(available);
         if !available {
             global.set_open(false);
+            self.link_let_go();
         }
     }
 
@@ -493,26 +520,11 @@ impl Controller {
         }
     }
 
-    fn set_link_devices(self: &Rc<Self>, enabled: bool) {
-        let Some((scope, Some(true))) = crate::nexus::link_account() else { return };
-        self.settings.borrow_mut().link_my_devices = enabled;
-        crate::nexus::set_steering(scope, enabled);
-        if !enabled {
-            self.ui.global::<ui::Linked>().set_open(false);
-            self.link_let_go();
-        }
-        self.link_account();
-        self.save_settings_in_passing();
-    }
-
     pub(crate) fn wire_link(&self) {
         if !enabled() {
             return;
         }
         let linked = self.ui.global::<ui::Linked>();
-        self.ui.global::<ui::Settings>().on_set_link_devices(|enabled| {
-            crate::controller::with(|ctl| ctl.set_link_devices(enabled));
-        });
         linked.on_opened(|| crate::nexus::request_link_devices());
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });

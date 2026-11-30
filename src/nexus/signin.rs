@@ -43,7 +43,7 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::client::words;
-use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Name, Session, SessionId, SignOutNote, SignOutSecret};
+use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalAccount, JournalDo, Keep, Kept, LineEffect,
     LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
@@ -191,10 +191,10 @@ pub(super) fn line_configuration(event: LineEvent) {
     }
 }
 
-pub(super) fn line_preference(scope: core::AppScope, preference: live::Preference) {
+pub(super) fn set_sharing(scope: core::AppScope, sharing: bool) {
     let mut machine = machine();
     if machine.started && !QUITTING.load(Ordering::SeqCst)
-        && let Some(event) = machine.line.as_mut().and_then(|driver| driver.preference(scope, preference))
+        && let Some(event) = machine.line.as_mut().and_then(|driver| driver.sharing(scope, sharing))
     {
         line_step(&mut machine, event, live::now_ms());
     }
@@ -394,9 +394,8 @@ fn given() -> Given {
 
 /// Who this app is (on the window's thread: the device's name is a setting).
 fn app() -> App {
-    let chosen = crate::controller::with(|ctl| ctl.settings.borrow().device_name.trim().to_string()).unwrap_or_default();
-    let computer = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
-    let device_name = [chosen.as_str(), computer.trim(), "Windows PC"].into_iter().find_map(Name::new).unwrap_or_else(|| Name::new("PC").expect("a name"));
+    let device_name = crate::controller::with(|ctl| crate::config::device_name(&ctl.settings.borrow().device_name))
+        .unwrap_or_else(|| crate::config::device_name(""));
     App { version: Version::parse(env!("CARGO_PKG_VERSION")).expect("the app's own version"), kind: DeviceKind::Pc, device_name }
 }
 
@@ -455,6 +454,7 @@ fn read_saved(value: &serde_json::Value) -> Option<Saved> {
         change: number("change")?,
         notice: text("notice"),
         notice_version: number("notice_version").and_then(|n| n.try_into().ok()).unwrap_or_else(core::initial_notice_version),
+        prior_notice_version: number("prior_notice_version").and_then(|n| n.try_into().ok()).unwrap_or(0),
         session: text("session").and_then(|hex| Session::from_hex(&hex)),
         sign_out: value.get("sign_out").and_then(revoke),
         music,
@@ -542,7 +542,7 @@ fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
         }
     }
     let mut notice_seen = read_notices(paths);
-    if let Some(account) = saved.as_ref().and_then(Saved::recording_notice_acknowledged)
+    if let Some(account) = saved.as_ref().and_then(Saved::highest_recording_acknowledgement)
         && !notice_seen.contains(&account)
     {
         // The previous build kept this acknowledgement in the active session only.
@@ -664,9 +664,7 @@ pub fn install(ui: &ui::MainWindow) {
     OFFLINE.store(offline, Ordering::SeqCst);
     machine().app = Some(app());
     if super::shared_state_enabled() {
-        let steering = crate::link::enabled()
-            && crate::controller::with(|ctl| ctl.settings.borrow().link_my_devices).unwrap_or_default();
-        machine().line = Some(live::Driver::new(steering));
+        machine().line = Some(live::Driver::new(crate::link::enabled()));
         if std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock).is_err() {
             machine().line = None;
         }
@@ -869,10 +867,11 @@ fn perform_line(epoch: u64, effect: LineEffect) {
         LineEffect::Fetch { scope, fetch, kind, cursor } => {
             crate::controller::post(move |ctl| ctl.fetch_shared(scope, fetch, kind, cursor));
         }
-        LineEffect::Show { words, .. } if crate::link::enabled() => {
+        LineEffect::Show { status, words } if crate::link::enabled() => {
+            let notice = if status.needs_attention() { words } else { "" };
             on_window(epoch, move || {
                 crate::controller::with(|ctl| {
-                    ctl.ui.global::<ui::Settings>().set_nexus_live(words.into());
+                    ctl.ui.global::<ui::Settings>().set_nexus_live(notice.into());
                     ctl.link_account();
                 });
             });
@@ -1224,6 +1223,7 @@ fn do_journal(epoch: u64, journal: JournalDo) -> Done {
                 crate::controller::post(move |ctl| {
                     if epoch == epoch_now() && !QUITTING.load(Ordering::SeqCst) {
                         ctl.shared_journal_taken(account, life);
+                        crate::listening::journal_taken(ctl, account, life);
                     }
                 });
             }
@@ -1269,7 +1269,7 @@ fn keep_saved(paths: &config::Paths, epoch: u64, saved: Saved, cause: &Cause) ->
     };
     let record = SignedIn { saved: Some(value), folder, handed_at };
     let Ok(text) = serde_json::to_string(&record).map(Zeroizing::new) else { return false };
-    if let Some(account) = saved.recording_notice_acknowledged() {
+    if let Some(account) = saved.highest_recording_acknowledgement() {
         let mut seen = read_notices(paths);
         if !seen.contains(&account) {
             seen.push(account);
@@ -1656,7 +1656,11 @@ fn show(shown: Shown) {
     }
     settings.set_nexus_row(shown.row.as_str().into());
     settings.set_nexus_who(shown.who.clone().unwrap_or_default().into());
-    settings.set_nexus_music(shown.music.clone().unwrap_or_default().into());
+    let music_message = shown.music.as_deref().unwrap_or_default();
+    if shown.music_needs_attention && app.get_signed_in() && settings.get_nexus_music() != music_message {
+        crate::controller::with(|ctl| ctl.toast_note(music_message));
+    }
+    settings.set_nexus_music(music_message.into());
     let rows: Vec<ui::DeviceRow> = shown
         .devices
         .rows
@@ -1681,6 +1685,16 @@ fn show(shown: Shown) {
     if PASSWORD_RESULT.with(|last| last.replace(result)) != result && !shown.password.words.is_empty() {
         crate::controller::with(|ctl| ctl.toast(shown.password.words.as_str()));
     }
+    let recording = shown.recording_notice_version.map(account::Notice::recording_at);
+    let recording_body = recording.as_ref()
+        .and_then(|notice| notice.as_str().split_once("\n\n").map(|(_, body)| body))
+        .unwrap_or_default();
+    let recording_body = if shown.recording_notice_last_known && !recording_body.is_empty() {
+        format!("Last known version\n\n{recording_body}")
+    } else {
+        recording_body.to_owned()
+    };
+    ui.global::<ui::Listening>().set_recording_notice(recording_body.into());
     // What this server records (13.6): shown whole, in a surface of its own that scrolls,
     // for as long as the machine holds it as not seen; seen only by the person's press (W7c
     // item 10). Whatever sign-in it comes with, the same words included.
@@ -1729,6 +1743,7 @@ mod tests {
             change: 1,
             notice: Some("n".repeat(2048)),
             notice_version: core::initial_notice_version(),
+            prior_notice_version: 0,
             session: Session::from_hex(&"ab".repeat(32)),
             sign_out: Some(SignOutNote { session: SessionId::new(4).unwrap(), secret: SignOutSecret::from_hex(&"cd".repeat(32)).unwrap() }),
             music: Some(music),
@@ -1887,7 +1902,7 @@ mod tests {
         let found = literals(no_music);
         let (heading, body) = ("You're signed in", "Your admin hasn't set your music sign-in yet. Ask them to set it on the Nexus server's admin page.");
         assert_eq!(format!("{heading}. {body}"), "You're signed in. Your admin hasn't set your music sign-in yet. Ask them to set it on the Nexus server's admin page.");
-        let allowed = [heading, body, "Checking…", "Check now", "Offline mode is on.", "Turn off Offline mode"];
+        let allowed = [heading, body, "", "Checking…", "Check now", "Offline mode is on.", "Turn off Offline mode"];
         for literal in &found {
             assert!(allowed.contains(&literal.as_str()), "not one of the words: {literal:?}");
         }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use nexus_core::{
-    nexus::queue::{self, AfterSave, Ownership, Queue, QueueClaim, SharingHere, SharingLook},
+    nexus::{account::DeviceId, queue::{self, AfterSave, Ownership, Queue, QueueClaim, SharingHere, SharingLook}, line::Nonce},
     ways::Owed,
 };
 use crate::config::{QueuePlace, SavedQueue};
@@ -27,6 +27,7 @@ pub(super) struct PlayerSharing {
     clock: Cell<Option<Observation>>,
     sending: RefCell<Option<Arc<AtomicBool>>>,
     offer: RefCell<Option<Offer>>,
+    continuing: Cell<Option<(Nonce, u64)>>,
     settle: slint::Timer,
     sounding: slint::Timer,
     last_resolved: Cell<u64>,
@@ -40,6 +41,7 @@ impl PlayerSharing {
 
 struct Offer {
     revision: u64,
+    source: DeviceId,
     claimed_at: i64,
     queue: Queue,
     resolved: Vec<Option<Song>>,
@@ -53,6 +55,7 @@ impl Controller {
         }
         player.clock.set(None);
         player.revision.set(0);
+        player.continuing.set(None);
         player.dismissed.set(0);
         player.last_resolved.set(0);
         player.sounding.stop();
@@ -90,8 +93,10 @@ impl Controller {
         let generation = fastrand::u64(1..=u64::MAX);
         player.generation.set(Some(generation));
         player.dirty.set(true);
-        player.dismissed.set(player.revision.get());
-        self.clear_shared_offer();
+        if !self.link_applying_continue() {
+            player.dismissed.set(player.revision.get());
+            self.clear_shared_offer();
+        }
         self.settle_shared_queue();
         // A press changes the player before this job runs. Persist the resulting
         // queue even if its content stayed the same, such as Play then Pause.
@@ -405,6 +410,9 @@ impl Controller {
         let here = SharingHere { device, ownership, sounding: self.shared_sounding(), queue: local.as_ref(),
             dismissed_through: player.dismissed.get() };
         let looked = queue::sharing_look(&view, &here, self.queue_clock(network.scope()), chrono::Utc::now().timestamp());
+        if player.continuing.get().is_some() {
+            return revision;
+        }
         let offered = match looked {
             SharingLook::Nothing => {
                 self.clear_shared_offer();
@@ -418,6 +426,7 @@ impl Controller {
         }
         self.clear_shared_offer();
         let claimed_at = offered.claimed_at.earliest;
+        let source = offered.authority.device;
         let queue = offered.authority.queue.clone();
         let client = self.client();
         let known = self.known_shared_songs();
@@ -435,7 +444,7 @@ impl Controller {
                 {
                     return;
                 }
-                let offer = Offer { revision, claimed_at, queue, resolved };
+                let offer = Offer { revision, source, claimed_at, queue, resolved };
                 let Some(title) = ctl.pickup_label(&offer) else {
                     player.last_resolved.set(0);
                     return;
@@ -473,12 +482,52 @@ impl Controller {
             self.clear_shared_offer();
             return true;
         }
-        let offer = self.sharing.player.offer.borrow_mut().take();
-        if let Some(offer) = offer {
-            self.ui.global::<crate::ui::Player>().set_elsewhere("".into());
-            self.pickup_queue(offer);
+        let player = &self.sharing.player;
+        if player.continuing.get().is_some() {
+            return true;
+        }
+        let offered = player.offer.borrow().as_ref().map(|offer| (offer.source, offer.revision));
+        if let Some((source, revision)) = offered
+            && !self.link_continue_from(source, revision)
+        {
+            let offer = player.offer.borrow_mut().take();
+            if let Some(offer) = offer {
+                self.ui.global::<crate::ui::Player>().set_elsewhere("".into());
+                self.pickup_queue(offer);
+            }
         }
         true
+    }
+
+    pub(crate) fn shared_queue_continue_started(&self, nonce: Nonce, revision: u64) {
+        self.sharing.player.continuing.set(Some((nonce, revision)));
+    }
+
+    pub(crate) fn shared_queue_continuing(&self) -> Option<Nonce> {
+        self.sharing.player.continuing.get().map(|(nonce, _)| nonce)
+    }
+
+    pub(crate) fn shared_queue_continue_ended(&self, nonce: Nonce) {
+        let continuing = &self.sharing.player.continuing;
+        if continuing.get().is_some_and(|(active, _)| active == nonce) {
+            continuing.set(None);
+        }
+    }
+
+    pub(crate) fn shared_queue_continued(self: &Rc<Self>, nonce: Nonce, saved: bool) {
+        let player = &self.sharing.player;
+        let Some((_, revision)) = player.continuing.get().filter(|(active, _)| *active == nonce) else { return };
+        player.continuing.set(None);
+        if !saved {
+            player.dismissed.set(player.dismissed.get().max(revision));
+        }
+        let offer = player.offer.borrow_mut().take_if(|offer| offer.revision == revision);
+        if let Some(offer) = offer {
+            self.ui.global::<crate::ui::Player>().set_elsewhere("".into());
+            if saved {
+                self.pickup_queue(offer);
+            }
+        }
     }
 
     fn pickup_queue(self: &Rc<Self>, offer: Offer) {

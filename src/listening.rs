@@ -58,7 +58,6 @@ impl Error {
 }
 
 const REFRESH_EVERY: Duration = Duration::from_secs(20);
-const REUSE_FOR: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReadKey {
@@ -69,8 +68,34 @@ struct ReadKey {
 
 struct Read {
     key: ReadKey,
-    began: Instant,
-    result: Option<Result<stats::Overview, &'static str>>,
+    overview: Option<stats::Overview>,
+    attempted_change: Option<u64>,
+    status: &'static str,
+    in_flight: Option<Instant>,
+    again: bool,
+}
+
+impl Read {
+    fn new(key: ReadKey) -> Self {
+        Self { key, overview: None, attempted_change: None, status: stats::CHECKING, in_flight: None, again: false }
+    }
+
+    fn received(&mut self, result: Result<Option<stats::Overview>, &'static str>) -> bool {
+        match result {
+            Ok(Some(overview)) => {
+                self.overview = Some(overview);
+                self.status = "";
+            }
+            Err(status) => self.status = status,
+            Ok(None) => return false,
+        }
+        true
+    }
+
+    fn render(&self, ctl: &Rc<Controller>, scroll: f32) {
+        let figures = self.overview.as_ref();
+        ctl.render_stats(self.key.period, scroll, figures.and_then(|figures| figures.first_ms), self.status, figures);
+    }
 }
 
 thread_local! {
@@ -81,8 +106,6 @@ thread_local! {
 
 pub(crate) fn install(window: &ui::MainWindow) {
     let pane = window.global::<ui::Listening>();
-    pane.set_recording_copies(stats::RECORDING_COPIES.into());
-    pane.set_refresh_label(stats::REFRESH.into());
     pane.set_delete_label(stats::DELETE_HISTORY.into());
     pane.on_show_recording(|| with(|ctl| {
         ctl.ui.global::<ui::Listening>().set_page("recording".into());
@@ -95,12 +118,6 @@ pub(crate) fn install(window: &ui::MainWindow) {
         pane.set_page("delete".into());
     }).unwrap_or(()));
     pane.on_dismiss(|| with(|ctl| dismiss(&ctl.ui)).unwrap_or(()));
-    pane.on_refresh(|| with(|ctl| {
-        if let Some(Route::Stats(period)) = ctl.current_route() {
-            let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
-            show(ctl, period, scroll, true);
-        }
-    }).unwrap_or(()));
     pane.on_delete(move |password| with(|ctl| {
         if let Some(password) = Password::presented(&password) {
             start_delete(&ctl.ui, password);
@@ -109,24 +126,8 @@ pub(crate) fn install(window: &ui::MainWindow) {
         }
     }).unwrap_or(()));
 
-    // An open page follows plays from other devices and does not retain figures
-    // across a failed read. A hidden app makes no recurring stats requests.
     TIMER.with(|timer| timer.start(slint::TimerMode::Repeated, REFRESH_EVERY, || {
-        with(|ctl| {
-            if !ctl.ui.window().is_visible() {
-                return;
-            }
-            let Some(Route::Stats(period)) = ctl.current_route() else { return };
-            if let Some(context) = online().filter(|_| crate::nexus::stats_overview_supported()) {
-                let key = key(context, period);
-                let ready = READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key && read.result.is_some()));
-                if ready {
-                    start(key);
-                    return;
-                }
-            }
-            show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
-        });
+        with(|ctl| refresh_visible(ctl, false));
     }));
 }
 
@@ -168,22 +169,37 @@ pub(crate) fn session_changed() {
         pane.set_can_delete(online().is_some());
         if let Some(Route::Stats(period)) = ctl.current_route() {
             show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
-        } else if let Some(context) = online().filter(|_| crate::nexus::stats_overview_supported())
-            && READ.with_borrow(Option::is_none)
-        {
-            start(key(context, 0));
         }
     });
 }
 
-pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, force: bool) {
+pub(crate) fn journal_taken(ctl: &Rc<Controller>, account: calls::JournalAccount, life: u64) {
+    if online().is_some_and(|now| now.account == account.account && now.backend == account.backend_id && now.life == life) {
+        refresh_visible(ctl, true);
+    }
+}
+
+fn refresh_visible(ctl: &Rc<Controller>, after_upload: bool) {
+    let window = ctl.ui.window();
+    if !window.is_visible() || window.is_minimized() {
+        return;
+    }
+    if let Some(Route::Stats(period)) = ctl.current_route() {
+        if let Some(now) = online().filter(|_| crate::nexus::stats_overview_supported())
+            && READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key(now, period) && read.overview.is_some()))
+        {
+            start(key(now, period), after_upload);
+        } else {
+            show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), after_upload);
+        }
+    }
+}
+
+pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_upload: bool) {
     let view = ctl.ui.global::<ui::View>();
     view.set_error("".into());
     view.set_loading(false);
-    let pane = ctl.ui.global::<ui::Listening>();
-    let context = calls::current();
-    pane.set_can_delete(online().is_some());
-    let status = match context {
+    let status = match calls::current() {
         None if ctl.ui.global::<ui::App>().get_nexus_signed_in() => stats::UNREACHABLE,
         None => stats::SIGN_IN,
         Some(now) if now.offline => stats::OFFLINE,
@@ -191,90 +207,114 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, force: bool
         Some(_) if !crate::nexus::stats_overview_supported() => stats::UPDATE_SERVER,
         Some(now) => {
             let key = key(now, period);
-            let (used, first) = READ.with_borrow(|read| {
-                let read = read.as_ref().filter(|read| read.key.context == now);
-                let first = read.and_then(|read| read.result.as_ref()?.as_ref().ok()?.first_ms);
-                let Some(read) = read.filter(|read| read.key == key) else { return (false, first) };
-                if read.result.is_none() {
+            READ.with_borrow(|read| {
+                let previous = read.as_ref().filter(|read| read.key.context == now);
+                if let Some(read) = previous.filter(|read| read.key == key) {
+                    read.render(ctl, scroll);
+                } else {
+                    let first = previous.and_then(|read| read.overview.as_ref()).and_then(|figures| figures.first_ms);
                     ctl.render_stats(period, scroll, first, stats::CHECKING, None);
-                    return (true, first);
                 }
-                if !force && read.began.elapsed() < REUSE_FOR {
-                    if let Some(result) = &read.result {
-                        paint(ctl, key, scroll, result);
-                    }
-                    return (true, first);
-                }
-                (false, first)
             });
-            if !used {
-                ctl.render_stats(period, scroll, first, stats::CHECKING, None);
-                start(key);
-            }
+            start(key, after_upload);
             return;
         }
     };
     ctl.render_stats(period, scroll, None, status, None);
 }
 
-fn start(key: ReadKey) {
+pub(crate) fn leave() {
+    READ.with_borrow_mut(|read| {
+        if let Some(read) = read.as_mut() {
+            read.attempted_change = None;
+            read.in_flight = None;
+            read.again = false;
+        }
+    });
+}
+
+fn start(key: ReadKey, after_upload: bool) {
     let began = Instant::now();
-    READ.with_borrow_mut(|read| *read = Some(Read { key, began, result: None }));
+    let Some(mut attempted_change) = READ.with_borrow_mut(|read| {
+        if read.as_ref().is_none_or(|state| state.key != key) {
+            *read = Some(Read::new(key));
+        }
+        let state = read.as_mut()?;
+        if state.in_flight.is_some() {
+            state.again |= after_upload;
+            return None;
+        }
+        state.in_flight = Some(began);
+        Some(state.attempted_change)
+    }) else { return };
     std::thread::spawn(move || {
-        let result = fetch(key);
+        let result = fetch(key, &mut attempted_change);
         post(move |ctl| {
-            if !read_is_current(key, calls::current()) {
+            let current = calls::current();
+            let visible = ctl.current_route() == Some(Route::Stats(key.period));
+            let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
+            if !read_is_current(key, current) {
+                // The checked reply may have moved the account life before
+                // this completion reaches the window. Never apply old figures.
+                let old_read = READ.with_borrow_mut(|read| {
+                    read.take_if(|state| state.key == key && state.in_flight == Some(began)).is_some()
+                });
+                if visible && old_read {
+                    show(ctl, key.period, scroll, false);
+                }
                 return;
             }
-            READ.with_borrow_mut(|read| {
-                let Some(read) = read.as_mut().filter(|read| read.key == key && read.began == began) else { return };
-                if ctl.current_route() == Some(Route::Stats(key.period)) {
-                    let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
-                    paint(ctl, key, scroll, &result);
+            let again = READ.with_borrow_mut(|read| {
+                let Some(read) = read.as_mut().filter(|read| read.key == key && read.in_flight == Some(began)) else { return false };
+                read.attempted_change = attempted_change;
+                if read.received(result) && visible {
+                    read.render(ctl, scroll);
                 }
-                read.result = Some(result);
+                read.in_flight = None;
+                std::mem::take(&mut read.again)
             });
+            if again {
+                refresh_visible(ctl, false);
+            }
         });
     });
 }
 
-fn paint(ctl: &Rc<Controller>, key: ReadKey, scroll: f32, result: &Result<stats::Overview, &'static str>) {
-    match result {
-        Ok(overview) => ctl.render_stats(key.period, scroll, overview.first_ms, "", Some(overview)),
-        Err(status) => ctl.render_stats(key.period, scroll, None, status, None),
+fn take_change(attempted: &mut Option<u64>, observed: u64) -> bool {
+    if attempted.is_some_and(|prior| !stats::overview_changed(prior, observed)) {
+        return false;
+    }
+    *attempted = Some(observed);
+    true
+}
+
+fn fetch(key: ReadKey, attempted_change: &mut Option<u64>) -> Result<Option<stats::Overview>, &'static str> {
+    let context = key.context;
+    let (stamp, _) = read_stats(context).map_err(|_| stats::UNREACHABLE)?;
+    check_stats_life(context, stamp.life)?;
+    // The overview receipt can be newer than its snapshot. Fence attempts at
+    // the revision seen before the read, including when the overview fails.
+    if !take_change(attempted_change, stamp.change) {
+        return Ok(None);
+    }
+    let ask = account::encode(&stats::Request { head: context.head(), span: key.span }).map_err(|_| stats::UNAVAILABLE)?;
+    let answer = calls::post(context, stats::PATH, ask.bytes()).map_err(|_| stats::UNREACHABLE)?;
+    let reply = stats::read_reply(answer.status, &answer.body).map_err(|_| stats::UNAVAILABLE)?;
+    match reply {
+        Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) => Ok(Some(result)),
+        _ => Err(stats::UNAVAILABLE),
     }
 }
 
-fn fetch(key: ReadKey) -> Result<stats::Overview, &'static str> {
-    let context = key.context;
-    let ask = account::encode(&stats::Request { head: context.head(), span: key.span }).map_err(|_| stats::UNAVAILABLE)?;
-    for retry in [true, false] {
-        let answer = calls::post(context, stats::PATH, ask.bytes()).map_err(|_| stats::UNREACHABLE)?;
-        let reply = stats::read_reply(answer.status, &answer.body).map_err(|_| stats::UNAVAILABLE)?;
-        let refusal = match &reply {
-            Reply::Refused(reason) => Some(reason),
-            Reply::RefusedWithReceipt(refused) => Some(refused.reason()),
-            _ => None,
-        };
-        if retry && let Some(account::Refusal::Busy { retry_after_seconds }) = refusal {
-            let wait = retry_after_seconds.map_or(1, |wait| wait.seconds());
-            if wait <= 1 {
-                std::thread::sleep(Duration::from_secs(wait));
-                continue;
-            }
-        }
-        return match reply {
-            Reply::Done { result, receipt } if receipt.stamp.account == context.account
-                && receipt.stamp.backend == context.backend && receipt.stamp.restore == context.restore
-                && receipt.stamp.life == context.life => Ok(result),
-            _ => Err(stats::UNAVAILABLE),
-        };
+fn check_stats_life(context: Context, life: u64) -> Result<(), &'static str> {
+    if life != context.life {
+        return Err(stats::UNAVAILABLE);
     }
-    Err(stats::UNAVAILABLE)
+    Ok(())
 }
 
 fn read_stats(context: Context) -> Result<(Stamp, StatsPage), Error> {
-    let ask = account::encode(&StatsRequest { head: context.head(), after: None }).map_err(|_| Error::Invalid)?;
+    let ask = account::encode(&StatsRequest::summary(context.head())).map_err(|_| Error::Invalid)?;
     let answer = calls::post(context, events::STATS_PATH, ask.bytes())?;
     match events::read_stats_reply(answer.status, &answer.body).map_err(|_| Error::Invalid)? {
         Reply::Done { result, receipt } if receipt.stamp.account == context.account
@@ -304,9 +344,8 @@ fn start_delete(window: &ui::MainWindow, password: Password) {
             let confirmed = matches!((&result, now), (Ok(life), Some(now)) if now.life == *life);
             if confirmed {
                 ctl.clear_listening_history();
-                READ.with_borrow_mut(|read| *read = None);
                 if let Some(Route::Stats(period)) = ctl.current_route() {
-                    ctl.render_stats(period, 0.0, None, stats::empty(period), None);
+                    show(ctl, period, 0.0, false);
                 }
                 ctl.toast(stats::DELETED);
                 dismiss(&ctl.ui);
@@ -384,6 +423,52 @@ mod tests {
         assert!(matches!(check_delete_life(started, started - 1), Err(Error::Transport(TransportError::Stopped))));
         let error = check_delete_life(started, started + 1).unwrap_err();
         assert_eq!(error.words(), "Your listening history was already deleted.");
+    }
+
+    #[test]
+    fn changed_history_life_requires_a_new_read_and_can_show_empty() {
+        let prior = context();
+        let now = Context { life: prior.life + 1, ..prior };
+        let old_key = key(prior, 0);
+        assert!(!read_is_current(old_key, Some(now)));
+        assert_eq!(check_stats_life(prior, now.life), Err(stats::UNAVAILABLE));
+
+        let mut fresh = Read::new(key(now, 0));
+        assert_eq!(fresh.status, stats::CHECKING);
+        assert_eq!(check_stats_life(now, now.life), Ok(()));
+        fresh.received(Ok(Some(stats::Overview::default())));
+        assert_eq!(fresh.status, "");
+        let page = crate::pages::stats_page(0, None, fresh.status, fresh.overview.as_ref(), &[]);
+        assert_eq!(page.empty, stats::empty(0));
+    }
+
+    #[test]
+    fn failed_stats_refresh_keeps_the_figures_and_displays_the_error() {
+        let mut read = Read::new(key(context(), 0));
+        assert!(read.received(Err(stats::UNREACHABLE)));
+        assert_eq!(read.status, stats::UNREACHABLE);
+        assert!(read.overview.is_none());
+
+        let figures = stats::Overview { starts: 3, unique_songs: 2, ..Default::default() };
+        let expected = figures.figures();
+        assert!(read.received(Ok(Some(figures))));
+        assert!(read.received(Err(stats::UNAVAILABLE)));
+        let page = crate::pages::stats_page(0, None, read.status, read.overview.as_ref(), &[]);
+        assert_eq!(page.notice, stats::UNAVAILABLE);
+        assert_eq!(page.stats, expected);
+    }
+
+    #[test]
+    fn a_visible_page_attempts_each_overview_revision_at_most_once() {
+        let mut read = Read::new(key(context(), 0));
+        assert!(take_change(&mut read.attempted_change, 9));
+        read.received(Err(stats::UNAVAILABLE));
+        assert!(!take_change(&mut read.attempted_change, 8));
+        assert!(!take_change(&mut read.attempted_change, 9));
+        assert!(take_change(&mut read.attempted_change, 10));
+        read.received(Ok(Some(stats::Overview::default())));
+        assert!(!take_change(&mut read.attempted_change, 10));
+        assert!(take_change(&mut read.attempted_change, 42));
     }
 
     #[test]

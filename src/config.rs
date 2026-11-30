@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::subsonic::Song;
 
+mod device_name;
+pub(crate) use device_name::device_name;
+
 #[derive(Clone)]
 pub struct Paths {
     pub settings: PathBuf,
@@ -185,10 +188,6 @@ pub struct Settings {
     /// What this device is called in the person's list of devices at the Nexus server; empty
     /// for the computer's name.
     pub device_name: String,
-    /// Allow other devices signed into this Nexus account to steer this PC.
-    pub link_my_devices: bool,
-    /// Share the queue, pins and so on with the app on other devices.
-    pub sync: bool,
     /// A made-up name for this device, so it can tell its own saved queue from others'.
     pub device_id: String,
     /// The id of the playlist that holds what's shared between devices, once known.
@@ -270,8 +269,6 @@ impl Default for Settings {
             cache_ahead: 3,
             request_singles: true,
             device_name: String::new(),
-            link_my_devices: false,
-            sync: true,
             device_id: String::new(),
             sync_playlist: String::new(),
             pins_at: 0,
@@ -404,23 +401,14 @@ pub const EQ_PRESETS: [(&str, [f32; 6]); 10] = [
 impl Settings {
     /// Reads the settings, for a look at one of them. See `load_checked`.
     pub fn load(path: &Path) -> Settings {
-        Settings::read(path).or_else(|| Settings::read(&backup_of(path))).map(|(settings, _)| settings).unwrap_or_default()
+        Settings::read(path).or_else(|| Settings::read(&backup_of(path))).unwrap_or_default()
     }
 
-    fn read(path: &Path) -> Option<(Settings, Option<Vec<u8>>)> {
+    fn read(path: &Path) -> Option<Settings> {
         let bytes = fs::read(path).ok()?;
         let mut settings: Settings = serde_json::from_slice(&bytes).ok()?;
         settings.arrange();
-        let mut file: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-        let migration = if file.get("link_my_devices").is_none() {
-            settings.link_my_devices = file.get("link_devices").and_then(|value| value.as_bool()) == Some(true)
-                && file.get("jam_relay").and_then(|value| value.as_str()).is_some_and(|relay| !relay.trim().is_empty());
-            file["link_my_devices"] = settings.link_my_devices.into();
-            serde_json::to_vec_pretty(&file).ok()
-        } else {
-            None
-        };
-        Some((settings, migration))
+        Some(settings)
     }
 
     /// Brings a file from a version that stamped whole values (0.40.4 and before) under the
@@ -499,19 +487,13 @@ impl Settings {
             // A first run, or the file was deleted to start afresh.
             return (fresh(), None);
         }
-        if let Some((settings, migration)) = Settings::read(path) {
-            if let Some(json) = migration {
-                let _ = write_surely(path, &json);
-            }
+        if let Some(settings) = Settings::read(path) {
             // Good: this is the copy to fall back on next time.
             let _ = fs::copy(path, &backup);
             return (settings, None);
         }
-        if let Some((settings, migration)) = Settings::read(&backup) {
+        if let Some(settings) = Settings::read(&backup) {
             let _ = fs::copy(&backup, path);
-            if let Some(json) = migration {
-                let _ = write_surely(path, &json);
-            }
             return (settings, Some("Your settings file was damaged, so the copy from the last time the app started was used.".into()));
         }
         // Kept under a name of its own (`set_aside`), and said to be only if it was.
@@ -1231,29 +1213,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nexus_linking_carries_over_a_configured_and_enabled_relay() {
-        let dir = std::env::temp_dir().join(format!("nexus-link-settings-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("settings.json");
-        assert!(!Settings::load_checked(&path).0.link_my_devices);
-        for (profile, expected) in [
-            (r#"{"link_devices":true,"jam_relay":"https://relay.example"}"#, true),
-            (r#"{"link_devices":false,"jam_relay":"https://relay.example"}"#, false),
-            (r#"{"link_devices":true,"jam_relay":""}"#, false),
-            (r#"{"link_devices":true}"#, false),
-            (r#"{"link_my_devices":false,"link_devices":true,"jam_relay":"https://relay.example"}"#, false),
-            (r#"{"link_my_devices":true,"link_devices":false}"#, true),
-        ] {
-            fs::write(&path, profile).unwrap();
-            assert_eq!(Settings::load_checked(&path).0.link_my_devices, expected, "{profile}");
-            let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert_eq!(saved["link_my_devices"].as_bool(), Some(expected), "{profile}");
-            saved["link_devices"] = (!expected).into();
-            saved["jam_relay"] = "https://other.example".into();
-            fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-            assert_eq!(Settings::load_checked(&path).0.link_my_devices, expected, "{profile}");
-        }
-        fs::remove_dir_all(dir).unwrap();
+    fn an_old_linking_preference_no_longer_round_trips() {
+        let settings: Settings = serde_json::from_str(r#"{"link_my_devices":false,"sync":false}"#).unwrap();
+        let saved = serde_json::to_value(settings).unwrap();
+        assert!(saved.get("link_my_devices").is_none());
     }
 
     #[test]

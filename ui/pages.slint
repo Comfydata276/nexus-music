@@ -891,22 +891,6 @@ export component StackPage inherits Rectangle {
                     overflow: elide;
                 }
 
-                if App.route == "stats": VerticalLayout {
-                    alignment: center;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        TextButton {
-                            text: Listening.refresh-label;
-                            clicked => { Listening.refresh(); }
-                        }
-                        if App.nexus-signed-in: TextButton {
-                            text: Listening.delete-label;
-                            enabled: Listening.can-delete;
-                            clicked => { Listening.show-delete(); }
-                        }
-                    }
-                }
-
                 if View.action != "": VerticalLayout {
                     alignment: center;
                     TextButton {
@@ -1835,8 +1819,7 @@ component NexusAccount inherits VerticalLayout {
         title: "Nexus server";
         detail: (Settings.nexus-who != "" ? "Signed in as " + Settings.nexus-who + (App.nexus-address != "" ? " at " + App.nexus-address : "") : App.nexus-address)
             + (Settings.nexus-row != "" ? ". " + Settings.nexus-row : "")
-            + (Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "")
-            + (!Linked.available && Settings.nexus-live != "" ? "\n" + Settings.nexus-live : "");
+            + (App.signed-in && Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "");
         if !App.nexus-sign-in-wanted: TextButton {
             text: "Sign out";
             clicked => { App.sign-out(); }
@@ -1917,7 +1900,7 @@ component NexusAccount inherits VerticalLayout {
             max-width: 420px;
 
             Text {
-                text: "Present password";
+                text: "Current password";
                 color: Theme.text;
                 font-size: 13px;
                 font-weight: 600;
@@ -1925,7 +1908,7 @@ component NexusAccount inherits VerticalLayout {
             Field {
                 text <=> password-form.current;
                 input-type: InputType.password;
-                label: "Present password";
+                label: "Current password";
             }
             Text {
                 text: "New password";
@@ -1939,7 +1922,7 @@ component NexusAccount inherits VerticalLayout {
                 label: "New password";
             }
             Text {
-                text: "The new one again";
+                text: "Confirm new password";
                 color: Theme.text;
                 font-size: 13px;
                 font-weight: 600;
@@ -1947,7 +1930,7 @@ component NexusAccount inherits VerticalLayout {
             Field {
                 text <=> password-form.again;
                 input-type: InputType.password;
-                label: "The new one again";
+                label: "Confirm new password";
                 accepted => { password-form.save(); }
             }
             if password-form.match.words != "": PasswordConfirmation {
@@ -2660,6 +2643,15 @@ export component SettingsPage inherits Rectangle {
                     if Settings.tab == 4: VerticalLayout {
                         NexusAccount { }
 
+                        if App.nexus-signed-in: SettingRow {
+                            title: "Listening history";
+                            TextButton {
+                                text: Listening.delete-label;
+                                enabled: Listening.can-delete;
+                                clicked => { Listening.show-delete(); }
+                            }
+                        }
+
                         if Settings.requests-account-note != "": Text {
                             text: Settings.requests-account-note;
                             color: Theme.muted;
@@ -2677,52 +2669,25 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        if Settings.nexus-server != "" && Settings.nexus-for == (App.signed-in ? App.server + "\n" + App.username : ""): SettingRow {
-                            nested: true;
-                            title: "Looked for";
-                            detail: Settings.nexus-server;
-                        }
-
-                        if App.signed-in: SettingRow {
-                            title: "Music server";
-                            detail: "Your Nexus server gave this PC its sign-in at " + App.server + ", as " + App.username + (App.server-version != "" ? ", Navidrome " + App.server-version : "")
-                                + ". No music password is kept on this PC." + (Settings.connection != "" ? " " + Settings.connection : "");
-                        }
-
                         SettingRow {
-                            title: "This PC's name";
+                            title: "Device name";
                             detail: "What it is called in your list of devices. It is sent the next time you sign in.";
                             Field {
                                 width: 220px;
                                 text: Settings.device-name;
-                                label: "This PC's name";
-                                accepted => { Settings.set-device-name(self.text); }
+                                label: "Device name";
+                                accepted => {
+                                    Settings.set-device-name(self.text);
+                                    self.text = Settings.device-name;
+                                }
                             }
                         }
 
-                        if Linked.available: SettingRow {
-                            title: "Link my devices";
-                            detail: "See and control your other devices signed in to this Nexus account."
-                                + (Settings.nexus-live != "" ? "\n" + Settings.nexus-live : "");
-                            Toggle {
-                                on: Settings.link-devices;
-                                label: "Link my devices";
-                                toggled(on) => { Settings.set-link-devices(on); }
-                            }
-                        }
-
-                        if Settings.nexus-linking-unavailable: SettingRow {
-                            title: "Device linking is unavailable.";
-                        }
-
-                        SettingRow {
-                            title: "Keep my devices in step";
-                            detail: "Your queue, Recently played, pinned playlists, each list's shuffle and sort, the dates songs were added and the theme follow you to Nexus Music on other devices." + (Settings.nexus-shared ? " Kept by your Nexus server. Sharing works with Link my devices off." : " Kept on your server in a playlist named “Nexus Music sync”, which other apps will show; leave it be.") + ((Settings.sync || Settings.nexus-shared || Settings.nexus-refusal) && Settings.sync-note != "" ? " " + Settings.sync-note : "");
-                            Toggle {
-                                on: Settings.sync;
-                                label: "Keep my devices in step";
-                                toggled(on) => { Settings.set-sync(on); }
-                            }
+                        if Settings.sync-note != "" || (Linked.available && Settings.nexus-live != ""): Text {
+                            text: Settings.sync-note != "" ? Settings.sync-note : Settings.nexus-live;
+                            color: Theme.muted;
+                            font-size: 13px;
+                            wrap: word-wrap;
                         }
 
                         SettingRow {
@@ -2768,6 +2733,7 @@ export component SettingsPage inherits Rectangle {
                             detail: "See what the server keeps about listening, searches and app activity.";
                             TextButton {
                                 text: "Read";
+                                enabled: Listening.recording-notice != "";
                                 clicked => { Listening.show-recording(); }
                             }
                         }
@@ -2800,34 +2766,6 @@ export component SettingsPage inherits Rectangle {
                             TextButton {
                                 text: "Save diagnostics";
                                 clicked => { Settings.save-diagnostics(); }
-                            }
-                        }
-
-                        if Settings.nexus-records-listening: VerticalLayout {
-                            padding-top: 20px;
-                            spacing: 6px;
-                            Text {
-                                text: "What this server records";
-                                color: Theme.text;
-                                font-size: 16px;
-                            }
-                            Text {
-                                text: "Every song you start, when, from which device, and what you were playing it from. How long you listened, and whether you skipped, paused or moved within it. The words you type into search, including searches that find nothing. When you open the app, and when it goes wrong.";
-                                color: Theme.muted;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                            }
-                            Text {
-                                text: "Whoever runs this server can see all of it and can keep a copy. Deleting your listening history leaves any copies already taken and the server's own backups for the seven nights it keeps them.";
-                                color: Theme.muted;
-                                font-size: 13px;
-                                wrap: word-wrap;
-                            }
-                            Text {
-                                text: "This device also sends its Diagnostics report, unless you turn that off here. The report contains no listening history.";
-                                color: Theme.muted;
-                                font-size: 13px;
-                                wrap: word-wrap;
                             }
                         }
 
@@ -3216,7 +3154,8 @@ export component NoMusicPage inherits Rectangle {
                     }
 
                     Text {
-                        text: "Your admin hasn't set your music sign-in yet. Ask them to set it on the Nexus server's admin page.";
+                        text: Settings.nexus-music != "" ? Settings.nexus-music
+                            : "Your admin hasn't set your music sign-in yet. Ask them to set it on the Nexus server's admin page.";
                         color: Theme.muted;
                         font-size: 14px;
                         wrap: word-wrap;

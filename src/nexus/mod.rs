@@ -192,11 +192,6 @@ pub fn offline_is(on: bool) {
     signin::offline_is(on);
 }
 
-/// The scoped steering preference, serialized with the sharing preference.
-pub(crate) fn set_steering(scope: nexus_core::nexus::client::AppScope, steering: bool) {
-    signin::line_preference(scope, live::Preference::Steering(steering));
-}
-
 pub(crate) fn link_has_peer(peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
     signin::link_has_peer(peer, now_ms)
 }
@@ -227,7 +222,7 @@ pub(crate) fn live_line_enabled() -> bool {
 }
 
 pub(crate) fn set_sharing(scope: nexus_core::nexus::client::AppScope, sharing: bool) {
-    signin::line_preference(scope, live::Preference::Sharing(sharing));
+    signin::set_sharing(scope, sharing);
 }
 
 pub(crate) fn refresh_sharing(scope: nexus_core::nexus::client::AppScope) {

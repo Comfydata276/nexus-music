@@ -733,7 +733,7 @@ impl Controller {
         self.show_toast(text.into(), "", Duration::from_millis(3200), false);
     }
 
-    pub(crate) fn toast_link(&self, text: impl Into<SharedString>) {
+    pub(crate) fn toast_note(&self, text: impl Into<SharedString>) {
         self.show_toast(text.into(), "", Duration::from_millis(5200), true);
     }
 
@@ -1684,6 +1684,41 @@ impl Controller {
         }
     }
 
+    fn album_request_changed(self: &Rc<Self>, offers: &nexus_core::lidarr::Offers, album: &str, requested: bool) {
+        offers.mark(album, requested);
+        if !matches!(self.current_route(), Some(Route::Search(_))) {
+            self.refresh_outside();
+            return;
+        }
+
+        self.invalidate("search:");
+        self.invalidate("outside-");
+        let card = offers.offered(album).as_ref().map(pages::request_card);
+        if let Some(whole) = self.search_whole.borrow_mut().as_mut() {
+            pages::mark_search_album(whole, album, requested, card.as_ref());
+        }
+        pages::mark_search_album(&mut self.page.borrow_mut(), album, requested, card.as_ref());
+
+        let view = self.ui.global::<ui::View>();
+        let rows = view.get_offers();
+        for (index, mut row) in rows.iter().enumerate() {
+            if row.album == album && row.requested != requested {
+                row.requested = requested;
+                rows.set_row_data(index, row);
+            }
+        }
+        if let Some(card) = card {
+            for shelf in view.get_tail().iter() {
+                for (index, mut row) in shelf.cards.iter().enumerate() {
+                    if row.kind == ui::CardKind::Request && row.id == album {
+                        row.subtitle = card.subtitle.as_str().into();
+                        shelf.cards.set_row_data(index, row);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn request_album(self: &Rc<Self>, connection: crate::requests::Connection, album: String, title: String) {
         use crate::requests::wire::{Change, MusicBrainzId, OfferName};
         if !connection.still_selected() { return; }
@@ -1697,8 +1732,7 @@ impl Controller {
                 if !connection.still_selected() { return; }
                 match result {
                     Ok(_) => {
-                        connection.offers().mark(&album, true);
-                        ctl.refresh_outside();
+                        ctl.album_request_changed(connection.offers(), &album, true);
                         ctl.reload_requests();
                         ctl.toast(nexus_core::requests::asked_sentence(&title));
                     }
@@ -1934,9 +1968,8 @@ impl Controller {
                 if !active.still_selected() { return; }
                 match result {
                     Ok(()) => {
-                        active.offers().mark(&album, false);
+                        ctl.album_request_changed(active.offers(), &album, false);
                         crate::requests::fill::cancel(ctl.requests_folder(), context, album, title.clone(), artist);
-                        ctl.refresh_outside();
                         ctl.reload_requests();
                         ctl.toast(nexus_core::requests::off_the_list(&title));
                     }
@@ -2602,6 +2635,9 @@ impl Controller {
         if route == Route::Requests && crate::requests::current().is_none() {
             return self.leave_requests();
         }
+        if !matches!(route, Route::Stats(_)) {
+            crate::listening::leave();
+        }
         let generation = {
             let mut nav = self.nav.borrow_mut();
             nav.generation += 1;
@@ -2634,7 +2670,7 @@ impl Controller {
         let view = self.ui.global::<ui::View>();
         match route {
             Route::Stats(period) => {
-                crate::listening::show(self, period, scroll, force);
+                crate::listening::show(self, period, scroll, false);
                 return;
             }
             Route::Requests if !force => {
@@ -2819,12 +2855,15 @@ impl Controller {
         self.apply_page(data, scroll);
     }
 
-    pub fn apply_page(self: &Rc<Self>, data: PageData, scroll: f32) {
+    pub fn apply_page(self: &Rc<Self>, mut data: PageData, scroll: f32) {
         let view = self.ui.global::<ui::View>();
         // A search is shown through whichever of its chips is chosen; everything it found is
         // kept, so choosing another needs no new search.
         let data = match self.current_route() {
             Some(Route::Search(query)) if !query.is_empty() => {
+                if let Some(connection) = crate::requests::current() {
+                    pages::reconcile_search_requests(&mut data, connection.offers());
+                }
                 if *self.search_filter_query.borrow() != query {
                     self.search_filter.set(0);
                     self.search_filter_query.replace(query);
@@ -2862,9 +2901,17 @@ impl Controller {
             view.set_sub_kinds(ModelRc::new(VecModel::from(filters)));
         }
         view.set_sub_kind(data.filter as i32);
-        view.set_stats(ModelRc::new(VecModel::from(
-            data.stats.iter().map(|(value, label)| ui::Stat { value: value.as_str().into(), label: label.as_str().into() }).collect::<Vec<_>>(),
-        )));
+        let stats = view.get_stats();
+        let figures = data.stats.iter().map(|(value, label)| ui::Stat { value: value.as_str().into(), label: label.as_str().into() });
+        if stats.row_count() == data.stats.len() {
+            for (index, (old, new)) in stats.iter().zip(figures).enumerate() {
+                if old != new {
+                    stats.set_row_data(index, new);
+                }
+            }
+        } else {
+            view.set_stats(ModelRc::new(VecModel::from(figures.collect::<Vec<_>>())));
+        }
         view.set_tracks_route(data.tracks_route.as_str().into());
         view.set_offers_route(data.offers_route.as_str().into());
         view.set_label(data.label.as_str().into());
@@ -3631,7 +3678,7 @@ impl Controller {
     pub fn push_settings(&self) {
         let settings = self.settings.borrow();
         let page = self.ui.global::<ui::Settings>();
-        page.set_device_name(settings.device_name.as_str().into());
+        page.set_device_name(config::device_name(&settings.device_name).as_str().into());
         let strings = |items: Vec<&str>| {
             ModelRc::new(VecModel::from(items.into_iter().map(SharedString::from).collect::<Vec<_>>()))
         };
@@ -3705,7 +3752,6 @@ impl Controller {
         );
         page.set_close_to_tray(settings.close_to_tray);
         page.set_check_updates(settings.check_updates);
-        page.set_sync(self.shared_enabled().unwrap_or(settings.sync));
         page.set_sync_note(self.sync_note.borrow().as_str().into());
         page.set_cache_limit(config::CACHE_LIMITS.iter().position(|limit| limit.1 == settings.cache_limit_mb).unwrap_or(0) as i32);
         page.set_cache_ahead(config::CACHE_AHEAD.iter().position(|songs| *songs == settings.cache_ahead).unwrap_or(0) as i32);
@@ -4207,14 +4253,6 @@ impl Controller {
         });
         settings.on_import_spotify(|| {
             with(|ctl| ctl.start_import());
-        });
-        settings.on_set_sync(|on| {
-            with(|ctl| {
-                if !ctl.switch_shared(on) {
-                    ctl.change_setting(true, |s| s.sync = on);
-                    ctl.sync_switched(on);
-                }
-            });
         });
         settings.on_set_check_updates(|on| {
             with(|ctl| {
