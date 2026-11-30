@@ -23,15 +23,28 @@ fn word(n: u64, host: Option<(u64, u64)>, seen: u64) -> Word {
     Word { n, device: host.map(|(d, _)| dev(d)), act: host.map(|(_, a)| act(a)), away: false, car: false, seen }
 }
 
-/// The line's claim record as the rule last had it handed up, for a line standing in.
-fn record(rule: &Rule, on: LineId) -> Claims {
-    rule.line.as_ref().filter(|current| current.id == on).map(|current| current.claims.clone()).unwrap_or_default()
+thread_local! {
+    /// The line client's claim record, standing in for `Client::line_latest_claim`: (line,
+    /// activation, number of the latest report that claimed it). Each test has its thread.
+    static CLAIMS: std::cell::RefCell<Vec<(LineId, Act, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The line hands up a word with its claim record.
+/// The line records a written report that claims `a` under `seq`.
+fn record(on: LineId, a: Act, seq: u64) {
+    CLAIMS.with(|claims| {
+        let mut claims = claims.borrow_mut();
+        claims.retain(|(l, known, _)| !(*l == on && *known == a));
+        claims.push((on, a, seq));
+    });
+}
+
+fn latest(on: LineId, a: Act) -> Option<u64> {
+    CLAIMS.with(|claims| claims.borrow().iter().find(|(l, known, _)| *l == on && *known == a).map(|(_, _, seq)| *seq))
+}
+
+/// The line hands up a word.
 fn hear(rule: &mut Rule, on: LineId, word: Word, now: u64) {
-    let claims = record(rule, on);
-    rule.heard(Heard::Word { line: on, word, claims }, now);
+    rule.heard(Heard::Word { line: on, word }, now);
 }
 
 /// A device with line 1 open and the server's first word (nobody the host) on it.
@@ -42,14 +55,12 @@ fn judged() -> Rule {
     rule
 }
 
-/// Takes the owed state, as the line would, writes it on line 1 under `seq`, records a claim
-/// there, and hands the record up.
+/// Takes the owed state, as the line would, writes it on line 1 under `seq`, and records a
+/// claim there.
 fn send(rule: &mut Rule, seq: u64, now: u64) -> Option<State> {
     let state = rule.report(now)?;
-    if let Some(act) = state.act.filter(|_| state.claims()) {
-        let mut claims = record(rule, line(1));
-        claims.claimed(act, seq);
-        rule.heard(Heard::Claims { line: line(1), claims }, now);
+    if let Some(a) = state.act.filter(|_| state.claims()) {
+        record(line(1), a, seq);
     }
     Some(state)
 }
@@ -77,13 +88,13 @@ fn the_modes_say_how_they_speak() {
 fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
     let mut rule = sounding_here(11, 4);
     hear(&mut rule, line(1), word(2, Some((PC, 77)), 3), 300);
-    assert_eq!(rule.due(), None, "the word has not seen the claim");
-    assert_eq!(rule.turn(), None);
+    assert_eq!(rule.due(&latest), None, "the word has not seen the claim");
+    assert_eq!(rule.turn(&latest), None);
     hear(&mut rule, line(1), word(3, Some((PC, 77)), 4), 400);
-    assert_eq!(rule.due(), Some(Stop { act: act(11), holding: false }));
+    assert_eq!(rule.due(&latest), Some(Stop { act: act(11), holding: false }));
     // Only on the player's turn.
     assert_eq!(rule.act(), Some(act(11)));
-    assert_eq!(rule.turn(), Some(Stop { act: act(11), holding: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false }));
     assert_eq!(rule.act(), None);
     assert!(rule.retired(act(11)), "the writer is fenced for it");
     // It says it has nothing now.
@@ -99,14 +110,14 @@ fn a_stop_never_touches_a_newer_local_activation() {
     rule.sounding(true);
     send(&mut rule, 10, 700);
     hear(&mut rule, line(1), word(4, Some((PC, 77)), 9), 800);
-    assert_eq!(rule.due(), None);
-    assert_eq!(rule.turn(), None);
+    assert_eq!(rule.due(&latest), None);
+    assert_eq!(rule.turn(&latest), None);
     assert_eq!(rule.act(), Some(act(21)));
     assert!(!rule.retired(act(21)) && !rule.retired(act(11)), "the first was ended here, not by the word");
     // Not yet claimed on the line either: nothing is stopped before it sounds.
     rule.activate(act(31), 900, false, false);
     hear(&mut rule, line(1), word(5, Some((PC, 77)), 12), 900);
-    assert_eq!(rule.due(), None);
+    assert_eq!(rule.due(&latest), None);
 }
 
 /// The lead's ruling 1: the latest claim, not the first. The car report of the same
@@ -119,10 +130,10 @@ fn the_latest_claim_decides_not_the_first() {
     assert!(state.car && state.sounding);
     // The answer to report 2: told to stop. Report 3 is already on its way.
     hear(&mut rule, line(1), word(2, Some((PC, 77)), 2), 310);
-    assert_eq!(rule.due(), None);
+    assert_eq!(rule.due(&latest), None);
     // Its answer: the phone is the host (line 6).
     hear(&mut rule, line(1), word(3, Some((ME, 11)), 3), 320);
-    assert_eq!(rule.due(), None);
+    assert_eq!(rule.due(&latest), None);
     assert_eq!(rule.authority(), Authority::Host { device: dev(ME), act: act(11), away: false, car: false });
 }
 
@@ -136,7 +147,7 @@ fn a_hold_is_a_claim_and_a_stop_drops_it() {
     assert!(state.holding && !state.sounding && state.deliberate);
     assert_eq!(state.frame(2, 1_100).age_ms, Some(100), "the age from the press, at the write");
     hear(&mut rule, line(1), word(2, Some((PC, 77)), 2), 1_200);
-    assert_eq!(rule.turn(), Some(Stop { act: act(5), holding: true }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(5), holding: true }));
 }
 
 /// Section 6: a word for a line that is no longer current.
@@ -147,11 +158,11 @@ fn a_word_for_a_line_no_longer_current_changes_nothing() {
     // The old line's word, arriving late, would have stopped it.
     hear(&mut rule, line(1), word(9, Some((PC, 77)), 2), 410);
     assert_eq!(rule.authority(), Authority::Unknown);
-    assert_eq!(rule.due(), None);
+    assert_eq!(rule.due(&latest), None);
     // Nor does the old line's claim record count on the new one.
-    rule.heard(Heard::Claims { line: line(1), claims: Claims::from(&[(act(11), 3)][..]) }, 420);
+    record(line(1), act(11), 3);
     hear(&mut rule, line(2), word(10, Some((PC, 77)), 0), 430);
-    assert_eq!(rule.due(), None, "no claim on this line yet");
+    assert_eq!(rule.due(&latest), None, "no claim on this line yet");
     // An older line never replaces a newer one.
     rule.heard(Heard::Ready(line(1)), 440);
     assert_eq!(rule.authority(), Authority::Host { device: dev(PC), act: act(77), away: false, car: false });
@@ -297,8 +308,8 @@ fn a_press_not_delivered_gets_the_offer() {
 fn nothing_starts_by_itself() {
     let mut rule = judged();
     for heard in [
-        Heard::Word { line: line(1), word: word(2, Some((ME, 6)), 0), claims: Claims::default() },
-        Heard::Word { line: line(1), word: word(3, None, 0), claims: Claims::default() },
+        Heard::Word { line: line(1), word: word(2, Some((ME, 6)), 0) },
+        Heard::Word { line: line(1), word: word(3, None, 0) },
         Heard::Closed(line(1)),
         Heard::Ready(line(2)),
         Heard::NotJudging(line(2)),
@@ -327,7 +338,7 @@ fn in_the_car_shown_is_nobody_and_authority_is_the_word() {
     assert_eq!(rule.admits(Asked::Other), Err(NotHost));
     // Its claim seen, the word not naming it: it stops, in the car too.
     hear(&mut rule, line(1), word(3, Some((PC, 77)), 2), 500);
-    assert!(rule.turn().is_some());
+    assert!(rule.turn(&latest).is_some());
     // As the host in the car, it obeys commands as the host.
     hear(&mut rule, line(1), word(4, Some((ME, 12)), 3), 600);
     assert_eq!(rule.admits(Asked::Other), Ok(()));
@@ -382,7 +393,7 @@ fn a_stall_and_recovery_keep_the_activation() {
     send(&mut rule, 4, 400);
     assert_eq!(rule.act(), Some(act(11)));
     hear(&mut rule, line(1), word(2, Some((PC, 77)), 3), 500);
-    assert_eq!(rule.due(), None, "the recovery's report is the latest claim");
+    assert_eq!(rule.due(&latest), None, "the recovery's report is the latest claim");
 }
 
 /// Shown, and where presses go, with the host away and with this device's own line down.
@@ -437,11 +448,11 @@ fn a_take_begun_while_following() {
     assert_eq!(state.frame(2, 2_000).age_ms, Some(1_000), "counted from the press");
     // An answer that has not seen the claim does nothing.
     hear(&mut rule, line(1), word(3, Some((PC, 6)), 1), 2_050);
-    assert_eq!(rule.due(), None);
+    assert_eq!(rule.due(&latest), None);
     hear(&mut rule, line(1), word(4, Some((ME, 9)), 2), 2_100);
     assert_eq!(rule.shown(), Shown::Here);
     assert!(rule.may_give() && rule.may_pick());
-    assert_eq!(rule.due(), None);
+    assert_eq!(rule.due(&latest), None);
 }
 
 /// Section 6: a take that loses (a stale take) is told to stop like any start.
@@ -453,7 +464,7 @@ fn a_stale_take_is_stopped_like_any_start() {
     rule.sounding(true);
     send(&mut rule, 2, 5_000);
     hear(&mut rule, line(1), word(3, Some((TABLET, 4)), 2), 5_100);
-    assert_eq!(rule.turn(), Some(Stop { act: act(9), holding: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false }));
 }
 
 /// Section 6: a give whose taker's word arrives before its answer. The giver stops by the
@@ -466,7 +477,7 @@ fn a_give_whose_takers_word_arrives_before_its_answer() {
     assert!(rule.may_give());
     // `adopt` sent to the PC. The PC carries it out and sounds; the judge's word arrives here.
     hear(&mut rule, line(1), word(3, Some((PC, 40)), 2), 900);
-    assert_eq!(rule.turn(), Some(Stop { act: act(11), holding: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false }));
     // A press here meanwhile makes a newer activation.
     rule.activate(act(12), 1_000, false, false);
     rule.sounding(true);
@@ -475,7 +486,7 @@ fn a_give_whose_takers_word_arrives_before_its_answer() {
     // and none is a stop. Only the judge's words change anything here.
     let before = rule.clone();
     for _late in 0..4 {
-        assert_eq!(rule.turn(), None);
+        assert_eq!(rule.turn(&latest), None);
     }
     assert_eq!(rule, before);
     assert_eq!(rule.act(), Some(act(12)));
@@ -489,10 +500,10 @@ fn a_paused_give_ends_the_old_hosting_by_the_word() {
     rule.paused();
     send(&mut rule, 3, 300);
     hear(&mut rule, line(1), word(2, Some((ME, 11)), 3), 310);
-    assert_eq!(rule.due(), None);
+    assert_eq!(rule.due(&latest), None);
     hear(&mut rule, line(1), word(3, Some((PC, 40)), 3), 900);
     // The latest claim was report 2 (sounding); report 3 was quiet.
-    assert_eq!(rule.turn(), Some(Stop { act: act(11), holding: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false }));
     assert!(rule.retired(act(11)));
 }
 
@@ -531,7 +542,7 @@ fn the_writer_fence_is_bounded() {
         rule.sounding(true);
         send(&mut rule, seq, 0);
         hear(&mut rule, line(1), word(seq + 1, Some((PC, 99)), seq), 0);
-        assert!(rule.turn().is_some());
+        assert!(rule.turn(&latest).is_some());
         seq += 2;
     }
     assert!(rule.retired(act(40)) && rule.retired(act(25)));

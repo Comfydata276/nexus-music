@@ -7,7 +7,13 @@
 //! are today's machinery pointed at the host. What the apps read is [`HostView`].
 
 use super::*;
-use crate::link::host::{Asked, Authority, Heard, Judging, Mode, NO_ANSWER_MS, Notice, Pressed, Reply, Route, Rule as HostRule, Shown, State, Stop};
+use crate::link::host::{Asked, Authority, Heard, Judging, LatestClaim, Mode, NO_ANSWER_MS, Notice, Pressed, Reply, Route, Rule as HostRule, Shown, State, Stop};
+
+/// The line client's claim record for the stopping rule: C21's `line_latest_claim`, read at
+/// the player's turn under the same account lock as the line.
+pub fn nexus_latest_claim(client: &crate::nexus::client::Client) -> impl Fn(LineId, Act) -> Option<u64> + '_ {
+    move |line, act| client.line_latest_claim(line, act)
+}
 
 /// The one-host side of a live device.
 #[derive(Debug)]
@@ -209,8 +215,9 @@ impl LiveDevice {
     /// The player's turn (4.4): if the word has stopped the activation playing now, its
     /// intent to play ends here, as nobody's choice, and the stop is returned: the app fences
     /// its saved-queue writer for that activation, and only then writes "handed on" to disk.
-    pub fn host_turn(&mut self, turn: &mut LiveTurn<'_>) -> Option<Stop> {
-        let stop = self.host_rule_mut()?.turn()?;
+    /// `latest_claim` is the line client's record ([`nexus_latest_claim`]), read now.
+    pub fn host_turn(&mut self, turn: &mut LiveTurn<'_>, latest_claim: LatestClaim<'_>) -> Option<Stop> {
+        let stop = self.host_rule_mut()?.turn(latest_claim)?;
         if turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody) == Carried::Changed {
             self.rule.moved();
         }

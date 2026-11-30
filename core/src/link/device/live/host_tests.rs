@@ -5,7 +5,7 @@
 use super::*;
 use crate::{
     link::{
-        host::{Claims, Heard, Judging, Shown},
+        host::{Heard, Judging, Shown},
         message::Entry,
     },
     nexus::{account::{DeviceKind, Name}, proto::Speaks},
@@ -124,7 +124,7 @@ struct Node {
     player: Player,
     own: line::Place,
     /// The line's claim record and report numbers, as C21's line client keeps them.
-    claims: Claims,
+    claims: Vec<(Act, u64)>,
     seq: u64,
     word: u64,
 }
@@ -137,7 +137,7 @@ impl Node {
             Mode::OneHost => LiveDevice::one_host(here, 0x5eed + own.device.get()),
         };
         assert!(device.ready(LINE, ready(own, peers), NOW).is_empty());
-        Self { device, player: Player::new(), own: own.clone(), claims: Claims::default(), seq: 0, word: 0 }
+        Self { device, player: Player::new(), own: own.clone(), claims: Vec::new(), seq: 0, word: 0 }
     }
 
     fn turn<T>(&mut self, now_ms: u64, f: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> T) -> T {
@@ -157,7 +157,7 @@ impl Node {
     fn word_away(&mut self, host: Option<(DeviceId, Act)>, seen: u64, away: bool) {
         self.word += 1;
         let word = line::Word { n: self.word, device: host.map(|(d, _)| d), act: host.map(|(_, a)| a), away, car: false, seen };
-        self.device.host_heard(Heard::Word { line: LINE, word, claims: self.claims.clone() }, NOW);
+        self.device.host_heard(Heard::Word { line: LINE, word }, NOW);
     }
 
     /// The device hands its state over and the line writes it at once; returns its number.
@@ -165,10 +165,17 @@ impl Node {
         let state = self.device.host_report(NOW)?;
         self.seq += 1;
         if let Some(act) = state.act.filter(|_| state.claims()) {
-            self.claims.claimed(act, self.seq);
-            self.device.host_heard(Heard::Claims { line: LINE, claims: self.claims.clone() }, NOW);
+            self.claims.retain(|(known, _)| *known != act);
+            self.claims.push((act, self.seq));
         }
         Some(self.seq)
+    }
+
+    /// The player's turn, with the line's record as `line_latest_claim` reads it.
+    fn host_turn(&mut self) -> Option<crate::link::host::Stop> {
+        let claims = self.claims.clone();
+        let latest = move |line: LineId, act: Act| (line == LINE).then(|| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten();
+        self.turn(NOW, |device, turn| device.host_turn(turn, &latest))
     }
 
     fn act(&self) -> Option<Act> {
@@ -367,7 +374,7 @@ fn moved_and_done_late_twice_and_from_another_device_stop_nobody() {
     }
     assert!(node.player.applies.is_empty() && node.player.facts.playing, "nothing paused");
     assert_eq!(node.act(), Some(act));
-    assert_eq!(node.turn(NOW, |device, turn| device.host_turn(turn)), None);
+    assert_eq!(node.host_turn(), None);
 }
 
 /// A follower's presses go to the host the word shows; a tapped song is `play_this`; no tap
@@ -475,7 +482,7 @@ fn a_give_whose_taker_s_word_arrives_before_its_answer() {
     // The phone sounds and the judge names it; the PC's word arrives first.
     let phone_act = phone_node.act().unwrap();
     pc_node.word(Some((phone().device, phone_act)), pc_node.seq);
-    let stop = pc_node.turn(NOW, |device, turn| device.host_turn(turn)).expect("stopped by the word");
+    let stop = pc_node.host_turn().expect("stopped by the word");
     assert_eq!(stop.act, pc_act);
     assert!(pc_node.device.host_retired(pc_act));
     assert_eq!(pc_node.player.applies.last(), Some(&(Command::Moved, Who::Nobody)), "as nobody's choice");
@@ -484,7 +491,7 @@ fn a_give_whose_taker_s_word_arrives_before_its_answer() {
     let late = take_send(&mut done);
     assert!(pc_node.receive(&phone(), late).iter().all(|effect| !matches!(effect, LiveEffect::Send { .. })));
     assert_eq!(pc_node.player.applies.len(), applied, "the late answer stops nothing");
-    assert_eq!(pc_node.turn(NOW, |device, turn| device.host_turn(turn)), None);
+    assert_eq!(pc_node.host_turn(), None);
 }
 
 fn take_send(effects: &mut Vec<LiveEffect>) -> LiveEffect {

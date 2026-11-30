@@ -2053,7 +2053,7 @@ fn send(target: LivePeer, nonce: Nonce, kind: PeerKind, number: Option<RequestId
 }
 
 mod one_host;
-pub use one_host::{HostRow, HostView};
+pub use one_host::{HostRow, HostView, nexus_latest_claim};
 
 #[cfg(test)]
 mod tests;

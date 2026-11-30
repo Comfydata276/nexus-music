@@ -28,17 +28,14 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::*;
-use crate::link::host::{Asked, Claims, Heard, Pressed, Route, Rule, State};
+use crate::link::host::{Asked, Heard, Pressed, Route, Rule, State};
 use crate::nexus::account::{DeviceId, SessionId};
 use crate::nexus::client;
 use crate::nexus::line::{Act, Sound, Word};
 
 const NEAR_MS: Time = 3_000;
 
-/// The line client hands its claim record up as it records each claim, as well as with each
-/// word (the lead's ruling of 21:30 says "with each word"). With words only, the model finds
-/// M3: `a_claim_written_between_a_word_and_the_turn_puts_the_stop_off`.
-const CLAIMS_BETWEEN_WORDS: bool = true;
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Command {
@@ -92,9 +89,10 @@ struct Line {
     /// The line client holds a state to report: the latest it was handed, unsent. A new socket
     /// owes one, sent first thing once it judges (4.10).
     owed: bool,
-    /// The line client's claim record for this socket, made at each write (the lead's ruling
-    /// of 21:30) and handed up with each word.
-    claims: Claims,
+    /// The line client's claim record for this socket, made at each write: for each
+    /// activation, the latest report that claimed it (C21's `line_latest_claim`, read by the
+    /// rule at the player's turn).
+    claims: Vec<(Act, u64)>,
     /// Reports written and not yet delivered; each age was worked out at its write.
     outbox: VecDeque<Sound>,
     /// The server's one slot for the line, and the one word being written.
@@ -177,6 +175,13 @@ fn device_id(i: usize) -> DeviceId {
 
 fn session(i: usize) -> SessionId {
     SessionId::new(i as u64 + 100).unwrap()
+}
+
+/// The line client's record, as `Client::line_latest_claim` reads it: none for a line that
+/// is not the device's current one.
+fn latest_claim(device: &Device, line: client::LineId, act: Act) -> Option<u64> {
+    let current = device.line.as_ref().filter(|current| client_line(current.id) == line)?;
+    current.claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
 }
 
 /// The judge's line, as the device's line client names it.
@@ -281,11 +286,9 @@ impl World {
         }
         line.outbox.push_back(sound);
         if let Some(act) = state.act.filter(|_| state.claims()) {
-            line.claims.claimed(act, line.seq);
-            if CLAIMS_BETWEEN_WORDS {
-                let claims = line.claims.clone();
-                device.rule.heard(Heard::Claims { line: client_line(line.id), claims }, now as u64);
-            }
+            let seq = line.seq;
+            line.claims.retain(|(known, _)| *known != act);
+            line.claims.push((act, seq));
         }
     }
 
@@ -341,7 +344,7 @@ impl World {
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
-        self.devices[i].line = Some(Line { id, seq: 0, owed: true, claims: Claims::default(), outbox: VecDeque::new(), slot: None, wire: None, newest: None });
+        self.devices[i].line = Some(Line { id, seq: 0, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None });
         let now = self.now;
         self.devices[i].rule.heard(Heard::Ready(client_line(id)), now as u64);
         self.judge(Happened::Opened { line: id, device: device_id(i), session: session(i) });
@@ -368,7 +371,7 @@ impl World {
         let Some(line) = device.line.as_mut() else { return Ok(()) };
         let Some(word) = line.wire.take() else { return Ok(()) };
         line.newest = Some(word.clone());
-        let heard = Heard::Word { line: client_line(line.id), word, claims: line.claims.clone() };
+        let heard = Heard::Word { line: client_line(line.id), word };
         let now = self.now;
         device.rule.heard(heard, now as u64);
         // After the first word on a socket the line reports the state it holds (4.2, 4.10).
@@ -379,13 +382,18 @@ impl World {
     /// Whether the player's turn would stop the device's activation now: the real rule.
     fn would_stop(&self, i: usize) -> bool {
         let device = &self.devices[i];
-        device.line.is_some() && device.rule.due().is_some()
+        device.line.is_some() && device.rule.due(&|line, act| latest_claim(device, line, act)).is_some()
     }
 
     /// 4.4, on the player's turn: checked against the current line, the activation playing
     /// now, the newest word and the latest claim.
     fn player_turn(&mut self, i: usize) {
-        if self.devices[i].line.is_none() || self.devices[i].rule.turn().is_none() {
+        let device = &self.devices[i];
+        let Some(record) = device.line.as_ref().map(|line| (line.id, line.claims.clone())) else { return };
+        let latest = |line: client::LineId, act: Act| {
+            (line == client_line(record.0)).then(|| record.1.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten()
+        };
+        if self.devices[i].rule.turn(&latest).is_none() {
             return;
         }
         // A stalled player stopped here: its activation ended by the player, not by a person.
@@ -1170,8 +1178,10 @@ fn two_devices_every_order_deeper() {
 
 
 
-/// A claim written after a word arrived and before the player's turn: the turn must read the
-/// line's record as it stands then (the lead's ruling 1), not as it was handed with the word.
+/// M3: a claim written after a word arrived and before the player's turn. The turn reads the
+/// line's record as it stands then (C21's `line_latest_claim`), so the stop waits for the
+/// answer to the later claim (the lead's ruling 1). Handed up only with words, the record
+/// failed here: nothing sounded (H2).
 #[test]
 fn a_claim_written_between_a_word_and_the_turn_puts_the_stop_off() {
     let mut world = World::new("AP", Ages::Known);
