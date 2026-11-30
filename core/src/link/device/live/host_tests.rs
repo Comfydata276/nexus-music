@@ -902,3 +902,39 @@ fn the_notice_is_keyed_to_its_press_and_the_offer_follows_the_lease() {
     b.device.host_heard(Heard::Word { line: LINE, word: line::Word { n: 51, device: Some(pc().device), act: Some(a_act), away: false, car: false, seen: 0 } }, NOW);
     assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().offer, "Play on this phone");
 }
+
+/// Review MUST 6, the reviewer's trace: B presses "This phone" at t=0 and waits for the
+/// host's Full; A starts different music at t=4; B gets the Full and asks for the queue at
+/// t=5. B's activation is timed from its press at t=0, not from t=5.
+#[test]
+fn a_take_is_timed_from_its_press_through_the_wait_for_a_full() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    let waiting = b.turn(NOW, |device, turn| device.play_here(nonce(120), turn));
+    assert!(sends(&waiting).is_empty(), "waits for the host's Full");
+    // A starts different music at t=4 (its own press); B's look reaches it at t=5.
+    let later = NOW + 5_000;
+    let host_peer = LivePeer { line: LINE, place: pc().place, device: pc().device };
+    let asked = b.turn(later, |device, turn| device.ask(host_peer, LiveAsk::Look(Want::Full), nonce(121), turn)).unwrap();
+    let LiveEffect::Send { peer: asked, .. } = asked else { unreachable!() };
+    let reply = a.turn(later, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, asked.forward(&phone())), turn));
+    let LiveEffect::Send { peer: full, .. } = reply.into_iter().next().unwrap() else { unreachable!() };
+    let effects = b.turn(later, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, full.forward(&pc())), turn));
+    let queue_look = effects.into_iter().find(|effect| matches!(effect, LiveEffect::Send { .. })).expect("the queue is asked for");
+    let LiveEffect::Send { peer: queue_look, .. } = queue_look else { unreachable!() };
+    let reply = a.turn(later, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, queue_look.forward(&phone())), turn));
+    let LiveEffect::Send { peer: queue, .. } = reply.into_iter().next().unwrap() else { unreachable!() };
+    let loaded = b.turn(later, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, queue.forward(&pc())), turn));
+    let id = loaded.iter().find_map(|effect| match effect {
+        LiveEffect::LoadPull { id, .. } => Some(*id),
+        _ => None,
+    }).expect("loaded");
+    b.turn(later, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+    b.player.sound();
+    b.device.host_sounding(true);
+    let state = b.device.host_report(later).unwrap();
+    assert!(state.deliberate && state.sounding);
+    assert_eq!(state.started_at_ms, Some(NOW), "timed from the press");
+}

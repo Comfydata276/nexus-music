@@ -186,7 +186,8 @@ enum Purpose {
     PlayThere { name: String, sent: usize, left: usize },
     Pause(String),
     Give { giving: Giving, player: PlayerVersion, sent: usize, left: usize, name: String },
-    Pull { player: PlayerVersion, name: String, continuing: bool },
+    /// `took_ms`: the press of "This phone", carried through the wait for a Full.
+    Pull { player: PlayerVersion, name: String, continuing: bool, took_ms: u64 },
     StopGiver { name: String, continuing: Option<AskId> },
 }
 
@@ -1124,7 +1125,7 @@ impl LiveDevice {
                     (command, Purpose::Command(name.clone()))
                 }
                 PressAction::PlayHere(player) => {
-                    self.ask_pull(target, player, press.nonce, false, turn, out);
+                    self.ask_pull(target, player, press.nonce, false, press.pressed_ms, turn, out);
                     return;
                 }
             };
@@ -1351,12 +1352,13 @@ impl LiveDevice {
             .map(|(_, effect)| effect)
     }
 
-    fn ask_pull(&mut self, target: LivePeer, player: PlayerVersion, nonce: Nonce, continuing: bool,
+    #[allow(clippy::too_many_arguments)]
+    fn ask_pull(&mut self, target: LivePeer, player: PlayerVersion, nonce: Nonce, continuing: bool, took_ms: u64,
         turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         let Some(peer) = self.peer_mut(target) else { return };
         peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
         let name = peer.name.clone();
-        let pull = Purpose::Pull { player, name: name.clone(), continuing };
+        let pull = Purpose::Pull { player, name: name.clone(), continuing, took_ms };
         if let Some((_, send)) = self.stage(target, LiveAsk::Look(Want::Queue), nonce, pull, turn) {
             out.push(send);
             out.push(LiveEffect::Say(words::moving(self.here.this_lower())));
@@ -1394,7 +1396,8 @@ impl LiveDevice {
         self.catch_up(turn);
         let player = self.player_version(turn.player.facts().queue_number);
         let mut out = Vec::new();
-        self.ask_pull(target, player, nonce, true, turn, &mut out);
+        let now_ms = turn.now_ms;
+        self.ask_pull(target, player, nonce, true, now_ms, turn, &mut out);
         Some(out)
     }
 
@@ -1519,8 +1522,8 @@ impl LiveDevice {
             }
             return out;
         }
-        if let Purpose::Pull { player, name, continuing } = sent.purpose {
-            self.pull_reply(sent.id, sent.sent_ms, player, name, continuing, state, turn, &mut out);
+        if let Purpose::Pull { player, name, continuing, took_ms } = sent.purpose {
+            self.pull_reply(sent.id, sent.sent_ms, took_ms, player, name, continuing, state, turn, &mut out);
             return out;
         }
         let outcome = match answer {
@@ -1695,7 +1698,7 @@ impl LiveDevice {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn pull_reply(&mut self, id: AskId, pressed_ms: u64, player: PlayerVersion, name: String, continuing: bool,
+    fn pull_reply(&mut self, id: AskId, pressed_ms: u64, took_ms: u64, player: PlayerVersion, name: String, continuing: bool,
         state: Option<LiveState>, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         self.catch_up(turn);
         // (In one-host mode the selection is the host being followed, not a choice here.)
@@ -1728,6 +1731,9 @@ impl LiveDevice {
         let paused = !state.playing;
         self.hear_state(id.peer, state, pressed_ms, turn.now_ms, None);
         out.push(LiveEffect::LoadPull { id, queue: handed.clone() });
+        // One-host mode times the take, and its deadline, from the press (review MUST 6); the
+        // send time stays the evidence's age. Steer mode is as it was.
+        let pressed_ms = if self.one_host_mode() { took_ms } else { pressed_ms };
         self.pull = Some(Pull { id, name, source, handed, player, pressed_ms, continuing, paused });
     }
 
