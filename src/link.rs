@@ -1541,6 +1541,9 @@ pub(crate) struct HostDrive {
     shown: RefCell<String>,
     /// The output as last sampled, for "sounding" (fresh output only).
     output: Cell<Option<Output>>,
+    /// A quit or sign-out waiting for `leaving` to be written, and its timer.
+    leaving: Cell<bool>,
+    leave: RefCell<Option<Rc<slint::Timer>>>,
 }
 
 impl HostDrive {
@@ -1612,8 +1615,7 @@ fn observed(seen: Seen, now: Seen, pressed: Option<u64>, sounding: bool, at_ms: 
 /// Quit or sign-out waits for `leaving` only on a line that has had Ready and is live: one
 /// still opening, or down, has nothing to say it on.
 fn leave_waits(open: bool, live: bool) -> bool {
-    let _ = live;
-    open
+    open && live
 }
 
 /// The longest quit or sign-out waits for `leaving` to be written and the line closed: the
@@ -1823,20 +1825,68 @@ impl Controller {
     /// bounded, and closes; this waits for that close at most [`LEAVE_MS`]. Nothing to wait for
     /// with no line (Offline, signed out, switch off). Safe twice.
     pub(crate) fn link_host_leave(&self) {
-        if !one_host() {
+        if !self.link_host_leave_start() {
             return;
         }
-        let Some(report) = self.link.device.as_ref().and_then(|device| device.try_borrow_mut().ok()?.host_leave()) else { return };
-        if !crate::nexus::link_line_open() {
-            return;
-        }
-        crate::nexus::trace(format_args!("one-host: leaving {report:?}"));
-        crate::nexus::link_host_report(report);
         let until = crate::nexus::link_now_ms().saturating_add(LEAVE_MS);
         while crate::nexus::link_line_open() && crate::nexus::link_now_ms() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         crate::nexus::trace(format_args!("one-host: left, line open {}", crate::nexus::link_line_open()));
+    }
+
+    /// Hands core's `leaving` state to the line; true when it is worth waiting for the line to
+    /// write it and close (a live line).
+    fn link_host_leave_start(&self) -> bool {
+        if !one_host() {
+            return false;
+        }
+        let Some(report) = self.link.device.as_ref().and_then(|device| device.try_borrow_mut().ok()?.host_leave()) else { return false };
+        let waits = leave_waits(crate::nexus::link_line_open(), crate::nexus::link_line_live());
+        crate::nexus::trace(format_args!("one-host: leaving {report:?}, waits {waits}"));
+        crate::nexus::link_host_report(report);
+        waits
+    }
+
+    /// Quit or sign-out without holding the window: `leaving` goes to the line, the windows
+    /// are hidden for a quit, and `then` runs once the line has closed, or after [`LEAVE_MS`].
+    /// Off, or with no live line: `then` at once. Asked again while one is under way: nothing.
+    pub(crate) fn link_host_leave_then(self: &Rc<Self>, then: impl FnOnce(&Rc<Controller>) + 'static) {
+        if !one_host() {
+            return then(self);
+        }
+        if self.link.host.leaving.get() {
+            return;
+        }
+        if !self.link_host_leave_start() {
+            return then(self);
+        }
+        let _ = self.ui.hide();
+        if let Some(mini) = self.mini.borrow().as_ref() {
+            let _ = mini.hide();
+        }
+        let until = crate::nexus::link_now_ms().saturating_add(LEAVE_MS);
+        self.link.host.leaving.set(true);
+        let then = Cell::new(Some(then));
+        let timer = Rc::new(slint::Timer::default());
+        let me = Rc::downgrade(&timer);
+        timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(10), move || {
+            if crate::nexus::link_line_open() && crate::nexus::link_now_ms() < until {
+                return;
+            }
+            if let Some(timer) = me.upgrade() {
+                timer.stop();
+            }
+            if let Some(then) = then.take() {
+                crate::nexus::trace(format_args!("one-host: left, line open {}", crate::nexus::link_line_open()));
+                crate::controller::with(|ctl| {
+                    ctl.link.host.leaving.set(false);
+                    then(ctl);
+                });
+            }
+        });
+        // Kept (stopped once done); replaced, outside its own call, by the next leave.
+        *self.link.host.leave.borrow_mut() = Some(timer);
     }
 
     /// The saved-queue writer may not save or resume: this computer's activation was

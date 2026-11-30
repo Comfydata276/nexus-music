@@ -474,7 +474,7 @@ pub struct Controller {
     #[cfg(windows)]
     tray: RefCell<Option<ui::Tray>>,
     /// The small player's window, once it's been opened, and whether it's showing.
-    mini: RefCell<Option<ui::MiniPlayer>>,
+    pub(crate) mini: RefCell<Option<ui::MiniPlayer>>,
     pub mini_open: Cell<bool>,
 }
 
@@ -1206,8 +1206,12 @@ impl Controller {
 
     pub fn quit(self: &Rc<Self>) {
         // One-host mode: the line says `leaving` first, bounded, so followers show nobody at
-        // once rather than holding this computer for ten seconds (MUST 6).
-        self.link_host_leave();
+        // once rather than holding this computer for ten seconds (MUST 6). The windows go at
+        // once; the app ends behind them when the line has closed.
+        self.link_host_leave_then(Controller::finish_quit);
+    }
+
+    fn finish_quit(self: &Rc<Self>) {
         // From the first moment of shutting down, nothing more is asked of the Nexus server:
         // no ask is granted its send, and what is running is ended.
         crate::nexus::quitting();
@@ -1221,7 +1225,9 @@ impl Controller {
 
     #[cfg(windows)]
     pub(crate) fn end_windows_session(self: &Rc<Self>) {
-        self.quit();
+        // Windows ends the process when this returns: the leave is waited for here, bounded.
+        self.link_host_leave();
+        self.finish_quit();
         self.saver.flush();
         crate::journal::finish();
     }

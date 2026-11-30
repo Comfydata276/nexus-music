@@ -244,6 +244,13 @@ pub(super) fn line_open() -> bool {
     machine.started && line_io_allowed() && machine.line.as_ref().is_some_and(live::Driver::has_line)
 }
 
+/// Whether this run's live line has had Ready and is live now: `leaving` can be said on it.
+pub(super) fn line_live() -> bool {
+    let machine = machine();
+    machine.started && line_io_allowed() && machine.line.as_ref().and_then(live::Driver::worker_line)
+        .is_some_and(|line| machine.client.line_is_live(line, live::now_ms()))
+}
+
 /// The stopping rule's record (C21's `line_latest_claim`), read under the account lock at
 /// the player's turn.
 pub(super) fn link_latest_claim(line: LineId, act: nexus_core::nexus::line::Act) -> Option<u64> {
@@ -653,15 +660,28 @@ pub fn install(ui: &ui::MainWindow) {
     });
     let weak = ui.as_weak();
     app_global.on_sign_out(move || {
-        // One-host mode: the line says `leaving` first, so followers are not held (MUST 6).
-        crate::controller::with(|ctl| ctl.link_host_leave());
-        let left_offline = crate::controller::with(|ctl| ctl.leave_offline_for_sign_out()).unwrap_or(false);
-        if left_offline {
-            offline_is(false);
-        }
-        press_on(&weak, Press::SignOut);
-        if left_offline {
-            crate::diagnostics::offline_changed(false);
+        let weak = weak.clone();
+        let sign_out = move || {
+            let left_offline = crate::controller::with(|ctl| ctl.leave_offline_for_sign_out()).unwrap_or(false);
+            if left_offline {
+                offline_is(false);
+            }
+            press_on(&weak, Press::SignOut);
+            if left_offline {
+                crate::diagnostics::offline_changed(false);
+            }
+        };
+        // One-host mode: the line says `leaving` first, so followers are not held (MUST 6);
+        // the sign-out follows once it is said, without holding the window.
+        let sign_out = std::rc::Rc::new(std::cell::Cell::new(Some(sign_out)));
+        let later = sign_out.clone();
+        let started = crate::controller::with(|ctl| ctl.link_host_leave_then(move |_| {
+            if let Some(sign_out) = later.take() {
+                sign_out();
+            }
+        }));
+        if started.is_none() && let Some(sign_out) = sign_out.take() {
+            sign_out();
         }
     });
     let settings = ui.global::<ui::Settings>();

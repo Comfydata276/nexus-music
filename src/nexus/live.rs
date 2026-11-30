@@ -120,6 +120,11 @@ impl Driver {
         self.worker.is_some() || self.opening.is_some()
     }
 
+    /// The line a worker holds (upgraded or not).
+    pub(super) fn worker_line(&self) -> Option<LineId> {
+        self.worker.as_ref().map(|(line, _)| *line)
+    }
+
     pub(super) fn wake(&self) -> Option<(AppScope, u64)> {
         Some((self.scope?, self.next_ms?))
     }

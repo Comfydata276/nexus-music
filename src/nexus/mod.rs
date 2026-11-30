@@ -224,6 +224,10 @@ pub(crate) fn link_line_open() -> bool {
     signin::line_open()
 }
 
+pub(crate) fn link_line_live() -> bool {
+    signin::line_live()
+}
+
 pub(crate) fn link_now_ms() -> u64 {
     live::now_ms()
 }
