@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,9 @@ const TRACK_RESERVE_LIMIT: usize = 64 * 1024 * 1024 / std::mem::size_of::<Song>(
 const RESCAN_AFTER: i64 = 15 * 60;
 /// The copy is fetched afresh this often regardless (seconds), to keep play counts current.
 const REFRESH_AFTER: i64 = 24 * 3600;
+
+// The Windows app has one instance. Its workers take the same turn for cleanup and writes.
+static LIBRARY_WRITE: Mutex<()> = Mutex::new(());
 
 /// The library as fetched from the server.
 #[derive(Default, Serialize, Deserialize)]
@@ -113,7 +116,22 @@ impl Library {
         self.songs.iter_mut().for_each(Song::compact_lists);
     }
 
+    pub fn clear_stale_parts(path: &Path) {
+        let Ok(_turn) = LIBRARY_WRITE.lock() else { return };
+        Self::clear_parts(path);
+    }
+
+    fn clear_parts(path: &Path) {
+        if let Some((dir, name)) = path.parent().zip(path.file_name().and_then(|name| name.to_str())) {
+            let old = path.with_extension("tmp");
+            let old = old.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            crate::config::clear_leftovers(dir, |file| file == name, &[old]);
+        }
+    }
+
     pub fn save(&self, path: &Path) {
+        let Ok(_turn) = LIBRARY_WRITE.lock() else { return };
+        Self::clear_parts(path);
         let _ = crate::config::write_in_passing_with(path, |file| {
             let mut buffer = BufWriter::new(file);
             serde_json::to_writer(&mut buffer, self)?;
@@ -581,6 +599,35 @@ mod library {
             assert!(Library::load(&path).is_none(), "{}", String::from_utf8_lossy(cut));
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn abandoned_library_parts_are_cleared_at_start_and_before_save() {
+        let dir = std::env::temp_dir().join(format!("nexus-library-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = crate::config::library_file(&dir);
+        let previous = path.with_extension("tmp");
+        let abandoned = dir.join("library.json.123.4.tmp");
+        let unrelated = dir.join("playlist.json.123.4.tmp");
+        std::fs::write(&unrelated, b"other data").unwrap();
+        let library = Library { count: 3, ..Default::default() };
+        library.save(&path);
+        let whole = std::fs::read(&path).unwrap();
+
+        for at_start in [true, false] {
+            std::fs::write(&previous, b"incomplete").unwrap();
+            std::fs::write(&abandoned, b"incomplete").unwrap();
+            if at_start {
+                Library::clear_stale_parts(&path);
+                assert_eq!(std::fs::read(&path).unwrap(), whole);
+            } else {
+                Library { count: 4, ..Default::default() }.save(&path);
+                assert_eq!(Library::load(&path).unwrap().count, 4);
+            }
+            assert!(!previous.exists() && !abandoned.exists());
+            assert_eq!(std::fs::read(&unrelated).unwrap(), b"other data");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

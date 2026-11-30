@@ -890,7 +890,9 @@ impl Controller {
         self.api_pool.spawn(move || {
             crate::covers::trim_disk(&covers_dir, 400 * 1024 * 1024);
             for server in std::fs::read_dir(&pages_dir).into_iter().flatten().flatten() {
-                crate::covers::trim_disk(&server.path(), 48 * 1024 * 1024);
+                let dir = server.path();
+                crate::search::Library::clear_stale_parts(&config::library_file(&dir));
+                crate::covers::trim_disk(&dir, 48 * 1024 * 1024);
             }
         });
 
