@@ -50,6 +50,8 @@ pub(super) enum Action {
     Pause(usize),
     Stall(usize),
     Recover(usize),
+    /// A taker asked to take that never sounds: the player gives up (4.7).
+    Fail(usize),
     CarOn(usize),
     CarOff(usize),
     Close(usize, Cause),
@@ -92,6 +94,8 @@ struct Device {
     holding: bool,
     /// The person's last act here was a pause.
     paused: bool,
+    /// The current activation has sounded at least once.
+    sounded: bool,
     next: u64,
     commands: VecDeque<Command>,
 }
@@ -113,6 +117,8 @@ pub(super) struct World {
     expected: bool,
     latest: Option<usize>,
     ages: Ages,
+    /// The reduced action set: no car, no pick from the list.
+    reduced: bool,
 }
 
 fn device_id(i: usize) -> DeviceId {
@@ -141,6 +147,7 @@ impl World {
                 stalled: false,
                 holding: false,
                 paused: false,
+                sounded: false,
                 next: 1,
                 commands: VecDeque::new(),
             }).collect(),
@@ -148,6 +155,7 @@ impl World {
             expected: false,
             latest: None,
             ages,
+            reduced: false,
         };
         for i in 0..world.devices.len() {
             world.reconnect(i);
@@ -196,8 +204,8 @@ impl World {
             sounding: device.sounding,
             age_ms: device.act.filter(|_| !unknown).map(|_| (now - device.started_at) as u64),
             car: device.in_car,
-            // Deliberate is said of a start that sounds or holds; a stalled take is not holding.
-            deliberate: claims && device.deliberate,
+            deliberate: device.act.is_some() && device.deliberate,
+            holding: device.act.is_some() && device.holding,
             leaving,
         });
     }
@@ -214,6 +222,7 @@ impl World {
         device.stalled = false;
         device.holding = paused;
         device.paused = false;
+        device.sounded = false;
         // A device that intends to play, or holds a move, may hold a line (4.8): it opens one.
         device.left = false;
         if let Some(line) = device.line.as_mut() {
@@ -327,7 +336,7 @@ impl World {
                 actions.push(Action::TakePaused(i));
             }
             for j in 0..count {
-                if j != i {
+                if j != i && !self.reduced {
                     actions.push(Action::Pick(i, j));
                 }
             }
@@ -340,11 +349,15 @@ impl World {
             if device.stalled {
                 actions.push(Action::Recover(i));
             }
-            if device.phone {
+            if device.intends && !device.sounding && !device.sounded && device.deliberate {
+                actions.push(Action::Fail(i));
+            }
+            if device.phone && !self.reduced {
                 actions.push(if device.in_car { Action::CarOff(i) } else { Action::CarOn(i) });
             }
             if line.is_some() {
-                for cause in [Cause::Transport, Cause::Unreadable] {
+                // Two causes that hold the seat ten seconds, and two that clear it at once.
+                for cause in [Cause::Transport, Cause::DeviceClosed, Cause::Unreadable, Cause::Silence] {
                     actions.push(Action::Close(i, cause));
                 }
                 if !device.intends {
@@ -386,6 +399,7 @@ impl World {
             Action::Sound(i) => {
                 let device = &mut self.devices[i];
                 device.sounding = true;
+                device.sounded = true;
                 self.report(i, false);
             }
             Action::Follower(i) => {
@@ -420,6 +434,23 @@ impl World {
                 self.devices[i].sounding = false;
                 self.devices[i].stalled = true;
                 self.report(i, false);
+            }
+            Action::Fail(i) => {
+                // It reports nothing; the old host plays on (4.7). The music, if any, is the
+                // host's again.
+                let device = &mut self.devices[i];
+                device.intends = false;
+                device.act = None;
+                if let Some(line) = device.line.as_mut() {
+                    line.claim = None;
+                }
+                // It says how it now stands (4.2): no activation. To the judge that changes
+                // nothing, unless the device was itself the host under an older activation.
+                self.report(i, false);
+                if self.latest == Some(i) {
+                    self.latest = self.kept.seat().map(|seat| seat.device.get() as usize - 1).filter(|h| *h != i);
+                    self.expected = self.latest.is_some_and(|h| self.devices[h].intends);
+                }
             }
             Action::Recover(i) => {
                 if self.latest == Some(i) {
@@ -656,6 +687,7 @@ fn a_stop_never_touches_a_newer_local_activation() {
 /// Replay a sequence, skipping actions that are not enabled; the first failure, if any.
 fn replay(devices: &str, ages: Ages, actions: &[Action]) -> Result<(), String> {
     let mut world = World::new(devices, ages);
+    world.reduced = REDUCED.with(|r| r.get());
     world.check_at_rest()?;
     for action in actions {
         if world.enabled().contains(action) {
@@ -690,9 +722,15 @@ fn fail(devices: &str, ages: Ages, actions: Vec<Action>) -> ! {
         actions.len(), actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join("\n    "));
 }
 
+thread_local! {
+    /// The reduced action set for this thread's searches.
+    static REDUCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Every sequence of actions up to `depth`, cutting off states already seen.
 pub(super) fn exhaustive(devices: &str, ages: Ages, depth: usize) -> usize {
-    let world = World::new(devices, ages);
+    let mut world = World::new(devices, ages);
+    world.reduced = REDUCED.with(|r| r.get());
     if let Err(why) = world.check_at_rest() {
         panic!("at the start: {why}");
     }
@@ -784,6 +822,21 @@ fn three_devices_at_random() {
 fn three_devices_at_random_long() {
     random("ABP", Ages::Known, 10_000..110_000, 60);
     random("ABP", Ages::Unknown, 200_000..220_000, 60);
+}
+
+/// The lead's ruling of 16:35: once and by hand, with the car and the list pick dropped, every
+/// sequence to depth 12 for two devices: `NEXUS_MODEL_DEPTH=12 cargo test --release -p
+/// nexus-core -- --ignored two_devices_every_order_reduced`.
+#[test]
+#[ignore]
+fn two_devices_every_order_reduced() {
+    let depth = std::env::var("NEXUS_MODEL_DEPTH").ok().and_then(|d| d.parse().ok()).unwrap_or(12);
+    REDUCED.with(|r| r.set(true));
+    for ages in [Ages::Known, Ages::Unknown] {
+        let started = std::time::Instant::now();
+        let states = exhaustive("AB", ages, depth);
+        eprintln!("two devices, reduced, ages {ages:?}: every sequence to depth {depth}, {states} states, {:?}", started.elapsed());
+    }
 }
 
 /// Deeper, by hand in a release build: `NEXUS_MODEL_DEPTH=8 cargo test --release -p nexus-core

@@ -276,16 +276,19 @@ pub struct Sound {
     pub age_ms: Option<u64>,
     /// The phone is connected to Android Auto.
     pub car: bool,
-    /// The start was the person choosing this device. Not sounding with an activation and
-    /// deliberate: a holding report (a paused move).
+    /// The start was the person choosing this device (the list, or the offer). It may ride
+    /// on any report of that activation.
     pub deliberate: bool,
+    /// A paused move, or a pick held paused: the device has loaded the music, paused, and
+    /// holds it. Never with `sounding`. A deliberate start that stalls is not holding.
+    pub holding: bool,
     /// The device is about to close its line on purpose.
     pub leaving: bool,
 }
 
 impl Value for Sound {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = exact(raw, 7)?;
+        let fields = exact(raw, 8)?;
         Ok(Self {
             seq: fields.get("seq")?,
             act: fields.get("act")?,
@@ -293,14 +296,17 @@ impl Value for Sound {
             age_ms: fields.get("age_ms")?,
             car: fields.get("car")?,
             deliberate: fields.get("deliberate")?,
+            holding: fields.get("holding")?,
             leaving: fields.get("leaving")?,
         })
     }
 
     fn check(&self) -> Result<(), BadMessage> {
-        // With no activation there is nothing to sound, no start to have an age, and nothing
-        // chosen.
-        let ok = self.seq != 0 && (self.act.is_some() || (!self.sounding && self.age_ms.is_none() && !self.deliberate));
+        // With no activation there is nothing to sound or hold, no start to have an age, and
+        // nothing chosen; and a device holding music is not sounding it.
+        let ok = self.seq != 0
+            && (self.act.is_some() || (!self.sounding && !self.holding && self.age_ms.is_none() && !self.deliberate))
+            && !(self.holding && self.sounding);
         if ok { Ok(()) } else { Err(BadMessage::Form) }
     }
 }

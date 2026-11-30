@@ -384,7 +384,7 @@ mod tests {
             let opened = Happened::Opened { line, device: judged.key.device, session: judged.key.session };
             lines.judge = Some(host::judge(Kept::with_counter(u64::MAX - 1), opened, 0).0);
         }
-        let sound = Sound { seq: 1, act: Act::new(5), sounding: true, age_ms: Some(0), car: false, deliberate: false, leaving: false };
+        let sound = Sound { seq: 1, act: Act::new(5), sounding: true, age_ms: Some(0), car: false, deliberate: false, holding: false, leaving: false };
         assert!(registry.report(judged.key, sound));
         assert!(matches!(*judged.output.subscribe().borrow(), Some(Stop::Stalled)), "the judged line is closed");
         assert!(!registry.is_current(account, judged.key.device, judged.key.place));

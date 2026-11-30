@@ -55,20 +55,22 @@ struct R {
     start: Start,
     car: bool,
     deliberate: bool,
+    holding: bool,
     leaving: bool,
 }
 
 fn sounding(n: u64) -> R {
-    R { n: Some(n), sounding: true, start: Start::Unknown, car: false, deliberate: false, leaving: false }
+    R { n: Some(n), sounding: true, start: Start::Unknown, car: false, deliberate: false, holding: false, leaving: false }
 }
 fn quiet(n: u64) -> R {
     R { sounding: false, ..sounding(n) }
 }
+/// A paused move, or a pick held paused.
 fn holding(n: u64) -> R {
-    R { deliberate: true, ..quiet(n) }
+    R { deliberate: true, holding: true, ..quiet(n) }
 }
 fn nothing() -> R {
-    R { n: None, sounding: false, start: Start::Unknown, car: false, deliberate: false, leaving: false }
+    R { n: None, sounding: false, start: Start::Unknown, car: false, deliberate: false, holding: false, leaving: false }
 }
 
 impl R {
@@ -208,6 +210,7 @@ impl Rig {
             age_ms: act.and(age_ms),
             car: r.car,
             deliberate: act.is_some() && r.deliberate,
+            holding: act.is_some() && r.holding,
             leaving: r.leaving,
         }
     }
@@ -299,7 +302,7 @@ fn only_ages_are_used() {
     let encoded = ClientFrame::Sound(sound).encode().unwrap();
     let value: serde_json::Value = serde_json::from_slice(encoded.bytes()).unwrap();
     let keys: BTreeSet<&str> = value["sound"].as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, BTreeSet::from(["seq", "act", "sounding", "age_ms", "car", "deliberate", "leaving"]));
+    assert_eq!(keys, BTreeSet::from(["seq", "act", "sounding", "age_ms", "car", "deliberate", "holding", "leaving"]));
 }
 
 #[test]
@@ -712,9 +715,9 @@ fn after_a_restart_the_device_that_is_sounding_is_the_host() {
 
 #[test]
 fn the_frames_read_back_as_written_and_refuse_what_they_cannot_be() {
-    let sound = Sound { seq: 3, act: Act::new(9), sounding: true, age_ms: Some(1_500), car: true, deliberate: true, leaving: false };
+    let sound = Sound { seq: 3, act: Act::new(9), sounding: true, age_ms: Some(1_500), car: true, deliberate: true, holding: false, leaving: false };
     let text = ClientFrame::Sound(sound.clone()).encode().unwrap();
-    assert_eq!(text.bytes(), br#"{"sound":{"seq":3,"act":9,"sounding":true,"age_ms":1500,"car":true,"deliberate":true,"leaving":false}}"#);
+    assert_eq!(text.bytes(), br#"{"sound":{"seq":3,"act":9,"sounding":true,"age_ms":1500,"car":true,"deliberate":true,"holding":false,"leaving":false}}"#);
     let ClientFrame::Sound(read) = ClientFrame::read(text.bytes()).unwrap() else { panic!("a report") };
     assert_eq!(read, sound);
     let word = Word { n: 7, device: DeviceId::new(2), act: Act::new(9), away: false, car: true, seen: 3 };
@@ -723,14 +726,16 @@ fn the_frames_read_back_as_written_and_refuse_what_they_cannot_be() {
     let ServerFrame::Host(read) = ServerFrame::read(text.bytes()).unwrap() else { panic!("a word") };
     assert_eq!(read, word);
     for bad in [
-        r#"{"sound":{"seq":0,"act":9,"sounding":true,"age_ms":0,"car":false,"deliberate":false,"leaving":false}}"#,
-        r#"{"sound":{"seq":1,"act":0,"sounding":true,"age_ms":0,"car":false,"deliberate":false,"leaving":false}}"#,
-        r#"{"sound":{"seq":1,"act":null,"sounding":true,"age_ms":null,"car":false,"deliberate":false,"leaving":false}}"#,
-        r#"{"sound":{"seq":1,"act":null,"sounding":false,"age_ms":5,"car":false,"deliberate":false,"leaving":false}}"#,
-        r#"{"sound":{"seq":1,"act":null,"sounding":false,"age_ms":null,"car":false,"deliberate":true,"leaving":false}}"#,
-        r#"{"sound":{"seq":1,"act":9,"sounding":true,"age_ms":-1,"car":false,"deliberate":false,"leaving":false}}"#,
-        r#"{"sound":{"seq":1,"act":9,"sounding":true,"age_ms":0,"car":false,"deliberate":false}}"#,
-        r#"{"sound":{"seq":1,"act":9,"sounding":true,"age_ms":0,"car":false,"deliberate":false,"leaving":false,"move":null}}"#,
+        r#"{"sound":{"seq":0,"act":9,"sounding":true,"age_ms":0,"car":false,"deliberate":false,"holding":false,"leaving":false}}"#,
+        r#"{"sound":{"seq":1,"act":0,"sounding":true,"age_ms":0,"car":false,"deliberate":false,"holding":false,"leaving":false}}"#,
+        r#"{"sound":{"seq":1,"act":null,"sounding":true,"age_ms":null,"car":false,"deliberate":false,"holding":false,"leaving":false}}"#,
+        r#"{"sound":{"seq":1,"act":null,"sounding":false,"age_ms":5,"car":false,"deliberate":false,"holding":false,"leaving":false}}"#,
+        r#"{"sound":{"seq":1,"act":null,"sounding":false,"age_ms":null,"car":false,"deliberate":true,"holding":false,"leaving":false}}"#,
+        r#"{"sound":{"seq":1,"act":9,"sounding":true,"age_ms":0,"car":false,"deliberate":false,"holding":true,"leaving":false}}"#,
+        r#"{"sound":{"seq":1,"act":null,"sounding":false,"age_ms":null,"car":false,"deliberate":false,"holding":true,"leaving":false}}"#,
+        r#"{"sound":{"seq":1,"act":9,"sounding":true,"age_ms":-1,"car":false,"deliberate":false,"holding":false,"leaving":false}}"#,
+        r#"{"sound":{"seq":1,"act":9,"sounding":true,"age_ms":0,"car":false,"deliberate":false,"holding":false}}"#,
+        r#"{"sound":{"seq":1,"act":9,"sounding":true,"age_ms":0,"car":false,"deliberate":false,"holding":false,"leaving":false,"move":null}}"#,
     ] {
         assert!(ClientFrame::read(bad.as_bytes()).is_err(), "{bad}");
     }
@@ -964,7 +969,7 @@ fn b12_a_seek_on_the_giver_is_not_a_start() {
 
 #[test]
 fn b13_there_are_no_move_reports() {
-    let text = br#"{"sound":{"seq":1,"act":9,"sounding":true,"age_ms":0,"car":false,"deliberate":true,"leaving":false,"move":{}}}"#;
+    let text = br#"{"sound":{"seq":1,"act":9,"sounding":true,"age_ms":0,"car":false,"deliberate":true,"holding":false,"leaving":false,"move":{}}}"#;
     assert!(ClientFrame::read(text).is_err());
 }
 
@@ -993,4 +998,52 @@ fn older_transport_work_is_refused_by_today_s_rule() {
     rule.carried(carrying, true, Some([1; 24]));
     // The Pause, made against the state before it, is refused.
     assert_eq!(rule.admit(earlier, 0, 10).map(|_| ()), Err(Why::Changed));
+}
+
+/// Ruling 2 of 16:35: a deliberate start that stalls is not holding, and `deliberate` may ride
+/// on any report of its activation.
+#[test]
+fn a_stalled_take_is_not_a_holding_report() {
+    let mut rig = Rig::new("AB");
+    let stalled = R { deliberate: true, ..quiet(1).at(s(5)) };
+    assert_eq!(rig.report('B', stalled), d(4, Nothing), "it takes no empty seat");
+    assert_eq!(rig.host(), None);
+    let mut rig = Rig::hosted("AB", 'A', s(10));
+    assert_eq!(rig.report('B', sounding(1).at(s(20)).deliberate()), d(8, Hosts));
+    let stalled = R { deliberate: true, ..quiet(1) };
+    assert_eq!(rig.report('B', stalled), d(2, Nothing), "the host's own stall: its facts only");
+    assert_eq!(rig.seat().quiet_since, Some(s(20)));
+}
+
+/// a40, the lead's ruling 3 of 16:35: the press, pause and pick case. A presses and sounds,
+/// but its report is held up, so its start looks as late as everything that follows; it
+/// pauses; the pick starts B. All three reach the server in the same moment. B's start was
+/// made at the moment A went quiet, so it takes the quiet seat, and the music plays.
+///
+/// Because a host's quiet time is never earlier than its own start as the server sees it,
+/// this comparison only decides an exact tie with a quiet host.
+#[test]
+fn a_start_made_after_a_quiet_host_went_quiet_takes_its_seat() {
+    let mut rig = Rig::new("AB");
+    rig.at(300);
+    // A's report, written at 100 with age 0, arrives at 300: its start looks like 300.
+    assert_eq!(rig.report('A', sounding(1).age(0)), d(5, Hosts));
+    assert_eq!(rig.report('A', quiet(1).age(0)), d(2, Nothing));
+    assert_eq!(rig.seat().quiet_since, Some(300));
+    // The pick, carried out by B at 300.
+    assert_eq!(rig.report('B', sounding(1).age(0).deliberate()), d(8, Hosts));
+    assert_eq!(rig.host(), Some(('B', 1)));
+    rig.told('A', Some('B'), 2);
+    // Not against a sounding host: there equal times stay with the host.
+    let mut rig = Rig::new("AB");
+    rig.at(300);
+    rig.report('A', sounding(1).age(0));
+    assert_eq!(rig.report('B', sounding(1).age(0)), d(8, Stop));
+    // Nor for an older start against a quiet host (a4).
+    let mut rig = Rig::new("AB");
+    rig.at(300);
+    rig.report('A', sounding(1).age(0));
+    rig.at(400);
+    rig.report('A', quiet(1));
+    assert_eq!(rig.report('B', sounding(1).age(100)), d(8, Stop), "made at 300, before A went quiet at 400");
 }

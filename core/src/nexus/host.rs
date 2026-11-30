@@ -307,7 +307,7 @@ impl Kept {
             (record.device, record.session)
         };
         let start = sound.age_ms.filter(|age| *age <= MAX_AGE_MS).map(|age| now.saturating_sub(age as Time));
-        let holding = sound.act.is_some() && !sound.sounding && sound.deliberate;
+        let holding = sound.holding;
 
         if let Some(seat) = &mut self.seat
             && seat.device == device
@@ -395,8 +395,10 @@ impl Kept {
         }
 
         // 8. Otherwise: later, or unknown and either deliberate or against a host that is
-        // not sounding. Equal times stay with the host.
-        if later(start, seat.start) || (start.is_none() && (sound.deliberate || !seat.sounding)) {
+        // not sounding; or, against a quiet host, a start made at or after it went quiet (the
+        // lead's ruling of 16:35). Otherwise equal times stay with the host.
+        let after_its_pause = !seat.sounding && start.is_some_and(|start| seat.quiet_since.is_some_and(|quiet| start >= quiet));
+        if later(start, seat.start) || (start.is_none() && (sound.deliberate || !seat.sounding)) || after_its_pause {
             self.take(device, line, session, sound, act, start, now, tell);
             return decided(8, Outcome::Host);
         }

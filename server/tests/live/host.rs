@@ -93,7 +93,7 @@ impl HostLine {
         self.seq += 1;
         let act = n.and_then(|n| act_of(self.index, n));
         let age_ms = n.map(|n| self.started.entry(n).or_insert_with(Instant::now).elapsed().as_millis() as u64);
-        Sound { seq: self.seq, act, sounding, age_ms, car, deliberate: false, leaving: false }
+        Sound { seq: self.seq, act, sounding, age_ms, car, deliberate: false, holding: false, leaving: false }
     }
 
     async fn send(&mut self, sound: Sound) {
@@ -199,7 +199,7 @@ async fn no_report_is_read_before_the_first_word_is_written() {
     let head = wire.request(&host_opening(&rig.devices[0].bearer)).await;
     assert_eq!(head.status, 101);
     // The report goes out at once, before the client has read anything at all.
-    let sound = Sound { seq: 1, act: act_of(0, 1), sounding: true, age_ms: Some(0), car: false, deliberate: false, leaving: false };
+    let sound = Sound { seq: 1, act: act_of(0, 1), sounding: true, age_ms: Some(0), car: false, deliberate: false, holding: false, leaving: false };
     wire.client(ClientFrame::Sound(sound)).await.unwrap();
     let Some(ServerFrame::Ready(_)) = wire.frame().await else { panic!("ready is first") };
     // Had the server read the report first, its answer would have taken the first word's
@@ -383,7 +383,7 @@ async fn a_sign_out_during_the_ten_seconds_clears_the_seat() {
 async fn reports_are_read_strictly() {
     let rig = Rig::new("host-strict", 2, &[2], false).await;
     let good = |seq: u64, age: &str| format!(
-        r#"{{"sound":{{"seq":{seq},"act":{},"sounding":true,"age_ms":{age},"car":false,"deliberate":false,"leaving":false}}}}"#,
+        r#"{{"sound":{{"seq":{seq},"act":{},"sounding":true,"age_ms":{age},"car":false,"deliberate":false,"holding":false,"leaving":false}}}}"#,
         act_of(0, 1).unwrap().get(),
     );
     // An age of a year is readable: the start's time is unknown, which takes an empty seat.
@@ -454,7 +454,7 @@ async fn a_host_whose_word_cannot_be_handed_to_its_line_is_nobody_at_once() {
     assert_eq!(wire.request(&host_opening(&rig.devices[0].bearer)).await.status, 101);
     let Some(ServerFrame::Ready(ready)) = wire.frame().await else { panic!("ready is first") };
     let Some(ServerFrame::Host(_)) = wire.frame().await else { panic!("the first word") };
-    let sound = Sound { seq: 1, act: act_of(0, 1), sounding: true, age_ms: None, car: false, deliberate: false, leaving: false };
+    let sound = Sound { seq: 1, act: act_of(0, 1), sounding: true, age_ms: None, car: false, deliberate: false, holding: false, leaving: false };
     wire.client(ClientFrame::Sound(sound)).await.unwrap();
     // A is the host and now never reads. B's large messages to it fill its mailbox.
     let mut b = rig.open_host(1).await;
