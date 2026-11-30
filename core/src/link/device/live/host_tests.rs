@@ -1,1 +1,616 @@
-//! One-host mode of the live device (slice C22).
+//! One-host mode of the live device (design D2 4.4 to 4.9, 4.12, and section 6's list for
+//! C22), two devices talking through their own frames. Steer mode's tests are `tests.rs`,
+//! untouched.
+
+use super::*;
+use crate::{
+    link::{
+        host::{Claims, Heard, Judging, Shown},
+        message::Entry,
+    },
+    nexus::{account::{DeviceKind, Name}, proto::Speaks},
+    requests::{AlbumRef, SongRef},
+};
+
+const LINE: LineId = LineId { account_generation: 7, line_generation: 12 };
+const NOW: u64 = 721_000;
+
+fn place(id: u8, name: &str) -> line::Place {
+    line::Place {
+        place: PlaceId::from_bytes([id; 16]),
+        device: DeviceId::new(u64::from(id)).unwrap(),
+        name: Name::new(name).unwrap(),
+        kind: if id == 1 { DeviceKind::Pc } else { DeviceKind::Phone },
+        speaks: Speaks::new(1, 1).unwrap(),
+    }
+}
+
+fn nonce(id: u8) -> Nonce {
+    Nonce::from_bytes([id; 16])
+}
+
+fn ready(own: &line::Place, peers: Vec<line::Place>) -> line::Ready {
+    line::Ready {
+        place: own.place,
+        places: PlaceList::new(std::iter::once(own.clone()).chain(peers).collect()).unwrap(),
+        revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+    }
+}
+
+fn song(id: &str) -> Entry {
+    Entry { id: id.into(), title: "North Arcade".into(), artist: "Pine Atlas".into(), duration: 230, ..Entry::default() }
+}
+
+#[derive(Debug)]
+struct Player {
+    facts: LiveFacts,
+    holding: bool,
+    applies: Vec<(Command, Who)>,
+}
+
+impl Player {
+    fn new() -> Self {
+        Self {
+            facts: LiveFacts { queue_number: 42, playing: false, sounding_queue: None, can_set_volume: true, accepts_control: true },
+            holding: false,
+            applies: Vec::new(),
+        }
+    }
+
+    fn sound(&mut self) {
+        self.facts.sounding_queue = Some(self.facts.queue_number);
+        self.facts.playing = true;
+    }
+}
+
+impl LivePlayer for Player {
+    fn catch_up(&mut self) -> bool { false }
+    fn facts(&self) -> LiveFacts { self.facts }
+    fn brief(&self) -> Brief {
+        Brief { playing: self.facts.playing, title: "North Arcade".into(), artist: "Pine Atlas".into() }
+    }
+    fn full(&self) -> Full {
+        Full::fitted(12.0, Some(song("hill")), [song("bay")].into_iter(), 1, "Evening", false, 0, 0.75)
+    }
+    fn handed(&self) -> Handed {
+        Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
+    }
+    fn has_song(&self) -> bool { true }
+    fn entry_at(&self, _: usize) -> Option<String> { None }
+    fn ahead(&self) -> Vec<String> { vec!["bay".into()] }
+    fn to_come(&self) -> usize { 1 }
+    fn carry_out(&mut self, command: &Command, _: &Ready, who: Who) -> Carried {
+        self.applies.push((command.clone(), who));
+        match command {
+            Command::Play if self.facts.playing => Carried::AlreadySo,
+            Command::Play => {
+                self.facts.playing = true;
+                Carried::Changed
+            }
+            Command::Pause | Command::Moved if !self.facts.playing => Carried::AlreadySo,
+            Command::Pause | Command::Moved => {
+                self.facts.playing = false;
+                self.facts.sounding_queue = None;
+                Carried::Changed
+            }
+            Command::Adopt(_) => {
+                self.facts.queue_number += 1;
+                self.facts.playing = true;
+                self.facts.sounding_queue = None;
+                Carried::Changed
+            }
+            Command::AdoptPaused(_) => {
+                self.facts.queue_number += 1;
+                self.facts.playing = false;
+                self.facts.sounding_queue = None;
+                self.holding = true;
+                Carried::Changed
+            }
+            _ => Carried::Changed,
+        }
+    }
+}
+
+struct LibraryHere;
+impl Library for LibraryHere {
+    fn albums(&self) -> Box<dyn Iterator<Item = AlbumRef<'_>> + '_> { Box::new(std::iter::empty()) }
+    fn songs(&self) -> Box<dyn Iterator<Item = SongRef<'_>> + '_> { Box::new(std::iter::empty()) }
+    fn artists(&self) -> Box<dyn Iterator<Item = &str> + '_> { Box::new(std::iter::empty()) }
+    fn has_songs(&self, ids: &[String]) -> Vec<bool> { ids.iter().map(|_| true).collect() }
+}
+
+struct Node {
+    device: LiveDevice,
+    player: Player,
+    own: line::Place,
+    /// The line's claim record and report numbers, as C21's line client keeps them.
+    claims: Claims,
+    seq: u64,
+    word: u64,
+}
+
+impl Node {
+    fn new(own: &line::Place, peers: Vec<line::Place>, mode: Mode) -> Self {
+        let here = if own.kind == DeviceKind::Pc { Here::Pc } else { Here::Phone };
+        let mut device = match mode {
+            Mode::Steer => LiveDevice::new(here),
+            Mode::OneHost => LiveDevice::one_host(here, 0x5eed + own.device.get()),
+        };
+        assert!(device.ready(LINE, ready(own, peers), NOW).is_empty());
+        Self { device, player: Player::new(), own: own.clone(), claims: Claims::default(), seq: 0, word: 0 }
+    }
+
+    fn turn<T>(&mut self, now_ms: u64, f: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> T) -> T {
+        f(&mut self.device, &mut LiveTurn { now_ms, player: &mut self.player, authorized: &|peer, _| peer.line == LINE })
+    }
+
+    fn me(&self) -> DeviceId {
+        self.own.device
+    }
+
+    /// The server's word reaches this device: `host` (device, activation) or nobody, having
+    /// seen this device's reports up to `seen`.
+    fn word(&mut self, host: Option<(DeviceId, Act)>, seen: u64) {
+        self.word_away(host, seen, false);
+    }
+
+    fn word_away(&mut self, host: Option<(DeviceId, Act)>, seen: u64, away: bool) {
+        self.word += 1;
+        let word = line::Word { n: self.word, device: host.map(|(d, _)| d), act: host.map(|(_, a)| a), away, car: false, seen };
+        self.device.host_heard(Heard::Word { line: LINE, word, claims: self.claims.clone() }, NOW);
+    }
+
+    /// The device hands its state over and the line writes it at once; returns its number.
+    fn report(&mut self) -> Option<u64> {
+        let state = self.device.host_report(NOW)?;
+        self.seq += 1;
+        if let Some(act) = state.act.filter(|_| state.claims()) {
+            self.claims.claimed(act, self.seq);
+            self.device.host_heard(Heard::Claims { line: LINE, claims: self.claims.clone() }, NOW);
+        }
+        Some(self.seq)
+    }
+
+    fn act(&self) -> Option<Act> {
+        self.device.host_rule().and_then(|rule| rule.act())
+    }
+
+    /// A press here that starts music, sounding at once, reported; then the word names it.
+    fn host_here(&mut self) -> Act {
+        let act = self.device.activated(false, false, NOW).unwrap();
+        self.player.sound();
+        self.device.host_sounding(true);
+        let seq = self.report().unwrap();
+        self.word(Some((self.me(), act)), seq);
+        act
+    }
+
+    fn against(&self) -> Against {
+        Against { at: At { generation: self.device.rule().generation(), minute: minute(NOW) }, queue_number: self.player.facts.queue_number }
+    }
+
+    fn receive(&mut self, from: &line::Place, effect: LiveEffect) -> Vec<LiveEffect> {
+        let LiveEffect::Send { peer: message, .. } = effect else { panic!("expected a send, got {effect:?}") };
+        assert_eq!(message.to, self.own.place);
+        let marked = MarkedPeer::at_ingress(LINE, message.forward(from));
+        self.turn(NOW, |device, turn| device.receive(marked, turn))
+    }
+
+    /// A command from `from`, said as a device speaking `speaks` says it.
+    fn ask(&mut self, from: &line::Place, number: u64, command: Command, speaks: u64) -> Vec<LiveEffect> {
+        let payload = LiveAsk::Do { command, against: self.against() }.payload_speaking(speaks).unwrap();
+        let message = ToPeer { to: self.own.place, nonce: nonce(number as u8), kind: PeerKind::Ask, number: Some(RequestId::new(number).unwrap()), payload };
+        let marked = MarkedPeer::at_ingress(LINE, message.forward(from));
+        self.turn(NOW, |device, turn| device.receive(marked, turn))
+    }
+
+    fn finish(&mut self, id: AskId) -> Vec<LiveEffect> {
+        self.turn(NOW, |device, turn| device.finish(id, &LibraryHere, &[], turn))
+    }
+}
+
+fn answer(effects: &[LiveEffect]) -> Option<LiveAnswer> {
+    effects.iter().find_map(|effect| match effect {
+        LiveEffect::Send { peer, .. } if peer.kind == PeerKind::Answer => LiveAnswer::read(&peer.payload),
+        _ => None,
+    })
+}
+
+fn work(effects: &[LiveEffect]) -> (AskId, Command) {
+    match effects {
+        [LiveEffect::Work { id, command }] => (*id, command.clone()),
+        _ => panic!("expected one work effect, got {effects:?}"),
+    }
+}
+
+fn sends(effects: &[LiveEffect]) -> Vec<&ToPeer> {
+    effects.iter().filter_map(|effect| match effect {
+        LiveEffect::Send { peer, .. } => Some(peer),
+        _ => None,
+    }).collect()
+}
+
+fn pc() -> line::Place {
+    place(1, "Den")
+}
+
+fn phone() -> line::Place {
+    place(2, "Pocket")
+}
+
+fn tablet() -> line::Place {
+    place(3, "Slate")
+}
+
+/// A one-host device (the PC) with the phone and the tablet as peers.
+fn host_node() -> Node {
+    Node::new(&pc(), vec![phone(), tablet()], Mode::OneHost)
+}
+
+/// 4.12 `steer_mode_is_unchanged`, the parts the existing tests cannot see: a steering device
+/// still speaks 2 and says nothing new; it refuses a speaks-3 command and cannot read one of
+/// the one-host commands from a device speaking 2.
+#[test]
+fn steer_mode_is_unchanged() {
+    let mut node = Node::new(&pc(), vec![phone()], Mode::Steer);
+    assert_eq!(node.device.mode(), Mode::Steer);
+    assert_eq!(node.device.speaks_now(), 2);
+    assert!(node.device.host_rule().is_none() && node.device.host_view(NOW, &|_, _| true).is_none());
+    // Its state, as a look is answered: no `can_start`.
+    let state = node.turn(NOW, |device, turn| device.state(Want::Brief, turn));
+    assert_eq!((state.speaks, state.can_start), (2, None));
+    assert!(!String::from_utf8_lossy(state.payload().unwrap().bytes()).contains("can_start"));
+    // A one-host command from a device speaking 3: refused, as any other number is today.
+    assert_eq!(answer(&node.ask(&phone(), 1, Command::Start, 3)), Some(LiveAnswer::Refused(Why::Invalid)));
+    // The same names said by a device speaking 2 are not commands at all.
+    let start = r#"{"t":"do","do":"start","speaks":2,"at":[0,12],"queue_number":42}"#;
+    assert_eq!(LiveAsk::read(&line::Payload::read(start.as_bytes()).unwrap()), None);
+    let paused = LiveAsk::Do { command: Command::AdoptPaused(Adopt::fitted(&["a".into()], 0, 0, 0.0, "").unwrap().0), against: node.against() };
+    let said = paused.payload_speaking(2).unwrap();
+    assert!(matches!(LiveAsk::read(&said), Some((LiveAsk::Do { command: Command::Adopt(_), .. }, 2))), "paused is not read from 2");
+    // The fence is not asked in steer mode: Play is carried out as today.
+    let (id, _) = work(&node.ask(&phone(), 2, Command::Play, 2));
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Changed));
+}
+
+/// A one-host device speaks 3; its state keeps every key an old reader requires (steering
+/// always empty), stays inside the old brief limit, and adds `can_start`.
+#[test]
+fn a_one_host_state_is_read_by_an_old_reader() {
+    let mut node = host_node();
+    assert_eq!(node.device.speaks_now(), 3);
+    let state = node.turn(NOW, |device, turn| device.state(Want::Brief, turn));
+    assert_eq!((state.speaks, state.steering.as_str(), state.can_start), (3, "", Some(true)));
+    let payload = state.payload().unwrap();
+    assert!(payload.bytes().len() <= crate::link::message::MOST_BRIEF);
+    let read = LiveState::read(&payload).unwrap();
+    assert_eq!(read.speaks, 3);
+}
+
+/// 4.12: the fence, at admission and again at the final apply.
+#[test]
+fn a_command_is_carried_out_only_by_the_host_checked_at_admission_and_at_apply() {
+    let mut node = host_node();
+    // No word yet: refused.
+    assert_eq!(answer(&node.ask(&phone(), 1, Command::Next, 3)), Some(LiveAnswer::Refused(Why::NotHost)));
+    let act = node.host_here();
+    let (id, _) = work(&node.ask(&phone(), 2, Command::Next, 3));
+    // The word changes before the apply: another device is the host.
+    node.word(Some((tablet().device, Act::new(99).unwrap())), 0);
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Refused(Why::NotHost)));
+    assert!(node.player.applies.is_empty(), "nothing carried out");
+    // Named again: carried out, and `done` is the answer.
+    node.word(Some((node.me(), act)), node.seq);
+    let (id, _) = work(&node.ask(&phone(), 3, Command::Next, 3));
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Done));
+}
+
+#[test]
+fn start_only_when_the_word_says_nobody() {
+    let mut node = host_node();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), 0);
+    assert_eq!(answer(&node.ask(&phone(), 1, Command::Start, 3)), Some(LiveAnswer::Refused(Why::NotHost)));
+    node.word(None, 0);
+    let (id, lookup) = work(&node.ask(&phone(), 2, Command::Start, 3));
+    assert_eq!(lookup, Command::Play, "the app's lookup sees a Play");
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Done));
+    assert_eq!(node.player.applies.last().map(|(command, _)| command), Some(&Command::Play));
+    // It made a deliberate activation, reported once it sounds.
+    assert!(node.act().is_some());
+    assert_eq!(node.device.host_report(NOW), None, "not before it sounds");
+    node.player.sound();
+    node.device.host_sounding(true);
+    let state = node.device.host_report(NOW).unwrap();
+    assert!(state.sounding && state.deliberate && state.started_at_ms == Some(NOW));
+}
+
+#[test]
+fn adopt_only_from_the_host() {
+    let mut phone_node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let adopt = Adopt::fitted(&["hill".into(), "bay".into()], 0, 1, 12.0, "Evening").unwrap().0;
+    phone_node.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    assert_eq!(answer(&phone_node.ask(&tablet(), 1, Command::Adopt(adopt.clone()), 3)), Some(LiveAnswer::Refused(Why::NotHost)));
+    // From the host, paused: loaded and held, reported at once as holding.
+    let (id, lookup) = work(&phone_node.ask(&pc(), 2, Command::AdoptPaused(adopt.clone()), 3));
+    assert_eq!(lookup, Command::Adopt(adopt.clone()), "the lookup is an adopt's");
+    assert_eq!(answer(&phone_node.finish(id)), Some(LiveAnswer::Done));
+    assert!(phone_node.player.holding && !phone_node.player.facts.playing);
+    let state = phone_node.device.host_report(NOW).unwrap();
+    assert!(state.holding && state.deliberate && !state.sounding);
+}
+
+/// Section 6: `play_this` delivered to a device that has stopped being host.
+#[test]
+fn play_this_delivered_to_a_device_that_has_stopped_being_host() {
+    let mut node = host_node();
+    node.host_here();
+    let tapped = Adopt::fitted(&["hill".into(), "bay".into()], 1, 0, 0.0, "Evening").unwrap().0;
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    assert_eq!(answer(&node.ask(&phone(), 1, Command::PlayThis(tapped.clone()), 3)), Some(LiveAnswer::Refused(Why::NotHost)));
+    // Admitted while host, and the word moves on before the apply.
+    let act = Act::new(5).unwrap();
+    node.word(Some((node.me(), act)), node.seq);
+    let (id, lookup) = work(&node.ask(&phone(), 2, Command::PlayThis(tapped.clone()), 3));
+    assert_eq!(lookup, Command::Adopt(tapped));
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Refused(Why::NotHost)));
+}
+
+/// Section 6: a `moved` and a `done` arriving late, twice, and from a device that is not the
+/// taker, stop nobody: in one-host mode only the word stops a device.
+#[test]
+fn moved_and_done_late_twice_and_from_another_device_stop_nobody() {
+    let mut node = host_node();
+    let act = node.host_here();
+    for (from, number) in [(phone(), 1), (phone(), 2), (tablet(), 3)] {
+        assert_eq!(answer(&node.ask(&from, number, Command::Moved, 3)), Some(LiveAnswer::Done));
+    }
+    assert!(node.player.applies.is_empty() && node.player.facts.playing, "nothing paused");
+    assert_eq!(node.act(), Some(act));
+    assert_eq!(node.turn(NOW, |device, turn| device.host_turn(turn)), None);
+}
+
+/// A follower's presses go to the host the word shows; a tapped song is `play_this`; no tap
+/// chooses the host; with nobody the host, a press is local.
+#[test]
+fn a_follower_s_presses_go_to_the_host_shown() {
+    let mut phone_node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let pc_peer = LivePeer { line: LINE, place: pc().place, device: pc().device };
+    assert!(!phone_node.turn(NOW, |device, turn| device.steer(pc_peer, turn)), "no tap sets what is shown");
+    assert_eq!(phone_node.device.selected_peer(), None);
+    phone_node.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    assert_eq!(phone_node.device.selected_peer(), Some(pc_peer));
+    assert_eq!(phone_node.device.steering(), Some("Den"));
+    // A look at the host says speaks 3.
+    let look = phone_node.turn(NOW, |device, turn| device.ask(pc_peer, LiveAsk::Look(Want::Full), nonce(40), turn)).unwrap();
+    let LiveEffect::Send { peer: look, .. } = look else { unreachable!() };
+    assert_eq!(LiveAsk::read(&look.payload).map(|(_, speaks)| speaks), Some(3));
+    // A tapped song is `play_this` (queued until the host's state is heard).
+    let played = phone_node.turn(NOW, |device, turn| device.play(&["hill".into()], 0, "Evening", nonce(41), turn));
+    assert!(played.is_some(), "routed to the host, not started here");
+    // Nobody the host: a tapped song plays here.
+    phone_node.word(None, 0);
+    assert_eq!(phone_node.device.selected_peer(), None);
+    assert!(phone_node.turn(NOW, |device, turn| device.play(&["hill".into()], 0, "Evening", nonce(42), turn)).is_none());
+}
+
+/// 4.6: while the host is away the transport is not pressable; a tapped song starts here.
+#[test]
+fn a_held_view_disables_the_transport() {
+    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    phone_node.word_away(Some((pc().device, Act::new(7).unwrap())), 0, true);
+    let view = phone_node.device.host_view(NOW, &|_, _| true).unwrap();
+    assert!(view.dim && matches!(view.shown, Shown::Held { .. }));
+    assert!(phone_node.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(1), turn)).is_empty());
+    assert!(phone_node.turn(NOW, |device, turn| device.play(&["hill".into()], 0, "", nonce(2), turn)).is_none());
+}
+
+/// 4.12: in the car, shown is nobody and authority is the word.
+#[test]
+fn in_the_car_shown_is_nobody_and_authority_is_the_word() {
+    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    phone_node.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    assert!(phone_node.device.selected_peer().is_some());
+    phone_node.device.host_car(true, NOW);
+    assert_eq!(phone_node.device.selected_peer(), None, "its own player everywhere");
+    assert!(phone_node.turn(NOW, |device, turn| device.play(&["hill".into()], 0, "", nonce(2), turn)).is_none());
+    assert_eq!(answer(&phone_node.ask(&pc(), 1, Command::Next, 3)), Some(LiveAnswer::Refused(Why::NotHost)), "not the host");
+    let view = phone_node.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!((view.shown, view.line.as_str(), view.dim), (Shown::Nobody, "", false));
+}
+
+/// Section 6: a take begun while following. The phone asks the paused host for its queue,
+/// loads it paused, holds, and reports holding with the age from the press; it sends nothing
+/// to stop the PC.
+#[test]
+fn a_take_begun_while_following() {
+    let mut pc_node = host_node();
+    let mut phone_node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let pc_act = pc_node.host_here();
+    pc_node.player.facts.playing = false;
+    phone_node.word(Some((pc().device, pc_act)), 0);
+    let pressed = NOW;
+    let mut effects = phone_node.turn(NOW, |device, turn| device.play_here(nonce(50), turn));
+    // The press waits for the host's state: a look first.
+    if sends(&effects).is_empty() {
+        let pc_peer = LivePeer { line: LINE, place: pc().place, device: pc().device };
+        let look = phone_node.turn(NOW, |device, turn| device.ask(pc_peer, LiveAsk::Look(Want::Full), nonce(51), turn)).unwrap();
+        let mut reply = pc_node.receive(&phone(), look);
+        effects = phone_node.receive(&pc(), reply.remove(0));
+    }
+    let ask = effects.into_iter().find(|effect| matches!(effect, LiveEffect::Send { .. })).expect("the queue is asked for");
+    let mut reply = pc_node.receive(&phone(), ask);
+    let loaded = phone_node.receive(&pc(), reply.remove(0));
+    let id = loaded.iter().find_map(|effect| match effect {
+        LiveEffect::LoadPull { id, .. } => Some(*id),
+        _ => None,
+    }).expect("a paused host's queue is taken too");
+    let after = phone_node.turn(NOW, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+    assert!(sends(&after).is_empty(), "nothing is sent to stop the giver");
+    assert!(matches!(phone_node.player.applies.last(), Some((Command::AdoptPaused(_), Who::Here))));
+    let state = phone_node.device.host_report(NOW).unwrap();
+    assert!(state.holding && state.deliberate && state.started_at_ms == Some(pressed));
+    // Shown stays with the PC until the word names the phone.
+    assert_eq!(phone_node.device.steering(), Some("Den"));
+}
+
+/// Section 6: a give whose taker's word arrives before its answer. The PC gives; the judge's
+/// word naming the phone, having seen the PC's claim, stops the PC on its turn, before the
+/// phone's `done`; the late `done` changes nothing.
+#[test]
+fn a_give_whose_taker_s_word_arrives_before_its_answer() {
+    let mut pc_node = host_node();
+    let mut phone_node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let pc_act = pc_node.host_here();
+    phone_node.word(Some((pc().device, pc_act)), 0);
+    let phone_peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    // The PC needs the phone's state to address it.
+    let look = pc_node.turn(NOW, |device, turn| device.ask(phone_peer, LiveAsk::Look(Want::Brief), nonce(60), turn)).unwrap();
+    let mut reply = phone_node.receive(&pc(), look);
+    pc_node.receive(&phone(), reply.remove(0));
+    let mut gave = pc_node.turn(NOW, |device, turn| device.choose(phone_peer, false, nonce(61), turn));
+    let give = gave.remove(0);
+    let (id, _) = work(&phone_node.receive(&pc(), give));
+    let mut done = phone_node.finish(id);
+    // The phone sounds and the judge names it; the PC's word arrives first.
+    let phone_act = phone_node.act().unwrap();
+    pc_node.word(Some((phone().device, phone_act)), pc_node.seq);
+    let stop = pc_node.turn(NOW, |device, turn| device.host_turn(turn)).expect("stopped by the word");
+    assert_eq!(stop.act, pc_act);
+    assert!(pc_node.device.host_retired(pc_act));
+    assert_eq!(pc_node.player.applies.last(), Some(&(Command::Moved, Who::Nobody)), "as nobody's choice");
+    let applied = pc_node.player.applies.len();
+    // Then `done`, late, and again.
+    let late = take_send(&mut done);
+    assert!(pc_node.receive(&phone(), late).iter().all(|effect| !matches!(effect, LiveEffect::Send { .. })));
+    assert_eq!(pc_node.player.applies.len(), applied, "the late answer stops nothing");
+    assert_eq!(pc_node.turn(NOW, |device, turn| device.host_turn(turn)), None);
+}
+
+fn take_send(effects: &mut Vec<LiveEffect>) -> LiveEffect {
+    let at = effects.iter().position(|effect| matches!(effect, LiveEffect::Send { .. })).unwrap();
+    effects.remove(at)
+}
+
+/// a39: older transport work is refused by today's rule, in one-host mode too.
+#[test]
+fn older_transport_work_is_refused_by_today_s_rule() {
+    let mut node = host_node();
+    node.host_here();
+    let old = node.against();
+    // A tapped song from another follower is carried out first.
+    let tapped = Adopt::fitted(&["hill".into()], 0, 0, 0.0, "").unwrap().0;
+    let (id, _) = work(&node.ask(&tablet(), 1, Command::PlayThis(tapped), 3));
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Done));
+    // A Pause made against the earlier state.
+    let payload = LiveAsk::Do { command: Command::Pause, against: old }.payload_speaking(3).unwrap();
+    let message = ToPeer { to: node.own.place, nonce: nonce(9), kind: PeerKind::Ask, number: Some(RequestId::new(2).unwrap()), payload };
+    let marked = MarkedPeer::at_ingress(LINE, message.forward(&phone()));
+    let effects = node.turn(NOW, |device, turn| device.receive(marked, turn));
+    assert_eq!(answer(&effects), Some(LiveAnswer::Refused(Why::Changed)));
+}
+
+/// A tapped song carried out by the host makes a new activation there, not deliberate, timed
+/// from when it began to carry it out (4.5, b7).
+#[test]
+fn a_follower_s_tapped_song_makes_an_activation_on_the_host() {
+    let mut node = host_node();
+    let first = node.host_here();
+    let tapped = Adopt::fitted(&["hill".into()], 0, 0, 0.0, "").unwrap().0;
+    let (id, _) = work(&node.ask(&phone(), 1, Command::PlayThis(tapped), 3));
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Done));
+    let second = node.act().unwrap();
+    assert_ne!(first, second);
+    let state = node.device.host_report(NOW).unwrap();
+    assert_eq!((state.act, state.sounding, state.deliberate), (Some(second), false, false), "the old sound has stopped (M1)");
+}
+
+/// 4.6, on the follower: a refused Play, a press not delivered, and no answer in five seconds
+/// each give their words and the offer; a late answer removes the words.
+#[test]
+fn a_refused_play_gets_the_offer() {
+    let mut pc_node = host_node();
+    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let pc_act = pc_node.host_here();
+    phone_node.word(Some((pc().device, pc_act)), 0);
+    let pc_peer = LivePeer { line: LINE, place: pc().place, device: pc().device };
+    let look = phone_node.turn(NOW, |device, turn| device.ask(pc_peer, LiveAsk::Look(Want::Full), nonce(70), turn)).unwrap();
+    let mut reply = pc_node.receive(&phone(), look);
+    phone_node.receive(&pc(), reply.remove(0));
+    // The PC stops being the host before the press arrives.
+    pc_node.word(Some((tablet().device, Act::new(99).unwrap())), 0);
+    let mut pressed = phone_node.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(71), turn));
+    let send = take_send(&mut pressed);
+    let mut refused = pc_node.receive(&phone(), send);
+    assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::NotHost)));
+    phone_node.receive(&pc(), take_send(&mut refused));
+    let view = phone_node.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Den couldn't do that.", "Play on this phone"));
+    // Taking the offer is a deliberate start here; the words go.
+    phone_node.device.activated(true, false, NOW);
+    assert_eq!(phone_node.device.host_view(NOW, &|_, _| true).unwrap().trouble, "");
+}
+
+#[test]
+fn a_press_not_delivered_gets_the_offer() {
+    let mut pc_node = host_node();
+    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let pc_act = pc_node.host_here();
+    phone_node.word(Some((pc().device, pc_act)), 0);
+    let pc_peer = LivePeer { line: LINE, place: pc().place, device: pc().device };
+    let look = phone_node.turn(NOW, |device, turn| device.ask(pc_peer, LiveAsk::Look(Want::Full), nonce(80), turn)).unwrap();
+    let mut reply = pc_node.receive(&phone(), look);
+    phone_node.receive(&pc(), reply.remove(0));
+    let mut pressed = phone_node.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(81), turn));
+    let LiveEffect::Send { peer: sent, .. } = take_send(&mut pressed) else { unreachable!() };
+    phone_node.device.delivery(LINE, line::Reply { to: pc().place, nonce: sent.nonce, delivery: line::Delivery::NotThere });
+    let view = phone_node.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Den didn't get that.", "Play on this phone"));
+    // No answer in five seconds, for a Play: "isn't answering", and the press stays out.
+    let mut pressed = phone_node.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(82), turn));
+    take_send(&mut pressed);
+    phone_node.device.host_clear_trouble();
+    phone_node.turn(NOW + 4_999, |device, turn| device.poll(None, turn));
+    assert_eq!(phone_node.device.host_view(NOW, &|_, _| true).unwrap().trouble, "");
+    phone_node.turn(NOW + 5_000, |device, turn| device.poll(None, turn));
+    assert_eq!(phone_node.device.host_view(NOW, &|_, _| true).unwrap().trouble, "Den isn't answering.");
+}
+
+/// Nothing starts by itself: words, verdicts, answers and the poll never start the player.
+#[test]
+fn nothing_starts_by_itself() {
+    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    phone_node.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    phone_node.word(None, 0);
+    phone_node.word_away(Some((pc().device, Act::new(7).unwrap())), 0, true);
+    phone_node.device.host_heard(Heard::NotJudging(LINE), NOW);
+    phone_node.device.host_tick(NOW + 60_000);
+    phone_node.turn(NOW + 60_000, |device, turn| device.poll(None, turn));
+    assert!(phone_node.player.applies.is_empty() && !phone_node.player.facts.playing);
+    assert_eq!(phone_node.act(), None);
+}
+
+/// What the apps read: the three groups, the line, the Settings words.
+#[test]
+fn the_view_the_apps_read() {
+    let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let view = node.device.host_view(NOW, &|peer, _| peer.device != tablet().device).unwrap();
+    assert_eq!(view.judging, Judging::Waiting);
+    assert_eq!(view.nothing_playing, "Nothing is playing. Music you start plays on this phone.");
+    node.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    let view = node.device.host_view(NOW, &|peer, _| peer.device != tablet().device).unwrap();
+    assert_eq!(view.line, "Playing on Den");
+    assert_eq!(view.playing_on.as_ref().map(|row| row.name.as_str()), Some("Den"));
+    assert!(view.play_on.is_empty());
+    assert_eq!(view.not_here.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(), ["Slate"]);
+    // A server that does not judge, on a new socket.
+    let next = LineId { line_generation: 13, ..LINE };
+    node.device.ready(next, ready(&phone(), vec![pc()]), NOW);
+    node.device.host_heard(Heard::NotJudging(next), NOW + 5_000);
+    let view = node.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!(view.judging, Judging::No);
+    assert!(view.settings.starts_with("Your Nexus server needs an update"));
+    // The JSON the apps read.
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["judging"], "no");
+}

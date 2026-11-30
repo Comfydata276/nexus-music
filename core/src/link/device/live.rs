@@ -795,7 +795,8 @@ impl LiveDevice {
     fn check_player(&self, command: &Command, against: Against, facts: LiveFacts) -> Result<(), Why> {
         if against.queue_number != facts.queue_number {
             Err(Why::Changed)
-        } else if self.selection.is_some() || !facts.accepts_control
+        // (In one-host mode the selection is the host followed, and the fence decides.)
+        } else if (self.selection.is_some() && !self.one_host_mode()) || !facts.accepts_control
             || (matches!(command, Command::Volume { .. }) && !facts.can_set_volume)
         {
             Err(Why::Cannot)
@@ -854,6 +855,12 @@ impl LiveDevice {
         }
         self.catch_up(turn);
         let facts = turn.player.facts();
+        if let Err(why) = self.host_admit(&work.command, id.peer.device) {
+            // The final apply asks the newest word again (4.5).
+            self.rule.refuse(work.reservation);
+            self.reply(id, LiveAnswer::Refused(why), &mut out);
+            return out;
+        }
         if self.rule.local_busy(turn.now_ms) {
             self.rule.refuse(work.reservation);
             self.reply(id, LiveAnswer::Refused(Why::Busy), &mut out);
@@ -869,12 +876,6 @@ impl LiveDevice {
                 return out;
             }
         };
-        if let Err(why) = self.host_admit(&work.command, id.peer.device) {
-            // The final apply asks the newest word again (4.5).
-            self.rule.carried(carrying, false, None);
-            self.reply(id, LiveAnswer::Refused(why), &mut out);
-            return out;
-        }
         if self.one_host_mode() {
             return self.finish_one_host(work, carrying, facts, library, found, turn);
         }
