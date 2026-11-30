@@ -39,14 +39,22 @@ impl CoverSize {
     /// Use the same files when they have enough pixels and ask for larger art when needed.
     pub fn source(self) -> u32 {
         if self.edge > MEDIUM {
-            self.edge.next_multiple_of(LARGE)
+            self.edge.checked_next_multiple_of(LARGE).unwrap_or(u32::MAX)
         } else {
             self.old_source()
         }
     }
 
-    pub fn old_thumbnail(self, width: u32, height: u32) -> Option<u32> {
-        (width.max(height) > self.bucket + self.bucket / 4).then_some(self.bucket)
+    /// The allocation the old cache would have charged for this source and bucket.
+    pub fn previous_bytes(self, width: u32, height: u32) -> usize {
+        let longest = width.max(height);
+        if longest > self.bucket + self.bucket / 4 {
+            let ratio = f64::from(self.bucket) / f64::from(longest);
+            let scaled = |edge| (f64::from(edge) * ratio).round().max(1.0) as usize;
+            scaled(width) * scaled(height) * 4
+        } else {
+            width as usize * height as usize * 4
+        }
     }
 
     /// Keep the short edge big enough to fill the square after the renderer's centre crop.
@@ -90,6 +98,6 @@ mod tests {
         let small = CoverSize::new(56, 64);
         assert_eq!(small.source(), 320);
         assert_eq!(small.dimensions(321, 240), (86, 64));
-        assert_eq!(small.old_thumbnail(320, 320), Some(96));
+        assert_eq!(small.previous_bytes(320, 320), 96 * 96 * 4);
     }
 }

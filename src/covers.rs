@@ -20,23 +20,23 @@ use crate::controller::{Controller, post};
 use crate::subsonic::Client;
 use crate::ui;
 
-/// Charge each entry for the pixels the same picture used to hold, preserving the eviction
-/// points as pictures get smaller.
-const CACHE_WEIGHT_LIMIT: usize = 64 * 1024 * 1024;
+/// Retention uses the old resolution mix so shrinking art doesn't change how much is ready.
+const PREVIOUS_CACHE_LIMIT: usize = 64 * 1024 * 1024;
 
 type Key = (String, u32);
 
 struct Entry {
     image: Image,
     edge: u32,
-    weight: usize,
+    footprint: Footprint,
     used: u64,
 }
 
 pub struct Covers {
     dir: PathBuf,
     cache: RefCell<HashMap<Key, Entry>>,
-    weight: Cell<usize>,
+    usage: Cell<Footprint>,
+    trace_usage: bool,
     clock: Cell<u64>,
     pending: RefCell<HashSet<Key>>,
     /// Pictures that couldn't be fetched, and when: each is left alone for `RETRY_AFTER`.
@@ -58,7 +58,8 @@ impl Covers {
         Covers {
             dir,
             cache: RefCell::default(),
-            weight: Cell::new(0),
+            usage: Cell::default(),
+            trace_usage: std::env::var_os("NEXUS_TRACE_COVERS").is_some(),
             clock: Cell::new(0),
             pending: RefCell::default(),
             failed: RefCell::default(),
@@ -134,13 +135,22 @@ impl Covers {
                 let entry = Entry {
                     image: Image::from_rgba8_premultiplied(loaded.pixels),
                     edge: size.edge(),
-                    weight: loaded.weight,
+                    footprint: loaded.footprint,
                     used: self.clock.get(),
                 };
                 self.failed.borrow_mut().remove(&key);
                 let replaced = self.cache.borrow_mut().insert(key, entry);
-                self.weight.set(self.weight.get() + loaded.weight - replaced.map_or(0, |entry| entry.weight));
+                let mut usage = self.usage.get();
+                if let Some(entry) = replaced {
+                    usage.remove(entry.footprint);
+                }
+                usage.bytes += loaded.footprint.bytes;
+                usage.previous_bytes += loaded.footprint.previous_bytes;
+                self.usage.set(usage);
                 self.evict();
+                if self.trace_usage {
+                    eprintln!("[covers] {} entries {} bytes", self.cache.borrow().len(), self.usage.get().bytes);
+                }
             }
             None => {
                 self.failed.borrow_mut().insert(key, Instant::now());
@@ -174,28 +184,28 @@ impl Covers {
     }
 
     fn evict(&self) {
-        if self.weight.get() <= CACHE_WEIGHT_LIMIT {
+        let mut usage = self.usage.get();
+        if usage.previous_bytes <= PREVIOUS_CACHE_LIMIT {
             return;
         }
         let mut cache = self.cache.borrow_mut();
         let mut by_age: Vec<(u64, Key)> = cache.iter().map(|(k, e)| (e.used, k.clone())).collect();
         by_age.sort_unstable_by_key(|(used, _)| *used);
-        let mut total = self.weight.get();
         for (_, key) in by_age {
-            if total <= CACHE_WEIGHT_LIMIT * 3 / 4 {
+            if usage.previous_bytes <= PREVIOUS_CACHE_LIMIT * 3 / 4 {
                 break;
             }
             if let Some(entry) = cache.remove(&key) {
-                total -= entry.weight;
+                usage.remove(entry.footprint);
             }
         }
-        self.weight.set(total);
+        self.usage.set(usage);
     }
 
     /// Forgets everything, e.g. after signing in to a different server.
     pub fn reset(&self) {
         self.cache.borrow_mut().clear();
-        self.weight.set(0);
+        self.usage.set(Footprint::default());
         self.failed.borrow_mut().clear();
         self.tints.borrow_mut().clear();
     }
@@ -210,10 +220,23 @@ impl Covers {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Footprint {
+    bytes: usize,
+    previous_bytes: usize,
+}
+
+impl Footprint {
+    fn remove(&mut self, entry: Self) {
+        self.bytes -= entry.bytes;
+        self.previous_bytes -= entry.previous_bytes;
+    }
+}
+
 struct Loaded {
     pixels: SharedPixelBuffer<Rgba8Pixel>,
     tint: [u8; 3],
-    weight: usize,
+    footprint: Footprint,
 }
 
 fn file_name(id: &str, bucket: u32) -> String {
@@ -273,11 +296,8 @@ fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Option<Loaded
         let _ = fs::remove_file(&path);
         return None;
     };
-    let legacy = size.old_thumbnail(decoded.width(), decoded.height())
-        .map(|edge| decoded.thumbnail(edge, edge));
-    let old_image = legacy.as_ref().unwrap_or(&decoded);
-    let tint = dominant_colour(old_image);
-    let weight = old_image.width() as usize * old_image.height() as usize * 4;
+    let tint = dominant_colour(&decoded);
+    let previous_bytes = size.previous_bytes(decoded.width(), decoded.height());
     let (width, height) = size.dimensions(decoded.width(), decoded.height());
     let mut rgba = decoded.into_rgba8();
     for pixel in rgba.pixels_mut() {
@@ -296,7 +316,8 @@ fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Option<Loaded
         }
     }
     let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), width, height);
-    Some(Loaded { pixels, tint, weight })
+    let footprint = Footprint { bytes: pixels.as_bytes().len(), previous_bytes };
+    Some(Loaded { pixels, tint, footprint })
 }
 
 /// Makes sure a cover is in the disk cache and returns where. Used for the Windows media
@@ -370,7 +391,7 @@ mod tests {
         let key = ("album".to_owned(), MEDIUM);
         let pixels = SharedPixelBuffer::<Rgba8Pixel>::new(192, 192);
         covers.cache.borrow_mut().insert(key.clone(), Entry {
-            image: Image::from_rgba8(pixels), edge: 192, weight: 0, used: 0,
+            image: Image::from_rgba8(pixels), edge: 192, footprint: Footprint::default(), used: 0,
         });
         for (edge, ready) in [(190, true), (193, false), (180, true), (240, false)] {
             let size = CoverSize::new(edge, 200);
@@ -385,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shrunk_cover_keeps_its_previous_share_of_the_cache() {
+    fn decoded_bytes_are_counted_while_the_same_number_of_covers_stays_ready() {
         let dir = std::env::temp_dir().join(format!("nexus-covers-weight-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(file_name("al-1", MEDIUM));
@@ -398,10 +419,40 @@ mod tests {
         let album = load(&client, &dir, "al-1", CoverSize::new(232, 232)).unwrap();
         assert_eq!(grid.pixels.width(), 192);
         assert_eq!(album.pixels.width(), 256);
-        assert_eq!(grid.weight, 320 * 320 * 4);
-        assert_eq!(grid.weight, album.weight);
+        assert_eq!(grid.footprint.bytes, 192 * 192 * 4);
+        assert_eq!(album.footprint.bytes, 256 * 256 * 4);
+        assert_eq!(grid.footprint.previous_bytes, 320 * 320 * 4);
+        assert_eq!(grid.footprint.previous_bytes, album.footprint.previous_bytes);
+
+        image::RgbImage::from_pixel(640, 640, image::Rgb([40, 90, 130]))
+            .save_with_format(dir.join(file_name("al-1", 640)), image::ImageFormat::Png)
+            .unwrap();
+        let hidpi = load(&client, &dir, "al-1", CoverSize::new(366, 400)).unwrap();
+        assert_eq!(hidpi.footprint.bytes, 384 * 384 * 4);
+        assert_eq!(hidpi.footprint.previous_bytes, grid.footprint.previous_bytes);
         assert_eq!(grid.tint, album.tint);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn eviction_keeps_the_same_count_even_when_large_images_cost_more() {
+        for edge in [192, 384] {
+            let covers = Covers::new(PathBuf::new());
+            let mut usage = Footprint::default();
+            let image = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::new(edge, edge));
+            let footprint = Footprint { bytes: edge as usize * edge as usize * 4, previous_bytes: 320 * 320 * 4 };
+            for i in 0..164 {
+                covers.cache.borrow_mut().insert((i.to_string(), MEDIUM), Entry {
+                    image: image.clone(), edge, footprint, used: i,
+                });
+                usage.bytes += footprint.bytes;
+                usage.previous_bytes += footprint.previous_bytes;
+            }
+            covers.usage.set(usage);
+            covers.evict();
+            assert_eq!(covers.cache.borrow().len(), 122);
+            assert_eq!(covers.usage.get().bytes, footprint.bytes * 122);
+        }
     }
 
     #[test]
