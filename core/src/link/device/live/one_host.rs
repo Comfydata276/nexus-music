@@ -661,11 +661,15 @@ impl LiveDevice {
     pub(super) fn host_answer_deadline(&self) -> Option<u64> {
         let session = self.session.as_ref().filter(|_| self.one_host_mode())?;
         let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
-        session.peers.values()
+        let sent = session.peers.values()
             .filter_map(|peer| peer.outgoing.as_ref())
             .filter(|sent| sent.starts && showing != Some(sent.id.nonce))
-            .map(|sent| sent.sent_ms.saturating_add(NO_ANSWER_MS))
-            .min()
+            .map(|sent| sent.pressed_ms.saturating_add(NO_ANSWER_MS));
+        let waiting = session.peers.values()
+            .flat_map(|peer| peer.pressed.iter())
+            .filter(|press| press.action.starts() && showing != Some(press.nonce))
+            .map(|press| press.pressed_ms.saturating_add(NO_ANSWER_MS));
+        sent.chain(waiting).min()
     }
 
     /// One-host mode, on the poll: a press that starts music, sent to the host and not
@@ -674,10 +678,17 @@ impl LiveDevice {
     pub(super) fn host_poll(&self, now_ms: u64) {
         let Some(session) = self.session.as_ref().filter(|_| self.one_host_mode()) else { return };
         for peer in session.peers.values() {
-            if let Some(sent) = peer.outgoing.as_ref().filter(|sent| sent.starts && now_ms >= sent.sent_ms.saturating_add(NO_ANSWER_MS)) {
+            // Five seconds from the press (LATER 6), sent or still waiting behind a busy host.
+            if let Some(sent) = peer.outgoing.as_ref().filter(|sent| sent.starts && now_ms >= sent.pressed_ms.saturating_add(NO_ANSWER_MS)) {
                 let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
                 if showing != Some(sent.id.nonce) {
                     self.resolved_press(sent.id.nonce, sent.id.peer.device, Reply::NoAnswer, true, sent.tapped.clone());
+                }
+            }
+            for press in peer.pressed.iter().filter(|press| press.action.starts() && now_ms >= press.pressed_ms.saturating_add(NO_ANSWER_MS)) {
+                let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
+                if showing != Some(press.nonce) {
+                    self.resolved_press(press.nonce, peer.device, Reply::NoAnswer, true, press.action.tapped());
                 }
             }
         }

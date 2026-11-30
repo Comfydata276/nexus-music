@@ -178,6 +178,9 @@ struct Sent {
     tapped: Option<Adopt>,
     /// The state a command was made against (one-host mode moves waiting presses on with it).
     against: Option<Against>,
+    /// When the person pressed it (the send time unless it waited): "isn't answering" counts
+    /// from here (LATER 6).
+    pressed_ms: u64,
 }
 
 #[derive(Debug)]
@@ -1148,6 +1151,9 @@ impl LiveDevice {
             }
             let ask = LiveAsk::Do { command, against };
             if let Some((_, send)) = self.stage(target, ask, press.nonce, purpose, turn) {
+                if let Some(sent) = self.peer_mut(target).and_then(|peer| peer.outgoing.as_mut()) {
+                    sent.pressed_ms = press.pressed_ms;
+                }
                 out.push(send);
             } else {
                 out.push(LiveEffect::Say(words::steering_presses_dropped(&name, 1)));
@@ -1338,7 +1344,7 @@ impl LiveDevice {
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped, against: asked_against });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped, against: asked_against, pressed_ms: turn.now_ms });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 

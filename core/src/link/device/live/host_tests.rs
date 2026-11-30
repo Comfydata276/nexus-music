@@ -1326,3 +1326,24 @@ fn a_declined_or_unfinished_give_up_is_scheduled_not_left_past_due() {
     assert!(done.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("didn't start in time"))));
     assert_eq!(b.act(), None);
 }
+
+/// LATER 6: "isn't answering" counts five seconds from the press, also for a start still
+/// waiting unsent behind a host that said it was busy.
+#[test]
+fn isn_t_answering_counts_from_the_press() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 200);
+    // A Volume is out; a Play waits behind it.
+    let mut volume = b.turn(NOW, |device, turn| device.press(None, Press::Volume(0.2), nonce(201), turn));
+    take_send(&mut volume);
+    let waiting = b.turn(NOW + 100, |device, turn| device.press(None, Press::Play(true), nonce(202), turn));
+    assert!(sends(&waiting).is_empty(), "waits");
+    assert!(b.device.next_deadline_ms().is_some_and(|at| at <= NOW + 100 + crate::link::host::NO_ANSWER_MS));
+    b.turn(NOW + 5_099, |device, turn| device.poll(None, turn));
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "");
+    b.turn(NOW + 5_100, |device, turn| device.poll(None, turn));
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "Den isn't answering.");
+}
