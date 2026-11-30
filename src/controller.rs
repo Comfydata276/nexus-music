@@ -2635,6 +2635,9 @@ impl Controller {
         if route == Route::Requests && crate::requests::current().is_none() {
             return self.leave_requests();
         }
+        if !matches!(route, Route::Stats(_)) {
+            crate::listening::leave();
+        }
         let generation = {
             let mut nav = self.nav.borrow_mut();
             nav.generation += 1;

@@ -66,14 +66,10 @@ struct ReadKey {
     span: stats::Span,
 }
 
-struct Overview {
-    figures: stats::Overview,
-    change: u64,
-}
-
 struct Read {
     key: ReadKey,
-    overview: Option<Overview>,
+    overview: Option<stats::Overview>,
+    attempted_change: Option<u64>,
     status: &'static str,
     in_flight: Option<Instant>,
     again: bool,
@@ -81,10 +77,10 @@ struct Read {
 
 impl Read {
     fn new(key: ReadKey) -> Self {
-        Self { key, overview: None, status: stats::CHECKING, in_flight: None, again: false }
+        Self { key, overview: None, attempted_change: None, status: stats::CHECKING, in_flight: None, again: false }
     }
 
-    fn received(&mut self, result: Result<Option<Overview>, &'static str>) -> bool {
+    fn received(&mut self, result: Result<Option<stats::Overview>, &'static str>) -> bool {
         match result {
             Ok(Some(overview)) => {
                 self.overview = Some(overview);
@@ -97,7 +93,7 @@ impl Read {
     }
 
     fn render(&self, ctl: &Rc<Controller>, scroll: f32) {
-        let figures = self.overview.as_ref().map(|cached| &cached.figures);
+        let figures = self.overview.as_ref();
         ctl.render_stats(self.key.period, scroll, figures.and_then(|figures| figures.first_ms), self.status, figures);
     }
 }
@@ -216,7 +212,7 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_uploa
                 if let Some(read) = previous.filter(|read| read.key == key) {
                     read.render(ctl, scroll);
                 } else {
-                    let first = previous.and_then(|read| read.overview.as_ref()).and_then(|cached| cached.figures.first_ms);
+                    let first = previous.and_then(|read| read.overview.as_ref()).and_then(|figures| figures.first_ms);
                     ctl.render_stats(period, scroll, first, stats::CHECKING, None);
                 }
             });
@@ -227,9 +223,19 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_uploa
     ctl.render_stats(period, scroll, None, status, None);
 }
 
+pub(crate) fn leave() {
+    READ.with_borrow_mut(|read| {
+        if let Some(read) = read.as_mut() {
+            read.attempted_change = None;
+            read.in_flight = None;
+            read.again = false;
+        }
+    });
+}
+
 fn start(key: ReadKey, after_upload: bool) {
     let began = Instant::now();
-    let Some(cached) = READ.with_borrow_mut(|read| {
+    let Some(mut attempted_change) = READ.with_borrow_mut(|read| {
         if read.as_ref().is_none_or(|state| state.key != key) {
             *read = Some(Read::new(key));
         }
@@ -239,10 +245,10 @@ fn start(key: ReadKey, after_upload: bool) {
             return None;
         }
         state.in_flight = Some(began);
-        Some(state.overview.as_ref().map(|overview| overview.change))
+        Some(state.attempted_change)
     }) else { return };
     std::thread::spawn(move || {
-        let result = fetch(key, cached);
+        let result = fetch(key, &mut attempted_change);
         post(move |ctl| {
             let current = calls::current();
             let visible = ctl.current_route() == Some(Route::Stats(key.period));
@@ -260,6 +266,7 @@ fn start(key: ReadKey, after_upload: bool) {
             }
             let again = READ.with_borrow_mut(|read| {
                 let Some(read) = read.as_mut().filter(|read| read.key == key && read.in_flight == Some(began)) else { return false };
+                read.attempted_change = attempted_change;
                 if read.received(result) && visible {
                     read.render(ctl, scroll);
                 }
@@ -273,38 +280,30 @@ fn start(key: ReadKey, after_upload: bool) {
     });
 }
 
-fn fetch(key: ReadKey, cached: Option<u64>) -> Result<Option<Overview>, &'static str> {
+fn take_change(attempted: &mut Option<u64>, observed: u64) -> bool {
+    if attempted.is_some_and(|prior| !stats::overview_changed(prior, observed)) {
+        return false;
+    }
+    *attempted = Some(observed);
+    true
+}
+
+fn fetch(key: ReadKey, attempted_change: &mut Option<u64>) -> Result<Option<stats::Overview>, &'static str> {
     let context = key.context;
-    // The overview's receipt is made after the server reads its snapshot. A
-    // play that lands in between can advance that receipt beyond the figures.
     let (stamp, _) = read_stats(context).map_err(|_| stats::UNREACHABLE)?;
     check_stats_life(context, stamp.life)?;
-    if cached.is_some_and(|cached| !stats::overview_changed(cached, stamp.change)) {
+    // The overview receipt can be newer than its snapshot. Fence attempts at
+    // the revision seen before the read, including when the overview fails.
+    if !take_change(attempted_change, stamp.change) {
         return Ok(None);
     }
     let ask = account::encode(&stats::Request { head: context.head(), span: key.span }).map_err(|_| stats::UNAVAILABLE)?;
-    for retry in [true, false] {
-        let answer = calls::post(context, stats::PATH, ask.bytes()).map_err(|_| stats::UNREACHABLE)?;
-        let reply = stats::read_reply(answer.status, &answer.body).map_err(|_| stats::UNAVAILABLE)?;
-        let refusal = match &reply {
-            Reply::Refused(reason) => Some(reason),
-            Reply::RefusedWithReceipt(refused) => Some(refused.reason()),
-            _ => None,
-        };
-        if retry && let Some(account::Refusal::Busy { retry_after_seconds }) = refusal {
-            let wait = retry_after_seconds.map_or(1, |wait| wait.seconds());
-            if wait <= 1 {
-                std::thread::sleep(Duration::from_secs(wait));
-                continue;
-            }
-        }
-        return match reply {
-            Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) =>
-                Ok(Some(Overview { figures: result, change: stamp.change })),
-            _ => Err(stats::UNAVAILABLE),
-        };
+    let answer = calls::post(context, stats::PATH, ask.bytes()).map_err(|_| stats::UNREACHABLE)?;
+    let reply = stats::read_reply(answer.status, &answer.body).map_err(|_| stats::UNAVAILABLE)?;
+    match reply {
+        Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) => Ok(Some(result)),
+        _ => Err(stats::UNAVAILABLE),
     }
-    Err(stats::UNAVAILABLE)
 }
 
 fn check_stats_life(context: Context, life: u64) -> Result<(), &'static str> {
@@ -437,9 +436,9 @@ mod tests {
         let mut fresh = Read::new(key(now, 0));
         assert_eq!(fresh.status, stats::CHECKING);
         assert_eq!(check_stats_life(now, now.life), Ok(()));
-        fresh.received(Ok(Some(Overview { figures: stats::Overview::default(), change: 9 })));
+        fresh.received(Ok(Some(stats::Overview::default())));
         assert_eq!(fresh.status, "");
-        let page = crate::pages::stats_page(0, None, fresh.status, fresh.overview.as_ref().map(|cached| &cached.figures), &[]);
+        let page = crate::pages::stats_page(0, None, fresh.status, fresh.overview.as_ref(), &[]);
         assert_eq!(page.empty, stats::empty(0));
     }
 
@@ -452,11 +451,24 @@ mod tests {
 
         let figures = stats::Overview { starts: 3, unique_songs: 2, ..Default::default() };
         let expected = figures.figures();
-        assert!(read.received(Ok(Some(Overview { figures, change: 9 }))));
+        assert!(read.received(Ok(Some(figures))));
         assert!(read.received(Err(stats::UNAVAILABLE)));
-        let page = crate::pages::stats_page(0, None, read.status, read.overview.as_ref().map(|cached| &cached.figures), &[]);
+        let page = crate::pages::stats_page(0, None, read.status, read.overview.as_ref(), &[]);
         assert_eq!(page.notice, stats::UNAVAILABLE);
         assert_eq!(page.stats, expected);
+    }
+
+    #[test]
+    fn a_visible_page_attempts_each_overview_revision_at_most_once() {
+        let mut read = Read::new(key(context(), 0));
+        assert!(take_change(&mut read.attempted_change, 9));
+        read.received(Err(stats::UNAVAILABLE));
+        assert!(!take_change(&mut read.attempted_change, 8));
+        assert!(!take_change(&mut read.attempted_change, 9));
+        assert!(take_change(&mut read.attempted_change, 10));
+        read.received(Ok(Some(stats::Overview::default())));
+        assert!(!take_change(&mut read.attempted_change, 10));
+        assert!(take_change(&mut read.attempted_change, 42));
     }
 
     #[test]
