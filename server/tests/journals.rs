@@ -1827,3 +1827,93 @@ mod listening {
         }
     }
 }
+
+// ---- S22: recording with no temporary storage on the machine ----
+
+/// SQLite's own files for the program, and none of the temporary files it would make for a
+/// statement's or a savepoint's journal, a sort or a temporary table: each refused, as on a
+/// machine with no temporary folder (the image's `scratch`), whatever this machine has.
+/// Installed only in a child of this test program.
+mod no_temp {
+    use rusqlite::ffi;
+    use std::ffi::c_int;
+    use std::sync::OnceLock;
+
+    static REAL: OnceLock<usize> = OnceLock::new();
+    const TEMPORARY: c_int = ffi::SQLITE_OPEN_TEMP_DB | ffi::SQLITE_OPEN_TEMP_JOURNAL | ffi::SQLITE_OPEN_TRANSIENT_DB | ffi::SQLITE_OPEN_SUBJOURNAL | ffi::SQLITE_OPEN_SUPER_JOURNAL;
+
+    unsafe extern "C" fn open(_: *mut ffi::sqlite3_vfs, name: ffi::sqlite3_filename, file: *mut ffi::sqlite3_file, flags: c_int, out: *mut c_int) -> c_int {
+        if name.is_null() || flags & TEMPORARY != 0 {
+            return ffi::SQLITE_IOERR_GETTEMPPATH;
+        }
+        let real = *REAL.get().unwrap() as *mut ffi::sqlite3_vfs;
+        // SAFETY: the VFS SQLite found as its default, alive for the program's life.
+        unsafe { ((*real).xOpen.unwrap())(real, name, file, flags, out) }
+    }
+
+    pub fn install() {
+        // SAFETY: SQLite's own default VFS, copied whole but for its name and its open; the
+        // copy is leaked, as SQLite keeps it for the program's life.
+        unsafe {
+            let real = ffi::sqlite3_vfs_find(std::ptr::null());
+            assert!(!real.is_null());
+            REAL.set(real as usize).unwrap();
+            let mut shim: ffi::sqlite3_vfs = *real;
+            shim.zName = c"journals-no-temporary-storage".as_ptr();
+            shim.xOpen = Some(open);
+            assert_eq!(ffi::sqlite3_vfs_register(Box::leak(Box::new(shim)), 1), ffi::SQLITE_OK);
+        }
+    }
+}
+
+/// The child: the server, in process, on a fixture's folders and port, its SQLite refused
+/// every temporary file. It serves until the test that started it stops it.
+#[test]
+fn no_temp_server_child() {
+    let (Ok(root), Ok(port)) = (std::env::var("S22_ROOT"), std::env::var("S22_PORT")) else { return };
+    no_temp::install();
+    let mut fixture = Fixture { root: PathBuf::from(root), port: port.parse().unwrap(), child: None, clock_server: None, budget: None };
+    fixture.start_with_clock();
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+#[test]
+fn one_account_records_past_10000_plays_with_no_temporary_storage() {
+    // Before S22, recording one account's plays failed (503) at about 2,000 to 4,000 of them
+    // on a machine with no temporary folder: each event is kept under a savepoint, and the
+    // savepoint's journal spills to a temporary file once a page split makes it large.
+    let mut fixture = Fixture::new("no-temp-recording");
+    let code = fixture.set_up();
+    // Kept in the fixture, which stops and reaps it whatever happens below.
+    fixture.child = Some(Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "no_temp_server_child", "--nocapture", "--test-threads=1"])
+        .env("S22_ROOT", &fixture.root)
+        .env("S22_PORT", fixture.port.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap());
+    fixture.wait_until_ready();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let mut n = 0;
+    let mut refused = None;
+    while n < 10_500 && refused.is_none() {
+        let rows: Vec<Placed> = (0..25).map(|_| {
+            n += 1;
+            start(n, now - 20_000_000 + n, 0)
+        }).collect();
+        let sent = batch(&stamp, &rows);
+        let (status, body) = send(&fixture, &who, &sent);
+        if status != 200 {
+            refused = Some((n, status));
+            break;
+        }
+        assert_outcomes((status, body), &sent, &vec![Outcome::Taken; rows.len()]);
+    }
+    fixture.stop();
+    assert_eq!(refused, None, "recording was refused (play, HTTP status)");
+    assert_eq!(count(&fixture, "listening_events"), 10_500);
+}

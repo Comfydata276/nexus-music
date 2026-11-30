@@ -202,7 +202,7 @@ impl Reader {
 
         // Keeper validated the path at startup. Opening its live WAL read-only
         // here avoids the backup helper's full integrity check on every page.
-        let mut db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        let mut db = data::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             .map_err(not_dealt_with)?;
         db.busy_timeout(Duration::from_millis(100)).map_err(not_dealt_with)?;
         let snapshot = db.transaction().map_err(not_dealt_with)?;

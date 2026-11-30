@@ -377,6 +377,9 @@ fn x2_child() {
     let root = Root::at(PathBuf::from(std::env::var("X2_ROOT").unwrap()));
     let number = |name: &str| std::env::var(name).ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
     let (kill_at, fail_at) = (number("X2_KILL_AT"), number("X2_FAIL_AT"));
+    if std::env::var_os("X2_NO_TEMP").is_some() {
+        no_temp::install();
+    }
     let log = PathBuf::from(std::env::var("X2_POINTS").unwrap());
     crash::set(Box::new(move |name| {
         if !ARMED.load(Ordering::SeqCst) {
@@ -424,6 +427,50 @@ fn run(scenario: &str, root: &Root) -> Result<(), String> {
         "listening data deleted" => {
             let held = fp(1);
             decide(&mut keeper(), ALICE, now, &[], |turn| turn.delete_history(bearer(ids.a1, &held))).map_err(failed)?.map_err(|why| format!("{why:?}"))
+        }
+        // S22: the same, then what the same running backend says of Alice at once (in the
+        // outcome, after a failure too): whether held, her life, her events.
+        "listening data deleted and looked at" => {
+            let held = fp(1);
+            let mut keeper = keeper();
+            let done = decide(&mut keeper, ALICE, now, &[], |turn| turn.delete_history(bearer(ids.a1, &held)));
+            let alice = state(&mut keeper, ALICE);
+            let seen = format!("held={:?} life={:?} events={}", alice.as_ref().map(|a| a.history_held), alice.as_ref().map(|a| a.life), events(&keeper, ALICE));
+            Err(format!("{}; {seen}", if matches!(done, Ok(Ok(()))) { "done" } else { "failed" }))
+        }
+        // S22: a change of form that builds an index over every event (as form 3 did): its
+        // sort is SQLite's largest use of temporary storage.
+        "an index made by a change of form" => {
+            const INDEXED: Migration = Migration { form: data::FORM + 1, sql: "CREATE INDEX s22_by_line ON listening_events (line, at_ms);" };
+            let known: Vec<Migration> = data::MIGRATIONS.iter().copied().chain([INDEXED]).collect();
+            Data::open_with(&root.data(), now, &known).map(|_| ())
+        }
+        // S22: the production cap, as the first connection the program opens sets it; then,
+        // lowered to 4 MiB in this process (SQLite's limit only ever lowers), an index over every
+        // event refused for want of memory; and this same process writing on afterwards.
+        "the memory cap" => {
+            let mut keeper = keeper();
+            let cap: i64 = keeper.data().connection().query_row("PRAGMA hard_heap_limit", [], |row| row.get(0)).map_err(|why| why.to_string())?;
+            let index = data::connect(&data::place(&root.data()), rusqlite::OpenFlags::default()).map_err(|why| why.to_string())?;
+            let _: i64 = keeper.data().connection().query_row("PRAGMA hard_heap_limit = 4194304", [], |row| row.get(0)).map_err(|why| why.to_string())?;
+            let built = index.execute_batch("CREATE INDEX s22_by_line ON listening_events (line, at_ms);");
+            let refused = built.err().map(|error| format!("{:?}", error.sqlite_error_code())).unwrap_or_else(|| "built".into());
+            drop(index);
+            let wrote = an_event(&mut keeper, BOB, ids.b1, 7, now).map_err(failed)?;
+            keeper.close();
+            Err(format!("cap={cap} index={refused} wrote={wrote}"))
+        }
+        // S22's control: the statement that failed before S22, on a connection as every one
+        // was opened before it (temporary storage in files): Alice's life moved on in one
+        // step of several, the form 3 trigger taking her events. Its statement's journal
+        // passes 64 KiB, and in a child without temporary storage it gets no file for it.
+        "temporary storage asked for" => {
+            let mut connection = rusqlite::Connection::open(data::place(&root.data())).map_err(|why| why.to_string())?;
+            connection.execute_batch("PRAGMA temp_store = FILE; PRAGMA secure_delete = ON;").map_err(|why| why.to_string())?;
+            let step = connection.transaction().map_err(|why| why.to_string())?;
+            step.execute("UPDATE meta SET changes = changes WHERE one = 1", []).map_err(|why| why.to_string())?;
+            step.execute("UPDATE accounts SET life = life + 1 WHERE number = ?1", [ALICE as i64]).map_err(|why| why.to_string())?;
+            step.commit().map_err(|why| why.to_string())
         }
         "an account switched off" => administer(&mut keeper(), &ids, AdminAction::SetOn(false), BOB, &[], now).map_err(failed),
         "an account deleted" => administer(&mut keeper(), &ids, AdminAction::DeleteAccount, BOB, &[], now).map_err(failed),
@@ -1647,6 +1694,199 @@ fn an_event(keeper: &mut Keeper, account: u64, device: u64, n: u8, now: u64) -> 
 
 fn events(keeper: &Keeper, account: u64) -> i64 {
     count(keeper, "SELECT count(*) FROM listening_events WHERE account = ?1", account)
+}
+
+// ---- S22: deleting a large history, with no temporary storage on the machine ----
+
+/// SQLite's own files for the program, and none of the temporary files it would make for a
+/// statement's journal, a sort or a temporary table: every one of those is refused, as on a
+/// machine with no temporary folder (the image's `scratch`), whatever this machine has. The
+/// default VFS of the process it is installed in (a child of these tests only).
+mod no_temp {
+    use rusqlite::ffi;
+    use std::ffi::c_int;
+    use std::sync::OnceLock;
+
+    static REAL: OnceLock<usize> = OnceLock::new();
+    const TEMPORARY: c_int = ffi::SQLITE_OPEN_TEMP_DB | ffi::SQLITE_OPEN_TEMP_JOURNAL | ffi::SQLITE_OPEN_TRANSIENT_DB | ffi::SQLITE_OPEN_SUBJOURNAL | ffi::SQLITE_OPEN_SUPER_JOURNAL;
+
+    unsafe extern "C" fn open(_: *mut ffi::sqlite3_vfs, name: ffi::sqlite3_filename, file: *mut ffi::sqlite3_file, flags: c_int, out: *mut c_int) -> c_int {
+        if name.is_null() || flags & TEMPORARY != 0 {
+            return ffi::SQLITE_IOERR_GETTEMPPATH;
+        }
+        let real = *REAL.get().unwrap() as *mut ffi::sqlite3_vfs;
+        // SAFETY: the VFS SQLite found as its default, alive for the program's life.
+        unsafe { ((*real).xOpen.unwrap())(real, name, file, flags, out) }
+    }
+
+    pub fn install() {
+        // SAFETY: SQLite's own default VFS, copied whole but for its name and its open; the
+        // copy is leaked, as SQLite keeps it for the program's life.
+        unsafe {
+            let real = ffi::sqlite3_vfs_find(std::ptr::null());
+            assert!(!real.is_null());
+            REAL.set(real as usize).unwrap();
+            let mut shim: ffi::sqlite3_vfs = *real;
+            shim.zName = c"x2-no-temporary-storage".as_ptr();
+            shim.xOpen = Some(open);
+            assert_eq!(ffi::sqlite3_vfs_register(Box::leak(Box::new(shim)), 1), ffi::SQLITE_OK);
+        }
+    }
+}
+
+/// `scenario` run once in a child whose SQLite has no temporary storage. Its outcome.
+fn without_temp(scenario: &str, root: &Root) -> String {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "x2_child", "--nocapture", "--test-threads=1"])
+        .env("X2_CHILD", scenario)
+        .env("X2_ROOT", &root.path)
+        .env("X2_POINTS", root.path.join("points-no-temp"))
+        .env("X2_NO_TEMP", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{scenario}: the child did not end by itself");
+    fs::read_to_string(root.path.join("outcome")).unwrap_or_else(|_| "(no outcome)".into())
+}
+
+/// `n` plays of `account` on `device` in one step, each a line about as long as a real
+/// start's (about 400 bytes).
+fn many_events(keeper: &mut Keeper, account: u64, device: u64, n: u32, now: u64) {
+    keeper
+        .write_data(now, |tx| {
+            let mut insert = tx.prepare("INSERT INTO listening_events (account, device, event_id, at_ms, is_start, line) VALUES (?1, ?2, ?3, ?4, 1, ?5)")?;
+            for i in 0..n {
+                let line = format!(r#"{{"kind":"start","song_id":"made-up-{i}","title":"A made-up song title {i}","artist":"A made-up artist {}","album":"A made-up album {}","from":{{"kind":"queue"}},"began":"pressed_here","sound":"streamed","position_ms":0,"note":"{}"}}"#, i % 97, i % 400, "x".repeat(180));
+                insert.execute(rusqlite::params![account as i64, device as i64, format!("{account:04x}{now:016x}{i:012x}"), (now - u64::from(n) + u64::from(i)) as i64, line])?;
+            }
+            Ok(((), true))
+        })
+        .unwrap();
+}
+
+/// A world where Alice has leave to delete her history and `n` plays, and Bob 3.
+fn world_with_plays(name: &str, n: u32) -> (Root, Ids) {
+    let root = Root::new(name);
+    let ids = world(&root);
+    let mut keeper = opened(&root, T0 + 4 * MINUTE);
+    leave(&mut keeper, ALICE, ids.a1, 1, 12, LeaveFor::DeleteHistory, T0 + 4 * MINUTE).unwrap();
+    many_events(&mut keeper, ALICE, ids.a1, n, T0 + 4 * MINUTE);
+    many_events(&mut keeper, BOB, ids.b1, 3, T0 + 4 * MINUTE);
+    keeper.close();
+    (root, ids)
+}
+
+#[test]
+fn every_connection_the_server_opens_keeps_sqlites_temporary_storage_in_memory() {
+    // The one way in (S22): nothing else in the program opens a connection of its own.
+    fn walk(dir: &Path, found: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if path.is_dir() {
+                walk(&path, found);
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                let text = fs::read_to_string(&path).unwrap();
+                // A file's own tests, after `#[cfg(test)]`, are not the program.
+                let program = text.split("#[cfg(test)]").next().unwrap();
+                for (n, line) in program.lines().enumerate() {
+                    if (line.contains("Connection::open") || line.contains("open_in_memory")) && !line.contains("Connection::open_with_flags(path, flags)?;") {
+                        found.push(format!("{}:{}", path.display(), n + 1));
+                    }
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+    assert!(found.is_empty(), "opened other than by store::data::connect: {found:?}");
+    let root = Root::new("temp-store");
+    world(&root);
+    let keeper = opened(&root, T0 + MINUTE);
+    let temp_store = |connection: &rusqlite::Connection| connection.query_row("PRAGMA temp_store", [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(temp_store(keeper.data().connection()), 2, "MEMORY");
+    let read = data::open_to_read(&data::place(&root.data()), "The data").unwrap();
+    assert_eq!(temp_store(&read), 2);
+    drop(read);
+    keeper.close();
+    let copied = copies::nightly(&root.data(), T0 + 2 * MINUTE).unwrap();
+    let copy = data::open_to_read(&copied.path, "The copy").unwrap();
+    assert_eq!(temp_store(&copy), 2);
+}
+
+#[test]
+fn a_history_of_1000_or_20000_plays_is_deleted_with_no_temporary_storage_anywhere() {
+    // The control first: in such a child, the statement that failed before S22 gets no file.
+    let (root, _) = world_with_plays("no-temp-control", 1000);
+    let refused = without_temp("temporary storage asked for", &root);
+    assert!(refused.starts_with("Err") && refused.contains("disk I/O error"), "the child had temporary storage: {refused}");
+    for n in [1000u32, 20_000] {
+        let (root, ids) = world_with_plays(&format!("no-temp-{n}"), n);
+        let outcome = without_temp("listening data deleted and looked at", &root);
+        assert!(outcome.contains("done; held=Some(false) life=Some(1) events=0"), "{n} plays: {outcome}");
+        let (mut keeper, _) = settled(&root, T0 + 20 * MINUTE);
+        assert_eq!((events(&keeper, ALICE), events(&keeper, BOB)), (0, 3), "{n} plays");
+        assert_eq!(count(&keeper, "SELECT count(*) FROM listening_totals WHERE account = ?1", ALICE), 0);
+        assert!(an_event(&mut keeper, ALICE, ids.a1, 1, T0 + 20 * MINUTE).unwrap());
+        keeper.close();
+        // The admin deleting a whole account of that size needs none either.
+        let (root, ids) = world_with_plays(&format!("no-temp-account-{n}"), 3);
+        let mut keeper = opened(&root, T0 + 5 * MINUTE);
+        many_events(&mut keeper, BOB, ids.b1, n, T0 + 5 * MINUTE);
+        let purpose = admin_leave(&mut keeper, AdminAction::DeleteAccount, BOB);
+        leave(&mut keeper, ROOT, ids.root, 30, 32, purpose, T0 + 4 * MINUTE).unwrap();
+        keeper.close();
+        let outcome = without_temp("an account deleted", &root);
+        assert!(outcome.starts_with("Ok"), "{n} plays, the account deleted: {outcome}");
+        let (keeper, _) = settled(&root, T0 + 20 * MINUTE);
+        assert_eq!((keeper.account_named(email(BOB)).unwrap(), events(&keeper, BOB), events(&keeper, ALICE)), (None, 0, 3));
+        keeper.close();
+        // And a change of form that sorts every event to index them.
+        let (root, _) = world_with_plays(&format!("no-temp-index-{n}"), n);
+        let outcome = without_temp("an index made by a change of form", &root);
+        assert!(outcome.starts_with("Ok"), "{n} plays, an index made: {outcome}");
+    }
+}
+
+#[test]
+fn a_statement_past_sqlites_memory_is_refused_and_nothing_of_it_is_kept() {
+    let (root, _) = world_with_plays("heap-limit", 20_000);
+    let outcome = without_temp("the memory cap", &root);
+    assert!(outcome.contains(&format!("cap={} index=Some(OutOfMemory) wrote=true", data::SQLITE_MEMORY_MAX_BYTES)), "{outcome}");
+    let (keeper, _) = settled(&root, T0 + 20 * MINUTE);
+    assert_eq!(keeper.data().form().unwrap(), data::FORM);
+    assert_eq!((events(&keeper, ALICE), events(&keeper, BOB)), (20_000, 4), "the refused index's step kept nothing, the write after it everything");
+    let indexed: i64 = keeper.data().connection().query_row("SELECT count(*) FROM sqlite_master WHERE name = 's22_by_line'", [], |row| row.get(0)).unwrap();
+    let check: String = keeper.data().connection().query_row("PRAGMA quick_check", [], |row| row.get(0)).unwrap();
+    assert_eq!((indexed, check.as_str()), (0, "ok"));
+    keeper.close();
+}
+
+#[test]
+fn a_deletion_failing_in_the_data_leaves_the_history_held_as_before_s22() {
+    // The fourth round keeps 9f933cf's behaviour for a deletion that fails: the store has the
+    // new life first (12.3), the data's step is refused, and the account is held, its events
+    // kept, until a later deletion succeeds. Failed at the data step's commit, as a full disk
+    // would.
+    let (setup, ids) = world_with_plays("failed-delete-held", 300);
+    let scenario = "listening data deleted and looked at";
+    let dry = setup.copied("failed-delete-held-dry");
+    let (points, _) = child(scenario, &dry, 0, 0, None);
+    let at = points.iter().position(|name| name == "data: before commit").unwrap() + 1;
+    let root = setup.copied("failed-delete-held-at");
+    let (_, ended) = child(scenario, &root, 0, at, None);
+    assert!(ended);
+    let outcome = fs::read_to_string(root.path.join("outcome")).unwrap();
+    assert!(outcome.contains("failed; held=Some(true) life=Some(1) events=300"), "{outcome}");
+    let (mut keeper, _) = settled(&root, T0 + 20 * MINUTE);
+    let alice = state(&mut keeper, ALICE).unwrap();
+    assert_eq!((alice.history_held, alice.life, events(&keeper, ALICE)), (true, 1, 300), "held after a start, as before S22");
+    // A later deletion frees it.
+    leave(&mut keeper, ALICE, ids.a1, 1, 12, LeaveFor::DeleteHistory, T0 + 20 * MINUTE).unwrap();
+    let held = fp(1);
+    decide(&mut keeper, ALICE, T0 + 20 * MINUTE, &[], |turn| turn.delete_history(bearer(ids.a1, &held))).unwrap().unwrap();
+    let alice = state(&mut keeper, ALICE).unwrap();
+    assert_eq!((alice.history_held, alice.life, events(&keeper, ALICE)), (false, 2, 0));
+    keeper.close();
 }
 
 #[test]

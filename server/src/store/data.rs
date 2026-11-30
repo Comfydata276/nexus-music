@@ -18,6 +18,13 @@
 //! - `cell_size_check = ON`, `trusted_schema = OFF`: damage is found sooner, and nothing in
 //!   the file is run.
 //! - Every start runs SQLite's `quick_check` before anything is read for use.
+//! - `temp_store = MEMORY`, on every connection the program opens to a data file or a copy of
+//!   one (`connect`, S22): what SQLite needs room for while a statement runs (a statement's
+//!   own journal, a sort, a temporary index) is kept in memory, never in a file of the
+//!   machine's temporary folder. The image has none (it is `scratch`), and before S22 a
+//!   history deletion past about 64 KiB of events needed one and failed. Bounded with all of
+//!   SQLite's memory by `hard_heap_limit` (`SQLITE_MEMORY_MAX_BYTES`): past it a statement
+//!   fails and its step is rolled back, as on a full disk.
 //!
 //! **Its form** is numbered in `user_version`, and the file is marked as the Nexus server's
 //! own in `application_id`. A form newer than this program's is refused before anything else
@@ -51,6 +58,34 @@ pub const APPLICATION_ID: i64 = 0x4e58_4d53;
 pub const FORM: i64 = MIGRATIONS[MIGRATIONS.len() - 1].form;
 /// How long a step waits for another connection's lock.
 pub const BUSY: Duration = Duration::from_secs(5);
+
+/// All the memory SQLite may hold in this program at once, its temporary storage included
+/// (S22): 512 MiB. A history deletion takes none in proportion to its size (its events go by
+/// plain deletes, `set_state`); sorts and temporary indexes for reads and migrations at 50,000
+/// events take tens of MiB at most (the S22 report has each measured).
+pub const SQLITE_MEMORY_MAX_BYTES: i64 = 512 * 1024 * 1024;
+
+/// Every connection this program opens to a data file, or to a copy of one, is opened here
+/// (S22): with SQLite's temporary storage in memory, and SQLite's memory bounded. Nothing of
+/// the data is ever written to a temporary file outside the data's own private folder, and
+/// the program needs no temporary folder on the machine.
+pub fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let connection = Connection::open_with_flags(path, flags)?;
+    in_memory(&connection)?;
+    Ok(connection)
+}
+
+/// The settings `connect` gives a connection, checked as SQLite has them.
+fn in_memory(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch("PRAGMA temp_store = MEMORY;")?;
+    // Lowers the limit for the whole program, never raises it: the same on each connection.
+    let _: i64 = connection.query_row(&format!("PRAGMA hard_heap_limit = {SQLITE_MEMORY_MAX_BYTES}"), [], |row| row.get(0))?;
+    let store: i64 = connection.query_row("PRAGMA temp_store", [], |row| row.get(0))?;
+    if store != 2 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    Ok(())
+}
 
 /// Form 1: what the data keeps (design 11): accounts (with C3r's state of each), one-time
 /// codes as keyed fingerprints by the number C3r gives each (C3r's `LiveCode` deadline beside
@@ -490,7 +525,7 @@ impl Data {
         }
         let what = format!("The data at {}", path.display());
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-        let connection = Connection::open_with_flags(&path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
+        let connection = connect(&path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
         let form = check_form(&connection, &what, known)?;
         settings(&connection).map_err(|error| format!("{what} can't be opened for writing: {}.", why(&error)))?;
         quick_check(&connection, &what)?;
@@ -514,7 +549,7 @@ impl Data {
         let made = (|| -> rusqlite::Result<()> {
             // Made empty and the owner's alone before SQLite writes a byte to it (finding 8).
             crate::store::private::create(&making).map_err(io_error)?;
-            let mut connection = Connection::open(&making)?;
+            let mut connection = connect(&making, OpenFlags::default())?;
             connection.busy_timeout(BUSY)?;
             connection.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")?;
             let step = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
@@ -990,6 +1025,18 @@ fn retain_plays(step: &rusqlite::Transaction<'_>, account: i64, life: i64) -> ru
 }
 
 fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountState) -> rusqlite::Result<usize> {
+    // S22: an account whose life moves on, and whose history is not held, loses its events
+    // here, by plain deletes, before its row is changed. The trigger `listening_erase_life`
+    // (form 3) would take the same rows, but as part of the UPDATE below: a statement that
+    // can fail half way through, inside a step of several, keeps a journal of its own of
+    // every page it changes, and past 64 KiB SQLite puts that journal in a temporary file.
+    // These deletes need none, whatever the history's size; the trigger then finds nothing.
+    if !state.history_held {
+        let moves_on = "EXISTS (SELECT 1 FROM accounts WHERE number = ?1 AND life < ?2)";
+        let at = params![number(account)?, number(state.life)?];
+        step.execute(&format!("DELETE FROM listening_events WHERE account = ?1 AND {moves_on}"), at)?;
+        step.execute(&format!("DELETE FROM listening_totals WHERE account = ?1 AND {moves_on}"), at)?;
+    }
     step.execute(
         "UPDATE accounts SET email = ?2, life = ?3, status = ?4, password_changes = ?5, reset_required = ?6, code_number = ?7, code_used = ?8, admin = ?9, music_login = ?10, music_managed = ?11, music_recovery = ?12, history_held = ?13, revision = ?14, code_expires = ?15 WHERE number = ?1",
         params![
@@ -1086,10 +1133,17 @@ impl Change<'_> {
                 if let Some(life) = retain_life {
                     retain_plays(step, account, number(life)?)?;
                 }
+                // S22: remove the large child tables with plain deletes before
+                // the account's foreign key cascades remove the remaining rows.
+                for table in ["listening_events", "listening_totals", "diagnostic_reports"] {
+                    step.execute(&format!("DELETE FROM {table} WHERE account = ?1"), [account])?;
+                }
                 step.execute("DELETE FROM accounts WHERE number = ?1", [account])?;
             }
             Change::EraseRemovedPlays { listener } => {
-                step.execute("DELETE FROM removed_listeners WHERE id = ?1", [number(listener)?])?;
+                let listener = number(listener)?;
+                step.execute("DELETE FROM removed_plays WHERE listener = ?1", [listener])?;
+                step.execute("DELETE FROM removed_listeners WHERE id = ?1", [listener])?;
             }
             Change::Password { account, password } => {
                 let (hash, salt, memory, passes, lanes) = match password {
@@ -1175,7 +1229,7 @@ fn forward(connection: &mut Connection, from: i64, known: &[Migration]) -> Resul
 pub fn bring_forward(path: &Path) -> Result<(), String> {
     let what = format!("The staged copy at {}", path.display());
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-    let mut connection = Connection::open_with_flags(path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
+    let mut connection = connect(path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
     connection.busy_timeout(BUSY).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
     let form = check_form(&connection, &what, MIGRATIONS)?;
     forward(&mut connection, form, MIGRATIONS).map_err(|(step, error)| format!("{what} couldn't be brought to form {step}: {}.", why(&error)))?;
@@ -1199,7 +1253,7 @@ pub fn tidy(folder: &Path) {
 /// and form are checked first.
 pub fn open_to_read(path: &Path, what: &str) -> Result<Connection, String> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-    let connection = Connection::open_with_flags(path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
+    let connection = connect(path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
     connection.busy_timeout(BUSY).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
     check_form(&connection, what, MIGRATIONS)?;
     quick_check(&connection, what)?;
@@ -1212,7 +1266,7 @@ pub fn open_to_read(path: &Path, what: &str) -> Result<Connection, String> {
 pub fn backend_of(path: &Path) -> Result<BackendId, String> {
     let what = format!("The data at {}", path.display());
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-    let connection = Connection::open_with_flags(path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
+    let connection = connect(path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
     connection.busy_timeout(BUSY).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
     check_form(&connection, &what, MIGRATIONS)?;
     let (backend, _) = identify(&connection).map_err(|error| format!("{what} can't be read: {}.", why(&error)))?;
@@ -1239,7 +1293,7 @@ pub fn identity_of(path: &Path) -> Result<Option<Identity>, String> {
     }
     let what = format!("The data at {}", path.display());
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI;
-    let connection = Connection::open_with_flags(path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
+    let connection = connect(path, flags).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
     connection.busy_timeout(BUSY).map_err(|error| format!("{what} can't be opened: {}.", why(&error)))?;
     check_form(&connection, &what, MIGRATIONS)?;
     let meta = meta_of(&connection).map_err(|error| format!("{what} can't be read: {}.", why(&error)))?;
