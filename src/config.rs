@@ -720,7 +720,7 @@ pub enum Durable {
 
 pub fn write_whole(path: &Path, bytes: &[u8], durable: Durable, steps: &Steps) -> std::io::Result<Placed> {
     let started = std::time::Instant::now();
-    let placed = write_whole_now(path, bytes, durable, steps);
+    let placed = write_whole_now(path, durable, steps, |file| std::io::Write::write_all(file, bytes));
     if durable == Durable::Flushed {
         flushed(path, started);
     }
@@ -765,8 +765,12 @@ pub fn flushed(path: &Path, started: std::time::Instant) {
     }
 }
 
-fn write_whole_now(path: &Path, bytes: &[u8], durable: Durable, steps: &Steps) -> std::io::Result<Placed> {
-    use std::io::Write;
+fn write_whole_now(
+    path: &Path,
+    durable: Durable,
+    steps: &Steps,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<Placed> {
     // A new file, never one that is there: a name of a killed run's that came round again
     // (the same process number, and its count) is passed over for the next.
     let (temp, mut file) = {
@@ -781,7 +785,7 @@ fn write_whole_now(path: &Path, bytes: &[u8], durable: Durable, steps: &Steps) -
         }
     };
     let placed = (|| {
-        file.write_all(bytes)?;
+        write(&mut file)?;
         if durable == Durable::Flushed {
             (steps.flush)(&file)?;
         }
@@ -809,6 +813,14 @@ pub fn write_surely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `write_whole`, over whatever has the name, not waiting for the disk (`Durable::InPassing`).
 pub fn write_in_passing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_whole(path, bytes, Durable::InPassing, &REPLACING).map(drop)
+}
+
+/// Streams a replacement through the same temporary file as `write_in_passing`.
+pub fn write_in_passing_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    write_whole_now(path, Durable::InPassing, &REPLACING, write).map(drop)
 }
 
 /// The name a write puts its file under, beside `path`, before it gives it the name: the

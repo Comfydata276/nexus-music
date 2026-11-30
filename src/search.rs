@@ -6,8 +6,10 @@
 //! the server as before.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,11 +18,16 @@ use crate::subsonic::{ApiResult, Client, ScanStatus, Song};
 
 /// How many of each kind to ask the server for at a time.
 const PAGE: u32 = 500;
+/// Bound the up-front allocation based on the server's advisory count.
+const TRACK_RESERVE_LIMIT: usize = 64 * 1024 * 1024 / std::mem::size_of::<Song>();
 /// A scan that didn't change the number of songs may still have changed tags, but isn't
 /// worth fetching everything again for more often than this (seconds).
 const RESCAN_AFTER: i64 = 15 * 60;
 /// The copy is fetched afresh this often regardless (seconds), to keep play counts current.
 const REFRESH_AFTER: i64 = 24 * 3600;
+
+// The Windows app has one instance. Its workers take the same turn for cleanup and writes.
+static LIBRARY_WRITE: Mutex<()> = Mutex::new(());
 
 /// The library as fetched from the server.
 #[derive(Default, Serialize, Deserialize)]
@@ -78,6 +85,10 @@ impl Library {
             songs = songs && found.songs.len() as u32 == PAGE;
             library.artists.extend(found.artists.iter().map(CardData::artist));
             library.albums.extend(found.albums.iter().map(CardData::album));
+            if page == 0 && songs {
+                let expected = status.count.min(TRACK_RESERVE_LIMIT as u64) as usize;
+                let _ = library.songs.try_reserve_exact(expected);
+            }
             library.songs.extend(found.songs);
             page += 1;
         }
@@ -88,20 +99,44 @@ impl Library {
         if changed {
             library.count = u64::MAX;
         }
+        library.compact();
         Ok(library)
     }
 
     pub fn load(path: &Path) -> Option<Library> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+        let mut library: Library = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        library.compact();
+        Some(library)
+    }
+
+    fn compact(&mut self) {
+        self.songs.shrink_to_fit();
+        self.albums.shrink_to_fit();
+        self.artists.shrink_to_fit();
+        self.songs.iter_mut().for_each(Song::compact_lists);
+    }
+
+    pub fn clear_stale_parts(path: &Path) {
+        let Ok(_turn) = LIBRARY_WRITE.lock() else { return };
+        Self::clear_parts(path);
+    }
+
+    fn clear_parts(path: &Path) {
+        if let Some((dir, name)) = path.parent().zip(path.file_name().and_then(|name| name.to_str())) {
+            let old = path.with_extension("tmp");
+            let old = old.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            crate::config::clear_leftovers(dir, |file| file == name, &[old]);
+        }
     }
 
     pub fn save(&self, path: &Path) {
-        if let Ok(json) = serde_json::to_vec(self) {
-            let temp = path.with_extension("tmp");
-            if std::fs::write(&temp, json).is_ok() {
-                let _ = std::fs::rename(&temp, path);
-            }
-        }
+        let Ok(_turn) = LIBRARY_WRITE.lock() else { return };
+        Self::clear_parts(path);
+        let _ = crate::config::write_in_passing_with(path, |file| {
+            let mut buffer = BufWriter::new(file);
+            serde_json::to_writer(&mut buffer, self)?;
+            buffer.flush()
+        });
     }
 }
 
@@ -390,6 +425,7 @@ mod tests {
         let library = renew(&client, None).expect("fetched");
         assert_eq!(ids(&library), shelf.lock().unwrap().songs);
         assert_eq!((library.count, library.last_scan.as_str()), (700, "1"));
+        assert_eq!(library.songs.capacity(), 700);
         assert!(renew(&client, Some(&library)).is_none());
         assert_eq!(shelf.lock().unwrap().pages, [0, 500]);
     }
@@ -552,6 +588,10 @@ mod library {
         library.save(&path);
         let whole = std::fs::read(&path).unwrap();
         assert!(Library::load(&path).is_some_and(|read| read.songs.len() == 1));
+        let mut damaged = whole.clone();
+        damaged.push(b'!');
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(Library::load(&path).is_none());
         // Renamed into place without being flushed: after a power cut it can hold nothing,
         // or part of the copy. Either is no copy, and a new one is fetched from the server.
         for cut in [&whole[..0], &whole[..whole.len() / 2], &whole[..whole.len() - 1]] {
@@ -559,6 +599,87 @@ mod library {
             assert!(Library::load(&path).is_none(), "{}", String::from_utf8_lossy(cut));
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn abandoned_library_parts_are_cleared_at_start_and_before_save() {
+        let dir = std::env::temp_dir().join(format!("nexus-library-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = crate::config::library_file(&dir);
+        let previous = path.with_extension("tmp");
+        let abandoned = dir.join("library.json.123.4.tmp");
+        let unrelated = dir.join("playlist.json.123.4.tmp");
+        std::fs::write(&unrelated, b"other data").unwrap();
+        let library = Library { count: 3, ..Default::default() };
+        library.save(&path);
+        let whole = std::fs::read(&path).unwrap();
+
+        for at_start in [true, false] {
+            std::fs::write(&previous, b"incomplete").unwrap();
+            std::fs::write(&abandoned, b"incomplete").unwrap();
+            if at_start {
+                Library::clear_stale_parts(&path);
+                assert_eq!(std::fs::read(&path).unwrap(), whole);
+            } else {
+                Library { count: 4, ..Default::default() }.save(&path);
+                assert_eq!(Library::load(&path).unwrap().count, 4);
+            }
+            assert!(!previous.exists() && !abandoned.exists());
+            assert_eq!(std::fs::read(&unrelated).unwrap(), b"other data");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn streaming_and_0415_library_files_are_interchangeable() {
+        let path = std::env::temp_dir().join(format!("nexus-library-compat-{}.json", std::process::id()));
+        let library = Library {
+            count: 1,
+            last_scan: "2026-11-30".into(),
+            fetched: 42,
+            songs: vec![Song {
+                id: "s1".into(),
+                title: "Une chanson — \"live\"".into(),
+                artists: vec![nexus_core::model::Credit { id: "ar1".into(), name: "Beyoncé".into() }],
+                genres: vec![nexus_core::model::SongGenre { name: "Pop".into() }],
+                ..Default::default()
+            }],
+            albums: vec![CardData { kind: Kind::Album, id: "a1".into(), title: "The album".into(), subtitle: "Beyoncé".into(), cover: "al-a1".into() }],
+            artists: vec![CardData { kind: Kind::Artist, id: "ar1".into(), title: "Beyoncé".into(), subtitle: String::new(), cover: String::new() }],
+        };
+        // These are the file writer and reader used by 0.41.5.
+        let old_bytes = serde_json::to_vec(&library).unwrap();
+        std::fs::write(&path, &old_bytes).unwrap();
+        let loaded = Library::load(&path).unwrap();
+        assert_eq!(serde_json::to_vec(&loaded).unwrap(), old_bytes);
+        assert_eq!(loaded.songs.capacity(), 1);
+        assert_eq!(loaded.albums.capacity(), 1);
+        assert_eq!(loaded.artists.capacity(), 1);
+        assert_eq!(loaded.songs[0].artists.capacity(), 1);
+        assert_eq!(loaded.songs[0].genres.capacity(), 1);
+
+        loaded.save(&path);
+        let new_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(new_bytes, old_bytes);
+        let old_reader: Library = serde_json::from_slice(&new_bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&old_reader).unwrap(), old_bytes);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_warm_index_accepts_reordered_fields_and_compacts_decoded_tracks() {
+        let path = std::env::temp_dir().join(format!("nexus-library-warm-{}.json", std::process::id()));
+        let title = "Álbum with a \"quote\" and a newline\n".repeat(500);
+        let track = Song { id: "s1".into(), title: title.clone(), ..Default::default() };
+        let song = serde_json::to_string(&track).unwrap();
+        fs::write(&path, format!(" {{\"songs\":[{song}],\"fetched\":42,\"count\":1}} \n")).unwrap();
+
+        let index = Index::new(Library::load(&path).unwrap());
+        assert_eq!(index.library.songs[0].title, title);
+        assert_eq!(index.library.songs.capacity(), 1);
+        assert_eq!(index.library.count, 1);
+        assert_eq!(index.library.fetched, 42);
+        fs::remove_file(&path).unwrap();
     }
 
     #[test]

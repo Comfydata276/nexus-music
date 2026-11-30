@@ -84,6 +84,12 @@ pub struct Credit {
 }
 
 impl Song {
+    /// Releases spare space in a song being kept as part of a library snapshot.
+    pub fn compact_lists(&mut self) {
+        self.artists.shrink_to_fit();
+        self.genres.shrink_to_fit();
+    }
+
     pub fn artist_label(&self) -> &str {
         if self.display_artist.is_empty() { &self.artist } else { &self.display_artist }
     }
