@@ -19,6 +19,8 @@ struct HostLine {
     seq: u64,
     last: Option<Word>,
     index: usize,
+    /// When each activation began, so that every report of it carries its true age.
+    started: std::collections::HashMap<u64, Instant>,
 }
 
 impl Rig {
@@ -27,7 +29,7 @@ impl Rig {
         let head = wire.request(&host_opening(&self.devices[index].bearer)).await;
         assert_eq!(head.status, 101);
         let Some(ServerFrame::Ready(ready)) = wire.frame().await else { panic!("ready is first") };
-        let mut line = HostLine { wire, ready, seq: 0, last: None, index };
+        let mut line = HostLine { wire, ready, seq: 0, last: None, index, started: Default::default() };
         let word = line.word().await;
         assert_eq!(word.seen, 0, "the first word, straight after Ready");
         line
@@ -90,7 +92,8 @@ impl HostLine {
     fn sound(&mut self, n: Option<u64>, sounding: bool, car: bool) -> Sound {
         self.seq += 1;
         let act = n.and_then(|n| act_of(self.index, n));
-        Sound { seq: self.seq, act, sounding, age_ms: act.map(|_| 0), car, deliberate: false, leaving: false }
+        let age_ms = n.map(|n| self.started.entry(n).or_insert_with(Instant::now).elapsed().as_millis() as u64);
+        Sound { seq: self.seq, act, sounding, age_ms, car, deliberate: false, leaving: false }
     }
 
     async fn send(&mut self, sound: Sound) {
