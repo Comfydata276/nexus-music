@@ -223,6 +223,8 @@ pub enum Why {
     /// Play; at that volume). Said with `ok`, not as a refusal: nothing was changed, nothing
     /// moved, and the command is not the one that made the state.
     Nothing,
+    /// One-host mode: the device asked is not the host its newest word names (D2 4.5).
+    NotHost,
 }
 
 impl Why {
@@ -234,11 +236,12 @@ impl Why {
             Why::Invalid => "invalid",
             Why::Cannot => "cannot",
             Why::Nothing => "nothing",
+            Why::NotHost => "not_host",
         }
     }
 
     fn read(text: &str) -> Option<Why> {
-        [Why::Changed, Why::Busy, Why::Late, Why::Invalid, Why::Cannot, Why::Nothing].into_iter().find(|why| why.text() == text)
+        [Why::Changed, Why::Busy, Why::Late, Why::Invalid, Why::Cannot, Why::Nothing, Why::NotHost].into_iter().find(|why| why.text() == text)
     }
 }
 

@@ -163,7 +163,7 @@ pub fn outcome(outcome: Outcome, name: &str) -> String {
         Outcome::Refused(Why::Changed) => format!("{name} changed before that reached it. Nothing was done."),
         Outcome::Refused(Why::Busy) => format!("{name} was in the middle of something. Nothing was done."),
         Outcome::Refused(Why::Late) => format!("That took too long to reach {name}. Nothing was done."),
-        Outcome::Refused(Why::Invalid | Why::Cannot) => format!("{name} couldn't do that."),
+        Outcome::Refused(Why::Invalid | Why::Cannot | Why::NotHost) => format!("{name} couldn't do that."),
 
         // (Never said as a refusal; and if it were, there would be nothing to tell.)
         Outcome::Refused(Why::Nothing) => String::new(),
@@ -186,7 +186,7 @@ pub fn gave(gave: Gave, name: &str, left: usize, sent: usize, here: Here) -> Str
         Gave::Stayed(Why::Changed) => format!("{name} was given something else to do before it started. Still playing here."),
         Gave::Stayed(Why::Late) => format!("That took too long to reach {name}, so nothing was moved. Still playing here."),
         // (A queue to take over is never "nothing to do": if that is ever said of one, it was not taken.)
-        Gave::Stayed(Why::Cannot | Why::Invalid | Why::Nothing) => format!("{name} couldn't play that. Still playing here."),
+        Gave::Stayed(Why::Cannot | Why::Invalid | Why::Nothing | Why::NotHost) => format!("{name} couldn't play that. Still playing here."),
         Gave::NotReached => format!("That hadn't reached {name} when checked. Still playing here; {name} may yet start."),
         Gave::Unknown => format!("{name} didn't answer. Still playing here; check whether {name} started too."),
     }
@@ -382,3 +382,55 @@ pub fn steering_presses_dropped(name: &str, count: usize) -> String {
 pub fn remote_volume_unavailable(name: &str) -> String {
     format!("Volume on {name} can't be set from here.")
 }
+
+// One-host mode (design D2, 3.1, 3.2 and 4.6). The "Steering …" words above stay for steer mode.
+
+/// The device line, when another device is the host.
+pub fn playing_on(name: &str) -> String {
+    format!("Playing on {name}")
+}
+
+/// What a device calls itself in "Play on this …" and "Music you start plays on this …".
+fn this_device(here: Here) -> &'static str {
+    match here {
+        Here::Pc => "this computer",
+        Here::Phone => "this phone",
+    }
+}
+
+/// The offer, under the line for a press that did not get through.
+pub fn play_on_this(here: Here) -> &'static str {
+    match here {
+        Here::Pc => "Play on this computer",
+        Here::Phone => "Play on this phone",
+    }
+}
+
+/// The top of the list with nobody the host, and the line under it.
+pub fn nothing_playing(here: Here) -> String {
+    format!("Nothing is playing. Music you start plays on {}.", this_device(here))
+}
+
+/// The line under the controls for a press that did not get through (4.6).
+pub fn trouble(trouble: super::host::Trouble, name: &str) -> String {
+    use super::host::Trouble;
+    match trouble {
+        Trouble::CouldNot => format!("{name} couldn't do that."),
+        Trouble::DidNotGet => format!("{name} didn't get that."),
+        Trouble::NotAnswering => format!("{name} isn't answering."),
+        Trouble::CannotStart => format!("{name} can't be started from here."),
+    }
+}
+
+/// A take that lost to a later start elsewhere (4.7).
+pub const MOVED_ELSEWHERE: &str = "The music moved somewhere else meanwhile.";
+
+/// Nothing in the player of the device picked from the list (3.1).
+pub fn nothing_to_play_on(name: &str) -> String {
+    format!("Nothing to play on {name}.")
+}
+
+/// Settings, when the server does not judge (3.1).
+pub const SERVER_DOES_NOT_JUDGE: &str = "Your Nexus server needs an update before your devices can be linked. Each device plays by itself.";
+/// Settings, when the server has linking switched off.
+pub const SERVER_LINKING_OFF: &str = "Your Nexus server has device linking switched off. Each device plays by itself.";

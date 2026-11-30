@@ -9,6 +9,7 @@ use crate::{
         Asks, FRESH_MS, LOOK_EVERY_MS, LOOK_IDLE_MS, WAIT_MS, minute,
         bind::{MarkedPeer, PeerPayload},
         command::{Adopt, Command, MOST_ADDED, id_ok},
+        host::{Mode, Pressed as HostPress, Reply, Route},
         message::{Against, At, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, Want, Why},
         moving::{Adopted, Adopting, Gave, Giving, MOVE_MS, MarkKey, MarkRequest, MarkResult, PlayerVersion, START_MS, Taking, Took},
         rule::{AskWindow, OPEN_MS, Reservation, Rule, SeenAsk, Waiting},
@@ -19,7 +20,7 @@ use crate::{
     nexus::{
         account::{DeviceId, RequestId},
         client::LineId,
-        line::{self, FromPeer, Nonce, Payload, PeerKind, PlaceId, PlaceList, ToPeer},
+        line::{self, Act, FromPeer, Nonce, Payload, PeerKind, PlaceId, PlaceList, ToPeer},
     },
     requests::Library,
     ways::Who,
@@ -168,6 +169,9 @@ struct Sent {
     until_ms: u64,
     purpose: Purpose,
     projection: Option<(Command, Against)>,
+    /// One-host mode: a press that starts music (Play, a tapped song or list, `start`), which
+    /// is resolved once with words and the offer when it does not get through (4.6).
+    starts: bool,
 }
 
 #[derive(Debug)]
@@ -233,6 +237,8 @@ struct Work {
     command: Command,
     reservation: Reservation,
     until_ms: u64,
+    /// When this device began to carry it out (one-host mode times an activation from it).
+    admitted_ms: u64,
 }
 
 #[derive(Debug)]
@@ -253,6 +259,8 @@ struct Pull {
     handed: Handed,
     player: PlayerVersion,
     pressed_ms: u64,
+    /// The host was paused: one-host mode loads it paused and holds (4.7).
+    paused: bool,
 }
 
 #[derive(Debug)]
@@ -301,6 +309,9 @@ pub struct LiveDevice {
     loaded_pull: Option<LoadedPull>,
     mark: Option<Mark>,
     last_mark: u64,
+    /// Steer (today, speaking 2) or one host (speaking 3): [`LiveDevice::one_host`].
+    mode: Mode,
+    host: Option<one_host::HostSide>,
 }
 
 impl LiveDevice {
@@ -309,7 +320,14 @@ impl LiveDevice {
             here, rule: Rule::default(), session: None, newest_line: None,
             selection: None, pending: None, adoption: None, pull: None,
             loaded_pull: None, mark: None, last_mark: 0,
+            mode: Mode::Steer, host: None,
         }
+    }
+
+    /// How this device speaks: steer mode is [`SPEAKS`], one-host mode 3.
+    pub fn speaks_now(&self) -> u64 {
+        debug_assert!(self.mode != Mode::Steer || self.speaks() == SPEAKS);
+        self.speaks()
     }
 
     pub fn rule(&self) -> &Rule {
@@ -347,8 +365,10 @@ impl LiveDevice {
         if self.selection.as_ref().is_some_and(|selection| selection.account_generation != line.account_generation) {
             self.selection = None;
         }
-        self.session = Some(Session { line, own: ready.place, own_device: own.device, peers: BTreeMap::new(), asks: Asks::default() });
+        let own_device = own.device;
+        self.session = Some(Session { line, own: ready.place, own_device, peers: BTreeMap::new(), asks: Asks::default() });
         out.extend(self.places(line, ready.places, now_ms));
+        self.host_ready(line, own_device, now_ms);
         out
     }
 
@@ -367,6 +387,7 @@ impl LiveDevice {
             }
         }
         self.discard_unreachable(now_ms, &mut out);
+        self.host_closed(line, now_ms);
         out
     }
 
@@ -439,6 +460,10 @@ impl LiveDevice {
             && let Some(mark) = self.mark.take()
         {
             self.abort_mark(mark, Why::Changed, None, out);
+        }
+        if self.one_host_mode() {
+            self.sync_selection();
+            return;
         }
         self.expire_selection(now_ms, out);
         let current_name = self.selected_peer().and_then(|id| self.peer(id)).map(|peer| peer.name.clone());
@@ -552,7 +577,7 @@ impl LiveDevice {
     fn fresh_selected(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<&Heard> {
         let peer = self.selected_peer()?;
         let heard = self.peer(peer)?.state.as_ref()?;
-        (authorized(peer, now_ms) && heard.fresh(now_ms) && heard.state.speaks == SPEAKS).then_some(heard)
+        (authorized(peer, now_ms) && heard.fresh(now_ms) && heard.state.speaks == self.speaks()).then_some(heard)
     }
 
     /// Rebuild the presentation and routing snapshot when the evidence ages out.
@@ -571,7 +596,7 @@ impl LiveDevice {
             let live = authorized(id, now_ms);
             let heard = peer.state.as_ref();
             let fresh = heard.filter(|heard| live && heard.fresh(now_ms));
-            let update = fresh.filter(|heard| heard.state.speaks != SPEAKS)
+            let update = fresh.filter(|heard| heard.state.speaks != self.speaks())
                 .map_or_else(String::new, |heard| words::update_to_control(&peer.name, heard.state.speaks, self.here, false));
             LiveRow {
                 peer: id,
@@ -582,7 +607,7 @@ impl LiveDevice {
                 } else {
                     words::NOT_HERE.into()
                 },
-                ready: fresh.is_some_and(|heard| heard.state.speaks == SPEAKS),
+                ready: fresh.is_some_and(|heard| heard.state.speaks == self.speaks()),
                 playing: fresh.is_some_and(|heard| heard.state.playing),
                 update,
             }
@@ -590,11 +615,12 @@ impl LiveDevice {
     }
 
     pub fn steer(&mut self, peer: LivePeer, turn: &LiveTurn<'_>) -> bool {
-        if !self.authorized(peer, turn) {
+        // One-host mode: no tap sets what is shown (4.4).
+        if self.one_host_mode() || !self.authorized(peer, turn) {
             return false;
         }
         let Some(target) = self.peer(peer) else { return false };
-        if target.state.as_ref().is_some_and(|heard| heard.state.speaks != SPEAKS) {
+        if target.state.as_ref().is_some_and(|heard| heard.state.speaks != self.speaks()) {
             return false;
         }
         let selection = Selection {
@@ -613,14 +639,17 @@ impl LiveDevice {
         if let Some(peer) = self.selected_peer().and_then(|id| self.peer_mut(id)) {
             peer.pressed.clear();
         }
-        self.selection = None;
+        // One-host mode: what is shown is the word's, not this device's to let go of.
+        if !self.one_host_mode() {
+            self.selection = None;
+        }
     }
 
     /// Call immediately before the ordinary local start. Remote still uses
     /// the named handler, even if the line is down. Count fallback once, only
     /// if this call actually detached the target.
     pub fn phone_takeover(&mut self, decision: PhoneDecision) -> Option<(String, bool)> {
-        if !matches!(decision.action(), PhoneAction::TakeOver | PhoneAction::TakeOverAndCountFallback) {
+        if self.one_host_mode() || !matches!(decision.action(), PhoneAction::TakeOver | PhoneAction::TakeOverAndCountFallback) {
             return None;
         }
         let name = self.steering()?.to_owned();
@@ -638,7 +667,7 @@ impl LiveDevice {
         let facts = turn.player.facts();
         let brief = turn.player.brief();
         LiveState {
-            speaks: SPEAKS,
+            speaks: self.speaks(),
             against: Against {
                 at: At { generation: self.rule.generation(), minute: minute(turn.now_ms) },
                 queue_number: facts.queue_number,
@@ -647,10 +676,12 @@ impl LiveDevice {
             playing: facts.sounding_queue == Some(facts.queue_number) && facts.playing,
             title: brief.title,
             artist: brief.artist,
-            steering: self.steering().unwrap_or_default().into(),
+            // One-host mode keeps the key an old reader requires, always empty (5.3).
+            steering: if self.one_host_mode() { String::new() } else { self.steering().unwrap_or_default().into() },
             can_set_volume: facts.can_set_volume,
             full: (want == Want::Full).then(|| turn.player.full()),
             queue: (want == Want::Queue).then(|| turn.player.handed()),
+            can_start: self.one_host_mode().then_some(facts.accepts_control),
         }
     }
 
@@ -718,7 +749,7 @@ impl LiveDevice {
         match ask {
             LiveAsk::Look(want) => {
                 self.catch_up(turn);
-                let want = if want == Want::Queue && (speaks != SPEAKS || self.selection.is_some()) { Want::Brief } else { want };
+                let want = if want == Want::Queue && (speaks != self.speaks() || self.selection.is_some()) { Want::Brief } else { want };
                 let answer = self.state(want, turn).payload().or_else(|| LiveAnswer::Refused(Why::Cannot).payload());
                 if let Some(answer) = answer
                     && let Some(peer) = self.peer_mut(id.peer)
@@ -728,8 +759,17 @@ impl LiveDevice {
                 }
             }
             LiveAsk::Do { command, against } => {
-                if speaks != SPEAKS {
+                if speaks != self.speaks() {
                     self.reply(id, LiveAnswer::Refused(Why::Invalid), &mut out);
+                    return out;
+                }
+                if self.one_host_mode() && command == Command::Moved {
+                    // `moved` pauses nothing in one-host mode (5.3): the word stops the giver.
+                    self.reply(id, LiveAnswer::Done, &mut out);
+                    return out;
+                }
+                if let Err(why) = self.host_admit(&command, id.peer.device) {
+                    self.reply(id, LiveAnswer::Refused(why), &mut out);
                     return out;
                 }
                 self.catch_up(turn);
@@ -741,8 +781,9 @@ impl LiveDevice {
                     .and_then(|()| self.rule.admit(against.at, minute(turn.now_ms), turn.now_ms))
                 {
                     Ok(reservation) => {
-                        out.push(LiveEffect::Work { id, command: command.clone() });
-                        self.pending = Some(Work { id, against, command, reservation, until_ms: turn.now_ms.saturating_add(OPEN_MS) });
+                        out.push(LiveEffect::Work { id, command: Self::for_the_lookup(&command) });
+                        let admitted_ms = turn.now_ms;
+                        self.pending = Some(Work { id, against, command, reservation, until_ms: turn.now_ms.saturating_add(OPEN_MS), admitted_ms });
                     }
                     Err(why) => self.reply(id, LiveAnswer::Refused(why), &mut out),
                 }
@@ -828,6 +869,15 @@ impl LiveDevice {
                 return out;
             }
         };
+        if let Err(why) = self.host_admit(&work.command, id.peer.device) {
+            // The final apply asks the newest word again (4.5).
+            self.rule.carried(carrying, false, None);
+            self.reply(id, LiveAnswer::Refused(why), &mut out);
+            return out;
+        }
+        if self.one_host_mode() {
+            return self.finish_one_host(work, carrying, facts, library, found, turn);
+        }
         if work.command == Command::Moved {
             let player = self.player_version(facts.queue_number);
             let until_ms = work.until_ms;
@@ -895,6 +945,10 @@ impl LiveDevice {
     }
 
     fn press_control(&mut self, view: Option<&RemoteView>, press: Press, nonce: Nonce, turn: &LiveTurn<'_>, wait_for_full: bool) -> Vec<LiveEffect> {
+        if self.host_route(HostPress::Transport) == Some(Route::Disabled) {
+            // A held view: the transport is not pressable, so nothing is swallowed (3.1).
+            return Vec::new();
+        }
         let Some(target) = self.selected_peer().filter(|peer| self.authorized(*peer, turn)) else {
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
@@ -953,6 +1007,7 @@ impl LiveDevice {
 
     fn send_waiting(&mut self, target: LivePeer, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         let live = self.authorized(target, turn);
+        let speaks = self.speaks();
         let Some(peer) = self.peer_mut(target) else { return };
         if peer.pressed.is_empty() {
             return;
@@ -965,7 +1020,7 @@ impl LiveDevice {
             return;
         }
         let Some(heard) = peer.state.as_ref().filter(|heard| heard.fresh(turn.now_ms)) else { return };
-        if heard.state.speaks != SPEAKS {
+        if heard.state.speaks != speaks {
             Self::drop_waiting(peer, out);
             return;
         }
@@ -1040,6 +1095,9 @@ impl LiveDevice {
         if friend_jam {
             return vec![LiveEffect::Say(words::IN_A_JAM.into())];
         }
+        if self.one_host_mode() {
+            return self.pick(target, nonce, turn);
+        }
         if self.selected_peer() == Some(target) {
             return Vec::new();
         }
@@ -1048,7 +1106,7 @@ impl LiveDevice {
             return vec![LiveEffect::Say(words::gone(&name, self.here))];
         }
         if let Some(theirs) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.speaks)
-            && theirs != SPEAKS
+            && theirs != self.speaks()
         {
             return vec![LiveEffect::Say(words::update_to_control(&name, theirs, self.here, true))];
         }
@@ -1093,12 +1151,19 @@ impl LiveDevice {
     }
 
     pub fn play(&mut self, ids: &[String], start: usize, context: &str, nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>> {
+        if self.host_route(HostPress::Song).is_some_and(|route| !matches!(route, Route::Host(_))) {
+            // One-host mode: with nobody the host, this device the host, in the car, or a held
+            // view, a tapped song is a start here (4.6).
+            return None;
+        }
         let name = self.steering()?.to_owned();
         let Some((adopt, left)) = Adopt::fitted(ids, start, 0, 0.0, context) else {
             return Some(vec![LiveEffect::Say(words::cannot_play_there(&name))]);
         };
         let sent = adopt.songs.len();
-        Some(self.ask_selection(Command::Adopt(adopt), Purpose::PlayThere { name, sent, left }, nonce, turn))
+        // One-host mode sends a tapped song as `play_this` (5.3); `adopt` is for moves only.
+        let command = if self.one_host_mode() { Command::PlayThis(adopt) } else { Command::Adopt(adopt) };
+        Some(self.ask_selection(command, Purpose::PlayThere { name, sent, left }, nonce, turn))
     }
 
     fn ask_selection(&mut self, command: Command, purpose: Purpose, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -1114,7 +1179,7 @@ impl LiveDevice {
                 let wait = if peer.outgoing.is_some() {
                     Wait::Unanswered
                 } else if let Some(heard) = &peer.state {
-                    if heard.state.speaks != SPEAKS {
+                    if heard.state.speaks != self.speaks() {
                         Wait::Speaks(heard.state.speaks)
                     } else if heard.state.busy && heard.fresh(turn.now_ms) {
                         Wait::Busy
@@ -1140,7 +1205,7 @@ impl LiveDevice {
 
     fn actionable(&self, target: LivePeer, command: &Command, against: Against, turn: &LiveTurn<'_>) -> Option<()> {
         let heard = self.peer(target)?.state.as_ref()?;
-        (heard.fresh(turn.now_ms) && heard.state.speaks == SPEAKS && !heard.state.busy
+        (heard.fresh(turn.now_ms) && heard.state.speaks == self.speaks() && !heard.state.busy
             && heard.state.against == against
             && (!matches!(command, Command::Volume { .. }) || heard.state.can_set_volume)).then_some(())
     }
@@ -1149,6 +1214,7 @@ impl LiveDevice {
         if !self.authorized(target, turn) {
             return None;
         }
+        let speaks = self.speaks();
         let peer = self.peer_mut(target)?;
         let (slot, last) = if purpose.reads() {
             (&mut peer.look, &mut peer.last_read)
@@ -1159,18 +1225,19 @@ impl LiveDevice {
             return None;
         }
         let number = RequestId::new(last.checked_add(1)?)?;
-        let payload = ask.payload()?;
+        let payload = ask.payload_speaking(speaks)?;
         let id = AskId { peer: target, nonce, number };
         if let LiveAsk::Look(want) = ask {
             peer.last_look = Some((turn.now_ms, want));
         }
-        let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_), .. }) { MOVE_MS } else { WAIT_MS };
+        let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_), .. }) { MOVE_MS } else { WAIT_MS };
+        let starts = matches!(ask, LiveAsk::Do { command: Command::Play | Command::PlayThis(_) | Command::Start, .. });
         let projection = match ask {
             LiveAsk::Do { command, against } if RemoteView::projects(&command) => Some((command, against)),
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -1233,7 +1300,7 @@ impl LiveDevice {
             return None;
         }
         if let Some(heard) = &peer.state {
-            if heard.state.speaks != SPEAKS {
+            if heard.state.speaks != self.speaks() {
                 return Some(vec![LiveEffect::Say(words::update_to_move(&peer.name, heard.state.speaks, self.here))]);
             }
             if heard.fresh(turn.now_ms) && !heard.state.playing {
@@ -1291,6 +1358,9 @@ impl LiveDevice {
     }
 
     fn unsent(&self, sent: Sent, not_delivered: bool, out: &mut Vec<LiveEffect>) {
+        if !sent.purpose.reads() {
+            self.resolved(sent.id.peer.device, if not_delivered { Reply::NotDelivered } else { Reply::NoAnswer }, true);
+        }
         let outcome = if not_delivered {
             out.push(LiveEffect::NotDelivered(sent.id));
             Outcome::NotReached
@@ -1369,10 +1439,11 @@ impl LiveDevice {
             return out;
         }
         let outcome = match answer {
-            Some(LiveAnswer::Changed | LiveAnswer::AlreadySo | LiveAnswer::Added(_)) => Outcome::Done,
+            Some(LiveAnswer::Changed | LiveAnswer::Done | LiveAnswer::AlreadySo | LiveAnswer::Added(_)) => Outcome::Done,
             Some(LiveAnswer::Refused(why)) => Outcome::Refused(why),
             None => return out,
         };
+        self.resolved(id.peer.device, if outcome == Outcome::Done { Reply::Done } else { Reply::Refused }, sent.starts);
         if let Some(state) = state {
             let confirmed = sent.projection.filter(|(command, before)| {
                 // Rebase a following seek only over a specific acknowledged
@@ -1474,6 +1545,7 @@ impl LiveDevice {
             .filter(|_| self.selected_peer() == Some(id))
             .and_then(|selection| selection.last_view.clone());
         let selecting = self.selected_peer() == Some(id);
+        let speaks = self.speaks();
         let Some(peer) = self.peer_mut(id) else { return };
         if peer.notice.is_some_and(|notice| state_order(state.against) < state_order(notice))
             || peer.state.as_ref().is_some_and(|old|
@@ -1490,7 +1562,7 @@ impl LiveDevice {
         } else {
             let base = peer.state.take().and_then(|heard| heard.view).or(last_view);
             base.filter(|view| {
-                view.peer == id && state.speaks == SPEAKS && state.against.queue_number == view.against.queue_number
+                view.peer == id && state.speaks == speaks && state.against.queue_number == view.against.queue_number
                     && (state.against.at.generation == view.against.at.generation
                         || confirmed.as_ref().is_some_and(|(_, before)| before.at.generation == view.against.at.generation))
             }).map(|mut view| {
@@ -1532,7 +1604,8 @@ impl LiveDevice {
     fn pull_reply(&mut self, id: AskId, pressed_ms: u64, player: PlayerVersion, name: String, continuing: bool,
         state: Option<LiveState>, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         self.catch_up(turn);
-        if player != self.player_version(turn.player.facts().queue_number) || self.selection.is_some() {
+        // (In one-host mode the selection is the host being followed, not a choice here.)
+        if player != self.player_version(turn.player.facts().queue_number) || (self.selection.is_some() && !self.one_host_mode()) {
             out.push(LiveEffect::Say(words::chosen_here_meanwhile(&name)));
             return;
         }
@@ -1540,7 +1613,7 @@ impl LiveDevice {
             out.push(LiveEffect::Say(words::queue_never_came(&name)));
             return;
         };
-        if state.speaks != SPEAKS {
+        if state.speaks != self.speaks() {
             out.push(LiveEffect::Say(words::update_to_move(&name, state.speaks, self.here)));
             return;
         }
@@ -1548,7 +1621,8 @@ impl LiveDevice {
             out.push(LiveEffect::ContinueSaved(id));
             return;
         }
-        if state.busy || !state.playing {
+        // One-host mode takes a paused host's music too, and holds it (4.7).
+        if state.busy || (!state.playing && !self.one_host_mode()) {
             out.push(LiveEffect::Say(words::cannot_get_playing_queue(&name)));
             return;
         }
@@ -1557,9 +1631,10 @@ impl LiveDevice {
             return;
         };
         let source = state.against;
+        let paused = !state.playing;
         self.hear_state(id.peer, state, pressed_ms, turn.now_ms, None);
         out.push(LiveEffect::LoadPull { id, queue: handed.clone() });
-        self.pull = Some(Pull { id, name, source, handed, player, pressed_ms, continuing });
+        self.pull = Some(Pull { id, name, source, handed, player, pressed_ms, continuing, paused });
     }
 
     pub fn finish_pull(&mut self, id: AskId, library: &dyn Library, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -1571,7 +1646,7 @@ impl LiveDevice {
             out.push(LiveEffect::Say(words::queue_never_came(&pull.name)));
             return out;
         }
-        if self.player_version(before) != pull.player || self.selection.is_some() {
+        if self.player_version(before) != pull.player || (self.selection.is_some() && !self.one_host_mode()) {
             out.push(LiveEffect::Say(words::chosen_here_meanwhile(&pull.name)));
             return out;
         }
@@ -1584,14 +1659,22 @@ impl LiveDevice {
             out.push(LiveEffect::Say(words::queue_never_came(&pull.name)));
             return out;
         }
-        let command = Command::Adopt(Adopt {
+        let adopt = Adopt {
             songs: pull.handed.songs.clone(), index: 0, queued: pull.handed.queued,
             position: pull.handed.position, context: pull.handed.context.clone(),
-        });
+        };
+        let command = if self.one_host_mode() && pull.paused { Command::AdoptPaused(adopt) } else { Command::Adopt(adopt) };
         turn.player.carry_out(&command, &Ready::Queue(songs, begin), Who::Here);
         let queue = turn.player.facts().queue_number;
         if queue == before {
             out.push(LiveEffect::Say(words::could_not_load_here(&pull.name, self.here)));
+            return out;
+        }
+        if self.one_host_mode() {
+            // A take is an ordinary start here, deliberate, its age from the press. The giver
+            // stops by the word, and nothing is sent to stop it (4.7).
+            self.rule.moved();
+            self.took(pull.paused, pull.pressed_ms);
             return out;
         }
         self.rule.moved();
@@ -1757,6 +1840,7 @@ impl LiveDevice {
             }
         }
 
+        self.host_poll(now);
         self.expire_work(turn, &mut out);
         let mark_ended = self.mark.as_ref().and_then(|mark| self.check_mark(mark, turn).err());
         if let Some(why) = mark_ended && let Some(mark) = self.mark.take() {
@@ -1935,10 +2019,11 @@ fn prepare(command: &Command, library: &dyn Library, found: &[String], player: &
                 .collect();
             (!songs.is_empty()).then_some(Ready::Songs(songs))
         }
-        Command::Adopt(adopt) => {
+        Command::Adopt(adopt) | Command::PlayThis(adopt) | Command::AdoptPaused(adopt) => {
             let (songs, begin) = known(library, &adopt.songs, adopt.index, adopt.queued);
             (!songs.is_empty()).then_some(Ready::Queue(songs, begin))
         }
+        Command::Start if !player.has_song() => None,
         _ => Some(Ready::Nothing),
     }
 }
@@ -1966,5 +2051,10 @@ fn send(target: LivePeer, nonce: Nonce, kind: PeerKind, number: Option<RequestId
     }
 }
 
+mod one_host;
+pub use one_host::{HostRow, HostView};
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod host_tests;

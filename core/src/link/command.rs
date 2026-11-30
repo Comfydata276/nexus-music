@@ -18,6 +18,12 @@
 //! | `add` | `ids`, `next` | queue these songs, at the bottom of "Next in queue" or the top |
 //! | `adopt` | `songs`, `index`, `queued`, `position`, `context` | take this queue and play it |
 //!
+//! A device speaking one-host mode (3, design D2 5.3) also reads, from a sender that says it
+//! speaks 3 and from no other: `play_this` (a song or list tapped on a follower, with what
+//! `adopt` carries), `start` (play what your player holds; nothing with it), and `adopt` with
+//! `paused: true` (a move of paused music: load it and hold it). [`Command::read`] stays the
+//! steering set; [`Command::read_speaking`] is the one-host one.
+//!
 //! An entry of the queue is named twice, by its place and by the song that was seen
 //! there: the device being asked finds the entry the sender meant even if its queue has
 //! moved on. A song is named by its id on the music server, which every device of the
@@ -30,6 +36,7 @@
 use crate::ways::{What, Who};
 use serde_json::{Map, Value, json};
 
+use super::host::SPEAKS_ONE_HOST;
 use super::message::SPEAKS;
 use super::text;
 
@@ -133,6 +140,12 @@ pub enum Command {
     /// device's from when it took it: this one going quiet claims nothing, so that the
     /// device now playing is the one whose queue is the newest.
     Moved,
+    /// One-host mode only: a song, album or list tapped on a follower, for the host to play.
+    PlayThis(Adopt),
+    /// One-host mode only: "play what your player holds", from the list with nobody the host.
+    Start,
+    /// One-host mode only: `adopt` with `paused`: load the host's music and hold it, paused.
+    AdoptPaused(Adopt),
 }
 
 fn number(with: &Map<String, Value>, name: &str, most: f64) -> Option<f64> {
@@ -149,6 +162,15 @@ fn flag(with: &Map<String, Value>, name: &str) -> Option<bool> {
 
 fn id(with: &Map<String, Value>, name: &str) -> Option<String> {
     with.get(name)?.as_str().filter(|id| id_ok(id)).map(str::to_string)
+}
+
+/// What `adopt` and `play_this` carry.
+fn adopt(with: &Map<String, Value>) -> Option<Adopt> {
+    // (No more songs than fit a message with the shortest ids there are.)
+    let songs = ids(with, "songs", MOST_MESSAGE / 4)?;
+    let index = with.get("index")?.as_u64().filter(|index| (*index as usize) < songs.len())? as usize;
+    let queued = with.get("queued")?.as_u64().filter(|queued| (*queued as usize) < songs.len() - index)? as usize;
+    Some(Adopt { songs, index, queued, position: number(with, "position", 86_400.0)?, context: text::cut(with.get("context")?.as_str()?, MOST_CONTEXT) })
 }
 
 fn ids(with: &Map<String, Value>, name: &str, most: usize) -> Option<Vec<String>> {
@@ -176,8 +198,10 @@ impl Command {
             Command::Shuffle { .. } => "shuffle",
             Command::Repeat { .. } => "repeat",
             Command::Add { .. } => "add",
-            Command::Adopt(_) => "adopt",
+            Command::Adopt(_) | Command::AdoptPaused(_) => "adopt",
             Command::Moved => "moved",
+            Command::PlayThis(_) => "play_this",
+            Command::Start => "start",
         }
     }
 
@@ -201,13 +225,14 @@ impl Command {
             Command::Play | Command::Pause | Command::Next | Command::Previous | Command::Seek { .. } => What::Playing,
             Command::Jump { .. } | Command::Move { .. } | Command::Remove { .. } | Command::Clear { .. } | Command::Shuffle { .. } => What::Playing,
             Command::Add { .. } | Command::Adopt(_) | Command::Moved => What::Playing,
+            Command::PlayThis(_) | Command::Start | Command::AdoptPaused(_) => What::Playing,
         }
     }
 
     /// What goes with it, if anything does.
     pub fn with(&self) -> Option<Value> {
         Some(match self {
-            Command::Play | Command::Pause | Command::Next | Command::Previous | Command::Moved => return None,
+            Command::Play | Command::Pause | Command::Next | Command::Previous | Command::Moved | Command::Start => return None,
             Command::Seek { to } | Command::Volume { to } => json!({"to": to}),
             Command::Jump { at, id } | Command::Remove { at, id } => json!({"at": at, "id": id}),
             Command::Move { from, to, queued, id } => json!({"from": from, "to": to, "queued": queued, "id": id}),
@@ -215,14 +240,15 @@ impl Command {
             Command::Shuffle { on } => json!({"on": on}),
             Command::Repeat { mode } => json!({"mode": mode}),
             Command::Add { ids, next } => json!({"ids": ids, "next": next}),
-            Command::Adopt(adopt) => json!({"songs": adopt.songs, "index": adopt.index, "queued": adopt.queued, "position": adopt.position, "context": adopt.context}),
+            Command::Adopt(adopt) | Command::PlayThis(adopt) => json!({"songs": adopt.songs, "index": adopt.index, "queued": adopt.queued, "position": adopt.position, "context": adopt.context}),
+            Command::AdoptPaused(adopt) => json!({"songs": adopt.songs, "index": adopt.index, "queued": adopt.queued, "position": adopt.position, "context": adopt.context, "paused": true}),
         })
     }
 
     /// The most a whole `do` carrying a command of this name may be, in bytes.
     pub fn most(name: &str) -> usize {
         match name {
-            "adopt" => MOST_MESSAGE,
+            "adopt" | "play_this" => MOST_MESSAGE,
             "add" => MOST_ADD,
             _ => MOST_SIMPLE,
         }
@@ -256,14 +282,34 @@ impl Command {
             "shuffle" => Command::Shuffle { on: flag(with, "on")? },
             "repeat" => Command::Repeat { mode: with.get("mode")?.as_u64().filter(|mode| *mode <= 2)? as u8 },
             "add" => Command::Add { ids: ids(with, "ids", MOST_ADDED)?, next: flag(with, "next")? },
-            "adopt" => {
-                // (No more songs than fit a message with the shortest ids there are.)
-                let songs = ids(with, "songs", MOST_MESSAGE / 4)?;
-                let index = with.get("index")?.as_u64().filter(|index| (*index as usize) < songs.len())? as usize;
-                let queued = with.get("queued")?.as_u64().filter(|queued| (*queued as usize) < songs.len() - index)? as usize;
-                Command::Adopt(Adopt { songs, index, queued, position: number(with, "position", 86_400.0)?, context: text::cut(with.get("context")?.as_str()?, MOST_CONTEXT) })
-            }
+            "adopt" => Command::Adopt(adopt(with)?),
             _ => return None,
+        })
+    }
+
+    /// Reads a command as a device in the mode that speaks `speaks` reads it: the steering set
+    /// ([`Command::read`]) unless the sender and the reader both speak one-host mode (3).
+    pub fn read_speaking(name: &str, with: Option<&Value>, speaks: u64) -> Option<Command> {
+        if speaks != SPEAKS_ONE_HOST {
+            return Command::read(name, with);
+        }
+        let nothing = Map::new();
+        let fields = match with {
+            None => &nothing,
+            Some(Value::Object(with)) => with,
+            Some(_) => return None,
+        };
+        Some(match name {
+            "start" if fields.is_empty() => Command::Start,
+            "start" => return None,
+            "play_this" => Command::PlayThis(adopt(fields)?),
+            "adopt" => match fields.get("paused") {
+                None => Command::Adopt(adopt(fields)?),
+                Some(Value::Bool(true)) => Command::AdoptPaused(adopt(fields)?),
+                Some(Value::Bool(false)) => Command::Adopt(adopt(fields)?),
+                Some(_) => return None,
+            },
+            _ => Command::read(name, with)?,
         })
     }
 
@@ -275,9 +321,11 @@ impl Command {
         }
     }
 
-    /// Reads [`Command::value`] back, with the same checks as [`Command::read`].
+    /// Reads [`Command::value`] back, with the same checks as [`Command::read`] (and, for the
+    /// one-host commands an app is handed in that mode, [`Command::read_speaking`]).
     pub fn from_value(value: &Value) -> Option<Command> {
-        Command::read(value.get("do")?.as_str()?, value.get("with"))
+        // (The one-host set includes every steering command, read the same way.)
+        Command::read_speaking(value.get("do")?.as_str()?, value.get("with"), SPEAKS_ONE_HOST)
     }
 
     /// Whether only the latest of several waiting to be sent is worth sending: a slider

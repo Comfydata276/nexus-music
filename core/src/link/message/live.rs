@@ -21,11 +21,17 @@ pub enum LiveAsk {
 
 impl LiveAsk {
     pub fn payload(&self) -> Option<Payload> {
+        self.payload_speaking(SPEAKS)
+    }
+
+    /// As said by a device in the mode that speaks `speaks` (one-host mode says 3).
+    pub fn payload_speaking(&self, speaks: u64) -> Option<Payload> {
         let value = match self {
-            Self::Look(want) => json!({"t": "look", "want": want.text(), "speaks": SPEAKS}),
+            Self::Look(want) => json!({"t": "look", "want": want.text(), "speaks": speaks}),
             Self::Do { command, against } => {
                 let mut ask = Value::Object(fields(Ask::Do { command: command.clone(), at: against.at }.text().as_bytes())?);
                 ask["queue_number"] = json!(against.queue_number);
+                ask["speaks"] = json!(speaks);
                 ask
             }
         };
@@ -52,7 +58,7 @@ impl LiveAsk {
                     return None;
                 }
                 Self::Do {
-                    command: Command::read(name, fields.get("with"))?,
+                    command: Command::read_speaking(name, fields.get("with"), speaks)?,
                     against: Against {
                         at: at(fields.get("at")?)?,
                         queue_number: fields.get("queue_number")?.as_u64()?,
@@ -78,6 +84,9 @@ pub struct LiveState {
     pub can_set_volume: bool,
     pub full: Option<Full>,
     pub queue: Option<Handed>,
+    /// One-host mode: Android would let a remote Play start it now (D2 4.8). Written only
+    /// when said, so a steering device's state is as it was.
+    pub can_start: Option<bool>,
 }
 
 impl LiveState {
@@ -98,6 +107,9 @@ impl LiveState {
         }
         if let Some(queue) = &self.queue {
             value["queue"] = queue.value();
+        }
+        if let Some(can_start) = self.can_start {
+            value["can_start"] = json!(can_start);
         }
         value
     }
@@ -147,6 +159,10 @@ impl LiveState {
                 Some(queue) => Some(Handed::read(queue)?),
                 None => None,
             },
+            can_start: match fields.get("can_start") {
+                Some(can_start) => Some(can_start.as_bool()?),
+                None => None,
+            },
         })
     }
 }
@@ -155,6 +171,8 @@ impl LiveState {
 #[serde(rename_all = "snake_case")]
 pub enum LiveAnswer {
     Changed,
+    /// One-host mode's word for "carried out" (D2 4.5); `changed` stays the refusal.
+    Done,
     AlreadySo,
     Added(usize),
     Refused(Why),
@@ -168,6 +186,7 @@ impl LiveAnswer {
     pub(in crate::link) fn encode(self, state: Option<&LiveState>) -> Option<Payload> {
         let mut body = match self {
             Self::Changed => json!({"changed": true}),
+            Self::Done => json!({"done": true}),
             Self::AlreadySo => json!({"already_so": true}),
             Self::Added(count) if (1..=super::super::command::MOST_ADDED).contains(&count) => json!({"added": count}),
             Self::Added(_) => return None,
@@ -202,6 +221,7 @@ impl LiveAnswer {
         }
         let answer = match fields.iter().next()? {
             (key, Value::Bool(true)) if key == "changed" => Some(Self::Changed),
+            (key, Value::Bool(true)) if key == "done" => Some(Self::Done),
             (key, Value::Bool(true)) if key == "already_so" => Some(Self::AlreadySo),
             (key, count) if key == "added" => Some(Self::Added(
                 usize::try_from(count.as_u64()?).ok()

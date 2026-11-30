@@ -1,0 +1,479 @@
+//! One-host mode of the live device (design D2, 4.4 to 4.9; slice C22). Steer mode never
+//! reaches anything here: every entry point checks the mode, and [`LiveDevice::new`] is today's
+//! device, speaking 2.
+//!
+//! In one-host mode the device's "selection" is not chosen by a tap: it is the host that the
+//! rule shows ([`Shown::There`] or [`Shown::Held`]), so the follower's view, looks and presses
+//! are today's machinery pointed at the host. What the apps read is [`HostView`].
+
+use super::*;
+use crate::link::host::{Asked, Authority, Heard, Judging, Mode, NO_ANSWER_MS, Notice, Pressed, Reply, Route, Rule as HostRule, Shown, State, Stop};
+
+/// The one-host side of a live device.
+#[derive(Debug)]
+pub(super) struct HostSide {
+    /// Made at the first Ready: it needs this device's own id.
+    pub(super) rule: Option<HostRule>,
+    seed: u64,
+    minted: u64,
+    /// What a follower's press came to, when it did not get through (4.6). (A cell: the
+    /// paths that give a press up read the device, they do not change it.)
+    pub(super) trouble: std::cell::Cell<Option<Notice>>,
+}
+
+/// A press's command as the fence sees it.
+fn asked(command: &Command, from: DeviceId) -> Asked {
+    match command {
+        Command::Start => Asked::Start,
+        Command::Adopt(_) | Command::AdoptPaused(_) => Asked::Adopt { from },
+        _ => Asked::Other,
+    }
+}
+
+/// A row of the list of devices (3.1).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HostRow {
+    pub peer: LivePeer,
+    pub name: String,
+    pub about: String,
+    /// Tapping it moves the music there (or starts it there, with nobody the host).
+    pub tappable: bool,
+    /// The update words, for a device on another version.
+    pub update: String,
+}
+
+/// What the apps read in one-host mode: one place, so neither app decides anything itself.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HostView {
+    pub judging: Judging,
+    pub shown: Shown,
+    /// The host's name, when another device is the host (shown or held).
+    pub host_name: Option<String>,
+    /// The device line: "Playing on …" when another device is the host; else empty.
+    pub line: String,
+    /// The transport and the device line are dimmed and not pressable (the host is away, or
+    /// this device's own line is down).
+    pub dim: bool,
+    /// The top of the list: "Playing on" with the host's row, or "Nothing is playing".
+    pub playing_on: Option<HostRow>,
+    pub nothing_playing: String,
+    /// "Play on": this device first is the app's own row; these are the others.
+    pub play_on: Vec<HostRow>,
+    /// "Not here just now": seen, not reachable, never tappable.
+    pub not_here: Vec<HostRow>,
+    /// The line under the controls for a press that did not get through, and its action.
+    pub trouble: String,
+    pub offer: String,
+    /// The muted line in Settings, when the server does not judge.
+    pub settings: String,
+}
+
+/// A fixed mixing function: a new number from the run's random seed for each activation.
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+impl LiveDevice {
+    /// One-host mode, speaking 3 (5.5, 5.6): the app's one switch chooses this constructor.
+    /// `seed` is random for this run of the app; each activation is made from it.
+    pub fn one_host(here: Here, seed: u64) -> Self {
+        let mut device = Self::new(here);
+        device.mode = Mode::OneHost;
+        device.host = Some(HostSide { rule: None, seed, minted: 0, trouble: std::cell::Cell::new(None) });
+        device
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub(super) fn speaks(&self) -> u64 {
+        self.mode.speaks()
+    }
+
+    pub(super) fn one_host_mode(&self) -> bool {
+        self.mode == Mode::OneHost
+    }
+
+    /// The rule, once the line has said who this device is.
+    pub fn host_rule(&self) -> Option<&HostRule> {
+        self.host.as_ref()?.rule.as_ref()
+    }
+
+    fn host_rule_mut(&mut self) -> Option<&mut HostRule> {
+        self.host.as_mut()?.rule.as_mut()
+    }
+
+    /// A new activation number, never zero.
+    fn mint(&mut self) -> Option<Act> {
+        let side = self.host.as_mut()?;
+        loop {
+            side.minted = side.minted.wrapping_add(1);
+            if let Some(act) = Act::new(mix(side.seed ^ mix(side.minted))) {
+                return Some(act);
+            }
+        }
+    }
+
+    pub(super) fn host_ready(&mut self, line: LineId, me: DeviceId, now_ms: u64) {
+        let Some(side) = self.host.as_mut() else { return };
+        if side.rule.as_ref().is_none_or(|rule| rule.me() != me) {
+            side.rule = Some(HostRule::new(me));
+        }
+        if let Some(rule) = side.rule.as_mut() {
+            rule.heard(Heard::Ready(line), now_ms);
+        }
+        self.sync_selection();
+    }
+
+    pub(super) fn host_closed(&mut self, line: LineId, now_ms: u64) {
+        if let Some(rule) = self.host_rule_mut() {
+            rule.heard(Heard::Closed(line), now_ms);
+        }
+        self.sync_selection();
+    }
+
+    /// What the line hands up (C21): words with the claim record, the record between words,
+    /// and "unsupported". Ready and the close come through [`LiveDevice::ready`] and
+    /// [`LiveDevice::close`].
+    pub fn host_heard(&mut self, heard: Heard, now_ms: u64) {
+        if let Some(rule) = self.host_rule_mut() {
+            rule.heard(heard, now_ms);
+        }
+        self.sync_selection();
+    }
+
+    /// The state to hand the line now, if it changed (4.2). Hand it over every time.
+    pub fn host_report(&mut self, now_ms: u64) -> Option<State> {
+        self.host_rule_mut()?.report(now_ms)
+    }
+
+    /// The state to hand the line just before closing it on purpose.
+    pub fn host_leaving(&self) -> Option<State> {
+        Some(self.host_rule()?.leaving())
+    }
+
+    /// A person's act here that starts sound or different music (4.1): a press, a tapped song,
+    /// the offer taken (`deliberate`), Play in the car. `started_ms` is the press, on the clock
+    /// that counts through sleep. The activation is for the writer's fence.
+    pub fn activated(&mut self, deliberate: bool, paused: bool, started_ms: u64) -> Option<Act> {
+        let act = self.mint()?;
+        self.host_rule_mut()?.activate(act, started_ms, deliberate, paused);
+        self.host_clear_trouble();
+        Some(act)
+    }
+
+    /// The player confirms sound, or has lost it.
+    pub fn host_sounding(&mut self, sounding: bool) {
+        if let Some(rule) = self.host_rule_mut() {
+            rule.sounding(sounding);
+        }
+    }
+
+    /// The person paused here.
+    pub fn host_paused(&mut self) {
+        if let Some(rule) = self.host_rule_mut() {
+            rule.paused();
+        }
+    }
+
+    /// The player has nothing now.
+    pub fn host_ended(&mut self) {
+        if let Some(rule) = self.host_rule_mut() {
+            rule.ended();
+        }
+    }
+
+    /// The car connected, or disconnected (4.9).
+    pub fn host_car(&mut self, connected: bool, now_ms: u64) {
+        if let Some(rule) = self.host_rule_mut() {
+            rule.car(connected, now_ms);
+        }
+        self.sync_selection();
+    }
+
+    pub fn host_tick(&mut self, now_ms: u64) {
+        if let Some(rule) = self.host_rule_mut() {
+            rule.tick(now_ms);
+        }
+        self.sync_selection();
+    }
+
+    pub fn host_deadline(&self) -> Option<u64> {
+        self.host_rule()?.next_deadline()
+    }
+
+    /// The player's turn (4.4): if the word has stopped the activation playing now, its
+    /// intent to play ends here, as nobody's choice, and the stop is returned: the app fences
+    /// its saved-queue writer for that activation, and only then writes "handed on" to disk.
+    pub fn host_turn(&mut self, turn: &mut LiveTurn<'_>) -> Option<Stop> {
+        let stop = self.host_rule_mut()?.turn()?;
+        if turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody) == Carried::Changed {
+            self.rule.moved();
+        }
+        Some(stop)
+    }
+
+    /// The writer's fence: this activation was stopped by the word.
+    pub fn host_retired(&self, act: Act) -> bool {
+        self.host_rule().is_some_and(|rule| rule.retired(act))
+    }
+
+    /// In one-host mode the selection is the host the rule shows: never set by a tap.
+    pub(super) fn sync_selection(&mut self) {
+        let Some(rule) = self.host_rule() else { return };
+        let wanted = match rule.shown() {
+            Shown::There { device, .. } | Shown::Held { device } => Some(device),
+            Shown::Nobody | Shown::Here => None,
+        };
+        let found = wanted.and_then(|device| {
+            let session = self.session.as_ref()?;
+            let peer = session.peers.values().find(|peer| peer.device == device)?;
+            Some((session.line.account_generation, device, peer.name.clone(), peer.state.as_ref().and_then(|heard| heard.view.clone())))
+        });
+        match found {
+            Some((_, device, name, _)) if self.selection.as_ref().is_some_and(|selection| selection.device == device) => {
+                if let Some(selection) = self.selection.as_mut() {
+                    selection.name = name;
+                    selection.lost_ms = None;
+                }
+            }
+            Some((account_generation, device, name, last_view)) => {
+                self.selection = Some(Selection { account_generation, device, name, lost_ms: None, last_view });
+            }
+            None => self.selection = None,
+        }
+    }
+
+    /// The fence at admission and at the final apply (4.5). `Ok` in steer mode.
+    pub(super) fn host_admit(&self, command: &Command, from: DeviceId) -> Result<(), Why> {
+        if !self.one_host_mode() {
+            return Ok(());
+        }
+        match self.host_rule() {
+            Some(rule) => rule.admits(asked(command, from)).map_err(|_| Why::NotHost),
+            None => Err(Why::NotHost),
+        }
+    }
+
+    /// The command as the app's lookup and player see it: `play_this` is loaded and played as
+    /// `adopt` is, and `start` is a Play. A paused `adopt` stays itself: the player holds it.
+    pub(super) fn for_the_player(command: &Command) -> Command {
+        match command {
+            Command::PlayThis(adopt) => Command::Adopt(adopt.clone()),
+            Command::Start => Command::Play,
+            other => other.clone(),
+        }
+    }
+
+    /// The command as the app's lookup sees it (the songs to find are an `adopt`'s).
+    pub(super) fn for_the_lookup(command: &Command) -> Command {
+        match command {
+            Command::PlayThis(adopt) | Command::AdoptPaused(adopt) => Command::Adopt(adopt.clone()),
+            other => Self::for_the_player(other),
+        }
+    }
+
+    /// A command carried out here that starts sound or different music makes an activation,
+    /// timed from when this device began to carry it out (4.5).
+    pub(super) fn carried_activation(&mut self, command: &Command, was_playing: bool, admitted_ms: u64) {
+        let (deliberate, paused) = match command {
+            Command::Play if !was_playing => (false, false),
+            Command::PlayThis(_) => (false, false),
+            Command::Start if !was_playing => (true, false),
+            Command::Adopt(_) => (true, false),
+            Command::AdoptPaused(_) => (true, true),
+            _ => return,
+        };
+        if let Some(act) = self.mint()
+            && let Some(rule) = self.host_rule_mut()
+        {
+            rule.activate(act, admitted_ms, deliberate, paused);
+        }
+    }
+
+    /// A take ("This phone") loaded here: a deliberate start, its age from the press (4.7).
+    pub(super) fn took(&mut self, paused: bool, pressed_ms: u64) {
+        if let Some(act) = self.mint()
+            && let Some(rule) = self.host_rule_mut()
+        {
+            rule.activate(act, pressed_ms, true, paused);
+        }
+    }
+
+    /// What a follower's press sent to the host came to (4.6), for the line under the
+    /// controls. `starts`: Play, or a tapped song or list. Steer mode: nothing.
+    pub(super) fn resolved(&self, host: DeviceId, reply: Reply, starts: bool) {
+        let Some(side) = self.host.as_ref() else { return };
+        let notice = side.rule.as_ref().and_then(|rule| rule.resolve(host, reply, starts));
+        side.trouble.set(notice);
+    }
+
+    /// The person took the offer, or the words were seen: they go.
+    pub fn host_clear_trouble(&self) {
+        if let Some(side) = self.host.as_ref() {
+            side.trouble.set(None);
+        }
+    }
+
+    /// One-host mode, on the poll: a press that starts music, sent to the host and not
+    /// answered in five seconds, says the host isn't answering; the press stays out until its
+    /// time limit, and a late answer replaces the words (4.6).
+    pub(super) fn host_poll(&self, now_ms: u64) {
+        let Some(session) = self.session.as_ref().filter(|_| self.one_host_mode()) else { return };
+        for peer in session.peers.values() {
+            if let Some(sent) = peer.outgoing.as_ref().filter(|sent| sent.starts && now_ms >= sent.sent_ms.saturating_add(NO_ANSWER_MS)) {
+                let showing = self.host.as_ref().and_then(|side| side.trouble.get());
+                if showing.is_none_or(|notice| notice.host != sent.id.peer.device) {
+                    self.resolved(sent.id.peer.device, Reply::NoAnswer, true);
+                }
+            }
+        }
+    }
+
+    /// The final apply in one-host mode: the player carries the command out; one that starts
+    /// sound or different music makes an activation here; the answer is `done` (4.5).
+    pub(super) fn finish_one_host(&mut self, work: Work, carrying: crate::link::rule::Carrying, facts: LiveFacts,
+        library: &dyn Library, found: &[String], turn: &mut LiveTurn<'_>) -> Vec<LiveEffect>
+    {
+        let mut out = Vec::new();
+        let id = work.id;
+        let Some(ready) = prepare(&work.command, library, found, turn.player) else {
+            self.rule.carried(carrying, false, None);
+            self.reply(id, LiveAnswer::Refused(Why::Cannot), &mut out);
+            return out;
+        };
+        if !self.still_pending(id, turn) {
+            self.rule.carried(carrying, false, None);
+            return out;
+        }
+        let loads = matches!(work.command, Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_));
+        let carried = turn.player.carry_out(&Self::for_the_player(&work.command), &ready, work.command.chosen_by());
+        let changed = if loads { turn.player.facts().queue_number != facts.queue_number } else { carried == Carried::Changed };
+        self.rule.carried(carrying, changed, None);
+        if changed {
+            self.carried_activation(&work.command, facts.playing, work.admitted_ms);
+        }
+        let answer = match (carried, ready) {
+            _ if loads && !changed => LiveAnswer::Refused(Why::Cannot),
+            (Carried::Changed, Ready::Songs(songs)) => LiveAnswer::Added(songs.len()),
+            (Carried::Changed, _) => LiveAnswer::Done,
+            (Carried::AlreadySo, _) => LiveAnswer::AlreadySo,
+            (Carried::Refused, _) => LiveAnswer::Refused(Why::Cannot),
+        };
+        self.reply_with_state(id, answer, turn, &mut out);
+        out
+    }
+
+    /// A tap on another device's row in the list (3.1, 4.7), stage A: with nobody the host,
+    /// `start` there; with this device the host, give it the music (`adopt`, paused if it is).
+    pub fn pick(&mut self, target: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        let Some(rule) = self.host_rule() else { return Vec::new() };
+        let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else { return Vec::new() };
+        if !self.authorized(target, turn) {
+            return vec![LiveEffect::Say(words::gone(&name, self.here))];
+        }
+        if let Some(theirs) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.speaks)
+            && theirs != self.speaks()
+        {
+            return vec![LiveEffect::Say(words::update_to_control(&name, theirs, self.here, true))];
+        }
+        let command = match rule.authority() {
+            Authority::Nobody => Command::Start,
+            Authority::Host { device, .. } if device == rule.me() => {
+                self.catch_up(turn);
+                let facts = turn.player.facts();
+                let handed = turn.player.handed();
+                let Some((adopt, _)) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context) else {
+                    return vec![LiveEffect::Say(words::cannot_play_there(&name))];
+                };
+                if facts.playing { Command::Adopt(adopt) } else { Command::AdoptPaused(adopt) }
+            }
+            _ => return Vec::new(),
+        };
+        let Some(against) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.against) else {
+            return vec![LiveEffect::Say(words::LOOKING_FOR_IT.into())];
+        };
+        let say = matches!(command, Command::Adopt(_) | Command::AdoptPaused(_)).then(|| LiveEffect::Say(words::moving(&name)));
+        match self.stage(target, LiveAsk::Do { command, against }, nonce, Purpose::Command(name), turn) {
+            Some((_, send)) => std::iter::once(send).chain(say).collect(),
+            None => self.wait_for_control(target, &self.peer(target).map(|peer| peer.name.clone()).unwrap_or_default(), turn),
+        }
+    }
+
+    /// What the apps read (3.1, 3.2): shown, the device line, the dim flag, the three groups
+    /// of the list, the line for a press that did not get through, and the Settings line.
+    pub fn host_view(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<HostView> {
+        let rule = self.host_rule()?;
+        let shown = rule.shown();
+        let host = match rule.authority() {
+            Authority::Host { device, .. } if device != rule.me() => Some(device),
+            _ => None,
+        };
+        let name_of = |device: DeviceId| self.session.as_ref()
+            .and_then(|session| session.peers.values().find(|peer| peer.device == device))
+            .map(|peer| peer.name.clone());
+        let shown_host = match shown {
+            Shown::There { device, .. } | Shown::Held { device } => Some(device),
+            _ => None,
+        };
+        let host_name = shown_host.and_then(name_of);
+        let may_pick = rule.may_pick();
+        let mut playing_on = None;
+        let mut play_on = Vec::new();
+        let mut not_here = Vec::new();
+        if let Some(session) = &self.session {
+            for (place, peer) in &session.peers {
+                let id = LivePeer { line: session.line, place: *place, device: peer.device };
+                let live = authorized(id, now_ms);
+                let fresh = peer.state.as_ref().filter(|heard| live && heard.fresh(now_ms));
+                let same = fresh.is_some_and(|heard| heard.state.speaks == self.speaks());
+                let update = fresh.filter(|_| !same)
+                    .map_or_else(String::new, |heard| words::update_to_control(&peer.name, heard.state.speaks, self.here, false));
+                let about = fresh.map_or_else(String::new, |heard| words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000));
+                let row = HostRow { peer: id, name: peer.device_name.clone(), about, tappable: false, update };
+                if host == Some(peer.device) {
+                    playing_on = Some(row);
+                } else if live {
+                    play_on.push(HostRow { tappable: may_pick && same, ..row });
+                } else {
+                    not_here.push(row);
+                }
+            }
+        }
+        let trouble = self.host.as_ref().and_then(|side| side.trouble.get());
+        let (trouble_words, offer) = match trouble {
+            Some(notice) => {
+                let name = name_of(notice.host).unwrap_or_default();
+                (words::trouble(notice.trouble, &name), if notice.offer { words::play_on_this(self.here).to_string() } else { String::new() })
+            }
+            None => (String::new(), String::new()),
+        };
+        Some(HostView {
+            judging: rule.judging(),
+            shown,
+            line: host_name.as_deref().map(words::playing_on).unwrap_or_default(),
+            host_name,
+            dim: matches!(shown, Shown::Held { .. }),
+            nothing_playing: if matches!(rule.authority(), Authority::Nobody | Authority::Unknown) {
+                words::nothing_playing(self.here)
+            } else {
+                String::new()
+            },
+            playing_on,
+            play_on,
+            not_here,
+            trouble: trouble_words,
+            offer,
+            settings: if rule.judging() == Judging::No { words::SERVER_DOES_NOT_JUDGE.into() } else { String::new() },
+        })
+    }
+
+    /// Where a press here goes, in one-host mode; None in steer mode.
+    pub fn host_route(&self, pressed: Pressed) -> Option<Route> {
+        Some(self.host_rule()?.route(pressed))
+    }
+}
