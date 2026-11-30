@@ -19,7 +19,11 @@ pub(crate) fn stats_page(
 ) -> PageData {
     if let Some(overview) = overview {
         let index = crate::search::current();
-        return stats::project(period, overview, index.as_deref().map(|index| &index.library), playlists);
+        let mut page = stats::project(period, overview, index.as_deref().map(|index| &index.library), playlists);
+        if !status.is_empty() {
+            page.notice = status.into();
+        }
+        return page;
     }
     PageData { empty: status.into(), ..stats::blank(period, first) }
 }

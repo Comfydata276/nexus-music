@@ -74,8 +74,32 @@ struct Overview {
 struct Read {
     key: ReadKey,
     overview: Option<Overview>,
+    status: &'static str,
     in_flight: Option<Instant>,
     again: bool,
+}
+
+impl Read {
+    fn new(key: ReadKey) -> Self {
+        Self { key, overview: None, status: stats::CHECKING, in_flight: None, again: false }
+    }
+
+    fn received(&mut self, result: Result<Option<Overview>, &'static str>) -> bool {
+        match result {
+            Ok(Some(overview)) => {
+                self.overview = Some(overview);
+                self.status = "";
+            }
+            Err(status) => self.status = status,
+            Ok(None) => return false,
+        }
+        true
+    }
+
+    fn render(&self, ctl: &Rc<Controller>, scroll: f32) {
+        let figures = self.overview.as_ref().map(|cached| &cached.figures);
+        ctl.render_stats(self.key.period, scroll, figures.and_then(|figures| figures.first_ms), self.status, figures);
+    }
 }
 
 thread_local! {
@@ -188,12 +212,12 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_uploa
         Some(now) => {
             let key = key(now, period);
             READ.with_borrow(|read| {
-                let same_session = read.as_ref().filter(|read| read.key.context == now);
-                let figures = same_session.and_then(|read| read.overview.as_ref()).map(|cached| &cached.figures);
-                if let Some(figures) = figures.filter(|_| same_session.is_some_and(|read| read.key == key)) {
-                    ctl.render_stats(period, scroll, figures.first_ms, "", Some(figures));
+                let previous = read.as_ref().filter(|read| read.key.context == now);
+                if let Some(read) = previous.filter(|read| read.key == key) {
+                    read.render(ctl, scroll);
                 } else {
-                    ctl.render_stats(period, scroll, figures.and_then(|figures| figures.first_ms), stats::CHECKING, None);
+                    let first = previous.and_then(|read| read.overview.as_ref()).and_then(|cached| cached.figures.first_ms);
+                    ctl.render_stats(period, scroll, first, stats::CHECKING, None);
                 }
             });
             start(key, after_upload);
@@ -207,7 +231,7 @@ fn start(key: ReadKey, after_upload: bool) {
     let began = Instant::now();
     let Some(cached) = READ.with_borrow_mut(|read| {
         if read.as_ref().is_none_or(|state| state.key != key) {
-            *read = Some(Read { key, overview: None, in_flight: None, again: false });
+            *read = Some(Read::new(key));
         }
         let state = read.as_mut()?;
         if state.in_flight.is_some() {
@@ -220,23 +244,24 @@ fn start(key: ReadKey, after_upload: bool) {
     std::thread::spawn(move || {
         let result = fetch(key, cached);
         post(move |ctl| {
-            if !read_is_current(key, calls::current()) {
+            let current = calls::current();
+            let visible = ctl.current_route() == Some(Route::Stats(key.period));
+            let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
+            if !read_is_current(key, current) {
+                // The checked reply may have moved the account life before
+                // this completion reaches the window. Never apply old figures.
+                let old_read = READ.with_borrow_mut(|read| {
+                    read.take_if(|state| state.key == key && state.in_flight == Some(began)).is_some()
+                });
+                if visible && old_read {
+                    show(ctl, key.period, scroll, false);
+                }
                 return;
             }
             let again = READ.with_borrow_mut(|read| {
                 let Some(read) = read.as_mut().filter(|read| read.key == key && read.in_flight == Some(began)) else { return false };
-                let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
-                let visible = ctl.current_route() == Some(Route::Stats(key.period));
-                match result {
-                    Ok(Some(overview)) => {
-                        let figures = &overview.figures;
-                        if visible {
-                            ctl.render_stats(key.period, scroll, figures.first_ms, "", Some(figures));
-                        }
-                        read.overview = Some(overview);
-                    }
-                    Err(status) if visible && read.overview.is_none() => ctl.render_stats(key.period, scroll, None, status, None),
-                    _ => {}
+                if read.received(result) && visible {
+                    read.render(ctl, scroll);
                 }
                 read.in_flight = None;
                 std::mem::take(&mut read.again)
@@ -253,7 +278,8 @@ fn fetch(key: ReadKey, cached: Option<u64>) -> Result<Option<Overview>, &'static
     // The overview's receipt is made after the server reads its snapshot. A
     // play that lands in between can advance that receipt beyond the figures.
     let (stamp, _) = read_stats(context).map_err(|_| stats::UNREACHABLE)?;
-    if stamp.life != context.life || cached.is_some_and(|cached| !stats::overview_changed(cached, stamp.change)) {
+    check_stats_life(context, stamp.life)?;
+    if cached.is_some_and(|cached| !stats::overview_changed(cached, stamp.change)) {
         return Ok(None);
     }
     let ask = account::encode(&stats::Request { head: context.head(), span: key.span }).map_err(|_| stats::UNAVAILABLE)?;
@@ -279,6 +305,13 @@ fn fetch(key: ReadKey, cached: Option<u64>) -> Result<Option<Overview>, &'static
         };
     }
     Err(stats::UNAVAILABLE)
+}
+
+fn check_stats_life(context: Context, life: u64) -> Result<(), &'static str> {
+    if life != context.life {
+        return Err(stats::UNAVAILABLE);
+    }
+    Ok(())
 }
 
 fn read_stats(context: Context) -> Result<(Stamp, StatsPage), Error> {
@@ -312,9 +345,8 @@ fn start_delete(window: &ui::MainWindow, password: Password) {
             let confirmed = matches!((&result, now), (Ok(life), Some(now)) if now.life == *life);
             if confirmed {
                 ctl.clear_listening_history();
-                READ.with_borrow_mut(|read| *read = None);
                 if let Some(Route::Stats(period)) = ctl.current_route() {
-                    ctl.render_stats(period, 0.0, None, stats::empty(period), None);
+                    show(ctl, period, 0.0, false);
                 }
                 ctl.toast(stats::DELETED);
                 dismiss(&ctl.ui);
@@ -392,6 +424,39 @@ mod tests {
         assert!(matches!(check_delete_life(started, started - 1), Err(Error::Transport(TransportError::Stopped))));
         let error = check_delete_life(started, started + 1).unwrap_err();
         assert_eq!(error.words(), "Your listening history was already deleted.");
+    }
+
+    #[test]
+    fn changed_history_life_requires_a_new_read_and_can_show_empty() {
+        let prior = context();
+        let now = Context { life: prior.life + 1, ..prior };
+        let old_key = key(prior, 0);
+        assert!(!read_is_current(old_key, Some(now)));
+        assert_eq!(check_stats_life(prior, now.life), Err(stats::UNAVAILABLE));
+
+        let mut fresh = Read::new(key(now, 0));
+        assert_eq!(fresh.status, stats::CHECKING);
+        assert_eq!(check_stats_life(now, now.life), Ok(()));
+        fresh.received(Ok(Some(Overview { figures: stats::Overview::default(), change: 9 })));
+        assert_eq!(fresh.status, "");
+        let page = crate::pages::stats_page(0, None, fresh.status, fresh.overview.as_ref().map(|cached| &cached.figures), &[]);
+        assert_eq!(page.empty, stats::empty(0));
+    }
+
+    #[test]
+    fn failed_stats_refresh_keeps_the_figures_and_displays_the_error() {
+        let mut read = Read::new(key(context(), 0));
+        assert!(read.received(Err(stats::UNREACHABLE)));
+        assert_eq!(read.status, stats::UNREACHABLE);
+        assert!(read.overview.is_none());
+
+        let figures = stats::Overview { starts: 3, unique_songs: 2, ..Default::default() };
+        let expected = figures.figures();
+        assert!(read.received(Ok(Some(Overview { figures, change: 9 }))));
+        assert!(read.received(Err(stats::UNAVAILABLE)));
+        let page = crate::pages::stats_page(0, None, read.status, read.overview.as_ref().map(|cached| &cached.figures), &[]);
+        assert_eq!(page.notice, stats::UNAVAILABLE);
+        assert_eq!(page.stats, expected);
     }
 
     #[test]
