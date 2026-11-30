@@ -1047,3 +1047,101 @@ fn a_take_from_a_buffering_host_is_a_take_of_playing_music() {
     b.turn(NOW, |device, turn| device.finish_pull(id, &LibraryHere, turn));
     assert!(matches!(b.player.applies.last(), Some((Command::Adopt(_), _))), "{:?}", b.player.applies.last());
 }
+
+/// The lead's ask 1: the app says whether its player stopped; only then is the stop committed.
+#[test]
+fn the_stop_waits_for_the_app_s_word_that_the_player_stopped() {
+    let mut node = host_node();
+    let act = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    assert_eq!(node.device.host_stop_due(&latest).map(|stop| stop.act), Some(act));
+    assert!(node.device.host_stopped(act, false, &latest).is_none(), "not stopped: nothing committed");
+    assert!(!node.device.host_retired(act));
+    assert!(node.device.host_stopped(Act::new(12345).unwrap(), true, &latest).is_none(), "not the activation due");
+    assert_eq!(node.device.host_stopped(act, true, &latest).map(|(stop, _)| stop.act), Some(act));
+    assert!(node.device.host_retired(act));
+}
+
+/// The lead's ask 3: taking the offer is one call; it hands back what was tapped.
+#[test]
+fn taking_the_offer_starts_here_with_what_was_tapped() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 170);
+    assert!(b.device.host_take_offer(NOW).is_none(), "no offer shown");
+    let mut volume = b.turn(NOW, |device, turn| device.press(None, Press::Volume(0.2), nonce(171), turn));
+    take_send(&mut volume);
+    b.turn(NOW, |device, turn| device.play(&["hill".into(), "bay".into()], 1, "Evening", nonce(172), turn)).unwrap();
+    b.device.places(LINE, PlaceList::new(vec![phone()]).unwrap(), NOW);
+    let taken = b.device.host_take_offer(NOW + 10).expect("the offer");
+    assert_eq!(taken.play.map(|play| (play.songs, play.index)), Some((vec!["hill".to_string(), "bay".to_string()], 1)));
+    assert_eq!(b.act(), Some(taken.act));
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "", "the words go");
+    b.device.host_sounding(true);
+    let state = b.device.host_report(NOW + 10).unwrap();
+    assert!(state.deliberate && state.sounding);
+}
+
+/// The lead's ask 4: a move taken here that never sounds gives up at core's deadline.
+#[test]
+fn a_move_that_never_sounds_gives_up_at_its_deadline() {
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    b.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    let adopt = Adopt::fitted(&["hill".into(), "bay".into()], 0, 1, 12.0, "Evening").unwrap().0;
+    let (id, _) = work(&b.ask(&pc(), 1, Command::Adopt(adopt), 3));
+    assert_eq!(answer(&b.finish(id)), Some(LiveAnswer::Done));
+    let act = b.act().expect("a move taken");
+    assert!(b.device.next_deadline_ms().is_some_and(|at| at <= NOW + crate::link::moving::START_MS));
+    let early = b.turn(NOW + 19_999, |device, turn| device.poll(None, turn));
+    assert!(early.is_empty() && b.player.facts.playing);
+    let late = b.turn(NOW + 20_000, |device, turn| device.poll(None, turn));
+    assert!(late.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("didn't start in time"))), "{late:?}");
+    assert!(!b.player.facts.playing, "the player's intent ended");
+    assert_eq!(b.act(), None);
+    assert_ne!(b.device.host_report(NOW + 20_000).and_then(|state| state.act), Some(act));
+    // Sound in time clears the deadline.
+    let adopt = Adopt::fitted(&["hill".into()], 0, 0, 0.0, "").unwrap().0;
+    let (id, _) = work(&b.ask(&pc(), 2, Command::Adopt(adopt), 3));
+    b.finish(id);
+    b.player.sound();
+    b.device.host_sounding(true);
+    assert!(b.turn(NOW + 40_000, |device, turn| device.poll(None, turn)).is_empty());
+    assert!(b.player.facts.playing);
+}
+
+/// The lead's ask 5: a row shows a move under way until the word names it, or the move fails.
+#[test]
+fn a_row_shows_a_move_under_way() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut a, &mut b, 180);
+    let b_peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    let moving = |a: &Node| a.device.host_view(NOW, &|_, _| true).unwrap().play_on.iter().any(|row| row.peer == b_peer && row.moving);
+    assert!(!moving(&a));
+    a.turn(NOW, |device, turn| device.choose(b_peer, false, nonce(181), turn));
+    assert!(moving(&a), "a spinner on the row");
+    a.word(Some((phone().device, Act::new(42).unwrap())), a.seq);
+    assert!(!a.device.host_view(NOW, &|_, _| true).unwrap().play_on.iter().any(|row| row.moving), "arrived");
+}
+
+/// The lead's ruling on quit and sign-out: one call, safe twice; it sticks until the next socket.
+#[test]
+fn leaving_is_one_call_safe_twice() {
+    let mut node = host_node();
+    node.host_here();
+    let first = node.device.host_leave().unwrap();
+    let second = node.device.host_leave().unwrap();
+    assert!(first.leaving && first == second);
+    node.device.host_sounding(false);
+    assert!(node.device.host_report(NOW).is_some_and(|state| state.leaving), "a later change still says leaving");
+    let next = LineId { line_generation: LINE.line_generation + 1, ..LINE };
+    node.device.ready(next, ready(&pc(), vec![phone(), tablet()]), NOW);
+    node.device.host_sounding(true);
+    assert!(node.device.host_report(NOW).is_some_and(|state| !state.leaving), "a new socket");
+}
