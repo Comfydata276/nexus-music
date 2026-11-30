@@ -406,9 +406,12 @@ pub fn play_on_this(here: Here) -> &'static str {
     }
 }
 
-/// The top of the list with nobody the host, and the line under it.
-pub fn nothing_playing(here: Here) -> String {
-    format!("Nothing is playing. Music you start plays on {}.", this_device(here))
+/// The top of the list with nobody the host.
+pub const NOTHING_PLAYING: &str = "Nothing is playing";
+
+/// The line under it.
+pub fn music_you_start_plays(here: Here) -> String {
+    format!("Music you start plays on {}.", this_device(here))
 }
 
 /// The line under the controls for a press that did not get through (4.6).

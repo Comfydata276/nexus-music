@@ -60,9 +60,11 @@ pub struct HostView {
     /// The transport and the device line are dimmed and not pressable (the host is away, or
     /// this device's own line is down).
     pub dim: bool,
-    /// The top of the list: "Playing on" with the host's row, or "Nothing is playing".
+    /// The top of the list: "Playing on" with the host's row, or "Nothing is playing" and the
+    /// line under it.
     pub playing_on: Option<HostRow>,
     pub nothing_playing: String,
+    pub plays_here: String,
     /// "Play on": this device first is the app's own row; these are the others.
     pub play_on: Vec<HostRow>,
     /// "Not here just now": seen, not reachable, never tappable.
@@ -432,6 +434,7 @@ impl LiveDevice {
         };
         let host_name = shown_host.and_then(name_of);
         let may_pick = rule.may_pick();
+        let nobody = matches!(rule.authority(), Authority::Nobody | Authority::Unknown);
         let mut playing_on = None;
         let mut play_on = Vec::new();
         let mut not_here = Vec::new();
@@ -468,11 +471,8 @@ impl LiveDevice {
             line: host_name.as_deref().map(words::playing_on).unwrap_or_default(),
             host_name,
             dim: matches!(shown, Shown::Held { .. }),
-            nothing_playing: if matches!(rule.authority(), Authority::Nobody | Authority::Unknown) {
-                words::nothing_playing(self.here)
-            } else {
-                String::new()
-            },
+            nothing_playing: if nobody { words::NOTHING_PLAYING.into() } else { String::new() },
+            plays_here: if nobody { words::music_you_start_plays(self.here) } else { String::new() },
             playing_on,
             play_on,
             not_here,

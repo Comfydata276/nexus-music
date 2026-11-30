@@ -603,7 +603,7 @@ fn the_view_the_apps_read() {
     let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
     let view = node.device.host_view(NOW, &|peer, _| peer.device != tablet().device).unwrap();
     assert_eq!(view.judging, Judging::Waiting);
-    assert_eq!(view.nothing_playing, "Nothing is playing. Music you start plays on this phone.");
+    assert_eq!((view.nothing_playing.as_str(), view.plays_here.as_str()), ("Nothing is playing", "Music you start plays on this phone."));
     node.word(Some((pc().device, Act::new(7).unwrap())), 0);
     let view = node.device.host_view(NOW, &|peer, _| peer.device != tablet().device).unwrap();
     assert_eq!(view.line, "Playing on Den");
@@ -637,4 +637,20 @@ fn a_stale_take_says_the_music_moved_elsewhere() {
     let (stop, said) = phone_node.turn(NOW, |device, turn| device.host_turn(turn, &latest)).unwrap();
     assert_eq!((stop.act, stop.deliberate), (act, true));
     assert!(matches!(&said[..], [LiveEffect::Say(words)] if words == "The music moved somewhere else meanwhile."));
+}
+
+/// Steer mode reads the one-host answers as it always has: as answers it cannot read.
+#[test]
+fn steer_mode_does_not_read_one_host_answers() {
+    let mut node = Node::new(&pc(), vec![phone()], Mode::Steer);
+    let phone_peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    // A look is outstanding; `done` and `not_host` answers to it are not read.
+    for (number, body) in [(1u8, r#"{"done":true}"#), (2, r#"{"refused":"not_host"}"#)] {
+        let look = node.turn(NOW, |device, turn| device.ask(phone_peer, LiveAsk::Look(Want::Brief), nonce(100 + number), turn)).unwrap();
+        let LiveEffect::Send { peer: asked, .. } = look else { unreachable!() };
+        let reply = ToPeer { to: node.own.place, nonce: asked.nonce, kind: PeerKind::Answer, number: asked.number, payload: line::Payload::read(body.as_bytes()).unwrap() };
+        let effects = node.turn(NOW, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, reply.forward(&phone())), turn));
+        assert!(effects.is_empty(), "{body}: {effects:?}");
+        node.turn(NOW + 60_000, |device, turn| device.poll(None, turn));
+    }
 }

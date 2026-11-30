@@ -702,7 +702,16 @@ impl LiveDevice {
         let id = |number| AskId { peer, number, nonce: frame.nonce };
         match (decoded, frame.number) {
             (PeerPayload::Ask(ask), Some(number)) => self.receive_ask(id(number), frame, ask, turn),
-            (PeerPayload::Answer(answer, state), Some(number)) => self.receive_answer(id(number), answer, state, turn),
+            (PeerPayload::Answer(answer, state), Some(number)) => {
+                // `done` and `not_host` are one-host words: steer mode reads them as it always
+                // has, as an answer it cannot read.
+                let (answer, state) = if !self.one_host_mode() && matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Refused(Why::NotHost))) {
+                    (None, None)
+                } else {
+                    (answer, state)
+                };
+                self.receive_answer(id(number), answer, state, turn)
+            }
             (PeerPayload::State(state), None) => {
                 if let Some(state) = state.filter(|state| state.queue.is_none()) {
                     self.notice_state(peer, state.against);
