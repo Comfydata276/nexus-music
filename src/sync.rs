@@ -712,7 +712,6 @@ impl Controller {
             self.queue_owner.look_sent();
         }
         let permit = self.legacy_sharing.permit();
-        let fenced = self.link_host_fence_flag();
         self.api_pool.spawn(move || {
             let answers = read_legacy(&client, |playlists| {
                 // The list of playlists, as the sidebar and the pages show it: what a look
@@ -1055,7 +1054,6 @@ impl Controller {
         self.queue_owner.look_sent();
         self.legacy_sharing.queue_read_started();
         let permit = self.legacy_sharing.permit();
-        let fenced = self.link_host_fence_flag();
         self.api_pool.spawn(move || {
             let theirs = permit.load(Ordering::Acquire).then(|| client.play_queue_timed());
             post(move |ctl| {
