@@ -98,10 +98,6 @@ macro_rules! hex_id {
 
 hex_id!(PlaceId);
 hex_id!(Nonce);
-// An app's run: a random id made when the app starts (D2, 4.1).
-hex_id!(RunId);
-// The server's run: a random id made when the server starts (D2, 4.2).
-hex_id!(Epoch);
 
 fn exact(raw: &RawValue, members: usize) -> Result<Fields<'_>, BadMessage> {
     let fields = Fields::read(raw)?;
@@ -246,201 +242,102 @@ object!(ToPeer { to: PlaceId, nonce: Nonce, kind: PeerKind, number: Option<Reque
 object!(FromPeer { from: PlaceId, device: DeviceId, nonce: Nonce, kind: PeerKind, number: Option<RequestId>, payload: Payload });
 object!(Reply { to: PlaceId, nonce: Nonce, delivery: Delivery });
 
-/// An activation, or a press that starts: the run it was made in and its number in that run,
-/// counted from 1 (D2, 4.1). As a retired mark it means "up to and including this number".
+/// An activation (D2, 4.1): one random number, made on the device each time a person's act
+/// makes it start sounding or start different music. Never 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct Press {
-    pub run: RunId,
-    pub n: u64,
+#[serde(transparent)]
+pub struct Act(u64);
+
+impl Act {
+    pub fn new(number: u64) -> Option<Self> {
+        (number != 0).then_some(Self(number))
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
 }
 
-impl Value for Press {
+impl Value for Act {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = exact(raw, 2)?;
-        let press = Self { run: fields.get("run")?, n: fields.get("n")? };
-        if press.n == 0 { Err(BadMessage::Form) } else { Ok(press) }
+        Self::new(u64::read(raw)?).ok_or(BadMessage::Form)
     }
 }
 
-/// A press made on another device (the follower's press that caused a sound, or the press
-/// made at the list of devices).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct Remote {
-    pub device: DeviceId,
-    pub run: RunId,
-    pub n: u64,
-}
-
-impl Remote {
-    pub fn press(self) -> Press {
-        Press { run: self.run, n: self.n }
-    }
-}
-
-impl Value for Remote {
-    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = exact(raw, 3)?;
-        let remote = Self { device: fields.get("device")?, run: fields.get("run")?, n: fields.get("n")? };
-        if remote.n == 0 { Err(BadMessage::Form) } else { Ok(remote) }
-    }
-}
-
-/// A move's one identity (D2, 4.7): the server's epoch and seat revision at the press, the
-/// source with its activation and line, the destination, and the taker's activation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct MoveId {
-    pub epoch: Epoch,
-    pub rev: u64,
-    pub source: DeviceId,
-    pub source_act: Press,
-    pub source_line: PlaceId,
-    pub to: DeviceId,
-    pub taker: Press,
-}
-
-impl Value for MoveId {
-    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = exact(raw, 7)?;
-        Ok(Self {
-            epoch: fields.get("epoch")?,
-            rev: fields.get("rev")?,
-            source: fields.get("source")?,
-            source_act: fields.get("source_act")?,
-            source_line: fields.get("source_line")?,
-            to: fields.get("to")?,
-            taker: fields.get("taker")?,
-        })
-    }
-}
-
-/// A start from the list of devices (D2, 4.5): the epoch and seat revision at which the
-/// sender saw nobody, and the press made at the list.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Picked {
-    pub epoch: Epoch,
-    pub rev: u64,
-    pub press: Remote,
-}
-
-impl Value for Picked {
-    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = exact(raw, 3)?;
-        Ok(Self { epoch: fields.get("epoch")?, rev: fields.get("rev")?, press: fields.get("press")? })
-    }
-}
-
-/// A press taken from the offer (D2, 4.6): the seat it stands in for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Offer {
-    pub epoch: Epoch,
-    pub device: DeviceId,
-    pub act: Press,
-}
-
-impl Value for Offer {
-    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = exact(raw, 3)?;
-        Ok(Self { epoch: fields.get("epoch")?, device: fields.get("device")?, act: fields.get("act")? })
-    }
-}
-
-words!(SoundState { Pending => "pending", Sounding => "sounding", Quiet => "quiet", Sent => "sent" });
-
-/// A device's report to the judge (D2, 4.2 and 5.2). Every member is always written; an
-/// absent one is `null` or `false`.
+/// A device's report to the judge (D2, 4.2 and 5.2). Every member is always written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Sound {
-    /// This report's number on this line, from 1.
+    /// This report's number on this line, from 1. It must rise.
     pub seq: u64,
-    pub press: Option<Press>,
-    pub state: Option<SoundState>,
-    /// The press's age, worked out when the frame is written to the socket.
+    /// The device's activation, or none.
+    pub act: Option<Act>,
+    pub sounding: bool,
+    /// The start's age, worked out when the frame is written to the socket; none if unknown.
     pub age_ms: Option<u64>,
-    /// The serial of the last word received on this line, and how long before this write.
-    pub heard: u64,
-    pub since_ms: u64,
+    /// The phone is connected to Android Auto.
     pub car: bool,
-    #[serde(rename = "move")]
-    pub moving: Option<MoveId>,
-    pub picked: Option<Picked>,
-    pub offer: Option<Offer>,
-    pub by: Option<Remote>,
-    pub release: bool,
+    /// The start was the person choosing this device. Not sounding with an activation and
+    /// deliberate: a holding report (a paused move).
+    pub deliberate: bool,
+    /// The device is about to close its line on purpose.
     pub leaving: bool,
 }
 
 impl Value for Sound {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = exact(raw, 13)?;
+        let fields = exact(raw, 7)?;
         Ok(Self {
             seq: fields.get("seq")?,
-            press: fields.get("press")?,
-            state: fields.get("state")?,
+            act: fields.get("act")?,
+            sounding: fields.get("sounding")?,
             age_ms: fields.get("age_ms")?,
-            heard: fields.get("heard")?,
-            since_ms: fields.get("since_ms")?,
             car: fields.get("car")?,
-            moving: fields.get("move")?,
-            picked: fields.get("picked")?,
-            offer: fields.get("offer")?,
-            by: fields.get("by")?,
-            release: fields.get("release")?,
+            deliberate: fields.get("deliberate")?,
             leaving: fields.get("leaving")?,
         })
     }
 
     fn check(&self) -> Result<(), BadMessage> {
-        let identities = [self.moving.is_some(), self.picked.is_some(), self.offer.is_some()];
-        let ok = self.seq != 0 && self.heard != 0
-            && self.press.is_some() == self.state.is_some()
-            && (self.press.is_some() || (identities == [false; 3] && self.by.is_none() && self.age_ms.is_none()))
-            // A press carries a move's identity, a list's, or the offer's, never two.
-            && identities.iter().filter(|&&has| has).count() <= 1
-            // A press sent to another device carries none of them.
-            && (self.state != Some(SoundState::Sent) || (identities == [false; 3] && self.by.is_none()))
-            // The follower's press that caused this sound comes with the sound.
-            && (self.by.is_none() || self.state == Some(SoundState::Sounding));
+        // With no activation there is nothing to sound, no start to have an age, and nothing
+        // chosen.
+        let ok = self.seq != 0 && (self.act.is_some() || (!self.sounding && self.age_ms.is_none() && !self.deliberate));
         if ok { Ok(()) } else { Err(BadMessage::Form) }
     }
 }
 
-/// The server's word about the host, to one line (D2, 4.2 and 5.2).
+/// The server's word about the seat, to one line (D2, 4.2 and 5.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Word {
-    /// This word's serial on this socket, from 1.
+    /// The account's word counter, from 1.
     pub n: u64,
-    pub epoch: Epoch,
-    /// The seat revision, shared by the account's lines in this epoch.
-    pub rev: u64,
+    /// The host's device and activation; both absent when nobody is the host.
     pub device: Option<DeviceId>,
-    pub act: Option<Press>,
+    pub act: Option<Act>,
+    /// The host's line has closed and its ten seconds are running.
     pub away: bool,
+    /// The host holds a fresh car lease. Never together with `away`.
     pub car: bool,
     /// The number of the last report from this line the server has dealt with, 0 for none.
     pub seen: u64,
-    /// This device's retired mark: every activation of that run up to that number is retired.
-    pub retired: Option<Press>,
 }
 
 impl Value for Word {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = exact(raw, 9)?;
+        let fields = exact(raw, 6)?;
         Ok(Self {
             n: fields.get("n")?,
-            epoch: fields.get("epoch")?,
-            rev: fields.get("rev")?,
             device: fields.get("device")?,
             act: fields.get("act")?,
             away: fields.get("away")?,
             car: fields.get("car")?,
             seen: fields.get("seen")?,
-            retired: fields.get("retired")?,
         })
     }
 
     fn check(&self) -> Result<(), BadMessage> {
         let ok = self.n != 0 && self.device.is_some() == self.act.is_some()
-            && (self.device.is_some() || (!self.away && !self.car));
+            && (self.device.is_some() || (!self.away && !self.car))
+            && !(self.away && self.car);
         if ok { Ok(()) } else { Err(BadMessage::Form) }
     }
 }
