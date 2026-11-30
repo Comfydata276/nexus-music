@@ -1574,6 +1574,9 @@ mod listening {
         let mut fixture = Fixture::new("apps-address-play-evidence");
         let code = fixture.set_up();
         let clock = fixture.start_with_clock();
+        // Exercise the authorization restart allowance without carrying
+        // that software clock's future floor into the playback verdict.
+        clock.fetch_sub(150_000, Ordering::SeqCst);
         let (app, stamp) = fixture.sign_in(with_code(code), 1);
         let (page, page_stamp) = fixture.sign_in_with(with_password(), 2, BROWSER);
         // A local port with no server needs neither a DNS response nor a

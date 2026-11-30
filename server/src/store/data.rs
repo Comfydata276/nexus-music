@@ -886,7 +886,7 @@ pub enum Change<'a> {
     /// Every one-time code of an account gone, but the live one (`keep`, by its number).
     Codes { account: u64, keep: Option<u64> },
     /// A new restore number, and when; every session ended (12.4 steps 1 and 2).
-    Restore { restore: u64, at: u64, from: Option<u64> },
+    Restore { restore: u64, at: u64, from: Option<u64>, wall_at: u64 },
     /// An account's sealed music login, as kept decided it: its count, its name, the sealed
     /// bytes and the internal address (`NEXUS_MUSIC_SERVER`) it was checked at and sealed to
     /// (core-fu2: the public address is in no binding). Made by
@@ -915,7 +915,7 @@ impl std::fmt::Debug for Change<'_> {
             Change::Password { account, password } => f.debug_struct("Password").field("account", account).field("set", &password.is_some()).finish(),
             Change::Code { account, number, made_at, until, .. } => f.debug_struct("Code").field("account", account).field("number", number).field("made_at", made_at).field("until", until).finish_non_exhaustive(),
             Change::Codes { account, keep } => f.debug_struct("Codes").field("account", account).field("keep", keep).finish(),
-            Change::Restore { restore, at, from } => f.debug_struct("Restore").field("restore", restore).field("at", at).field("from", from).finish(),
+            Change::Restore { restore, at, from, .. } => f.debug_struct("Restore").field("restore", restore).field("at", at).field("from", from).finish(),
             Change::ManagedMusicOwner { account, .. } => f.debug_struct("ManagedMusicOwner").field("account", account).finish_non_exhaustive(),
             Change::MusicLogin { account, install, .. } => f.debug_struct("MusicLogin").field("account", account).field("count", &install.binding.count).finish_non_exhaustive(),
             Change::MusicPublic { .. } => f.debug_struct("MusicPublic").finish_non_exhaustive(),
@@ -1136,12 +1136,12 @@ impl Change<'_> {
                 step.execute("UPDATE meta SET lidarr_checked_seal = ?1 WHERE one = 1",
                     [stamp.as_ref().map(|bytes| bytes.as_slice())])?;
             }
-            Change::Restore { restore, at, from } => {
-                step.execute("UPDATE meta SET music_apps_since = ?1, music_apps_revision = music_apps_revision + 1 WHERE one = 1", [number(at)?])?;
+            Change::Restore { restore, at, from, wall_at } => {
                 step.execute("DELETE FROM sessions", [])?;
                 step.execute(
-                    "UPDATE meta SET restore = ?1, restored_at = ?2, restored_from = coalesce(?3, restored_from) WHERE one = 1",
-                    params![number(restore)?, number(at)?, from.map(number).transpose()?],
+                    "UPDATE meta SET restore = ?1, restored_at = ?2, restored_from = coalesce(?3, restored_from),
+                                     music_apps_since = ?4, music_apps_revision = music_apps_revision + 1 WHERE one = 1",
+                    params![number(restore)?, number(at)?, from.map(number).transpose()?, number(wall_at)?],
                 )?;
             }
         }

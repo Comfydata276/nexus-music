@@ -590,7 +590,6 @@ impl Accounts {
                 return Err(Refusal::NotAllowed(Denial::Conflict));
             }
             if reach != MusicReach::Unreachable { return Ok(None); }
-            let now = keeper.clock(now).effective();
             let from = crate::events::sql(now.saturating_sub(crate::events::STREAM_EVIDENCE_MS)).map_err(not_dealt_with)?;
             keeper.data().connection().query_row(
                 "SELECT stream_received_ms

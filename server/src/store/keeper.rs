@@ -520,7 +520,7 @@ impl Keeper {
             let loaded = Decided::load(&record, Some(&rows));
             installs.push((number, loaded.rows(), loaded.apart()));
         }
-        let mut changes = vec![Change::Restore { restore: new, at, from: (meta.restore != new).then_some(meta.written_at) }];
+        let mut changes = vec![Change::Restore { restore: new, at, from: (meta.restore != new).then_some(meta.written_at), wall_at: now }];
         changes.extend(erase.iter().map(|&account| Change::Erase { account, retain_life: None }));
         for (number, rows, apart) in &installs {
             changes.push(Change::Install { number: *number, rows, apart, at });
@@ -990,7 +990,7 @@ impl Keeper {
                 DataChange::EraseHistory => {}
                 DataChange::InstallMusicLogin(install) => changes.push(Change::MusicLogin { account: number, install }),
                 DataChange::ApplyAdmin { action, target } => match (action, target) {
-                    (AdminAction::SetMusicAddress(address), AdminTarget::Backend) => changes.push(Change::MusicPublic { address: address.as_str(), at }),
+                    (AdminAction::SetMusicAddress(address), AdminTarget::Backend) => changes.push(Change::MusicPublic { address: address.as_str(), at: now }),
                     (AdminAction::DeleteRemovedHistory(id), AdminTarget::Backend) => changes.push(Change::EraseRemovedPlays { listener: id.get() }),
                     (AdminAction::SetDiagnosticsDefault(on), AdminTarget::Backend) => changes.push(Change::DiagnosticsDefault { on: *on }),
                     // What these change is the account's state, in `Install` (and the store).

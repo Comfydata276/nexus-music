@@ -330,8 +330,9 @@ async fn send(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Re
             let access = if life == current_life { Access::WriteHistory } else { Access::Read };
             arrive(keeper, &head, &hash, device, &mut account, access, now)?;
             let (answers, started) = if life == current_life {
-                let received = keeper.clock(now).effective();
-                keeper.write_data(now, |tx| insert(tx, number, device, current_life, life, budget, rows, received))
+                // Receipt time is for human display and comparison with UTC
+                // playback times, without the authorization restart allowance.
+                keeper.write_data(now, |tx| insert(tx, number, device, current_life, life, budget, rows, now))
                     .map_err(unavailable)?
             } else {
                 // The client's core reader interprets the stamp as LifeMoved before
@@ -390,6 +391,7 @@ fn insert(
     ).optional()?;
     let received_ms = sql(received)?;
     let oldest_stream_ms = sql(received.saturating_sub(STREAM_EVIDENCE_MS))?;
+    let latest_stream_ms = sql(received.saturating_add(60_000))?;
     let mut add = tx.prepare(
         "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line, stream_received_ms, stream_address_revision)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -417,7 +419,7 @@ fn insert(
                         let at_ms = sql(event.at_ms)?;
                         let stream_revision = address
                             .filter(|(since, _)| event.streamed
-                                && ((*since).max(oldest_stream_ms)..=received_ms).contains(&at_ms))
+                                && ((*since).max(oldest_stream_ms)..=latest_stream_ms).contains(&at_ms))
                             .map(|(_, revision)| revision);
                         add.execute(params![account, device, event_id, at_ms, event.is_start, event.line,
                             stream_revision.map(|_| received_ms), stream_revision])?;
