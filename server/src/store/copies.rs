@@ -90,7 +90,7 @@ fn copy(source: &Connection, into: &Path) -> Result<(), String> {
     let made = (|| -> Result<(), String> {
         // Made empty and the owner's alone before SQLite writes a byte to it.
         crate::store::private::create(&making).map_err(|error| format!("{}", error.kind()))?;
-        let mut target = Connection::open(&making).map_err(|error| why(&error))?;
+        let mut target = super::data::connect(&making, rusqlite::OpenFlags::default()).map_err(|error| why(&error))?;
         {
             let backup = Backup::new(source, &mut target).map_err(|error| why(&error))?;
             // All of it in one step: one moment of the data. (Copied in parts, a write between
