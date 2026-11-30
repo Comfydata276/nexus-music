@@ -1120,6 +1120,8 @@ impl Controller {
             mini.set_steering(linked.get_steering());
             mini.set_awaiting_full(linked.get_awaiting_full());
             mini.set_transport_waiting(linked.get_transport_waiting());
+            mini.set_device_line(linked.get_device_line());
+            mini.set_dimmed(linked.get_dimmed());
             mini.set_starred(track.starred);
             mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
             mini.set_elapsed(if player.get_has_track() { clock(position as u32).into() } else { "".into() });
@@ -1130,6 +1132,8 @@ impl Controller {
         mini.set_steering("".into());
         mini.set_awaiting_full(false);
         mini.set_transport_waiting("".into());
+        mini.set_device_line("".into());
+        mini.set_dimmed(false);
         let pb = self.playback.borrow();
         let song = pb.current();
         mini.set_has_track(song.is_some());

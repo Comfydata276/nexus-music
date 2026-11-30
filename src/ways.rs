@@ -116,6 +116,7 @@ impl Controller {
 
     fn owe(&self, owed: Owed, press: PlayerPress) {
         self.link.counted(owed);
+        self.link_host_pressed(press, owed.claim && press.claims_shared_queue());
         if owed.claim {
             if press.claims_shared_queue() || self.shared_enabled().is_none() {
                 self.link_clear_mark();

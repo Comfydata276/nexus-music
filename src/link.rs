@@ -12,18 +12,19 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
-    device::{AskId, Brief, Carried, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
+    device::{AskId, Brief, Carried, HostRow, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
+    host::{Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Entry, Full, Handed, LiveAsk, Want},
     news::News,
-    moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
+    moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion, START_MS},
     rule::Waiting,
     view::{Press, RemoteView},
     words::{self, Here},
 };
 use nexus_core::nexus::{
     account::{DeviceId, DeviceKind},
-    client::{DeviceRow, LineEffect, LineEvent},
-    line::{Nonce, PlaceList},
+    client::{DeviceRow, HostLineEffect, LineEffect, LineEvent},
+    line::{Act, Nonce, PlaceList},
 };
 use nexus_core::requests::{AlbumRef, Library, SongRef};
 use nexus_core::ways::{Owed, Who};
@@ -36,6 +37,30 @@ use crate::ui;
 pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| crate::nexus::live_line_enabled() && crate::nexus::shared_state_enabled())
+}
+
+/// The one switch (design D2, 5.6): one-host linking. Off unless `NEXUS_MUSIC_ONE_HOST=1` is
+/// set when the app runs, or was set when it was built; off means exactly today's linking.
+pub(crate) fn one_host() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled() && switched_on(
+        std::env::var(ONE_HOST_SWITCH).ok().as_deref(), option_env!("NEXUS_MUSIC_ONE_HOST"),
+    ))
+}
+
+const ONE_HOST_SWITCH: &str = "NEXUS_MUSIC_ONE_HOST";
+
+fn switched_on(run: Option<&str>, built: Option<&str>) -> bool {
+    matches!(run.or(built).map(str::trim), Some("1" | "on" | "true"))
+}
+
+fn seed() -> u64 {
+    let mut bytes = [0; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        // Activations need only differ between runs; the clock does that.
+        return crate::nexus::link_now_ms() ^ u64::from(std::process::id()).rotate_left(32);
+    }
+    u64::from_le_bytes(bytes)
 }
 
 fn nonce() -> Option<Nonce> {
@@ -60,12 +85,17 @@ pub(crate) struct Link {
     applying_continue: Cell<bool>,
     news: RefCell<News>,
     telling: RefCell<VecDeque<LivePeer>>,
+    pub(crate) host: HostDrive,
 }
 
 impl Link {
     pub(crate) fn new() -> Self {
         Self {
-            device: enabled().then(|| RefCell::new(LiveDevice::new(Here::Pc))),
+            device: enabled().then(|| RefCell::new(if one_host() {
+                LiveDevice::one_host(Here::Pc, seed())
+            } else {
+                LiveDevice::new(Here::Pc)
+            })),
             caught: Cell::new(0),
             shown: RefCell::default(),
             steering: Cell::new(false),
@@ -80,6 +110,7 @@ impl Link {
             applying_continue: Cell::new(false),
             news: RefCell::default(),
             telling: RefCell::default(),
+            host: HostDrive::default(),
         }
     }
 
@@ -105,6 +136,7 @@ pub(crate) fn ingress(effect: LineEffect) {
                 ctl.link.news.borrow_mut().forget();
                 ctl.link.telling.borrow_mut().clear();
                 ctl.link_turn(|device, turn| device.ready(line, ready, turn.now_ms));
+                ctl.link_host_step();
             });
         }
         LineEffect::Places { line, places } => {
@@ -115,14 +147,30 @@ pub(crate) fn ingress(effect: LineEffect) {
         }
         LineEffect::Cancel { line } => {
             let at_ms = crate::nexus::link_now_ms();
-            post(move |ctl| ctl.link_turn(|device, _| device.close(line, at_ms)));
+            post(move |ctl| {
+                ctl.link_turn(|device, _| device.close(line, at_ms));
+                ctl.link_host_step();
+            });
+        }
+        // One-host mode: the server's words, in socket order, then the player's turn at once.
+        LineEffect::Host(effect) => {
+            let at_ms = crate::nexus::link_now_ms();
+            post(move |ctl| ctl.link_host_heard(effect, at_ms));
         }
         LineEffect::Dispatch { line, peer } => {
             let marked = MarkedPeer::at_ingress(line, peer);
-            post(move |ctl| ctl.link_apply(|device, turn| device.receive(marked, turn)));
+            post(move |ctl| {
+                ctl.link_apply(|device, turn| device.receive(marked, turn));
+                ctl.link_host_step();
+            });
         }
         LineEffect::Delivery { line, reply } => {
-            post(move |ctl| ctl.link_apply(|device, _| device.delivery(line, reply)));
+            post(move |ctl| {
+                ctl.link_apply(|device, _| device.delivery(line, reply));
+                if one_host() {
+                    ctl.show_link();
+                }
+            });
         }
         _ => {}
     }
@@ -195,6 +243,10 @@ impl Controller {
             }
             effects
         });
+        if one_host() {
+            self.link_host_control();
+        }
+        self.link_host_step();
     }
 
     fn link_news(&self, device: &mut LiveDevice, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -258,6 +310,7 @@ impl Controller {
         if let Some(effects) = effects {
             self.link_effects(effects);
         }
+        self.link_host_step();
     }
 
     fn link_find(self: &Rc<Self>, id: AskId, ids: Vec<String>, purpose: Find) {
@@ -333,6 +386,9 @@ impl Controller {
     }
 
     pub(crate) fn link_press(self: &Rc<Self>, press: Press) -> bool {
+        if one_host() {
+            return self.link_host_press(press);
+        }
         // Programmatic local actions run with an explicit outer Ways origin.
         if !self.link_route_press() {
             return false;
@@ -364,6 +420,10 @@ impl Controller {
     }
 
     pub(crate) fn link_choice(&self) -> LinkChoice {
+        // One-host mode: where the songs go is decided when they are played, by what is shown then.
+        if one_host() {
+            return LinkChoice::Local(None);
+        }
         let Some(device) = &self.link.device else { return LinkChoice::Local(None) };
         if self.is_offline() || !self.ui.global::<ui::Linked>().get_available() {
             return LinkChoice::Local(None);
@@ -406,6 +466,7 @@ impl Controller {
         if self.link_facts().sounding_queue.is_some() {
             self.link_turn(|device, turn| device.poll(nonce(), turn));
         }
+        self.link_host_step();
     }
 
     fn remember_link_kinds(&self, places: &PlaceList) {
@@ -439,6 +500,9 @@ impl Controller {
     }
 
     pub(crate) fn link_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str) -> bool {
+        if one_host() {
+            return self.link_host_play(songs, start, context);
+        }
         if !self.link_route_press() {
             return false;
         }
@@ -535,6 +599,18 @@ impl Controller {
                 device.play_here(nonce, turn)
             }));
         });
+        if one_host() {
+            // A row under "Play on": the music moves there (or starts there, with nobody the
+            // host); "This computer": the music is taken here; the offer: a start here.
+            linked.on_pick(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
+            linked.on_pick_here(|| {
+                crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
+                    let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
+                    device.play_here(nonce, turn)
+                }));
+            });
+            linked.on_take_offer(|| { crate::controller::with(Controller::link_host_take_offer); });
+        }
     }
 
     fn show_link(self: &Rc<Self>) {
@@ -550,7 +626,7 @@ impl Controller {
         };
         let roster = self.link.devices.borrow();
         let kinds = self.link.kinds.borrow();
-        let detail = |id, name: &str| {
+        let detail = |id: u64, name: &str| {
             let duplicates = roster.iter().filter(|row| row.name == name).count() > 1
                 || rows.iter().filter(|row| row.name == name).count() > 1;
             let kind = kinds.get(&id).copied().or_else(|| roster.iter().find(|row| row.id == id).map(|row| row.kind));
@@ -582,13 +658,31 @@ impl Controller {
                 name: row.name.as_str().into(), detail: detail(row.id, &row.name).into(),
                 about: words::NOT_HERE.into(), ..Default::default()
             }));
+        let host_view = one_host().then(|| self.show_host(device, now_ms, &roster, &kinds, &detail)).flatten();
         drop(roster);
         drop(kinds);
-        *self.link.rows.borrow_mut() = keys;
+        if let Some(host_keys) = host_view {
+            // One-host mode: the steering properties stay empty; the new screens read the host.
+            *self.link.rows.borrow_mut() = host_keys;
+            list.clear();
+        } else {
+            *self.link.rows.borrow_mut() = keys;
+        }
         if !global.get_devices().iter().eq(list.iter().cloned()) {
             global.set_devices(ModelRc::new(VecModel::from(list)));
         }
         let before = self.link.steering.replace(steering);
+        if one_host() {
+            global.set_chosen_device("".into());
+            global.set_steering("".into());
+            global.set_stale(false);
+            global.set_awaiting_full(false);
+            global.set_play_here_waiting("".into());
+            global.set_transport_waiting("".into());
+            global.set_steering_status("".into());
+            global.set_can_set_volume(!steering || view.as_ref().is_some_and(|view| view.can_set_volume));
+            return self.show_link_rest(view, now_ms, steering, before);
+        }
         let name = device_name.as_deref().unwrap_or_default();
         global.set_chosen_device(name.into());
         global.set_steering(if steering { name } else { "" }.into());
@@ -599,6 +693,10 @@ impl Controller {
         global.set_transport_waiting(steering_words.transport.into());
         global.set_steering_status(steering_words.status.into());
         global.set_can_set_volume(!steering || view.as_ref().is_some_and(|view| view.can_set_volume));
+        self.show_link_rest(view, now_ms, steering, before);
+    }
+
+    fn show_link_rest(self: &Rc<Self>, view: Option<RemoteView>, now_ms: u64, steering: bool, before: bool) {
         if steering {
             self.show_link_player(view, now_ms, before);
         } else if before {
@@ -607,6 +705,126 @@ impl Controller {
             self.link.volume_before_mute.set(None);
             self.ui.global::<ui::Player>().set_queue_cursor(-1);
             self.show_local_player();
+        }
+    }
+
+    /// One-host mode: `Linked` filled from core's `HostView` (design 3.2; W21's shape). The
+    /// app decides nothing here; it adds only the duplicate detail and the device's icon.
+    /// Returns the rows a pick may name.
+    fn show_host(
+        &self, device: &RefCell<LiveDevice>, now_ms: u64, roster: &[DeviceRow], kinds: &HashMap<u64, DeviceKind>,
+        detail: &dyn Fn(u64, &str) -> String,
+    ) -> Option<Vec<(String, LivePeer)>> {
+        let global = self.ui.global::<ui::Linked>();
+        let device = device.borrow();
+        let view = device.host_view(now_ms, &authorized);
+        let taking = device.play_here_pending();
+        drop(device);
+        global.set_one_host(true);
+        let mut keys = Vec::new();
+        let phone = |id: u64| {
+            kinds.get(&id).copied().or_else(|| roster.iter().find(|row| row.id == id).map(|row| row.kind)) == Some(DeviceKind::Phone)
+        };
+        let mut row = |row: &HostRow| {
+            let place = row.peer.place.to_hex();
+            keys.push((place.clone(), row.peer));
+            let extra = detail(row.peer.device.get(), &row.name);
+            ui::HostDevice {
+                place: place.into(),
+                name: if extra.is_empty() { row.name.clone() } else { format!("{} ({extra})", row.name) }.into(),
+                about: row.about.as_str().into(), phone: phone(row.peer.device.get()), tappable: row.tappable,
+                moving: false, update: row.update.as_str().into(),
+            }
+        };
+        let Some(view) = view else {
+            // No line has said who this computer is yet: nobody is the host.
+            global.set_host_name("".into());
+            global.set_host_here(false);
+            global.set_device_line("".into());
+            global.set_dimmed(false);
+            global.set_playing_on(ui::HostDevice::default());
+            global.set_nothing_playing(words::NOTHING_PLAYING.into());
+            global.set_plays_here(words::music_you_start_plays(Here::Pc).into());
+            global.set_here_tappable(false);
+            global.set_here_moving(false);
+            global.set_play_on(ModelRc::default());
+            global.set_not_here(ModelRc::default());
+            global.set_trouble("".into());
+            global.set_offer("".into());
+            global.set_settings_line("".into());
+            return Some(keys);
+        };
+        let playing_on = view.playing_on.as_ref().map(&mut row).unwrap_or_default();
+        let play_on: Vec<_> = view.play_on.iter().map(&mut row).collect();
+        let mut not_here: Vec<_> = view.not_here.iter().map(&mut row).map(|row| ui::HostDevice { tappable: false, ..row }).collect();
+        // Devices of the account seen but not on the line now, as Connect lists them today.
+        let live: HashSet<u64> = view.playing_on.iter().chain(&view.play_on).chain(&view.not_here)
+            .map(|row| row.peer.device.get()).collect();
+        not_here.extend(roster.iter().filter(|row| !row.this_one && !live.contains(&row.id)).map(|row| {
+            let extra = detail(row.id, &row.name);
+            ui::HostDevice {
+                name: if extra.is_empty() { row.name.clone() } else { format!("{} ({extra})", row.name) }.into(),
+                phone: row.kind == DeviceKind::Phone, ..Default::default()
+            }
+        }));
+        global.set_host_name(view.host_name.as_deref().unwrap_or_default().into());
+        global.set_host_here(matches!(view.shown, Shown::Here));
+        global.set_device_line(view.line.as_str().into());
+        global.set_dimmed(view.dim);
+        global.set_playing_on(playing_on);
+        global.set_nothing_playing(view.nothing_playing.as_str().into());
+        global.set_plays_here(view.plays_here.as_str().into());
+        // "This computer" takes the music from another device that is the host (4.7).
+        global.set_here_tappable(matches!(view.shown, Shown::There { .. }));
+        global.set_here_moving(taking);
+        if !global.get_play_on().iter().eq(play_on.iter().cloned()) {
+            global.set_play_on(ModelRc::new(VecModel::from(play_on)));
+        }
+        if !global.get_not_here().iter().eq(not_here.iter().cloned()) {
+            global.set_not_here(ModelRc::new(VecModel::from(not_here)));
+        }
+        global.set_trouble(view.trouble.as_str().into());
+        global.set_offer(view.offer.as_str().into());
+        global.set_settings_line(view.settings.as_str().into());
+        let summary = format!(
+            "shown {:?} judging {:?} line {:?} dim {} playing-on {:?} play-on {:?} not-here {} trouble {:?} offer {:?} settings {:?}",
+            view.shown, view.judging, view.line, view.dim, view.playing_on.as_ref().map(|row| &row.name),
+            view.play_on.iter().map(|row| (&row.name, row.tappable)).collect::<Vec<_>>(), view.not_here.len(),
+            view.trouble, view.offer, view.settings,
+        );
+        if self.link.host.shown.replace(summary.clone()) != summary {
+            crate::nexus::trace(format_args!("one-host: view {summary}"));
+        }
+        Some(keys)
+    }
+
+    /// Debug builds: `NEXUS_TEST_W20_CONTROL=<file>` holds lines the walks write in place of
+    /// clicks on screens this build may not have: `take`, `pick <name>`, `offer`.
+    fn link_host_control(self: &Rc<Self>) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let Some(path) = std::env::var_os("NEXUS_TEST_W20_CONTROL") else { return };
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let _ = std::fs::remove_file(&path);
+        for line in text.lines() {
+            crate::nexus::trace(format_args!("one-host: control {line}"));
+            match line.split_once(' ').unwrap_or((line, "")) {
+                ("take", _) => self.link_turn(|device, turn| nonce().map(|nonce| device.play_here(nonce, turn)).unwrap_or_default()),
+                ("offer", _) => self.link_host_take_offer(),
+                ("save", _) => self.save_shared_queue(),
+                ("pick", name) => {
+                    let now_ms = crate::nexus::link_now_ms();
+                    let place = self.link.device.as_ref()
+                        .and_then(|device| device.borrow().host_view(now_ms, &authorized))
+                        .and_then(|view| view.play_on.iter().find(|row| row.name == name).map(|row| row.peer.place.to_hex()));
+                    if let Some(place) = place {
+                        self.show_link();
+                        self.link_choose(&place, false);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -824,12 +1042,14 @@ impl LivePlayer for Player<'_> {
                 let songs = ids.iter().filter_map(|id| self.songs.0.get(id).cloned()).collect();
                 ctl.enqueue_here(songs, *next);
             }
-            (Command::Adopt(adopt), Ready::Queue(songs, begin)) => {
+            (Command::Adopt(adopt) | Command::AdoptPaused(adopt), Ready::Queue(songs, begin)) => {
                 let songs: Vec<_> = songs.iter().filter_map(|(id, queued)| {
                     self.songs.0.get(id).map(|song| Song { queued: *queued, ..song.clone() })
                 }).collect();
                 let queued = songs.iter().skip(begin + 1).take_while(|song| song.queued).count();
-                ctl.link_adopt(songs, *begin, queued, adopt.position, &adopt.context);
+                // A paused move is loaded and held, paused (one-host mode, 4.7).
+                let play = matches!(command, Command::Adopt(_));
+                ctl.link_adopt(songs, *begin, queued, adopt.position, &adopt.context, play);
             }
             _ => {}
         }
@@ -857,7 +1077,8 @@ impl Controller {
     }
 
     pub(crate) fn link_handed_queue(&self) -> bool {
-        enabled() && (self.link_mark_pending() || self.queue_owner.taken().as_deref() == Some(nexus_core::handover::HANDED))
+        enabled() && (self.link_mark_pending() || self.link_host_fenced()
+            || self.queue_owner.taken().as_deref() == Some(nexus_core::handover::HANDED))
     }
 
     pub(crate) fn link_clear_mark(&self) {
@@ -981,6 +1202,59 @@ fn undo_mark_file(path: &Path, stamp: &str, key: MarkKey, installed: &InstalledM
 mod tests {
     use super::*;
 
+    fn seen(playing: bool, queue: u64, act: Option<u64>) -> Seen {
+        Seen { playing, queue, has: true, act: act.and_then(Act::new) }
+    }
+
+    #[test]
+    fn the_one_host_switch_is_off_unless_set() {
+        assert!(!switched_on(None, None));
+        assert!(!switched_on(Some("0"), Some("1")));
+        assert!(switched_on(Some("1"), None));
+        assert!(switched_on(None, Some("on")));
+        assert!(!switched_on(Some("yes please"), None));
+    }
+
+    #[test]
+    fn a_press_here_that_starts_sound_or_new_music_is_an_activation() {
+        // Play from paused, and a tapped list while playing (a new queue).
+        assert_eq!(observed(seen(false, 1, None), seen(true, 1, None), Some(5), false, 50).activate, Some(5));
+        assert_eq!(observed(seen(true, 1, Some(7)), seen(true, 2, Some(7)), Some(9), true, 50).activate, Some(9));
+        // Next, a seek or a jump while playing keeps the queue: not an activation.
+        assert_eq!(observed(seen(true, 1, Some(7)), seen(true, 1, Some(7)), Some(9), true, 50).activate, None);
+        // A pause, or something the app did by itself, is not one either.
+        assert_eq!(observed(seen(true, 1, Some(7)), seen(false, 1, Some(7)), Some(9), false, 50).activate, None);
+        assert_eq!(observed(seen(false, 1, None), seen(true, 1, None), None, false, 50).activate, None);
+    }
+
+    #[test]
+    fn a_start_core_made_is_not_made_again_and_a_held_move_is_not_a_pause() {
+        // A command carried out here (core minted 8): no second activation.
+        let carried = observed(seen(false, 1, Some(7)), seen(true, 2, Some(8)), Some(3), false, 50);
+        assert_eq!((carried.activate, carried.core_made), (None, true));
+        // A paused move loaded over a playing player holds; it is not "paused here".
+        let held = observed(seen(true, 1, Some(7)), seen(false, 2, Some(8)), None, false, 50);
+        assert!(!held.paused && held.core_made);
+        assert!(observed(seen(true, 1, Some(7)), seen(false, 1, Some(7)), None, false, 50).paused);
+    }
+
+    #[test]
+    fn sound_with_no_activation_is_judged_from_when_it_was_noticed() {
+        assert_eq!(observed(seen(true, 1, None), seen(true, 1, None), None, true, 50).activate, Some(50));
+        assert_eq!(observed(seen(true, 1, None), seen(true, 1, None), None, false, 50).activate, None);
+        assert_eq!(observed(seen(true, 1, Some(7)), seen(true, 1, Some(7)), None, true, 50).activate, None);
+    }
+
+    #[test]
+    fn sounding_is_output_advancing_while_meant_to_play() {
+        assert!(observed(seen(true, 1, Some(7)), seen(true, 1, Some(7)), None, true, 50).sounding);
+        // Buffering, a stall, or output that has not caught up with a pause.
+        assert!(!observed(seen(true, 1, Some(7)), seen(true, 1, Some(7)), None, false, 50).sounding);
+        assert!(!observed(seen(true, 1, Some(7)), seen(false, 1, Some(7)), None, true, 50).sounding);
+        let emptied = observed(seen(true, 1, Some(7)), Seen { has: false, ..seen(false, 2, Some(7)) }, None, false, 50);
+        assert!(emptied.ended);
+    }
+
     #[test]
     fn remote_progress_keeps_track_and_queue_widgets_in_place() {
         let before = Full::fitted(0.0, None, std::iter::empty(), 0, "", false, 0, 0.9);
@@ -988,5 +1262,326 @@ mod tests {
         assert_eq!(changed_link_rows(Some(&before), Some(&after)), (false, false));
         after.queue.push(Entry::default());
         assert_eq!(changed_link_rows(Some(&before), Some(&after)), (false, true));
+    }
+}
+
+/// One-host mode's side of the player (design D2, 4.1 to 4.8; slice W20): what the player
+/// did since the last turn, the stop that core ruled and the fence it leaves.
+#[derive(Default)]
+pub(crate) struct HostDrive {
+    /// The player as the last turn left it.
+    seen: Cell<Option<Seen>>,
+    /// A person's press here on what plays, since the last turn: when it was made.
+    pressed: Cell<Option<u64>>,
+    /// The next start here is the person's choice of this computer (the offer taken).
+    deliberate: Cell<bool>,
+    /// A stop the player did not carry out: it is tried again on the next turn.
+    stopping: Cell<Option<Act>>,
+    /// The saved-queue writer's fence, in memory: the activation stopped by the word.
+    fence: Cell<Option<Act>>,
+    /// A take or a give carried out here, and when it gives up if it never sounds.
+    taking: Cell<Option<(Act, u64)>>,
+    /// A press here that started the player before core could make its activation.
+    unjudged: Cell<Option<u64>>,
+    /// The last press sent to the host that would start music, for the offer.
+    offered: RefCell<Option<Offered>>,
+    /// The next press acts here, whatever is shown (the offer taken).
+    here_once: Cell<bool>,
+    stepping: Cell<bool>,
+    /// The view last traced, for the walks' log.
+    shown: RefCell<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    playing: bool,
+    queue: u64,
+    has: bool,
+    act: Option<Act>,
+}
+
+/// What one player's turn tells core (one-host mode), from what the player did since the
+/// last turn (4.1, 4.2).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Observed {
+    /// A person's press here started sound or different music: a new activation, from then.
+    activate: Option<u64>,
+    /// Core made an activation itself since (a command carried out here, a take).
+    core_made: bool,
+    /// Audible output is advancing (buffering and a stall are not sounding).
+    sounding: bool,
+    /// The intent to play ended.
+    paused: bool,
+    /// The player has nothing now.
+    ended: bool,
+}
+
+fn observed(seen: Seen, now: Seen, pressed: Option<u64>, sounding: bool, at_ms: u64) -> Observed {
+    let core_made = now.act.is_some() && now.act != seen.act;
+    let started = now.playing && (!seen.playing || now.queue != seen.queue);
+    // Sound with no activation (a start by a way core does not see, or one made before the
+    // line said who this computer is) is judged from when it was noticed.
+    let unjudged = now.playing && sounding && now.act.is_none();
+    Observed {
+        activate: pressed.filter(|_| started && !core_made).or(unjudged.then_some(at_ms)),
+        core_made,
+        sounding: now.playing && sounding,
+        // A paused move loaded here holds: it was not paused.
+        paused: seen.playing && !now.playing && !core_made,
+        ended: seen.has && !now.has,
+    }
+}
+
+/// What "Play on this computer" plays: what was tapped, or this computer's own player.
+#[derive(Clone)]
+enum Offered {
+    Songs { songs: Vec<Song>, start: usize, context: String },
+    Play,
+}
+
+impl Controller {
+    /// A way into the player was taken (`ways`): a person's press here on what plays is
+    /// noted for the player's next turn, and ends a fence left by a stop.
+    pub(crate) fn link_host_pressed(&self, press: crate::ways::PlayerPress, claim: bool) {
+        if !one_host() || press.origin != Who::Here || press.kind != crate::ways::What::Playing {
+            return;
+        }
+        if self.link.host.pressed.get().is_none() {
+            self.link.host.pressed.set(Some(crate::nexus::link_now_ms()));
+        }
+        if claim {
+            self.link.host.fence.set(None);
+        }
+    }
+
+    fn link_host_route(&self, pressed: Pressed) -> Option<Route> {
+        if self.ways.whose().is_some() || self.link.host.here_once.get() {
+            return None;
+        }
+        self.link.device.as_ref()?.borrow().host_route(pressed)
+    }
+
+    /// A transport press in one-host mode (4.6): here, to the host, or nothing at all while the
+    /// view is held.
+    fn link_host_press(self: &Rc<Self>, press: Press) -> bool {
+        match self.link_host_route(Pressed::Transport) {
+            Some(Route::Disabled) => true,
+            Some(Route::Host(_)) if self.link_controls_remote() => {
+                let host_playing = self.link.shown.borrow().as_ref().is_some_and(|view| view.player.playing);
+                if matches!(press, Press::Play(true)) || (matches!(press, Press::Toggle) && !host_playing) {
+                    *self.link.host.offered.borrow_mut() = Some(Offered::Play);
+                }
+                let view = self.link.shown.borrow().clone();
+                self.link_press_view(view.as_ref(), press);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// A tapped song, album or list in one-host mode: `play_this` to the host, or a start here.
+    fn link_host_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str) -> bool {
+        if !matches!(self.link_host_route(Pressed::Song), Some(Route::Host(_))) || !self.link_controls_remote() {
+            return false;
+        }
+        let ids: Vec<_> = songs.iter().map(|song| {
+            if song.radio_url.is_empty() { song.id.clone() } else { String::new() }
+        }).collect();
+        let mut sent = false;
+        self.link_turn(|device, turn| match nonce() {
+            None => vec![LiveEffect::Say(words::no_random(Here::Pc))],
+            Some(nonce) => device.play(&ids, start, context, nonce, turn).inspect(|_| sent = true).unwrap_or_default(),
+        });
+        if sent {
+            *self.link.host.offered.borrow_mut() = Some(Offered::Songs { songs: songs.to_vec(), start, context: context.to_owned() });
+        }
+        sent
+    }
+
+    /// One-host mode: the device the quiet row's queue was last played on (W21's
+    /// `elsewhere-device`); empty reads "another device".
+    pub(crate) fn link_show_elsewhere_device(&self, device: DeviceId) {
+        if one_host() {
+            let name = self.link.devices.borrow().iter().find(|row| row.id == device.get()).map(|row| row.name.clone());
+            self.ui.global::<ui::Player>().set_elsewhere_device(name.unwrap_or_default().into());
+        }
+    }
+
+    /// "Play on this computer" (4.6): a deliberate start here of what was pressed, or of this
+    /// computer's own player for a plain Play.
+    pub(crate) fn link_host_take_offer(self: &Rc<Self>) {
+        if !one_host() {
+            return;
+        }
+        if let Some(device) = &self.link.device {
+            device.borrow().host_clear_trouble();
+        }
+        let offered = self.link.host.offered.borrow_mut().take().unwrap_or(Offered::Play);
+        self.link.host.deliberate.set(true);
+        self.link.host.here_once.set(true);
+        match offered {
+            Offered::Songs { songs, start, context } => self.play_songs(songs, start, &context, false),
+            Offered::Play => self.set_playing_here(true),
+        }
+        self.link.host.here_once.set(false);
+        self.link_host_step();
+    }
+
+    /// The saved-queue writer may not save or resume: this computer's activation was
+    /// stopped by the word and nothing newer was pressed here (the lead's ruling, 2).
+    pub(crate) fn link_host_fenced(&self) -> bool {
+        let fenced = one_host() && self.link.host.fence.get().is_some();
+        if fenced {
+            crate::nexus::trace(format_args!("one-host: saved queue fenced"));
+        }
+        fenced
+    }
+
+    fn link_host_heard(self: &Rc<Self>, effect: HostLineEffect, at_ms: u64) {
+        if let Some(heard) = Heard::from_line(effect) {
+            if let Some(device) = &self.link.device {
+                device.borrow_mut().host_heard(heard, at_ms);
+            }
+            self.link_host_step();
+        }
+    }
+
+    /// The player's turn in one-host mode: what the player did is told to core, the stop
+    /// core rules is carried out at once, and core's state goes to the line.
+    pub(crate) fn link_host_step(self: &Rc<Self>) {
+        if !one_host() || self.link.host.stepping.replace(true) {
+            return;
+        }
+        let busy = self.link.device.as_ref().is_none_or(|device| device.try_borrow_mut().is_err());
+        if !busy {
+            let effects = self.link_with(&Songs::default(), |device, turn| {
+                let mut out = Vec::new();
+                self.host_observe(device, turn, &mut out);
+                device.host_tick(turn.now_ms);
+                self.host_stop(device, turn, &mut out);
+                (out, device.host_report(turn.now_ms))
+            });
+            if let Some((effects, report)) = effects {
+                if let Some(report) = report {
+                    crate::nexus::trace(format_args!("one-host: report {report:?}"));
+                    crate::nexus::link_host_report(report);
+                }
+                self.link_effects(effects);
+            }
+        }
+        self.link.host.stepping.set(false);
+        if !busy {
+            self.show_link();
+        }
+    }
+
+    /// What the player did since the last turn (4.1, 4.2): a person's start here is a new
+    /// activation; sound confirmed, lost or recovered; a pause; an empty player. Starts by a
+    /// command from another device and takes are core's own.
+    fn host_observe(&self, device: &mut LiveDevice, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+        let host = &self.link.host;
+        let facts = turn.player.facts();
+        let now = Seen {
+            playing: facts.playing, queue: facts.queue_number, has: turn.player.has_song(),
+            act: device.host_rule().and_then(HostRule::act),
+        };
+        let deliberate = host.deliberate.take();
+        let seen = host.seen.get().unwrap_or(now);
+        let pressed = host.pressed.take();
+        let sounding = facts.sounding_queue == Some(facts.queue_number);
+        // While a stop is still being carried out, its sound is not a new start.
+        let at_ms = host.unjudged.get().unwrap_or(turn.now_ms);
+        let what = observed(seen, now, pressed, sounding && host.stopping.get().is_none(), at_ms);
+        if let Some(pressed_ms) = what.activate {
+            match device.activated(deliberate, false, pressed_ms) {
+                Some(act) => {
+                    host.unjudged.set(None);
+                    crate::nexus::trace(format_args!("one-host: activated {} deliberate {deliberate} here", act.get()));
+                }
+                // No line has said who this computer is yet: the press time is kept.
+                None => host.unjudged.set(Some(pressed_ms.min(at_ms))),
+            }
+        } else if !facts.playing {
+            host.unjudged.set(None);
+        }
+        let state = device.host_rule().map(HostRule::state);
+        if what.core_made && let Some(state) = state.filter(|state| state.deliberate && !state.holding && !state.sounding) {
+            // A take or a give that never sounds gives up at the sound deadline (4.7).
+            host.taking.set(state.act.map(|act| (act, turn.now_ms.saturating_add(START_MS))));
+        }
+        device.host_sounding(what.sounding);
+        if what.paused {
+            device.host_paused();
+        }
+        if what.ended {
+            device.host_ended();
+        }
+        let act = state.and_then(|state| state.act);
+        if let Some((taken, by)) = host.taking.get() {
+            if act != Some(taken) || what.sounding {
+                host.taking.set(None);
+            } else if turn.now_ms >= by {
+                host.taking.set(None);
+                turn.player.carry_out(&Command::Pause, &Ready::Nothing, Who::Nobody);
+                device.host_ended();
+                crate::nexus::trace(format_args!("one-host: gave up {} unsounded", taken.get()));
+                if let Some(name) = device.host_view(turn.now_ms, &authorized).and_then(|view| view.host_name) {
+                    out.push(LiveEffect::Say(words::did_not_start_here(&name, Here::Pc)));
+                }
+            }
+        }
+        let facts = turn.player.facts();
+        host.seen.set(Some(Seen {
+            playing: facts.playing, queue: facts.queue_number, has: turn.player.has_song(),
+            act: device.host_rule().and_then(HostRule::act),
+        }));
+    }
+
+    /// The stopping rule on the player's turn (4.4) and the lead's ruling on retiring: the
+    /// audio stops at once; the writer is fenced in memory in the same turn; "handed on" is
+    /// written to disk afterwards, and the audio never waits for it.
+    fn host_stop(self: &Rc<Self>, device: &mut LiveDevice, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+        let host = &self.link.host;
+        if host.stopping.get().is_some() {
+            if turn.player.facts().playing {
+                turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
+            }
+            if !turn.player.facts().playing {
+                host.stopping.set(None);
+            }
+        }
+        let latest_claim = |line, act| crate::nexus::link_latest_claim(line, act);
+        let Some((stop, effects)) = device.host_turn(turn, &latest_claim) else { return };
+        out.extend(effects);
+        host.fence.set(Some(stop.act));
+        host.taking.set(None);
+        self.fence_shared_queue_handoff();
+        let stopped = !turn.player.facts().playing;
+        if !stopped {
+            host.stopping.set(Some(stop.act));
+        }
+        if let Some(seen) = host.seen.get() {
+            host.seen.set(Some(Seen { playing: turn.player.facts().playing, act: None, ..seen }));
+        }
+        crate::nexus::trace(format_args!(
+            "one-host: stopped {} holding {} deliberate {} player stopped {stopped}", stop.act.get(), stop.holding, stop.deliberate,
+        ));
+        let act = stop.act;
+        post(move |ctl| ctl.link_host_handed_on(act));
+    }
+
+    /// "Handed on", written to disk after the stop (the lead's ruling, 3). A newer press here
+    /// came first: nothing is written. A failed write leaves the fence in memory for the run.
+    fn link_host_handed_on(&self, act: Act) {
+        if self.link.host.fence.get() != Some(act) {
+            return;
+        }
+        if cfg!(debug_assertions) && std::env::var_os("NEXUS_TEST_W20_HANDED_FAILS").is_some() {
+            crate::nexus::trace(format_args!("one-host: handed on {} not written (test)", act.get()));
+            return;
+        }
+        self.queue_owner.taken_up(nexus_core::handover::HANDED.into());
+        self.save_queue();
+        crate::nexus::trace(format_args!("one-host: handed on {} written", act.get()));
     }
 }

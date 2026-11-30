@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use nexus_core::nexus::account::{self, NexusOrigin};
 use nexus_core::nexus::client::{
-    AnswerBody, AppScope, Client, Given, LineCursors, LineEffect, LineEvent, LineId, LinePermit, LineSend, LineUpdate,
+    AnswerBody, AppScope, Client, Given, HostLineEvent, LineCursors, LineEffect, LineEvent, LineId, LinePermit, LineReport,
+    LineSend, LineUpdate,
 };
 use nexus_core::nexus::line;
 use socket2::{Domain, Socket, Type};
@@ -37,13 +38,36 @@ fn the_line_keeps_steering_during_scoped_sharing_changes() {
         generation: 1, backend: nexus_core::nexus::proto::BackendId::from_bytes([1; 16]),
         account: account::AccountId::new(1).unwrap(), session: account::SessionId::new(1).unwrap(), restore: 1, life: 1,
     };
-    let mut driver = Driver::new(true);
+    let mut driver = Driver::new(true, false);
     driver.set_scope(Some(scope));
     assert!(matches!(driver.policy(scope), LineEvent::Configure { steering: true, sharing: false, .. }));
     assert!(matches!(driver.sharing(scope, true), Some(LineEvent::Configure { steering: true, sharing: true, .. })));
     let old = AppScope { generation: 0, ..scope };
     assert!(driver.sharing(old, false).is_none());
     assert!(matches!(driver.sharing(scope, false), Some(LineEvent::Configure { steering: true, sharing: false, .. })));
+}
+
+#[cfg(test)]
+#[test]
+fn one_host_asks_for_words_and_carries_the_latest_report() {
+    let scope = AppScope {
+        generation: 1, backend: nexus_core::nexus::proto::BackendId::from_bytes([1; 16]),
+        account: account::AccountId::new(1).unwrap(), session: account::SessionId::new(1).unwrap(), restore: 1, life: 1,
+    };
+    let playing = LineReport { act: line::Act::new(9), sounding: true, started_at_ms: Some(5), ..LineReport::default() };
+    let mut driver = Driver::new(true, true);
+    // Before any session, the state is kept for the configuration.
+    assert!(driver.report(playing).is_none());
+    driver.set_scope(Some(scope));
+    assert!(matches!(driver.policy(scope),
+        LineEvent::Host(HostLineEvent::Configure { report, sharing: false, .. }) if report == playing));
+    let quiet = LineReport::default();
+    assert!(matches!(driver.report(quiet), Some(LineEvent::Host(HostLineEvent::Report { report, .. })) if report == quiet));
+    // Steer mode never configures a host line or reports.
+    let mut steer = Driver::new(true, false);
+    steer.set_scope(Some(scope));
+    assert!(steer.report(playing).is_none());
+    assert!(matches!(steer.policy(scope), LineEvent::Configure { .. }));
 }
 
 /// One clock for core's permits, callbacks and wakeups. It includes suspended time.
@@ -71,6 +95,10 @@ pub(super) fn now_ms() -> u64 {
 /// Transport state held under the account machine's lock. Only the worker owns I/O.
 pub(super) struct Driver {
     steering: bool,
+    /// One-host mode (design D2, 5.6): the line asks for words and carries reports.
+    one_host: bool,
+    /// The latest state the link handed over, for a fresh configuration.
+    report: LineReport,
     sharing: bool,
     scope: Option<AppScope>,
     next_ms: Option<u64>,
@@ -80,8 +108,11 @@ pub(super) struct Driver {
 }
 
 impl Driver {
-    pub(super) fn new(steering: bool) -> Self {
-        Self { steering, sharing: false, scope: None, next_ms: None, opening: None, worker: None, clock: None }
+    pub(super) fn new(steering: bool, one_host: bool) -> Self {
+        Self {
+            steering, one_host, report: LineReport::default(), sharing: false, scope: None, next_ms: None, opening: None,
+            worker: None, clock: None,
+        }
     }
 
     pub(super) fn wake(&self) -> Option<(AppScope, u64)> {
@@ -101,6 +132,12 @@ impl Driver {
     }
 
     fn policy(&self, scope: AppScope) -> LineEvent {
+        if self.one_host {
+            return LineEvent::Host(HostLineEvent::Configure {
+                scope, sharing: self.sharing, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+                report: self.report,
+            });
+        }
         LineEvent::Configure {
             scope, steering: self.steering, sharing: self.sharing,
             eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
@@ -113,6 +150,16 @@ impl Driver {
         }
         self.sharing = sharing;
         Some(self.policy(scope))
+    }
+
+    /// The link's state now (one-host mode only): kept for the next configuration, and
+    /// handed to core for the current scope.
+    pub(super) fn report(&mut self, report: LineReport) -> Option<LineEvent> {
+        if !self.one_host {
+            return None;
+        }
+        self.report = report;
+        Some(LineEvent::Host(HostLineEvent::Report { scope: self.scope?, report }))
     }
 
     pub(super) fn reduce(&mut self, client: &mut Client, mut update: LineUpdate, at_ms: u64, given: &Given) -> LineUpdate {
@@ -163,7 +210,12 @@ impl Driver {
                     }
                 }
                 LineEffect::Show { .. } | LineEffect::Fetch { .. } => update.effects.push(effect),
-                LineEffect::Host(_) => {},
+                // Words and "judging" exist only on a line configured for one host.
+                LineEffect::Host(_) => {
+                    if self.one_host && crate::link::enabled() {
+                        crate::link::ingress(effect);
+                    }
+                }
             }
         }
         self.next_ms = update.next_ms;
@@ -662,15 +714,28 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
             return closed;
         }
         if drain_inbox(inbox, |permit| {
-            if let Some(LineSend::Text(text)) = signin::line_grant(permit) {
-                let wire = ws.get_mut();
-                wire.frame = true;
-                wire.stream.raw().deadline = Some(now_ms().saturating_add(WRITE_WAIT_MS));
-                let sent = ws.send(Message::Text(text.expose().into()));
-                let wire = ws.get_mut();
-                wire.stream.raw().deadline = None;
-                wire.frame = false;
-                sent?; // Never flush or retry a failed frame.
+            let (text, write_by, terminal) = match signin::line_grant(permit) {
+                Some(LineSend::Text(text)) => (text, now_ms().saturating_add(WRITE_WAIT_MS), false),
+                // A report is written by its own deadline (C21), or handed back unwritten.
+                Some(LineSend::Report { body, write }) => {
+                    if now_ms() >= write.write_by_ms {
+                        signin::line_event(LineEvent::Host(HostLineEvent::NotWritten { permit }));
+                        return Ok(());
+                    }
+                    (body, write.write_by_ms, write.close_by_ms.is_some())
+                }
+                _ => return Ok(()),
+            };
+            let wire = ws.get_mut();
+            wire.frame = true;
+            wire.stream.raw().deadline = Some(write_by);
+            let sent = ws.send(Message::Text(text.expose().into()));
+            let wire = ws.get_mut();
+            wire.stream.raw().deadline = None;
+            wire.frame = false;
+            sent?; // Never flush or retry a failed frame: the line closes.
+            if terminal {
+                signin::line_event(LineEvent::Host(HostLineEvent::Written { permit }));
             }
             Ok(())
         }).is_err() {
@@ -748,7 +813,7 @@ mod tests {
     fn an_abandoned_open_is_retired_only_for_its_own_line() {
         let line = LineId { account_generation: 2, line_generation: 3 };
         let old = LineId { account_generation: 2, line_generation: 2 };
-        let mut driver = Driver::new(true);
+        let mut driver = Driver::new(true, false);
         let mut update = LineUpdate {
             effects: vec![LineEffect::Open { permit: LinePermit { line, serial: 1 }, deadline_ms: 15_000 }],
             ..Default::default()

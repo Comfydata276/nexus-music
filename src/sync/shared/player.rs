@@ -255,7 +255,7 @@ impl Controller {
             .or_else(|| crate::nexus::sharing_line_clock(scope).and_then(Observation::reading))
     }
 
-    fn save_shared_queue(self: &Rc<Self>) {
+    pub(crate) fn save_shared_queue(self: &Rc<Self>) {
         if self.link_handed_queue() {
             return;
         }
@@ -451,6 +451,7 @@ impl Controller {
                 };
                 *player.offer.borrow_mut() = Some(offer);
                 ctl.ui.global::<crate::ui::Player>().set_elsewhere(title.into());
+                ctl.link_show_elsewhere_device(source);
             });
         });
         revision

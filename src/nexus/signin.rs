@@ -228,6 +228,22 @@ pub(super) fn link_has_peer(peer: nexus_core::link::device::LivePeer, now_ms: u6
     machine().client.line_has_peer(peer.line, peer.place, peer.device, now_ms)
 }
 
+/// One-host mode: the link's state now, for core to report (C21 paces the writes).
+pub(super) fn host_report(report: nexus_core::nexus::client::LineReport) {
+    let mut machine = machine();
+    // Kept by the driver even before a start, for the next configuration.
+    let event = machine.line.as_mut().and_then(|driver| driver.report(report));
+    if machine.started && !QUITTING.load(Ordering::SeqCst) && let Some(event) = event {
+        line_step(&mut machine, event, live::now_ms());
+    }
+}
+
+/// The stopping rule's record (C21's `line_latest_claim`), read under the account lock at
+/// the player's turn.
+pub(super) fn link_latest_claim(line: LineId, act: nexus_core::nexus::line::Act) -> Option<u64> {
+    machine().client.line_latest_claim(line, act)
+}
+
 pub(super) fn line_grant(permit: LinePermit) -> Option<LineSend> {
     let mut machine = machine();
     if !machine.started || !line_io_allowed() {
@@ -664,7 +680,7 @@ pub fn install(ui: &ui::MainWindow) {
     OFFLINE.store(offline, Ordering::SeqCst);
     machine().app = Some(app());
     if super::shared_state_enabled() {
-        machine().line = Some(live::Driver::new(crate::link::enabled()));
+        machine().line = Some(live::Driver::new(crate::link::enabled(), crate::link::one_host()));
         if std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock).is_err() {
             machine().line = None;
         }

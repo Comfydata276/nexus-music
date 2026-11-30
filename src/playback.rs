@@ -2352,14 +2352,21 @@ impl Controller {
     }
 
     pub(crate) fn link_adopt(
-        self: &Rc<Self>, songs: Vec<Song>, start: usize, queued: usize, position: f64, context: &str,
+        self: &Rc<Self>, songs: Vec<Song>, start: usize, queued: usize, position: f64, context: &str, play: bool,
     ) {
         if songs.is_empty() || self.client().is_none() {
             return;
         }
         let _choice = self.way_in(Who::Here, What::Playing);
         self.replace_queue_at(songs, start, position, queued, context);
-        self.set_playing_here(true);
+        if play {
+            self.set_playing_here(true);
+        } else {
+            // Held paused: nothing of what was here before goes on sounding.
+            self.engine.set_playing(false);
+            self.engine.stop();
+            self.sync_transport();
+        }
     }
 
     pub(crate) fn shared_sounding(&self) -> bool {
