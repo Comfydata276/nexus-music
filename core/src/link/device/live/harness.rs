@@ -361,6 +361,8 @@ impl World {
         if std::mem::take(&mut self.devs[i].player.paused_by_command) {
             self.paused_on(i);
         }
+        // The expected press got its words and offer: the person was told (they may go later).
+        self.told_of_press();
         self.sync(i);
         result
     }
@@ -424,6 +426,7 @@ impl World {
     /// What the app tells the device about its own player after anything that changed it, and
     /// the state the device hands the line client.
     fn sync(&mut self, i: usize) {
+        self.told_of_press();
         let now = self.now;
         let dev = &mut self.devs[i];
         let now_told = (dev.player.intends, dev.player.sounding);
@@ -507,6 +510,14 @@ impl World {
             self.paused_since_start = None;
         }
         self.expected = Some(Expect { device, moving, cancelled: false, press: None, on: None, lost_to: None, winner_ended: false, plain: false });
+    }
+
+    fn told_of_press(&mut self) {
+        if let Some(expect) = self.expected.as_mut().filter(|expect| expect.press.is_some())
+            && self.devs[expect.device].device.host_trouble_press() == expect.press
+        {
+            expect.cancelled = true;
+        }
     }
 
     /// The expected press's own identity.

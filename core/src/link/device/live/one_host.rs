@@ -66,7 +66,13 @@ pub(super) struct PressNotice {
     notice: Notice,
     /// What was tapped, for the offer to play it here; none for a plain Play.
     tapped: Option<Adopt>,
+    /// When the words were first seen on a poll: they go fifteen seconds later.
+    since_ms: Option<u64>,
 }
+
+/// Words under the controls, and their offer, go this long after they appeared (the lead's
+/// ruling of 1 Dec, W20 walk 3).
+pub const TROUBLE_MS: u64 = 15_000;
 
 /// What the offer plays here: what was tapped, or (none) this device's own player.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -471,6 +477,12 @@ impl LiveDevice {
             let peer = session.peers.values().find(|peer| peer.device == device)?;
             Some((session.line.account_generation, device, peer.name.clone(), peer.state.as_ref().and_then(|heard| heard.view.clone())))
         });
+        // The host shown has changed: its words under the controls go (W20 walk 3).
+        if self.selection.as_ref().map(|selection| selection.device) != wanted
+            && let Some(side) = self.host.as_ref()
+        {
+            *side.trouble.borrow_mut() = None;
+        }
         // The host shown has changed: what waited for the old one is not sent to it; a start
         // among it is resolved under its own press (found by the harness, seed 754).
         if let Some(old) = self.selection.as_ref().map(|selection| selection.device).filter(|old| wanted != Some(*old))
@@ -582,6 +594,13 @@ impl LiveDevice {
         if reply != Reply::Done && side.moving_to.get().is_some_and(|(_, moving, _)| moving == press) {
             side.moving_to.set(None);
         }
+        // Any later press of the person's that succeeds clears older words (W20 walk 3).
+        if reply == Reply::Done && side.newest_any.get() == Some(press) {
+            let mut trouble = side.trouble.borrow_mut();
+            if trouble.as_ref().is_some_and(|shown| shown.press != press) {
+                *trouble = None;
+            }
+        }
         // A start that did not get through, on a device whose own take is under way, or (a plain
         // Play or Jump) on a device that is now the host and sounding: the words would name a
         // host it has replaced and the offer would duplicate its music (LATER 7). Nothing is
@@ -600,7 +619,7 @@ impl LiveDevice {
             return;
         }
         match side.rule.as_ref().and_then(|rule| rule.resolve(host, reply, starts)) {
-            Some(notice) => *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped }),
+            Some(notice) => *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped, since_ms: None }),
             None => {
                 let mut trouble = side.trouble.borrow_mut();
                 if trouble.as_ref().is_some_and(|shown| shown.press == press) {
@@ -633,7 +652,7 @@ impl LiveDevice {
         let Some(heard) = self.peer(target).and_then(|peer| peer.state.as_ref()).filter(|heard| heard.fresh(now_ms)) else { return false };
         let Some(notice) = rule.before_start(target.device, heard.state.can_start.unwrap_or(true), heard.state.playing) else { return false };
         side.newest_press.set(Some(press));
-        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped: None });
+        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped: None, since_ms: None });
         true
     }
 
@@ -690,13 +709,23 @@ impl LiveDevice {
             .flat_map(|peer| peer.pressed.iter())
             .filter(|press| press.action.starts() && showing != Some(press.nonce))
             .map(|press| press.pressed_ms.saturating_add(NO_ANSWER_MS));
-        sent.chain(waiting).min()
+        let words = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().and_then(|shown| shown.since_ms))
+            .map(|since| since.saturating_add(TROUBLE_MS));
+        sent.chain(waiting).chain(words).min()
     }
 
     /// One-host mode, on the poll: a press that starts music, sent to the host and not
     /// answered in five seconds, says the host isn't answering; the press stays out until its
     /// time limit, and a late answer replaces the words (4.6).
     pub(super) fn host_poll(&self, now_ms: u64) {
+        // Words under the controls go fifteen seconds after they appeared.
+        if let Some(side) = self.host.as_ref() {
+            let mut trouble = side.trouble.borrow_mut();
+            match trouble.as_mut().map(|shown| *shown.since_ms.get_or_insert(now_ms)) {
+                Some(since) if now_ms >= since.saturating_add(TROUBLE_MS) => *trouble = None,
+                _ => {}
+            }
+        }
         let Some(session) = self.session.as_ref().filter(|_| self.one_host_mode()) else { return };
         for peer in session.peers.values() {
             // Five seconds from the press (LATER 6), sent or still waiting behind a busy host.

@@ -1403,3 +1403,43 @@ fn a_held_view_keeps_the_host_s_player() {
     let player = view.host_player.expect("the host's last player");
     assert_eq!(player.player.full.now.as_ref().map(|entry| entry.id.as_str()), Some("hill"));
 }
+
+/// W20's walk 3: trouble words and their offer go after fifteen seconds, when a later press
+/// succeeds, and when the shown host changes.
+#[test]
+fn trouble_words_do_not_linger() {
+    let setup = || {
+        let mut a = host_node();
+        let mut b = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+        let a_act = a.host_here();
+        b.word(Some((pc().device, a_act)), 0);
+        look(&mut b, &mut a, 240);
+        let mut pressed = b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(241), turn));
+        let LiveEffect::Send { peer: sent, .. } = take_send(&mut pressed) else { unreachable!() };
+        b.device.delivery(LINE, line::Reply { to: pc().place, nonce: sent.nonce, delivery: line::Delivery::NotThere });
+        assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().trouble, "Den didn't get that.");
+        (a, b, a_act)
+    };
+    let words = |b: &Node, at: u64| b.device.host_view(at, &|_, _| true).unwrap().trouble;
+    // Fifteen seconds.
+    let (_, mut b, _) = setup();
+    b.turn(NOW + 1, |device, turn| device.poll(None, turn));
+    assert!(b.device.next_deadline_ms().is_some_and(|at| at <= NOW + 1 + super::one_host::TROUBLE_MS));
+    b.turn(NOW + 1 + super::one_host::TROUBLE_MS - 1, |device, turn| device.poll(None, turn));
+    assert_eq!(words(&b, NOW), "Den didn't get that.");
+    b.turn(NOW + 1 + super::one_host::TROUBLE_MS, |device, turn| device.poll(None, turn));
+    assert_eq!(words(&b, NOW), "", "and the offer with them");
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().offer, "");
+    // A later press that succeeds.
+    let (mut a, mut b, _) = setup();
+    look(&mut b, &mut a, 242);
+    let mut next = b.turn(NOW + 100, |device, turn| device.press(None, Press::Next, nonce(243), turn));
+    let (id, _) = work(&a.receive(&phone(), take_send(&mut next)));
+    let mut done = a.finish(id);
+    b.receive(&pc(), take_send(&mut done));
+    assert_eq!(words(&b, NOW), "");
+    // The shown host changes.
+    let (_, mut b, _) = setup();
+    b.word(Some((tablet().device, Act::new(77).unwrap())), 0);
+    assert_eq!(words(&b, NOW), "");
+}
