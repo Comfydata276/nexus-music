@@ -959,7 +959,9 @@ impl World {
                         {
                             let player = &mut self.devs[i].player;
                             if player.refuse_stop {
+                                // Declined: the app says so.
                                 player.refuse_stop = false;
+                                self.call(i, |device, _| device.host_stopped(stop.act, false, &latest).map(|(_, effects)| effects).unwrap_or_default());
                             } else {
                                 player.stopping = true;
                                 player.stop_act = Some(stop.act);

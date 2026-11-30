@@ -51,6 +51,8 @@ struct Player {
     next_starts: bool,
     /// Nothing in the player.
     empty: bool,
+    /// The player finishes a stop later (`Moved` hands it over and returns).
+    async_stop: bool,
     applies: Vec<(Command, Who)>,
 }
 
@@ -62,6 +64,7 @@ impl Player {
             refuse_stop: false,
             next_starts: false,
             empty: false,
+            async_stop: false,
             applies: Vec::new(),
         }
     }
@@ -101,6 +104,7 @@ impl LivePlayer for Player {
                 Carried::Refused
             }
             Command::Pause | Command::Moved if !self.facts.playing => Carried::AlreadySo,
+            Command::Moved if self.async_stop => Carried::Changed,
             Command::Pause | Command::Moved => {
                 self.facts.playing = false;
                 self.facts.sounding_queue = None;
@@ -769,8 +773,12 @@ fn a_stop_is_committed_only_when_the_player_has_stopped() {
     assert!(node.player.facts.playing);
     assert_eq!(node.act(), Some(act), "not retired");
     assert!(!node.device.host_retired(act));
-    assert_eq!(node.device.host_report(NOW), None, "nothing reported");
-    assert_eq!(node.host_turn().map(|stop| stop.act), Some(act), "tried again on the next turn");
+    // (Round 3: the claim resumes, and the stop is tried again after a short wait.)
+    assert!(node.device.host_report(NOW).is_none_or(|state| state.act == Some(act) && state.claims()), "still claimed");
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let again = node.turn(NOW + super::one_host::STOP_RETRY_MS, |device, turn| device.host_turn(turn, &latest)).map(|(stop, _)| stop.act);
+    assert_eq!(again, Some(act), "tried again on a later turn");
     assert!(!node.player.facts.playing && node.device.host_retired(act));
     assert!(node.device.host_report(NOW).is_some_and(|state| state.act.is_none()));
 }
@@ -1144,4 +1152,89 @@ fn leaving_is_one_call_safe_twice() {
     node.device.ready(next, ready(&pc(), vec![phone(), tablet()]), NOW);
     node.device.host_sounding(true);
     assert!(node.device.host_report(NOW).is_some_and(|state| !state.leaving), "a new socket");
+}
+
+/// Round 3, MUST 1, the reviewer's sequence, through the split calls: P is the sounding host
+/// under Z1; the tablet wins and the word reaches P; the app starts its stop; the car connects
+/// before it completes; the player stops. The stop commits, and the car's report did not claim
+/// Z1, so the judge cannot seat a silent P.
+#[test]
+fn a_stop_handed_to_the_player_commits_whatever_arrives_meanwhile() {
+    let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let z1 = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let stop = node.device.host_stop_due(&latest).expect("due");
+    assert_eq!(stop.act, z1);
+    assert_eq!(node.device.host_stop_due(&latest).map(|stop| stop.act), Some(z1), "asked again: the same stop");
+    // The car connects before the stop completes: its report does not claim Z1.
+    node.device.host_car(true, NOW + 10);
+    let state = node.device.host_report(NOW + 10).expect("the car is reported");
+    assert!(state.car && !state.claims(), "{state:?}");
+    // The player stops: committed.
+    node.player.facts.playing = false;
+    node.player.facts.sounding_queue = None;
+    node.device.host_sounding(false);
+    node.device.host_paused();
+    let (stopped, _) = node.device.host_stopped(z1, true, &latest).expect("committed");
+    assert_eq!(stopped.act, z1);
+    assert!(node.device.host_retired(z1) && node.act().is_none());
+}
+
+/// The same window through `host_turn` with a player that stops a step later: the stop is
+/// sent once, not again on the next turn; a claim written meanwhile does not keep Z1 alive;
+/// the next turn after the player stopped commits it.
+#[test]
+fn an_asynchronous_stop_through_host_turn_is_sent_once_and_commits() {
+    let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    node.player.async_stop = true;
+    let z1 = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    assert_eq!(node.host_turn(), None, "handed over, not finished");
+    assert_eq!(node.host_turn(), None);
+    assert_eq!(node.player.applies.iter().filter(|(command, _)| *command == Command::Moved).count(), 1, "sent once");
+    node.device.host_car(true, NOW + 10);
+    assert!(node.device.host_report(NOW + 10).is_some_and(|state| !state.claims()));
+    node.player.facts.playing = false;
+    node.player.facts.sounding_queue = None;
+    assert_eq!(node.host_turn().map(|stop| stop.act), Some(z1));
+    assert!(node.device.host_retired(z1));
+}
+
+/// A new activation made while a stop is being carried out commits that stop first: the new
+/// music is not stopped by it.
+#[test]
+fn music_started_during_a_stop_is_a_new_activation_after_it() {
+    let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let z1 = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    node.device.host_stop_due(&latest).expect("due");
+    let z2 = node.device.activated(false, false, NOW + 20).unwrap();
+    assert!(node.device.host_retired(z1), "the stop committed first");
+    assert_eq!(node.act(), Some(z2));
+    assert!(node.device.host_stopped(z1, true, &latest).is_none(), "already committed");
+    assert_eq!(node.act(), Some(z2), "the new music plays on");
+}
+
+/// A declined stop is withdrawn (the claim resumes) and tried again after a short wait, not
+/// on every turn.
+#[test]
+fn a_declined_stop_is_tried_again_after_a_wait() {
+    let mut node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    let z1 = node.host_here();
+    node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
+    node.player.refuse_stop = true;
+    assert_eq!(node.host_turn(), None);
+    assert!(node.device.host_report(NOW).is_some_and(|state| state.claims()), "the claim resumes");
+    assert_eq!(node.device.host_deadline(), Some(NOW + super::one_host::STOP_RETRY_MS));
+    let applied = node.player.applies.len();
+    assert_eq!(node.host_turn(), None, "not before the wait");
+    assert_eq!(node.player.applies.len(), applied);
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let stopped = node.turn(NOW + super::one_host::STOP_RETRY_MS, |device, turn| device.host_turn(turn, &latest)).map(|(stop, _)| stop.act);
+    assert_eq!(stopped, Some(z1));
 }

@@ -39,7 +39,14 @@ pub(super) struct HostSide {
     /// A move from here to a row, under way: the row's device, the press, and until when the
     /// row shows it as moving.
     pub(super) moving_to: std::cell::Cell<Option<(DeviceId, Nonce, u64)>>,
+    /// `host_turn` has handed the player the stop for this activation.
+    pub(super) stop_sent: std::cell::Cell<Option<Act>>,
+    /// A declined stop is tried again from this time.
+    pub(super) stop_retry_at: std::cell::Cell<Option<u64>>,
 }
+
+/// A stop the player declined is tried again this long after.
+pub const STOP_RETRY_MS: u64 = 1_000;
 
 /// The offer taken (4.6): the deliberate start made here, and what to play. None: this
 /// device's own player, as for a plain Play.
@@ -137,7 +144,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, moving_to: Default::default() });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default() });
         device
     }
 
@@ -252,18 +259,34 @@ impl LiveDevice {
     }
 
     /// The stopping rule, asked without acting (4.4): the activation the word has stopped.
+    ///
+    /// The stop returned is handed to the player: from now its activation is not claimed, and
+    /// `host_stopped(act, true)` commits it whatever arrives meanwhile (round 3, MUST 1). Asked
+    /// again before it finishes, it gives the same stop.
     pub fn host_stop_due(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
-        self.host_rule()?.due(latest_claim)
+        let rule = self.host_rule()?;
+        if let Some(stop) = rule.stopping() {
+            return Some(stop);
+        }
+        let stop = rule.due(latest_claim)?;
+        rule.hand_stop(stop);
+        Some(stop)
     }
 
     /// The app says whether its player has stopped the activation `host_stop_due` named (the
     /// lead's ask of 1 Dec, review MUST 3): only then is the stop committed (retired,
     /// reported); otherwise it stays due for the next turn.
     pub fn host_stopped(&mut self, act: Act, stopped: bool, latest_claim: LatestClaim<'_>) -> Option<(Stop, Vec<LiveEffect>)> {
-        if !stopped || self.host_stop_due(latest_claim)?.act != act {
+        if !stopped {
+            // Declined: the claim resumes; the stop is handed again on a later turn.
+            self.host_rule_mut()?.stop_declined(act);
             return None;
         }
-        let stop = self.host_rule_mut()?.turn(latest_claim)?;
+        // A stop not handed through `host_stop_due` is handed now, if it is due.
+        if self.host_rule()?.stopping().is_none() {
+            self.host_stop_due(latest_claim)?;
+        }
+        let stop = self.host_rule_mut()?.stop_finished(act)?;
         let said = stop.deliberate.then(|| LiveEffect::Say(words::MOVED_ELSEWHERE.into()));
         Some((stop, said.into_iter().collect()))
     }
@@ -335,7 +358,8 @@ impl LiveDevice {
     }
 
     pub fn host_deadline(&self) -> Option<u64> {
-        self.host_rule()?.next_deadline()
+        let retry = self.host.as_ref()?.stop_retry_at.get();
+        [self.host_rule()?.next_deadline(), retry].into_iter().flatten().min()
     }
 
     /// The player's turn (4.4): if the word has stopped the activation playing now, its
@@ -346,14 +370,39 @@ impl LiveDevice {
     /// meanwhile." (4.7).
     /// The stop is committed (retired, reported) only once the player's intent has ended; a
     /// stop the player declines stays due and is tried again on the next turn (review MUST 3).
+    ///
+    /// The stop is handed to the player once; while the player finishes it (an asynchronous
+    /// stop) it is not sent again, and a declined stop is tried again after `STOP_RETRY_MS`
+    /// (round 3, LATER 5).
     pub fn host_turn(&mut self, turn: &mut LiveTurn<'_>, latest_claim: LatestClaim<'_>) -> Option<(Stop, Vec<LiveEffect>)> {
-        let due = self.host_stop_due(latest_claim)?;
-        let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
-        if carried == Carried::Changed {
-            self.rule.moved();
+        if self.host.as_ref()?.stop_retry_at.get().is_some_and(|at| turn.now_ms < at) {
+            return None;
         }
-        let stopped = carried != Carried::Refused && !turn.player.facts().playing;
-        self.host_stopped(due.act, stopped, latest_claim)
+        let due = self.host_stop_due(latest_claim)?;
+        let side = self.host.as_ref()?;
+        if side.stop_sent.get() != Some(due.act) {
+            side.stop_sent.set(Some(due.act));
+            let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
+            if carried == Carried::Changed {
+                self.rule.moved();
+            }
+            if carried == Carried::Refused {
+                if let Some(side) = self.host.as_ref() {
+                    side.stop_sent.set(None);
+                    side.stop_retry_at.set(Some(turn.now_ms.saturating_add(STOP_RETRY_MS)));
+                }
+                return self.host_stopped(due.act, false, latest_claim);
+            }
+        }
+        if turn.player.facts().playing {
+            // Still stopping: finished on a later turn.
+            return None;
+        }
+        if let Some(side) = self.host.as_ref() {
+            side.stop_sent.set(None);
+            side.stop_retry_at.set(None);
+        }
+        self.host_stopped(due.act, true, latest_claim)
     }
 
     /// The writer's fence: this activation was stopped by the word.
