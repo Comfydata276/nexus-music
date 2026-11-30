@@ -1205,6 +1205,9 @@ impl Controller {
     }
 
     pub fn quit(self: &Rc<Self>) {
+        // One-host mode: the line says `leaving` first, bounded, so followers show nobody at
+        // once rather than holding this computer for ten seconds (MUST 6).
+        self.link_host_leave();
         // From the first moment of shutting down, nothing more is asked of the Nexus server:
         // no ask is granted its send, and what is running is ended.
         crate::nexus::quitting();

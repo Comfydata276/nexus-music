@@ -12,11 +12,11 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
-    device::{AskId, Brief, Carried, HostRow, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
-    message::{Entry, Full, Handed, LiveAnswer, LiveAsk, Want},
+    message::{Entry, Full, Handed, LiveAsk, Want},
     news::News,
-    moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion, START_MS},
+    moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
     rule::Waiting,
     view::{Press, RemoteView},
     words::{self, Here},
@@ -299,10 +299,7 @@ impl Controller {
                     self.ui.global::<ui::Linked>().set_note(words.as_str().into());
                     self.toast_note(words);
                 }
-                LiveEffect::Answered { id, answer } => self.link_host_answered(id.nonce, matches!(
-                    answer, Some(LiveAnswer::Done | LiveAnswer::AlreadySo | LiveAnswer::Added(_)),
-                )),
-                LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => self.link_host_answered(id.nonce, false),
+                LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
             }
         }
         if let Some(nonce) = self.shared_queue_continuing()
@@ -751,15 +748,8 @@ impl Controller {
             kinds.get(&id).copied().or_else(|| roster.iter().find(|row| row.id == id).map(|row| row.kind)) == Some(DeviceKind::Phone)
         };
         let mut row = |row: &HostRow| {
-            let place = row.peer.place.to_hex();
-            keys.push((place.clone(), row.peer));
-            let extra = detail(row.peer.device.get(), &row.name);
-            ui::HostDevice {
-                place: place.into(),
-                name: if extra.is_empty() { row.name.clone() } else { format!("{} ({extra})", row.name) }.into(),
-                about: row.about.as_str().into(), phone: phone(row.peer.device.get()), tappable: row.tappable,
-                moving: false, update: row.update.as_str().into(),
-            }
+            keys.push((row.peer.place.to_hex(), row.peer));
+            host_device(row, &detail(row.peer.device.get(), &row.name), phone(row.peer.device.get()))
         };
         let Some(view) = view else {
             // No line has said who this computer is yet: nobody is the host.
@@ -792,25 +782,25 @@ impl Controller {
                 phone: row.kind == DeviceKind::Phone, ..Default::default()
             }
         }));
-        global.set_host_name(view.host_name.as_deref().unwrap_or_default().into());
-        global.set_host_here(matches!(view.shown, Shown::Here));
-        global.set_device_line(view.line.as_str().into());
-        global.set_dimmed(view.dim);
+        let lines = host_lines(&view, may_take, taking);
+        global.set_host_name(lines.host_name.into());
+        global.set_host_here(lines.host_here);
+        global.set_device_line(lines.device_line.into());
+        global.set_dimmed(lines.dimmed);
         global.set_playing_on(playing_on);
-        global.set_nothing_playing(view.nothing_playing.as_str().into());
-        global.set_plays_here(view.plays_here.as_str().into());
-        // "This computer" takes the music from another device that is the host (4.7).
-        global.set_here_tappable(may_take);
-        global.set_here_moving(taking);
-        if !global.get_play_on().iter().eq(play_on.iter().cloned()) {
-            global.set_play_on(ModelRc::new(VecModel::from(play_on)));
+        global.set_nothing_playing(lines.nothing_playing.into());
+        global.set_plays_here(lines.plays_here.into());
+        global.set_here_tappable(lines.here_tappable);
+        global.set_here_moving(lines.here_moving);
+        if let Some(model) = rows_in_place(&global.get_play_on(), play_on) {
+            global.set_play_on(model);
         }
-        if !global.get_not_here().iter().eq(not_here.iter().cloned()) {
-            global.set_not_here(ModelRc::new(VecModel::from(not_here)));
+        if let Some(model) = rows_in_place(&global.get_not_here(), not_here) {
+            global.set_not_here(model);
         }
-        global.set_trouble(view.trouble.as_str().into());
-        global.set_offer(view.offer.as_str().into());
-        global.set_settings_line(view.settings.as_str().into());
+        global.set_trouble(lines.trouble.into());
+        global.set_offer(lines.offer.into());
+        global.set_settings_line(lines.settings.into());
         let summary = format!(
             "shown {:?} judging {:?} line {:?} dim {} playing-on {:?} play-on {:?} not-here {} trouble {:?} offer {:?} settings {:?}",
             view.shown, view.judging, view.line, view.dim, view.playing_on.as_ref().map(|row| &row.name),
@@ -932,6 +922,66 @@ impl Controller {
 pub(crate) enum LinkChoice {
     Local(Option<Waiting>),
     Remote(LivePeer),
+}
+
+/// One of core's rows as W21's screens draw it: the duplicate detail and the icon are the
+/// app's; everything else is core's.
+fn host_device(row: &HostRow, extra: &str, phone: bool) -> ui::HostDevice {
+    ui::HostDevice {
+        place: row.peer.place.to_hex().into(),
+        name: if extra.is_empty() { row.name.clone() } else { format!("{} ({extra})", row.name) }.into(),
+        about: row.about.as_str().into(), phone, tappable: row.tappable, moving: row.moving,
+        update: row.update.as_str().into(),
+    }
+}
+
+/// `Linked`'s single values from core's view, unchanged (3.2). `may_take` and `taking` are
+/// core's take rule and its take in hand, read beside the view.
+#[derive(Debug, PartialEq)]
+struct HostLines {
+    host_name: String,
+    host_here: bool,
+    device_line: String,
+    dimmed: bool,
+    nothing_playing: String,
+    plays_here: String,
+    here_tappable: bool,
+    here_moving: bool,
+    trouble: String,
+    offer: String,
+    settings: String,
+}
+
+fn host_lines(view: &HostView, may_take: bool, taking: bool) -> HostLines {
+    HostLines {
+        host_name: view.host_name.clone().unwrap_or_default(),
+        host_here: matches!(view.shown, Shown::Here),
+        device_line: view.line.clone(),
+        dimmed: view.dim,
+        nothing_playing: view.nothing_playing.clone(),
+        plays_here: view.plays_here.clone(),
+        here_tappable: may_take,
+        here_moving: taking,
+        trouble: view.trouble.clone(),
+        offer: view.offer.clone(),
+        settings: view.settings.clone(),
+    }
+}
+
+/// Connect's rows changed in place when there are as many as before, so the row holding the
+/// keyboard stays (W21); a new model only when the count changes. `Some`: set this model.
+fn rows_in_place(current: &ModelRc<ui::HostDevice>, rows: Vec<ui::HostDevice>) -> Option<ModelRc<ui::HostDevice>> {
+    let same_shape = current.row_count() == rows.len()
+        && current.as_any().downcast_ref::<VecModel<ui::HostDevice>>().is_some();
+    if !same_shape {
+        return Some(ModelRc::new(VecModel::from(rows)));
+    }
+    for (index, row) in rows.into_iter().enumerate() {
+        if current.row_data(index).as_ref() != Some(&row) {
+            current.set_row_data(index, row);
+        }
+    }
+    None
 }
 
 fn changed_link_rows(old: Option<&Full>, new: Option<&Full>) -> (bool, bool) {
@@ -1247,44 +1297,53 @@ mod tests {
         assert!(!switched_on(Some("true"), false, None));
     }
 
-    fn press(n: u8) -> Nonce {
-        Nonce::from_bytes([n; 16])
+    fn core_row(name: &str, device: u64, moving: bool) -> HostRow {
+        let line = nexus_core::nexus::client::LineId { account_generation: 1, line_generation: 1 };
+        let peer = LivePeer { line, place: nexus_core::nexus::line::PlaceId::from_bytes([device as u8; 16]), device: DeviceId::new(device).unwrap() };
+        HostRow { peer, name: name.into(), about: "Playing Side A".into(), tappable: !moving, moving, update: String::new() }
     }
 
-    fn songs(id: &str) -> Offered {
-        Offered::Songs { songs: vec![Song { id: id.into(), ..Default::default() }], start: 0, context: String::new() }
+    fn view(shown: Shown, line: &str, dim: bool) -> HostView {
+        HostView {
+            judging: nexus_core::link::host::Judging::Yes, shown, host_name: Some("Study PC".into()), line: line.into(), dim,
+            playing_on: Some(core_row("Study PC", 2, false)), nothing_playing: String::new(), plays_here: String::new(),
+            play_on: vec![core_row("Tablet", 3, true)], not_here: Vec::new(), trouble: "Study PC isn't answering.".into(),
+            offer: "Play on this computer".into(), offer_play: None, settings: String::new(),
+        }
     }
 
     #[test]
-    fn a_refused_stop_is_retried_only_for_the_activation_the_word_stopped() {
-        // The player refused the stop: it still plays the stopped one, so try again.
-        assert_eq!(stop_step(true, None), StopStep::Retry);
-        // The person started B meanwhile: B is not stopped by A's word.
-        assert_eq!(stop_step(true, Act::new(9)), StopStep::Replaced);
-        assert_eq!(stop_step(false, None), StopStep::Confirmed);
+    fn the_screens_read_core_s_view_unchanged() {
+        let host = DeviceId::new(2).unwrap();
+        let there = host_lines(&view(Shown::There { device: host, car: false }, "Playing on Study PC", false), true, false);
+        assert_eq!((there.host_name.as_str(), there.host_here, there.device_line.as_str(), there.dimmed), ("Study PC", false, "Playing on Study PC", false));
+        assert_eq!((there.trouble.as_str(), there.offer.as_str(), there.here_tappable), ("Study PC isn't answering.", "Play on this computer", true));
+        // Held: dimmed, and "This computer" only as core's take rule says.
+        let held = host_lines(&view(Shown::Held { device: host }, "Playing on Study PC", true), false, false);
+        assert!(held.dimmed && !held.here_tappable);
+        assert!(host_lines(&view(Shown::Here, "", false), false, false).host_here);
+        // A row: core's tappable and moving, the app's duplicate detail and icon.
+        let tablet = host_device(&core_row("Tablet", 3, true), "Tablet · 03", true);
+        assert_eq!(tablet.name.as_str(), "Tablet (Tablet · 03)");
+        assert!(tablet.moving && !tablet.tappable && tablet.phone);
+    }
+
+    fn row(name: &str, moving: bool) -> ui::HostDevice {
+        ui::HostDevice { name: name.into(), moving, tappable: true, ..Default::default() }
     }
 
     #[test]
-    fn the_offer_replays_the_press_it_belongs_to() {
-        // Song A is tapped and its answer is delayed; song B is tapped meanwhile; A is refused.
-        let mut offers = Offers::default();
-        offers.sent(press(1), 1_000, songs("a"));
-        offers.sent(press(2), 1_500, songs("b"));
-        offers.ended(press(1), false);
-        assert_eq!(offers.take(2_000), songs("a"));
-        // Once only: B is done, and a later plain Play does not stand in for A.
-        offers.ended(press(2), true);
-        offers.sent(press(3), 2_100, Offered::Play);
-        assert_eq!(offers.take(2_200), Offered::Play);
-        // No answer at all: the offer is the oldest press still out.
-        let mut offers = Offers::default();
-        offers.sent(press(4), 5_000, songs("c"));
-        offers.sent(press(5), 5_100, Offered::Play);
-        assert_eq!(offers.take(10_000), songs("c"));
-        // Presses older than core's own limit are not offered.
-        let mut offers = Offers::default();
-        offers.sent(press(6), 0, songs("d"));
-        assert_eq!(offers.take(OFFER_KEPT_MS + 1), Offered::Play);
+    fn connect_rows_change_in_place_while_their_count_holds() {
+        let model = ModelRc::new(VecModel::from(vec![row("B", false), row("C", false)]));
+        let before = model.clone();
+        // One row's state changes: the same model, that row set in place.
+        assert!(rows_in_place(&model, vec![row("B", true), row("C", false)]).is_none());
+        assert!(before.row_data(0).unwrap().moving);
+        // A row comes or goes: a new model.
+        let grown = rows_in_place(&model, vec![row("B", true), row("C", false), row("D", false)]).unwrap();
+        assert_eq!(grown.row_count(), 3);
+        // A model that is not ours (the default) is replaced, not written into.
+        assert!(rows_in_place(&ModelRc::default(), Vec::new()).is_some());
     }
 
     #[test]
@@ -1326,20 +1385,6 @@ mod tests {
         assert_eq!(observed(seen(true, 1, None), seen(true, 1, None), None, true, 50).activate, Some(50));
         assert_eq!(observed(seen(true, 1, None), seen(true, 1, None), None, false, 50).activate, None);
         assert_eq!(observed(seen(true, 1, Some(7)), seen(true, 1, Some(7)), None, true, 50).activate, None);
-    }
-
-    #[test]
-    fn a_start_before_the_first_ready_keeps_its_own_press_time() {
-        // A at 100 and then B at 900 replace each other before any Ready: B's time is kept.
-        let kept = kept_start(Some((100, false)), false);
-        let mut seen_b = observed(seen(true, 1, None), seen(true, 2, None), Some(900), false, kept.unwrap().0);
-        assert_eq!(seen_b.activate, Some(900));
-        assert_eq!(kept_start(seen_b.activate.take().map(|ms| (ms, true)), false), Some((900, true)));
-        // Once core makes the activation, nothing is kept.
-        assert_eq!(kept_start(Some((900, true)), true), None);
-        // With no turn before, a press already playing is a start.
-        let first = observed(Seen { playing: false, act: None, ..seen(true, 1, None) }, seen(true, 1, None), Some(40), false, 50);
-        assert_eq!(first.activate, Some(40));
     }
 
     #[test]
@@ -1394,31 +1439,23 @@ pub(crate) struct HostDrive {
     seen: Cell<Option<Seen>>,
     /// A person's press here on what plays, since the last turn: when it was made.
     pressed: Cell<Option<u64>>,
-    /// The next start here is the person's choice of this computer (the offer taken).
+    /// The next start here is the person's choice of this computer.
     deliberate: Cell<bool>,
-    /// A stop the player did not carry out: it is tried again on the next turn.
-    stopping: Cell<Option<Act>>,
     /// The saved-queue writers' fence, in memory: the activation stopped by the word. The flag
     /// is the same fence for the writers' worker threads.
     fence: Cell<Option<Act>>,
     fenced: Arc<AtomicBool>,
-    /// The retired state core owes the line, held back while the stop is not yet carried out:
-    /// until then the server's picture stays what the player really does.
-    held_report: Cell<Option<nexus_core::nexus::client::LineReport>>,
-    /// A take or a give carried out here, and when it gives up if it never sounds.
-    taking: Cell<Option<(Act, u64)>>,
-    /// A press here that started the player before core could make its activation: its
-    /// time, and whether it was the person's choice of this computer.
-    unjudged: Cell<Option<(u64, bool)>>,
-    /// The output as last sampled, for "sounding" (fresh output only).
-    output: Cell<Option<Output>>,
-    /// The presses sent to the host that would start music, and the one the offer is for.
-    offers: RefCell<Offers>,
+    /// The stop behind the fence was carried out and committed (else it is still due).
+    fence_committed: Cell<bool>,
+    /// The offer taken: the activation core made for it, while its music is on its way here.
+    offer_start: Cell<Option<Act>>,
     /// The next press acts here, whatever is shown (the offer taken).
     here_once: Cell<bool>,
     stepping: Cell<bool>,
     /// The view last traced, for the walks' log.
     shown: RefCell<String>,
+    /// The output as last sampled, for "sounding" (fresh output only).
+    output: Cell<Option<Output>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1478,11 +1515,9 @@ fn observed(seen: Seen, now: Seen, pressed: Option<u64>, sounding: bool, at_ms: 
     }
 }
 
-/// A start core could not take yet (no line has said who this computer is): the latest
-/// start's own press time and choice are kept for it, never an earlier one's.
-fn kept_start(start: Option<(u64, bool)>, made: bool) -> Option<(u64, bool)> {
-    if made { None } else { start }
-}
+/// The longest quit or sign-out waits for `leaving` to be written and the line closed: the
+/// line's own bound on a report's write (C21), and well inside Windows' time at session end.
+const LEAVE_MS: u64 = 2_000;
 
 /// How long output may stand still and still count as sounding: a few output callbacks,
 /// well under the player's own 1.5 s stall spinner, which stays as it is.
@@ -1518,71 +1553,6 @@ fn fresh_output(last: Option<Output>, playing: bool, tokens: [u64; 2], sample: O
     (sounding, next)
 }
 
-/// A stop the word ordered, on a later player turn (the lead's ruling 1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StopStep {
-    /// The player has stopped.
-    Confirmed,
-    /// It still plays the stopped activation: stop it again.
-    Retry,
-    /// A newer start here replaced it: that start is not stopped.
-    Replaced,
-}
-
-/// `current` is core's activation now: none while only the stopped one is in the player.
-fn stop_step(playing: bool, current: Option<Act>) -> StopStep {
-    match (current, playing) {
-        (Some(_), _) => StopStep::Replaced,
-        (None, true) => StopStep::Retry,
-        (None, false) => StopStep::Confirmed,
-    }
-}
-
-/// How long a press sent to the host is kept for the offer: core's own limit for it.
-const OFFER_KEPT_MS: u64 = nexus_core::link::moving::MOVE_MS;
-
-/// The presses sent to the host that would start music, each under its own number (4.6), and
-/// the one whose refusal, loss or silence the offer now stands for.
-#[derive(Default)]
-struct Offers {
-    sent: VecDeque<(Nonce, u64, Offered)>,
-    troubled: Option<Offered>,
-}
-
-impl Offers {
-    fn sent(&mut self, nonce: Nonce, at_ms: u64, offered: Offered) {
-        self.sent.retain(|(_, sent_ms, _)| at_ms.saturating_sub(*sent_ms) < OFFER_KEPT_MS);
-        self.sent.push_back((nonce, at_ms, offered));
-    }
-
-    /// The press under this number was answered: done (no offer), or refused, not delivered or
-    /// lost (the offer is for it).
-    fn ended(&mut self, nonce: Nonce, done: bool) {
-        let Some(index) = self.sent.iter().position(|(sent, _, _)| *sent == nonce) else { return };
-        let (_, _, offered) = self.sent.remove(index).unwrap();
-        if !done {
-            self.troubled = Some(offered);
-        }
-    }
-
-    /// What the offer plays, once: the press it stands for, else (no answer yet, 4.6's five
-    /// seconds) the oldest press still out, which is the one the host is silent on; else this
-    /// computer's own player.
-    fn take(&mut self, now_ms: u64) -> Offered {
-        if let Some(offered) = self.troubled.take() {
-            return offered;
-        }
-        self.sent.retain(|(_, sent_ms, _)| now_ms.saturating_sub(*sent_ms) < OFFER_KEPT_MS);
-        self.sent.pop_front().map_or(Offered::Play, |(_, _, offered)| offered)
-    }
-}
-
-/// What "Play on this computer" plays: what was tapped, or this computer's own player.
-#[derive(Clone, Debug, PartialEq)]
-enum Offered {
-    Songs { songs: Vec<Song>, start: usize, context: String },
-    Play,
-}
 
 impl Controller {
     /// A way into the player was taken (`ways`): a person's press here on what plays is
@@ -1619,19 +1589,15 @@ impl Controller {
             Goes::Here => false,
             Goes::Nowhere => true,
             Goes::Host => {
-                let host_playing = self.link.shown.borrow().as_ref().is_some_and(|view| view.player.playing);
-                let starts = matches!(press, Press::Play(true)) || (matches!(press, Press::Toggle) && !host_playing);
                 let view = self.link.shown.borrow().clone();
-                self.link_host_send(starts.then_some(Offered::Play), |device, nonce, turn| {
-                    Some(device.press_on_player(view.as_ref(), press, nonce, turn))
-                });
+                self.link_press_view(view.as_ref(), press);
                 true
             }
         }
     }
 
-    /// A tapped song, album or list in one-host mode: `play_this` to the host, or a start here
-    /// (with nobody the host, this computer the host, or a held view).
+    /// A tapped song, album or list in one-host mode: `play_this` to the host (core keeps
+    /// what was tapped for the offer), or a start here.
     fn link_host_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str) -> bool {
         if self.link_host_goes(Pressed::Song) != Goes::Host {
             return false;
@@ -1639,42 +1605,12 @@ impl Controller {
         let ids: Vec<_> = songs.iter().map(|song| {
             if song.radio_url.is_empty() { song.id.clone() } else { String::new() }
         }).collect();
-        let offered = Offered::Songs { songs: songs.to_vec(), start, context: context.to_owned() };
-        self.link_host_send(Some(offered), |device, nonce, turn| device.play(&ids, start, context, nonce, turn));
-        true
-    }
-
-    /// Sends a press to the host under a number of its own; one that would start music is kept
-    /// under that number for the offer, should it not get through.
-    fn link_host_send(
-        self: &Rc<Self>, offered: Option<Offered>,
-        send: impl FnOnce(&mut LiveDevice, Nonce, &mut LiveTurn<'_>) -> Option<Vec<LiveEffect>>,
-    ) {
-        let Some(nonce) = nonce() else {
-            return self.link_turn(|_, _| vec![LiveEffect::Say(words::no_random(Here::Pc))]);
-        };
-        let mut gone = false;
-        self.link_turn(|device, turn| match send(device, nonce, turn) {
-            Some(effects) => {
-                // Only words back: it was refused here and never sent.
-                gone = !effects.is_empty() && effects.iter().all(|effect| matches!(effect, LiveEffect::Say(_)));
-                effects
-            }
-            None => {
-                gone = true;
-                vec![LiveEffect::Say(words::NOT_HERE.into())]
-            }
+        self.link_turn(|device, turn| match nonce() {
+            None => vec![LiveEffect::Say(words::no_random(Here::Pc))],
+            Some(nonce) => device.play(&ids, start, context, nonce, turn)
+                .unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]),
         });
-        if let Some(offered) = offered.filter(|_| !gone) {
-            self.link.host.offers.borrow_mut().sent(nonce, crate::nexus::link_now_ms(), offered);
-        }
-    }
-
-    /// How a press sent to the host ended, for the offer (4.6).
-    fn link_host_answered(&self, nonce: Nonce, done: bool) {
-        if one_host() {
-            self.link.host.offers.borrow_mut().ended(nonce, done);
-        }
+        true
     }
 
     /// Songs queued in one-host mode: on the host, here, or nowhere while the view is held.
@@ -1714,34 +1650,90 @@ impl Controller {
         if !one_host() {
             return;
         }
-        // Only the offer showing now, once: a click that arrives after it went does nothing.
+        // Core takes the offer showing now, once, and makes the deliberate start; it hands back
+        // what was tapped, or nothing for this computer's own player.
         let now_ms = crate::nexus::link_now_ms();
-        let showing = self.link.device.as_ref()
-            .and_then(|device| device.borrow().host_view(now_ms, &authorized))
-            .is_some_and(|view| !view.offer.is_empty());
-        if !showing {
-            return;
+        let taken = self.link.device.as_ref().and_then(|device| device.borrow_mut().host_take_offer(now_ms));
+        let Some(taken) = taken else { return self.show_link() };
+        crate::nexus::trace(format_args!("one-host: offer taken as {}", taken.act.get()));
+        self.link.host.offer_start.set(Some(taken.act));
+        match taken.play {
+            Some(play) => self.link_offer_play(taken.act, play),
+            None if self.playback.borrow().current().is_none() => self.link_offer_empty(),
+            None => {
+                self.link.host.here_once.set(true);
+                self.set_playing_here(true);
+                self.link.host.here_once.set(false);
+            }
         }
-        if let Some(device) = &self.link.device {
-            device.borrow().host_clear_trouble();
-        }
-        let offered = self.link.host.offers.borrow_mut().take(now_ms);
-        if matches!(offered, Offered::Play) && self.playback.borrow().current().is_none() {
-            // A plain Play with nothing in this computer's player: nothing is started.
-            self.toast_note(words::nothing_to_play_on("this computer"));
-            self.show_link();
-            return;
-        }
-        self.link.host.deliberate.set(true);
-        self.link.host.here_once.set(true);
-        match offered {
-            Offered::Songs { songs, start, context } => self.play_songs(songs, start, &context, false),
-            Offered::Play => self.set_playing_here(true),
-        }
-        self.link.host.here_once.set(false);
         self.link_host_step();
-        // A start that did not happen leaves no choice behind for a later one.
-        self.link.host.deliberate.set(false);
+    }
+
+    /// Nothing to play here for the offer: nothing starts, and the start core made is dropped.
+    fn link_offer_empty(self: &Rc<Self>) {
+        if let Some(device) = &self.link.device {
+            device.borrow_mut().host_ended();
+        }
+        self.link.host.offer_start.set(None);
+        self.toast_note(words::nothing_to_play_on("this computer"));
+    }
+
+    /// What was tapped, played here for the offer: the songs found as a command's are, then
+    /// loaded and started as an adopt is.
+    fn link_offer_play(self: &Rc<Self>, act: Act, play: OfferPlay) {
+        let index = crate::search::current();
+        let client = self.client();
+        self.api_pool.spawn(move || {
+            let unique: HashSet<_> = play.songs.iter().map(String::as_str).collect();
+            let mut found: HashMap<String, Song> = index.as_ref().into_iter()
+                .flat_map(|index| index.library.songs.iter())
+                .filter(|song| song.radio_url.is_empty() && unique.contains(song.id.as_str()))
+                .map(|song| (song.id.clone(), song.clone())).collect();
+            if let Some(client) = client {
+                for key in unique {
+                    if !found.contains_key(key) && let Ok(song) = client.song(key) && song.id == key {
+                        found.insert(key.to_owned(), song);
+                    }
+                }
+            }
+            post(move |ctl| {
+                // Only while that start is still the one here.
+                if ctl.link.host.offer_start.get() != Some(act) {
+                    return;
+                }
+                let songs: Vec<Song> = play.songs.iter().filter_map(|id| found.get(id).cloned()).collect();
+                if songs.is_empty() {
+                    ctl.link_offer_empty();
+                    return ctl.link_host_step();
+                }
+                let begin = play.songs.get(play.index)
+                    .and_then(|id| songs.iter().position(|song| &song.id == id)).unwrap_or(0);
+                ctl.link.host.here_once.set(true);
+                ctl.link_adopt(songs, begin, play.queued, play.position, &play.context, true);
+                ctl.link.host.here_once.set(false);
+                ctl.link_host_step();
+            });
+        });
+    }
+
+    /// Quit or sign-out (MUST 6): core's `leaving` state goes to the line, which writes it,
+    /// bounded, and closes; this waits for that close at most [`LEAVE_MS`]. Nothing to wait for
+    /// with no line (Offline, signed out, switch off). Safe twice.
+    pub(crate) fn link_host_leave(&self) {
+        if !one_host() {
+            return;
+        }
+        let Some(report) = self.link.device.as_ref().and_then(|device| device.try_borrow_mut().ok()?.host_leave()) else { return };
+        if !crate::nexus::link_line_open() {
+            return;
+        }
+        crate::nexus::trace(format_args!("one-host: leaving {report:?}"));
+        crate::nexus::link_host_report(report);
+        let until = crate::nexus::link_now_ms().saturating_add(LEAVE_MS);
+        while crate::nexus::link_line_open() && crate::nexus::link_now_ms() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        crate::nexus::trace(format_args!("one-host: left, line open {}", crate::nexus::link_line_open()));
     }
 
     /// The saved-queue writer may not save or resume: this computer's activation was
@@ -1788,24 +1780,13 @@ impl Controller {
         if !busy {
             let effects = self.link_with(&Songs::default(), |device, turn| {
                 let mut out = Vec::new();
-                self.host_observe(device, turn, &mut out);
+                self.host_observe(device, turn);
                 device.host_tick(turn.now_ms);
                 self.host_stop(device, turn, &mut out);
                 (out, device.host_report(turn.now_ms))
             });
             if let Some((effects, report)) = effects {
-                let host = &self.link.host;
-                let report = if host.stopping.get().is_some() {
-                    // Retired, but the player has not stopped yet: not said until it has.
-                    if report.is_some() {
-                        host.held_report.set(report);
-                    }
-                    None
-                } else {
-                    report.or_else(|| host.held_report.take())
-                };
                 if let Some(report) = report {
-                    host.held_report.set(None);
                     crate::nexus::trace(format_args!("one-host: report {report:?}"));
                     crate::nexus::link_host_report(report);
                 }
@@ -1821,14 +1802,14 @@ impl Controller {
     /// What the player did since the last turn (4.1, 4.2): a person's start here is a new
     /// activation; sound confirmed, lost or recovered; a pause; an empty player. Starts by a
     /// command from another device and takes are core's own.
-    fn host_observe(&self, device: &mut LiveDevice, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+    fn host_observe(&self, device: &mut LiveDevice, turn: &mut LiveTurn<'_>) {
         let host = &self.link.host;
         let facts = turn.player.facts();
         let now = Seen {
             playing: facts.playing, queue: facts.queue_number, has: turn.player.has_song(),
             act: device.host_rule().and_then(HostRule::act),
         };
-        let mut deliberate = host.deliberate.take();
+        let deliberate = host.deliberate.take();
         // With no turn before, the player is taken as having been quiet: a press already
         // under way is a start.
         let seen = host.seen.get().unwrap_or(Seen { playing: false, act: None, ..now });
@@ -1837,31 +1818,23 @@ impl Controller {
         let (sounding, output) = fresh_output(host.output.get(), playing, tokens, sample, turn.now_ms);
         host.output.set(output);
         // While a stop is still being carried out, its sound is not a new start.
-        let kept = host.unjudged.get();
-        let at_ms = kept.map_or(turn.now_ms, |(ms, _)| ms);
-        let what = observed(seen, now, pressed, sounding && host.stopping.get().is_none(), at_ms);
-        if let Some(pressed_ms) = what.activate {
-            if pressed.is_none() && let Some((_, kept_deliberate)) = kept {
-                deliberate = kept_deliberate;
-            }
-            let made = device.activated(deliberate, false, pressed_ms);
-            if let Some(act) = made {
-                crate::nexus::trace(format_args!("one-host: activated {} deliberate {deliberate} here", act.get()));
-            }
-            host.unjudged.set(kept_start(Some((pressed_ms, deliberate)), made.is_some()));
-        } else if !facts.playing {
-            host.unjudged.set(None);
+        let stopping = host.fence.get().is_some() && !host.fence_committed.get();
+        let what = observed(seen, now, pressed, sounding && !stopping, turn.now_ms);
+        // The offer taken: core made that start; its music arriving here is not another one.
+        let offered = host.offer_start.get().is_some_and(|act| now.act == Some(act));
+        if let Some(pressed_ms) = what.activate.filter(|_| !offered)
+            && let Some(act) = device.activated(deliberate, false, pressed_ms)
+        {
+            crate::nexus::trace(format_args!("one-host: activated {} deliberate {deliberate} here", act.get()));
         }
-        let state = device.host_rule().map(HostRule::state);
+        if what.activate.is_some() || now.act != host.offer_start.get() {
+            host.offer_start.set(None);
+        }
         // A newer activation here (a press, a command carried out, a take) ends the fence.
-        if let Some(act) = state.and_then(|state| state.act)
+        if let Some(act) = device.host_rule().and_then(HostRule::act)
             && host.fence.get().is_some_and(|fenced| fenced != act && !device.host_retired(act))
         {
             self.link_host_fence(None);
-        }
-        if what.core_made && let Some(state) = state.filter(|state| state.deliberate && !state.holding && !state.sounding) {
-            // A take or a give that never sounds gives up at the sound deadline (4.7).
-            host.taking.set(state.act.map(|act| (act, turn.now_ms.saturating_add(START_MS))));
         }
         device.host_sounding(what.sounding);
         if what.paused {
@@ -1869,20 +1842,6 @@ impl Controller {
         }
         if what.ended {
             device.host_ended();
-        }
-        let act = state.and_then(|state| state.act);
-        if let Some((taken, by)) = host.taking.get() {
-            if act != Some(taken) || what.sounding {
-                host.taking.set(None);
-            } else if turn.now_ms >= by {
-                host.taking.set(None);
-                turn.player.carry_out(&Command::Pause, &Ready::Nothing, Who::Nobody);
-                device.host_ended();
-                crate::nexus::trace(format_args!("one-host: gave up {} unsounded", taken.get()));
-                if let Some(name) = device.host_view(turn.now_ms, &authorized).and_then(|view| view.host_name) {
-                    out.push(LiveEffect::Say(words::did_not_start_here(&name, Here::Pc)));
-                }
-            }
         }
         let facts = turn.player.facts();
         host.seen.set(Some(Seen {
@@ -1896,54 +1855,34 @@ impl Controller {
     /// written to disk afterwards, and the audio never waits for it.
     fn host_stop(self: &Rc<Self>, device: &mut LiveDevice, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         let host = &self.link.host;
-        if let Some(act) = host.stopping.get() {
-            // Only the activation the word stopped: a newer start here has replaced it.
-            let current = device.host_rule().and_then(HostRule::act);
-            match stop_step(turn.player.facts().playing, current) {
-                StopStep::Retry => {
-                    turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
-                    if !turn.player.facts().playing {
-                        self.host_stopped(act);
-                    }
-                }
-                StopStep::Confirmed => self.host_stopped(act),
-                StopStep::Replaced => {
-                    host.stopping.set(None);
-                    host.held_report.set(None);
-                }
-            }
-        }
         let latest_claim = |line, act| crate::nexus::link_latest_claim(line, act);
+        let Some(due) = device.host_stop_due(&latest_claim) else {
+            // A stop the player had not carried out is no longer due (a newer start replaced
+            // it): its fence goes; a committed one stays until a newer press.
+            if !host.fence_committed.get() && host.fence.get().is_some() {
+                self.link_host_fence(None);
+            }
+            return;
+        };
         // The fence goes up before the stop's own pause can reach any queue writer.
-        let Some(due) = device.host_rule().and_then(|rule| rule.due(&latest_claim)) else { return };
-        let before = host.fence.get();
         self.link_host_fence(Some(due.act));
+        host.fence_committed.set(false);
         self.fence_shared_queue_handoff();
+        // Core stops the player (nobody's choice) and commits only if it really stopped;
+        // otherwise the stop stays due and is tried again on the next turn (ruling 1).
         let Some((stop, effects)) = device.host_turn(turn, &latest_claim) else {
-            self.link_host_fence(before);
+            crate::nexus::trace(format_args!("one-host: stop of {} not carried out yet", due.act.get()));
             return;
         };
         out.extend(effects);
-        self.link_host_fence(Some(stop.act));
-        host.taking.set(None);
-        let stopped = !turn.player.facts().playing;
+        host.fence_committed.set(true);
         if let Some(seen) = host.seen.get() {
             host.seen.set(Some(Seen { playing: turn.player.facts().playing, act: None, ..seen }));
         }
         crate::nexus::trace(format_args!(
-            "one-host: stopped {} holding {} deliberate {} player stopped {stopped}", stop.act.get(), stop.holding, stop.deliberate,
+            "one-host: stopped {} holding {} deliberate {}", stop.act.get(), stop.holding, stop.deliberate,
         ));
-        host.stopping.set(Some(stop.act));
-        if stopped {
-            self.host_stopped(stop.act);
-        }
-    }
-
-    /// The player has carried the stop out: the retired state may be said, and "handed on"
-    /// is written afterwards.
-    fn host_stopped(self: &Rc<Self>, act: Act) {
-        self.link.host.stopping.set(None);
-        crate::nexus::trace(format_args!("one-host: stop of {} carried out", act.get()));
+        let act = stop.act;
         post(move |ctl| ctl.link_host_handed_on(act));
     }
 

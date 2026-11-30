@@ -220,6 +220,10 @@ pub(crate) fn link_latest_claim(line: nexus_core::nexus::client::LineId, act: ne
     signin::link_latest_claim(line, act)
 }
 
+pub(crate) fn link_line_open() -> bool {
+    signin::line_open()
+}
+
 pub(crate) fn link_now_ms() -> u64 {
     live::now_ms()
 }

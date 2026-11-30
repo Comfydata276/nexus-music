@@ -115,6 +115,11 @@ impl Driver {
         }
     }
 
+    /// A socket is open, or opening.
+    pub(super) fn has_line(&self) -> bool {
+        self.worker.is_some() || self.opening.is_some()
+    }
+
     pub(super) fn wake(&self) -> Option<(AppScope, u64)> {
         Some((self.scope?, self.next_ms?))
     }

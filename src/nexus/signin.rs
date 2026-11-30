@@ -238,6 +238,12 @@ pub(super) fn host_report(report: nexus_core::nexus::client::LineReport) {
     }
 }
 
+/// Whether this run's live line is open or opening (for the bounded wait after `leaving`).
+pub(super) fn line_open() -> bool {
+    let machine = machine();
+    machine.started && line_io_allowed() && machine.line.as_ref().is_some_and(live::Driver::has_line)
+}
+
 /// The stopping rule's record (C21's `line_latest_claim`), read under the account lock at
 /// the player's turn.
 pub(super) fn link_latest_claim(line: LineId, act: nexus_core::nexus::line::Act) -> Option<u64> {
@@ -647,6 +653,8 @@ pub fn install(ui: &ui::MainWindow) {
     });
     let weak = ui.as_weak();
     app_global.on_sign_out(move || {
+        // One-host mode: the line says `leaving` first, so followers are not held (MUST 6).
+        crate::controller::with(|ctl| ctl.link_host_leave());
         let left_offline = crate::controller::with(|ctl| ctl.leave_offline_for_sign_out()).unwrap_or(false);
         if left_offline {
             offline_is(false);
