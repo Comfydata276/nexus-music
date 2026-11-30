@@ -244,6 +244,8 @@ impl LiveDevice {
             rule.sounding(true);
         }
         self.host_clear_trouble();
+        // Its own start: this device is shown from now (C26).
+        self.sync_selection();
         Some(act)
     }
 
@@ -328,6 +330,7 @@ impl LiveDevice {
             self.host_stop_due(latest_claim)?;
         }
         let stop = self.host_rule_mut()?.stop_finished(act)?;
+        self.sync_selection();
         let said = stop.deliberate.then(|| LiveEffect::Say(words::MOVED_ELSEWHERE.into()));
         Some((stop, said.into_iter().collect()))
     }
@@ -387,6 +390,7 @@ impl LiveDevice {
         if let Some(rule) = self.host_rule_mut() {
             rule.paused();
         }
+        self.sync_selection();
     }
 
     /// The player has nothing now.
@@ -394,6 +398,7 @@ impl LiveDevice {
         if let Some(rule) = self.host_rule_mut() {
             rule.ended();
         }
+        self.sync_selection();
     }
 
     /// The car connected, or disconnected (4.9).
@@ -433,6 +438,8 @@ impl LiveDevice {
             return None;
         }
         let due = self.host_stop_due(latest_claim)?;
+        // Stopped: the host the word names is shown from now (C26).
+        self.sync_selection();
         let side = self.host.as_ref()?;
         if side.stop_sent.get() != Some(due.act) {
             side.stop_sent.set(Some(due.act));
@@ -862,8 +869,9 @@ impl LiveDevice {
     pub fn host_view(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<HostView> {
         let rule = self.host_rule()?;
         let shown = rule.shown();
+        // A device sounding its own start shows itself, as the host does (C26).
         let host = match rule.authority() {
-            Authority::Host { device, .. } if Some(device) != rule.me() => Some(device),
+            Authority::Host { device, .. } if Some(device) != rule.me() && shown != Shown::Here => Some(device),
             _ => None,
         };
         let name_of = |device: DeviceId| self.session.as_ref()
@@ -876,7 +884,7 @@ impl LiveDevice {
         };
         let host_name = shown_host.and_then(name_of);
         let may_pick = rule.may_pick();
-        let nobody = matches!(rule.authority(), Authority::Nobody | Authority::Unknown);
+        let nobody = matches!(rule.authority(), Authority::Nobody | Authority::Unknown) && shown != Shown::Here;
         let mut playing_on = None;
         let mut play_on = Vec::new();
         let mut not_here = Vec::new();

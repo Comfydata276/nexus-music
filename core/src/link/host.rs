@@ -151,7 +151,8 @@ pub enum Authority {
 pub enum Shown {
     /// Nobody is the host, or there is no word, or this phone is in the car: presses act here.
     Nobody,
-    /// This device is the host.
+    /// This device is the host, or (instead of another device) it is sounding, holding or
+    /// starting an activation of its own that no word has stopped (C26).
     Here,
     /// Another device is the host: presses go to it. `car`: it holds a fresh car lease.
     There { device: DeviceId, car: bool },
@@ -249,6 +250,8 @@ struct Playing {
     deliberate: bool,
     sounding: bool,
     holding: bool,
+    /// Started to sound and not paused since (C26): a start under way counts as its own.
+    under_way: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,7 +389,7 @@ impl Rule {
         if let Some(stop) = self.stopping.get() {
             self.commit_stop(stop);
         }
-        self.play = Some(Playing { act, started_ms, deliberate, sounding: false, holding: paused });
+        self.play = Some(Playing { act, started_ms, deliberate, sounding: false, holding: paused, under_way: !paused });
         if paused || self.reported {
             self.owed = true;
         }
@@ -410,12 +413,13 @@ impl Rule {
     /// The person paused here, or the player's intent to play ended. The activation stays,
     /// not sounding and not holding.
     pub fn paused(&mut self) {
-        if let Some(play) = self.play.as_mut()
-            && (play.sounding || play.holding)
-        {
-            play.sounding = false;
-            play.holding = false;
-            self.owed = true;
+        if let Some(play) = self.play.as_mut() {
+            play.under_way = false;
+            if play.sounding || play.holding {
+                play.sounding = false;
+                play.holding = false;
+                self.owed = true;
+            }
         }
     }
 
@@ -645,7 +649,7 @@ impl Rule {
         if self.car.in_car {
             return Shown::Nobody;
         }
-        match self.authority() {
+        let shown = match self.authority() {
             Authority::Host { device, .. } if Some(device) == self.me => Shown::Here,
             Authority::Host { device, away: true, .. } => Shown::Held { device },
             Authority::Host { device, car, .. } => Shown::There { device, car },
@@ -657,7 +661,18 @@ impl Rule {
                 Some(dropped) => Shown::Held { device: dropped.host },
                 None => Shown::Nobody,
             },
+        };
+        // Sounding, holding or starting an activation of its own not handed a stop: this
+        // device, not the host the word or a dropped line remembers (C26).
+        match shown {
+            Shown::There { .. } | Shown::Held { .. } if self.own_start() => Shown::Here,
+            shown => shown,
         }
+    }
+
+    fn own_start(&self) -> bool {
+        self.play.is_some_and(|play| (play.sounding || play.holding || play.under_way)
+            && self.stopping.get().is_none_or(|stop| stop.act != play.act))
     }
 
     /// The command fence (4.5), checked at admission and again at the final apply.

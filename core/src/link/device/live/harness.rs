@@ -1116,6 +1116,25 @@ impl World {
                 }
             }
         }
+        self.own_shown()
+    }
+
+    /// H5 (C26), after every action: a device that intends to sound (or holds) its own
+    /// activation, not handed a stop, shows no other device as host (the car shows nobody).
+    fn own_shown(&self) -> Result<(), String> {
+        use crate::link::host::Shown;
+        for (i, dev) in self.devs.iter().enumerate() {
+            let Some(rule) = dev.device.host_rule() else { continue };
+            let own = (dev.player.intends || dev.player.holding) && !dev.player.stopping
+                && rule.act().is_some() && rule.stopping().is_none();
+            let shown = rule.shown();
+            if own && matches!(shown, Shown::There { .. } | Shown::Held { .. }) {
+                return Err(format!("H5: device {i} intends to sound its own activation {:?} and shows {shown:?}", rule.act()));
+            }
+            if own && rule.in_car() && shown != Shown::Nobody {
+                return Err(format!("H5: device {i} in the car shows {shown:?}"));
+            }
+        }
         Ok(())
     }
 

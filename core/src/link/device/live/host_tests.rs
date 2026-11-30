@@ -1504,3 +1504,45 @@ fn settings_say_when_the_server_has_linking_off_or_cannot_judge() {
     assert_eq!(node.device.host_view(NOW, &|_, _| true).unwrap().settings,
         "Your Nexus server needs an update before your devices can be linked. Each device plays by itself.");
 }
+
+/// C26 (W24): a song tapped in a held view (the host away, or this device's own line down)
+/// plays here, and the view shows this device from that moment: not dimmed, no "Playing on",
+/// no held host's player, presses local. When the word names the PC and stops this device, it
+/// follows.
+#[test]
+fn a_start_made_in_a_held_view_shows_this_device() {
+    use crate::link::host::{Pressed, Route};
+    for line_down in [false, true] {
+        let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+        if line_down {
+            phone_node.word(Some((pc().device, Act::new(7).unwrap())), 0);
+            phone_node.device.close(LINE, NOW);
+        } else {
+            phone_node.word_away(Some((pc().device, Act::new(7).unwrap())), 0, true);
+        }
+        let view = phone_node.device.host_view(NOW, &|_, _| true).unwrap();
+        assert!(view.dim && matches!(view.shown, Shown::Held { .. }), "held ({line_down})");
+        assert!(phone_node.turn(NOW, |device, turn| device.play(&["hill".into()], 0, "", nonce(2), turn)).is_none(), "plays here");
+        phone_node.device.activated(true, false, NOW).unwrap();
+        let view = phone_node.device.host_view(NOW, &|_, _| true).unwrap();
+        assert_eq!((view.shown, view.line.as_str(), view.dim, view.host_name.as_deref()), (Shown::Here, "", false, None), "line down {line_down}");
+        assert!(view.host_player.is_none() && view.playing_on.is_none() && view.nothing_playing.is_empty());
+        assert_eq!(phone_node.device.selected_peer(), None);
+        assert_eq!(phone_node.device.host_route(Pressed::Transport), Some(Route::Here));
+        phone_node.player.sound();
+        phone_node.device.host_sounding(true);
+        assert_eq!(phone_node.device.host_view(NOW, &|_, _| true).unwrap().shown, Shown::Here);
+    }
+    // The PC is back and the judge, having seen this claim, names it: this device follows.
+    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    phone_node.word_away(Some((pc().device, Act::new(7).unwrap())), 0, true);
+    let act = phone_node.device.activated(true, false, NOW).unwrap();
+    phone_node.player.sound();
+    phone_node.device.host_sounding(true);
+    let seq = phone_node.report().unwrap();
+    phone_node.word(Some((pc().device, Act::new(7).unwrap())), seq);
+    assert_eq!(phone_node.host_turn().map(|stop| stop.act), Some(act));
+    let view = phone_node.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!((view.shown, view.line.as_str(), view.dim), (Shown::There { device: pc().device, car: false }, "Playing on Den", false));
+    assert_eq!(phone_node.device.selected_peer().map(|peer| peer.device), Some(pc().device));
+}

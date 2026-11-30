@@ -332,8 +332,9 @@ fn nothing_starts_by_itself() {
 fn in_the_car_shown_is_nobody_and_authority_is_the_word() {
     let mut rule = sounding_here(11, 2);
     hear(&mut rule, line(1), word(2, Some((PC, 77)), 1), 300);
-    assert_eq!(rule.shown(), Shown::There { device: dev(PC), car: false });
-    assert_eq!(rule.route(Pressed::Transport), Route::Host(dev(PC)));
+    // (C26: sounding its own start, not stopped, it shows itself.)
+    assert_eq!(rule.shown(), Shown::Here);
+    assert_eq!(rule.route(Pressed::Transport), Route::Here);
     rule.car(true, 400);
     assert_eq!(rule.shown(), Shown::Nobody);
     assert_eq!(rule.route(Pressed::Transport), Route::Here);
@@ -433,8 +434,9 @@ fn a_held_view_disables_the_transport_and_a_tapped_song_starts_here() {
 }
 
 /// Section 6: a take begun while following. The take is an ordinary start here, marked
-/// deliberate, its age from the press; shown stays with the old host until the word names
-/// this device; the old host is not stopped by anything this device sends.
+/// deliberate, its age from the press; shown is this device from the start (C26: section 6
+/// said the old host until the word names this device); the old host is not stopped by
+/// anything this device sends.
 #[test]
 fn a_take_begun_while_following() {
     let mut rule = judged();
@@ -445,7 +447,8 @@ fn a_take_begun_while_following() {
     // Pressed at 1,000; the queue loaded and the player started at 1,800.
     rule.activate(act(9), 1_000, true, false);
     assert_eq!(rule.report(1_800), None, "nothing until it sounds");
-    assert_eq!(rule.shown(), Shown::There { device: dev(PC), car: false });
+    assert_eq!(rule.shown(), Shown::Here);
+    assert_eq!(rule.may_take_from(), Some(dev(PC)), "the authority is still the word");
     rule.sounding(true);
     let state = send(&mut rule, 2, 2_000).unwrap();
     assert!(state.deliberate && state.sounding);
@@ -573,4 +576,76 @@ fn a_new_press_is_handed_over_when_the_last_state_named_an_activation() {
     let mut rule = judged();
     rule.activate(act(12), 400, false, false);
     assert_eq!(rule.report(400), None);
+}
+
+/// C26 (W24): a device sounding (or holding, or with a start under way) an activation of its
+/// own, not handed a stop, shows itself: not a held host, not a remembered one; its presses
+/// are local. When the word names another device and stops this one, it follows.
+#[test]
+fn a_device_sounding_its_own_start_shows_itself() {
+    let latest_on = |on: LineId| move |l: LineId, a: Act| (l == on).then(|| latest(l, a)).flatten();
+    // The host away: a song tapped here starts here, and this device is shown at once.
+    let mut rule = judged();
+    hear(&mut rule, line(1), Word { away: true, ..word(2, Some((PC, 6)), 0) }, 0);
+    assert_eq!(rule.shown(), Shown::Held { device: dev(PC) });
+    rule.activate(act(9), 100, true, false);
+    assert_eq!(rule.shown(), Shown::Here, "under way");
+    assert_eq!(rule.route(Pressed::Transport), Route::Here);
+    rule.sounding(true);
+    assert_eq!(rule.shown(), Shown::Here, "sounding");
+    send(&mut rule, 5, 200);
+    // The PC is back, but the word has not seen this claim: still here.
+    hear(&mut rule, line(1), word(3, Some((PC, 6)), 4), 300);
+    assert_eq!(rule.due(&latest_on(line(1))), None);
+    assert_eq!(rule.shown(), Shown::Here);
+    // The judge names the PC having seen the claim: stopped, and it follows.
+    hear(&mut rule, line(1), word(4, Some((PC, 6)), 5), 400);
+    let stop = rule.due(&latest_on(line(1))).expect("stopped");
+    rule.hand_stop(stop);
+    assert_eq!(rule.shown(), Shown::There { device: dev(PC), car: false }, "follows once the stop is handed");
+    rule.stop_finished(act(9));
+    assert_eq!(rule.shown(), Shown::There { device: dev(PC), car: false });
+
+    // Paused here: not sounding, holding or under way; the view follows the word.
+    let mut rule = judged();
+    hear(&mut rule, line(1), Word { away: true, ..word(2, Some((PC, 6)), 0) }, 0);
+    rule.activate(act(9), 100, true, false);
+    rule.sounding(true);
+    rule.paused();
+    assert_eq!(rule.shown(), Shown::Held { device: dev(PC) });
+    // A held (paused) take is shown here.
+    rule.activate(act(10), 200, true, true);
+    assert_eq!(rule.shown(), Shown::Here, "holding");
+
+    // Its own line down while following: the remembered host is not shown, and a start on the
+    // new line before its first word (or with a first word that has not seen the claim) stays.
+    let mut rule = judged();
+    hear(&mut rule, line(1), word(2, Some((PC, 6)), 0), 0);
+    rule.heard(Heard::Closed(line(1)), 1_000);
+    assert_eq!(rule.shown(), Shown::Held { device: dev(PC) });
+    rule.activate(act(9), 1_200, true, false);
+    assert_eq!(rule.shown(), Shown::Here, "line down");
+    rule.heard(Heard::Ready(line(2)), 1_500);
+    assert_eq!(rule.shown(), Shown::Here, "before the first word on the new line");
+    hear(&mut rule, line(2), word(1, Some((PC, 6)), 0), 1_600);
+    assert_eq!(rule.due(&latest_on(line(2))), None, "not claimed there yet");
+    assert_eq!(rule.shown(), Shown::Here);
+
+    // Nobody the host, and a server that cannot judge: its own player, as before.
+    let mut rule = judged();
+    rule.activate(act(9), 100, true, false);
+    assert_eq!(rule.shown(), Shown::Nobody, "nobody the host");
+    let mut rule = Rule::new(dev(ME));
+    rule.heard(Heard::Ready(line(1)), 0);
+    rule.heard(Heard::NotJudging(line(1)), 5_000);
+    rule.activate(act(9), 5_100, true, false);
+    assert_eq!(rule.shown(), Shown::Nobody, "the server cannot judge");
+
+    // The car: nobody, as before.
+    let mut rule = judged();
+    hear(&mut rule, line(1), Word { away: true, ..word(2, Some((PC, 6)), 0) }, 0);
+    rule.car(true, 0);
+    rule.activate(act(9), 100, true, false);
+    rule.sounding(true);
+    assert_eq!(rule.shown(), Shown::Nobody, "in the car");
 }
