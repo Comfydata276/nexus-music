@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Builds a beta of the Windows app from this branch and publishes it on GitHub as a
+# PRE-release. Copies on the beta channel update to it; copies on stable never see it.
+# It never touches main and never makes a full release. Bump `version` in Cargo.toml above
+# every version published so far, commit and push this branch first.
+# Usage: scripts/release-beta [--dry-run] <file with release notes>
+#   --dry-run  makes every check, then says what it would build and publish, and stops.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+dry=""
+if [ "${1:-}" = "--dry-run" ]; then dry=1; shift; fi
+notes="${1:-}"
+if [ -z "$notes" ] || [ ! -s "$notes" ]; then
+  echo "Give a file with the release notes: scripts/release-beta [--dry-run] <notes file>" >&2
+  exit 1
+fi
+version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "The version in Cargo.toml ($version) isn't three numbers, so the updater would pass it over." >&2
+  exit 1
+fi
+
+if [ -n "$(git status --porcelain)" ]; then
+  echo "There are uncommitted changes. Commit them before releasing." >&2
+  exit 1
+fi
+branch="$(git symbolic-ref --quiet --short HEAD)" || {
+  echo "This checkout isn't on a branch. Check out the branch the beta is built from." >&2
+  exit 1
+}
+git fetch -q origin "$branch" || {
+  echo "Branch $branch isn't on GitHub. Push it before releasing." >&2
+  exit 1
+}
+if [ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]; then
+  echo "This commit isn't what's on GitHub's $branch branch. Push it before releasing." >&2
+  exit 1
+fi
+commit="$(git rev-parse HEAD)"
+if gh release view "v$version" >/dev/null 2>&1; then
+  echo "Version $version is already released. Bump the version in Cargo.toml." >&2
+  exit 1
+fi
+set +e
+git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null
+tagged=$?
+set -e
+if [ "$tagged" -eq 0 ]; then
+  echo "Version $version already has a tag on GitHub (a beta, perhaps). Bump the version in Cargo.toml." >&2
+  exit 1
+elif [ "$tagged" -ne 2 ]; then
+  echo "Couldn't ask GitHub for its tags. Nothing was published." >&2
+  exit 1
+fi
+
+title="Nexus Music $version (beta)"
+files=("dist/NexusMusic-Setup-$version.exe" "dist/NexusMusic-$version-portable.exe")
+publish=(gh release create "v$version" "${files[@]}" --target "$commit" --prerelease --latest=false
+  --title "$title" --notes-file "$notes")
+if [ -n "$dry" ]; then
+  echo "All checks passed for $version at $commit on $branch. Would now run:"
+  echo "  scripts/check"
+  echo "  scripts/dx cargo test --workspace --quiet"
+  echo "  DX_DOCKER_ARGS=\"-e NEXUS_BUILD_CHANNEL=beta\" scripts/package-windows"
+  printf ' %q' "${publish[@]}"; echo
+  exit 0
+fi
+
+# Nothing is published that doesn't build cleanly and pass its tests.
+scripts/check
+scripts/dx cargo test --workspace --quiet
+
+# The build says it is a beta (About shows "(beta)" after the version).
+DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} -e NEXUS_BUILD_CHANNEL=beta" scripts/package-windows
+# The tag goes on the commit that was built, whatever has been pushed since.
+if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD)" != "$commit" ]; then
+  echo "The source changed while the beta was being built. Nothing was published." >&2
+  exit 1
+fi
+"${publish[@]}"
