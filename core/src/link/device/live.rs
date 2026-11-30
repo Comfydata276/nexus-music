@@ -2068,3 +2068,5 @@ pub use one_host::{HostRow, HostView, nexus_latest_claim};
 mod tests;
 #[cfg(test)]
 mod host_tests;
+#[cfg(test)]
+mod harness;
