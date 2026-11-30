@@ -194,20 +194,32 @@ async fn report_numbers_must_rise() {
 
 #[tokio::test]
 async fn no_report_is_read_before_the_first_word_is_written() {
-    let rig = Rig::new("host-first-word-gate", 1, &[1], false).await;
-    let mut wire = Wire::connect(rig.at, None).await;
-    let head = wire.request(&host_opening(&rig.devices[0].bearer)).await;
-    assert_eq!(head.status, 101);
-    // The report goes out at once, before the client has read anything at all.
-    let sound = Sound { seq: 1, act: act_of(0, 1), sounding: true, age_ms: Some(0), car: false, deliberate: false, holding: false, leaving: false };
-    wire.client(ClientFrame::Sound(sound)).await.unwrap();
-    let Some(ServerFrame::Ready(_)) = wire.frame().await else { panic!("ready is first") };
-    // Had the server read the report first, its answer would have taken the first word's
-    // place in the slot. The first word was written, and only then the report was read.
-    let Some(ServerFrame::Host(first)) = wire.frame().await else { panic!("the first word") };
-    assert_eq!((first.seen, first.device), (0, None));
-    let Some(ServerFrame::Host(answer)) = wire.frame().await else { panic!("the answer") };
-    assert_eq!((answer.seen, answer.device), (1, rig.device(0)));
+    let rig = Rig::new("host-first-word-gate", 2, &[2], false).await;
+    // Without the gate the socket would choose at random between writing the first word and
+    // reading the report already waiting; sixteen openings, eight on each of two devices (the
+    // server limits how often one device reopens), make a lucky pass about one in 65,000.
+    for round in 0..16 {
+        let index = round % 2;
+        let mut wire = Wire::connect(rig.at, None).await;
+        let head = wire.request(&host_opening(&rig.devices[index].bearer)).await;
+        assert_eq!(head.status, 101);
+        // The report goes out at once, before the client has read anything at all.
+        let sound = Sound { seq: 1, act: act_of(index, round as u64 + 1), sounding: true, age_ms: Some(0), car: false, deliberate: false, holding: false, leaving: false };
+        wire.client(ClientFrame::Sound(sound)).await.unwrap();
+        let Some(ServerFrame::Ready(_)) = wire.frame().await else { panic!("ready is first") };
+        // Had the server read the report first, its answer would have taken the first word's
+        // place in the slot. The first word was written, and only then the report was read.
+        let Some(ServerFrame::Host(first)) = wire.frame().await else { panic!("the first word") };
+        assert_eq!(first.seen, 0, "the first word was written before the report was read");
+        let answer = loop {
+            match wire.frame().await {
+                Some(ServerFrame::Places(_)) => {}
+                other => break other,
+            }
+        };
+        let Some(ServerFrame::Host(answer)) = answer else { panic!("round {round}: the answer, not {answer:?}") };
+        assert_eq!(answer.seen, 1);
+    }
 }
 
 #[tokio::test]
