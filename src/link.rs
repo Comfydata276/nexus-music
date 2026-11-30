@@ -411,6 +411,9 @@ impl Controller {
 
     pub(crate) fn link_remove_from_menu(self: &Rc<Self>, offset: usize) -> bool {
         let Some(view) = self.link.queue_menu.borrow_mut().take() else { return false };
+        if one_host() && self.link_host_route(Pressed::Transport) == Some(Route::Disabled) {
+            return true;
+        }
         if self.link_controls_remote() {
             self.link_press_view(Some(&view), Press::Remove(offset));
         } else {
@@ -474,7 +477,11 @@ impl Controller {
     }
 
     pub(crate) fn link_mute(self: &Rc<Self>) -> bool {
-        if !self.link_route_press() {
+        // One-host mode: mute is a transport press (held: it does nothing).
+        if one_host() && !matches!(self.link_host_route(Pressed::Transport), Some(Route::Host(_))) {
+            return self.link_host_route(Pressed::Transport) == Some(Route::Disabled);
+        }
+        if !one_host() && !self.link_route_press() {
             return false;
         }
         let volume = self.link.shown.borrow().as_ref().map_or(0.0, |view| view.player.full.volume);
@@ -719,6 +726,10 @@ impl Controller {
         let device = device.borrow();
         let view = device.host_view(now_ms, &authorized);
         let taking = device.play_here_pending();
+        // "This computer" takes the music only when core would send the take (4.7): another
+        // device is the host by the word, and it is reachable on the line now.
+        let may_take = device.host_rule().and_then(HostRule::may_take_from).is_some()
+            && device.selected_peer().is_some_and(|peer| authorized(peer, now_ms));
         drop(device);
         global.set_one_host(true);
         let mut keys = Vec::new();
@@ -775,7 +786,7 @@ impl Controller {
         global.set_nothing_playing(view.nothing_playing.as_str().into());
         global.set_plays_here(view.plays_here.as_str().into());
         // "This computer" takes the music from another device that is the host (4.7).
-        global.set_here_tappable(matches!(view.shown, Shown::There { .. }));
+        global.set_here_tappable(may_take);
         global.set_here_moving(taking);
         if !global.get_play_on().iter().eq(play_on.iter().cloned()) {
             global.set_play_on(ModelRc::new(VecModel::from(play_on)));
@@ -1402,7 +1413,13 @@ impl Controller {
     /// `elsewhere-device`); empty reads "another device".
     pub(crate) fn link_show_elsewhere_device(&self, device: DeviceId) {
         if one_host() {
-            let name = self.link.devices.borrow().iter().find(|row| row.id == device.get()).map(|row| row.name.clone());
+            // The account's list of devices, else the line's own rows.
+            let name = self.link.devices.borrow().iter().find(|row| row.id == device.get()).map(|row| row.name.clone())
+                .or_else(|| {
+                    let view = self.link.device.as_ref()?.borrow().host_view(crate::nexus::link_now_ms(), &authorized)?;
+                    view.playing_on.iter().chain(&view.play_on).chain(&view.not_here)
+                        .find(|row| row.peer.device == device).map(|row| row.name.clone())
+                });
             self.ui.global::<ui::Player>().set_elsewhere_device(name.unwrap_or_default().into());
         }
     }
