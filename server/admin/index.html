@@ -868,13 +868,13 @@ dialog .choice { border-color: #ffffff24; }
           <p id="listening-people-status" class="note" role="status"></p>
           <div class="actions"><button id="listening-people-more" type="button" hidden>More people</button></div>
         </section>
-        <details id="listening-removed" class="block">
-          <summary id="listening-removed-summary">History from removed accounts</summary>
-          <ul id="listening-removed-list" class="listening-list"></ul>
-          <p id="listening-removed-status" class="note" role="status"></p>
-          <div class="actions"><button id="listening-removed-more" type="button" hidden>More removed accounts</button></div>
-        </details>
       </div>
+      <details id="listening-removed" class="block">
+        <summary id="listening-removed-summary">History from removed accounts</summary>
+        <ul id="listening-removed-list" class="listening-list"></ul>
+        <p id="listening-removed-status" class="note" role="status"></p>
+        <div class="actions"><button id="listening-removed-more" type="button" hidden>More removed accounts</button></div>
+      </details>
     </section>
 
     <section id="area-diagnostics" class="area" aria-labelledby="diagnostics-title" hidden>
@@ -1763,6 +1763,8 @@ dialog .choice { border-color: #ffffff24; }
               const optionKey = (removedScope + listener).toString();
               listeningOptions.get(optionKey)?.remove();
               listeningOptions.delete(optionKey);
+              controls.delete(key);
+              errorBoxes.delete(key);
               if (listeningPerson.value === optionKey) listeningPerson.value = "";
               byId("listening-removed-summary").focus();
               void loadRemoved();

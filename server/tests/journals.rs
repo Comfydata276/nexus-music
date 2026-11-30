@@ -1525,6 +1525,8 @@ mod listening {
         let (replacement, replacement_stamp) = fixture.sign_in(with_code(code), 4);
         assert_eq!(replacement.person.id, new_id);
         assert_eq!(super::overview(&fixture, &replacement, &replacement_stamp, now - DAY, now + DAY).0.starts, 0);
+        let replacement_batch = batch(&replacement_stamp, &[song(65, now - 2, "To be deleted", "Jetty Club")]);
+        assert_outcomes(send(&fixture, &replacement, &replacement_batch), &replacement_batch, &[Outcome::Taken]);
         delete_history(&fixture, &replacement, &replacement_stamp);
         delete_account(&fixture, &page, &stamp, new_id);
         let (status, body) = query(&fixture, &page, &stamp, None, 7, Some(wire::Page::Removed(None)));
