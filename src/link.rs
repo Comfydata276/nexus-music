@@ -1008,6 +1008,7 @@ enum MenuRemove {
 fn menu_remove(goes: Option<Goes>, reachable: bool) -> MenuRemove {
     match goes {
         Some(Goes::Nowhere) => MenuRemove::Nothing,
+        Some(Goes::Host) => MenuRemove::ToCore,
         _ if reachable => MenuRemove::ToCore,
         _ => MenuRemove::Toast,
     }
