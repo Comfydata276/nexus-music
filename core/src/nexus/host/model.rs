@@ -28,12 +28,17 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::*;
-use crate::link::host::{Asked, Heard, Pressed, Route, Rule};
+use crate::link::host::{Asked, Claims, Heard, Pressed, Route, Rule, State};
 use crate::nexus::account::{DeviceId, SessionId};
 use crate::nexus::client;
 use crate::nexus::line::{Act, Sound, Word};
 
 const NEAR_MS: Time = 3_000;
+
+/// The line client hands its claim record up as it records each claim, as well as with each
+/// word (the lead's ruling of 21:30 says "with each word"). With words only, the model finds
+/// M3: `a_claim_written_between_a_word_and_the_turn_puts_the_stop_off`.
+const CLAIMS_BETWEEN_WORDS: bool = true;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Command {
@@ -84,6 +89,12 @@ pub(super) enum Action {
 struct Line {
     id: LineId,
     seq: u64,
+    /// The line client holds a state to report: the latest it was handed, unsent. A new socket
+    /// owes one, sent first thing once it judges (4.10).
+    owed: bool,
+    /// The line client's claim record for this socket, made at each write (the lead's ruling
+    /// of 21:30) and handed up with each word.
+    claims: Claims,
     /// Reports written and not yet delivered; each age was worked out at its write.
     outbox: VecDeque<Sound>,
     /// The server's one slot for the line, and the one word being written.
@@ -100,6 +111,9 @@ struct Device {
     /// The real device rule, core's `link/host.rs` (slice C22): what it reports and when, the
     /// stopping rule, the command fence, where a press goes.
     rule: Rule,
+    /// The latest state the rule handed the line client; kept across sockets, as the line
+    /// client keeps it.
+    policy: State,
     line: Option<Line>,
     /// It left on purpose: its line stays closed until it reconnects by choice.
     left: bool,
@@ -179,6 +193,7 @@ impl World {
                 phone: kind == 'P' || kind == 'Q',
                 in_car: false,
                 rule: Rule::new(device_id(i)),
+                policy: Rule::new(device_id(i)).state(),
                 line: None,
                 left: false,
                 act: None,
@@ -237,19 +252,41 @@ impl World {
     /// works out its age at the write, and tells the rule which number it went out under.
     fn report(&mut self, i: usize, leaving: bool) {
         let now = self.now;
+        let device = &mut self.devices[i];
+        let state = if leaving { Some(device.rule.leaving()) } else { device.rule.report(now as u64) };
+        let Some(state) = state else { return };
+        device.policy = state;
+        if let Some(line) = device.line.as_mut() {
+            line.owed = true;
+        }
+        self.write(i);
+    }
+
+    /// The line client writes the state it holds, once its socket judges (it has had a word):
+    /// numbered, its age worked out now, its claim recorded at the write.
+    fn write(&mut self, i: usize) {
+        let now = self.now;
         let unknown = self.ages == Ages::Unknown || (self.ages == Ages::Mixed && i % 2 == 1);
         let device = &mut self.devices[i];
         let Some(line) = device.line.as_mut() else { return };
-        let state = if leaving { device.rule.leaving() } else { device.rule.report(now as u64) };
-        let Some(state) = state else { return };
+        if !line.owed || line.newest.is_none() {
+            return;
+        }
+        line.owed = false;
         line.seq += 1;
-        let mut sound = state.sound(line.seq, now as u64);
+        let state = device.policy;
+        let mut sound = state.frame(line.seq, now as u64);
         if unknown {
             sound.age_ms = None;
         }
         line.outbox.push_back(sound);
-        let written = Heard::Written { line: client_line(line.id), seq: line.seq, state };
-        device.rule.heard(written, now as u64);
+        if let Some(act) = state.act.filter(|_| state.claims()) {
+            line.claims.claimed(act, line.seq);
+            if CLAIMS_BETWEEN_WORDS {
+                let claims = line.claims.clone();
+                device.rule.heard(Heard::Claims { line: client_line(line.id), claims }, now as u64);
+            }
+        }
     }
 
     /// The person made a press that can play, on device `i`.
@@ -304,7 +341,7 @@ impl World {
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
-        self.devices[i].line = Some(Line { id, seq: 0, outbox: VecDeque::new(), slot: None, wire: None, newest: None });
+        self.devices[i].line = Some(Line { id, seq: 0, owed: true, claims: Claims::default(), outbox: VecDeque::new(), slot: None, wire: None, newest: None });
         let now = self.now;
         self.devices[i].rule.heard(Heard::Ready(client_line(id)), now as u64);
         self.judge(Happened::Opened { line: id, device: device_id(i), session: session(i) });
@@ -331,11 +368,11 @@ impl World {
         let Some(line) = device.line.as_mut() else { return Ok(()) };
         let Some(word) = line.wire.take() else { return Ok(()) };
         line.newest = Some(word.clone());
-        let heard = Heard::Word(client_line(line.id), word);
+        let heard = Heard::Word { line: client_line(line.id), word, claims: line.claims.clone() };
         let now = self.now;
         device.rule.heard(heard, now as u64);
-        // After the first word on a socket the rule owes how it stands (4.2).
-        self.report(i, false);
+        // After the first word on a socket the line reports the state it holds (4.2, 4.10).
+        self.write(i);
         Ok(())
     }
 
@@ -665,6 +702,8 @@ impl World {
                 }
                 self.close_line(i, Cause::DeviceClosed);
                 self.devices[i].left = true;
+                // The next socket's first report is how the device stands, not leaving.
+                self.devices[i].policy = self.devices[i].rule.state();
             }
             Action::Restart => {
                 self.kept = Kept::new();
@@ -1130,3 +1169,45 @@ fn two_devices_every_order_deeper() {
 
 
 
+
+/// A claim written after a word arrived and before the player's turn: the turn must read the
+/// line's record as it stands then (the lead's ruling 1), not as it was handed with the word.
+#[test]
+fn a_claim_written_between_a_word_and_the_turn_puts_the_stop_off() {
+    let mut world = World::new("AP", Ages::Known);
+    let step = |world: &mut World, action: Action| {
+        assert!(world.enabled().contains(&action), "{action:?} is not enabled");
+        world.apply(action).unwrap();
+    };
+    for action in [Action::Press(1), Action::Sound(1), Action::DeliverReport(1), Action::DeliverReport(1)] {
+        if world.enabled().contains(&action) {
+            step(&mut world, action);
+        }
+    }
+    while world.devices[1].line.as_ref().is_some_and(|l| l.slot.is_some() || l.wire.is_some()) {
+        world.write_word(1);
+        world.deliver_word(1).unwrap();
+    }
+    assert_eq!(world.kept.seat().map(|s| s.device), Some(device_id(1)));
+    for action in [Action::Advance(4_000), Action::Press(0), Action::Sound(0)] {
+        step(&mut world, action);
+    }
+    while world.devices[0].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
+        world.deliver_report(0).unwrap();
+    }
+    assert_eq!(world.kept.seat().map(|s| s.device), Some(device_id(0)), "the later start won");
+    world.write_word(1);
+    world.deliver_word(1).unwrap();
+    assert!(world.would_stop(1), "the word has seen the phone's claim");
+    // The car connects before the player's turn: a report claiming the same activation is written.
+    step(&mut world, Action::CarOn(1));
+    assert_eq!(world.devices[1].line.as_ref().unwrap().outbox.len(), 1);
+    let stops = world.would_stop(1);
+    eprintln!("after the car report, the turn would stop the phone: {stops}");
+    if stops {
+        step(&mut world, Action::PlayerTurn(1));
+    }
+    let result = world.check_at_rest();
+    eprintln!("at rest: {result:?}");
+    assert_eq!(result, Ok(()));
+}

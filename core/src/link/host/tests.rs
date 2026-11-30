@@ -23,18 +23,34 @@ fn word(n: u64, host: Option<(u64, u64)>, seen: u64) -> Word {
     Word { n, device: host.map(|(d, _)| dev(d)), act: host.map(|(_, a)| act(a)), away: false, car: false, seen }
 }
 
+/// The line's claim record as the rule last had it handed up, for a line standing in.
+fn record(rule: &Rule, on: LineId) -> Claims {
+    rule.line.as_ref().filter(|current| current.id == on).map(|current| current.claims.clone()).unwrap_or_default()
+}
+
+/// The line hands up a word with its claim record.
+fn hear(rule: &mut Rule, on: LineId, word: Word, now: u64) {
+    let claims = record(rule, on);
+    rule.heard(Heard::Word { line: on, word, claims }, now);
+}
+
 /// A device with line 1 open and the server's first word (nobody the host) on it.
 fn judged() -> Rule {
     let mut rule = Rule::new(dev(ME));
     rule.heard(Heard::Ready(line(1)), 0);
-    rule.heard(Heard::Word(line(1), word(1, None, 0)), 0);
+    hear(&mut rule, line(1), word(1, None, 0), 0);
     rule
 }
 
-/// Takes the owed report, as the line would, and says it went out under `seq`.
+/// Takes the owed state, as the line would, writes it on line 1 under `seq`, records a claim
+/// there, and hands the record up.
 fn send(rule: &mut Rule, seq: u64, now: u64) -> Option<State> {
     let state = rule.report(now)?;
-    rule.heard(Heard::Written { line: line(1), seq, state }, now);
+    if let Some(act) = state.act.filter(|_| state.claims()) {
+        let mut claims = record(rule, line(1));
+        claims.claimed(act, seq);
+        rule.heard(Heard::Claims { line: line(1), claims }, now);
+    }
     Some(state)
 }
 
@@ -60,10 +76,10 @@ fn the_modes_say_how_they_speak() {
 #[test]
 fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
     let mut rule = sounding_here(11, 4);
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 77)), 3)), 300);
+    hear(&mut rule, line(1), word(2, Some((PC, 77)), 3), 300);
     assert_eq!(rule.due(), None, "the word has not seen the claim");
     assert_eq!(rule.turn(), None);
-    rule.heard(Heard::Word(line(1), word(3, Some((PC, 77)), 4)), 400);
+    hear(&mut rule, line(1), word(3, Some((PC, 77)), 4), 400);
     assert_eq!(rule.due(), Some(Stop { act: act(11), holding: false }));
     // Only on the player's turn.
     assert_eq!(rule.act(), Some(act(11)));
@@ -82,14 +98,14 @@ fn a_stop_never_touches_a_newer_local_activation() {
     rule.activate(act(21), 600, false, false);
     rule.sounding(true);
     send(&mut rule, 10, 700);
-    rule.heard(Heard::Word(line(1), word(4, Some((PC, 77)), 9)), 800);
+    hear(&mut rule, line(1), word(4, Some((PC, 77)), 9), 800);
     assert_eq!(rule.due(), None);
     assert_eq!(rule.turn(), None);
     assert_eq!(rule.act(), Some(act(21)));
     assert!(!rule.retired(act(21)) && !rule.retired(act(11)), "the first was ended here, not by the word");
     // Not yet claimed on the line either: nothing is stopped before it sounds.
     rule.activate(act(31), 900, false, false);
-    rule.heard(Heard::Word(line(1), word(5, Some((PC, 77)), 12)), 900);
+    hear(&mut rule, line(1), word(5, Some((PC, 77)), 12), 900);
     assert_eq!(rule.due(), None);
 }
 
@@ -102,10 +118,10 @@ fn the_latest_claim_decides_not_the_first() {
     let state = send(&mut rule, 3, 300).unwrap();
     assert!(state.car && state.sounding);
     // The answer to report 2: told to stop. Report 3 is already on its way.
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 77)), 2)), 310);
+    hear(&mut rule, line(1), word(2, Some((PC, 77)), 2), 310);
     assert_eq!(rule.due(), None);
     // Its answer: the phone is the host (line 6).
-    rule.heard(Heard::Word(line(1), word(3, Some((ME, 11)), 3)), 320);
+    hear(&mut rule, line(1), word(3, Some((ME, 11)), 3), 320);
     assert_eq!(rule.due(), None);
     assert_eq!(rule.authority(), Authority::Host { device: dev(ME), act: act(11), away: false, car: false });
 }
@@ -118,8 +134,8 @@ fn a_hold_is_a_claim_and_a_stop_drops_it() {
     rule.activate(act(5), 1_000, true, true);
     let state = send(&mut rule, 2, 1_100).expect("a hold is reported at once");
     assert!(state.holding && !state.sounding && state.deliberate);
-    assert_eq!(state.sound(2, 1_100).age_ms, Some(100), "the age from the press, at the write");
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 77)), 2)), 1_200);
+    assert_eq!(state.frame(2, 1_100).age_ms, Some(100), "the age from the press, at the write");
+    hear(&mut rule, line(1), word(2, Some((PC, 77)), 2), 1_200);
     assert_eq!(rule.turn(), Some(Stop { act: act(5), holding: true }));
 }
 
@@ -129,36 +145,56 @@ fn a_word_for_a_line_no_longer_current_changes_nothing() {
     let mut rule = sounding_here(11, 2);
     rule.heard(Heard::Ready(line(2)), 400);
     // The old line's word, arriving late, would have stopped it.
-    rule.heard(Heard::Word(line(1), word(9, Some((PC, 77)), 2)), 410);
+    hear(&mut rule, line(1), word(9, Some((PC, 77)), 2), 410);
     assert_eq!(rule.authority(), Authority::Unknown);
     assert_eq!(rule.due(), None);
-    // Nor does a write on the old line count as a claim on the new one.
-    rule.heard(Heard::Written { line: line(1), seq: 3, state: rule.state() }, 420);
-    rule.heard(Heard::Word(line(2), word(10, Some((PC, 77)), 0)), 430);
+    // Nor does the old line's claim record count on the new one.
+    rule.heard(Heard::Claims { line: line(1), claims: Claims::from(&[(act(11), 3)][..]) }, 420);
+    hear(&mut rule, line(2), word(10, Some((PC, 77)), 0), 430);
     assert_eq!(rule.due(), None, "no claim on this line yet");
     // An older line never replaces a newer one.
     rule.heard(Heard::Ready(line(1)), 440);
     assert_eq!(rule.authority(), Authority::Host { device: dev(PC), act: act(77), away: false, car: false });
     // A word that is not newer than the newest is not taken.
-    rule.heard(Heard::Word(line(2), word(10, None, 0)), 450);
+    hear(&mut rule, line(2), word(10, None, 0), 450);
     assert!(matches!(rule.authority(), Authority::Host { .. }));
 }
 
-/// 4.12: `no_report_before_the_first_word`.
+/// 4.12's `no_report_before_the_first_word` is the line client's (C21). The link hands its
+/// state over every time it changes, whatever the line's judging, so that the line's first
+/// report after a word (late or not) is the current state (the lead's ruling of 21:30).
 #[test]
-fn no_report_before_the_first_word() {
+fn the_state_is_handed_over_whatever_the_line_judges() {
     let mut rule = Rule::new(dev(ME));
     rule.activate(act(5), 0, false, false);
+    assert_eq!(rule.report(5), None, "a press that has not sounded is not a change to report");
     rule.sounding(true);
-    assert_eq!(rule.report(10), None, "no line");
+    assert!(rule.report(10).is_some_and(|state| state.sounding), "no line yet: handed over");
     rule.heard(Heard::Ready(line(1)), 20);
     assert_eq!(rule.judging(), Judging::Waiting);
-    assert_eq!(rule.report(30), None, "no word yet");
-    assert_eq!(rule.leaving(), None);
-    rule.heard(Heard::Word(line(1), word(1, None, 0)), 40);
-    let state = rule.report(50).expect("the first report after the first word");
-    assert!(state.sounding);
-    assert_eq!(rule.report(60), None, "once");
+    rule.paused();
+    assert!(rule.report(30).is_some_and(|state| !state.sounding), "no word yet: handed over");
+    assert!(rule.leaving().leaving);
+    hear(&mut rule, line(1), word(1, None, 0), 40);
+    assert_eq!(rule.report(50), None, "the line sends its first report itself, from the state it holds");
+}
+
+/// The lead's ruling of 21:30: a late first word turns judging on for that socket, after the
+/// five seconds; judging never turns off on the same socket.
+#[test]
+fn a_late_first_word_turns_judging_on() {
+    let mut rule = Rule::new(dev(ME));
+    rule.heard(Heard::Ready(line(1)), 0);
+    rule.heard(Heard::NotJudging(line(1)), 5_000);
+    assert_eq!(rule.judging(), Judging::No);
+    hear(&mut rule, line(1), word(1, Some((PC, 6)), 0), 30_000);
+    assert_eq!(rule.judging(), Judging::Yes);
+    assert_eq!(rule.shown(), Shown::There { device: dev(PC), car: false });
+    rule.heard(Heard::NotJudging(line(1)), 31_000);
+    assert_eq!(rule.judging(), Judging::Yes, "not back to unsupported on the same socket");
+    rule.heard(Heard::Ready(line(2)), 40_000);
+    rule.heard(Heard::NotJudging(line(2)), 45_000);
+    assert_eq!(rule.judging(), Judging::No, "a new socket checks afresh");
 }
 
 /// A server that does not judge: a single device, nothing reported, nothing obeyed.
@@ -170,7 +206,7 @@ fn a_line_with_no_first_word_is_a_single_device() {
     rule.activate(act(5), 5_000, false, false);
     rule.sounding(true);
     assert_eq!(rule.judging(), Judging::No);
-    assert_eq!(rule.report(5_100), None);
+    assert!(rule.report(5_100).is_some(), "handed to the line, which holds it");
     assert_eq!(rule.shown(), Shown::Nobody);
     assert_eq!(rule.route(Pressed::Transport), Route::Here);
     assert_eq!(rule.admits(Asked::Other), Err(NotHost));
@@ -185,11 +221,11 @@ fn a_line_with_no_first_word_is_a_single_device() {
 #[test]
 fn a_command_is_carried_out_only_by_the_host_checked_at_admission_and_at_apply() {
     let mut rule = judged();
-    rule.heard(Heard::Word(line(1), word(2, Some((ME, 5)), 0)), 0);
+    hear(&mut rule, line(1), word(2, Some((ME, 5)), 0), 0);
     assert_eq!(rule.admits(Asked::Other), Ok(()));
-    rule.heard(Heard::Word(line(1), word(3, Some((PC, 6)), 0)), 0);
+    hear(&mut rule, line(1), word(3, Some((PC, 6)), 0), 0);
     assert_eq!(rule.admits(Asked::Other), Err(NotHost), "the word changed before the apply");
-    rule.heard(Heard::Word(line(1), word(4, None, 0)), 0);
+    hear(&mut rule, line(1), word(4, None, 0), 0);
     assert_eq!(rule.admits(Asked::Other), Err(NotHost));
     // No word at all: nothing is carried out.
     assert_eq!(Rule::new(dev(ME)).admits(Asked::Other), Err(NotHost));
@@ -199,9 +235,9 @@ fn a_command_is_carried_out_only_by_the_host_checked_at_admission_and_at_apply()
 fn start_only_when_the_word_says_nobody() {
     let mut rule = judged();
     assert_eq!(rule.admits(Asked::Start), Ok(()));
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 6)), 0)), 0);
+    hear(&mut rule, line(1), word(2, Some((PC, 6)), 0), 0);
     assert_eq!(rule.admits(Asked::Start), Err(NotHost));
-    rule.heard(Heard::Word(line(1), word(3, Some((ME, 6)), 0)), 0);
+    hear(&mut rule, line(1), word(3, Some((ME, 6)), 0), 0);
     assert_eq!(rule.admits(Asked::Start), Ok(()), "the host plays what its player holds");
 }
 
@@ -209,11 +245,11 @@ fn start_only_when_the_word_says_nobody() {
 fn adopt_only_from_the_host() {
     let mut rule = judged();
     assert_eq!(rule.admits(Asked::Adopt { from: dev(PC) }), Err(NotHost), "nobody is the host");
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 6)), 0)), 0);
+    hear(&mut rule, line(1), word(2, Some((PC, 6)), 0), 0);
     assert_eq!(rule.admits(Asked::Adopt { from: dev(PC) }), Ok(()));
     assert_eq!(rule.admits(Asked::Adopt { from: dev(TABLET) }), Err(NotHost));
     // Away, the host is still the host named.
-    rule.heard(Heard::Word(line(1), Word { away: true, ..word(3, Some((PC, 6)), 0) }), 0);
+    hear(&mut rule, line(1), Word { away: true, ..word(3, Some((PC, 6)), 0) }, 0);
     assert_eq!(rule.admits(Asked::Adopt { from: dev(PC) }), Ok(()));
 }
 
@@ -221,16 +257,16 @@ fn adopt_only_from_the_host() {
 #[test]
 fn play_this_delivered_to_a_device_that_has_stopped_being_host_is_refused() {
     let mut rule = sounding_here(11, 2);
-    rule.heard(Heard::Word(line(1), word(2, Some((ME, 11)), 2)), 300);
+    hear(&mut rule, line(1), word(2, Some((ME, 11)), 2), 300);
     assert_eq!(rule.admits(Asked::Other), Ok(()), "admitted while it was the host");
-    rule.heard(Heard::Word(line(1), word(3, Some((PC, 77)), 2)), 400);
+    hear(&mut rule, line(1), word(3, Some((PC, 77)), 2), 400);
     assert_eq!(rule.admits(Asked::Other), Err(NotHost), "refused at the apply");
 }
 
 #[test]
 fn a_refused_play_gets_the_offer() {
     let mut rule = judged();
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 6)), 0)), 0);
+    hear(&mut rule, line(1), word(2, Some((PC, 6)), 0), 0);
     assert_eq!(rule.resolve(dev(PC), Reply::Refused, true), Some(Notice { trouble: Trouble::CouldNot, host: dev(PC), offer: true }));
     assert_eq!(rule.resolve(dev(PC), Reply::Refused, false), None, "a Pause refused: the view puts itself right");
     assert_eq!(rule.resolve(dev(PC), Reply::Done, true), None);
@@ -239,19 +275,19 @@ fn a_refused_play_gets_the_offer() {
     assert_eq!(rule.before_start(dev(PC), false, true), None, "a sounding host has nothing to start");
     assert_eq!(rule.before_start(dev(PC), true, false), None);
     // While the host holds the car's lease, no offer.
-    rule.heard(Heard::Word(line(1), Word { car: true, ..word(3, Some((PC, 6)), 0) }), 0);
+    hear(&mut rule, line(1), Word { car: true, ..word(3, Some((PC, 6)), 0) }, 0);
     assert_eq!(rule.resolve(dev(PC), Reply::NoAnswer, true), Some(Notice { trouble: Trouble::NotAnswering, host: dev(PC), offer: false }));
 }
 
 #[test]
 fn a_press_not_delivered_gets_the_offer() {
     let mut rule = judged();
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 6)), 0)), 0);
+    hear(&mut rule, line(1), word(2, Some((PC, 6)), 0), 0);
     for starts in [true, false] {
         assert_eq!(rule.resolve(dev(PC), Reply::NotDelivered, starts), Some(Notice { trouble: Trouble::DidNotGet, host: dev(PC), offer: true }));
     }
     // It stays for that press whatever the screen shows now.
-    rule.heard(Heard::Word(line(1), word(3, None, 0)), 0);
+    hear(&mut rule, line(1), word(3, None, 0), 0);
     assert_eq!(rule.resolve(dev(PC), Reply::NotDelivered, true).map(|n| (n.host, n.offer)), Some((dev(PC), true)));
 }
 
@@ -261,8 +297,8 @@ fn a_press_not_delivered_gets_the_offer() {
 fn nothing_starts_by_itself() {
     let mut rule = judged();
     for heard in [
-        Heard::Word(line(1), word(2, Some((ME, 6)), 0)),
-        Heard::Word(line(1), word(3, None, 0)),
+        Heard::Word { line: line(1), word: word(2, Some((ME, 6)), 0), claims: Claims::default() },
+        Heard::Word { line: line(1), word: word(3, None, 0), claims: Claims::default() },
         Heard::Closed(line(1)),
         Heard::Ready(line(2)),
         Heard::NotJudging(line(2)),
@@ -280,7 +316,7 @@ fn nothing_starts_by_itself() {
 #[test]
 fn in_the_car_shown_is_nobody_and_authority_is_the_word() {
     let mut rule = sounding_here(11, 2);
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 77)), 1)), 300);
+    hear(&mut rule, line(1), word(2, Some((PC, 77)), 1), 300);
     assert_eq!(rule.shown(), Shown::There { device: dev(PC), car: false });
     assert_eq!(rule.route(Pressed::Transport), Route::Host(dev(PC)));
     rule.car(true, 400);
@@ -290,10 +326,10 @@ fn in_the_car_shown_is_nobody_and_authority_is_the_word() {
     assert_eq!(rule.authority(), Authority::Host { device: dev(PC), act: act(77), away: false, car: false });
     assert_eq!(rule.admits(Asked::Other), Err(NotHost));
     // Its claim seen, the word not naming it: it stops, in the car too.
-    rule.heard(Heard::Word(line(1), word(3, Some((PC, 77)), 2)), 500);
+    hear(&mut rule, line(1), word(3, Some((PC, 77)), 2), 500);
     assert!(rule.turn().is_some());
     // As the host in the car, it obeys commands as the host.
-    rule.heard(Heard::Word(line(1), word(4, Some((ME, 12)), 3)), 600);
+    hear(&mut rule, line(1), word(4, Some((ME, 12)), 3), 600);
     assert_eq!(rule.admits(Asked::Other), Ok(()));
     assert_eq!(rule.shown(), Shown::Nobody);
 }
@@ -345,7 +381,7 @@ fn a_stall_and_recovery_keep_the_activation() {
     rule.sounding(true);
     send(&mut rule, 4, 400);
     assert_eq!(rule.act(), Some(act(11)));
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 77)), 3)), 500);
+    hear(&mut rule, line(1), word(2, Some((PC, 77)), 3), 500);
     assert_eq!(rule.due(), None, "the recovery's report is the latest claim");
 }
 
@@ -353,12 +389,12 @@ fn a_stall_and_recovery_keep_the_activation() {
 #[test]
 fn a_held_view_disables_the_transport_and_a_tapped_song_starts_here() {
     let mut rule = judged();
-    rule.heard(Heard::Word(line(1), Word { away: true, ..word(2, Some((PC, 6)), 0) }), 0);
+    hear(&mut rule, line(1), Word { away: true, ..word(2, Some((PC, 6)), 0) }, 0);
     assert_eq!(rule.shown(), Shown::Held { device: dev(PC) });
     assert_eq!(rule.route(Pressed::Transport), Route::Disabled);
     assert_eq!(rule.route(Pressed::Song), Route::Here);
     // Back: shown there.
-    rule.heard(Heard::Word(line(1), word(3, Some((PC, 6)), 0)), 0);
+    hear(&mut rule, line(1), word(3, Some((PC, 6)), 0), 0);
     assert_eq!(rule.route(Pressed::Song), Route::Host(dev(PC)));
     // This device's own line drops: held for ten seconds, then nobody.
     rule.heard(Heard::Closed(line(1)), 1_000);
@@ -370,10 +406,10 @@ fn a_held_view_disables_the_transport_and_a_tapped_song_starts_here() {
     assert_eq!(rule.shown(), Shown::Nobody);
     // A word on the new line decides at once.
     let mut rule = judged();
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 6)), 0)), 0);
+    hear(&mut rule, line(1), word(2, Some((PC, 6)), 0), 0);
     rule.heard(Heard::Closed(line(1)), 0);
     rule.heard(Heard::Ready(line(2)), 0);
-    rule.heard(Heard::Word(line(2), word(3, None, 0)), 0);
+    hear(&mut rule, line(2), word(3, None, 0), 0);
     assert_eq!(rule.shown(), Shown::Nobody);
     // A line that closes while this device or nobody was the host holds nothing.
     let mut rule = judged();
@@ -388,7 +424,7 @@ fn a_held_view_disables_the_transport_and_a_tapped_song_starts_here() {
 fn a_take_begun_while_following() {
     let mut rule = judged();
     send(&mut rule, 1, 0);
-    rule.heard(Heard::Word(line(1), word(2, Some((PC, 6)), 1)), 0);
+    hear(&mut rule, line(1), word(2, Some((PC, 6)), 1), 0);
     assert_eq!(rule.may_take_from(), Some(dev(PC)));
     assert!(!rule.may_give() && !rule.may_pick());
     // Pressed at 1,000; the queue loaded and the player started at 1,800.
@@ -398,11 +434,11 @@ fn a_take_begun_while_following() {
     rule.sounding(true);
     let state = send(&mut rule, 2, 2_000).unwrap();
     assert!(state.deliberate && state.sounding);
-    assert_eq!(state.sound(2, 2_000).age_ms, Some(1_000), "counted from the press");
+    assert_eq!(state.frame(2, 2_000).age_ms, Some(1_000), "counted from the press");
     // An answer that has not seen the claim does nothing.
-    rule.heard(Heard::Word(line(1), word(3, Some((PC, 6)), 1)), 2_050);
+    hear(&mut rule, line(1), word(3, Some((PC, 6)), 1), 2_050);
     assert_eq!(rule.due(), None);
-    rule.heard(Heard::Word(line(1), word(4, Some((ME, 9)), 2)), 2_100);
+    hear(&mut rule, line(1), word(4, Some((ME, 9)), 2), 2_100);
     assert_eq!(rule.shown(), Shown::Here);
     assert!(rule.may_give() && rule.may_pick());
     assert_eq!(rule.due(), None);
@@ -416,7 +452,7 @@ fn a_stale_take_is_stopped_like_any_start() {
     rule.activate(act(9), 1_000, true, false);
     rule.sounding(true);
     send(&mut rule, 2, 5_000);
-    rule.heard(Heard::Word(line(1), word(3, Some((TABLET, 4)), 2)), 5_100);
+    hear(&mut rule, line(1), word(3, Some((TABLET, 4)), 2), 5_100);
     assert_eq!(rule.turn(), Some(Stop { act: act(9), holding: false }));
 }
 
@@ -426,10 +462,10 @@ fn a_stale_take_is_stopped_like_any_start() {
 #[test]
 fn a_give_whose_takers_word_arrives_before_its_answer() {
     let mut rule = sounding_here(11, 2);
-    rule.heard(Heard::Word(line(1), word(2, Some((ME, 11)), 2)), 300);
+    hear(&mut rule, line(1), word(2, Some((ME, 11)), 2), 300);
     assert!(rule.may_give());
     // `adopt` sent to the PC. The PC carries it out and sounds; the judge's word arrives here.
-    rule.heard(Heard::Word(line(1), word(3, Some((PC, 40)), 2)), 900);
+    hear(&mut rule, line(1), word(3, Some((PC, 40)), 2), 900);
     assert_eq!(rule.turn(), Some(Stop { act: act(11), holding: false }));
     // A press here meanwhile makes a newer activation.
     rule.activate(act(12), 1_000, false, false);
@@ -452,9 +488,9 @@ fn a_paused_give_ends_the_old_hosting_by_the_word() {
     let mut rule = sounding_here(11, 2);
     rule.paused();
     send(&mut rule, 3, 300);
-    rule.heard(Heard::Word(line(1), word(2, Some((ME, 11)), 3)), 310);
+    hear(&mut rule, line(1), word(2, Some((ME, 11)), 3), 310);
     assert_eq!(rule.due(), None);
-    rule.heard(Heard::Word(line(1), word(3, Some((PC, 40)), 3)), 900);
+    hear(&mut rule, line(1), word(3, Some((PC, 40)), 3), 900);
     // The latest claim was report 2 (sounding); report 3 was quiet.
     assert_eq!(rule.turn(), Some(Stop { act: act(11), holding: false }));
     assert!(rule.retired(act(11)));
@@ -472,15 +508,16 @@ fn the_owed_report_goes_to_the_line() {
     let mut out = Out(Vec::new());
     let mut rule = judged();
     rule.report_to(&mut out, 0);
-    rule.report_to(&mut out, 0);
-    assert_eq!(out.0.len(), 1, "the first word's report, once");
+    assert!(out.0.is_empty(), "nothing has changed");
     rule.activate(act(3), 10, false, false);
     rule.report_to(&mut out, 20);
-    assert_eq!(out.0.len(), 1, "a buffering press is not reported");
+    assert!(out.0.is_empty(), "a buffering press is not reported");
     rule.sounding(true);
     rule.report_to(&mut out, 30);
+    rule.report_to(&mut out, 30);
+    assert_eq!(out.0.len(), 1, "once for each change");
     assert_eq!(out.0.last().map(|s| (s.act, s.sounding)), Some((Some(act(3)), true)));
-    let leaving = rule.leaving().unwrap();
+    let leaving = rule.leaving();
     assert!(leaving.leaving && leaving.sounding);
 }
 
@@ -493,10 +530,32 @@ fn the_writer_fence_is_bounded() {
         rule.activate(act(a), 0, false, false);
         rule.sounding(true);
         send(&mut rule, seq, 0);
-        rule.heard(Heard::Word(line(1), word(seq + 1, Some((PC, 99)), seq)), 0);
+        hear(&mut rule, line(1), word(seq + 1, Some((PC, 99)), seq), 0);
         assert!(rule.turn().is_some());
         seq += 2;
     }
     assert!(rule.retired(act(40)) && rule.retired(act(25)));
     assert!(!rule.retired(act(1)));
+}
+
+/// The model's M1 and M2: a new press replacing an activation the line was last handed is
+/// handed over at once, so the server never names an activation this device no longer holds.
+#[test]
+fn a_new_press_is_handed_over_when_the_last_state_named_an_activation() {
+    let mut rule = sounding_here(11, 2);
+    rule.activate(act(12), 300, false, false);
+    let state = rule.report(300).expect("M1: the old sound has stopped");
+    assert_eq!((state.act, state.sounding, state.holding), (Some(act(12)), false, false));
+    rule.paused();
+    assert_eq!(rule.report(310), None, "nothing more: it never sounded");
+    // M2: quiet before the press.
+    let mut rule = sounding_here(11, 2);
+    rule.paused();
+    send(&mut rule, 3, 300);
+    rule.activate(act(12), 400, false, false);
+    assert!(rule.report(400).is_some_and(|state| state.act == Some(act(12)) && !state.sounding));
+    // With nothing handed before, a press is not handed over until it sounds.
+    let mut rule = judged();
+    rule.activate(act(12), 400, false, false);
+    assert_eq!(rule.report(400), None);
 }

@@ -57,7 +57,8 @@ impl Mode {
 }
 
 /// "This is my state now", for the line client to report (4.2). Only the latest unsent one
-/// matters.
+/// matters, and the line paces the reports: hand it over every time it changes. (C21's
+/// `LineReport` has the same members; this becomes that type when C21 is merged.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct State {
     pub act: Option<Act>,
@@ -69,7 +70,7 @@ pub struct State {
     pub leaving: bool,
     /// The instant the start was made, on the clock that counts through sleep: the age is
     /// worked out from it when the frame is written. None with no activation.
-    pub started_ms: Option<u64>,
+    pub started_at_ms: Option<u64>,
 }
 
 impl State {
@@ -78,13 +79,14 @@ impl State {
         self.act.is_some() && (self.sounding || self.holding)
     }
 
-    /// The frame, with its number on the line and its age worked out at `now_ms` (the write).
-    pub fn sound(&self, seq: u64, now_ms: u64) -> Sound {
+    /// The frame, with its number on the line and its age worked out at `now_ms` (the write),
+    /// as the line client makes it: a start in the future is an unknown age.
+    pub fn frame(&self, seq: u64, now_ms: u64) -> Sound {
         Sound {
             seq,
             act: self.act,
             sounding: self.sounding,
-            age_ms: self.act.and(self.started_ms).map(|at| now_ms.saturating_sub(at)),
+            age_ms: self.act.and(self.started_at_ms).and_then(|at| now_ms.checked_sub(at)),
             car: self.car,
             deliberate: self.deliberate,
             holding: self.holding,
@@ -93,24 +95,59 @@ impl State {
     }
 }
 
-/// What the line hands up, strictly in order (C21). Until C21's types land this is C22's own
-/// shape with the same meaning.
+/// The line's record of its claims (the lead's ruling of 21:30): for each activation, the
+/// number of the latest report written on this socket that claimed it, as sounding or as
+/// holding. It is kept by the line client, recorded at the write, and handed up with each
+/// word; the link reads the record as last handed up and keeps none of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Claims(Vec<(Act, u64)>);
+
+impl Claims {
+    /// The line records a report written under `seq` that claims `act`.
+    pub fn claimed(&mut self, act: Act, seq: u64) {
+        match self.0.iter_mut().find(|(known, _)| *known == act) {
+            Some((_, at)) => *at = (*at).max(seq),
+            None => self.0.push((act, seq)),
+        }
+    }
+
+    /// The latest report on this socket that claimed `act`.
+    pub fn latest(&self, act: Act) -> Option<u64> {
+        self.0.iter().find(|(known, _)| *known == act).map(|(_, at)| *at)
+    }
+}
+
+impl From<&[(Act, u64)]> for Claims {
+    fn from(claims: &[(Act, u64)]) -> Self {
+        let mut record = Claims::default();
+        for (act, seq) in claims {
+            record.claimed(*act, *seq);
+        }
+        record
+    }
+}
+
+/// What the line hands up, strictly in order (C21). Until C21's final shape lands this is
+/// C22's own, with the same meaning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Heard {
     /// A socket that asked for words had Ready. It does not judge until its first word.
     Ready(LineId),
-    /// No word came within five seconds of Ready: this server does not judge (4.10).
+    /// No word came within five seconds of Ready: this server does not judge, for now (4.10).
+    /// A late first word on the same socket still turns judging on (the lead's ruling of
+    /// 21:30); judging never turns off on the same socket.
     NotJudging(LineId),
-    /// A word from the server on that line.
-    Word(LineId, Word),
-    /// A report went out on that line with this number.
-    Written { line: LineId, seq: u64, state: State },
+    /// A word from the server on that line, with the line's claim record as it stands.
+    Word { line: LineId, word: Word, claims: Claims },
+    /// The line's claim record as it stands, when the line hands it up between words.
+    Claims { line: LineId, claims: Claims },
     /// The line closed.
     Closed(LineId),
 }
 
-/// What the line is asked to send: the state to report now (4.2). C21's line client numbers
-/// it, stamps its age at the write, and replaces an older unsent one with it.
+/// What the line is handed: this device's state, every time it changes (4.2). The line client
+/// numbers it, stamps its age at the write, paces the writes, replaces an older unsent state
+/// with it, and keeps it while the line does not judge.
 pub trait HostLine {
     fn report(&mut self, state: State);
 }
@@ -244,9 +281,8 @@ struct Current {
     id: LineId,
     judging: Judging,
     newest: Option<Word>,
-    /// The latest report on this line that claimed the current activation (the lead's
-    /// ruling 1: latest, not first).
-    claim: Option<(Act, u64)>,
+    /// The line's claim record, as it last handed it up.
+    claims: Claims,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,7 +309,7 @@ pub struct Rule {
     car: Car,
     retired: VecDeque<Act>,
     owed: bool,
-    /// The last report taken on this line named an activation.
+    /// The last state handed to the line named an activation.
     reported: bool,
     renew_at: Option<u64>,
 }
@@ -303,37 +339,29 @@ impl Rule {
                     if let Some(old) = self.line.take() {
                         self.drop_line(old, now_ms);
                     }
-                    self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None, claim: None });
-                    self.reported = false;
+                    self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None, claims: Claims::default() });
                 }
             }
             Heard::NotJudging(line) => {
-                if let Some(current) = self.line.as_mut().filter(|current| current.id == line && current.newest.is_none()) {
+                if let Some(current) = self.line.as_mut().filter(|current| current.id == line && current.judging == Judging::Waiting) {
                     current.judging = Judging::No;
                     self.dropped = None;
                 }
             }
-            Heard::Word(line, word) => {
+            Heard::Word { line, word, claims } => {
                 let Some(current) = self.line.as_mut().filter(|current| current.id == line) else { return };
+                current.claims = claims;
                 if current.newest.as_ref().is_some_and(|newest| word.n <= newest.n) {
                     return;
                 }
-                if current.newest.is_none() {
-                    // After the server's first word on a socket, the device says how it stands.
-                    self.owed = true;
-                }
+                // The first word, even after the five seconds, turns judging on.
                 current.judging = Judging::Yes;
                 current.newest = Some(word);
                 self.dropped = None;
             }
-            Heard::Written { line, seq, state } => {
-                let Some(play) = self.play else { return };
-                if let Some(current) = self.line.as_mut().filter(|current| current.id == line)
-                    && state.claims()
-                    && state.act == Some(play.act)
-                    && current.claim.is_none_or(|(act, at)| act != play.act || seq > at)
-                {
-                    current.claim = Some((play.act, seq));
+            Heard::Claims { line, claims } => {
+                if let Some(current) = self.line.as_mut().filter(|current| current.id == line) {
+                    current.claims = claims;
                 }
             }
             Heard::Closed(line) => {
@@ -360,9 +388,6 @@ impl Rule {
     /// over), and the new one is reported at once (4.2; the model's M1 and M2).
     pub fn activate(&mut self, act: Act, started_ms: u64, deliberate: bool, paused: bool) {
         self.play = Some(Playing { act, started_ms, deliberate, sounding: false, holding: paused });
-        if let Some(current) = self.line.as_mut() {
-            current.claim = None;
-        }
         if paused || self.reported {
             self.owed = true;
         }
@@ -460,19 +485,20 @@ impl Rule {
                 car: self.car.in_car,
                 deliberate: play.deliberate,
                 leaving: false,
-                started_ms: Some(play.started_ms),
+                started_at_ms: Some(play.started_ms),
             },
-            None => State { act: None, sounding: false, holding: false, car: self.car.in_car, deliberate: false, leaving: false, started_ms: None },
+            None => State { act: None, sounding: false, holding: false, car: self.car.in_car, deliberate: false, leaving: false, started_at_ms: None },
         }
     }
 
-    /// Whether a report is owed and may be sent: no report before the line's first word
-    /// (4.10). The owed report stays owed until the line can take it.
+    /// Whether the state has changed since it was last handed to the line (or a renewal is
+    /// due). It is handed over whatever the line's judging: the line holds it, and sends it
+    /// first thing once it judges (4.10).
     pub fn owed(&self) -> bool {
-        self.owed && self.judging() == Judging::Yes
+        self.owed
     }
 
-    /// The report owed now, if any; it is no longer owed once taken.
+    /// The state to hand the line now, if it is owed; it is no longer owed once taken.
     pub fn report(&mut self, now_ms: u64) -> Option<State> {
         if !self.owed() {
             return None;
@@ -491,9 +517,9 @@ impl Rule {
         }
     }
 
-    /// The report written just before the device closes its line on purpose (4.2, 4.8).
-    pub fn leaving(&self) -> Option<State> {
-        (self.judging() == Judging::Yes).then(|| State { leaving: true, ..self.state() })
+    /// The state handed over just before the device closes its line on purpose (4.2, 4.8).
+    pub fn leaving(&self) -> State {
+        State { leaving: true, ..self.state() }
     }
 
     pub fn judging(&self) -> Judging {
@@ -511,14 +537,15 @@ impl Rule {
 
     /// The stopping rule (the lead's ruling 1): the activation now playing is to stop when
     /// the newest word on the current line does not name this device the host under it, and
-    /// that word's `seen` is at or past the latest report on this line that claimed it.
+    /// that word's `seen` is at or past the latest report on this line that claimed it (read
+    /// from the line's record).
     pub fn due(&self) -> Option<Stop> {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
-        let (act, claim) = current.claim?;
+        let claim = current.claims.latest(play.act)?;
         let named = word.device == Some(self.me) && word.act == Some(play.act);
-        (act == play.act && word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding })
+        (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding })
     }
 
     /// The player's turn: checked again against the activation playing now. The stopped
@@ -528,9 +555,6 @@ impl Rule {
     pub fn turn(&mut self) -> Option<Stop> {
         let stop = self.due()?;
         self.play = None;
-        if let Some(current) = self.line.as_mut() {
-            current.claim = None;
-        }
         if self.retired.len() == RETIRED_KEPT {
             self.retired.pop_front();
         }
