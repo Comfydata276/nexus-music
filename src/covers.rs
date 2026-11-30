@@ -92,7 +92,7 @@ impl Covers {
             let dir = self.dir.clone();
             ctl.art_pool.spawn(move || {
                 let loaded = load(&client, &dir, &key.0, size);
-                post(move |ctl| ctl.covers.finish(ctl, key, size, loaded));
+                post(move |ctl| ctl.covers.finish(ctl, key, loaded));
             });
         }
         picture
@@ -126,7 +126,7 @@ impl Covers {
         self.tints.borrow().get(id).copied().unwrap_or(Color::from_rgb_u8(0x3a, 0x30, 0x52))
     }
 
-    fn finish(&self, ctl: &Controller, key: Key, size: CoverSize, loaded: Option<Loaded>) {
+    fn finish(&self, ctl: &Controller, key: Key, loaded: Option<Loaded>) {
         self.pending.borrow_mut().remove(&key);
         match loaded {
             Some(loaded) => {
@@ -134,11 +134,18 @@ impl Covers {
                 self.tints.borrow_mut().insert(key.0.clone(), Color::from_rgb_u8(r, g, b));
                 let entry = Entry {
                     image: Image::from_rgba8_premultiplied(loaded.pixels),
-                    edge: size.edge(),
+                    edge: loaded.edge,
                     footprint: loaded.footprint,
                     used: self.clock.get(),
                 };
-                self.failed.borrow_mut().remove(&key);
+                if loaded.upgrade_pending {
+                    self.failed.borrow_mut().insert(key.clone(), Instant::now());
+                    slint::Timer::single_shot(RETRY_AFTER, || {
+                        crate::controller::with(|ctl| ctl.covers.redraw(ctl));
+                    });
+                } else {
+                    self.failed.borrow_mut().remove(&key);
+                }
                 let replaced = self.cache.borrow_mut().insert(key, entry);
                 let mut usage = self.usage.get();
                 if let Some(entry) = replaced {
@@ -237,6 +244,8 @@ struct Loaded {
     pixels: SharedPixelBuffer<Rgba8Pixel>,
     tint: [u8; 3],
     footprint: Footprint,
+    edge: u32,
+    upgrade_pending: bool,
 }
 
 fn file_name(id: &str, bucket: u32) -> String {
@@ -287,14 +296,23 @@ fn cover_file(client: &Client, dir: &Path, id: &str, size: u32) -> Option<(Vec<u
     fetched.map(|bytes| (bytes, path))
 }
 
+fn decode(client: &Client, dir: &Path, id: &str, source: u32) -> Option<image::DynamicImage> {
+    let (bytes, path) = cover_file(client, dir, id, source)?;
+    let decoded = image::load_from_memory(&bytes).ok();
+    if decoded.is_none() {
+        let _ = fs::remove_file(&path);
+    }
+    decoded
+}
+
 fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Option<Loaded> {
     let source = size.source();
-    let (bytes, path) = cover_file(client, dir, id, source).or_else(|| {
-        (source != size.old_source()).then(|| cover_file(client, dir, id, size.old_source())).flatten()
-    })?;
-    let Ok(decoded) = image::load_from_memory(&bytes) else {
-        let _ = fs::remove_file(&path);
-        return None;
+    let old_source = size.old_source();
+    let (decoded, fallback) = match decode(client, dir, id, source) {
+        Some(decoded) => (decoded, false),
+        None if source != old_source && !id.starts_with("https://") && !id.starts_with("http://") =>
+            (decode(client, dir, id, old_source)?, true),
+        None => return None,
     };
     let tint = dominant_colour(&decoded);
     let previous_bytes = size.previous_bytes(decoded.width(), decoded.height());
@@ -317,7 +335,9 @@ fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Option<Loaded
     }
     let pixels = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), width, height);
     let footprint = Footprint { bytes: pixels.as_bytes().len(), previous_bytes };
-    Some(Loaded { pixels, tint, footprint })
+    let upgrade_pending = fallback && width.min(height) < size.edge();
+    let edge = if upgrade_pending { width.min(height) } else { size.edge() };
+    Some(Loaded { pixels, tint, footprint, edge, upgrade_pending })
 }
 
 /// Makes sure a cover is in the disk cache and returns where. Used for the Windows media
@@ -453,6 +473,42 @@ mod tests {
             assert_eq!(covers.cache.borrow().len(), 122);
             assert_eq!(covers.usage.get().bytes, footprint.bytes * 122);
         }
+    }
+
+    #[test]
+    fn a_larger_source_can_replace_a_disk_fallback() {
+        let dir = std::env::temp_dir().join(format!("nexus-cover-upgrade-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let save = |edge| {
+            image::RgbImage::from_pixel(edge, edge, image::Rgb([40, 90, 130]))
+                .save_with_format(dir.join(file_name("al-1", edge)), image::ImageFormat::Png)
+                .unwrap();
+        };
+        let client = Client::new("http://127.0.0.1:9", "tester", "");
+        let size = CoverSize::new(680, 800);
+        let covers = Covers::new(dir.clone());
+        let key = ("al-1".to_owned(), size.bucket());
+
+        save(640);
+        let fallback = load(&client, &dir, &key.0, size).unwrap();
+        assert!(fallback.upgrade_pending);
+        assert_eq!(fallback.edge, 640);
+        covers.cache.borrow_mut().insert(key.clone(), Entry {
+            image: Image::from_rgba8_premultiplied(fallback.pixels),
+            edge: fallback.edge,
+            footprint: fallback.footprint,
+            used: 0,
+        });
+        let (image, ready) = covers.remembered(&key, size, 1);
+        assert_eq!(image.size().width, 640);
+        assert!(!ready);
+
+        save(1280);
+        let larger = load(&client, &dir, &key.0, size).unwrap();
+        assert!(!larger.upgrade_pending);
+        assert_eq!(larger.edge, size.edge());
+        assert_eq!(larger.pixels.width(), size.edge());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
