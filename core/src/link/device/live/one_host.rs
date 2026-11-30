@@ -36,10 +36,19 @@ pub(super) struct HostSide {
     /// A move taken here (a take, or an `adopt` carried out) that has not sounded yet, the
     /// device it came from, and when it gives up (4.7, "a taker's sound within 20 s").
     pub(super) arriving: Option<(Act, Option<DeviceId>, u64)>,
+    /// The player has been handed the give-up of that move (sent once; LATER 5).
+    pub(super) arriving_stop_sent: bool,
     /// A move from here to a row, under way: the row's device, the press, and until when the
     /// row shows it as moving.
     pub(super) moving_to: std::cell::Cell<Option<(DeviceId, Nonce, u64)>>,
+    /// `host_turn` has handed the player the stop for this activation.
+    pub(super) stop_sent: std::cell::Cell<Option<Act>>,
+    /// A declined stop is tried again from this time.
+    pub(super) stop_retry_at: std::cell::Cell<Option<u64>>,
 }
+
+/// A stop the player declined is tried again this long after.
+pub const STOP_RETRY_MS: u64 = 1_000;
 
 /// The offer taken (4.6): the deliberate start made here, and what to play. None: this
 /// device's own player, as for a plain Play.
@@ -57,7 +66,13 @@ pub(super) struct PressNotice {
     notice: Notice,
     /// What was tapped, for the offer to play it here; none for a plain Play.
     tapped: Option<Adopt>,
+    /// When the words were first seen on a poll: they go fifteen seconds later.
+    since_ms: Option<u64>,
 }
+
+/// Words under the controls, and their offer, go this long after they appeared (the lead's
+/// ruling of 1 Dec, W20 walk 3).
+pub const TROUBLE_MS: u64 = 15_000;
 
 /// What the offer plays here: what was tapped, or (none) this device's own player.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -121,6 +136,9 @@ pub struct HostView {
     pub offer_play: Option<OfferPlay>,
     /// The muted line in Settings, when the server does not judge.
     pub settings: String,
+    /// The host's player as last seen (song, place, queue), to show behind the controls: kept
+    /// while the view is held, after the host's place has left the roster (W20 walk 2).
+    pub host_player: Option<RemoteView>,
 }
 
 /// A fixed mixing function: a new number from the run's random seed for each activation.
@@ -137,7 +155,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, moving_to: Default::default() });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default() });
         device
     }
 
@@ -211,11 +229,30 @@ impl LiveDevice {
     /// A person's act here that starts sound or different music (4.1): a press, a tapped song,
     /// the offer taken (`deliberate`), Play in the car. `started_ms` is the press, on the clock
     /// that counts through sleep. The activation is for the writer's fence.
+    ///
+    /// Made while the player is sounding (as core last heard), the new activation is sounding
+    /// from the start, and is reported so (round 3, MUST 2): the app tells core
+    /// `host_sounding(false)` if the player stopped sounding for it.
     pub fn activated(&mut self, deliberate: bool, paused: bool, started_ms: u64) -> Option<Act> {
         let act = self.mint()?;
-        self.host_rule_mut()?.activate(act, started_ms, deliberate, paused);
+        let sounding = self.host_rule()?.state().sounding;
+        let rule = self.host_rule_mut()?;
+        rule.activate(act, started_ms, deliberate, paused);
+        if sounding && !paused {
+            rule.sounding(true);
+        }
         self.host_clear_trouble();
         Some(act)
+    }
+
+    /// An activation core made while the player's facts say it is sounding its queue is
+    /// sounding from the start (round 3, MUST 2: a Jump with no gap in sound).
+    pub(super) fn sounding_if_player_is(&mut self, facts: LiveFacts) {
+        if facts.playing && facts.sounding_queue == Some(facts.queue_number)
+            && let Some(rule) = self.host_rule_mut()
+        {
+            rule.sounding(true);
+        }
     }
 
     /// The player confirms sound, or has lost it.
@@ -252,18 +289,34 @@ impl LiveDevice {
     }
 
     /// The stopping rule, asked without acting (4.4): the activation the word has stopped.
+    ///
+    /// The stop returned is handed to the player: from now its activation is not claimed, and
+    /// `host_stopped(act, true)` commits it whatever arrives meanwhile (round 3, MUST 1). Asked
+    /// again before it finishes, it gives the same stop.
     pub fn host_stop_due(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
-        self.host_rule()?.due(latest_claim)
+        let rule = self.host_rule()?;
+        if let Some(stop) = rule.stopping() {
+            return Some(stop);
+        }
+        let stop = rule.due(latest_claim)?;
+        rule.hand_stop(stop);
+        Some(stop)
     }
 
     /// The app says whether its player has stopped the activation `host_stop_due` named (the
     /// lead's ask of 1 Dec, review MUST 3): only then is the stop committed (retired,
     /// reported); otherwise it stays due for the next turn.
     pub fn host_stopped(&mut self, act: Act, stopped: bool, latest_claim: LatestClaim<'_>) -> Option<(Stop, Vec<LiveEffect>)> {
-        if !stopped || self.host_stop_due(latest_claim)?.act != act {
+        if !stopped {
+            // Declined: the claim resumes; the stop is handed again on a later turn.
+            self.host_rule_mut()?.stop_declined(act);
             return None;
         }
-        let stop = self.host_rule_mut()?.turn(latest_claim)?;
+        // A stop not handed through `host_stop_due` is handed now, if it is due.
+        if self.host_rule()?.stopping().is_none() {
+            self.host_stop_due(latest_claim)?;
+        }
+        let stop = self.host_rule_mut()?.stop_finished(act)?;
         let said = stop.deliberate.then(|| LiveEffect::Say(words::MOVED_ELSEWHERE.into()));
         Some((stop, said.into_iter().collect()))
     }
@@ -282,16 +335,29 @@ impl LiveDevice {
             }
             return;
         }
-        let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
-        if carried == Carried::Changed {
-            self.rule.moved();
+        // As with a stop: given up only once the player has stopped. The give-up is handed to
+        // the player once; a declined one is tried again after a short wait, and one the player
+        // is still finishing is looked at again then, never at the past deadline (LATER 5).
+        let sent = self.host.as_ref().is_some_and(|side| side.arriving_stop_sent);
+        if !sent {
+            let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
+            if carried == Carried::Changed {
+                self.rule.moved();
+            }
+            if let Some(side) = self.host.as_mut() {
+                side.arriving_stop_sent = carried != Carried::Refused;
+            }
         }
-        // As with a stop: given up only once the player has stopped; else tried again.
-        if carried == Carried::Refused || turn.player.facts().playing {
+        if turn.player.facts().playing {
+            let again = turn.now_ms.saturating_add(STOP_RETRY_MS);
+            if let Some(side) = self.host.as_mut() {
+                side.arriving = Some((act, from, again));
+            }
             return;
         }
         if let Some(side) = self.host.as_mut() {
             side.arriving = None;
+            side.arriving_stop_sent = false;
         }
         if let Some(rule) = self.host_rule_mut() {
             rule.ended();
@@ -335,7 +401,8 @@ impl LiveDevice {
     }
 
     pub fn host_deadline(&self) -> Option<u64> {
-        self.host_rule()?.next_deadline()
+        let retry = self.host.as_ref()?.stop_retry_at.get();
+        [self.host_rule()?.next_deadline(), retry].into_iter().flatten().min()
     }
 
     /// The player's turn (4.4): if the word has stopped the activation playing now, its
@@ -346,14 +413,39 @@ impl LiveDevice {
     /// meanwhile." (4.7).
     /// The stop is committed (retired, reported) only once the player's intent has ended; a
     /// stop the player declines stays due and is tried again on the next turn (review MUST 3).
+    ///
+    /// The stop is handed to the player once; while the player finishes it (an asynchronous
+    /// stop) it is not sent again, and a declined stop is tried again after `STOP_RETRY_MS`
+    /// (round 3, LATER 5).
     pub fn host_turn(&mut self, turn: &mut LiveTurn<'_>, latest_claim: LatestClaim<'_>) -> Option<(Stop, Vec<LiveEffect>)> {
-        let due = self.host_stop_due(latest_claim)?;
-        let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
-        if carried == Carried::Changed {
-            self.rule.moved();
+        if self.host.as_ref()?.stop_retry_at.get().is_some_and(|at| turn.now_ms < at) {
+            return None;
         }
-        let stopped = carried != Carried::Refused && !turn.player.facts().playing;
-        self.host_stopped(due.act, stopped, latest_claim)
+        let due = self.host_stop_due(latest_claim)?;
+        let side = self.host.as_ref()?;
+        if side.stop_sent.get() != Some(due.act) {
+            side.stop_sent.set(Some(due.act));
+            let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
+            if carried == Carried::Changed {
+                self.rule.moved();
+            }
+            if carried == Carried::Refused {
+                if let Some(side) = self.host.as_ref() {
+                    side.stop_sent.set(None);
+                    side.stop_retry_at.set(Some(turn.now_ms.saturating_add(STOP_RETRY_MS)));
+                }
+                return self.host_stopped(due.act, false, latest_claim);
+            }
+        }
+        if turn.player.facts().playing {
+            // Still stopping: finished on a later turn.
+            return None;
+        }
+        if let Some(side) = self.host.as_ref() {
+            side.stop_sent.set(None);
+            side.stop_retry_at.set(None);
+        }
+        self.host_stopped(due.act, true, latest_claim)
     }
 
     /// The writer's fence: this activation was stopped by the word.
@@ -385,6 +477,12 @@ impl LiveDevice {
             let peer = session.peers.values().find(|peer| peer.device == device)?;
             Some((session.line.account_generation, device, peer.name.clone(), peer.state.as_ref().and_then(|heard| heard.view.clone())))
         });
+        // The host shown has changed: its words under the controls go (W20 walk 3).
+        if self.selection.as_ref().map(|selection| selection.device) != wanted
+            && let Some(side) = self.host.as_ref()
+        {
+            *side.trouble.borrow_mut() = None;
+        }
         // The host shown has changed: what waited for the old one is not sent to it; a start
         // among it is resolved under its own press (found by the harness, seed 754).
         if let Some(old) = self.selection.as_ref().map(|selection| selection.device).filter(|old| wanted != Some(*old))
@@ -467,18 +565,22 @@ impl LiveDevice {
             if matches!(command, Command::Adopt(_)) && let Some(side) = self.host.as_mut() {
                 // The sound is due 20 s after the loading began.
                 side.arriving = Some((act, Some(from), now_ms.saturating_add(START_MS)));
+                side.arriving_stop_sent = false;
             }
         }
     }
 
-    /// A take ("This phone") loaded here: a deliberate start, its age from the press (4.7).
-    pub(super) fn took(&mut self, paused: bool, pressed_ms: u64, from: DeviceId) {
+    /// A take ("This phone") loaded here: a deliberate start, its age from the press (4.7). Its
+    /// twenty seconds to sound run from the load, as a give's do (LATER 4); the load itself
+    /// comes within the thirty seconds of the whole move from the press (`finish_pull`).
+    pub(super) fn took(&mut self, paused: bool, pressed_ms: u64, from: DeviceId, loaded_ms: u64) {
         if let Some(act) = self.mint()
             && let Some(rule) = self.host_rule_mut()
         {
             rule.activate(act, pressed_ms, true, paused);
             if !paused && let Some(side) = self.host.as_mut() {
-                side.arriving = Some((act, Some(from), pressed_ms.saturating_add(START_MS)));
+                side.arriving = Some((act, Some(from), loaded_ms.saturating_add(START_MS)));
+                side.arriving_stop_sent = false;
             }
         }
     }
@@ -492,6 +594,23 @@ impl LiveDevice {
         if reply != Reply::Done && side.moving_to.get().is_some_and(|(_, moving, _)| moving == press) {
             side.moving_to.set(None);
         }
+        // Any later press of the person's that succeeds clears older words (W20 walk 3).
+        if reply == Reply::Done && side.newest_any.get() == Some(press) {
+            let mut trouble = side.trouble.borrow_mut();
+            if trouble.as_ref().is_some_and(|shown| shown.press != press) {
+                *trouble = None;
+            }
+        }
+        // A start that did not get through, on a device whose own take is under way, or (a plain
+        // Play or Jump) on a device that is now the host and sounding: the words would name a
+        // host it has replaced and the offer would duplicate its music (LATER 7). Nothing is
+        // said. A tapped song keeps its words and its offer (it is different music), and so
+        // does a host holding paused music (the offer is the person's way to play).
+        let duplicate = tapped.is_none()
+            && side.rule.as_ref().is_some_and(|rule| rule.shown() == Shown::Here && rule.state().sounding);
+        if starts && reply != Reply::Done && (duplicate || self.take_under_way()) {
+            return;
+        }
         let newest = if starts { side.newest_press.get() } else { side.newest_any.get() };
         if newest != Some(press) {
             return;
@@ -500,7 +619,7 @@ impl LiveDevice {
             return;
         }
         match side.rule.as_ref().and_then(|rule| rule.resolve(host, reply, starts)) {
-            Some(notice) => *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped }),
+            Some(notice) => *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped, since_ms: None }),
             None => {
                 let mut trouble = side.trouble.borrow_mut();
                 if trouble.as_ref().is_some_and(|shown| shown.press == press) {
@@ -533,8 +652,16 @@ impl LiveDevice {
         let Some(heard) = self.peer(target).and_then(|peer| peer.state.as_ref()).filter(|heard| heard.fresh(now_ms)) else { return false };
         let Some(notice) = rule.before_start(target.device, heard.state.can_start.unwrap_or(true), heard.state.playing) else { return false };
         side.newest_press.set(Some(press));
-        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped: None });
+        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped: None, since_ms: None });
         true
+    }
+
+    /// This device is taking the music from the host: its press waits, its queue is asked for,
+    /// or it is loading.
+    pub fn take_under_way(&self) -> bool {
+        self.pull.is_some() || self.session.as_ref().is_some_and(|session| session.peers.values().any(|peer|
+            peer.look.as_ref().is_some_and(|sent| matches!(sent.purpose, Purpose::Pull { .. }))
+                || peer.pressed.iter().any(|press| matches!(press.action, PressAction::PlayHere(_)))))
     }
 
     /// A press towards the host was made: it is the newest.
@@ -558,6 +685,11 @@ impl LiveDevice {
         }
     }
 
+    /// The press the words under the controls belong to, if any.
+    pub fn host_trouble_press(&self) -> Option<Nonce> {
+        self.host.as_ref()?.trouble.borrow().as_ref().map(|shown| shown.press)
+    }
+
     /// The person took the offer, or the words were seen: they go.
     pub fn host_clear_trouble(&self) {
         if let Some(side) = self.host.as_ref() {
@@ -569,23 +701,44 @@ impl LiveDevice {
     pub(super) fn host_answer_deadline(&self) -> Option<u64> {
         let session = self.session.as_ref().filter(|_| self.one_host_mode())?;
         let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
-        session.peers.values()
+        let sent = session.peers.values()
             .filter_map(|peer| peer.outgoing.as_ref())
             .filter(|sent| sent.starts && showing != Some(sent.id.nonce))
-            .map(|sent| sent.sent_ms.saturating_add(NO_ANSWER_MS))
-            .min()
+            .map(|sent| sent.pressed_ms.saturating_add(NO_ANSWER_MS));
+        let waiting = session.peers.values()
+            .flat_map(|peer| peer.pressed.iter())
+            .filter(|press| press.action.starts() && showing != Some(press.nonce))
+            .map(|press| press.pressed_ms.saturating_add(NO_ANSWER_MS));
+        let words = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().and_then(|shown| shown.since_ms))
+            .map(|since| since.saturating_add(TROUBLE_MS));
+        sent.chain(waiting).chain(words).min()
     }
 
     /// One-host mode, on the poll: a press that starts music, sent to the host and not
     /// answered in five seconds, says the host isn't answering; the press stays out until its
     /// time limit, and a late answer replaces the words (4.6).
     pub(super) fn host_poll(&self, now_ms: u64) {
+        // Words under the controls go fifteen seconds after they appeared.
+        if let Some(side) = self.host.as_ref() {
+            let mut trouble = side.trouble.borrow_mut();
+            match trouble.as_mut().map(|shown| *shown.since_ms.get_or_insert(now_ms)) {
+                Some(since) if now_ms >= since.saturating_add(TROUBLE_MS) => *trouble = None,
+                _ => {}
+            }
+        }
         let Some(session) = self.session.as_ref().filter(|_| self.one_host_mode()) else { return };
         for peer in session.peers.values() {
-            if let Some(sent) = peer.outgoing.as_ref().filter(|sent| sent.starts && now_ms >= sent.sent_ms.saturating_add(NO_ANSWER_MS)) {
+            // Five seconds from the press (LATER 6), sent or still waiting behind a busy host.
+            if let Some(sent) = peer.outgoing.as_ref().filter(|sent| sent.starts && now_ms >= sent.pressed_ms.saturating_add(NO_ANSWER_MS)) {
                 let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
                 if showing != Some(sent.id.nonce) {
                     self.resolved_press(sent.id.nonce, sent.id.peer.device, Reply::NoAnswer, true, sent.tapped.clone());
+                }
+            }
+            for press in peer.pressed.iter().filter(|press| press.action.starts() && now_ms >= press.pressed_ms.saturating_add(NO_ANSWER_MS)) {
+                let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
+                if showing != Some(press.nonce) {
+                    self.resolved_press(press.nonce, peer.device, Reply::NoAnswer, true, press.action.tapped());
                 }
             }
         }
@@ -609,6 +762,14 @@ impl LiveDevice {
             self.rule.carried(carrying, false, None);
             return out;
         }
+        // A start at a paused player that may not be started from elsewhere (4.8) is refused,
+        // whatever else it accepts.
+        let starts_paused = !facts.playing && matches!(work.command, Command::Play | Command::PlayThis(_) | Command::Start | Command::Jump { .. });
+        if starts_paused && !turn.player.can_start() {
+            self.rule.carried(carrying, false, None);
+            self.reply(id, LiveAnswer::Refused(Why::Cannot), &mut out);
+            return out;
+        }
         let loads = matches!(work.command, Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_));
         let carried = turn.player.carry_out(&Self::for_the_player(&work.command), &ready, work.command.chosen_by());
         let changed = if loads { turn.player.facts().queue_number != facts.queue_number } else { carried == Carried::Changed };
@@ -616,6 +777,7 @@ impl LiveDevice {
         if changed {
             let now_playing = turn.player.facts().playing;
             self.carried_activation(&work.command, facts.playing, now_playing, work.admitted_ms, id.peer.device, turn.now_ms);
+            self.sounding_if_player_is(turn.player.facts());
         }
         let answer = match (carried, ready) {
             _ if loads && !changed => LiveAnswer::Refused(Why::Cannot),
@@ -757,6 +919,7 @@ impl LiveDevice {
             offer,
             offer_play,
             settings: if rule.judging() == Judging::No { words::SERVER_DOES_NOT_JUDGE.into() } else { String::new() },
+            host_player: shown_host.and_then(|_| self.view(now_ms, authorized)),
         })
     }
 

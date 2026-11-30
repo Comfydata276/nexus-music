@@ -288,6 +288,12 @@ pub struct Rule {
     /// The app is closing the line on purpose (quit, sign-out): every state handed over says
     /// `leaving` until the next socket's Ready.
     leave: bool,
+    /// The stop handed to the player and not finished yet (round 3, MUST 1): reports no longer
+    /// claim its activation, and it is committed when the player has stopped, whatever arrives
+    /// meanwhile. (A cell: handing a stop over is a question asked of the rule.)
+    stopping: std::cell::Cell<Option<Stop>>,
+    /// The last state handed to the line claimed its activation.
+    claimed: bool,
     renew_at: Option<u64>,
 }
 
@@ -303,7 +309,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, leave: false, renew_at: None }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -375,6 +381,11 @@ impl Rule {
     /// device names one it no longer holds (that sound has stopped, or that hold or pause is
     /// over), and the new one is reported at once (4.2; the model's M1 and M2).
     pub fn activate(&mut self, act: Act, started_ms: u64, deliberate: bool, paused: bool) {
+        // Music started again while a stop was being carried out is a new activation, made
+        // after that stop commits.
+        if let Some(stop) = self.stopping.get() {
+            self.commit_stop(stop);
+        }
         self.play = Some(Playing { act, started_ms, deliberate, sounding: false, holding: paused });
         if paused || self.reported {
             self.owed = true;
@@ -465,11 +476,13 @@ impl Rule {
 
     /// How this device stands now.
     pub fn state(&self) -> State {
+        // An activation whose stop is being carried out is claimed no more.
+        let stopping = self.stopping.get().is_some_and(|stop| self.play.is_some_and(|play| play.act == stop.act));
         match self.play {
             Some(play) => State {
                 act: Some(play.act),
-                sounding: play.sounding,
-                holding: play.holding && !play.sounding,
+                sounding: play.sounding && !stopping,
+                holding: play.holding && !play.sounding && !stopping,
                 car: self.car.in_car,
                 deliberate: play.deliberate,
                 leaving: self.leave,
@@ -483,7 +496,8 @@ impl Rule {
     /// due). It is handed over whatever the line's judging: the line holds it, and sends it
     /// first thing once it judges (4.10).
     pub fn owed(&self) -> bool {
-        self.owed
+        // A claim handed over and withdrawn since (a stop handed to the player) is owed.
+        self.owed || (self.claimed && !self.state().claims())
     }
 
     /// The state to hand the line now, if it is owed; it is no longer owed once taken.
@@ -495,6 +509,7 @@ impl Rule {
         self.renew_at = self.renewing().then(|| now_ms.saturating_add(RENEW_MS));
         let state = self.state();
         self.reported = state.act.is_some();
+        self.claimed = state.claims();
         Some(state)
     }
 
@@ -563,6 +578,47 @@ impl Rule {
         self.retired.push_back(stop.act);
         self.owed = true;
         Some(stop)
+    }
+
+    /// The stop is handed to the player (`LiveDevice::host_stop_due`): from now its activation
+    /// is not claimed, and it commits when the player has stopped.
+    pub fn hand_stop(&self, stop: Stop) {
+        self.stopping.set(Some(stop));
+    }
+
+    /// The stop handed to the player and not finished yet.
+    pub fn stopping(&self) -> Option<Stop> {
+        self.stopping.get()
+    }
+
+    /// The player declined the stop: the claim resumes, and the stop may be handed again.
+    pub fn stop_declined(&mut self, act: Act) {
+        if self.stopping.get().is_some_and(|stop| stop.act == act) {
+            self.stopping.set(None);
+            self.owed = true;
+        }
+    }
+
+    /// The player has stopped the activation it was handed: committed, whatever arrived
+    /// meanwhile (a new claim, a new word).
+    pub fn stop_finished(&mut self, act: Act) -> Option<Stop> {
+        let stop = self.stopping.get().filter(|stop| stop.act == act)?;
+        self.commit_stop(stop);
+        Some(stop)
+    }
+
+    fn commit_stop(&mut self, stop: Stop) {
+        self.stopping.set(None);
+        if self.play.is_some_and(|play| play.act == stop.act) {
+            self.play = None;
+        }
+        if !self.retired.contains(&stop.act) {
+            if self.retired.len() == RETIRED_KEPT {
+                self.retired.pop_front();
+            }
+            self.retired.push_back(stop.act);
+        }
+        self.owed = true;
     }
 
     /// The writer's fence: this activation was stopped by the word, and must not save.
