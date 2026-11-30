@@ -151,6 +151,10 @@ pub struct Kept {
     n: u64,
     seat: Option<Seat>,
     lines: BTreeMap<LineId, Line>,
+    /// The device and activation that last lost the seat by the fifteen minutes. A holding
+    /// report alone never takes the seat again for that pair (the re-check's MUST 2). One pair,
+    /// replaced by the next expiry.
+    expired: Option<(DeviceId, Act)>,
 }
 
 impl Default for Kept {
@@ -161,7 +165,7 @@ impl Default for Kept {
 
 impl Kept {
     pub fn new() -> Self {
-        Self { n: 0, seat: None, lines: BTreeMap::new() }
+        Self { n: 0, seat: None, lines: BTreeMap::new(), expired: None }
     }
 
     /// For tests of the counter's end: a record whose word counter has reached `n`.
@@ -248,6 +252,9 @@ impl Kept {
         let Some(seat) = &mut self.seat else { return };
         let away_over = seat.away_until.is_some_and(|until| now >= until);
         let quiet_over = !seat.sounding && seat.quiet_since.is_some_and(|since| now >= since.saturating_add(QUIET_MS));
+        if quiet_over {
+            self.expired = Some((seat.device, seat.act));
+        }
         if away_over || quiet_over {
             self.vacate(tell);
         } else if seat.lease_until.is_some_and(|until| now >= until) {
@@ -386,7 +393,10 @@ impl Kept {
         // 4. Not sounding: a holding report takes a seat that is empty or away, or quiet
         // with an earlier start. Anything else changes nothing.
         if !sound.sounding {
-            let takes = holding && (open || seat.is_some_and(|seat| !seat.sounding && later(start, seat.start)));
+            // A paused activation that has already had its fifteen minutes does not hold its way
+            // back in; a new paused move is a new activation, and real sound is always eligible.
+            let renewed = self.expired == Some((device, act));
+            let takes = holding && !renewed && (open || seat.is_some_and(|seat| !seat.sounding && later(start, seat.start)));
             if takes {
                 self.take(device, line, session, sound, act, start, now, tell);
                 return decided(4, Outcome::Host);

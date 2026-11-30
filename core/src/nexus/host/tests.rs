@@ -1074,3 +1074,44 @@ fn a_fresh_claim_near_a_quiet_host_takes_its_seat_even_a_little_earlier() {
     rig.open('B');
     assert_eq!(rig.report('B', sounding(1).at(s(9))), d(8, Hosts));
 }
+
+/// a42, the re-check's MUST 2 (the lead's ruling of 19:20): a holding report in flight at the
+/// fifteen-minute expiry does not give the same paused activation another fifteen minutes.
+#[test]
+fn a_paused_take_does_not_renew_itself_past_its_fifteen_minutes() {
+    let setup = || {
+        let mut rig = Rig::hosted("AP", 'A', s(1));
+        rig.report('A', quiet(1));
+        rig.at(s(2));
+        assert_eq!(rig.report('P', holding(1).at(s(2))), d(4, Hosts));
+        assert_eq!(rig.seat().quiet_since, Some(s(2)));
+        rig
+    };
+    let expiry = s(2) + QUIET_MS;
+    // The report judged at the instant, before the timer has run: the judge expires first.
+    let mut rig = setup();
+    rig.now = expiry;
+    assert_eq!(rig.report('P', holding(1).car()), d(4, Nothing));
+    assert_eq!(rig.host(), None);
+    // The report arriving after the expiry word was made.
+    let mut rig = setup();
+    rig.at(expiry);
+    assert_eq!(rig.word('P').device, None, "the expiry word");
+    assert_eq!(rig.report('P', holding(1).car()), d(4, Nothing));
+    assert_eq!(rig.host(), None);
+    assert_eq!(rig.kept().due(), None, "no new fifteen minutes");
+    // Judged a moment before the expiry it is the host's own report and changes nothing.
+    let mut rig = setup();
+    rig.at(expiry - 1);
+    assert_eq!(rig.report('P', holding(1).car()), d(2, Nothing));
+    assert_eq!(rig.seat().quiet_since, Some(s(2)));
+    rig.at(expiry);
+    assert_eq!(rig.host(), None);
+    // A new paused move is a new activation, and real sound is always eligible.
+    let mut rig = setup();
+    rig.at(expiry);
+    assert_eq!(rig.report('P', holding(2).at(expiry)), d(4, Hosts));
+    let mut rig = setup();
+    rig.at(expiry);
+    assert_eq!(rig.report('P', sounding(1)), d(5, Hosts));
+}
