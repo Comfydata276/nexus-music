@@ -7,13 +7,26 @@
 #   --dry-run  makes every check, then says what it would build and publish, and stops.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+fail() { echo "$*" >&2; exit 1; }
 dry=""
 if [ "${1:-}" = "--dry-run" ]; then dry=1; shift; fi
 notes="${1:-}"
-if [ -z "$notes" ] || [ ! -s "$notes" ]; then
-  echo "Give a file with the release notes: scripts/release-beta [--dry-run] <notes file>" >&2
-  exit 1
+if [ -z "$notes" ] || [ "$notes" = "-" ] || [ ! -f "$notes" ] || [ ! -s "$notes" ]; then
+  fail "Give a file with the release notes: scripts/release-beta [--dry-run] <notes file>"
 fi
+notes="$(realpath "$notes")"
+
+# The one repository the app updates from (core's REPO): every check and the publish go
+# to it, whatever gh's own default or GH_REPO say.
+repo="$(sed -n 's/^pub const REPO: &str = "\([A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]*\)";$/\1/p' core/src/update.rs)"
+[ -n "$repo" ] || fail "Couldn't read the repository from core/src/update.rs. Nothing was published."
+origin="$(git config --get remote.origin.url || true)"
+case "$origin" in
+  "https://github.com/$repo" | "https://github.com/$repo.git" | "git@github.com:$repo" | "git@github.com:$repo.git" \
+    | "ssh://git@github.com/$repo" | "ssh://git@github.com/$repo.git") ;;
+  *) fail "This checkout's origin is ${origin:-not set}, not github.com/$repo, where the app looks for updates." ;;
+esac
+export GH_REPO="$repo" GH_HOST=github.com
 version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
 if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "The version in Cargo.toml ($version) isn't three numbers, so the updater would pass it over." >&2
@@ -28,16 +41,13 @@ branch="$(git symbolic-ref --quiet --short HEAD)" || {
   echo "This checkout isn't on a branch. Check out the branch the beta is built from." >&2
   exit 1
 }
-git fetch -q origin "$branch" || {
-  echo "Branch $branch isn't on GitHub. Push it before releasing." >&2
-  exit 1
-}
-if [ "$(git rev-parse HEAD)" != "$(git rev-parse FETCH_HEAD)" ]; then
-  echo "This commit isn't what's on GitHub's $branch branch. Push it before releasing." >&2
-  exit 1
-fi
 commit="$(git rev-parse HEAD)"
-if gh release view "v$version" >/dev/null 2>&1; then
+# The branch itself (refs/heads/), never a tag of the same name.
+heads="$(git ls-remote origin "refs/heads/$branch")" || fail "Couldn't ask GitHub for its branches. Nothing was published."
+pushed="$(awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }' <<<"$heads")"
+[ -n "$pushed" ] || fail "Branch $branch isn't on GitHub. Push it before releasing."
+[ "$pushed" = "$commit" ] || fail "This commit isn't what's on GitHub's $branch branch. Push it before releasing."
+if gh release view "v$version" --repo "$repo" >/dev/null 2>&1; then
   echo "Version $version is already released. Bump the version in Cargo.toml." >&2
   exit 1
 fi
@@ -55,7 +65,7 @@ fi
 
 title="Nexus Music $version (beta)"
 files=("dist/NexusMusic-Setup-$version.exe" "dist/NexusMusic-$version-portable.exe")
-publish=(gh release create "v$version" "${files[@]}" --target "$commit" --prerelease --latest=false
+publish=(gh release create "v$version" "${files[@]}" --repo "$repo" --target "$commit" --prerelease --latest=false
   --title "$title" --notes-file "$notes")
 if [ -n "$dry" ]; then
   echo "All checks passed for $version at $commit on $branch. Would now run:"
