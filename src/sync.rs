@@ -477,8 +477,8 @@ pub fn looked(id: &str, answer: ApiResult<Song>) -> Looked {
 }
 
 impl Controller {
-    fn sync_on(&self) -> bool {
-        self.legacy_sharing.allowed() && self.settings.borrow().sync && self.client().is_some() && !self.is_offline()
+    pub(crate) fn sync_on(&self) -> bool {
+        self.legacy_sharing.allowed() && self.client().is_some() && !self.is_offline()
             && shared::legacy_service_allowed()
     }
 

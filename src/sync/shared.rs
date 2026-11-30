@@ -89,7 +89,6 @@ struct Released {
     server: String,
     username: String,
     choices: nexus_core::step::Choices,
-    enabled: bool,
     added: nexus_core::notes::Kept,
 }
 
@@ -97,7 +96,7 @@ impl Released {
     fn take(settings: &config::Settings, added: &Path) -> io::Result<Self> {
         Ok(Self {
             revision: 0, server: settings.server.clone(), username: settings.username.clone(),
-            choices: settings.choices.clone(), enabled: settings.sync, added: crate::added::Added::read_released(added)?,
+            choices: settings.choices.clone(), added: crate::added::Added::read_released(added)?,
         })
     }
 
@@ -145,7 +144,7 @@ impl Entry {
             Some(source) => {
                 let released = config::Settings {
                     server: source.server, username: source.username, choices: source.choices,
-                    sync: source.enabled, ..Default::default()
+                    ..Default::default()
                 };
                 Profile::adopt(self.scope, folder, self.legacy.as_ref(), &released, source.added)
             }
@@ -1053,7 +1052,7 @@ mod tests {
 
     #[test]
     fn account_explains_missing_sharing_capability_for_new_and_kept_profiles() {
-        assert_eq!(profile::mode(false, true, Some(false)), Mode::Released);
+        assert_eq!(profile::mode(false, true, Some(false)), Mode::Paused);
         assert_eq!(profile::mode(true, true, Some(false)), Mode::Paused);
         assert_eq!(sharing_capability_note(Some(false)), "Sharing is unavailable. This server doesn't offer device linking.");
         assert!(sharing_capability_note(None).contains("waiting"));
@@ -1113,7 +1112,7 @@ mod tests {
             (vec!["same".into(), "same".into()], SeedError::DuplicateKey),
         ];
         for (index, (pins, reason)) in cases.into_iter().enumerate() {
-            let mut settings = config::Settings { server: "https://music.example.org".into(), username: "wren".into(), sync: true, ..Default::default() };
+            let mut settings = config::Settings { server: "https://music.example.org".into(), username: "wren".into(), ..Default::default() };
             settings.choices.agreed.pins = pins;
             settings.choices.agreed.pins_at = 10;
             let mut legacy = Legacy::of(&settings);
@@ -1173,12 +1172,43 @@ mod tests {
     }
 
     #[test]
+    fn a_new_account_keeps_edits_in_its_draft_until_the_server_offers_sharing() {
+        let root = std::env::temp_dir().join(format!("w19-paused-draft-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let notes = root.join("playlist-added.json");
+        let settings = config::Settings::default();
+        let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
+            device: DeviceId::new(1).unwrap(), restore: 0 };
+        let entry = Entry { scope, life: 0, path: root.join("owner"), legacy: None, kept: false };
+        let folder = config::person_folder(&scope.backend.to_hex(), scope.account.get());
+        assert_eq!(profile::mode(entry.kept, true, Some(false)), Mode::Paused);
+
+        let mut draft = entry.adopted(&folder, &settings, &notes, false).unwrap();
+        draft.choose(nexus_core::step::Change::Theme("Rose".into()), 20).unwrap();
+        draft.keep(&entry.draft()).unwrap();
+        assert!(!entry.path.exists());
+        let reopened = entry.adopted(&folder, &settings, &notes, false).unwrap();
+        assert_eq!(reopened.shown().theme, "Rose");
+
+        assert_eq!(profile::mode(entry.kept, true, Some(true)), Mode::Shared);
+        let Cutover::Kept(profile) = entry.commit_cutover(25).unwrap() else { panic!("seed refused") };
+        assert_eq!(profile.choices.theme, "Rose");
+        Store::with(&entry.path, |store| {
+            assert!(store.profile.outbox.pending().iter().any(|edit| matches!(
+                edit.item(), nexus_core::nexus::record::Item::Theme { name } if name == "Rose"
+            )));
+            Ok(())
+        }).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_draft_cannot_seed_choices_older_than_the_released_writer() {
         let root = std::env::temp_dir().join(format!("w12-fresh-{}-{}", std::process::id(), fastrand::u64(..)));
         std::fs::create_dir_all(&root).unwrap();
         let added = root.join("playlist-added.json");
         let mut settings = config::Settings {
-            server: "https://music.example.org".into(), username: "wren".into(), sync: true,
+            server: "https://music.example.org".into(), username: "wren".into(),
             ..Default::default()
         };
         let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
@@ -1212,10 +1242,9 @@ mod tests {
         let owner = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
             device: DeviceId::new(1).unwrap(), restore: 0 };
         let other = Scope { account: AccountId::new(2).unwrap(), ..owner };
-        let mut settings = config::Settings {
-            server: "https://music.example.org".into(), username: "wren".into(), sync: false,
-            ..Default::default()
-        };
+        let mut settings: config::Settings = serde_json::from_str(
+            r#"{"server":"https://music.example.org","username":"wren","sync":false}"#,
+        ).unwrap();
         settings.choices.agreed.pins = vec!["p".into()];
         settings.choices.agreed.pins_at = 20;
         let mut legacy = Legacy::of(&settings);
@@ -1231,7 +1260,16 @@ mod tests {
         let owner_profile = first.adopted(&folder, &settings, &added, false).unwrap();
         assert_eq!(owner_profile.shown().pins, ["p"]);
         assert_eq!(owner_profile.added.lists["p"]["s"].times, [10, 20]);
-        assert!(!owner_profile.enabled);
+        assert!(owner_profile.enabled);
+        assert!(serde_json::to_value(&settings).unwrap().get("sync").is_none());
+        // A checkpoint written by an older app can also contain the old preference.
+        let archive = root.join("sharing-released-source.json");
+        let mut released: serde_json::Value = serde_json::from_slice(&std::fs::read(&archive).unwrap()).unwrap();
+        released["enabled"] = false.into();
+        std::fs::write(&archive, serde_json::to_vec(&released).unwrap()).unwrap();
+        let reopened = first.adopted(&folder, &settings, &added, true).unwrap();
+        assert!(reopened.enabled);
+        assert_eq!(reopened.shown().pins, ["p"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

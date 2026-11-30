@@ -188,8 +188,6 @@ pub struct Settings {
     /// What this device is called in the person's list of devices at the Nexus server; empty
     /// for the computer's name.
     pub device_name: String,
-    /// Share the queue, pins and so on with the app on other devices.
-    pub sync: bool,
     /// A made-up name for this device, so it can tell its own saved queue from others'.
     pub device_id: String,
     /// The id of the playlist that holds what's shared between devices, once known.
@@ -271,7 +269,6 @@ impl Default for Settings {
             cache_ahead: 3,
             request_singles: true,
             device_name: String::new(),
-            sync: true,
             device_id: String::new(),
             sync_playlist: String::new(),
             pins_at: 0,

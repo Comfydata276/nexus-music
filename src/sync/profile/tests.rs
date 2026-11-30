@@ -347,7 +347,6 @@ fn the_released_choices_and_date_notes_follow_only_the_r1_owner() {
     let mut settings = crate::config::Settings {
         server: "https://music.example.org".to_string(),
         username: "lantern".to_string(),
-        sync: true,
         choices: draft(true).choices,
         ..Default::default()
     };
@@ -528,7 +527,7 @@ fn a_losing_save_clears_only_its_own_choice_and_requests_a_read_once() {
 fn a_cutover_requires_verified_capability_and_is_permanent_for_that_profile() {
     assert_eq!(mode(false, false, Some(true)), Mode::Released);
     assert_eq!(mode(false, true, None), Mode::AwaitHello);
-    assert_eq!(mode(false, true, Some(false)), Mode::Released);
+    assert_eq!(mode(false, true, Some(false)), Mode::Paused);
     assert_eq!(mode(false, true, Some(true)), Mode::Shared);
 
     for capability in [None, Some(false), Some(true)] {
