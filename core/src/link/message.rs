@@ -225,6 +225,8 @@ pub enum Why {
     Nothing,
     /// One-host mode: the device asked is not the host its newest word names (D2 4.5).
     NotHost,
+    /// One-host mode: `start` reached a device with nothing in its player.
+    Empty,
 }
 
 impl Why {
@@ -237,11 +239,12 @@ impl Why {
             Why::Cannot => "cannot",
             Why::Nothing => "nothing",
             Why::NotHost => "not_host",
+            Why::Empty => "empty",
         }
     }
 
     fn read(text: &str) -> Option<Why> {
-        [Why::Changed, Why::Busy, Why::Late, Why::Invalid, Why::Cannot, Why::Nothing, Why::NotHost].into_iter().find(|why| why.text() == text)
+        [Why::Changed, Why::Busy, Why::Late, Why::Invalid, Why::Cannot, Why::Nothing].into_iter().find(|why| why.text() == text)
     }
 }
 
