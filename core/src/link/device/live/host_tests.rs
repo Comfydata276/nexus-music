@@ -938,3 +938,26 @@ fn a_take_is_timed_from_its_press_through_the_wait_for_a_full() {
     assert!(state.deliberate && state.sounding);
     assert_eq!(state.started_at_ms, Some(NOW), "timed from the press");
 }
+
+/// Review MUST 7, the reviewer's trace: A sounds and an app calls the public `give`. B loads
+/// the queue and answers `done` before it sounds; A still has its own host word. Nothing
+/// marks or pauses A; if B never sounds, A plays on.
+#[test]
+fn the_legacy_give_cannot_pause_the_host() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut a, &mut b, 130);
+    let b_peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    let give = a.turn(NOW, |device, turn| device.give(b_peer, nonce(131), turn)).expect("an adopt is sent");
+    let LiveEffect::Send { peer: asked, .. } = &give else { unreachable!() };
+    assert!(String::from_utf8_lossy(asked.payload.bytes()).contains(r#""adopt""#));
+    let (id, _) = work(&b.receive(&pc(), give));
+    let mut done = b.finish(id);
+    assert_eq!(answer(&done), Some(LiveAnswer::Done));
+    let after = a.receive(&phone(), take_send(&mut done));
+    assert!(after.iter().all(|effect| !matches!(effect, LiveEffect::WriteMark(_) | LiveEffect::PauseMarked(_))), "{after:?}");
+    assert!(a.player.facts.playing && a.player.applies.is_empty(), "A plays on");
+    assert_eq!(a.host_turn(), None, "its own word still names it");
+}

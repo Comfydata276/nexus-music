@@ -495,6 +495,32 @@ impl LiveDevice {
     /// `start` there; with this device the host, give it the music (`adopt`, paused if it is).
     pub fn pick(&mut self, target: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(rule) = self.host_rule() else { return Vec::new() };
+        match rule.authority() {
+            Authority::Nobody => self.send_move(target, Command::Start, nonce, turn),
+            Authority::Host { device, .. } if Some(device) == rule.me() => self.one_host_give(target, nonce, turn),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The one-host give (4.7): `adopt` with this device's queue, `paused` if it is paused. No
+    /// mark and no pause here: the judge's word, having seen the taker's claim, ends this
+    /// device's sound.
+    pub(super) fn one_host_give(&mut self, target: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        if !self.host_rule().is_some_and(|rule| rule.may_give()) {
+            return Vec::new();
+        }
+        self.catch_up(turn);
+        let facts = turn.player.facts();
+        let handed = turn.player.handed();
+        let name = self.peer(target).map(|peer| peer.name.clone()).unwrap_or_default();
+        let Some((adopt, _)) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context) else {
+            return vec![LiveEffect::Say(words::cannot_play_there(&name))];
+        };
+        let command = if facts.playing { Command::Adopt(adopt) } else { Command::AdoptPaused(adopt) };
+        self.send_move(target, command, nonce, turn)
+    }
+
+    fn send_move(&mut self, target: LivePeer, command: Command, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else { return Vec::new() };
         if !self.authorized(target, turn) {
             return vec![LiveEffect::Say(words::gone(&name, self.here))];
@@ -504,26 +530,13 @@ impl LiveDevice {
         {
             return vec![LiveEffect::Say(words::update_to_control(&name, theirs, self.here, true))];
         }
-        let command = match rule.authority() {
-            Authority::Nobody => Command::Start,
-            Authority::Host { device, .. } if Some(device) == rule.me() => {
-                self.catch_up(turn);
-                let facts = turn.player.facts();
-                let handed = turn.player.handed();
-                let Some((adopt, _)) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context) else {
-                    return vec![LiveEffect::Say(words::cannot_play_there(&name))];
-                };
-                if facts.playing { Command::Adopt(adopt) } else { Command::AdoptPaused(adopt) }
-            }
-            _ => return Vec::new(),
-        };
         let Some(against) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.against) else {
             return vec![LiveEffect::Say(words::LOOKING_FOR_IT.into())];
         };
         let say = matches!(command, Command::Adopt(_) | Command::AdoptPaused(_)).then(|| LiveEffect::Say(words::moving(&name)));
-        match self.stage(target, LiveAsk::Do { command, against }, nonce, Purpose::Command(name), turn) {
+        match self.stage(target, LiveAsk::Do { command, against }, nonce, Purpose::Command(name.clone()), turn) {
             Some((_, send)) => std::iter::once(send).chain(say).collect(),
-            None => self.wait_for_control(target, &self.peer(target).map(|peer| peer.name.clone()).unwrap_or_default(), turn),
+            None => self.wait_for_control(target, &name, turn),
         }
     }
 

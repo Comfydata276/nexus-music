@@ -1325,6 +1325,11 @@ impl LiveDevice {
     }
 
     pub fn give(&mut self, target: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Option<LiveEffect> {
+        if self.one_host_mode() {
+            // One-host mode gives by the one-host path: an `adopt`, and only the judge's word
+            // ends this device's sound (review MUST 7).
+            return self.one_host_give(target, nonce, turn).into_iter().find(|effect| matches!(effect, LiveEffect::Send { .. }));
+        }
         self.catch_up(turn);
         let facts = turn.player.facts();
         if facts.sounding_queue != Some(facts.queue_number) || !facts.playing || self.selection.is_some() {
@@ -1335,7 +1340,8 @@ impl LiveDevice {
     }
 
     fn give_queue(&mut self, target: LivePeer, nonce: Nonce, handed: Handed, turn: &LiveTurn<'_>) -> Option<LiveEffect> {
-        if self.rule.busy(turn.now_ms) || self.mark.is_some() {
+        // The steering give marks and then pauses this device; never in one-host mode.
+        if self.one_host_mode() || self.rule.busy(turn.now_ms) || self.mark.is_some() {
             return None;
         }
         let (adopt, left) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context)?;
@@ -1787,6 +1793,13 @@ impl LiveDevice {
     }
 
     fn begin_mark(&mut self, handoff: Handoff, player: PlayerVersion, until_ms: u64, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+        if self.one_host_mode() {
+            // No durable mark and no pause in one-host mode: only the word ends a sound.
+            if let Handoff::Pull(work) = handoff {
+                self.rule.refuse(work.reservation);
+            }
+            return;
+        }
         let serial = self.last_mark.checked_add(1);
         let id = handoff.id();
         let key = MarkKey { serial: serial.unwrap_or_default(), line: id.peer.line, player };
