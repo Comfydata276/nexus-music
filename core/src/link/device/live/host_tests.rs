@@ -47,6 +47,8 @@ struct Player {
     holding: bool,
     /// Declines the next stop, as the player interface allows.
     refuse_stop: bool,
+    /// Next starts a paused player (the exclusion of review MUST 4 is tested with it).
+    next_starts: bool,
     applies: Vec<(Command, Who)>,
 }
 
@@ -56,6 +58,7 @@ impl Player {
             facts: LiveFacts { queue_number: 42, playing: false, sounding_queue: None, can_set_volume: true, accepts_control: true },
             holding: false,
             refuse_stop: false,
+            next_starts: false,
             applies: Vec::new(),
         }
     }
@@ -102,6 +105,11 @@ impl LivePlayer for Player {
             }
             Command::Adopt(_) => {
                 self.facts.queue_number += 1;
+                self.facts.playing = true;
+                self.facts.sounding_queue = None;
+                Carried::Changed
+            }
+            Command::Jump { .. } | Command::Next if !self.facts.playing && (self.next_starts || matches!(command, Command::Jump { .. })) => {
                 self.facts.playing = true;
                 self.facts.sounding_queue = None;
                 Carried::Changed
@@ -762,4 +770,33 @@ fn a_stop_is_committed_only_when_the_player_has_stopped() {
     assert_eq!(node.host_turn().map(|stop| stop.act), Some(act), "tried again on the next turn");
     assert!(!node.player.facts.playing && node.device.host_retired(act));
     assert!(node.device.host_report(NOW).is_some_and(|state| state.act.is_none()));
+}
+
+/// Review MUST 4, the reviewer's trace on the host: A's activation sounded, then A paused; a
+/// follower's Jump to an upcoming song is admitted at t and starts A's player. A new
+/// activation is made, timed from t, so a take begun earlier elsewhere does not look later.
+/// Next, Previous and a seek that start a paused player make none.
+#[test]
+fn a_jump_that_starts_a_paused_host_makes_a_new_activation() {
+    let mut node = host_node();
+    let old = node.host_here();
+    node.player.facts.playing = false;
+    node.player.facts.sounding_queue = None;
+    node.device.host_paused();
+    node.device.host_report(NOW);
+    let (id, _) = work(&node.ask(&phone(), 1, Command::Jump { at: 0, id: "bay".into() }, 3));
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Done));
+    let new = node.act().expect("an activation");
+    assert_ne!(new, old);
+    let state = node.device.host_report(NOW).expect("handed over at once: the old one was reported");
+    assert_eq!((state.act, state.started_at_ms, state.deliberate), (Some(new), Some(NOW), false));
+    // Next from paused is not a start.
+    node.player.facts.playing = false;
+    node.device.host_paused();
+    node.device.host_report(NOW);
+    node.player.next_starts = true;
+    let (id, _) = work(&node.ask(&phone(), 2, Command::Next, 3));
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Done));
+    assert!(node.player.facts.playing);
+    assert_eq!(node.act(), Some(new), "no activation for Next");
 }

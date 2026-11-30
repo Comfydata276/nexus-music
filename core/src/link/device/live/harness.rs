@@ -1085,6 +1085,6 @@ fn the_live_device_survey() {
 #[ignore]
 fn the_live_device_traced() {
     use Action::*;
-    let result = replay(3, &[Rest, TryStart(0), FPlayThis(2), Take(2), TryStart(1)]);
+    let result = replay(2, &[Press(1), Rest, FPause(0), DeliverPeer(0, 1), Finish(1), FJump(0), Rest]);
     eprintln!("{result:?}");
 }

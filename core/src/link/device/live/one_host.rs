@@ -295,13 +295,19 @@ impl LiveDevice {
 
     /// A command carried out here that starts sound or different music makes an activation,
     /// timed from when this device began to carry it out (4.5).
-    pub(super) fn carried_activation(&mut self, command: &Command, was_playing: bool, admitted_ms: u64) {
+    ///
+    /// Any other admitted command that takes the player from paused to playing (a Jump to a
+    /// song) is a start too; Next, Previous and a seek are not, nor is the player's own advance
+    /// (review MUST 4).
+    pub(super) fn carried_activation(&mut self, command: &Command, was_playing: bool, now_playing: bool, admitted_ms: u64) {
         let (deliberate, paused) = match command {
             Command::Play if !was_playing => (false, false),
             Command::PlayThis(_) => (false, false),
             Command::Start if !was_playing => (true, false),
             Command::Adopt(_) => (true, false),
             Command::AdoptPaused(_) => (true, true),
+            Command::Next | Command::Previous | Command::Seek { .. } => return,
+            _ if !was_playing && now_playing => (false, false),
             _ => return,
         };
         if let Some(act) = self.mint()
@@ -371,7 +377,8 @@ impl LiveDevice {
         let changed = if loads { turn.player.facts().queue_number != facts.queue_number } else { carried == Carried::Changed };
         self.rule.carried(carrying, changed, None);
         if changed {
-            self.carried_activation(&work.command, facts.playing, work.admitted_ms);
+            let now_playing = turn.player.facts().playing;
+            self.carried_activation(&work.command, facts.playing, now_playing, work.admitted_ms);
         }
         let answer = match (carried, ready) {
             _ if loads && !changed => LiveAnswer::Refused(Why::Cannot),
