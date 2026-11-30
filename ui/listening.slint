@@ -7,14 +7,12 @@ export global Listening {
     in property <bool> busy;
     in property <bool> can-delete;
     in property <string> recording-copies;
-    in property <string> refresh-label;
     in property <string> delete-label;
     in-out property <string> result;
 
     callback show-recording();
     callback show-delete();
     callback dismiss();
-    callback refresh();
     callback delete(string);
 }
 

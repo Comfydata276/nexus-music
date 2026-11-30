@@ -2667,7 +2667,7 @@ impl Controller {
         let view = self.ui.global::<ui::View>();
         match route {
             Route::Stats(period) => {
-                crate::listening::show(self, period, scroll, force);
+                crate::listening::show(self, period, scroll, false);
                 return;
             }
             Route::Requests if !force => {
@@ -2898,9 +2898,17 @@ impl Controller {
             view.set_sub_kinds(ModelRc::new(VecModel::from(filters)));
         }
         view.set_sub_kind(data.filter as i32);
-        view.set_stats(ModelRc::new(VecModel::from(
-            data.stats.iter().map(|(value, label)| ui::Stat { value: value.as_str().into(), label: label.as_str().into() }).collect::<Vec<_>>(),
-        )));
+        let stats = view.get_stats();
+        let figures = data.stats.iter().map(|(value, label)| ui::Stat { value: value.as_str().into(), label: label.as_str().into() });
+        if stats.row_count() == data.stats.len() {
+            for (index, (old, new)) in stats.iter().zip(figures).enumerate() {
+                if old != new {
+                    stats.set_row_data(index, new);
+                }
+            }
+        } else {
+            view.set_stats(ModelRc::new(VecModel::from(figures.collect::<Vec<_>>())));
+        }
         view.set_tracks_route(data.tracks_route.as_str().into());
         view.set_offers_route(data.offers_route.as_str().into());
         view.set_label(data.label.as_str().into());

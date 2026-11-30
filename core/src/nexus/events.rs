@@ -70,6 +70,15 @@ wire::object! {
     StatsRequest { head: RequestHead, after: Option<StatsCursor> }
 }
 
+impl StatsRequest {
+    /// Read the receipt and the account summary without paging through recent plays.
+    /// A cursor with no corresponding start yields an empty recent page. The
+    /// highest possible row cursor is outside the normal sequence of stored plays.
+    pub fn summary(head: RequestHead) -> Self {
+        Self { head, after: Some(StatsCursor(i64::MAX as u64)) }
+    }
+}
+
 impl wire::Message for StatsRequest {
     const MAX_BYTES: usize = account::SMALL_REQUEST_MAX_BYTES;
 }

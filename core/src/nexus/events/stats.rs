@@ -73,6 +73,12 @@ fn midnight<T: TimeZone>(day: NaiveDate, zone: &T) -> u64 {
     }).map_or(0, |at| at.timestamp_millis().max(0) as u64)
 }
 
+/// The signed change mark advances on listening writes from any device. The
+/// account-management revision in StatsPage does not track those writes.
+pub fn overview_changed(cached_change: u64, observed_change: u64) -> bool {
+    observed_change > cached_change
+}
+
 /// Use the viewer's local calendar, including its offset at each boundary.
 pub fn span<T: TimeZone>(period: usize, now: &DateTime<T>) -> Span {
     let today = now.date_naive();
@@ -425,4 +431,17 @@ mod tests {
         }
     }
 
+}
+
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::overview_changed;
+
+    #[test]
+    fn only_a_newer_checked_store_revision_needs_another_overview() {
+        assert!(!overview_changed(11, 10));
+        assert!(!overview_changed(11, 11));
+        assert!(overview_changed(11, 12));
+    }
 }

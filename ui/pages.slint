@@ -895,10 +895,6 @@ export component StackPage inherits Rectangle {
                     alignment: center;
                     HorizontalLayout {
                         spacing: 8px;
-                        TextButton {
-                            text: Listening.refresh-label;
-                            clicked => { Listening.refresh(); }
-                        }
                         if App.nexus-signed-in: TextButton {
                             text: Listening.delete-label;
                             enabled: Listening.can-delete;

@@ -1225,6 +1225,7 @@ fn do_journal(epoch: u64, journal: JournalDo) -> Done {
                 crate::controller::post(move |ctl| {
                     if epoch == epoch_now() && !QUITTING.load(Ordering::SeqCst) {
                         ctl.shared_journal_taken(account, life);
+                        crate::listening::journal_taken(ctl, account, life);
                     }
                 });
             }

@@ -58,7 +58,6 @@ impl Error {
 }
 
 const REFRESH_EVERY: Duration = Duration::from_secs(20);
-const REUSE_FOR: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ReadKey {
@@ -67,10 +66,16 @@ struct ReadKey {
     span: stats::Span,
 }
 
+struct Overview {
+    figures: stats::Overview,
+    change: u64,
+}
+
 struct Read {
     key: ReadKey,
-    began: Instant,
-    result: Option<Result<stats::Overview, &'static str>>,
+    overview: Option<Overview>,
+    in_flight: Option<Instant>,
+    again: bool,
 }
 
 thread_local! {
@@ -82,7 +87,6 @@ thread_local! {
 pub(crate) fn install(window: &ui::MainWindow) {
     let pane = window.global::<ui::Listening>();
     pane.set_recording_copies(stats::RECORDING_COPIES.into());
-    pane.set_refresh_label(stats::REFRESH.into());
     pane.set_delete_label(stats::DELETE_HISTORY.into());
     pane.on_show_recording(|| with(|ctl| {
         ctl.ui.global::<ui::Listening>().set_page("recording".into());
@@ -95,12 +99,6 @@ pub(crate) fn install(window: &ui::MainWindow) {
         pane.set_page("delete".into());
     }).unwrap_or(()));
     pane.on_dismiss(|| with(|ctl| dismiss(&ctl.ui)).unwrap_or(()));
-    pane.on_refresh(|| with(|ctl| {
-        if let Some(Route::Stats(period)) = ctl.current_route() {
-            let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
-            show(ctl, period, scroll, true);
-        }
-    }).unwrap_or(()));
     pane.on_delete(move |password| with(|ctl| {
         if let Some(password) = Password::presented(&password) {
             start_delete(&ctl.ui, password);
@@ -109,24 +107,8 @@ pub(crate) fn install(window: &ui::MainWindow) {
         }
     }).unwrap_or(()));
 
-    // An open page follows plays from other devices and does not retain figures
-    // across a failed read. A hidden app makes no recurring stats requests.
     TIMER.with(|timer| timer.start(slint::TimerMode::Repeated, REFRESH_EVERY, || {
-        with(|ctl| {
-            if !ctl.ui.window().is_visible() {
-                return;
-            }
-            let Some(Route::Stats(period)) = ctl.current_route() else { return };
-            if let Some(context) = online().filter(|_| crate::nexus::stats_overview_supported()) {
-                let key = key(context, period);
-                let ready = READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key && read.result.is_some()));
-                if ready {
-                    start(key);
-                    return;
-                }
-            }
-            show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
-        });
+        with(|ctl| refresh_visible(ctl, false));
     }));
 }
 
@@ -168,22 +150,37 @@ pub(crate) fn session_changed() {
         pane.set_can_delete(online().is_some());
         if let Some(Route::Stats(period)) = ctl.current_route() {
             show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
-        } else if let Some(context) = online().filter(|_| crate::nexus::stats_overview_supported())
-            && READ.with_borrow(Option::is_none)
-        {
-            start(key(context, 0));
         }
     });
 }
 
-pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, force: bool) {
+pub(crate) fn journal_taken(ctl: &Rc<Controller>, account: calls::JournalAccount, life: u64) {
+    if online().is_some_and(|now| now.account == account.account && now.backend == account.backend_id && now.life == life) {
+        refresh_visible(ctl, true);
+    }
+}
+
+fn refresh_visible(ctl: &Rc<Controller>, after_upload: bool) {
+    let window = ctl.ui.window();
+    if !window.is_visible() || window.is_minimized() {
+        return;
+    }
+    if let Some(Route::Stats(period)) = ctl.current_route() {
+        if let Some(now) = online().filter(|_| crate::nexus::stats_overview_supported())
+            && READ.with_borrow(|read| read.as_ref().is_some_and(|read| read.key == key(now, period) && read.overview.is_some()))
+        {
+            start(key(now, period), after_upload);
+        } else {
+            show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), after_upload);
+        }
+    }
+}
+
+pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_upload: bool) {
     let view = ctl.ui.global::<ui::View>();
     view.set_error("".into());
     view.set_loading(false);
-    let pane = ctl.ui.global::<ui::Listening>();
-    let context = calls::current();
-    pane.set_can_delete(online().is_some());
-    let status = match context {
+    let status = match calls::current() {
         None if ctl.ui.global::<ui::App>().get_nexus_signed_in() => stats::UNREACHABLE,
         None => stats::SIGN_IN,
         Some(now) if now.offline => stats::OFFLINE,
@@ -191,62 +188,75 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, force: bool
         Some(_) if !crate::nexus::stats_overview_supported() => stats::UPDATE_SERVER,
         Some(now) => {
             let key = key(now, period);
-            let (used, first) = READ.with_borrow(|read| {
-                let read = read.as_ref().filter(|read| read.key.context == now);
-                let first = read.and_then(|read| read.result.as_ref()?.as_ref().ok()?.first_ms);
-                let Some(read) = read.filter(|read| read.key == key) else { return (false, first) };
-                if read.result.is_none() {
-                    ctl.render_stats(period, scroll, first, stats::CHECKING, None);
-                    return (true, first);
+            READ.with_borrow(|read| {
+                let same_session = read.as_ref().filter(|read| read.key.context == now);
+                let figures = same_session.and_then(|read| read.overview.as_ref()).map(|cached| &cached.figures);
+                if let Some(figures) = figures.filter(|_| same_session.is_some_and(|read| read.key == key)) {
+                    ctl.render_stats(period, scroll, figures.first_ms, "", Some(figures));
+                } else {
+                    ctl.render_stats(period, scroll, figures.and_then(|figures| figures.first_ms), stats::CHECKING, None);
                 }
-                if !force && read.began.elapsed() < REUSE_FOR {
-                    if let Some(result) = &read.result {
-                        paint(ctl, key, scroll, result);
-                    }
-                    return (true, first);
-                }
-                (false, first)
             });
-            if !used {
-                ctl.render_stats(period, scroll, first, stats::CHECKING, None);
-                start(key);
-            }
+            start(key, after_upload);
             return;
         }
     };
     ctl.render_stats(period, scroll, None, status, None);
 }
 
-fn start(key: ReadKey) {
+fn start(key: ReadKey, after_upload: bool) {
     let began = Instant::now();
-    READ.with_borrow_mut(|read| *read = Some(Read { key, began, result: None }));
+    let Some(cached) = READ.with_borrow_mut(|read| {
+        if read.as_ref().is_none_or(|state| state.key != key) {
+            *read = Some(Read { key, overview: None, in_flight: None, again: false });
+        }
+        let state = read.as_mut()?;
+        if state.in_flight.is_some() {
+            state.again |= after_upload;
+            return None;
+        }
+        state.in_flight = Some(began);
+        Some(state.overview.as_ref().map(|overview| overview.change))
+    }) else { return };
     std::thread::spawn(move || {
-        let result = fetch(key);
+        let result = fetch(key, cached);
         post(move |ctl| {
             if !read_is_current(key, calls::current()) {
                 return;
             }
-            READ.with_borrow_mut(|read| {
-                let Some(read) = read.as_mut().filter(|read| read.key == key && read.began == began) else { return };
-                if ctl.current_route() == Some(Route::Stats(key.period)) {
-                    let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
-                    paint(ctl, key, scroll, &result);
+            let again = READ.with_borrow_mut(|read| {
+                let Some(read) = read.as_mut().filter(|read| read.key == key && read.in_flight == Some(began)) else { return false };
+                let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
+                let visible = ctl.current_route() == Some(Route::Stats(key.period));
+                match result {
+                    Ok(Some(overview)) => {
+                        let figures = &overview.figures;
+                        if visible {
+                            ctl.render_stats(key.period, scroll, figures.first_ms, "", Some(figures));
+                        }
+                        read.overview = Some(overview);
+                    }
+                    Err(status) if visible && read.overview.is_none() => ctl.render_stats(key.period, scroll, None, status, None),
+                    _ => {}
                 }
-                read.result = Some(result);
+                read.in_flight = None;
+                std::mem::take(&mut read.again)
             });
+            if again {
+                refresh_visible(ctl, false);
+            }
         });
     });
 }
 
-fn paint(ctl: &Rc<Controller>, key: ReadKey, scroll: f32, result: &Result<stats::Overview, &'static str>) {
-    match result {
-        Ok(overview) => ctl.render_stats(key.period, scroll, overview.first_ms, "", Some(overview)),
-        Err(status) => ctl.render_stats(key.period, scroll, None, status, None),
-    }
-}
-
-fn fetch(key: ReadKey) -> Result<stats::Overview, &'static str> {
+fn fetch(key: ReadKey, cached: Option<u64>) -> Result<Option<Overview>, &'static str> {
     let context = key.context;
+    // The overview's receipt is made after the server reads its snapshot. A
+    // play that lands in between can advance that receipt beyond the figures.
+    let (stamp, _) = read_stats(context).map_err(|_| stats::UNREACHABLE)?;
+    if stamp.life != context.life || cached.is_some_and(|cached| !stats::overview_changed(cached, stamp.change)) {
+        return Ok(None);
+    }
     let ask = account::encode(&stats::Request { head: context.head(), span: key.span }).map_err(|_| stats::UNAVAILABLE)?;
     for retry in [true, false] {
         let answer = calls::post(context, stats::PATH, ask.bytes()).map_err(|_| stats::UNREACHABLE)?;
@@ -264,9 +274,8 @@ fn fetch(key: ReadKey) -> Result<stats::Overview, &'static str> {
             }
         }
         return match reply {
-            Reply::Done { result, receipt } if receipt.stamp.account == context.account
-                && receipt.stamp.backend == context.backend && receipt.stamp.restore == context.restore
-                && receipt.stamp.life == context.life => Ok(result),
+            Reply::Done { result, receipt } if context.scope().accepts_receipt(&receipt) =>
+                Ok(Some(Overview { figures: result, change: stamp.change })),
             _ => Err(stats::UNAVAILABLE),
         };
     }
@@ -274,7 +283,7 @@ fn fetch(key: ReadKey) -> Result<stats::Overview, &'static str> {
 }
 
 fn read_stats(context: Context) -> Result<(Stamp, StatsPage), Error> {
-    let ask = account::encode(&StatsRequest { head: context.head(), after: None }).map_err(|_| Error::Invalid)?;
+    let ask = account::encode(&StatsRequest::summary(context.head())).map_err(|_| Error::Invalid)?;
     let answer = calls::post(context, events::STATS_PATH, ask.bytes())?;
     match events::read_stats_reply(answer.status, &answer.body).map_err(|_| Error::Invalid)? {
         Reply::Done { result, receipt } if receipt.stamp.account == context.account
