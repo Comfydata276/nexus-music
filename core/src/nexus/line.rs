@@ -39,8 +39,11 @@ pub const SEND_WITHIN_MS: u64 = 15_000;
 pub const OPEN_WITHIN_MS: u64 = super::client::CALL_WITHIN_MS;
 pub const REOPEN_FIRST_MS: u64 = 1_000;
 pub const REOPEN_MAX_MS: u64 = 60_000;
-/// Ready must hold this long before a later drop restarts the backoff.
+/// Ready held this long once restarted the backoff; C25 shortened it to `REOPEN_SETTLED_MS`.
 pub const REOPEN_STABLE_MS: u64 = 60_000;
+/// Ready must hold this long (or a judging line have its first word) before a later drop
+/// restarts the backoff (C25: a host that drops has ten seconds to come back).
+pub const REOPEN_SETTLED_MS: u64 = 5_000;
 
 pub fn head_headers(head: &RequestHead) -> [(&'static str, String); 2] {
     [

@@ -520,3 +520,23 @@ fn json_one_host_events_and_report_grants_are_typed() {
     assert!(matches!(ClientFrame::read(send["body"].as_str().unwrap().as_bytes()),
         Ok(ClientFrame::Sound(line::Sound { seq: 1, age_ms: Some(101), .. }))));
 }
+
+/// C25 (X6 fault 5), one-host mode: on a judging line the first word is the proof the line is
+/// whole; a short drop after it reopens in about a second whatever an earlier outage grew.
+#[test]
+fn a_judging_line_that_had_its_first_word_resets_the_back_off() {
+    let (mut client, scope, mut open) = start_host(u64::MAX, LineReport::default());
+    let mut now = 1;
+    for delay in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000] {
+        ready(&mut client, open, now);
+        let drop = drive(&mut client, now + 20, LineEvent::Closed { line: open.line });
+        assert_eq!(drop.next_ms, Some(now + 20 + delay));
+        now = drop.next_ms.unwrap();
+        open = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
+    }
+    ready(&mut client, open, now);
+    word(&mut client, open.line, now + 50, 1, 0);
+    let cut = now + 1_000;
+    let drop = drive(&mut client, cut, LineEvent::Closed { line: open.line });
+    assert_eq!(drop.next_ms, Some(cut + line::REOPEN_FIRST_MS), "back in a second after the first word");
+}
