@@ -175,7 +175,7 @@ impl Node {
     fn host_turn(&mut self) -> Option<crate::link::host::Stop> {
         let claims = self.claims.clone();
         let latest = move |line: LineId, act: Act| (line == LINE).then(|| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten();
-        self.turn(NOW, |device, turn| device.host_turn(turn, &latest))
+        self.turn(NOW, |device, turn| device.host_turn(turn, &latest)).map(|(stop, _)| stop)
     }
 
     fn act(&self) -> Option<Act> {
@@ -620,4 +620,21 @@ fn the_view_the_apps_read() {
     // The JSON the apps read.
     let json = serde_json::to_value(&view).unwrap();
     assert_eq!(json["judging"], "no");
+}
+
+/// 4.7: a stale take is an old start; stopped by the word, it says the music moved elsewhere.
+#[test]
+fn a_stale_take_says_the_music_moved_elsewhere() {
+    let mut phone_node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    phone_node.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    let act = phone_node.device.activated(true, false, NOW).unwrap();
+    phone_node.player.sound();
+    phone_node.device.host_sounding(true);
+    let seq = phone_node.report().unwrap();
+    phone_node.word(Some((tablet().device, Act::new(99).unwrap())), seq);
+    let claims = phone_node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let (stop, said) = phone_node.turn(NOW, |device, turn| device.host_turn(turn, &latest)).unwrap();
+    assert_eq!((stop.act, stop.deliberate), (act, true));
+    assert!(matches!(&said[..], [LiveEffect::Say(words)] if words == "The music moved somewhere else meanwhile."));
 }

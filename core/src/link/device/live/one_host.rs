@@ -215,13 +215,16 @@ impl LiveDevice {
     /// The player's turn (4.4): if the word has stopped the activation playing now, its
     /// intent to play ends here, as nobody's choice, and the stop is returned: the app fences
     /// its saved-queue writer for that activation, and only then writes "handed on" to disk.
-    /// `latest_claim` is the line client's record ([`nexus_latest_claim`]), read now.
-    pub fn host_turn(&mut self, turn: &mut LiveTurn<'_>, latest_claim: LatestClaim<'_>) -> Option<Stop> {
+    /// `latest_claim` is the line client's record ([`nexus_latest_claim`]), read now. A
+    /// deliberate start that lost (a stale take) says "The music moved somewhere else
+    /// meanwhile." (4.7).
+    pub fn host_turn(&mut self, turn: &mut LiveTurn<'_>, latest_claim: LatestClaim<'_>) -> Option<(Stop, Vec<LiveEffect>)> {
         let stop = self.host_rule_mut()?.turn(latest_claim)?;
         if turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody) == Carried::Changed {
             self.rule.moved();
         }
-        Some(stop)
+        let said = stop.deliberate.then(|| LiveEffect::Say(words::MOVED_ELSEWHERE.into()));
+        Some((stop, said.into_iter().collect()))
     }
 
     /// The writer's fence: this activation was stopped by the word.

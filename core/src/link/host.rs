@@ -237,6 +237,9 @@ pub struct Stop {
     pub act: Act,
     /// It was only holding: drop the hold.
     pub holding: bool,
+    /// It was a deliberate start (a take, the offer, a pick held paused): it lost to a later
+    /// start elsewhere, and the device says so (4.7).
+    pub deliberate: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,7 +517,7 @@ impl Rule {
         let word = current.newest.as_ref()?;
         let claim = latest_claim(current.id, play.act)?;
         let named = word.device == Some(self.me) && word.act == Some(play.act);
-        (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding })
+        (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
     }
 
     /// The player's turn: checked again against the activation playing now. The stopped

@@ -91,10 +91,10 @@ fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
     assert_eq!(rule.due(&latest), None, "the word has not seen the claim");
     assert_eq!(rule.turn(&latest), None);
     hear(&mut rule, line(1), word(3, Some((PC, 77)), 4), 400);
-    assert_eq!(rule.due(&latest), Some(Stop { act: act(11), holding: false }));
+    assert_eq!(rule.due(&latest), Some(Stop { act: act(11), holding: false, deliberate: false }));
     // Only on the player's turn.
     assert_eq!(rule.act(), Some(act(11)));
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false, deliberate: false }));
     assert_eq!(rule.act(), None);
     assert!(rule.retired(act(11)), "the writer is fenced for it");
     // It says it has nothing now.
@@ -147,7 +147,7 @@ fn a_hold_is_a_claim_and_a_stop_drops_it() {
     assert!(state.holding && !state.sounding && state.deliberate);
     assert_eq!(state.frame(2, 1_100).age_ms, Some(100), "the age from the press, at the write");
     hear(&mut rule, line(1), word(2, Some((PC, 77)), 2), 1_200);
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(5), holding: true }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(5), holding: true, deliberate: true }));
 }
 
 /// Section 6: a word for a line that is no longer current.
@@ -464,7 +464,7 @@ fn a_stale_take_is_stopped_like_any_start() {
     rule.sounding(true);
     send(&mut rule, 2, 5_000);
     hear(&mut rule, line(1), word(3, Some((TABLET, 4)), 2), 5_100);
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, deliberate: true }));
 }
 
 /// Section 6: a give whose taker's word arrives before its answer. The giver stops by the
@@ -477,7 +477,7 @@ fn a_give_whose_takers_word_arrives_before_its_answer() {
     assert!(rule.may_give());
     // `adopt` sent to the PC. The PC carries it out and sounds; the judge's word arrives here.
     hear(&mut rule, line(1), word(3, Some((PC, 40)), 2), 900);
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false, deliberate: false }));
     // A press here meanwhile makes a newer activation.
     rule.activate(act(12), 1_000, false, false);
     rule.sounding(true);
@@ -503,7 +503,7 @@ fn a_paused_give_ends_the_old_hosting_by_the_word() {
     assert_eq!(rule.due(&latest), None);
     hear(&mut rule, line(1), word(3, Some((PC, 40)), 3), 900);
     // The latest claim was report 2 (sounding); report 3 was quiet.
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false, deliberate: false }));
     assert!(rule.retired(act(11)));
 }
 
