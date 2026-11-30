@@ -549,6 +549,13 @@ impl World {
                 expect.cancelled = true;
             } else if expect.lost_to.is_none() {
                 expect.lost_to = winner.filter(|winner| *winner != d);
+                // A winner the person or its player had already ended, out of the judge's sight
+                // when it won.
+                if let Some(w) = expect.lost_to
+                    && (!self.devs[w].player.intends || self.devs[w].player.stalled)
+                {
+                    expect.winner_ended = true;
+                }
             }
         }
     }
@@ -1187,7 +1194,9 @@ impl World {
         // Each excuse belongs to the expected press: a stall where its music is, its own
         // notice, its winner ended outside the judge's sight.
         let expect = self.expected;
-        let stalled = expect.and_then(|expect| expect.on).is_some_and(|d| self.devs[d].player.stalled);
+        // (A take's music is on the taker.)
+        let stalled = expect.is_some_and(|expect| expect.on.is_some_and(|d| self.devs[d].player.stalled)
+            || (expect.moving && self.devs[expect.device].player.stalled));
         let troubled = expect.is_some_and(|expect| expect.press.is_some()
             && self.devs[expect.device].device.host_trouble_press() == expect.press);
         // The accepted family: the expected music lost to a winner the person or the player
