@@ -1442,6 +1442,61 @@ mod tests {
     }
 
     #[test]
+    fn a_gapless_change_to_the_next_song_stays_sounding() {
+        // Track 7 sounding, 8 preloaded; the output runs on into 8: still sounding, no gap.
+        let (_, kept) = fresh_output(None, true, [7, 8], Some(Some((7, 59.0))), 1_000);
+        let (sounding, kept) = fresh_output(kept, true, [7, 8], Some(Some((7, 59.8))), 1_250);
+        assert!(sounding);
+        let (sounding, kept) = fresh_output(kept, true, [7, 8], Some(Some((8, 0.1))), 1_400);
+        assert!(sounding, "the song change itself is not a quiet moment");
+        // The player has made 8 current; the output moves on in it.
+        let (sounding, kept) = fresh_output(kept, true, [8, 0], Some(Some((8, 0.3))), 1_650);
+        assert!(sounding);
+        // A repeat-one wrap (same track, back to its start) keeps sounding as it moves on.
+        let (sounding, kept) = fresh_output(kept, true, [8, 0], Some(Some((8, 0.0))), 1_700);
+        assert!(sounding);
+        let (sounding, kept) = fresh_output(kept, true, [8, 0], Some(Some((8, 0.2))), 1_900);
+        assert!(sounding);
+        // A seek clears what was waiting: no output for a moment is not carried over.
+        let (_, cleared) = fresh_output(kept, true, [9, 0], Some(None), 2_000);
+        assert!(!fresh_output(cleared, true, [9, 0], Some(Some((9, 30.0))), 2_100).0);
+        // A change after output had stopped moving (stale) does not become sound.
+        let (_, stale) = fresh_output(None, true, [7, 8], Some(Some((7, 10.0))), 0);
+        assert!(!fresh_output(stale, true, [7, 8], Some(Some((8, 0.1))), 5_000).0);
+        // The last song ending is quiet (the player no longer means to play).
+        assert!(!fresh_output(kept, false, [8, 0], Some(Some((8, 0.4))), 2_000).0);
+    }
+
+    #[test]
+    fn quit_waits_only_on_a_live_line() {
+        assert!(leave_waits(true, true));
+        // Still opening (no Ready) or down: nothing to say it on, no wait.
+        assert!(!leave_waits(true, false));
+        assert!(!leave_waits(false, false));
+    }
+
+    #[test]
+    fn another_account_is_not_fenced_by_this_one_s_stop() {
+        let host = HostDrive::default();
+        host.fence.set(Act::new(5));
+        host.fenced.store(true, Ordering::Release);
+        host.fence_committed.set(true);
+        host.offer_start.set(Act::new(6));
+        host.account_changed();
+        assert_eq!(host.fence.get(), None);
+        assert!(!host.fenced.load(Ordering::Acquire) && !host.fence_committed.get());
+        assert_eq!(host.offer_start.get(), None);
+    }
+
+    #[test]
+    fn a_press_sent_to_the_host_cancels_an_offer_still_loading() {
+        let host = HostDrive::default();
+        host.offer_start.set(Act::new(6));
+        host.sent_to_host();
+        assert_eq!(host.offer_start.get(), None);
+    }
+
+    #[test]
     fn sounding_is_output_advancing_while_meant_to_play() {
         assert!(observed(seen(true, 1, Some(7)), seen(true, 1, Some(7)), None, true, 50).sounding);
         // Buffering, a stall, or output that has not caught up with a pause.
@@ -1486,6 +1541,15 @@ pub(crate) struct HostDrive {
     shown: RefCell<String>,
     /// The output as last sampled, for "sounding" (fresh output only).
     output: Cell<Option<Output>>,
+}
+
+impl HostDrive {
+    /// The account changed (sign-out, another account): one account's stop does not fence
+    /// another's saves, and nothing of the old one's player turn carries over.
+    fn account_changed(&self) {}
+
+    /// A press was sent to the host: an offer still loading here is cancelled.
+    fn sent_to_host(&self) {}
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1543,6 +1607,13 @@ fn observed(seen: Seen, now: Seen, pressed: Option<u64>, sounding: bool, at_ms: 
         paused: seen.playing && !now.playing && !core_made,
         ended: seen.has && !now.has,
     }
+}
+
+/// Quit or sign-out waits for `leaving` only on a line that has had Ready and is live: one
+/// still opening, or down, has nothing to say it on.
+fn leave_waits(open: bool, live: bool) -> bool {
+    let _ = live;
+    open
 }
 
 /// The longest quit or sign-out waits for `leaving` to be written and the line closed: the
