@@ -868,6 +868,12 @@ dialog .choice { border-color: #ffffff24; }
           <p id="listening-people-status" class="note" role="status"></p>
           <div class="actions"><button id="listening-people-more" type="button" hidden>More people</button></div>
         </section>
+        <details id="listening-removed" class="block">
+          <summary id="listening-removed-summary">History from removed accounts</summary>
+          <ul id="listening-removed-list" class="listening-list"></ul>
+          <p id="listening-removed-status" class="note" role="status"></p>
+          <div class="actions"><button id="listening-removed-more" type="button" hidden>More removed accounts</button></div>
+        </details>
       </div>
     </section>
 
@@ -1711,6 +1717,83 @@ dialog .choice { border-color: #ffffff24; }
   let listening = null;
   let listeningTimer;
 
+  const removedScope = 1n << 63n;
+  const removedDetails = byId("listening-removed");
+  const removedList = byId("listening-removed-list");
+  const removedStatus = byId("listening-removed-status");
+  const removedMore = byId("listening-removed-more");
+  let removedNext = null;
+  let removedRun = 0;
+
+  async function loadRemoved(append = false) {
+    const current = session;
+    if (!current || !removedDetails.open) return;
+    const run = ++removedRun;
+    const after = append ? removedNext : null;
+    removedMore.ariaDisabled = "true";
+    say(removedStatus, "Loading…");
+    try {
+      const reply = await readAdmin(current, "/nexus/api/admin/listening", {
+        account: null, days: 90, page: { removed: after },
+      }, 4096);
+      if (session !== current || run !== removedRun) return;
+      if (!Array.isArray(reply.rows) || reply.rows.length > 25) throw new Error();
+      let last = after ?? 0n;
+      const ids = reply.rows.map(value => {
+        const next = id(value);
+        if (next <= last || next >= removedScope) throw new Error();
+        return last = next;
+      });
+      if (reply.next !== null && (!ids.length || reply.next !== last)) throw new Error();
+      if (!append) removedList.replaceChildren();
+      for (const listener of ids) {
+        const label = "A removed account (" + listener + ")";
+        const key = "removed-history:" + listener;
+        const item = listeningLine(removedList, label, "", [], () => {
+          listeningPerson.value = listenPerson(removedScope + listener, label);
+          void loadListening();
+          listeningPerson.focus();
+        });
+        const remove = keyedButton(key, "Delete history", () => reviewChange(
+          "delete-removed-history", { listener }, listener, "Delete history",
+          ["Delete all the plays kept for ", outside(label), "."],
+          { note: "This can’t be undone. Earlier copies or backups can still contain these plays.",
+            saved: "The removed account’s history was deleted.", where: keyed(key),
+            done: () => {
+              const optionKey = (removedScope + listener).toString();
+              listeningOptions.get(optionKey)?.remove();
+              listeningOptions.delete(optionKey);
+              if (listeningPerson.value === optionKey) listeningPerson.value = "";
+              byId("listening-removed-summary").focus();
+              void loadRemoved();
+              void loadListening();
+            } }), "danger");
+        remove.ariaLabel = "Delete history for " + label;
+        item.append(element("div", "actions", remove), errorBox(key));
+      }
+      removedNext = reply.next;
+      if (reply.next === null && document.activeElement === removedMore) byId("listening-removed-summary").focus();
+      removedMore.hidden = reply.next === null;
+      writeText(removedMore, "More removed accounts");
+      say(removedStatus, removedList.children.length ? "" : "No history from removed accounts.");
+    } catch (error) {
+      if (session !== current || run !== removedRun) return;
+      removedMore.hidden = false;
+      writeText(removedMore, "Try again");
+      say(removedStatus, error?.reason === "busy" ? "Listening is busy. Try again in a moment." :
+        "Couldn’t load history from removed accounts. Select Try again.", true);
+    } finally {
+      if (session === current && run === removedRun) removedMore.ariaDisabled = "false";
+    }
+  }
+
+  removedDetails.addEventListener("toggle", () => {
+    if (removedDetails.open) void loadRemoved();
+  });
+  removedMore.addEventListener("click", () => {
+    if (removedMore.ariaDisabled !== "true") void loadRemoved(removedNext !== null);
+  });
+
   function listenPerson(account, name, email) {
     const key = account.toString();
     if (!listeningOptions.has(key)) {
@@ -1729,6 +1812,13 @@ dialog .choice { border-color: #ffffff24; }
     listening = null;
     clearTimeout(listeningTimer);
     listeningPanel.hidden = true;
+    removedRun++;
+    removedNext = null;
+    removedDetails.open = false;
+    removedList.replaceChildren();
+    removedMore.hidden = true;
+    removedMore.ariaDisabled = "false";
+    writeText(removedStatus, "");
     const everyone = document.createElement("option");
     everyone.value = "";
     writeText(everyone, "Everyone");
@@ -2014,11 +2104,11 @@ dialog .choice { border-color: #ffffff24; }
 
   const reach = { server: null, apps: null };
 
-  function showCheck(target, text, kind, detail, verdict = null) {
+  function showCheck(target, text, kind, detail, verdict) {
     const box = byId("check-" + target + "-result");
     box.replaceChildren(element("span", "state " + kind, text));
     if (detail) box.append(element("p", "", detail));
-    reach[target] = verdict && { reach: verdict, text, kind };
+    if (verdict !== undefined) reach[target] = verdict && { reach: verdict, text, kind, detail };
     renderGuide();
     renderAttention();
   }
@@ -2039,30 +2129,40 @@ dialog .choice { border-color: #ffffff24; }
     const current = session;
     const button = byId("check-" + target);
     if (!current) return;
-    showCheck(target, "Checking…", "busy", "");
+    byId("check-" + target + "-result").replaceChildren(element("span", "state busy", "Checking…"));
     if (checkBusy[target]) {
       checkRuns[target]++;
       checkAgain[target] = { passive: passive && (checkAgain[target]?.passive ?? true) };
       return;
     }
     checkBusy[target] = true;
-    button.disabled = true;
+    button.ariaDisabled = "true";
     const run = ++checkRuns[target];
     try {
       const reply = await readAdmin(current, "/nexus/api/admin/check-music-server", { target }, 4096, passive);
       if (session !== current || run !== checkRuns[target]) return;
       if (reply.target !== target || !Object.hasOwn(reachWords, reply.reach)) throw new Error();
-      const [kind, text, detail] = reachWords[reply.reach];
-      const unreachable = target === "server"
-        ? "Check that Navidrome is running and that this address is right where the Nexus server is installed."
-        : "That can be normal if the address only works from outside your home network. Try it on a phone using mobile data.";
-      /* From inside the network, the apps' address may not answer, and that can be normal. */
-      const shown = target === "apps" && kind === "bad" ? "warn" : kind;
-      showCheck(target, text, shown, reply.reach === "unreachable" ? unreachable : detail, reply.reach);
+      let [kind, text, detail] = reachWords[reply.reach];
+      if (reply.reach === "unreachable") {
+        if (target === "server") {
+          detail = "Check that Navidrome is running and that this address is right where the Nexus server is installed.";
+        } else if (reply.last_stream_received_ms != null) {
+          const last = listeningTime(reply.last_stream_received_ms);
+          const when = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(last);
+          kind = "good";
+          text = "People’s apps are playing music";
+          detail = "This server couldn’t check the address from where it runs. That can be normal on a home network. Last streamed play received " + when + ".";
+        } else {
+          kind = "warn";
+          text = "This server couldn’t reach it";
+          detail = "No streamed plays arrived in the last 24 hours. Try playing a song in the app on a phone using mobile data, then check again.";
+        }
+      }
+      showCheck(target, text, kind, detail, reply.reach);
       if (!passive) {
         message((target === "server" ? "Address this server uses: " : "Address the apps use: ") +
           text.charAt(0).toLowerCase() + text.slice(1) + ".", false,
-          reply.reach === "music_server" ? false : shown === "bad" ? true : "warn");
+          kind === "good" ? false : kind === "bad" ? true : "warn");
       }
     } catch (error) {
       if (session !== current || run !== checkRuns[target]) return;
@@ -2070,7 +2170,7 @@ dialog .choice { border-color: #ffffff24; }
     } finally {
       if (session === current) {
         checkBusy[target] = false;
-        button.disabled = false;
+        button.ariaDisabled = "false";
         const again = checkAgain[target];
         checkAgain[target] = null;
         if (again) void checkMusic(target, again.passive);
@@ -2078,8 +2178,8 @@ dialog .choice { border-color: #ffffff24; }
     }
   }
 
-  byId("check-server").addEventListener("click", () => checkMusic("server"));
-  byId("check-apps").addEventListener("click", () => checkMusic("apps"));
+  byId("check-server").addEventListener("click", () => checkBusy.server ? null : checkMusic("server"));
+  byId("check-apps").addEventListener("click", () => checkBusy.apps ? null : checkMusic("apps"));
 
   async function loadMusic(current) {
     say(musicStatus, "Loading…");
@@ -2094,7 +2194,7 @@ dialog .choice { border-color: #ffffff24; }
       writeText(internalAddress, outside(result.internal));
       writeText(publicAddress, result.public === null ? "Not set yet" : outside(result.public));
       say(musicStatus, "");
-      if (result.public === null) showCheck("apps", "Not set yet", "warn", "Until it is set, the apps can’t find your music.");
+      if (result.public === null) showCheck("apps", "Not set yet", "warn", "Until it is set, the apps can’t find your music.", "not_set");
       byId("check-apps").hidden = result.public === null;
       renderGuide();
       renderAttention();
@@ -2372,10 +2472,10 @@ dialog .choice { border-color: #ffffff24; }
       }, enabled ? "" : "danger"));
       rows.append(access.row);
 
-      const leave = setting("Remove them", element("p", "", "Deletes the account and their listening history from this server. It can’t be undone." +
+      const leave = setting("Remove them", element("p", "", "Signs them out and removes the account. Their plays stay in Listening without their name." +
         (row.managed ? " You choose whether their Navidrome account goes too." : "")));
       leave.actions.append(keyedButton(prefix + ":remove", "Remove account", () => reviewChange("delete-account", { account }, account, "Remove account",
-        ["Remove ", ...personParts(row), " and their listening history from this server."],
+        ["Remove ", ...personParts(row), " from this server. ", "If they want their plays gone, they need to delete their history in the app before you remove them."],
         { note: row.managed ?
             "Leave the box clear to keep their Navidrome account. This server gives it a new password so their devices stop playing. You can’t undo removing the Nexus account." :
             "Music they downloaded stays where it was saved. You can’t undo this.",
@@ -2541,7 +2641,7 @@ dialog .choice { border-color: #ffffff24; }
     writeText(byId("grant-title"), label);
     writeText(byId("grant-commit"), label);
     const navidromeChange = path === "change-navidrome" ? Object.keys(change)[0] : null;
-    const danger = ["delete-account", "force-out"].includes(path) ||
+    const danger = ["delete-account", "delete-removed-history", "force-out"].includes(path) ||
       (path === "set-account-enabled" && !change.enabled) || (path === "set-admin" && !change.admin) ||
       ["abandon", "forget", "remove"].includes(navidromeChange);
     byId("grant-commit").className = danger ? "danger-solid" : "";
@@ -3477,8 +3577,9 @@ dialog .choice { border-color: #ffffff24; }
       .map(row => ({ row, waiting: waits(row.after) }));
     const address = Boolean(musicAddress?.public);
     const wrong = address && reach.apps?.reach === "not_music_server";
+    const unverified = address && reach.apps?.reach === "unreachable" && reach.apps.kind === "warn";
     return [
-      { id: "address", begun: address, done: address && !wrong, wrong },
+      { id: "address", begun: address, done: address && !wrong && !unverified, wrong },
       { id: "admin", begun: Boolean(navidrome?.name), done: Boolean(navidrome?.name), optional: true, skipped: kept(guideSkipKey) === "admin" },
       { id: "own", begun: own ? canPlay(own) : false, done: own ? canPlay(own) : false },
       { id: "people", begun: listeners.length > 0, done: listeners.length > 0 && !blocked.length, others: listeners.length, blocked },
@@ -3514,14 +3615,12 @@ dialog .choice { border-color: #ffffff24; }
     const lead = (id, on) => { byId(id).className = on ? "primary" : ""; };
     const [address, admin, own, people] = steps;
 
-    /* The address, with what the check found. An address this server can't reach is not known
-       to be wrong (it may only work from outside), so the step stands, with how to try it. */
+    /* The same address verdict and next action as on the Navidrome page. */
     const checked = reach.apps;
     byId("step-address-done").replaceChildren(...(address.begun ? [element("p", "", outside(musicAddress.public)),
       ...(checked ? [element("span", "state " + checked.kind, checked.text)] : []),
       ...(address.wrong ? [element("p", "note", "The apps can’t play music from this address. Check it, then change it.")] :
-        checked?.reach === "unreachable" ? [element("p", "note",
-          "That can be normal if the address only works from outside your home network. Try it on a phone using mobile data.")] : [])] : []));
+        checked?.reach === "unreachable" ? [element("p", "note", checked.detail)] : [])] : []));
     writeText(byId("step-address-go"), address.begun ? "Change the address" : "Set the address");
     lead("step-address-go", current === address);
 

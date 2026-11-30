@@ -434,7 +434,9 @@ impl Keeper {
             let rows = self.data.rows(&meta, number).map_err(|error| Failed(data_failed(&error)))?;
             if account.apart.account.status == Status::Deleted {
                 if rows.is_some() {
-                    erase.push(number);
+                    let retaining = matches!(&self.store.pending, Some(Pending::Change { accounts }) if accounts.contains(&number));
+                    let life = retaining.then(|| account.apart.account.life.checked_sub(1)).flatten();
+                    erase.push(Change::Erase { account: number, retain_life: life });
                 }
                 continue;
             }
@@ -459,7 +461,7 @@ impl Keeper {
         next.high_water = next.high_water.max(now);
         self.write_store(next)?;
         let at = self.store.high_water;
-        let mut changes: Vec<Change<'_>> = erase.iter().map(|&account| Change::Erase { account }).collect();
+        let mut changes = erase;
         for (number, rows, apart) in &installs {
             changes.push(Change::Install { number: *number, rows, apart, at });
             Self::tidied(*number, &rows.account, &mut changes);
@@ -519,7 +521,7 @@ impl Keeper {
             installs.push((number, loaded.rows(), loaded.apart()));
         }
         let mut changes = vec![Change::Restore { restore: new, at, from: (meta.restore != new).then_some(meta.written_at) }];
-        changes.extend(erase.iter().map(|&account| Change::Erase { account }));
+        changes.extend(erase.iter().map(|&account| Change::Erase { account, retain_life: None }));
         for (number, rows, apart) in &installs {
             changes.push(Change::Install { number: *number, rows, apart, at });
             Self::tidied(*number, &rows.account, &mut changes);
@@ -929,6 +931,12 @@ impl Keeper {
             if let Some(highest) = update.apart_first.devices.values().map(|device| device.last_session).max() {
                 next.next_session = next.next_session.max(highest.saturating_add(1));
             }
+            if entry.apart.account.status == Status::Deleted {
+                entry.name = [0; 32];
+                entry.apart.account.email = apart::placeholder(number).expect("bounded account number");
+                entry.apart.devices.clear();
+                next.requests.remove(&number);
+            }
         }
         for (update, &number) in effects.updates.iter().zip(&numbers) {
             match &update.change {
@@ -951,7 +959,9 @@ impl Keeper {
         let mut changes: Vec<Change<'_>> = Vec::new();
         for (update, &number) in effects.updates.iter().zip(&numbers) {
             if update.change == DataChange::DeleteAccount || update.apart_first.account.status == Status::Deleted {
-                changes.push(Change::Erase { account: number });
+                changes.push(Change::Erase {
+                    account: number, retain_life: update.apart_first.account.life.checked_sub(1),
+                });
                 continue;
             }
             changes.push(Change::Install { number, rows: &update.data, apart: &update.apart_last, at });
@@ -981,12 +991,13 @@ impl Keeper {
                 DataChange::InstallMusicLogin(install) => changes.push(Change::MusicLogin { account: number, install }),
                 DataChange::ApplyAdmin { action, target } => match (action, target) {
                     (AdminAction::SetMusicAddress(address), AdminTarget::Backend) => changes.push(Change::MusicPublic { address: address.as_str() }),
+                    (AdminAction::DeleteRemovedHistory(id), AdminTarget::Backend) => changes.push(Change::EraseRemovedPlays { listener: id.get() }),
                     (AdminAction::SetDiagnosticsDefault(on), AdminTarget::Backend) => changes.push(Change::DiagnosticsDefault { on: *on }),
                     // What these change is the account's state, in `Install` (and the store).
                     (AdminAction::SetOn(_) | AdminAction::DeleteAccount | AdminAction::ResetPassword | AdminAction::SetAdmin(_) | AdminAction::ForceOut(_) | AdminAction::MusicLoginChanged | AdminAction::CreateAccount, _) => {}
                     // Their own effects (`SetRequestsEnabled`, `InstallLidarrKey`): the store's.
                     (AdminAction::SetRequests { .. } | AdminAction::SetLidarr { .. }, _) => {}
-                    (AdminAction::SetMusicAddress(_) | AdminAction::SetDiagnosticsDefault(_), AdminTarget::Account { .. } | AdminTarget::NewAccount(_)) => {}
+                    (AdminAction::SetMusicAddress(_) | AdminAction::SetDiagnosticsDefault(_) | AdminAction::DeleteRemovedHistory(_), AdminTarget::Account { .. } | AdminTarget::NewAccount(_)) => {}
                 },
                 // The switch and sealed key remain in the store kept apart.
                 DataChange::SetRequestsEnabled { .. } => {}

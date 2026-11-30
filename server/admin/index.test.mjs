@@ -40,6 +40,11 @@ function loadPage(fetch, { origin = "https://owner.example.test:8443", sessionSt
     append(...children) { this.childNodes.push(...children); },
     replaceChildren(...children) { this.childNodes = children; },
     addEventListener(name, handler) { this.events.set(name, handler); },
+    remove() {
+      for (const parent of elements.values()) {
+        parent.childNodes = parent.childNodes.filter(child => child !== this);
+      }
+    },
     reset() {
       for (const key of fields[id] ?? []) {
         if (elements.has(key)) elements.get(key).value = "";
@@ -1608,7 +1613,7 @@ test("the address this server uses and the address the apps use are each checked
   page.press("attention", "Open Navidrome");
   assert.equal(page.from("area-navidrome").hidden, false);
   await page.click("check-apps");
-  assert.match(page.from("check-apps-result").textContent, /couldn’t reach it.*can be normal if the address only works from outside/);
+  assert.match(page.from("check-apps-result").textContent, /couldn’t reach it.*No streamed plays arrived in the last 24 hours/);
   assert.equal(page.from("check-apps-result").children[0].className, "state warn");
   assert.equal(page.from("toast").className, "toast waiting");
   await page.click("check-apps");
@@ -2315,12 +2320,13 @@ function withOwner(mock, music) {
 test("A2 review 1: the guide says the server is ready only when people can listen, and says what stops them", async () => {
   const mock = adminStandIn();
   mock.setMusic("none_set");
-  const answers = ["not_music_server", "unreachable"];
+  const answers = [{ reach: "not_music_server" }, { reach: "unreachable" },
+    { reach: "unreachable", last_stream_received_ms: listeningTime }];
   const accounts = withOwner(mock, () => "set");
   const fetch = async (path, options) => {
     if (path !== "/nexus/api/admin/check-music-server") return accounts(path, options);
     const { target } = JSON.parse(options.body);
-    return new Response(JSON.stringify({ done: { target, reach: target === "apps" ? answers.shift() : "music_server" } }));
+    return new Response(JSON.stringify({ done: { target, ...(target === "apps" ? answers.shift() : { reach: "music_server" }) } }));
   };
   const page = loadPage(fetch, { localStorage: memoryStorage() });
   await page.signIn("owner@example.test", adminPassword);
@@ -2351,8 +2357,14 @@ test("A2 review 1: the guide says the server is ready only when people can liste
   assert.equal(page.from("step-address-go").className, "primary");
   assert.equal(page.from("nav-guide-count").textContent, "2 steps to do");
   await page.click("check-apps");
+  assert.equal(page.from("step-address").className, "current");
+  assert.match(page.from("step-address-done").textContent, /This server couldn’t reach itNo streamed plays arrived in the last 24 hours/);
+  page.focusOn(page.from("check-apps"));
+  await page.click("check-apps");
+  assert.equal(page.context.document.activeElement, page.from("check-apps"));
+  assert.equal(page.from("check-apps-result").children[0].className, "state good");
   assert.equal(page.from("step-address").className, "done");
-  assert.match(page.from("step-address-done").textContent, /This server couldn’t reach itThat can be normal if the address only works from outside your home network\. Try it on a phone using mobile data\.$/);
+  assert.match(page.from("step-address-done").textContent, /People’s apps are playing music.*Last streamed play received/);
 
   /* The way to put the person right opens their row. */
   page.press("step-people-blocked", "Give them a Navidrome sign-in");

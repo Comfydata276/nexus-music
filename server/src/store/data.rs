@@ -254,7 +254,33 @@ pub const MIGRATIONS: &[Migration] = &[
     // that field when accepting a batch, so fence them before such rows exist.
     // The JSON column already holds the payload and earlier rows need no rewrite.
     Migration { form: 7, sql: "" },
+    Migration { form: 8, sql: FORM_8 },
 ];
+
+// Archived plays have no foreign key or other mapping to the account that made them.
+const FORM_8: &str = "
+CREATE TABLE removed_listeners (
+    id INTEGER PRIMARY KEY AUTOINCREMENT
+) STRICT;
+CREATE TABLE removed_plays (
+    row_id INTEGER PRIMARY KEY,
+    listener INTEGER NOT NULL REFERENCES removed_listeners (id) ON DELETE CASCADE,
+    at_ms INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    album TEXT NOT NULL,
+    genres TEXT
+) STRICT;
+CREATE INDEX removed_plays_by_listener ON removed_plays (listener, at_ms DESC, row_id DESC);
+CREATE INDEX removed_plays_by_time ON removed_plays (at_ms DESC, row_id DESC);
+ALTER TABLE meta ADD COLUMN music_apps_since INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE meta ADD COLUMN music_apps_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE listening_events ADD COLUMN stream_received_ms INTEGER;
+ALTER TABLE listening_events ADD COLUMN stream_address_revision INTEGER;
+CREATE INDEX listening_stream_received
+    ON listening_events (stream_address_revision, stream_received_ms DESC)
+    WHERE stream_received_ms IS NOT NULL;
+";
 
 // Form 6 keeps managed ownership, sealed admin logins, and one half of the recovery key.
 const FORM_6: &str = "
@@ -849,8 +875,9 @@ pub enum Change<'a> {
     Describe { device: u64, name: &'a str, kind: &'a str, version: &'a str },
     /// When a device was last heard from: kept in the data alone (12.3's mark shows it).
     Heard { device: u64, at: u64 },
-    /// An account's whole history: its row and everything of it (12.5).
-    Erase { account: u64 },
+    /// Erase the live account; retain only projected Starts when its life still matches.
+    Erase { account: u64, retain_life: Option<u64> },
+    EraseRemovedPlays { listener: u64 },
     /// An account's password (or none: it waits for one to be chosen).
     Password { account: u64, password: Option<&'a Password> },
     /// The live one-time code's keyed fingerprint, by the number C3r gave it, good until
@@ -883,7 +910,8 @@ impl std::fmt::Debug for Change<'_> {
             }
             Change::Describe { device, .. } => f.debug_struct("Describe").field("device", device).finish_non_exhaustive(),
             Change::Heard { device, at } => f.debug_struct("Heard").field("device", device).field("at", at).finish(),
-            Change::Erase { account } => f.debug_struct("Erase").field("account", account).finish(),
+            Change::Erase { .. } => f.debug_struct("Erase").finish_non_exhaustive(),
+            Change::EraseRemovedPlays { .. } => f.debug_struct("EraseRemovedPlays").finish_non_exhaustive(),
             Change::Password { account, password } => f.debug_struct("Password").field("account", account).field("set", &password.is_some()).finish(),
             Change::Code { account, number, made_at, until, .. } => f.debug_struct("Code").field("account", account).field("number", number).field("made_at", made_at).field("until", until).finish_non_exhaustive(),
             Change::Codes { account, keep } => f.debug_struct("Codes").field("account", account).field("keep", keep).finish(),
@@ -927,6 +955,38 @@ fn recovery_word(recovery: Option<MusicRecovery>) -> Option<&'static str> {
         MusicRecovery::RotateManaged => "rotate",
         MusicRecovery::EnterAgain => "enter",
     })
+}
+
+fn retain_plays(step: &rusqlite::Transaction<'_>, account: i64, life: i64) -> rusqlite::Result<()> {
+    // A held history, or rows from before a requested history deletion, must never
+    // be copied. An archive has its own group and row numbers, both unrelated to
+    // the identifiers shown while the account was live.
+    let eligible = step.query_row(
+        "SELECT EXISTS(SELECT 1 FROM accounts WHERE number = ?1 AND life = ?2 AND history_held = 0)
+            AND EXISTS(SELECT 1 FROM listening_events WHERE account = ?1 AND is_start = 1)",
+        params![account, life],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !eligible { return Ok(()); }
+    step.execute("INSERT INTO removed_listeners DEFAULT VALUES", [])?;
+    let listener = step.last_insert_rowid();
+
+    // Reserve new timeline positions above the live sequence, so the admin's
+    // existing (time, position) pagination remains unambiguous across both tables.
+    step.execute(
+        "INSERT INTO removed_plays (row_id, listener, at_ms, title, artist, album, genres)
+         SELECT row_number() OVER () + (SELECT seq FROM sqlite_sequence WHERE name = 'listening_events'),
+                ?2, at_ms, json_extract(line, '$.event.title'), json_extract(line, '$.event.artist'),
+                json_extract(line, '$.event.album'), json_extract(line, '$.event.genres')
+         FROM listening_events WHERE account = ?1 AND is_start = 1",
+        params![account, listener],
+    )?;
+    step.execute(
+        "UPDATE sqlite_sequence SET seq = (SELECT max(row_id) FROM removed_plays)
+         WHERE name = 'listening_events'",
+        [],
+    )?;
+    Ok(())
 }
 
 fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountState) -> rusqlite::Result<usize> {
@@ -1021,8 +1081,15 @@ impl Change<'_> {
             Change::Heard { device, at } => {
                 step.execute("UPDATE devices SET last_heard = max(coalesce(last_heard, 0), ?2) WHERE id = ?1", params![number(device)?, number(at)?])?;
             }
-            Change::Erase { account } => {
-                step.execute("DELETE FROM accounts WHERE number = ?1", [number(account)?])?;
+            Change::Erase { account, retain_life } => {
+                let account = number(account)?;
+                if let Some(life) = retain_life {
+                    retain_plays(step, account, number(life)?)?;
+                }
+                step.execute("DELETE FROM accounts WHERE number = ?1", [account])?;
+            }
+            Change::EraseRemovedPlays { listener } => {
+                step.execute("DELETE FROM removed_listeners WHERE id = ?1", [number(listener)?])?;
             }
             Change::Password { account, password } => {
                 let (hash, salt, memory, passes, lanes) = match password {
@@ -1056,7 +1123,11 @@ impl Change<'_> {
                 )?;
             }
             Change::MusicPublic { address } => {
-                step.execute("UPDATE meta SET music_public = ?1 WHERE one = 1", [address])?;
+                step.execute(
+                    "UPDATE meta SET music_public = ?1, music_apps_since = ?2, music_apps_revision = music_apps_revision + 1
+                     WHERE one = 1 AND music_public IS NOT ?1",
+                    params![address, number(at)?],
+                )?;
             }
             Change::DiagnosticsDefault { on } => {
                 step.execute("UPDATE meta SET diagnostics_default = ?1 WHERE one = 1", [i64::from(on)])?;
@@ -1066,6 +1137,7 @@ impl Change<'_> {
                     [stamp.as_ref().map(|bytes| bytes.as_slice())])?;
             }
             Change::Restore { restore, at, from } => {
+                step.execute("UPDATE meta SET music_apps_since = ?1, music_apps_revision = music_apps_revision + 1 WHERE one = 1", [number(at)?])?;
                 step.execute("DELETE FROM sessions", [])?;
                 step.execute(
                     "UPDATE meta SET restore = ?1, restored_at = ?2, restored_from = coalesce(?3, restored_from) WHERE one = 1",

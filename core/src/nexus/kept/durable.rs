@@ -1579,6 +1579,7 @@ fn force_out(
 pub enum AdminAction {
     SetOn(bool),
     DeleteAccount,
+    DeleteRemovedHistory(crate::nexus::admin::listening::RemovedId),
     ResetPassword,
     SetAdmin(bool),
     ForceOut(SessionTarget),
@@ -1606,7 +1607,7 @@ impl AdminAction {
     fn matches_target(&self, target: &AdminTarget, selected: &AccountState, other: bool) -> bool {
         match self {
             Self::CreateAccount => matches!(target, AdminTarget::NewAccount(_)) && !other,
-            Self::SetMusicAddress(_) | Self::SetDiagnosticsDefault(_) | Self::SetLidarr { .. } => {
+            Self::SetMusicAddress(_) | Self::SetDiagnosticsDefault(_) | Self::SetLidarr { .. } | Self::DeleteRemovedHistory(_) => {
                 *target == AdminTarget::Backend && !other
             }
             _ => *target == selected.admin_target(),
@@ -1691,6 +1692,7 @@ fn admin_change(
             *change = DataChange::SetRequestsEnabled { enabled, revision: next(revision)? };
         }
         AdminAction::CreateAccount
+        | AdminAction::DeleteRemovedHistory(_)
         | AdminAction::SetMusicAddress(_)
         | AdminAction::SetDiagnosticsDefault(_) => *change = DataChange::ApplyAdmin { action, target },
     }

@@ -27,6 +27,7 @@
 //! it, and is in no log line, error or `Debug`.
 
 use nexus_core::nexus::account::{self, AccountId, MusicLoginResult, MusicSalt, PasswordDoor, RequestHead, SALT_BYTES};
+use rusqlite::OptionalExtension;
 use nexus_core::nexus::admin::{self, Action, Applied, CheckMusicServer, Denial, GetMusicServer, InternalAddress, MusicCheckTarget, MusicReach, MusicServer, MusicServerChecked, NamedChange, Refusal, Reply, RequestGrant, SetMusicLogin, SetMusicServer};
 use nexus_core::nexus::kept::{Account, AccountState, AdminAction, AdminTarget, Bearer, Denied, Fingerprint, GrantIntent, GrantUse, PasswordCheck, SessionKind};
 use nexus_core::nexus::music::{self, NONCE_BYTES, Outcome, Ping, Provisioning, SealingKey};
@@ -555,22 +556,22 @@ impl Accounts {
         let hash = Fingerprint::of(bearer.expose_bytes());
         self.admin_live(&head.speaks, head.restore, &hash)?;
         let clock = self.clock.clone();
-        let public = self
-            .desk
-            .ask(move |keeper| -> Result<Option<String>, Refusal> {
-                let now = clock();
-                let (_, device, mut account) = caller(keeper, &head, &hash)?;
-                live_admin_as(keeper, &mut account, head.restore, device, &hash, now, passive)?;
-                let public = rows::music_public(keeper.data().connection()).map_err(not_dealt_with)?;
-                Ok(public.map(|address| address.as_str().to_owned()))
-            })
-            .await
-            .map_err(|_| busy())??;
+        let snapshot = {
+            let hash = hash.clone();
+            let clock = clock.clone();
+            let head = account::RequestHead { speaks: head.speaks, restore: head.restore };
+            self.desk.ask(move |keeper| -> Result<_, Refusal> {
+                super::listening::authorize(keeper, &head, &hash, clock(), passive)?;
+                app_address_evidence(keeper)
+            }).await.map_err(|_| busy())??
+        };
         let address = match target {
             MusicCheckTarget::Server => self.music.internal.clone(),
-            MusicCheckTarget::Apps => match public {
-                Some(address) => address,
-                None => return Ok(answer(Reply::Done(MusicServerChecked { target, reach: MusicReach::NotSet }))),
+            MusicCheckTarget::Apps => match &snapshot.address {
+                Some(address) => address.clone(),
+                None => return Ok(answer(Reply::Done(MusicServerChecked {
+                    target, reach: MusicReach::NotSet, last_stream_received_ms: None,
+                }))),
             },
         };
         let _looking = self.music.looks.try_acquire().map_err(|_| busy())?;
@@ -580,8 +581,44 @@ impl Accounts {
             crate::music::Looked::TooLarge => MusicReach::NotMusicServer,
             crate::music::Looked::Answer(status, body) => admin::music_answer(status, &body),
         };
-        Ok(answer(Reply::Done(MusicServerChecked { target, reach })))
+        let last_stream_received_ms = self.desk.ask(move |keeper| -> Result<_, Refusal> {
+            let now = clock();
+            super::listening::authorize(keeper, &head, &hash, now, true)?;
+            if target != MusicCheckTarget::Apps { return Ok(None); }
+            let current = app_address_evidence(keeper)?;
+            if current.address != snapshot.address || current.revision != snapshot.revision {
+                return Err(Refusal::NotAllowed(Denial::Conflict));
+            }
+            if reach != MusicReach::Unreachable { return Ok(None); }
+            let now = keeper.clock(now).effective();
+            let from = crate::events::sql(now.saturating_sub(crate::events::STREAM_EVIDENCE_MS)).map_err(not_dealt_with)?;
+            keeper.data().connection().query_row(
+                "SELECT stream_received_ms
+                 FROM listening_events INDEXED BY listening_stream_received
+                 JOIN accounts ON accounts.number = listening_events.account
+                 WHERE stream_address_revision = ?1 AND stream_received_ms BETWEEN ?2 AND ?3
+                   AND accounts.history_held = 0
+                 ORDER BY stream_received_ms DESC LIMIT 1",
+                rusqlite::params![current.revision, from, crate::events::sql(now).map_err(not_dealt_with)?],
+                |row| row.get(0),
+            ).optional().map_err(not_dealt_with)
+        }).await.map_err(|_| busy())??;
+        Ok(answer(Reply::Done(MusicServerChecked { target, reach, last_stream_received_ms })))
     }
+}
+
+struct AppAddressEvidence {
+    address: Option<String>,
+    revision: i64,
+}
+
+fn app_address_evidence(keeper: &Keeper) -> Result<AppAddressEvidence, Refusal> {
+    let db = keeper.data().connection();
+    let address = rows::music_public(db).map_err(not_dealt_with)?
+        .map(|address| address.as_str().to_owned());
+    let revision = db.query_row("SELECT music_apps_revision FROM meta WHERE one = 1", [], |row| row.get(0))
+        .map_err(not_dealt_with)?;
+    Ok(AppAddressEvidence { address, revision })
 }
 
 /// An answer as core reads it.

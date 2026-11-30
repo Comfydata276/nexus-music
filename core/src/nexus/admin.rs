@@ -28,6 +28,7 @@ pub const CREATE_ACCOUNT: &str = "/nexus/api/admin/create-account";
 pub const SET_ACCOUNT_ENABLED: &str = "/nexus/api/admin/set-account-enabled";
 pub const SET_ADMIN: &str = "/nexus/api/admin/set-admin";
 pub const DELETE_ACCOUNT: &str = "/nexus/api/admin/delete-account";
+pub const DELETE_REMOVED_HISTORY: &str = "/nexus/api/admin/delete-removed-history";
 pub const RESET_PASSWORD: &str = "/nexus/api/admin/reset-password";
 pub const GET_MUSIC_SERVER: &str = "/nexus/api/admin/music-server";
 pub const SET_MUSIC_SERVER: &str = "/nexus/api/admin/set-music-server";
@@ -47,7 +48,7 @@ pub const CHECK_MUSIC_SERVER: &str = "/nexus/api/admin/check-music-server";
 
 // the design does not say the POST spellings. The document alone takes GET.
 pub const POST_PATHS: &[&str] = &[
-    LIST_ACCOUNTS, CREATE_ACCOUNT, SET_ACCOUNT_ENABLED, SET_ADMIN, DELETE_ACCOUNT,
+    LIST_ACCOUNTS, CREATE_ACCOUNT, SET_ACCOUNT_ENABLED, SET_ADMIN, DELETE_ACCOUNT, DELETE_REMOVED_HISTORY,
     RESET_PASSWORD, GET_MUSIC_SERVER, SET_MUSIC_SERVER, SET_MUSIC_LOGIN, LIST_DEVICES,
     FORCE_OUT, GET_DIAGNOSTICS_DEFAULT, SET_DIAGNOSTICS_DEFAULT, SET_REQUESTS_ENABLED,
     GET_LIDARR_SETTING, SET_LIDARR, REQUEST_GRANT, listening::PATH,
@@ -336,7 +337,25 @@ impl wire::Value for MusicReach {
 }
 
 object! { CheckMusicServer { head: RequestHead, target: MusicCheckTarget } }
-object! { MusicServerChecked { target: MusicCheckTarget, reach: MusicReach } }
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct MusicServerChecked {
+    pub target: MusicCheckTarget,
+    pub reach: MusicReach,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_stream_received_ms: Option<u64>,
+}
+
+impl wire::Value for MusicServerChecked {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        Ok(Self {
+            target: fields.get("target")?,
+            reach: fields.get("reach")?,
+            last_stream_received_ms: fields.0.get("last_stream_received_ms")
+                .map(|raw| Option::<u64>::read(raw)).transpose()?.flatten(),
+        })
+    }
+}
 
 /// The path and query of the one look: the Subsonic ping, unsigned, asking for JSON. Without a
 /// name it is refused, and the refusal is itself a Subsonic answer, so no credential is sent.
@@ -608,6 +627,7 @@ pub enum Action {
     SetAccountEnabled(AccountEnabled),
     SetAdmin(AdminRole),
     DeleteAccount(AccountId),
+    DeleteRemovedHistory(listening::RemovedId),
     ResetPassword(AccountId),
     SetMusicServer(MusicAddress),
     SetMusicLogin(AccountId),
@@ -629,7 +649,7 @@ impl Action {
             Self::ForceOut(change) => Some(change.account),
             Self::SetRequestsEnabled(change) => Some(change.account),
             Self::CreateAccount(_) | Self::SetMusicServer(_) | Self::SetDiagnosticsDefault(_) |
-            Self::SetLidarr(_) => None,
+            Self::SetLidarr(_) | Self::DeleteRemovedHistory(_) => None,
             Self::Navidrome(change) => change.account(),
         }
     }
@@ -640,6 +660,7 @@ impl Action {
             Self::SetAccountEnabled(change) => AdminAction::SetOn(change.enabled),
             Self::SetAdmin(change) => AdminAction::SetAdmin(change.admin),
             Self::DeleteAccount(_) => AdminAction::DeleteAccount,
+            Self::DeleteRemovedHistory(id) => AdminAction::DeleteRemovedHistory(*id),
             Self::ResetPassword(_) => AdminAction::ResetPassword,
             Self::SetMusicServer(address) => AdminAction::SetMusicAddress(address.clone()),
             Self::SetMusicLogin(_) => AdminAction::MusicLoginChanged,
@@ -657,13 +678,14 @@ impl wire::Value for Action {
         let (action, value) = Fields::read(raw)?.select(&[
             "create_account", "set_account_enabled", "set_admin", "delete_account",
             "reset_password", "set_music_server", "set_music_login", "force_out",
-            "set_diagnostics_default", "set_requests_enabled", "set_lidarr", "navidrome",
+            "set_diagnostics_default", "set_requests_enabled", "set_lidarr", "navidrome", "delete_removed_history",
         ])?;
         match action {
             "create_account" => Email::read(value).map(Self::CreateAccount),
             "set_account_enabled" => AccountEnabled::read(value).map(Self::SetAccountEnabled),
             "set_admin" => AdminRole::read(value).map(Self::SetAdmin),
             "delete_account" => AccountId::read(value).map(Self::DeleteAccount),
+            "delete_removed_history" => listening::RemovedId::read(value).map(Self::DeleteRemovedHistory),
             "reset_password" => AccountId::read(value).map(Self::ResetPassword),
             "set_music_server" => MusicAddress::read(value).map(Self::SetMusicServer),
             "set_music_login" => AccountId::read(value).map(Self::SetMusicLogin),
@@ -773,6 +795,8 @@ change!(RequestsEnabled, v => Action::SetRequestsEnabled(RequestsEnabled { accou
 
 object! { DeleteTarget { account: AccountId } }
 change!(DeleteTarget, v => Action::DeleteAccount(v.account));
+object! { DeleteRemovedTarget { listener: listening::RemovedId } }
+change!(DeleteRemovedTarget, v => Action::DeleteRemovedHistory(v.listener));
 change!(AccountTarget, v => Action::ResetPassword(v.account));
 
 /// Mutations use C7's grant envelope with a typed admin payload.
@@ -782,6 +806,7 @@ pub type CreateAccount = Granted<NewAccount>;
 pub type SetAccountEnabled = Granted<AccountEnabled>;
 pub type SetAdmin = Granted<AdminRole>;
 pub type DeleteAccount = Granted<DeleteTarget>;
+pub type DeleteRemovedHistory = Granted<DeleteRemovedTarget>;
 pub type ResetPassword = Granted<AccountTarget>;
 pub type SetMusicServer = Granted<MusicServerAddress>;
 pub type SetMusicLogin = Granted<TypedMusicLogin>;
@@ -1638,7 +1663,7 @@ mod tests {
             round_trip(CheckMusicServer { head: head(), target });
         }
         for reach in [MusicReach::MusicServer, MusicReach::NotMusicServer, MusicReach::Unreachable, MusicReach::NotSet] {
-            round_trip(Reply::Done(MusicServerChecked { target: MusicCheckTarget::Apps, reach }));
+            round_trip(Reply::Done(MusicServerChecked { target: MusicCheckTarget::Apps, reach, last_stream_received_ms: None }));
         }
         assert!(read::<CheckMusicServer>(br#"{"head":{"speaks":[1,1],"restore":1},"target":"https://elsewhere.example.test"}"#).is_err());
         assert!(read::<CheckMusicServer>(br#"{"head":{"speaks":[1,1],"restore":1}}"#).is_err());

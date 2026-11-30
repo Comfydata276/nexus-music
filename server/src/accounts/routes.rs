@@ -58,6 +58,7 @@ pub fn router(base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<s
         .route(admin::FORCE_OUT, post(admin_force_out))
         .route(admin::SET_DIAGNOSTICS_DEFAULT, post(set_diagnostics_default))
         .route(admin::DELETE_ACCOUNT, post(delete_account))
+        .route(admin::DELETE_REMOVED_HISTORY, post(delete_removed_history))
         .route(admin::SET_ADMIN, post(set_admin))
         .route(admin::RESET_PASSWORD, post(reset_admin_password))
         .with_state(Calls { accounts, public_origin });
@@ -230,6 +231,7 @@ macro_rules! admin_read_call {
 }
 
 admin_call!(admin_grant, RequestGrant, admin_grant);
+admin_call!(delete_removed_history, admin::DeleteRemovedHistory, delete_removed_history);
 admin_call!(set_music_login, SetMusicLogin, set_music_login);
 admin_call!(set_music_server, SetMusicServer, set_music_server);
 admin_read_call!(get_music_server, GetMusicServer, get_music_server_as);

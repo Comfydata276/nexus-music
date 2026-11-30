@@ -863,7 +863,7 @@ fn finish_sign_in(
         // `hand_out` by the session's kind; 7.3).
         music: super::music::hand(keeper, number, &state, granted.kind, internal),
         // 13.6: what this backend records, in core's words.
-        notice: Notice::recording(),
+        notice: Notice::recording_at(Notice::GENRES_VERSION),
     };
     let receipt = receipt(keeper, &state)?;
     Ok(answer!(Reply::Done { result: answer, receipt }))

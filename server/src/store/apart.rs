@@ -665,6 +665,7 @@ const ADMIN_WORDS: [(AdminAction, &str); 8] = [
 
 fn action_word(action: &AdminAction) -> String {
     match action {
+        AdminAction::DeleteRemovedHistory(id) => format!("delete-removed-history.{}", id.get()),
         AdminAction::ForceOut(target) => format!("force-out.{}.{}", target.device.get(), target.session.get()),
         AdminAction::SetMusicAddress(address) => format!("music-address.{}", text_word(address.as_str())),
         AdminAction::SetDiagnosticsDefault(on) => format!("diagnostics.{}", u8::from(*on)),
@@ -675,6 +676,9 @@ fn action_word(action: &AdminAction) -> String {
 }
 
 fn unaction(word: &str) -> Option<AdminAction> {
+    if let Some(id) = word.strip_prefix("delete-removed-history.") {
+        return nexus_core::nexus::admin::listening::RemovedId::new(number(id)?).map(AdminAction::DeleteRemovedHistory);
+    }
     if let Some(rest) = word.strip_prefix("force-out.") {
         let (device, session) = rest.split_once('.')?;
         return Some(AdminAction::ForceOut(SessionTarget { device: DeviceId::new(number(device)?)?, session: SessionId::new(number(session)?)? }));

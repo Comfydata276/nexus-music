@@ -197,6 +197,7 @@ impl Reader {
             None => None,
             Some(Page::People(cursor)) => Some((Mode::People, scope.resume(Mode::People, cursor)?)),
             Some(Page::Recent(cursor)) => Some((Mode::Recent, scope.resume(Mode::Recent, cursor)?)),
+            Some(Page::Removed(_)) => None,
         };
 
         // Keeper validated the path at startup. Opening its live WAL read-only
@@ -209,13 +210,18 @@ impl Reader {
         if meta.backend != self.backend || meta.restore != self.restore {
             return Err(Refusal::NotSignedIn(NotSignedIn::DataPutBack));
         }
+        if let Some(Page::Removed(after)) = request.page {
+            if request.account.is_some() { return Err(Refusal::Malformed); }
+            return removed_list(&snapshot, after).map(|answer| (meta.changes, answer));
+        }
         let (mode, window) = match continuation {
             Some(page) => page,
             None => {
                 let watermark = snapshot.query_row(
-                    "SELECT row_id FROM listening_events ORDER BY row_id DESC LIMIT 1",
+                    "SELECT max(coalesce((SELECT max(row_id) FROM listening_events), 0),
+                                coalesce((SELECT max(row_id) FROM removed_plays), 0))",
                     [], |row| row.get::<_, i64>(0),
-                ).optional().map_err(not_dealt_with)?.unwrap_or(0) as u64;
+                ).map_err(not_dealt_with)? as u64;
                 (Mode::Overview, Window {
                     end: self.now, watermark, floor: (scope.days.start_ms(self.now), 0),
                     after: (self.now, i64::MAX as u64),
@@ -226,6 +232,21 @@ impl Reader {
         snapshot.rollback().map_err(not_dealt_with)?;
         Ok((meta.changes, result))
     }
+}
+
+fn removed_list(db: &Connection, after: Option<RemovedId>) -> Result<Answer, Refusal> {
+    let mut query = db.prepare("SELECT id FROM removed_listeners WHERE id > ?1 ORDER BY id LIMIT ?2")
+        .map_err(not_dealt_with)?;
+    let mut rows = query.query([after.map_or(0, |id| id.get() as i64), PAGE_SIZE as i64 + 1])
+        .map_err(not_dealt_with)?;
+    let mut removed = Vec::new();
+    while let Some(row) = rows.next().map_err(not_dealt_with)? {
+        removed.push(RemovedId::new(number(row, 0)?).ok_or(Refusal::NotDealtWith)?);
+    }
+    let more = removed.len() > PAGE_SIZE;
+    removed.truncate(PAGE_SIZE);
+    let next = removed.last().copied().filter(|_| more);
+    Ok(answer(Reply::Done(RemovedPage { rows: bounded(removed)?, next })))
 }
 
 #[derive(Default)]
@@ -260,24 +281,36 @@ fn scan(db: &Connection, scope: &Scope<'_>, mode: Mode, mut window: Window) -> R
         (window.end - 1, i64::MAX as u64)
     };
     let mut params = vec![window.floor.0, window.floor.1, through_ms, through_id, capacity as u64 + 1];
-    let (index, filter) = match scope.account {
-        Some(account) if account.get() > i64::MAX as u64 => return found.reply(scope, mode, window, None),
-        Some(account) => {
-            params.push(account.get());
-            ("listening_recent", "AND account = ?6")
-        }
-        None => ("listening_by_time", ""),
-    };
-    let params = params.into_iter().map(i64::try_from).collect::<Result<Vec<_>, _>>().map_err(not_dealt_with)?;
-    let track = if mode == Mode::People { "" } else {
+    let live_track = if mode == Mode::People { "" } else {
         ", json_extract(line, '$.event.title'), json_extract(line, '$.event.artist'), json_extract(line, '$.event.album')"
     };
-    let mut query = db.prepare(&format!(
-        "SELECT row_id, account, at_ms {track} FROM listening_events INDEXED BY {index}
-         WHERE is_start = 1 {filter}
-           AND (at_ms, row_id) >= (?1, ?2) AND (at_ms, row_id) <= (?3, ?4)
-         ORDER BY at_ms DESC, row_id DESC LIMIT ?5",
-    )).map_err(not_dealt_with)?;
+    let removed_track = if mode == Mode::People { "" } else { ", title, artist, album" };
+    let window_sql = "(at_ms, row_id) >= (?1, ?2) AND (at_ms, row_id) <= (?3, ?4)";
+    let live = |index, filter| format!(
+        "SELECT row_id, account AS listener, at_ms, 0 AS removed {live_track}
+         FROM listening_events INDEXED BY {index} WHERE is_start = 1 {filter} AND {window_sql}"
+    );
+    let removed = |index, filter| format!(
+        "SELECT row_id, listener, at_ms, 1 AS removed {removed_track}
+         FROM removed_plays INDEXED BY {index} WHERE {window_sql} {filter}"
+    );
+    let sources = match scope.account {
+        Some(account) if account.get() < REMOVED_SCOPE => {
+            params.push(account.get());
+            live("listening_recent", "AND account = ?6")
+        }
+        Some(account) => {
+            let Some(id) = RemovedId::from_scope(account) else {
+                return found.reply(scope, mode, window, None);
+            };
+            params.push(id.get());
+            removed("removed_plays_by_listener", "AND listener = ?6")
+        }
+        None => format!("{} UNION ALL {}", live("listening_by_time", ""), removed("removed_plays_by_time", "")),
+    };
+    let params = params.into_iter().map(i64::try_from).collect::<Result<Vec<_>, _>>().map_err(not_dealt_with)?;
+    let mut query = db.prepare(&format!("{sources} ORDER BY at_ms DESC, row_id DESC LIMIT ?5"))
+        .map_err(not_dealt_with)?;
     let mut rows = query.query(params_from_iter(params)).map_err(not_dealt_with)?;
     let mut people = db.prepare("SELECT shown FROM accounts WHERE number = ?1 AND history_held = 0")
         .map_err(not_dealt_with)?;
@@ -300,12 +333,18 @@ fn scan(db: &Connection, scope: &Scope<'_>, mode: Mode, mut window: Window) -> R
         if row_id > window.watermark {
             continue;
         }
-        let account = AccountId::new(number(row, 1)?).ok_or(Refusal::NotDealtWith)?;
+        let number = number(row, 1)?;
+        let removed = row.get::<_, bool>(3).map_err(not_dealt_with)?
+            .then(|| RemovedId::new(number).ok_or(Refusal::NotDealtWith)).transpose()?;
+        let account = removed.map(RemovedId::scope).or_else(|| AccountId::new(number)).ok_or(Refusal::NotDealtWith)?;
         let person = match found.people.entry(account) {
             Entry::Occupied(person) => person.into_mut(),
             Entry::Vacant(person) => {
-                let name = people.query_row([account.get() as i64], |row| row.get::<_, String>(0))
-                    .optional().map_err(not_dealt_with)?;
+                let name = if let Some(removed) = removed {
+                    Some(removed.label())
+                } else {
+                    people.query_row([number as i64], |row| row.get::<_, String>(0)).optional().map_err(not_dealt_with)?
+                };
                 let counter = name.map(|name| Name::new(&name).map(|name| Counter { name, starts: 0 })
                     .ok_or(Refusal::NotDealtWith)).transpose()?;
                 person.insert(counter)
@@ -320,9 +359,9 @@ fn scan(db: &Connection, scope: &Scope<'_>, mode: Mode, mut window: Window) -> R
 
         let take_recent = found.recent.len() <= PAGE_SIZE;
         if mode == Mode::Overview || take_recent {
-            let title: String = row.get(3).map_err(not_dealt_with)?;
-            let artist: String = row.get(4).map_err(not_dealt_with)?;
-            let album: String = row.get(5).map_err(not_dealt_with)?;
+            let title: String = row.get(4).map_err(not_dealt_with)?;
+            let artist: String = row.get(5).map_err(not_dealt_with)?;
+            let album: String = row.get(6).map_err(not_dealt_with)?;
             let text = |value| Text::new(value).ok_or(Refusal::NotDealtWith);
             let (title, artist, album) = (text(title)?, text(artist)?, text(album)?);
             if take_recent {

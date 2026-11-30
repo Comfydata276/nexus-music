@@ -2507,6 +2507,7 @@ fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
     let root = Root::new("start-genre-form");
     let backend = BackendId::from_bytes([12; 16]);
     let prior = &data::MIGRATIONS[..6];
+    let seven = &data::MIGRATIONS[..7];
     Data::create_with(&root.data(), &backend, T0, prior).unwrap().close();
     let path = data::place(&root.data());
     let row = |db: &rusqlite::Connection| db.query_row(
@@ -2517,7 +2518,7 @@ fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
     let line = row(&original);
     drop(original);
 
-    let data::Opened::Open(upgraded) = Data::open(&root.data(), T0 + MINUTE).unwrap() else { panic!("missing data"); };
+    let data::Opened::Open(upgraded) = Data::open_with(&root.data(), T0 + MINUTE, seven).unwrap() else { panic!("missing data"); };
     assert_eq!(upgraded.form().unwrap(), 7);
     assert_eq!(row(upgraded.connection()), line);
     let event = nexus_core::nexus::events::Placed::read(line.as_bytes()).unwrap();
@@ -2528,7 +2529,7 @@ fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
     let error = Data::open_with(&root.data(), T0 + 2 * MINUTE, prior).err().unwrap();
     assert!(error.contains("in form 7") && error.contains("knows form 6"));
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    let data::Opened::Open(again) = Data::open(&root.data(), T0 + 3 * MINUTE).unwrap() else { panic!("missing data"); };
+    let data::Opened::Open(again) = Data::open_with(&root.data(), T0 + 3 * MINUTE, seven).unwrap() else { panic!("missing data"); };
     assert_eq!(row(again.connection()), line);
     again.close();
     assert_eq!(before_form_copies(&root), 1);
@@ -2545,7 +2546,7 @@ fn the_nightly_job_expires_migration_copies_at_seven_nights_on_the_test_clock() 
     connection.execute_batch(include_str!("fixtures/form-6-listening.sql")).unwrap();
     drop(connection);
     let migrated_at = T0 + MINUTE;
-    let data::Opened::Open(upgraded) = Data::open(&data_dir, migrated_at).unwrap() else { panic!("missing store") };
+    let data::Opened::Open(upgraded) = Data::open_with(&data_dir, migrated_at, &data::MIGRATIONS[..7]).unwrap() else { panic!("missing store") };
     assert_eq!(upgraded.form().unwrap(), 7);
     upgraded.close();
 

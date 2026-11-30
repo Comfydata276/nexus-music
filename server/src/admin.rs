@@ -11,7 +11,7 @@ pub(crate) use nexus_core::nexus::{
 const DOCUMENT: &str = include_str!("../admin/index.html");
 const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-V5THc6wxGd3NcIKOZWHTM84St76MLVAHwNYCIWxC9Rc='; ",
+    "script-src 'sha256-0fWeSC513gSzqfd1hqDIL8lvENOsmTBO4jRoik+DEa0='; ",
     "style-src 'sha256-Jbn9wnQguE0ObNXz8mAX21/OGDL++6wVw+8Me1Wwz8g='; ",
     // The page's two typefaces are subsets written into its hashed stylesheet: fonts may come
     // from data: and from nowhere else.
