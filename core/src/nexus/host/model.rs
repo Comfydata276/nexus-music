@@ -7,7 +7,11 @@
 //! flight delivered, a second passed) and the properties of 4.14 (c) are checked there:
 //!
 //! 1. at most one device intends to sound (H1);
-//! 2. after any press that can play, exactly one device sounds (H2);
+//! 2. after any press that can play, exactly one device sounds (H2). The expectation belongs
+//!    to the activation the press made, and only the person cancels it: by pausing that
+//!    activation, or by a later press (which makes its own). A stall that has not recovered,
+//!    and a taker that never sounds, suspend or end it, as 4.14 (c) says. A verdict of the
+//!    judge, a stop included, never cancels it: it is what is being tested;
 //! 3. every host the server names holds the activation named, has an open line, and its own
 //!    newest word names it under that activation;
 //! 4. nobody is kept out: a start tried at rest takes the seat at once, unless the host holds
@@ -92,8 +96,6 @@ struct Device {
     sounding: bool,
     stalled: bool,
     holding: bool,
-    /// The person's last act here was a pause.
-    paused: bool,
     /// The current activation has sounded at least once.
     sounded: bool,
     next: u64,
@@ -112,10 +114,9 @@ pub(super) struct World {
     now: Time,
     devices: Vec<Device>,
     next_line: u64,
-    /// Music is expected: set by a start that can play, cleared by a pause of the device
-    /// whose start was the latest.
-    expected: bool,
-    latest: Option<usize>,
+    /// A press that can play, and the activation it made: music is expected until the person
+    /// pauses that activation or presses again. Nothing the judge says cancels it.
+    expected: Option<(usize, Act)>,
     ages: Ages,
     /// The reduced action set: no car, no pick from the list.
     reduced: bool,
@@ -146,14 +147,12 @@ impl World {
                 sounding: false,
                 stalled: false,
                 holding: false,
-                paused: false,
                 sounded: false,
                 next: 1,
                 commands: VecDeque::new(),
             }).collect(),
             next_line: 0,
-            expected: false,
-            latest: None,
+            expected: None,
             ages,
             reduced: false,
         };
@@ -168,7 +167,7 @@ impl World {
     fn key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}|{}|{:?}|{}|{:?}", self.kept, self.now, self.devices, self.expected, self.latest).hash(&mut hasher);
+        format!("{:?}|{}|{:?}|{:?}", self.kept, self.now, self.devices, self.expected).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -221,21 +220,19 @@ impl World {
         device.sounding = false;
         device.stalled = false;
         device.holding = paused;
-        device.paused = false;
         device.sounded = false;
         // A device that intends to play, or holds a move, may hold a line (4.8): it opens one.
         device.left = false;
         if let Some(line) = device.line.as_mut() {
             line.claim = None;
         }
+        let act = device.act.expect("a new activation");
         if paused {
-            // A paused take: the person moved the music paused.
-            self.expected = false;
-            self.latest = Some(i);
+            // A paused take: the person moved the music paused; none is expected.
+            self.expected = None;
             self.report(i, false);
         } else {
-            self.expected = true;
-            self.latest = Some(i);
+            self.expected = Some((i, act));
         }
     }
 
@@ -270,14 +267,6 @@ impl World {
             device.stalled = false;
             device.holding = false;
             line.claim = None;
-        }
-        if stopped && self.latest == Some(i) {
-            // The latest start lost (inside the window, or it was the older): the music is
-            // now the winner's, and if the person had paused the winner, none is expected.
-            match word.device.map(|d| d.get() as usize - 1) {
-                Some(winner) if self.devices[winner].intends => self.latest = Some(winner),
-                _ => self.expected = false,
-            }
         }
         if first {
             // After the first word on a socket, the device says how it stands (4.2).
@@ -419,18 +408,15 @@ impl World {
                 let device = &mut self.devices[i];
                 device.intends = false;
                 device.sounding = false;
-                device.stalled = false;
-                device.paused = true;
-                if self.latest == Some(i) {
-                    self.expected = false;
+                // The person paused this activation: if it is the one expected, none is.
+                if self.expected.is_some_and(|(d, act)| d == i && device.act == Some(act)) {
+                    self.expected = None;
                 }
+                device.stalled = false;
                 self.report(i, false);
             }
             Action::Stall(i) => {
-                if self.latest == Some(i) {
-                    // A stall that has not recovered clears "music is expected".
-                    self.expected = false;
-                }
+                // A stall suspends the expectation until it recovers (checked at rest).
                 self.devices[i].sounding = false;
                 self.devices[i].stalled = true;
                 self.report(i, false);
@@ -447,15 +433,12 @@ impl World {
                 // It says how it now stands (4.2): no activation. To the judge that changes
                 // nothing, unless the device was itself the host under an older activation.
                 self.report(i, false);
-                if self.latest == Some(i) {
-                    self.latest = self.kept.seat().map(|seat| seat.device.get() as usize - 1).filter(|h| *h != i);
-                    self.expected = self.latest.is_some_and(|h| self.devices[h].intends);
+                // A taker that never sounds ends the expectation it made (4.14 c).
+                if self.expected.is_some_and(|(d, _)| d == i) {
+                    self.expected = None;
                 }
             }
             Action::Recover(i) => {
-                if self.latest == Some(i) {
-                    self.expected = true;
-                }
                 self.devices[i].sounding = true;
                 self.devices[i].stalled = false;
                 self.report(i, false);
@@ -600,13 +583,14 @@ impl World {
         if intending > 1 {
             return Err(format!("H1: {intending} devices intend to sound"));
         }
-        let stalled = self.devices.iter().any(|d| d.intends && d.stalled);
         let sounding = self.devices.iter().filter(|d| d.sounding).count();
-        // "Music is expected" is also cleared by a pause carried out on the host: the device
-        // the judge ended with was paused by the person after the starts raced.
-        let host_paused = self.kept.seat().is_some_and(|seat| self.devices[seat.device.get() as usize - 1].paused && !seat.sounding);
-        if self.expected && !stalled && !host_paused && sounding != 1 {
-            return Err(format!("H2: music is expected and {sounding} devices sound"));
+        // A stall of the expected activation that has not recovered suspends the check.
+        let suspended = self.expected.is_some_and(|(d, act)| self.devices[d].stalled && self.devices[d].act == Some(act));
+        if let Some((d, act)) = self.expected
+            && !suspended
+            && sounding != 1
+        {
+            return Err(format!("H2: a press that can play (device {d}, activation {act:?}) and {sounding} devices sound"));
         }
         // A seat shown as away is a host whose line is gone; its ten seconds run (4.3).
         if let Some(seat) = self.kept.seat().filter(|seat| seat.away_until.is_none()) {
@@ -682,6 +666,22 @@ fn a_stop_never_touches_a_newer_local_activation() {
     assert!(!stops(Act::new(21), Some(10), &word, me));
     // A new one not yet claimed on the line plays on too.
     assert!(!stops(Act::new(21), None, &word, me));
+}
+
+/// The re-check's finding 1, in the model: A plays and pauses, both reports held up; B is
+/// pressed later and buffers; A's reports arrive together, a second late; B sounds. Nothing
+/// was paused after B's press, so B's press must end with a device sounding.
+#[test]
+fn a_delayed_pause_report_does_not_silence_a_later_press() {
+    let mut world = World::new("AB", Ages::Known);
+    for action in [Action::Press(0), Action::Sound(0), Action::Pause(0), Action::Press(1), Action::Advance(1_000)] {
+        world.apply(action).unwrap();
+    }
+    while world.devices[0].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
+        world.deliver_report(0).unwrap();
+    }
+    world.apply(Action::Sound(1)).unwrap();
+    assert_eq!(world.check_at_rest(), Ok(()));
 }
 
 /// Replay a sequence, skipping actions that are not enabled; the first failure, if any.
