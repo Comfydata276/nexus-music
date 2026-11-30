@@ -20,6 +20,7 @@ pub mod command;
 pub mod device;
 pub mod find;
 pub mod frame;
+pub mod host;
 pub mod look;
 pub mod message;
 pub mod moving;
