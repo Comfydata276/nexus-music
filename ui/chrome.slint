@@ -1719,7 +1719,12 @@ export component DeviceStrip inherits Rectangle {
     accessible-role: button;
     accessible-label: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
     accessible-enabled: !Linked.dimmed;
-    accessible-action-default => { strip.clicked(); }
+    accessible-action-default => {
+        if !Linked.dimmed {
+            Linked.open = true;
+            Linked.opened();
+        }
+    }
 
     strip := TouchArea {
         enabled: !Linked.dimmed;
@@ -1747,6 +1752,7 @@ export component DeviceStrip inherits Rectangle {
 
         Text {
             text: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
+            accessible-role: none;
             color: Theme.on-accent;
             font-size: 12px;
             font-weight: 600;
@@ -1770,6 +1776,7 @@ export component DeviceStrip inherits Rectangle {
                 }
                 offer-label := Text {
                     text: Linked.offer;
+                    accessible-role: none;
                     color: Theme.on-accent;
                     font-size: 12px;
                     font-weight: 700;
