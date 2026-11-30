@@ -1122,8 +1122,8 @@ export component QueuePanel inherits Rectangle {
                             color: Theme.muted;
                             font-size: 11px;
                             font-weight: 600;
-                            // (Steer mode keeps today's layout, which overflows at 820 wide.)
-                            overflow: Linked.one-host ? elide : clip;
+                            // Elided, so the button keeps its room in a narrow panel.
+                            overflow: elide;
                         }
 
                         Text {
@@ -1138,7 +1138,7 @@ export component QueuePanel inherits Rectangle {
                         alignment: center;
                         TextButton {
                             text: Linked.one-host ? "Play here" : "Continue here";
-                            compact: Linked.one-host;
+                            compact: true;
                             clicked => { Player.continue-here(); }
                         }
                     }
