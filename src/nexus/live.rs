@@ -163,6 +163,7 @@ impl Driver {
                     }
                 }
                 LineEffect::Show { .. } | LineEffect::Fetch { .. } => update.effects.push(effect),
+                LineEffect::Host(_) => {},
             }
         }
         self.next_ms = update.next_ms;

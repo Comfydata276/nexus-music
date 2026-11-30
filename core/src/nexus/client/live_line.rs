@@ -3,7 +3,17 @@
 
 use super::*;
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
+use crate::nexus::wire::Value;
 use serde::Deserialize;
+use std::collections::VecDeque;
+
+const JUDGE_WITHIN_MS: u64 = 5_000;
+const REPORT_WITHIN_MS: u64 = 5_000;
+const REPORT_PERMIT_MS: u64 = 1_000;
+const LEAVE_BEFORE_MS: u64 = 2_000;
+const MAX_UNSEEN_REPORTS: usize = line::MAX_MESSAGES_PER_SECOND * (REPORT_WITHIN_MS as usize / 1_000);
+// A Sound has two u64s, an optional u64 age, and five booleans.
+const REPORT_TEXT_BYTES: usize = 192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +53,25 @@ pub struct LineReport {
     pub started_at_ms: Option<u64>,
 }
 
+impl LineReport {
+    fn sound(self, seq: u64, at_ms: u64) -> line::Sound {
+        line::Sound {
+            seq,
+            act: self.act,
+            sounding: self.sounding,
+            holding: self.holding,
+            age_ms: self.started_at_ms.and_then(|started| at_ms.checked_sub(started)),
+            car: self.car,
+            deliberate: self.deliberate,
+            leaving: self.leaving,
+        }
+    }
+
+    fn valid(self) -> bool {
+        self.sound(1, u64::MAX).check().is_ok()
+    }
+}
+
 fn read_activation<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<line::Act>, D::Error> {
     Option::<u64>::deserialize(input)?.map(|number| {
         line::Act::new(number).ok_or_else(|| serde::de::Error::custom("activation must be nonzero"))
@@ -60,7 +89,7 @@ pub enum HostLineEvent {
         report: LineReport,
     },
     Report { scope: AppScope, report: LineReport },
-    /// The worker could not use a permit and did not attempt a socket write.
+    /// No write was attempted, even if the worker received a grant.
     NotWritten { permit: LinePermit },
     /// The worker finished writing a terminal report to the socket.
     Written { permit: LinePermit },
@@ -94,6 +123,7 @@ pub struct LineReportWrite {
 
 #[derive(Debug)]
 pub enum LineEvent {
+    Host(HostLineEvent),
     /// A fresh session starts with both switches disabled. A driver's eligibility
     /// is an exclusive deadline. Use u64::MAX while foreground or playing.
     Configure {
@@ -161,6 +191,7 @@ impl LineStatus {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineEffect {
+    Host(HostLineEffect),
     Open { permit: LinePermit, deadline_ms: u64 },
     Send { permit: LinePermit },
     /// Close this exact socket (or opening). Retire the steering epoch immediately.
@@ -179,7 +210,7 @@ pub struct LineOpening {
     pub method: &'static str,
     pub url: String,
     pub authorization: Hidden,
-    pub headers: [(&'static str, String); 2],
+    pub headers: Vec<(&'static str, String)>,
     pub deadline_ms: u64,
 }
 
@@ -207,11 +238,24 @@ struct Policy {
     steering: bool,
     sharing: bool,
     until: Option<u64>,
+    report: Option<LineReport>,
 }
 
 impl Policy {
     fn eligible(&self, at_ms: u64) -> bool {
         self.until.is_some_and(|until| at_ms < until)
+    }
+
+    fn leave_at(&self, at_ms: u64) -> Option<u64> {
+        let report = self.report?;
+        if report.leaving {
+            return Some(at_ms);
+        }
+        self.until.filter(|until| *until != u64::MAX).map(|until| until.saturating_sub(LEAVE_BEFORE_MS))
+    }
+
+    fn leaving(&self, at_ms: u64) -> bool {
+        self.leave_at(at_ms).is_some_and(|leave| at_ms >= leave)
     }
 }
 
@@ -223,18 +267,119 @@ enum ConnState {
 struct Conn {
     id: LineId,
     state: ConnState,
+    host: Option<HostSocket>,
+}
+
+#[derive(Clone, Copy)]
+struct ReportTicket {
+    permit: LinePermit,
+    seq: u64,
+    expires: u64,
+}
+
+struct UnseenReport {
+    ticket: ReportTicket,
+    owed_since: u64,
+}
+
+struct HostSocket {
+    status: LineJudging,
+    first_by: Option<u64>,
+    seq: u64,
+    last_seen: u64,
+    owed_since: Option<u64>,
+    pending: Option<ReportTicket>,
+    unseen: VecDeque<UnseenReport>,
+    closing: Option<(LinePermit, u64)>,
+}
+
+impl HostSocket {
+    fn new() -> Self {
+        Self {
+            status: LineJudging::Waiting,
+            first_by: None,
+            seq: 0,
+            last_seen: 0,
+            owed_since: None,
+            pending: None,
+            unseen: VecDeque::new(),
+            closing: None,
+        }
+    }
+
+    fn owe(&mut self, at_ms: u64) {
+        if self.status == LineJudging::Judging && self.closing.is_none() {
+            self.owed_since.get_or_insert(at_ms);
+        }
+    }
+
+    fn report_due(&self) -> Option<u64> {
+        [self.owed_since, self.unseen.iter().map(|report| report.owed_since).min()]
+            .into_iter().flatten().min().map(|since| since.saturating_add(REPORT_WITHIN_MS))
+    }
+
+    fn latest_grant(&self) -> u64 {
+        self.unseen.back().map_or(self.last_seen, |report| report.ticket.seq)
+    }
+
+    fn acknowledge(&mut self, seen: u64) {
+        self.last_seen = self.last_seen.max(seen);
+        while self.unseen.front().is_some_and(|report| report.ticket.seq <= seen) {
+            self.unseen.pop_front();
+        }
+    }
+
+    fn not_written(&mut self, permit: LinePermit) {
+        if self.pending.is_some_and(|ticket| ticket.permit == permit) {
+            self.pending = None;
+        }
+        if let Some(index) = self.unseen.iter().position(|report| report.ticket.permit == permit)
+            && let Some(report) = self.unseen.remove(index)
+        {
+            let since = self.owed_since.get_or_insert(report.owed_since);
+            *since = (*since).min(report.owed_since);
+            if self.closing.is_some_and(|(closing, _)| closing == permit) {
+                self.closing = None;
+            }
+        }
+    }
+
+    fn write_blocked(&self, at_ms: u64) -> bool {
+        self.closing.is_some() || self.report_due().is_some_and(|due| at_ms >= due)
+    }
+
+    fn next_ms(&self) -> Option<u64> {
+        if let Some((_, deadline)) = self.closing {
+            return Some(deadline);
+        }
+        [self.first_by, self.report_due(), self.pending.map(|ticket| ticket.expires)]
+            .into_iter().flatten().min()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FrameKind {
+    Heartbeat,
+    Peer(PlaceId, Nonce),
 }
 
 struct PendingFrame {
     permit: LinePermit,
     expires: u64,
-    peer: Option<(PlaceId, Nonce)>,
+    kind: FrameKind,
     body: Hidden,
 }
 
 impl PendingFrame {
     fn undelivered(&self) -> Option<LineEffect> {
-        self.peer.map(|(to, nonce)| not_delivered(self.permit.line, to, nonce))
+        match self.kind {
+            FrameKind::Peer(to, nonce) => Some(not_delivered(self.permit.line, to, nonce)),
+            FrameKind::Heartbeat => None,
+        }
+    }
+
+    fn target_missing(&self, places: &PlaceList) -> bool {
+        matches!(self.kind, FrameKind::Peer(to, _) if places.find(to).is_none())
     }
 }
 
@@ -309,6 +454,7 @@ pub(super) struct LiveLine {
     serial: u64,
     generation: u64,
     cancelled: Option<LineId>,
+    terminal_closed: bool,
     shown: Option<LineStatus>,
 }
 
@@ -321,6 +467,7 @@ impl LiveLine {
     fn forget(&mut self) {
         self.cancel();
         self.policy = None;
+        self.terminal_closed = false;
         self.reads = Default::default();
         self.reconcile_at = None;
         self.sharing_waiting = false;
@@ -366,11 +513,48 @@ impl LiveLine {
         }
         let eligible = policy.eligible(self.at_ms);
         let old_eligible = old.is_some_and(|p| p.eligible(self.at_ms));
-        self.attempt |= eligible && policy.steering && (!old_eligible || old.is_none_or(|p| !p.steering));
+        let mode_changed = old.is_some_and(|p| p.report.is_some() != policy.report.is_some());
+        let report_changed = old.and_then(|p| p.report) != policy.report;
+        let start = !old_eligible || old.is_none_or(|p| !p.steering) || mode_changed;
+        let at = self.at_ms;
+        if mode_changed {
+            self.cancel();
+        } else if report_changed && let Some(host) = self.host_mut() {
+            host.owe(at);
+        }
+        self.attempt |= eligible && policy.steering && start;
         if !policy.sharing {
             self.suspend_reads();
         }
         self.policy = Some(policy);
+        self.resume_after_leave();
+    }
+
+    fn host_mut(&mut self) -> Option<&mut HostSocket> {
+        self.connection.as_mut()?.host.as_mut()
+    }
+
+    fn update_report(&mut self, report: LineReport) {
+        let Some(policy) = self.policy.as_mut().filter(|p| p.report.is_some()) else { return };
+        policy.report = Some(report);
+        let at = self.at_ms;
+        if let Some(host) = self.host_mut() {
+            host.owe(at);
+        }
+        self.resume_after_leave();
+    }
+
+    fn resume_after_leave(&mut self) {
+        if self.terminal_closed && self.policy.as_ref().is_some_and(|p| !p.leaving(self.at_ms)) {
+            self.terminal_closed = false;
+            self.attempt = true;
+        }
+    }
+
+    fn finish_leave(&mut self) {
+        self.cancel();
+        self.terminal_closed = true;
+        self.resume_after_leave();
     }
 
     fn retry(&mut self, given: &Given) {
@@ -386,6 +570,10 @@ impl LiveLine {
     }
 
     fn lost(&mut self, given: &Given, retryable: bool) {
+        if self.host_mut().is_some_and(|host| host.closing.is_some()) {
+            self.finish_leave();
+            return;
+        }
         let ready_since = match self.connection.as_ref().map(|conn| &conn.state) {
             Some(ConnState::Ready { ready_since, .. }) => Some(*ready_since),
             _ => None,
@@ -492,7 +680,7 @@ impl Client {
             self.line.attempt = true;
         }
         let mut effects = Vec::new();
-        self.drive_line(&mut effects, &mut things);
+        self.drive_line(given, &mut effects, &mut things);
         self.drain_line_effects(&mut effects);
         LineUpdate { effects, things, next_ms: self.next_line_ms() }
     }
@@ -510,6 +698,8 @@ impl Client {
     fn drain_line_effects(&mut self, effects: &mut Vec<LineEffect>) {
         effects.extend(self.take_line_deliveries());
         if let Some(line) = self.take_line_cancellation() {
+            effects.retain(|effect| !matches!(effect,
+                LineEffect::Host(HostLineEffect::Word { line: stale, .. } | HostLineEffect::Judging { line: stale, .. }) if *stale == line));
             effects.insert(0, LineEffect::Cancel { line });
         }
     }
@@ -573,7 +763,37 @@ impl Client {
         self.line.at_ms = self.line.at_ms.max(at_ms);
         let at_ms = self.line.at_ms;
         let allowed_at_write = self.steering_allowed(permit.line, at_ms);
+        let policy = self.line.policy.as_ref()?;
         let conn = self.line.connection.as_mut()?;
+        if let Some(host) = &mut conn.host {
+            if host.write_blocked(at_ms) {
+                return None;
+            }
+            if host.pending.is_some_and(|ticket| ticket.permit == permit) {
+                let ticket = host.pending.take()?;
+                let ConnState::Ready { heard, sent, .. } = &mut conn.state else { return None };
+                if !allowed_at_write || at_ms >= ticket.expires || at_ms >= heard.saturating_add(line::SILENCE_MS) {
+                    return None;
+                }
+                let mut report = policy.report?;
+                let owed_since = host.owed_since?;
+                report.leaving = policy.leaving(at_ms);
+                let close_by_ms = report.leaving.then(|| {
+                    policy.until.filter(|until| *until != u64::MAX)
+                        .unwrap_or_else(|| owed_since.saturating_add(REPORT_WITHIN_MS))
+                });
+                let body = ClientFrame::Sound(report.sound(ticket.seq, at_ms)).encode().ok()?;
+                let text = std::str::from_utf8(body.bytes()).ok()?;
+                host.owed_since = None;
+                host.unseen.push_back(UnseenReport { ticket, owed_since });
+                host.closing = close_by_ms.map(|deadline| (permit, deadline));
+                *sent = at_ms;
+                return Some(LineSend::Report {
+                    body: Hidden(Zeroizing::new(text.to_owned())),
+                    write: LineReportWrite { permit, seq: ticket.seq, report, close_by_ms },
+                });
+            }
+        }
         match &mut conn.state {
             ConnState::Opening { deadline, permit: allowed, .. } => {
                 if !allowed_at_write || *allowed != Some(permit) || at_ms >= *deadline {
@@ -584,11 +804,16 @@ impl Client {
                 let saved = self.live.as_ref()?.saved.as_ref()?;
                 let origin = NexusOrigin::typed(&saved.nexus).ok()?;
                 let https = origin.call(line::LIVE).ok()?.wire();
+                let one_host = conn.host.is_some();
+                let mut headers = line::head_headers(&self.head()?).to_vec();
+                if one_host {
+                    headers.push((line::HOST_HEADER, line::HOST_VALUE.to_owned()));
+                }
                 Some(LineSend::Upgrade(LineOpening {
                     method: line::METHOD,
                     url: format!("wss://{}", https.strip_prefix("https://")?),
                     authorization: Hidden(saved.session.as_ref()?.authorization()),
-                    headers: line::head_headers(&self.head()?),
+                    headers,
                     deadline_ms,
                 }))
             }
@@ -596,7 +821,8 @@ impl Client {
                 let index = self.line.frames.iter().position(|frame| frame.permit == permit)?;
                 let frame = self.line.frames.remove(index);
                 if !allowed_at_write || at_ms >= frame.expires || at_ms >= heard.saturating_add(line::SILENCE_MS)
-                    || frame.peer.is_some_and(|(target, _)| places.find(target).is_none())
+                    || frame.target_missing(places)
+                    || (matches!(frame.kind, FrameKind::Peer(..)) && conn.host.as_ref().is_some_and(|host| host.latest_grant() == 0))
                 {
                     self.line.deliveries.extend(frame.undelivered());
                     return None;
@@ -619,7 +845,8 @@ impl Client {
         let at_ms = self.line.at_ms.max(at_ms);
         self.steering_allowed(line, at_ms)
             && self.line.connection.as_ref().is_some_and(|conn| conn.id == line
-                && matches!(conn.state, ConnState::Ready { heard, .. } if at_ms < heard.saturating_add(line::SILENCE_MS)))
+                && matches!(conn.state, ConnState::Ready { heard, .. } if at_ms < heard.saturating_add(line::SILENCE_MS))
+                && conn.host.as_ref().is_none_or(|host| !host.write_blocked(at_ms)))
     }
 
     /// This session's current Ready place for a saved queue's sound evidence.
@@ -637,7 +864,7 @@ impl Client {
     /// Recheck the exact peer against the current roster at the player turn.
     /// A queued Places effect may not have reached the player yet.
     pub fn line_has_peer(&self, line: LineId, place: PlaceId, device: DeviceId, at_ms: u64) -> bool {
-        self.line_is_live(line, at_ms)
+        self.line_is_live(line, at_ms) && self.peer_mode_ready()
             && self.line.connection.as_ref().is_some_and(|conn| {
                 matches!(&conn.state, ConnState::Ready { place: own, places, .. }
                     if *own != place && places.find(place).is_some_and(|peer| peer.device == device))
@@ -648,6 +875,9 @@ impl Client {
         let mut update = LineUpdate::default();
         self.fence_line();
         let current = match &event {
+            LineEvent::Host(HostLineEvent::Configure { scope, report, .. } | HostLineEvent::Report { scope, report }) =>
+                self.same_line_scope(*scope) && report.valid(),
+            LineEvent::Host(HostLineEvent::NotWritten { permit } | HostLineEvent::Written { permit }) => self.line.accepts(permit.line),
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
             | LineEvent::CheckHello { scope } | LineEvent::SharingWaiting { scope, .. } | LineEvent::Refresh { scope }
             | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
@@ -661,7 +891,21 @@ impl Client {
             self.check_line_deadlines(given);
             match event {
                 LineEvent::Configure { scope, steering, sharing, eligible_until_ms, cursors } => {
-                    self.line.configure(Policy { scope, steering, sharing, until: eligible_until_ms }, cursors);
+                    self.line.configure(Policy { scope, steering, sharing, until: eligible_until_ms, report: None }, cursors);
+                }
+                LineEvent::Host(HostLineEvent::Configure { scope, sharing, eligible_until_ms, cursors, report }) => {
+                    self.line.configure(Policy { scope, steering: true, sharing, until: eligible_until_ms, report: Some(report) }, cursors);
+                }
+                LineEvent::Host(HostLineEvent::Report { report, .. }) => self.line.update_report(report),
+                LineEvent::Host(HostLineEvent::NotWritten { permit }) => {
+                    if let Some(host) = self.line.host_mut() {
+                        host.not_written(permit);
+                    }
+                }
+                LineEvent::Host(HostLineEvent::Written { permit }) => {
+                    if self.line.host_mut().is_some_and(|host| host.closing.is_some_and(|(p, _)| p == permit)) {
+                        self.line.finish_leave();
+                    }
                 }
                 LineEvent::Reconnect { .. } => {
                     if self.line.connection.is_none() {
@@ -693,7 +937,7 @@ impl Client {
                 LineEvent::Malformed { line } if self.line.accepts(line) => self.line.lost(given, true),
                 LineEvent::Text { line, body } if self.line.accepts(line) => self.line_text(body, given, &mut update),
                 LineEvent::Peer { line, peer } => {
-                    if self.line_is_live(line, at_ms) {
+                    if self.line_is_live(line, at_ms) && self.peer_mode_ready() {
                         self.stage_peer(peer, &mut update.effects);
                     } else {
                         update.effects.push(not_delivered(line, peer.to, peer.nonce));
@@ -702,7 +946,7 @@ impl Client {
                 _ => {}
             }
             self.fence_line();
-            self.drive_line(&mut update.effects, &mut update.things);
+            self.drive_line(given, &mut update.effects, &mut update.things);
         } else if let LineEvent::Peer { line, peer } = event {
             update.effects.push(not_delivered(line, peer.to, peer.nonce));
         }
@@ -716,13 +960,19 @@ impl Client {
         if self.line.policy.as_ref().is_some_and(|p| !p.eligible(at)) {
             self.line.cancel();
             self.line.suspend_reads();
+        } else if self.line.host_mut().is_some_and(|host| host.closing.is_some_and(|(_, deadline)| at >= deadline)) {
+            self.line.finish_leave();
         } else if self.line.connection.as_ref().is_some_and(|conn| match conn.state {
             ConnState::Opening { deadline, .. } => at >= deadline,
-            ConnState::Ready { heard, .. } => at >= heard.saturating_add(line::SILENCE_MS),
+            ConnState::Ready { heard, .. } => at >= heard.saturating_add(line::SILENCE_MS)
+                || conn.host.as_ref().is_some_and(|host| host.closing.is_none() && host.report_due().is_some_and(|due| at >= due)),
         }) {
             self.line.lost(given, true);
         }
         self.line.discard_frames(|frame| at >= frame.expires);
+        if let Some(host) = self.line.host_mut() && host.pending.is_some_and(|p| at >= p.expires) {
+            host.pending = None;
+        }
     }
 
     fn reject_line(&mut self, status: u16, body: AnswerBody, given: &Given, things: &mut Vec<Do>) {
@@ -785,14 +1035,38 @@ impl Client {
                 }
             }
             update.effects.push(LineEffect::Ready { line: id, ready });
+            if let Some(host) = self.line.host_mut() {
+                host.first_by = Some(at.saturating_add(JUDGE_WITHIN_MS));
+                update.effects.push(LineEffect::Host(HostLineEffect::Judging { line: id, status: LineJudging::Waiting }));
+            }
             return;
         }
+        let peer_ready = conn.host.as_ref().is_none_or(|host| host.status == LineJudging::Judging && host.closing.is_none());
         let ConnState::Ready { place, device, places, heard, .. } = &mut conn.state else { return };
         *heard = at;
         match frame {
-            // A word comes only to a line that asked for one (D2, 4.10). Until this client
-            // asks (slice C21), one is a frame it cannot read, as it was before words existed.
-            ServerFrame::Ready(_) | ServerFrame::Host(_) => self.line.lost(given, true),
+            ServerFrame::Ready(_) => self.line.lost(given, true),
+            ServerFrame::Host(word) => {
+                let Some(host) = &mut conn.host else {
+                    self.line.lost(given, true);
+                    return;
+                };
+                if host.status == LineJudging::Unsupported || host.first_by.is_some_and(|due| at >= due) {
+                    return;
+                }
+                if word.seen > host.latest_grant() {
+                    self.line.lost(given, true);
+                    return;
+                }
+                if host.status == LineJudging::Waiting {
+                    host.status = LineJudging::Judging;
+                    host.first_by = None;
+                    host.owe(at);
+                    update.effects.push(LineEffect::Host(HostLineEffect::Judging { line: id, status: LineJudging::Judging }));
+                }
+                host.acknowledge(word.seen);
+                update.effects.push(LineEffect::Host(HostLineEffect::Word { line: id, word }));
+            }
             ServerFrame::Places(new) => {
                 if new.places.find(*place).is_none_or(|own| own.device != *device) {
                     self.line.lost(given, true);
@@ -801,7 +1075,7 @@ impl Client {
                 *places = new.places.clone();
                 // A departed target cannot become a viable queued send later.
                 let places = &new.places;
-                self.line.discard_frames(|frame| frame.peer.is_some_and(|(target, _)| places.find(target).is_none()));
+                self.line.discard_frames(|frame| frame.target_missing(places));
                 update.effects.push(LineEffect::Places { line: id, places: new.places });
             }
             ServerFrame::Notice(notice) => {
@@ -815,21 +1089,27 @@ impl Client {
                 }
             }
             ServerFrame::Peer(peer) => {
-                if peer.from != *place && places.find(peer.from).is_some_and(|p| p.device == peer.device) {
+                if peer_ready && peer.from != *place && places.find(peer.from).is_some_and(|p| p.device == peer.device) {
                     update.effects.push(LineEffect::Dispatch { line: id, peer });
                 }
             }
-            ServerFrame::Reply(reply) => update.effects.push(LineEffect::Delivery { line: id, reply }),
+            ServerFrame::Reply(reply) if peer_ready => update.effects.push(LineEffect::Delivery { line: id, reply }),
+            ServerFrame::Reply(_) => {}
             ServerFrame::End(_) | ServerFrame::Heartbeat {} => {}
         }
     }
 
+    fn peer_mode_ready(&self) -> bool {
+        self.line.connection.as_ref().and_then(|conn| conn.host.as_ref())
+            .is_none_or(|host| host.status == LineJudging::Judging && host.closing.is_none())
+    }
+
     fn stage_peer(&mut self, peer: ToPeer, effects: &mut Vec<LineEffect>) {
-        let Some(Conn { id, state: ConnState::Ready { place, places, .. } }) = &self.line.connection else { return };
+        let Some(Conn { id, state: ConnState::Ready { place, places, .. }, .. }) = &self.line.connection else { return };
         let (id, to, nonce) = (*id, peer.to, peer.nonce);
         let delivery = if to == *place || places.find(to).is_none() {
             line::Delivery::NotThere
-        } else if self.stage_frame(ClientFrame::Peer(peer), Some((to, nonce)), effects) {
+        } else if self.stage_frame(ClientFrame::Peer(peer), FrameKind::Peer(to, nonce), effects) {
             return;
         } else {
             line::Delivery::NotDelivered
@@ -837,13 +1117,14 @@ impl Client {
         effects.push(LineEffect::Delivery { line: id, reply: line::Reply { to, nonce, delivery } });
     }
 
-    fn stage_frame(&mut self, frame: ClientFrame, peer: Option<(PlaceId, Nonce)>, effects: &mut Vec<LineEffect>) -> bool {
-        let Some(id) = self.line.connection.as_ref().map(|c| c.id) else { return false };
+    fn stage_frame(&mut self, frame: ClientFrame, kind: FrameKind, effects: &mut Vec<LineEffect>) -> bool {
+        let Some(conn) = &self.line.connection else { return false };
+        let id = conn.id;
         let Ok(body) = frame.encode() else { return false };
         let staged_bytes: usize = self.line.frames.iter().map(|f| f.body.expose().len()).sum();
-        // Keep room for an independent heartbeat even with a full peer queue.
-        if peer.is_some() && (self.line.frames.len() >= line::MAX_WAITING_MESSAGES - 1
-            || staged_bytes + body.bytes().len() > line::MAX_WAITING_BYTES - line::HEARTBEAT_TEXT_BYTES)
+        let host_slot = usize::from(conn.host.is_some());
+        if matches!(kind, FrameKind::Peer(..)) && (self.line.frames.len() >= line::MAX_WAITING_MESSAGES - 1 - host_slot
+            || staged_bytes + body.bytes().len() > line::MAX_WAITING_BYTES - line::HEARTBEAT_TEXT_BYTES - host_slot * REPORT_TEXT_BYTES)
         {
             return false;
         }
@@ -851,7 +1132,7 @@ impl Client {
         let Some(serial) = self.line.serial() else { return false };
         let permit = LinePermit { line: id, serial };
         self.line.frames.push(PendingFrame {
-            permit, peer,
+            permit, kind,
             expires: self.line.at_ms.saturating_add(line::SEND_WITHIN_MS),
             body: Hidden(Zeroizing::new(text.to_owned())),
         });
@@ -859,7 +1140,7 @@ impl Client {
         true
     }
 
-    fn drive_line(&mut self, effects: &mut Vec<LineEffect>, things: &mut Vec<Do>) {
+    fn drive_line(&mut self, given: &Given, effects: &mut Vec<LineEffect>, things: &mut Vec<Do>) {
         let Some(policy) = &self.line.policy else { return };
         let at = self.line.at_ms;
         let scope = policy.scope;
@@ -877,14 +1158,18 @@ impl Client {
             let attempt = awaiting_hello && self.line.attempt;
             self.line.cancel();
             self.line.attempt = attempt;
-        } else if self.line.connection.is_none() && (self.line.attempt || self.line.reopen_at.is_some_and(|due| at >= due)) {
+        } else if self.line.connection.is_none() && !self.line.terminal_closed
+            && (self.line.attempt || self.line.reopen_at.is_some_and(|due| at >= due))
+        {
             self.issue_open(scope, effects);
         }
-        if let Some(Conn { state: ConnState::Ready { sent, .. }, .. }) = self.line.connection
+        self.drive_host(given, effects);
+        if let Some(Conn { state: ConnState::Ready { sent, .. }, host, .. }) = &self.line.connection
+            && host.as_ref().is_none_or(|host| host.closing.is_none())
             && at >= sent.saturating_add(line::HEARTBEAT_MS)
-            && !self.line.frames.iter().any(|frame| frame.peer.is_none())
+            && !self.line.frames.iter().any(|frame| matches!(frame.kind, FrameKind::Heartbeat))
         {
-            self.stage_frame(ClientFrame::Heartbeat {}, None, effects);
+            self.stage_frame(ClientFrame::Heartbeat {}, FrameKind::Heartbeat, effects);
         }
 
         if eligible && capable && online && sharing {
@@ -919,6 +1204,8 @@ impl Client {
             LineStatus::Away
         } else if self.app_session().is_some_and(|s| s.offline) {
             LineStatus::Offline
+        } else if self.line.terminal_closed {
+            LineStatus::Away
         } else if online && !capable {
             LineStatus::Unsupported
         } else {
@@ -935,6 +1222,33 @@ impl Client {
         }
     }
 
+    fn drive_host(&mut self, given: &Given, effects: &mut Vec<LineEffect>) {
+        let at = self.line.at_ms;
+        let leaving = self.line.policy.as_ref().is_some_and(|p| p.leaving(at));
+        let Some(Conn { id, host: Some(host), .. }) = &mut self.line.connection else { return };
+        if host.first_by.is_some_and(|due| at >= due) {
+            host.first_by = None;
+            host.status = LineJudging::Unsupported;
+            effects.push(LineEffect::Host(HostLineEffect::Judging { line: *id, status: host.status }));
+        }
+        if leaving {
+            host.owe(at);
+        }
+        if host.owed_since.is_none() || host.pending.is_some() || host.unseen.len() >= MAX_UNSEEN_REPORTS {
+            return;
+        }
+        let line = *id;
+        let Some((seq, serial)) = host.seq.checked_add(1).zip(self.line.serial.checked_add(1)) else {
+            self.line.lost(given, true);
+            return;
+        };
+        let permit = LinePermit { line, serial };
+        self.line.serial = serial;
+        host.seq = seq;
+        host.pending = Some(ReportTicket { permit, seq, expires: at.saturating_add(REPORT_PERMIT_MS) });
+        effects.push(LineEffect::Send { permit });
+    }
+
     fn issue_open(&mut self, scope: AppScope, effects: &mut Vec<LineEffect>) {
         self.line.attempt = false;
         self.line.reopen_at = None;
@@ -944,7 +1258,8 @@ impl Client {
         let id = LineId { account_generation: scope.generation, line_generation: generation };
         let permit = LinePermit { line: id, serial };
         let deadline = self.line.at_ms.saturating_add(line::OPEN_WITHIN_MS);
-        self.line.connection = Some(Conn { id, state: ConnState::Opening { deadline, permit: Some(permit), upgraded: false } });
+        let host = self.line.policy.as_ref().and_then(|policy| policy.report).map(|_| HostSocket::new());
+        self.line.connection = Some(Conn { id, state: ConnState::Opening { deadline, permit: Some(permit), upgraded: false }, host });
         effects.push(LineEffect::Open { permit, deadline_ms: deadline });
     }
 
@@ -970,14 +1285,18 @@ impl Client {
         let connection = self.line.connection.as_ref().map(|conn| match conn.state {
             ConnState::Opening { deadline, .. } => deadline,
             ConnState::Ready { sent, heard, .. } => {
-                let heartbeat = self.line.frames.iter().find(|frame| frame.peer.is_none())
+                let heartbeat = self.line.frames.iter().find(|frame| matches!(frame.kind, FrameKind::Heartbeat))
                     .map_or(sent.saturating_add(line::HEARTBEAT_MS), |frame| frame.expires);
                 heartbeat.min(heard.saturating_add(line::SILENCE_MS))
             }
         });
         let frame_expiry = self.line.frames.iter().map(|frame| frame.expires).min();
+        let host = self.line.connection.as_ref().and_then(|conn| conn.host.as_ref());
+        let host_due = host.and_then(HostSocket::next_ms);
+        let leave = host.filter(|host| host.status == LineJudging::Judging && host.closing.is_none())
+            .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
         [deadline, connection, self.line.reopen_at, self.line.reconcile_at,
-            self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry]
+            self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave]
             .into_iter().flatten().min()
     }
 }

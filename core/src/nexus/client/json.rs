@@ -22,6 +22,12 @@
 //! With a configured line, process those effects and replace the wake after every
 //! ordinary reply that includes "line". Pass "at_ms" beside "event" and "given"
 //! in ordinary "happened" calls. The legacy form uses the last line clock sample.
+//! One-host mode uses `{"host":{"configure":{…}}}` as LINE_EVENT, with `report` in
+//! place of `steering`. Use `{"host":{"report":{"scope":SCOPE,"report":…}}}`
+//! for an updated state. `line_send.report` carries the body and the claim's
+//! `write` metadata. Return `{"host":{"written":{"permit":PERMIT}}}` after
+//! a terminal send, or `{"host":{"not_written":{"permit":PERMIT}}}` when
+//! the worker could not attempt a report write.
 //!
 //! EVENT: {"pressed":PRESS}
 //!        {"app_post":{"request":9,"scope":SCOPE,"path":"…","body":"<the typed request as text>"}}
@@ -155,6 +161,7 @@ enum WaitIn {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum LineIn {
+    Host(HostLineIn),
     Configure {
         scope: AppScopeIn,
         steering: bool,
@@ -177,6 +184,34 @@ enum LineIn {
     Fetched { scope: AppScopeIn, fetch: u64, page: Option<LinePage> },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum HostLineIn {
+    Configure {
+        scope: AppScopeIn,
+        sharing: bool,
+        eligible_until_ms: Option<u64>,
+        #[serde(default)]
+        cursors: LineCursors,
+        report: LineReport,
+    },
+    Report { scope: AppScopeIn, report: LineReport },
+    NotWritten { permit: LinePermit },
+    Written { permit: LinePermit },
+}
+
+impl HostLineIn {
+    fn checked(self) -> Option<HostLineEvent> {
+        Some(match self {
+            Self::Configure { scope, sharing, eligible_until_ms, cursors, report } =>
+                HostLineEvent::Configure { scope: scope.checked()?, sharing, eligible_until_ms, cursors, report },
+            Self::Report { scope, report } => HostLineEvent::Report { scope: scope.checked()?, report },
+            Self::NotWritten { permit } => HostLineEvent::NotWritten { permit },
+            Self::Written { permit } => HostLineEvent::Written { permit },
+        })
+    }
+}
+
 impl LineIn {
     fn checked(self) -> Option<LineEvent> {
         fn body(mut text: BodyText) -> AnswerBody {
@@ -184,6 +219,7 @@ impl LineIn {
         }
 
         Some(match self {
+            Self::Host(event) => LineEvent::Host(event.checked()?),
             Self::Configure { scope, steering, sharing, eligible_until_ms, cursors } =>
                 LineEvent::Configure { scope: scope.checked()?, steering, sharing, eligible_until_ms, cursors },
             Self::Reconnect { scope } => LineEvent::Reconnect { scope: scope.checked()? },
