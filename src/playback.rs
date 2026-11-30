@@ -2328,6 +2328,13 @@ impl Controller {
         }
     }
 
+    /// One-host mode's view of the output: whether the player means to play, the tracks it
+    /// means (current and the one run on into), and the output's place now.
+    pub(crate) fn link_output(&self) -> (bool, [u64; 2], Option<Option<(u64, f64)>>) {
+        let pb = self.playback.borrow();
+        (pb.playing, [pb.current_token, pb.next_token], self.engine.output_sample())
+    }
+
     pub(crate) fn link_catch_up(self: &Rc<Self>) -> bool {
         let Some((token, position)) = self.engine.sounding() else { return false };
         let advanced = token != 0 && self.playback.borrow().next_token == token;

@@ -1273,6 +1273,44 @@ mod tests {
     }
 
     #[test]
+    fn a_start_before_the_first_ready_keeps_its_own_press_time() {
+        // A at 100 and then B at 900 replace each other before any Ready: B's time is kept.
+        let kept = kept_start(Some((100, false)), false);
+        let mut seen_b = observed(seen(true, 1, None), seen(true, 2, None), Some(900), false, kept.unwrap().0);
+        assert_eq!(seen_b.activate, Some(900));
+        assert_eq!(kept_start(seen_b.activate.take().map(|ms| (ms, true)), false), Some((900, true)));
+        // Once core makes the activation, nothing is kept.
+        assert_eq!(kept_start(Some((900, true)), true), None);
+        // With no turn before, a press already playing is a start.
+        let first = observed(Seen { playing: false, act: None, ..seen(true, 1, None) }, seen(true, 1, None), Some(40), false, 50);
+        assert_eq!(first.activate, Some(40));
+    }
+
+    #[test]
+    fn sounding_needs_output_moving_since_the_player_meant_to_play() {
+        // Paused, then Play again: the place left from before the pause is not sound.
+        let (sounding, kept) = fresh_output(None, true, [7, 0], Some(Some((7, 12.0))), 1_000);
+        assert!(!sounding);
+        // Still the same place a moment later (no output reaches the device): still not.
+        let (sounding, kept) = fresh_output(kept, true, [7, 0], Some(Some((7, 12.0))), 1_250);
+        assert!(!sounding);
+        // The output moves on: sound.
+        let (sounding, kept) = fresh_output(kept, true, [7, 0], Some(Some((7, 12.2))), 1_500);
+        assert!(sounding);
+        // A sample that could not be read is no evidence either way.
+        let (sounding, kept) = fresh_output(kept, true, [7, 0], None, 1_550);
+        assert!(sounding);
+        // It stops moving (an underrun, the device gone): not sounding after FRESH_MS.
+        let (sounding, kept) = fresh_output(kept, true, [7, 0], Some(Some((7, 12.2))), 2_000);
+        assert!(sounding);
+        let (sounding, _) = fresh_output(kept, true, [7, 0], Some(Some((7, 12.2))), 2_200);
+        assert!(!sounding);
+        // Another track's output, or none, is not this track sounding; nor anything while paused.
+        assert!(!fresh_output(kept, true, [8, 0], Some(Some((7, 13.0))), 2_300).0);
+        assert!(!fresh_output(kept, false, [7, 0], Some(Some((7, 13.0))), 2_300).0);
+    }
+
+    #[test]
     fn sounding_is_output_advancing_while_meant_to_play() {
         assert!(observed(seen(true, 1, Some(7)), seen(true, 1, Some(7)), None, true, 50).sounding);
         // Buffering, a stall, or output that has not caught up with a pause.
@@ -1308,8 +1346,11 @@ pub(crate) struct HostDrive {
     fence: Cell<Option<Act>>,
     /// A take or a give carried out here, and when it gives up if it never sounds.
     taking: Cell<Option<(Act, u64)>>,
-    /// A press here that started the player before core could make its activation.
-    unjudged: Cell<Option<u64>>,
+    /// A press here that started the player before core could make its activation: its
+    /// time, and whether it was the person's choice of this computer.
+    unjudged: Cell<Option<(u64, bool)>>,
+    /// The output as last sampled, for "sounding" (fresh output only).
+    output: Cell<Option<Output>>,
     /// The last press sent to the host that would start music, for the offer.
     offered: RefCell<Option<Offered>>,
     /// The next press acts here, whatever is shown (the offer taken).
@@ -1357,6 +1398,46 @@ fn observed(seen: Seen, now: Seen, pressed: Option<u64>, sounding: bool, at_ms: 
         paused: seen.playing && !now.playing && !core_made,
         ended: seen.has && !now.has,
     }
+}
+
+/// A start core could not take yet (no line has said who this computer is): the latest
+/// start's own press time and choice are kept for it, never an earlier one's.
+fn kept_start(start: Option<(u64, bool)>, made: bool) -> Option<(u64, bool)> {
+    if made { None } else { start }
+}
+
+/// How long output may stand still and still count as sounding: a few output callbacks,
+/// well under the player's own 1.5 s stall spinner, which stays as it is.
+const FRESH_MS: u64 = 600;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Output {
+    token: u64,
+    at: f64,
+    /// When the output last moved on for this token, since the player meant to play.
+    moved_ms: Option<u64>,
+}
+
+/// Sounding (4.1) is audible output advancing for the track the player means, seen move
+/// since it last meant to play: a place left over from before a pause is not sound. A sample
+/// that could not be read keeps the last answer.
+fn fresh_output(last: Option<Output>, playing: bool, tokens: [u64; 2], sample: Option<Option<(u64, f64)>>, now_ms: u64)
+    -> (bool, Option<Output>)
+{
+    if !playing {
+        return (false, None);
+    }
+    let next = match sample {
+        None => last,
+        Some(Some((token, at))) if token != 0 && tokens.contains(&token) => Some(match last {
+            Some(last) if last.token == token && at > last.at => Output { token, at, moved_ms: Some(now_ms) },
+            Some(last) if last.token == token => Output { at, ..last },
+            _ => Output { token, at, moved_ms: None },
+        }),
+        Some(_) => None,
+    };
+    let sounding = next.and_then(|output| output.moved_ms).is_some_and(|moved| now_ms.saturating_sub(moved) <= FRESH_MS);
+    (sounding, next)
 }
 
 /// What "Play on this computer" plays: what was tapped, or this computer's own player.
@@ -1518,22 +1599,27 @@ impl Controller {
             playing: facts.playing, queue: facts.queue_number, has: turn.player.has_song(),
             act: device.host_rule().and_then(HostRule::act),
         };
-        let deliberate = host.deliberate.take();
-        let seen = host.seen.get().unwrap_or(now);
+        let mut deliberate = host.deliberate.take();
+        // With no turn before, the player is taken as having been quiet: a press already
+        // under way is a start.
+        let seen = host.seen.get().unwrap_or(Seen { playing: false, act: None, ..now });
         let pressed = host.pressed.take();
-        let sounding = facts.sounding_queue == Some(facts.queue_number);
+        let (playing, tokens, sample) = self.link_output();
+        let (sounding, output) = fresh_output(host.output.get(), playing, tokens, sample, turn.now_ms);
+        host.output.set(output);
         // While a stop is still being carried out, its sound is not a new start.
-        let at_ms = host.unjudged.get().unwrap_or(turn.now_ms);
+        let kept = host.unjudged.get();
+        let at_ms = kept.map_or(turn.now_ms, |(ms, _)| ms);
         let what = observed(seen, now, pressed, sounding && host.stopping.get().is_none(), at_ms);
         if let Some(pressed_ms) = what.activate {
-            match device.activated(deliberate, false, pressed_ms) {
-                Some(act) => {
-                    host.unjudged.set(None);
-                    crate::nexus::trace(format_args!("one-host: activated {} deliberate {deliberate} here", act.get()));
-                }
-                // No line has said who this computer is yet: the press time is kept.
-                None => host.unjudged.set(Some(pressed_ms.min(at_ms))),
+            if pressed.is_none() && let Some((_, kept_deliberate)) = kept {
+                deliberate = kept_deliberate;
             }
+            let made = device.activated(deliberate, false, pressed_ms);
+            if let Some(act) = made {
+                crate::nexus::trace(format_args!("one-host: activated {} deliberate {deliberate} here", act.get()));
+            }
+            host.unjudged.set(kept_start(Some((pressed_ms, deliberate)), made.is_some()));
         } else if !facts.playing {
             host.unjudged.set(None);
         }

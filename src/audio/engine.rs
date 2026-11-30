@@ -238,13 +238,19 @@ impl Shared {
     }
 
     fn sounding(&self) -> Option<(u64, f64)> {
+        self.output_sample().flatten()
+    }
+
+    /// As [`Shared::sounding`], but `None` when the segments could not be read just now
+    /// (another thread holds them), which says nothing about the output.
+    fn output_sample(&self) -> Option<Option<(u64, f64)>> {
         let segments = self.segments.try_lock().ok()?;
         let read = self.ring.read.load(Ordering::Acquire) / 2;
         let discarded = self.ring.void_before.load(Ordering::Acquire) / 2;
-        let segment = segments.iter().rev().find(|segment| segment.start_frame <= read)?;
+        let Some(segment) = segments.iter().rev().find(|segment| segment.start_frame <= read) else { return Some(None) };
         let rate = self.out_rate.load(Ordering::Relaxed).max(1) as f64;
-        (read > discarded && read > segment.start_frame)
-            .then(|| (segment.token, segment.offset + (read - segment.start_frame) as f64 / rate))
+        Some((read > discarded && read > segment.start_frame)
+            .then(|| (segment.token, segment.offset + (read - segment.start_frame) as f64 / rate)))
     }
 
     /// Throws away what's waiting to be played and starts counting a track from here.
@@ -445,6 +451,12 @@ impl Engine {
     /// The ordinary position also counts frames discarded at a load/seek.
     pub(crate) fn sounding(&self) -> Option<(u64, f64)> {
         self.shared.sounding()
+    }
+
+    /// The output's place now: `None` when it could not be read this instant; `Some(None)`
+    /// when nothing of a track has gone out.
+    pub(crate) fn output_sample(&self) -> Option<Option<(u64, f64)>> {
+        self.shared.output_sample()
     }
 
     /// Token of the track the decoder has reached, which runs ahead of the audible one near
