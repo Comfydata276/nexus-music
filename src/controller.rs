@@ -3675,7 +3675,7 @@ impl Controller {
     pub fn push_settings(&self) {
         let settings = self.settings.borrow();
         let page = self.ui.global::<ui::Settings>();
-        page.set_device_name(settings.device_name.as_str().into());
+        page.set_device_name(config::device_name(&settings.device_name).as_str().into());
         let strings = |items: Vec<&str>| {
             ModelRc::new(VecModel::from(items.into_iter().map(SharedString::from).collect::<Vec<_>>()))
         };

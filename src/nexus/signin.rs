@@ -43,7 +43,7 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::client::words;
-use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Name, Session, SessionId, SignOutNote, SignOutSecret};
+use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalAccount, JournalDo, Keep, Kept, LineEffect,
     LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
@@ -394,9 +394,8 @@ fn given() -> Given {
 
 /// Who this app is (on the window's thread: the device's name is a setting).
 fn app() -> App {
-    let chosen = crate::controller::with(|ctl| ctl.settings.borrow().device_name.trim().to_string()).unwrap_or_default();
-    let computer = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_default();
-    let device_name = [chosen.as_str(), computer.trim(), "Windows PC"].into_iter().find_map(Name::new).unwrap_or_else(|| Name::new("PC").expect("a name"));
+    let device_name = crate::controller::with(|ctl| crate::config::device_name(&ctl.settings.borrow().device_name))
+        .unwrap_or_else(|| crate::config::device_name(""));
     App { version: Version::parse(env!("CARGO_PKG_VERSION")).expect("the app's own version"), kind: DeviceKind::Pc, device_name }
 }
 

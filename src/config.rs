@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::subsonic::Song;
 
+mod device_name;
+pub(crate) use device_name::device_name;
+
 #[derive(Clone)]
 pub struct Paths {
     pub settings: PathBuf,

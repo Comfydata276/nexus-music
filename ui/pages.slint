@@ -2671,13 +2671,16 @@ export component SettingsPage inherits Rectangle {
                         }
 
                         SettingRow {
-                            title: "This PC's name";
+                            title: "Device name";
                             detail: "What it is called in your list of devices. It is sent the next time you sign in.";
                             Field {
                                 width: 220px;
                                 text: Settings.device-name;
-                                label: "This PC's name";
-                                accepted => { Settings.set-device-name(self.text); }
+                                label: "Device name";
+                                accepted => {
+                                    Settings.set-device-name(self.text);
+                                    self.text = Settings.device-name;
+                                }
                             }
                         }
 

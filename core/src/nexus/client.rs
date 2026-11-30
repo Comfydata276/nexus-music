@@ -209,6 +209,14 @@ pub struct App {
     pub device_name: Name,
 }
 
+impl App {
+    pub fn pc_name(chosen: &str, computer: &str) -> Name {
+        [chosen.trim(), computer.trim(), "Windows PC"].into_iter()
+            .find_map(Name::new).expect("the default device name is valid")
+    }
+}
+
+
 /// Handed in with every call: the time, and fresh random bytes.
 #[derive(Debug, Clone)]
 pub struct Given {

@@ -3442,3 +3442,11 @@ fn pressing_sign_out_while_already_signed_out_does_not_change_offline_mode() {
     assert!(asks(&rig.sign_in_press()).is_empty());
     assert_eq!(rig.shown().sign_in.state, SignInState::Offline);
 }
+
+
+#[test]
+fn a_cleared_pc_name_uses_the_same_default_as_a_new_device() {
+    assert_eq!(App::pc_name("  Studio  ", "MUSIC-PC").as_str(), "Studio");
+    assert_eq!(App::pc_name("   ", "MUSIC-PC").as_str(), "MUSIC-PC");
+    assert_eq!(App::pc_name("", "").as_str(), "Windows PC");
+}
