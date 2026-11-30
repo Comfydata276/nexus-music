@@ -891,18 +891,6 @@ export component StackPage inherits Rectangle {
                     overflow: elide;
                 }
 
-                if App.route == "stats": VerticalLayout {
-                    alignment: center;
-                    HorizontalLayout {
-                        spacing: 8px;
-                        if App.nexus-signed-in: TextButton {
-                            text: Listening.delete-label;
-                            enabled: Listening.can-delete;
-                            clicked => { Listening.show-delete(); }
-                        }
-                    }
-                }
-
                 if View.action != "": VerticalLayout {
                     alignment: center;
                     TextButton {
@@ -2655,6 +2643,15 @@ export component SettingsPage inherits Rectangle {
                     // ---- Account ----
                     if Settings.tab == 4: VerticalLayout {
                         NexusAccount { }
+
+                        if App.nexus-signed-in: SettingRow {
+                            title: "Listening history";
+                            TextButton {
+                                text: Listening.delete-label;
+                                enabled: Listening.can-delete;
+                                clicked => { Listening.show-delete(); }
+                            }
+                        }
 
                         if Settings.requests-account-note != "": Text {
                             text: Settings.requests-account-note;
