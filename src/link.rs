@@ -1530,8 +1530,6 @@ pub(crate) struct HostDrive {
     seen: Cell<Option<Seen>>,
     /// A person's press here on what plays, since the last turn: when it was made.
     pressed: Cell<Option<u64>>,
-    /// The next start here is the person's choice of this computer.
-    deliberate: Cell<bool>,
     /// The saved-queue writers' fence, in memory: the activation stopped by the word. The flag
     /// is the same fence for the writers' worker threads.
     fence: Cell<Option<Act>>,
@@ -1565,7 +1563,9 @@ impl HostDrive {
     }
 
     /// A press was sent to the host: an offer still loading here is cancelled.
-    fn sent_to_host(&self) {}
+    fn sent_to_host(&self) {
+        self.offer_start.set(None);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1707,6 +1707,7 @@ impl Controller {
             Goes::Here => false,
             Goes::Nowhere => true,
             Goes::Host => {
+                self.link.host.sent_to_host();
                 let view = self.link.shown.borrow().clone();
                 self.link_press_view(view.as_ref(), press);
                 true
@@ -1720,6 +1721,7 @@ impl Controller {
         if self.link_host_goes(Pressed::Song) != Goes::Host {
             return false;
         }
+        self.link.host.sent_to_host();
         let ids: Vec<_> = songs.iter().map(|song| {
             if song.radio_url.is_empty() { song.id.clone() } else { String::new() }
         }).collect();
@@ -1980,7 +1982,6 @@ impl Controller {
             playing: facts.playing, queue: facts.queue_number, has: turn.player.has_song(),
             act: device.host_rule().and_then(HostRule::act),
         };
-        let deliberate = host.deliberate.take();
         // With no turn before, the player is taken as having been quiet: a press already
         // under way is a start.
         let seen = host.seen.get().unwrap_or(Seen { playing: false, act: None, ..now });
@@ -1994,9 +1995,9 @@ impl Controller {
         // The offer taken: core made that start; its music arriving here is not another one.
         let offered = host.offer_start.get().is_some_and(|act| now.act == Some(act));
         if let Some(pressed_ms) = what.activate.filter(|_| !offered)
-            && let Some(act) = device.activated(deliberate, false, pressed_ms)
+            && let Some(act) = device.activated(false, false, pressed_ms)
         {
-            crate::nexus::trace(format_args!("one-host: activated {} deliberate {deliberate} here", act.get()));
+            crate::nexus::trace(format_args!("one-host: activated {} here", act.get()));
         }
         if what.activate.is_some() || now.act != host.offer_start.get() {
             host.offer_start.set(None);
