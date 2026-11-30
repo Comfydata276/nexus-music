@@ -52,9 +52,183 @@ impl Source<'_> {
     }
 }
 
+/// How many releases a check with betas on reads: GitHub's first page, newest first.
+/// Each release is published with a version above the last, so the newest are the highest;
+/// ten leaves room for a run of drafts, broken tags or betas without an installer. GitHub's
+/// own default is 30; each entry is about 6 KB.
+pub const LIST_PAGE: u32 = 10;
+
+/// Major, minor and patch, compared as numbers.
+pub type Version = (u32, u32, u32);
+
+/// Splits "v1.2.3" into its numbers. Anything else ("1.2", "1.2.3-rc1", "nightly") is not a version.
+pub fn version(text: &str) -> Option<Version> {
+    let mut parts = text.trim().trim_start_matches('v').splitn(3, '.');
+    let mut next = || parts.next()?.trim().parse::<u32>().ok();
+    Some((next()?, next()?, next()?))
+}
+
+/// The asset an installed copy can update itself with.
+pub fn is_installer(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.contains("setup") && name.ends_with(".exe")
+}
+
+/// One release as GitHub lists it: its tag, its two flags and its assets' names.
+#[derive(Debug, Clone, Default)]
+pub struct Listed<'a> {
+    pub tag: &'a str,
+    pub prerelease: bool,
+    pub draft: bool,
+    pub assets: Vec<&'a str>,
+}
+
+/// The release to offer: its place in the list, its version and whether it is a beta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chosen {
+    pub index: usize,
+    pub version: Version,
+    pub beta: bool,
+}
+
+/// The highest version above `installed` among `listed`. Drafts and unreadable tags never
+/// count; betas (GitHub's pre-releases) count only when `beta` (the channel) is on, and
+/// only with an installer.
+/// A release keeps today's rule: offered even without one (its page is opened instead).
+/// On a tie the release wins, then the earlier entry.
+pub fn choose(listed: &[Listed<'_>], installed: &str, beta: bool) -> Option<Chosen> {
+    let installed = version(installed)?;
+    let mut best: Option<Chosen> = None;
+    for (index, entry) in listed.iter().enumerate() {
+        if entry.draft || (entry.prerelease && !(beta && entry.assets.iter().any(|a| is_installer(a)))) {
+            continue;
+        }
+        let Some(found) = version(entry.tag) else { continue };
+        if found <= installed {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some(best) => found > best.version || (found == best.version && best.beta && !entry.prerelease),
+        };
+        if better {
+            best = Some(Chosen { index, version: found, beta: entry.prerelease });
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed<'a>(tag: &'a str, prerelease: bool, assets: &[&'a str]) -> Listed<'a> {
+        Listed { tag, prerelease, draft: false, assets: assets.to_vec() }
+    }
+
+    const SETUP: &[&str] = &["NexusMusic-0.0.0-portable.exe", "NexusMusic-Setup-0.0.0.exe"];
+
+    #[test]
+    fn only_releases_offer_the_highest_above_the_installed_one() {
+        let list = [listed("v0.41.5", false, SETUP), listed("v0.41.4", false, SETUP)];
+        for on in [false, true] {
+            assert_eq!(choose(&list, "0.41.4", on), Some(Chosen { index: 0, version: (0, 41, 5), beta: false }));
+            assert_eq!(choose(&list, "0.41.5", on), None);
+            // Never down: an installed beta above every release is left alone.
+            assert_eq!(choose(&list, "0.41.6", on), None);
+        }
+        // A release without an installer is still offered, as today (its page opens).
+        assert_eq!(choose(&[listed("v0.41.6", false, &[])], "0.41.5", false).map(|c| c.index), Some(0));
+    }
+
+    #[test]
+    fn a_newer_beta_is_offered_only_on_the_beta_channel() {
+        let list = [listed("v0.41.6", true, SETUP), listed("v0.41.5", false, SETUP)];
+        assert_eq!(choose(&list, "0.41.4", true), Some(Chosen { index: 0, version: (0, 41, 6), beta: true }));
+        assert_eq!(choose(&list, "0.41.5", true), Some(Chosen { index: 0, version: (0, 41, 6), beta: true }));
+        assert_eq!(choose(&list, "0.41.4", false), Some(Chosen { index: 1, version: (0, 41, 5), beta: false }));
+        assert_eq!(choose(&list, "0.41.5", false), None);
+    }
+
+    #[test]
+    fn a_beta_older_than_the_latest_release_loses_to_it() {
+        let list = [listed("v0.41.7", false, SETUP), listed("v0.41.6", true, SETUP)];
+        assert_eq!(choose(&list, "0.41.5", true), Some(Chosen { index: 0, version: (0, 41, 7), beta: false }));
+        // In whatever order GitHub lists them.
+        let list = [listed("v0.41.6", true, SETUP), listed("v0.41.7", false, SETUP)];
+        assert_eq!(choose(&list, "0.41.5", true), Some(Chosen { index: 1, version: (0, 41, 7), beta: false }));
+        // The same version as both: the release.
+        let list = [listed("v0.41.7", true, SETUP), listed("v0.41.7", false, SETUP)];
+        assert_eq!(choose(&list, "0.41.5", true).map(|c| (c.index, c.beta)), Some((1, false)));
+    }
+
+    #[test]
+    fn drafts_never_count() {
+        let mut draft = listed("v0.42.0", false, SETUP);
+        draft.draft = true;
+        let mut beta_draft = listed("v0.42.1", true, SETUP);
+        beta_draft.draft = true;
+        let list = [beta_draft, draft, listed("v0.41.5", false, SETUP)];
+        for on in [false, true] {
+            assert_eq!(choose(&list, "0.41.4", on).map(|c| c.version), Some((0, 41, 5)));
+        }
+    }
+
+    #[test]
+    fn a_beta_without_an_installer_is_passed_over() {
+        let list = [
+            listed("v0.41.8", true, &[]),
+            listed("v0.41.7", true, &["NexusMusic-0.41.7-portable.exe", "notes.txt", "Setup.zip"]),
+            listed("v0.41.6", true, &["nexusmusic-SETUP-0.41.6.EXE"]),
+        ];
+        assert_eq!(choose(&list, "0.41.5", true).map(|c| (c.index, c.version)), Some((2, (0, 41, 6))));
+    }
+
+    #[test]
+    fn malformed_tags_are_passed_over() {
+        let list = [
+            listed("nightly", true, SETUP), listed("v0.42", true, SETUP), listed("v0.42.0-rc1", true, SETUP),
+            listed("v0.42.0.1", false, SETUP), listed("", false, SETUP), listed("v-1.0.0", false, SETUP),
+            listed("v99999999999.0.0", false, SETUP), listed("v0.41.6", true, SETUP),
+        ];
+        assert_eq!(choose(&list, "0.41.5", true).map(|c| c.index), Some(7));
+        assert_eq!(choose(&list, "0.41.5", false), None);
+        // An installed version that cannot be read offers nothing.
+        assert_eq!(choose(&list, "dev", true), None);
+    }
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        let list = [listed("v0.41.9", true, SETUP), listed("v0.41.10", true, SETUP), listed("v0.9.99", false, SETUP)];
+        assert_eq!(choose(&list, "0.41.8", true).map(|c| c.version), Some((0, 41, 10)));
+        assert_eq!(choose(&list, "0.41.9", true).map(|c| c.index), Some(1));
+        assert_eq!(choose(&[listed("v1.0.0", false, SETUP)], "0.99.99", false).map(|c| c.version), Some((1, 0, 0)));
+        assert_eq!(choose(&[listed("v0.41.9", false, SETUP)], "0.41.10", true), None);
+    }
+
+    #[test]
+    fn a_first_page_full_of_beta_still_finds_the_highest() {
+        // More than a page of betas since the last release: the page holds the newest,
+        // which are the highest, and the release beyond it is lower anyway.
+        let tags: Vec<String> = (0..LIST_PAGE).map(|n| format!("v0.42.{}", 20 - n)).collect();
+        let list: Vec<Listed> = tags.iter().map(|tag| listed(tag, true, SETUP)).collect();
+        assert_eq!(choose(&list, "0.41.5", true).map(|c| (c.index, c.version)), Some((0, (0, 42, 20))));
+        assert_eq!(choose(&list, "0.41.5", false), None);
+        assert_eq!(choose(&[], "0.41.5", true), None);
+    }
+
+    #[test]
+    fn versions_read_as_today() {
+        assert_eq!(version("v0.4.0"), Some((0, 4, 0)));
+        assert_eq!(version(" 0.10.0 "), Some((0, 10, 0)));
+        assert_eq!(version("nightly"), None);
+        // As the app compared them before this module chose.
+        let newer = |a: &str, b: &str| matches!((version(a), version(b)), (Some(a), Some(b)) if a > b);
+        assert!(newer("v0.4.0", "0.3.0") && newer("0.10.0", "0.9.5") && newer("1.0.0", "0.99.99"));
+        assert!(!newer("0.3.0", "0.3.0") && !newer("0.2.9", "0.3.0") && !newer("nightly", "0.3.0"));
+        assert!(is_installer("NexusMusic-Setup-0.4.0.exe"));
+        assert!(!is_installer("NexusMusic-0.4.0-portable.exe"));
+    }
 
     #[test]
     fn metadata_stays_on_the_api_origin() {
