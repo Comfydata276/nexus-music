@@ -325,6 +325,7 @@ pub const ROUTES: &[Route] = &[
     Route::new(admin::FORCE_OUT, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::SET_DIAGNOSTICS_DEFAULT, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::DELETE_ACCOUNT, "POST", account::GRANTED_CHANGE_MAX_BYTES),
+    Route::new(admin::DELETE_REMOVED_HISTORY, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::SET_ADMIN, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::RESET_PASSWORD, "POST", account::GRANTED_CHANGE_MAX_BYTES),
 ];
