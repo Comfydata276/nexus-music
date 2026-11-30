@@ -57,6 +57,27 @@ if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
 fi
 [ -z "$(remote_tag)" ] || fail "Version $version already has a tag on GitHub (a beta, perhaps). Bump the version in Cargo.toml."
 
+# Above every published version, the latest release and every beta, as the app compares
+# them (numbers, and only tags that read as versions); else no copy would ever be offered it.
+above() { # <a> <b>: a > b, both three numbers
+  local IFS=. i; local -a a=($1) b=($2)
+  for i in 0 1 2; do
+    if ((10#${a[i]} != 10#${b[i]})); then ((10#${a[i]} > 10#${b[i]})); return; fi
+  done
+  return 1
+}
+published="$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | select(.draft | not) | .tag_name')" \
+  || fail "Couldn't list the releases on GitHub. Nothing was published."
+highest=""
+while read -r found; do
+  found="${found#v}"
+  [[ "$found" =~ ^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || continue
+  if [ -z "$highest" ] || above "$found" "$highest"; then highest="$found"; fi
+done <<<"$published"
+if [ -n "$highest" ] && ! above "$version" "$highest"; then
+  fail "Version $version isn't above $highest, the highest already published. Bump the version in Cargo.toml."
+fi
+
 checkout="$root/target/release-beta-checkout"
 title="Nexus Music $version (beta)"
 files=("$checkout/dist/NexusMusic-Setup-$version.exe" "$checkout/dist/NexusMusic-$version-portable.exe")
@@ -64,7 +85,8 @@ claim=(git push --porcelain origin "$commit:refs/tags/$tag" "--force-with-lease=
 publish=(gh release create "$tag" "${files[@]}" --repo "$repo" --verify-tag --prerelease --latest=false
   --title "$title" --notes-file "$notes")
 if [ -n "$dry" ]; then
-  echo "All checks passed for $version at $commit on $branch. Would now, in $checkout at $commit, run:"
+  echo "All checks passed for $version at $commit on $branch (highest published: ${highest:-none})."
+  echo "Would now, in $checkout at $commit, run:"
   echo "  scripts/check"
   echo "  scripts/dx cargo test --workspace --quiet"
   echo "  DX_DOCKER_ARGS=\"-e NEXUS_BUILD_CHANNEL=beta\" scripts/package-windows"
