@@ -1813,7 +1813,7 @@ impl LiveDevice {
             // A take is an ordinary start here, deliberate, its age from the press. The giver
             // stops by the word, and nothing is sent to stop it (4.7).
             self.rule.moved();
-            self.took(pull.paused, pull.pressed_ms);
+            self.took(pull.paused, pull.pressed_ms, pull.id.peer.device);
             return out;
         }
         self.rule.moved();
@@ -1987,6 +1987,7 @@ impl LiveDevice {
         }
 
         self.host_poll(now);
+        self.host_move_deadline(turn, &mut out);
         self.expire_work(turn, &mut out);
         let mark_ended = self.mark.as_ref().and_then(|mark| self.check_mark(mark, turn).err());
         if let Some(why) = mark_ended && let Some(mark) = self.mark.take() {
@@ -2120,6 +2121,7 @@ impl LiveDevice {
             .chain(self.loaded_pull.as_ref().map(|loaded| loaded.pull.pressed_ms.saturating_add(MOVE_MS).saturating_add(1)))
             .chain(self.selection.as_ref().and_then(|selection| selection.lost_ms).map(|lost| lost.saturating_add(LOST_MS)))
             .chain(self.host_answer_deadline())
+            .chain(self.host_arriving_deadline())
             .chain(self.host_deadline())
             .min()
     }
@@ -2207,7 +2209,7 @@ fn send(target: LivePeer, nonce: Nonce, kind: PeerKind, number: Option<RequestId
 }
 
 mod one_host;
-pub use one_host::{HostRow, HostView, OfferPlay, nexus_latest_claim};
+pub use one_host::{HostRow, HostView, OfferPlay, OfferTaken, nexus_latest_claim};
 
 #[cfg(test)]
 mod tests;

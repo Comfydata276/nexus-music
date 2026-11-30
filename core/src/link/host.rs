@@ -285,6 +285,9 @@ pub struct Rule {
     owed: bool,
     /// The last state handed to the line named an activation.
     reported: bool,
+    /// The app is closing the line on purpose (quit, sign-out): every state handed over says
+    /// `leaving` until the next socket's Ready.
+    leave: bool,
     renew_at: Option<u64>,
 }
 
@@ -300,7 +303,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, renew_at: None }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, leave: false, renew_at: None }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -330,6 +333,7 @@ impl Rule {
                         self.drop_line(old, now_ms);
                     }
                     self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None });
+                    self.leave = false;
                 }
             }
             Heard::NotJudging(line) => {
@@ -468,10 +472,10 @@ impl Rule {
                 holding: play.holding && !play.sounding,
                 car: self.car.in_car,
                 deliberate: play.deliberate,
-                leaving: false,
+                leaving: self.leave,
                 started_at_ms: Some(play.started_ms),
             },
-            None => State { act: None, sounding: false, holding: false, car: self.car.in_car, deliberate: false, leaving: false, started_at_ms: None },
+            None => State { act: None, sounding: false, holding: false, car: self.car.in_car, deliberate: false, leaving: self.leave, started_at_ms: None },
         }
     }
 
@@ -504,6 +508,15 @@ impl Rule {
     /// The state handed over just before the device closes its line on purpose (4.2, 4.8).
     pub fn leaving(&self) -> State {
         State { leaving: true, ..self.state() }
+    }
+
+    /// The app closes its line on purpose (quit, sign-out; the lead's ruling of 1 Dec): from
+    /// now until the next socket's Ready, the state handed over says `leaving`. Safe to call
+    /// twice: the same state again.
+    pub fn leave(&mut self) -> State {
+        self.leave = true;
+        self.owed = true;
+        self.leaving()
     }
 
     /// The current line, if any.

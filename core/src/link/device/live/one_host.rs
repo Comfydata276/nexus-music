@@ -33,6 +33,20 @@ pub(super) struct HostSide {
     pub(super) newest_any: std::cell::Cell<Option<Nonce>>,
     /// The names of devices last seen, for the words while a host is held or gone (Part 3).
     pub(super) names: BTreeMap<DeviceId, String>,
+    /// A move taken here (a take, or an `adopt` carried out) that has not sounded yet, the
+    /// device it came from, and when it gives up (4.7, "a taker's sound within 20 s").
+    pub(super) arriving: Option<(Act, Option<DeviceId>, u64)>,
+    /// A move from here to a row, under way: the row's device, the press, and until when the
+    /// row shows it as moving.
+    pub(super) moving_to: std::cell::Cell<Option<(DeviceId, Nonce, u64)>>,
+}
+
+/// The offer taken (4.6): the deliberate start made here, and what to play. None: this
+/// device's own player, as for a plain Play.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OfferTaken {
+    pub act: Act,
+    pub play: Option<OfferPlay>,
 }
 
 /// The line under the controls, for one press (Part 3 of the second round: keyed to the press,
@@ -72,6 +86,8 @@ pub struct HostRow {
     pub about: String,
     /// Tapping it moves the music there (or starts it there, with nobody the host).
     pub tappable: bool,
+    /// A move to it is under way: a spinner until the sound has moved (3.1).
+    pub moving: bool,
     /// The update words, for a device on another version.
     pub update: String,
 }
@@ -121,7 +137,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new() });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, moving_to: Default::default() });
         device
     }
 
@@ -204,9 +220,81 @@ impl LiveDevice {
 
     /// The player confirms sound, or has lost it.
     pub fn host_sounding(&mut self, sounding: bool) {
+        let act = self.host_rule().and_then(|rule| rule.act());
         if let Some(rule) = self.host_rule_mut() {
             rule.sounding(sounding);
         }
+        // A move that reached sound has arrived.
+        if sounding && let Some(side) = self.host.as_mut() && side.arriving.is_some_and(|(arriving, ..)| Some(arriving) == act) {
+            side.arriving = None;
+        }
+    }
+
+    /// The app closes its line on purpose (quit, sign-out): the state to hand the line, saying
+    /// `leaving`; the line writes it, bounded, then closes. Safe to call twice.
+    pub fn host_leave(&mut self) -> Option<State> {
+        Some(self.host_rule_mut()?.leave())
+    }
+
+    /// The person took the offer (4.6): a deliberate start here, the words go, and what to
+    /// play: what was tapped, or (None) this device's own player. None when no offer is shown.
+    pub fn host_take_offer(&mut self, now_ms: u64) -> Option<OfferTaken> {
+        let side = self.host.as_ref()?;
+        if !side.rule.as_ref().is_some_and(|rule| rule.offer()) {
+            return None;
+        }
+        let shown = side.trouble.borrow().clone()?;
+        let act = self.activated(true, false, now_ms)?;
+        let play = shown.tapped.map(|adopt| OfferPlay {
+            songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context,
+        });
+        Some(OfferTaken { act, play })
+    }
+
+    /// The stopping rule, asked without acting (4.4): the activation the word has stopped.
+    pub fn host_stop_due(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
+        self.host_rule()?.due(latest_claim)
+    }
+
+    /// The app says whether its player has stopped the activation `host_stop_due` named (the
+    /// lead's ask of 1 Dec, review MUST 3): only then is the stop committed (retired,
+    /// reported); otherwise it stays due for the next turn.
+    pub fn host_stopped(&mut self, act: Act, stopped: bool, latest_claim: LatestClaim<'_>) -> Option<(Stop, Vec<LiveEffect>)> {
+        if !stopped || self.host_stop_due(latest_claim)?.act != act {
+            return None;
+        }
+        let stop = self.host_rule_mut()?.turn(latest_claim)?;
+        let said = stop.deliberate.then(|| LiveEffect::Say(words::MOVED_ELSEWHERE.into()));
+        Some((stop, said.into_iter().collect()))
+    }
+
+    /// One-host mode, on the poll: a move taken here that has not sounded by its deadline
+    /// gives up: the player's intent ends, the activation is cleared and reported, and the
+    /// device says so.
+    pub(super) fn host_move_deadline(&mut self, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+        let Some((act, from, until)) = self.host.as_ref().and_then(|side| side.arriving) else { return };
+        if turn.now_ms < until {
+            return;
+        }
+        if let Some(side) = self.host.as_mut() {
+            side.arriving = None;
+        }
+        if self.host_rule().and_then(|rule| rule.act()) != Some(act) {
+            return;
+        }
+        if turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody) == Carried::Changed {
+            self.rule.moved();
+        }
+        if let Some(rule) = self.host_rule_mut() {
+            rule.ended();
+        }
+        let name = from.and_then(|device| self.host.as_ref().and_then(|side| side.names.get(&device).cloned())).unwrap_or_default();
+        out.push(LiveEffect::Say(words::did_not_start_here(&name, self.here)));
+    }
+
+    /// When the move under way here must have sounded.
+    pub(super) fn host_arriving_deadline(&self) -> Option<u64> {
+        self.host.as_ref()?.arriving.map(|(_, _, until)| until)
     }
 
     /// The person paused here.
@@ -251,17 +339,13 @@ impl LiveDevice {
     /// The stop is committed (retired, reported) only once the player's intent has ended; a
     /// stop the player declines stays due and is tried again on the next turn (review MUST 3).
     pub fn host_turn(&mut self, turn: &mut LiveTurn<'_>, latest_claim: LatestClaim<'_>) -> Option<(Stop, Vec<LiveEffect>)> {
-        self.host_rule()?.due(latest_claim)?;
+        let due = self.host_stop_due(latest_claim)?;
         let carried = turn.player.carry_out(&Command::Moved, &Ready::Nothing, Who::Nobody);
         if carried == Carried::Changed {
             self.rule.moved();
         }
-        if carried == Carried::Refused || turn.player.facts().playing {
-            return None;
-        }
-        let stop = self.host_rule_mut()?.turn(latest_claim)?;
-        let said = stop.deliberate.then(|| LiveEffect::Say(words::MOVED_ELSEWHERE.into()));
-        Some((stop, said.into_iter().collect()))
+        let stopped = carried != Carried::Refused && !turn.player.facts().playing;
+        self.host_stopped(due.act, stopped, latest_claim)
     }
 
     /// The writer's fence: this activation was stopped by the word.
@@ -271,6 +355,13 @@ impl LiveDevice {
 
     /// In one-host mode the selection is the host the rule shows: never set by a tap.
     pub(super) fn sync_selection(&mut self) {
+        // A move to a row has arrived once the word names that row's device the host.
+        if let (Some(side), Some(rule)) = (self.host.as_ref(), self.host.as_ref().and_then(|side| side.rule.as_ref()))
+            && let Authority::Host { device, .. } = rule.authority()
+            && side.moving_to.get().is_some_and(|(moving, ..)| moving == device)
+        {
+            side.moving_to.set(None);
+        }
         let seen: Vec<(DeviceId, String)> = self.session.iter()
             .flat_map(|session| session.peers.values().map(|peer| (peer.device, peer.name.clone()))).collect();
         if let Some(side) = self.host.as_mut() {
@@ -346,7 +437,7 @@ impl LiveDevice {
     /// Any other admitted command that takes the player from paused to playing (a Jump to a
     /// song) is a start too; Next, Previous and a seek are not, nor is the player's own advance
     /// (review MUST 4).
-    pub(super) fn carried_activation(&mut self, command: &Command, was_playing: bool, now_playing: bool, admitted_ms: u64) {
+    pub(super) fn carried_activation(&mut self, command: &Command, was_playing: bool, now_playing: bool, admitted_ms: u64, from: DeviceId) {
         let (deliberate, paused) = match command {
             Command::Play if !was_playing => (false, false),
             Command::PlayThis(_) => (false, false),
@@ -361,15 +452,22 @@ impl LiveDevice {
             && let Some(rule) = self.host_rule_mut()
         {
             rule.activate(act, admitted_ms, deliberate, paused);
+            // An `adopt` carried out is a move taken here: it must sound by its deadline.
+            if matches!(command, Command::Adopt(_)) && let Some(side) = self.host.as_mut() {
+                side.arriving = Some((act, Some(from), admitted_ms.saturating_add(START_MS)));
+            }
         }
     }
 
     /// A take ("This phone") loaded here: a deliberate start, its age from the press (4.7).
-    pub(super) fn took(&mut self, paused: bool, pressed_ms: u64) {
+    pub(super) fn took(&mut self, paused: bool, pressed_ms: u64, from: DeviceId) {
         if let Some(act) = self.mint()
             && let Some(rule) = self.host_rule_mut()
         {
             rule.activate(act, pressed_ms, true, paused);
+            if !paused && let Some(side) = self.host.as_mut() {
+                side.arriving = Some((act, Some(from), pressed_ms.saturating_add(START_MS)));
+            }
         }
     }
 
@@ -379,6 +477,9 @@ impl LiveDevice {
     /// trouble removes the words only if they were this press's.
     pub(super) fn resolved_press(&self, press: Nonce, host: DeviceId, reply: Reply, starts: bool, tapped: Option<Adopt>) {
         let Some(side) = self.host.as_ref() else { return };
+        if reply != Reply::Done && side.moving_to.get().is_some_and(|(_, moving, _)| moving == press) {
+            side.moving_to.set(None);
+        }
         let newest = if starts { side.newest_press.get() } else { side.newest_any.get() };
         if newest != Some(press) {
             return;
@@ -502,7 +603,7 @@ impl LiveDevice {
         self.rule.carried(carrying, changed, None);
         if changed {
             let now_playing = turn.player.facts().playing;
-            self.carried_activation(&work.command, facts.playing, now_playing, work.admitted_ms);
+            self.carried_activation(&work.command, facts.playing, now_playing, work.admitted_ms, id.peer.device);
         }
         let answer = match (carried, ready) {
             _ if loads && !changed => LiveAnswer::Refused(Why::Cannot),
@@ -559,7 +660,14 @@ impl LiveDevice {
         };
         let say = matches!(command, Command::Adopt(_) | Command::AdoptPaused(_)).then(|| LiveEffect::Say(words::moving(&name)));
         match self.stage(target, LiveAsk::Do { command, against }, nonce, Purpose::Command(name.clone()), turn) {
-            Some((_, send)) => std::iter::once(send).chain(say).collect(),
+            Some((_, send)) => {
+                // The row shows a move under way until the word names it, the move is refused
+                // or lost, or its time runs out (3.1).
+                if let Some(side) = self.host.as_ref() {
+                    side.moving_to.set(Some((target.device, nonce, turn.now_ms.saturating_add(MOVE_MS))));
+                }
+                std::iter::once(send).chain(say).collect()
+            }
             None => self.wait_for_control(target, &name, turn),
         }
     }
@@ -597,7 +705,9 @@ impl LiveDevice {
                 let update = fresh.filter(|_| !same)
                     .map_or_else(String::new, |heard| words::update_to_control(&peer.name, heard.state.speaks, self.here, false));
                 let about = fresh.map_or_else(String::new, |heard| words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000));
-                let row = HostRow { peer: id, name: peer.device_name.clone(), about, tappable: false, update };
+                let moving = self.host.as_ref().and_then(|side| side.moving_to.get())
+                    .is_some_and(|(device, _, until)| device == peer.device && now_ms < until);
+                let row = HostRow { peer: id, name: peer.device_name.clone(), about, tappable: false, moving, update };
                 if host == Some(peer.device) {
                     playing_on = Some(row);
                 } else if live {
