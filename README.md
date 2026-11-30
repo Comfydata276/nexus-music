@@ -273,6 +273,8 @@ running it the first time: choose **More info**, then **Run anyway**.
 
 Installed copies update themselves from Settings, About. The portable `.exe` on the same
 page needs no installation; it tells you when a new version is out and opens the download page.
+Settings, About also has the update channel: Stable (the default) or Beta, which offers
+pre-releases as well when they are newer. Going back to Stable never goes down a version.
 
 The app needs the Microsoft Visual C++ runtime, which most PCs already have. If Windows
 reports that `VCRUNTIME140.dll` or `MSVCP140.dll` is missing, install it from
@@ -437,6 +439,7 @@ scripts/package-windows     # Windows .exe and installer, into dist/
 scripts/check               # compile for Linux and print diagnostics
 scripts/dx cargo test --workspace    # unit tests: the app's and the library's (core/)
 scripts/release notes.md    # build and publish a GitHub release (bump Cargo.toml and push first)
+scripts/release-beta notes.md  # the same from a pushed branch, as a pre-release for the Beta channel
 scripts/dx cargo test --manifest-path relay/Cargo.toml    # the jam relay's tests
 ```
 
