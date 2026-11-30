@@ -173,12 +173,19 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
     let player = window.global::<Player>();
     let settings = window.global::<Settings>();
     linked.set_one_host(true);
+    // "@long": a 40-character name; "@wide": 38 wide characters.
+    let (state, phone) = match state.split_once('@') {
+        Some((state, "long")) => (state, "Jeremy's Samsung Galaxy S26 Ultra (Work)"),
+        Some((state, "wide")) => (state, "ジェレミーのギャラクシーＳ２６ウルトラ・仕事用の電話・リビングルームの棚の上"),
+        Some((state, "huge")) => (state, "Jeremy's Samsung Galaxy S26 Ultra (Work) in the living room on the shelf by the TV"),
+        Some(_) => return false,
+        None => (state, "Jeremy's S26 Ultra"),
+    };
     let (state, fallback) = match state.strip_suffix("+fallback") {
         Some(state) => (state, true),
         None => (state, false),
     };
     linked.set_no_strip(fallback);
-    let phone = "Jeremy's S26 Ultra";
     let others = |tappable: bool| vec![
         row("p2", "Study PC", "Nothing playing", false, tappable),
     ];
