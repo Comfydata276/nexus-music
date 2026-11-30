@@ -14,7 +14,7 @@ use nexus_core::link::{
     command::Command,
     device::{AskId, Brief, Carried, HostRow, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
-    message::{Entry, Full, Handed, LiveAsk, Want},
+    message::{Entry, Full, Handed, LiveAnswer, LiveAsk, Want},
     news::News,
     moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion, START_MS},
     rule::Waiting,
@@ -299,7 +299,10 @@ impl Controller {
                     self.ui.global::<ui::Linked>().set_note(words.as_str().into());
                     self.toast_note(words);
                 }
-                LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
+                LiveEffect::Answered { id, answer } => self.link_host_answered(id.nonce, matches!(
+                    answer, Some(LiveAnswer::Done | LiveAnswer::AlreadySo | LiveAnswer::Added(_)),
+                )),
+                LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => self.link_host_answered(id.nonce, false),
             }
         }
         if let Some(nonce) = self.shared_queue_continuing()
@@ -1245,6 +1248,37 @@ mod tests {
         assert!(!switched_on(Some("true"), false, None));
     }
 
+    fn press(n: u8) -> Nonce {
+        Nonce::from_bytes([n; 16])
+    }
+
+    fn songs(id: &str) -> Offered {
+        Offered::Songs { songs: vec![Song { id: id.into(), ..Default::default() }], start: 0, context: String::new() }
+    }
+
+    #[test]
+    fn the_offer_replays_the_press_it_belongs_to() {
+        // Song A is tapped and its answer is delayed; song B is tapped meanwhile; A is refused.
+        let mut offers = Offers::default();
+        offers.sent(press(1), 1_000, songs("a"));
+        offers.sent(press(2), 1_500, songs("b"));
+        offers.ended(press(1), false);
+        assert_eq!(offers.take(2_000), songs("a"));
+        // Once only: B is done, and a later plain Play does not stand in for A.
+        offers.ended(press(2), true);
+        offers.sent(press(3), 2_100, Offered::Play);
+        assert_eq!(offers.take(2_200), Offered::Play);
+        // No answer at all: the offer is the oldest press still out.
+        let mut offers = Offers::default();
+        offers.sent(press(4), 5_000, songs("c"));
+        offers.sent(press(5), 5_100, Offered::Play);
+        assert_eq!(offers.take(10_000), songs("c"));
+        // Presses older than core's own limit are not offered.
+        let mut offers = Offers::default();
+        offers.sent(press(6), 0, songs("d"));
+        assert_eq!(offers.take(OFFER_KEPT_MS + 1), Offered::Play);
+    }
+
     #[test]
     fn a_press_routed_to_the_host_never_plays_here() {
         let host = DeviceId::new(2).unwrap();
@@ -1365,8 +1399,8 @@ pub(crate) struct HostDrive {
     unjudged: Cell<Option<(u64, bool)>>,
     /// The output as last sampled, for "sounding" (fresh output only).
     output: Cell<Option<Output>>,
-    /// The last press sent to the host that would start music, for the offer.
-    offered: RefCell<Option<Offered>>,
+    /// The presses sent to the host that would start music, and the one the offer is for.
+    offers: RefCell<Offers>,
     /// The next press acts here, whatever is shown (the offer taken).
     here_once: Cell<bool>,
     stepping: Cell<bool>,
@@ -1471,8 +1505,47 @@ fn fresh_output(last: Option<Output>, playing: bool, tokens: [u64; 2], sample: O
     (sounding, next)
 }
 
+/// How long a press sent to the host is kept for the offer: core's own limit for it.
+const OFFER_KEPT_MS: u64 = nexus_core::link::moving::MOVE_MS;
+
+/// The presses sent to the host that would start music, each under its own number (4.6), and
+/// the one whose refusal, loss or silence the offer now stands for.
+#[derive(Default)]
+struct Offers {
+    sent: VecDeque<(Nonce, u64, Offered)>,
+    troubled: Option<Offered>,
+}
+
+impl Offers {
+    fn sent(&mut self, nonce: Nonce, at_ms: u64, offered: Offered) {
+        self.sent.retain(|(_, sent_ms, _)| at_ms.saturating_sub(*sent_ms) < OFFER_KEPT_MS);
+        self.sent.push_back((nonce, at_ms, offered));
+    }
+
+    /// The press under this number was answered: done (no offer), or refused, not delivered or
+    /// lost (the offer is for it).
+    fn ended(&mut self, nonce: Nonce, done: bool) {
+        let Some(index) = self.sent.iter().position(|(sent, _, _)| *sent == nonce) else { return };
+        let (_, _, offered) = self.sent.remove(index).unwrap();
+        if !done {
+            self.troubled = Some(offered);
+        }
+    }
+
+    /// What the offer plays, once: the press it stands for, else (no answer yet, 4.6's five
+    /// seconds) the oldest press still out, which is the one the host is silent on; else this
+    /// computer's own player.
+    fn take(&mut self, now_ms: u64) -> Offered {
+        if let Some(offered) = self.troubled.take() {
+            return offered;
+        }
+        self.sent.retain(|(_, sent_ms, _)| now_ms.saturating_sub(*sent_ms) < OFFER_KEPT_MS);
+        self.sent.pop_front().map_or(Offered::Play, |(_, _, offered)| offered)
+    }
+}
+
 /// What "Play on this computer" plays: what was tapped, or this computer's own player.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum Offered {
     Songs { songs: Vec<Song>, start: usize, context: String },
     Play,
@@ -1514,11 +1587,11 @@ impl Controller {
             Goes::Nowhere => true,
             Goes::Host => {
                 let host_playing = self.link.shown.borrow().as_ref().is_some_and(|view| view.player.playing);
-                if matches!(press, Press::Play(true)) || (matches!(press, Press::Toggle) && !host_playing) {
-                    *self.link.host.offered.borrow_mut() = Some(Offered::Play);
-                }
+                let starts = matches!(press, Press::Play(true)) || (matches!(press, Press::Toggle) && !host_playing);
                 let view = self.link.shown.borrow().clone();
-                self.link_press_view(view.as_ref(), press);
+                self.link_host_send(starts.then_some(Offered::Play), |device, nonce, turn| {
+                    Some(device.press_on_player(view.as_ref(), press, nonce, turn))
+                });
                 true
             }
         }
@@ -1533,17 +1606,42 @@ impl Controller {
         let ids: Vec<_> = songs.iter().map(|song| {
             if song.radio_url.is_empty() { song.id.clone() } else { String::new() }
         }).collect();
-        let mut sent = false;
-        self.link_turn(|device, turn| match nonce() {
-            None => vec![LiveEffect::Say(words::no_random(Here::Pc))],
-            Some(nonce) => device.play(&ids, start, context, nonce, turn)
-                .inspect(|_| sent = true)
-                .unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]),
-        });
-        if sent {
-            *self.link.host.offered.borrow_mut() = Some(Offered::Songs { songs: songs.to_vec(), start, context: context.to_owned() });
-        }
+        let offered = Offered::Songs { songs: songs.to_vec(), start, context: context.to_owned() };
+        self.link_host_send(Some(offered), |device, nonce, turn| device.play(&ids, start, context, nonce, turn));
         true
+    }
+
+    /// Sends a press to the host under a number of its own; one that would start music is kept
+    /// under that number for the offer, should it not get through.
+    fn link_host_send(
+        self: &Rc<Self>, offered: Option<Offered>,
+        send: impl FnOnce(&mut LiveDevice, Nonce, &mut LiveTurn<'_>) -> Option<Vec<LiveEffect>>,
+    ) {
+        let Some(nonce) = nonce() else {
+            return self.link_turn(|_, _| vec![LiveEffect::Say(words::no_random(Here::Pc))]);
+        };
+        let mut gone = false;
+        self.link_turn(|device, turn| match send(device, nonce, turn) {
+            Some(effects) => {
+                // Only words back: it was refused here and never sent.
+                gone = !effects.is_empty() && effects.iter().all(|effect| matches!(effect, LiveEffect::Say(_)));
+                effects
+            }
+            None => {
+                gone = true;
+                vec![LiveEffect::Say(words::NOT_HERE.into())]
+            }
+        });
+        if let Some(offered) = offered.filter(|_| !gone) {
+            self.link.host.offers.borrow_mut().sent(nonce, crate::nexus::link_now_ms(), offered);
+        }
+    }
+
+    /// How a press sent to the host ended, for the offer (4.6).
+    fn link_host_answered(&self, nonce: Nonce, done: bool) {
+        if one_host() {
+            self.link.host.offers.borrow_mut().ended(nonce, done);
+        }
     }
 
     /// Songs queued in one-host mode: on the host, here, or nowhere while the view is held.
@@ -1583,10 +1681,24 @@ impl Controller {
         if !one_host() {
             return;
         }
+        // Only the offer showing now, once: a click that arrives after it went does nothing.
+        let now_ms = crate::nexus::link_now_ms();
+        let showing = self.link.device.as_ref()
+            .and_then(|device| device.borrow().host_view(now_ms, &authorized))
+            .is_some_and(|view| !view.offer.is_empty());
+        if !showing {
+            return;
+        }
         if let Some(device) = &self.link.device {
             device.borrow().host_clear_trouble();
         }
-        let offered = self.link.host.offered.borrow_mut().take().unwrap_or(Offered::Play);
+        let offered = self.link.host.offers.borrow_mut().take(now_ms);
+        if matches!(offered, Offered::Play) && self.playback.borrow().current().is_none() {
+            // A plain Play with nothing in this computer's player: nothing is started.
+            self.toast_note(words::nothing_to_play_on("this computer"));
+            self.show_link();
+            return;
+        }
         self.link.host.deliberate.set(true);
         self.link.host.here_once.set(true);
         match offered {
@@ -1595,6 +1707,8 @@ impl Controller {
         }
         self.link.host.here_once.set(false);
         self.link_host_step();
+        // A start that did not happen leaves no choice behind for a later one.
+        self.link.host.deliberate.set(false);
     }
 
     /// The saved-queue writer may not save or resume: this computer's activation was
