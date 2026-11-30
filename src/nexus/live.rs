@@ -506,7 +506,7 @@ fn transport<'a>(host: &str, port: u16, wait: &'a Wait<'a>, deadline: u64) -> io
         test_var("NEXUS_TEST_LIVE_LOOPBACK_PORT").and_then(|port| port.parse::<u16>().ok()),
     );
     let tcp = connect_any(addresses, wait, deadline)?;
-    let tcp = SocketIo { tcp, wait, deadline: Some(deadline), interest: Interest::Read };
+    let tcp = SocketIo { tcp, wait, deadline: Some(deadline), interest: Interest::Read, sent: 0 };
     if plain {
         return Ok(Transport::Plain(tcp));
     }
@@ -533,6 +533,8 @@ struct SocketIo<'a> {
     wait: &'a Wait<'a>,
     deadline: Option<u64>,
     interest: Interest,
+    /// Bytes the socket took, for telling a report never attempted from one partly sent.
+    sent: u64,
 }
 
 impl SocketIo<'_> {
@@ -562,7 +564,9 @@ impl Read for SocketIo<'_> {
 
 impl Write for SocketIo<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.io(Interest::Write, |mut tcp| tcp.write(bytes))
+        let written = self.io(Interest::Write, |mut tcp| tcp.write(bytes))?;
+        self.sent = self.sent.saturating_add(written as u64);
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -714,26 +718,35 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
             return closed;
         }
         if drain_inbox(inbox, |permit| {
-            let (text, write_by, terminal) = match signin::line_grant(permit) {
-                Some(LineSend::Text(text)) => (text, now_ms().saturating_add(WRITE_WAIT_MS), false),
+            let (text, write_by, terminal, report) = match signin::line_grant(permit) {
+                Some(LineSend::Text(text)) => (text, now_ms().saturating_add(WRITE_WAIT_MS), false, false),
                 // A report is written by its own deadline (C21), or handed back unwritten.
                 Some(LineSend::Report { body, write }) => {
-                    if now_ms() >= write.write_by_ms {
+                    if !report_may_start(now_ms(), write.write_by_ms) {
                         signin::line_event(LineEvent::Host(HostLineEvent::NotWritten { permit }));
                         return Ok(());
                     }
-                    (body, write.write_by_ms, write.close_by_ms.is_some())
+                    (body, write.write_by_ms, write.close_by_ms.is_some(), true)
                 }
                 _ => return Ok(()),
             };
             let wire = ws.get_mut();
             wire.frame = true;
             wire.stream.raw().deadline = Some(write_by);
+            let before = wire.stream.raw().sent;
             let sent = ws.send(Message::Text(text.expose().into()));
             let wire = ws.get_mut();
+            let untouched = wire.stream.raw().sent == before;
             wire.stream.raw().deadline = None;
             wire.frame = false;
-            sent?; // Never flush or retry a failed frame: the line closes.
+            if let Err(error) = sent {
+                // Never flush or retry a failed frame: the line closes. A report the socket
+                // never took a byte of is handed back first, as C21 asks of an unused grant.
+                if report && untouched {
+                    signin::line_event(LineEvent::Host(HostLineEvent::NotWritten { permit }));
+                }
+                return Err(error);
+            }
             if terminal {
                 signin::line_event(LineEvent::Host(HostLineEvent::Written { permit }));
             }
@@ -756,6 +769,13 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
             return closed;
         }
     }
+}
+
+/// Room left before a report grant's deadline to begin its write; less is handed back unused.
+const REPORT_START_MS: u64 = 50;
+
+fn report_may_start(now_ms: u64, write_by_ms: u64) -> bool {
+    now_ms.saturating_add(REPORT_START_MS) < write_by_ms
 }
 
 fn drain_inbox(inbox: &Receiver<LinePermit>, mut send: impl FnMut(LinePermit) -> Result<(), Error>) -> Result<(), Error> {
@@ -837,6 +857,29 @@ mod tests {
             Ok(())
         }).unwrap();
         assert_eq!(seen, (0..line::MAX_WAITING_MESSAGES as u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_report_grant_too_close_to_its_deadline_is_not_begun() {
+        assert!(report_may_start(1_000, 1_100));
+        assert!(!report_may_start(1_000, 1_050));
+        assert!(!report_may_start(1_200, 1_100));
+    }
+
+    #[test]
+    fn a_write_that_reaches_its_deadline_before_any_byte_sends_nothing() {
+        // The grant's own deadline already passed when the frame is written: the socket takes
+        // no byte, so the report is known unused (and handed back before the line closes).
+        let (client, _peer) = pair();
+        client.set_nonblocking(true).unwrap();
+        let cancel = Cancel::new(|| true);
+        let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
+        let mut socket = SocketIo { tcp: client, wait: &wait, deadline: Some(now_ms().saturating_sub(1)), interest: Interest::Read, sent: 0 };
+        assert_eq!(socket.write(b"frame").unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(socket.sent, 0);
+        socket.deadline = Some(now_ms() + 2_000);
+        assert_eq!(socket.write(b"frame").unwrap(), 5);
+        assert_eq!(socket.sent, 5);
     }
 
     #[test]
@@ -966,7 +1009,7 @@ mod tests {
         let (client, mut peer) = pair();
         let cancel = Cancel::new(|| true);
         let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
-        let stream = Transport::Plain(SocketIo { tcp: client, wait: &wait, deadline: None, interest: Interest::Read });
+        let stream = Transport::Plain(SocketIo { tcp: client, wait: &wait, deadline: None, interest: Interest::Read, sent: 0 });
         let wire = Wire { stream, cancel: &cancel, opening: None, deadline: None, frame: false };
         let mut socket = WebSocket::from_raw_socket(wire, Role::Client, Some(config()));
         peer.write_all(&[0x89, 0, 0x88, 0]).unwrap();
@@ -1001,7 +1044,7 @@ mod tests {
         let (client, mut peer) = pair();
         let cancel = Cancel::new(|| true);
         let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
-        let stream = Transport::Plain(SocketIo { tcp: client, wait: &wait, deadline: None, interest: Interest::Read });
+        let stream = Transport::Plain(SocketIo { tcp: client, wait: &wait, deadline: None, interest: Interest::Read, sent: 0 });
         let mut wire = Wire { stream, cancel: &cancel, opening: None, deadline: None, frame: false };
         peer.write_all(b"dy").unwrap();
         let reply = |status, len| Response::builder().status(status).header(header::CONTENT_LENGTH, len).body(Some(b"bo".to_vec())).unwrap();
