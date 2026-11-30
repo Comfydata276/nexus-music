@@ -10,7 +10,7 @@ import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { Drag, App, View, Player, Linked, LinkedDevice, HostDevice, Menu, Prompt, Toast, Lyrics, Settings, Covers, Page, Track, Card, CardKind, Shelf, Offer, CardRow, PlaylistRef, MenuEntry, LyricLine, QualityOption, ThemeOption, Search, Suggestion, DeviceRow, BatchRequestLine } from "types.slint";
 import { PageStatus, IconButton } from "widgets.slint";
-import { Sidebar, TopBar, QueuePanel, ConnectPanel, HostConnectPanel, DeviceStrip, PlayerBar, SearchOverlay } from "chrome.slint";
+import { Sidebar, TopBar, QueuePanel, ConnectPanel, HostConnectPanel, DeviceStrip, KeyHome, PlayerBar, SearchOverlay } from "chrome.slint";
 import { StackPage, TrackListPage, GridPage, LyricsPage, NowPlayingPage, SettingsPage, LoginPage, NoMusicPage } from "pages.slint";
 import { MenuOverlay, PromptOverlay, ToastOverlay, NoticeOverlay } from "overlays.slint";
 import { Listening, ListeningOverlay } from "listening.slint";
@@ -306,6 +306,46 @@ export component MainWindow inherits Window {
     // this reads nothing else and never changes.)
     property <string> account: App.nexus-on && App.signed-in ? App.server + "\n" + App.username : "";
     changed account => { App.account-changed(); }
+    // One-host mode: Slint gives the keyboard to nothing when the element that had it is
+    // removed, so take it back when Connect closes or its rows change, or the strip or its
+    // offer goes, while the keyboard was there.
+    property <bool> connect-there: Linked.open;
+    changed connect-there => {
+        if !self.connect-there && KeyHome.in-connect {
+            root.take-keys();
+        }
+    }
+    property <int> connect-rows: Linked.play-on.length * 1000 + Linked.not-here.length;
+    changed connect-rows => {
+        if KeyHome.in-connect {
+            root.take-keys();
+        }
+    }
+    // A new model for the rows makes new rows: the one that had the keyboard is gone.
+    property <[HostDevice]> connect-play-on: Linked.play-on;
+    changed connect-play-on => {
+        if KeyHome.in-connect {
+            root.take-keys();
+        }
+    }
+    property <bool> strip-there: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "");
+    changed strip-there => {
+        if !self.strip-there && (KeyHome.on-strip || KeyHome.on-offer) {
+            root.take-keys();
+        }
+    }
+    property <bool> offer-there: Linked.offer != "";
+    changed offer-there => {
+        if !self.offer-there && KeyHome.on-offer {
+            root.take-keys();
+        }
+    }
+    function take-keys() {
+        KeyHome.in-connect = false;
+        KeyHome.on-strip = false;
+        KeyHome.on-offer = false;
+        keys.focus();
+    }
     // The Rust side bumps this after navigating, to take the keyboard back from the search box.
     property <int> focus-request: App.main-focus;
     changed focus-request => { keys.focus(); }
@@ -317,6 +357,10 @@ export component MainWindow inherits Window {
             }
             if Linked.open && event.text == Key.Escape {
                 Linked.open = false;
+                // One-host mode: a row of Connect may have had the keyboard; take it back.
+                if Linked.one-host {
+                    root.take-keys();
+                }
                 return accept;
             }
             if (Linked.on || Linked.one-host) && event.modifiers.control && event.modifiers.shift && (event.text == "D" || event.text == "d") {

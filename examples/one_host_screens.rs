@@ -141,6 +141,10 @@ fn open_queue(window: &MainWindow, wide: bool) {
 
 /// Puts the window in `state`. Returns false for a name it does not know.
 fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> bool {
+    #[cfg(not(w21_base))]
+    if let Some(op) = state.strip_prefix("op-") {
+        return operate(window, op);
+    }
     reset(window, mini);
     let linked = window.global::<Linked>();
     let player = window.global::<Player>();
@@ -313,6 +317,43 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
     true
 }
 
+/// Changes made to the state already shown, without resetting it, for keyboard walks.
+#[cfg(not(w21_base))]
+fn operate(window: &MainWindow, op: &str) -> bool {
+    use slint::Model;
+    let linked = window.global::<Linked>();
+    let rows: Vec<HostDevice> = linked.get_play_on().iter().collect();
+    match op {
+        "close" => linked.set_open(false),
+        // The same rows in a new model, one of them with new words, as an app refresh would.
+        "refresh-rows" => {
+            let mut rows = rows;
+            if let Some(last) = rows.last_mut() { last.about = "Something else now".into(); }
+            linked.set_play_on(ModelRc::new(VecModel::from(rows)));
+        }
+        // The rows' own model changed in place, as an app that updates rows would.
+        "update-row" => {
+            let model = linked.get_play_on();
+            let Some(vec) = model.as_any().downcast_ref::<VecModel<HostDevice>>() else { return false };
+            let last = vec.row_count().saturating_sub(1);
+            if let Some(mut row) = vec.row_data(last) {
+                row.about = "Something else now".into();
+                vec.set_row_data(last, row);
+            }
+        }
+        "drop-row" => linked.set_play_on(ModelRc::new(VecModel::from(rows[..rows.len().saturating_sub(1)].to_vec()))),
+        "clear-trouble" => { linked.set_trouble("".into()); linked.set_offer("".into()); }
+        "host-gone" => {
+            linked.set_host_name("".into());
+            linked.set_device_line("".into());
+            linked.set_trouble("".into());
+            linked.set_offer("".into());
+        }
+        _ => return false,
+    }
+    true
+}
+
 #[cfg(not(w21_base))]
 fn set_tracks(rows: Vec<Track>) -> ModelRc<Track> {
     ModelRc::new(VecModel::from(rows))
@@ -323,6 +364,25 @@ fn main() -> Result<(), slint::PlatformError> {
     let mini = MiniPlayer::new()?;
     let control = std::env::var("ONE_HOST_CONTROL").expect("ONE_HOST_CONTROL names the control file");
     let shown: Rc<RefCell<String>> = Rc::default();
+    // Each callback the screens fire is appended to "<control>.events", for keyboard walks.
+    #[cfg(not(w21_base))]
+    {
+        let events = format!("{control}.events");
+        let log = move |line: String| {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&events) {
+                let _ = writeln!(file, "{line}");
+            }
+        };
+        let linked = window.global::<Linked>();
+        let l = log.clone();
+        linked.on_pick(move |place| l(format!("pick {place}")));
+        let l = log.clone();
+        linked.on_pick_here(move || l("pick-here".into()));
+        let l = log.clone();
+        linked.on_take_offer(move || l("take-offer".into()));
+        linked.on_opened(move || log("opened".into()));
+    }
     let timer = slint::Timer::default();
     {
         let window = window.as_weak();
