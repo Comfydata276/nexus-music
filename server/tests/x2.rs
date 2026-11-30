@@ -1755,8 +1755,15 @@ fn many_events(keeper: &mut Keeper, account: u64, device: u64, n: u32, now: u64)
         .write_data(now, |tx| {
             let mut insert = tx.prepare("INSERT INTO listening_events (account, device, event_id, at_ms, is_start, line) VALUES (?1, ?2, ?3, ?4, 1, ?5)")?;
             for i in 0..n {
-                let line = format!(r#"{{"kind":"start","song_id":"made-up-{i}","title":"A made-up song title {i}","artist":"A made-up artist {}","album":"A made-up album {}","from":{{"kind":"queue"}},"began":"pressed_here","sound":"streamed","position_ms":0,"note":"{}"}}"#, i % 97, i % 400, "x".repeat(180));
-                insert.execute(rusqlite::params![account as i64, device as i64, format!("{account:04x}{now:016x}{i:012x}"), (now - u64::from(n) + u64::from(i)) as i64, line])?;
+                let id = format!("{account:04x}{now:016x}{i:012x}");
+                let at = now - u64::from(n) + u64::from(i);
+                let detail = "x".repeat(160);
+                let artist = i % 97;
+                let album = i % 400;
+                let line = format!(
+                    r#"{{"id":"{id}","at_ms":{at},"sequence":{i},"event":{{"kind":"start","song_id":"made-up-{i}","title":"A made-up song title {i}","artist":"A made-up artist {artist} {detail}","album":"A made-up album {album}","from":{{"kind":"queue"}},"began":"pressed_here","sound":"streamed","position_ms":0}}}}"#,
+                );
+                insert.execute(rusqlite::params![account as i64, device as i64, id, at as i64, line])?;
             }
             Ok(((), true))
         })
@@ -1839,6 +1846,10 @@ fn a_history_of_1000_or_20000_plays_is_deleted_with_no_temporary_storage_anywher
         assert!(outcome.starts_with("Ok"), "{n} plays, the account deleted: {outcome}");
         let (keeper, _) = settled(&root, T0 + 20 * MINUTE);
         assert_eq!((keeper.account_named(email(BOB)).unwrap(), events(&keeper, BOB), events(&keeper, ALICE)), (None, 0, 3));
+        let retained: i64 = keeper.data().connection().query_row(
+            "SELECT count(*) FROM removed_plays", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(retained, i64::from(n) + 3);
         keeper.close();
         // And a change of form that sorts every event to index them.
         let (root, _) = world_with_plays(&format!("no-temp-index-{n}"), n);
