@@ -18,7 +18,7 @@ pub fn nexus_latest_claim(client: &crate::nexus::client::Client) -> impl Fn(Line
 /// The one-host side of a live device.
 #[derive(Debug)]
 pub(super) struct HostSide {
-    /// Made at the first Ready: it needs this device's own id.
+    /// Made with the device; named at the first Ready.
     pub(super) rule: Option<HostRule>,
     seed: u64,
     minted: u64,
@@ -90,7 +90,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: None, seed, minted: 0, trouble: std::cell::Cell::new(None) });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: std::cell::Cell::new(None) });
         device
     }
 
@@ -127,11 +127,8 @@ impl LiveDevice {
     }
 
     pub(super) fn host_ready(&mut self, line: LineId, me: DeviceId, now_ms: u64) {
-        let Some(side) = self.host.as_mut() else { return };
-        if side.rule.as_ref().is_none_or(|rule| rule.me() != me) {
-            side.rule = Some(HostRule::new(me));
-        }
-        if let Some(rule) = side.rule.as_mut() {
+        if let Some(rule) = self.host_rule_mut() {
+            rule.named(me);
             rule.heard(Heard::Ready(line), now_ms);
         }
         self.sync_selection();
@@ -395,7 +392,7 @@ impl LiveDevice {
         }
         let command = match rule.authority() {
             Authority::Nobody => Command::Start,
-            Authority::Host { device, .. } if device == rule.me() => {
+            Authority::Host { device, .. } if Some(device) == rule.me() => {
                 self.catch_up(turn);
                 let facts = turn.player.facts();
                 let handed = turn.player.handed();
@@ -422,7 +419,7 @@ impl LiveDevice {
         let rule = self.host_rule()?;
         let shown = rule.shown();
         let host = match rule.authority() {
-            Authority::Host { device, .. } if device != rule.me() => Some(device),
+            Authority::Host { device, .. } if Some(device) != rule.me() => Some(device),
             _ => None,
         };
         let name_of = |device: DeviceId| self.session.as_ref()

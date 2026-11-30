@@ -381,13 +381,19 @@ impl LiveDevice {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let mut retired = None;
         if let Some(session) = self.session.take() {
+            retired = Some(session.line);
             for peer in session.peers.into_values() {
                 self.retire_peer(peer, &mut out);
             }
         }
         self.discard_unreachable(now_ms, &mut out);
-        self.host_closed(line, now_ms);
+        // A close can overtake its replacement's Ready: the line retired is the session's,
+        // which is the one the host rule holds (review MUST 2).
+        for closed in retired.into_iter().chain(std::iter::once(line)) {
+            self.host_closed(closed, now_ms);
+        }
         out
     }
 

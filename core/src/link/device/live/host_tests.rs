@@ -692,3 +692,48 @@ fn steer_mode_drops_one_host_members_it_is_sent() {
     let heard = node.device.peer(phone_peer).and_then(|peer| peer.state.as_ref()).expect("read, with the update row's number");
     assert_eq!((heard.state.speaks, heard.state.can_start), (3, None));
 }
+
+/// Review MUST 2, first Ready: A starts and its sound is confirmed before its first Ready, in
+/// the car. The facts are kept and seed the first report; when B becomes the host with A's
+/// claim seen, A stops.
+#[test]
+fn a_start_before_the_first_ready_is_kept_and_seeds_the_first_report() {
+    let mut device = LiveDevice::one_host(Here::Phone, 7);
+    let act = device.activated(false, false, NOW - 500).expect("kept before the line");
+    device.host_car(true, NOW - 400);
+    device.host_sounding(true);
+    let state = device.host_report(NOW).expect("handed to the line client, which holds it");
+    assert_eq!((state.act, state.sounding, state.car, state.started_at_ms), (Some(act), true, true, Some(NOW - 500)));
+    // The first Ready names the device; the facts are still there.
+    let mut node = Node { device, player: Player::new(), own: phone(), claims: Vec::new(), seq: 0, word: 0 };
+    node.player.sound();
+    node.device.ready(LINE, ready(&phone(), vec![pc()]), NOW);
+    assert_eq!(node.act(), Some(act));
+    // The line writes the held state first thing after the first word: report 1 claims it.
+    node.word(None, 0);
+    node.seq = 1;
+    node.claims.push((act, 1));
+    // B becomes the host, having seen A's claim: A stops on its turn.
+    node.word(Some((pc().device, Act::new(99).unwrap())), 1);
+    assert_eq!(node.host_turn().map(|stop| stop.act), Some(act));
+}
+
+/// Review MUST 2, replacement Close: B follows A on L1; the close of the replacement L2
+/// overtakes L2's Ready. The rule's line (L1) is retired: the view is held ten seconds, then
+/// nobody, and B's own Play is not swallowed by a peer that has gone.
+#[test]
+fn a_close_that_overtakes_its_replacement_s_ready_retires_the_line_the_rule_holds() {
+    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    phone_node.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    assert!(matches!(phone_node.device.host_route(crate::link::host::Pressed::Transport), Some(crate::link::host::Route::Host(_))));
+    let replacement = LineId { line_generation: LINE.line_generation + 1, ..LINE };
+    phone_node.device.close(replacement, NOW);
+    assert_eq!(phone_node.device.host_rule().and_then(|rule| rule.line()), None, "L1 is retired");
+    assert_eq!(phone_node.device.host_route(crate::link::host::Pressed::Transport), Some(crate::link::host::Route::Disabled), "held");
+    phone_node.device.host_tick(NOW + 10_000);
+    assert_eq!(phone_node.device.host_route(crate::link::host::Pressed::Transport), Some(crate::link::host::Route::Here), "then nobody: Play is local");
+    // A later Ready on a newer socket is taken.
+    let next = LineId { line_generation: LINE.line_generation + 2, ..LINE };
+    phone_node.device.ready(next, ready(&phone(), vec![pc()]), NOW + 10_000);
+    assert_eq!(phone_node.device.host_rule().and_then(|rule| rule.line()), Some(next));
+}

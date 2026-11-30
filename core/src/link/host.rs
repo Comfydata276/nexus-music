@@ -275,7 +275,8 @@ struct Car {
 /// One device's side of the one-host rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
-    me: DeviceId,
+    /// This device, once a Ready has said who it is. Before that the player's facts are kept.
+    me: Option<DeviceId>,
     line: Option<Current>,
     dropped: Option<Dropped>,
     play: Option<Playing>,
@@ -293,11 +294,27 @@ fn newer(line: LineId, than: LineId) -> bool {
 
 impl Rule {
     pub fn new(me: DeviceId) -> Self {
-        Self { me, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, renew_at: None }
+        Self { me: Some(me), ..Self::unnamed() }
     }
 
-    pub fn me(&self) -> DeviceId {
+    /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
+    /// handed over, until the line says who this device is.
+    pub fn unnamed() -> Self {
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, renew_at: None }
+    }
+
+    pub fn me(&self) -> Option<DeviceId> {
         self.me
+    }
+
+    /// The line says who this device is. Another device (a new sign-in) forgets the lines and
+    /// words of the old one; the player's facts are this device's and stay.
+    pub fn named(&mut self, me: DeviceId) {
+        if self.me.is_some_and(|known| known != me) {
+            self.line = None;
+            self.dropped = None;
+        }
+        self.me = Some(me);
     }
 
     fn current(&self, line: LineId) -> Option<&Current> {
@@ -342,7 +359,7 @@ impl Rule {
     }
 
     fn drop_line(&mut self, old: Current, now_ms: u64) {
-        let host = old.newest.and_then(|word| word.device).filter(|host| *host != self.me);
+        let host = old.newest.and_then(|word| word.device).filter(|host| Some(*host) != self.me);
         self.dropped = host.map(|host| Dropped { at_ms: now_ms, host });
     }
 
@@ -516,7 +533,7 @@ impl Rule {
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
         let claim = latest_claim(current.id, play.act)?;
-        let named = word.device == Some(self.me) && word.act == Some(play.act);
+        let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
         (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
     }
 
@@ -560,7 +577,7 @@ impl Rule {
             return Shown::Nobody;
         }
         match self.authority() {
-            Authority::Host { device, .. } if device == self.me => Shown::Here,
+            Authority::Host { device, .. } if Some(device) == self.me => Shown::Here,
             Authority::Host { device, away: true, .. } => Shown::Held { device },
             Authority::Host { device, car, .. } => Shown::There { device, car },
             Authority::Nobody => Shown::Nobody,
@@ -578,7 +595,7 @@ impl Rule {
     pub fn admits(&self, asked: Asked) -> Result<(), NotHost> {
         let Some(word) = self.newest() else { return Err(NotHost) };
         let allowed = match (word.device, asked) {
-            (Some(host), _) if host == self.me => true,
+            (Some(host), _) if Some(host) == self.me => true,
             (None, Asked::Start) => true,
             (Some(host), Asked::Adopt { from }) => host == from,
             _ => false,
@@ -625,14 +642,14 @@ impl Rule {
     /// named by the authority.
     pub fn may_take_from(&self) -> Option<DeviceId> {
         match self.authority() {
-            Authority::Host { device, .. } if device != self.me => Some(device),
+            Authority::Host { device, .. } if Some(device) != self.me => Some(device),
             _ => None,
         }
     }
 
     /// Whether this device may give its music to another (4.7): it is the host.
     pub fn may_give(&self) -> bool {
-        matches!(self.authority(), Authority::Host { device, .. } if device == self.me)
+        matches!(self.authority(), Authority::Host { device, .. } if Some(device) == self.me)
     }
 
     /// Stage A's list of devices (3.1): rows other than this device are tappable only when
