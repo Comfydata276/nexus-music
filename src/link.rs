@@ -420,7 +420,7 @@ impl Controller {
 
     pub(crate) fn link_remove_from_menu(self: &Rc<Self>, offset: usize) -> bool {
         let Some(view) = self.link.queue_menu.borrow_mut().take() else { return false };
-        if one_host() && self.link_host_route(Pressed::Transport) == Some(Route::Disabled) {
+        if one_host() && self.link_host_goes(Pressed::Transport) == Goes::Nowhere {
             return true;
         }
         if self.link_controls_remote() {
@@ -487,8 +487,8 @@ impl Controller {
 
     pub(crate) fn link_mute(self: &Rc<Self>) -> bool {
         // One-host mode: mute is a transport press (held: it does nothing).
-        if one_host() && !matches!(self.link_host_route(Pressed::Transport), Some(Route::Host(_))) {
-            return self.link_host_route(Pressed::Transport) == Some(Route::Disabled);
+        if one_host() && self.link_host_goes(Pressed::Transport) != Goes::Host {
+            return self.link_host_goes(Pressed::Transport) == Goes::Nowhere;
         }
         if !one_host() && !self.link_route_press() {
             return false;
@@ -504,6 +504,9 @@ impl Controller {
     }
 
     pub(crate) fn link_add(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
+        if one_host() {
+            return self.link_host_add(songs, next);
+        }
         if !self.link_route_press() {
             return false;
         }
@@ -1243,6 +1246,17 @@ mod tests {
     }
 
     #[test]
+    fn a_press_routed_to_the_host_never_plays_here() {
+        let host = DeviceId::new(2).unwrap();
+        // To the host: consumed even when the host has just gone from the line (core says so).
+        assert_eq!(goes(Some(Route::Host(host))), Goes::Host);
+        // Held: nothing, here or there (play, next, seek, shuffle, repeat, mute, volume, queue).
+        assert_eq!(goes(Some(Route::Disabled)), Goes::Nowhere);
+        assert_eq!(goes(Some(Route::Here)), Goes::Here);
+        assert_eq!(goes(None), Goes::Here);
+    }
+
+    #[test]
     fn a_press_here_that_starts_sound_or_new_music_is_an_activation() {
         // Play from paused, and a tapped list while playing (a new queue).
         assert_eq!(observed(seen(false, 1, None), seen(true, 1, None), Some(5), false, 50).activate, Some(5));
@@ -1368,6 +1382,23 @@ struct Seen {
     act: Option<Act>,
 }
 
+/// Where a press goes in one-host mode (4.6), from core's route: only `Here` (or an apply
+/// made inside the app, which has no route) may use the player here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Goes {
+    Here,
+    Host,
+    Nowhere,
+}
+
+fn goes(route: Option<Route>) -> Goes {
+    match route {
+        None | Some(Route::Here) => Goes::Here,
+        Some(Route::Host(_)) => Goes::Host,
+        Some(Route::Disabled) => Goes::Nowhere,
+    }
+}
+
 /// What one player's turn tells core (one-host mode), from what the player did since the
 /// last turn (4.1, 4.2).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1469,12 +1500,19 @@ impl Controller {
         self.link.device.as_ref()?.borrow().host_route(pressed)
     }
 
-    /// A transport press in one-host mode (4.6): here, to the host, or nothing at all while the
-    /// view is held.
+    /// Where a press here goes in one-host mode, by core's route alone.
+    fn link_host_goes(&self, pressed: Pressed) -> Goes {
+        goes(self.link_host_route(pressed))
+    }
+
+    /// A transport press or queue edit in one-host mode (4.6): here, to the host, or nothing at
+    /// all while the view is held. A press core routes to the host never plays here, whatever
+    /// becomes of it on the way: core says why it did not go.
     fn link_host_press(self: &Rc<Self>, press: Press) -> bool {
-        match self.link_host_route(Pressed::Transport) {
-            Some(Route::Disabled) => true,
-            Some(Route::Host(_)) if self.link_controls_remote() => {
+        match self.link_host_goes(Pressed::Transport) {
+            Goes::Here => false,
+            Goes::Nowhere => true,
+            Goes::Host => {
                 let host_playing = self.link.shown.borrow().as_ref().is_some_and(|view| view.player.playing);
                 if matches!(press, Press::Play(true)) || (matches!(press, Press::Toggle) && !host_playing) {
                     *self.link.host.offered.borrow_mut() = Some(Offered::Play);
@@ -1483,13 +1521,13 @@ impl Controller {
                 self.link_press_view(view.as_ref(), press);
                 true
             }
-            _ => false,
         }
     }
 
-    /// A tapped song, album or list in one-host mode: `play_this` to the host, or a start here.
+    /// A tapped song, album or list in one-host mode: `play_this` to the host, or a start here
+    /// (with nobody the host, this computer the host, or a held view).
     fn link_host_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str) -> bool {
-        if !matches!(self.link_host_route(Pressed::Song), Some(Route::Host(_))) || !self.link_controls_remote() {
+        if self.link_host_goes(Pressed::Song) != Goes::Host {
             return false;
         }
         let ids: Vec<_> = songs.iter().map(|song| {
@@ -1498,12 +1536,30 @@ impl Controller {
         let mut sent = false;
         self.link_turn(|device, turn| match nonce() {
             None => vec![LiveEffect::Say(words::no_random(Here::Pc))],
-            Some(nonce) => device.play(&ids, start, context, nonce, turn).inspect(|_| sent = true).unwrap_or_default(),
+            Some(nonce) => device.play(&ids, start, context, nonce, turn)
+                .inspect(|_| sent = true)
+                .unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]),
         });
         if sent {
             *self.link.host.offered.borrow_mut() = Some(Offered::Songs { songs: songs.to_vec(), start, context: context.to_owned() });
         }
-        sent
+        true
+    }
+
+    /// Songs queued in one-host mode: on the host, here, or nowhere while the view is held.
+    fn link_host_add(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
+        match self.link_host_goes(Pressed::Transport) {
+            Goes::Here => false,
+            Goes::Nowhere => true,
+            Goes::Host => {
+                let ids: Vec<_> = songs.iter().filter(|song| song.radio_url.is_empty()).map(|song| song.id.clone()).collect();
+                self.link_turn(|device, turn| match nonce() {
+                    None => vec![LiveEffect::Say(words::no_random(Here::Pc))],
+                    Some(nonce) => device.add(&ids, next, nonce, turn).unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]),
+                });
+                true
+            }
+        }
     }
 
     /// One-host mode: the device the quiet row's queue was last played on (W21's
