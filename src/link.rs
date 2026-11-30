@@ -420,13 +420,11 @@ impl Controller {
 
     pub(crate) fn link_remove_from_menu(self: &Rc<Self>, offset: usize) -> bool {
         let Some(view) = self.link.queue_menu.borrow_mut().take() else { return false };
-        if one_host() && self.link_host_goes(Pressed::Transport) == Goes::Nowhere {
-            return true;
-        }
-        if self.link_controls_remote() {
-            self.link_press_view(Some(&view), Press::Remove(offset));
-        } else {
-            self.toast(words::STEERING_VIEW_CHANGED);
+        let goes = one_host().then(|| self.link_host_goes(Pressed::Transport));
+        match menu_remove(goes, self.link_controls_remote()) {
+            MenuRemove::ToCore => self.link_press_view(Some(&view), Press::Remove(offset)),
+            MenuRemove::Toast => self.toast(words::STEERING_VIEW_CHANGED),
+            MenuRemove::Nothing => {}
         }
         true
     }
@@ -995,6 +993,26 @@ fn host_status(device: &mut LiveDevice, status: nexus_core::nexus::client::LineS
     device.host_line_status(status);
 }
 
+/// What the queue menu's Remove does with a remote view open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuRemove {
+    /// Core takes the press (and says why, if it cannot go).
+    ToCore,
+    /// Steer mode's words for a peer that has gone.
+    Toast,
+    /// A held view: nothing.
+    Nothing,
+}
+
+/// `goes`: one-host mode's route (None in steer mode); `reachable`: the steered peer is on the line.
+fn menu_remove(goes: Option<Goes>, reachable: bool) -> MenuRemove {
+    match goes {
+        Some(Goes::Nowhere) => MenuRemove::Nothing,
+        _ if reachable => MenuRemove::ToCore,
+        _ => MenuRemove::Toast,
+    }
+}
+
 /// Connect's rows changed in place when there are as many as before, so the row holding the
 /// keyboard stays (W21); a new model only when the count changes. `Some`: set this model.
 fn rows_in_place(current: &ModelRc<ui::HostDevice>, rows: Vec<ui::HostDevice>) -> Option<ModelRc<ui::HostDevice>> {
@@ -1387,6 +1405,18 @@ mod tests {
         let view = device.host_view(0, &|_, _| false).expect("a one-host view");
         let lines = host_lines(&view, false, false);
         assert_eq!(lines.settings, words::SERVER_LINKING_OFF);
+    }
+
+    #[test]
+    fn the_queue_menu_s_remove_goes_where_core_routes_it() {
+        // One-host mode, routed to the host: core takes it even when the host has just left the
+        // line (core's words), never the steer toast.
+        assert_eq!(menu_remove(Some(Goes::Host), false), MenuRemove::ToCore);
+        assert_eq!(menu_remove(Some(Goes::Host), true), MenuRemove::ToCore);
+        assert_eq!(menu_remove(Some(Goes::Nowhere), true), MenuRemove::Nothing);
+        // Steer mode as before.
+        assert_eq!(menu_remove(None, true), MenuRemove::ToCore);
+        assert_eq!(menu_remove(None, false), MenuRemove::Toast);
     }
 
     #[test]
