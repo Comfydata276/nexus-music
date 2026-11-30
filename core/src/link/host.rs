@@ -594,11 +594,13 @@ impl Rule {
     /// The command fence (4.5), checked at admission and again at the final apply.
     pub fn admits(&self, asked: Asked) -> Result<(), NotHost> {
         let Some(word) = self.newest() else { return Err(NotHost) };
+        // `start` and `adopt` are their own cases, ahead of "this device is the host": a
+        // `start` only when the word names nobody, an `adopt` only from the host it names.
         let allowed = match (word.device, asked) {
-            (Some(host), _) if Some(host) == self.me => true,
-            (None, Asked::Start) => true,
-            (Some(host), Asked::Adopt { from }) => host == from,
-            _ => false,
+            (host, Asked::Start) => host.is_none(),
+            (host, Asked::Adopt { from }) => host == Some(from) && Some(from) != self.me,
+            (Some(host), Asked::Other) => Some(host) == self.me,
+            (None, Asked::Other) => false,
         };
         if allowed { Ok(()) } else { Err(NotHost) }
     }

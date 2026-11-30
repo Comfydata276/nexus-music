@@ -87,6 +87,9 @@ pub struct LiveState {
     /// One-host mode: Android would let a remote Play start it now (D2 4.8). Written only
     /// when said, so a steering device's state is as it was.
     pub can_start: Option<bool>,
+    /// One-host mode: the player's intent to play, sounding yet or not, so that a take from a
+    /// host that is buffering is not taken as a paused move.
+    pub intends: Option<bool>,
 }
 
 impl LiveState {
@@ -110,6 +113,9 @@ impl LiveState {
         }
         if let Some(can_start) = self.can_start {
             value["can_start"] = json!(can_start);
+        }
+        if let Some(intends) = self.intends {
+            value["intends"] = json!(intends);
         }
         value
     }
@@ -162,6 +168,7 @@ impl LiveState {
             // One-host mode's member: never a reason to refuse a state (a steering reader ignored
             // every member it did not know); a value that is not a flag is as good as absent.
             can_start: fields.get("can_start").and_then(Value::as_bool),
+            intends: fields.get("intends").and_then(Value::as_bool),
         })
     }
 }
@@ -228,6 +235,7 @@ impl LiveAnswer {
             )),
             // `not_host` is one-host mode's; the steering reader of `Why` does not know it.
             (key, Value::String(why)) if key == "refused" && why == "not_host" => Some(Self::Refused(Why::NotHost)),
+            (key, Value::String(why)) if key == "refused" && why == "empty" => Some(Self::Refused(Why::Empty)),
             (key, Value::String(why)) if key == "refused" => Some(Self::Refused(Why::read(why)?)),
             _ => None,
         }?;

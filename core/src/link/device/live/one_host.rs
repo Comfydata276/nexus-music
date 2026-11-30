@@ -292,6 +292,9 @@ impl LiveDevice {
             Some((account_generation, device, name, last_view)) => {
                 self.selection = Some(Selection { account_generation, device, name, lost_ms: None, last_view });
             }
+            // Held, and the host has gone from the roster: its name and last player view are
+            // kept for the held time (Part 3), as a view to show, not a peer to press.
+            None if wanted.is_some_and(|device| self.selection.as_ref().is_some_and(|selection| selection.device == device)) => {}
             None => self.selection = None,
         }
     }
@@ -465,7 +468,9 @@ impl LiveDevice {
         let id = work.id;
         let Some(ready) = prepare(&work.command, library, found, turn.player) else {
             self.rule.carried(carrying, false, None);
-            self.reply(id, LiveAnswer::Refused(Why::Cannot), &mut out);
+            // An empty player has nothing a `start` could play: its own answer (Part 3).
+            let why = if work.command == Command::Start && !turn.player.has_song() { Why::Empty } else { Why::Cannot };
+            self.reply(id, LiveAnswer::Refused(why), &mut out);
             return out;
         };
         if !self.still_pending(id, turn) {
@@ -563,7 +568,8 @@ impl LiveDevice {
         let mut playing_on = None;
         let mut play_on = Vec::new();
         let mut not_here = Vec::new();
-        if let Some(session) = &self.session {
+        // A server that does not judge: each device plays by itself, and no rows are offered.
+        if let Some(session) = self.session.as_ref().filter(|_| rule.judging() != Judging::No) {
             for (place, peer) in &session.peers {
                 let id = LivePeer { line: session.line, place: *place, device: peer.device };
                 let live = authorized(id, now_ms);

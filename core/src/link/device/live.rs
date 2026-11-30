@@ -723,6 +723,7 @@ impl LiveDevice {
             full: (want == Want::Full).then(|| turn.player.full()),
             queue: (want == Want::Queue).then(|| turn.player.handed()),
             can_start: self.one_host_mode().then_some(facts.accepts_control),
+            intends: self.one_host_mode().then_some(facts.playing),
         }
     }
 
@@ -743,7 +744,7 @@ impl LiveDevice {
         let id = |number| AskId { peer, number, nonce: frame.nonce };
         // Steer mode reads a state exactly as it always has: one-host mode's members are not its.
         let steer = !self.one_host_mode();
-        let plain = |state: Option<LiveState>| state.map(|state| if steer { LiveState { can_start: None, ..state } } else { state });
+        let plain = |state: Option<LiveState>| state.map(|state| if steer { LiveState { can_start: None, intends: None, ..state } } else { state });
         let decoded = match decoded {
             PeerPayload::Answer(answer, state) => PeerPayload::Answer(answer, plain(state)),
             PeerPayload::State(state) => PeerPayload::State(plain(state)),
@@ -754,7 +755,7 @@ impl LiveDevice {
             (PeerPayload::Answer(answer, state), Some(number)) => {
                 // `done` and `not_host` are one-host words: steer mode reads them as it always
                 // has, as an answer it cannot read.
-                let (answer, state) = if !self.one_host_mode() && matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Refused(Why::NotHost))) {
+                let (answer, state) = if !self.one_host_mode() && matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Refused(Why::NotHost | Why::Empty))) {
                     (None, None)
                 } else {
                     (answer, state)
@@ -1734,7 +1735,8 @@ impl LiveDevice {
             return;
         };
         let source = state.against;
-        let paused = !state.playing;
+        // One-host mode: a host that means to play (buffering, or a stall) is given as playing.
+        let paused = !state.intends.filter(|_| self.one_host_mode()).unwrap_or(state.playing);
         self.hear_state(id.peer, state, pressed_ms, turn.now_ms, None);
         out.push(LiveEffect::LoadPull { id, queue: handed.clone() });
         // One-host mode times the take, and its deadline, from the press (review MUST 6); the

@@ -49,6 +49,8 @@ struct Player {
     refuse_stop: bool,
     /// Next starts a paused player (the exclusion of review MUST 4 is tested with it).
     next_starts: bool,
+    /// Nothing in the player.
+    empty: bool,
     applies: Vec<(Command, Who)>,
 }
 
@@ -59,6 +61,7 @@ impl Player {
             holding: false,
             refuse_stop: false,
             next_starts: false,
+            empty: false,
             applies: Vec::new(),
         }
     }
@@ -81,7 +84,7 @@ impl LivePlayer for Player {
     fn handed(&self) -> Handed {
         Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
     }
-    fn has_song(&self) -> bool { true }
+    fn has_song(&self) -> bool { !self.empty }
     fn entry_at(&self, _: usize) -> Option<String> { None }
     fn ahead(&self) -> Vec<String> { vec!["bay".into()] }
     fn to_come(&self) -> usize { 1 }
@@ -960,4 +963,87 @@ fn the_legacy_give_cannot_pause_the_host() {
     assert!(after.iter().all(|effect| !matches!(effect, LiveEffect::WriteMark(_) | LiveEffect::PauseMarked(_))), "{after:?}");
     assert!(a.player.facts.playing && a.player.applies.is_empty(), "A plays on");
     assert_eq!(a.host_turn(), None, "its own word still names it");
+}
+
+/// Part 3: `start` and `adopt` are fenced as their own cases, at admission and at the final
+/// apply, ahead of "this device is the host".
+#[test]
+fn start_and_adopt_are_their_own_cases_at_admission_and_at_apply() {
+    let mut node = host_node();
+    let act = node.host_here();
+    // The word names this device: a `start` is refused, and so is an `adopt` from another.
+    assert_eq!(answer(&node.ask(&phone(), 1, Command::Start, 3)), Some(LiveAnswer::Refused(Why::NotHost)));
+    let adopt = Adopt::fitted(&["hill".into()], 0, 0, 0.0, "").unwrap().0;
+    assert_eq!(answer(&node.ask(&phone(), 2, Command::Adopt(adopt.clone()), 3)), Some(LiveAnswer::Refused(Why::NotHost)));
+    // Admitted with nobody the host; this device becomes the host before the apply: refused.
+    node.word(None, node.seq);
+    let (id, _) = work(&node.ask(&phone(), 3, Command::Start, 3));
+    node.word(Some((node.me(), act)), node.seq);
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Refused(Why::NotHost)));
+    // Admitted from the host named; the sender loses the seat to this device before the apply.
+    node.word(Some((phone().device, Act::new(5).unwrap())), node.seq);
+    let (id, _) = work(&node.ask(&phone(), 4, Command::Adopt(adopt), 3));
+    node.word(Some((node.me(), act)), node.seq);
+    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Refused(Why::NotHost)));
+}
+
+/// Part 3: a `start` at an empty player has its own answer, and the device that sent it says
+/// "Nothing to play on …".
+#[test]
+fn a_start_at_an_empty_player_says_there_is_nothing_to_play() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    a.player.empty = true;
+    a.word(None, 0);
+    b.word(None, 0);
+    look(&mut b, &mut a, 140);
+    let a_peer = LivePeer { line: LINE, place: pc().place, device: pc().device };
+    let mut picked = b.turn(NOW, |device, turn| device.choose(a_peer, false, nonce(141), turn));
+    let (id, _) = work(&a.receive(&phone(), take_send(&mut picked)));
+    let mut refused = a.finish(id);
+    assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::Empty)));
+    let said = b.receive(&pc(), take_send(&mut refused));
+    assert!(said.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words == "Nothing to play on Den.")), "{said:?}");
+}
+
+/// Part 3: while the view is held after this device's own line closed, the host's name and
+/// its last player view are kept; while the server does not judge, no rows are offered.
+#[test]
+fn a_held_view_keeps_the_host_s_name_and_view_and_an_unjudging_server_offers_no_rows() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 150);
+    assert!(b.device.view(NOW, &|_, _| true).is_some());
+    b.device.close(LINE, NOW);
+    let view = b.device.host_view(NOW, &|_, _| true).unwrap();
+    assert!(view.dim && view.host_name.as_deref() == Some("Den") && view.line == "Playing on Den", "{view:?}");
+    assert!(b.device.view(NOW, &|_, _| true).is_some(), "the last player view is kept");
+    let next = LineId { line_generation: LINE.line_generation + 1, ..LINE };
+    b.device.ready(next, ready(&phone(), vec![pc()]), NOW + 1_000);
+    b.device.host_heard(Heard::NotJudging(next), NOW + 6_000);
+    let view = b.device.host_view(NOW + 6_000, &|_, _| true).unwrap();
+    assert!(view.playing_on.is_none() && view.play_on.is_empty() && view.not_here.is_empty());
+}
+
+/// The harness's S8: a take from a host that means to play but is buffering is a move of
+/// playing music, not a paused one.
+#[test]
+fn a_take_from_a_buffering_host_is_a_take_of_playing_music() {
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    a.player.facts.sounding_queue = None;
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 160);
+    let mut asked = b.turn(NOW, |device, turn| device.play_here(nonce(161), turn));
+    let mut reply = a.receive(&phone(), take_send(&mut asked));
+    let loaded = b.receive(&pc(), take_send(&mut reply));
+    let id = loaded.iter().find_map(|effect| match effect {
+        LiveEffect::LoadPull { id, .. } => Some(*id),
+        _ => None,
+    }).expect("loaded");
+    b.turn(NOW, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+    assert!(matches!(b.player.applies.last(), Some((Command::Adopt(_), _))), "{:?}", b.player.applies.last());
 }
