@@ -77,6 +77,15 @@ pub trait LivePlayer {
     /// functions with Ways::begin(who, true). The core counts the effect once.
     /// Moved is a stop with Who::Nobody and must never claim the queue.
     fn carry_out(&mut self, command: &Command, ready: &Ready, who: Who) -> Carried;
+
+    /// One-host mode: "may be started from elsewhere" (D2 4.8): whether a remote Play could
+    /// start this player now (the phone: whether Android would let it). Said to followers as
+    /// `can_start`, so they show "can't be started from here" and do not send a Play that
+    /// cannot work; other commands are governed by `accepts_control` as before. By default,
+    /// `accepts_control`.
+    fn can_start(&self) -> bool {
+        self.facts().accepts_control
+    }
 }
 
 /// Player and exact ingress authority, from the same monotonic clock as C12.
@@ -729,7 +738,7 @@ impl LiveDevice {
             can_set_volume: facts.can_set_volume,
             full: (want == Want::Full).then(|| turn.player.full()),
             queue: (want == Want::Queue).then(|| turn.player.handed()),
-            can_start: self.one_host_mode().then_some(facts.accepts_control),
+            can_start: self.one_host_mode().then(|| turn.player.can_start()),
             intends: self.one_host_mode().then_some(facts.playing),
         }
     }

@@ -762,6 +762,14 @@ impl LiveDevice {
             self.rule.carried(carrying, false, None);
             return out;
         }
+        // A start at a paused player that may not be started from elsewhere (4.8) is refused,
+        // whatever else it accepts.
+        let starts_paused = !facts.playing && matches!(work.command, Command::Play | Command::PlayThis(_) | Command::Start | Command::Jump { .. });
+        if starts_paused && !turn.player.can_start() {
+            self.rule.carried(carrying, false, None);
+            self.reply(id, LiveAnswer::Refused(Why::Cannot), &mut out);
+            return out;
+        }
         let loads = matches!(work.command, Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_));
         let carried = turn.player.carry_out(&Self::for_the_player(&work.command), &ready, work.command.chosen_by());
         let changed = if loads { turn.player.facts().queue_number != facts.queue_number } else { carried == Carried::Changed };

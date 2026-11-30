@@ -53,6 +53,8 @@ struct Player {
     empty: bool,
     /// The player finishes a stop later (`Moved` hands it over and returns).
     async_stop: bool,
+    /// A remote Play could start it now (the phone in the background: no).
+    can_start: bool,
     applies: Vec<(Command, Who)>,
 }
 
@@ -65,6 +67,7 @@ impl Player {
             next_starts: false,
             empty: false,
             async_stop: false,
+            can_start: true,
             applies: Vec::new(),
         }
     }
@@ -88,6 +91,7 @@ impl LivePlayer for Player {
         Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
     }
     fn has_song(&self) -> bool { !self.empty }
+    fn can_start(&self) -> bool { self.can_start }
     fn entry_at(&self, _: usize) -> Option<String> { None }
     fn ahead(&self) -> Vec<String> { vec!["bay".into()] }
     fn to_come(&self) -> usize { 1 }
@@ -1442,4 +1446,45 @@ fn trouble_words_do_not_linger() {
     let (_, mut b, _) = setup();
     b.word(Some((tablet().device, Act::new(77).unwrap())), 0);
     assert_eq!(words(&b, NOW), "");
+}
+
+/// P23's walk: "may be started from elsewhere" is its own fact. A paused phone in the
+/// background that cannot be started says so; a follower's Play gets "can't be started from
+/// here" at once and nothing is sent; its other commands (Next) still go and are carried out.
+#[test]
+fn can_start_is_its_own_fact() {
+    let mut phone_host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut pc_follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = phone_host.host_here();
+    phone_host.player.facts.playing = false;
+    phone_host.player.facts.sounding_queue = None;
+    phone_host.device.host_paused();
+    phone_host.player.can_start = false;
+    let state = phone_host.turn(NOW, |device, turn| device.state(Want::Brief, turn));
+    assert_eq!((state.can_start, phone_host.player.facts.accepts_control), (Some(false), true));
+    pc_follower.word(Some((phone().device, act)), 0);
+    look(&mut pc_follower, &mut phone_host, 250);
+    let play = pc_follower.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(251), turn));
+    assert!(sends(&play).is_empty(), "no Play that cannot work is sent");
+    let view = pc_follower.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Pocket can't be started from here.", "Play on this computer"));
+    let mut next = pc_follower.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(252), turn));
+    let (id, _) = work(&phone_host.receive(&pc(), take_send(&mut next)));
+    assert_eq!(answer(&phone_host.finish(id)), Some(LiveAnswer::Done), "other commands go");
+    // A Play that reaches it anyway is refused at the host.
+    let (id, _) = work(&phone_host.ask(&pc(), 9, Command::Play, 3));
+    assert_eq!(answer(&phone_host.finish(id)), Some(LiveAnswer::Refused(Why::Cannot)));
+}
+
+/// P23's finding on the older head: a follower's Play while the host has never answered its
+/// look resolves to words and the offer, not to nothing.
+#[test]
+fn a_play_to_a_host_that_never_answered_its_look_gets_words_and_the_offer() {
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    b.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    let pressed = b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(254), turn));
+    assert!(sends(&pressed).iter().all(|sent| String::from_utf8_lossy(sent.payload.bytes()).contains("look")), "waits for state");
+    b.turn(NOW + crate::link::host::NO_ANSWER_MS, |device, turn| device.poll(None, turn));
+    let view = b.device.host_view(NOW, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Den isn't answering.", "Play on this phone"));
 }
