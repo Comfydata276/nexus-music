@@ -2643,6 +2643,19 @@ export component SettingsPage inherits Rectangle {
                     if Settings.tab == 4: VerticalLayout {
                         NexusAccount { }
 
+                        // One-host mode: no linking rows; one muted line under the account when
+                        // the server has linking off or cannot judge (design D2 3.1, 3.2).
+                        if Linked.one-host && Linked.settings-line != "": VerticalLayout {
+                            padding-top: 10px;
+                            padding-bottom: 10px;
+                            Text {
+                                text: Linked.settings-line;
+                                color: Theme.muted;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
+
                         if App.nexus-signed-in: SettingRow {
                             title: "Listening history";
                             TextButton {
@@ -2683,7 +2696,7 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        if Settings.sync-note != "" || (Linked.available && Settings.nexus-live != ""): Text {
+                        if Settings.sync-note != "" || (!Linked.one-host && Linked.available && Settings.nexus-live != ""): Text {
                             text: Settings.sync-note != "" ? Settings.sync-note : Settings.nexus-live;
                             color: Theme.muted;
                             font-size: 13px;

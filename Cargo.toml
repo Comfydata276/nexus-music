@@ -61,6 +61,14 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[features]
+# Builds `examples/one_host_screens.rs`, the one-host screens from fixture data (slice W21).
+one-host-preview = []
+
+[[example]]
+name = "one_host_screens"
+required-features = ["one-host-preview"]
+
 [build-dependencies]
 slint-build = "1.19"
 winresource = "0.1"
