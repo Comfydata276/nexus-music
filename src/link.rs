@@ -843,6 +843,12 @@ impl Controller {
                 ("take", _) => self.link_turn(|device, turn| nonce().map(|nonce| device.play_here(nonce, turn)).unwrap_or_default()),
                 ("offer", _) => self.link_host_take_offer(),
                 ("save", _) => self.save_shared_queue(),
+                // The media key's Play (`media_play`, Windows only): routed, else played here.
+                ("media-play", _) => {
+                    if !self.link_press(Press::Play(true)) {
+                        self.set_playing_here(true);
+                    }
+                }
                 ("pick", name) => {
                     let now_ms = crate::nexus::link_now_ms();
                     let place = self.link.device.as_ref()
