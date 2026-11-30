@@ -118,7 +118,8 @@ async fn recent(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> 
                 return Err(events::denied());
             }
             let receipt = events::receipt(keeper, account.state())?;
-            let page = events::recent_page(keeper.data().connection(), number, receipt.stamp.change)
+            let floor = keeper.erasing_floor(number).unwrap_or(0);
+            let page = events::recent_page(keeper.data().connection(), number, receipt.stamp.change, floor)
                 .map_err(events::unavailable)?;
             result(Reply::Done { result: page, receipt }, account::encode)
         }).await)

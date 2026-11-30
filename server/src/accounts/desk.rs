@@ -134,12 +134,24 @@ impl Desk {
         let thread = thread::Builder::new().name("nexus-writer".into()).spawn(move || {
             loop {
                 let now = clock();
-                let wait = keeper.mark_due().map_or(IDLE_EVERY, |due| Duration::from_millis(due.saturating_sub(now)).clamp(Duration::from_millis(10), IDLE_EVERY));
+                // S22: while a deletion's purge has work, the thread does not wait: one turn
+                // of it between pieces of other work, and turns back to back when there is none.
+                let wait = if keeper.purge_due(now) { Duration::ZERO } else {
+                    keeper.mark_due().map_or(IDLE_EVERY, |due| Duration::from_millis(due.saturating_sub(now)).clamp(Duration::from_millis(10), IDLE_EVERY))
+                };
                 let step = match next(&taken, wait) {
                     Next::Work(step) => step,
                     Next::Quiet => {
                         // A failure here is the store's to say at the next step; nothing is lost.
-                        let _ = keeper.idle(clock());
+                        let now = clock();
+                        if keeper.purge_due(now) {
+                            let _ = keeper.purge_turn(now);
+                            if keeper.mark_due().is_some_and(|due| due <= now) {
+                                let _ = keeper.idle(now);
+                            }
+                        } else {
+                            let _ = keeper.idle(now);
+                        }
                         continue;
                     }
                     Next::Closed => break,
@@ -159,6 +171,10 @@ impl Desk {
                         line.stranger.clear();
                     }
                     break;
+                }
+                let now = clock();
+                if keeper.purge_due(now) {
+                    let _ = keeper.purge_turn(now);
                 }
             }
             keeper

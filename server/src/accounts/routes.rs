@@ -237,7 +237,41 @@ admin_read_call!(get_navidrome, admin::GetNavidrome, get_navidrome);
 admin_read_call!(check_music_server, admin::CheckMusicServer, check_music_server_as);
 admin_call!(change_navidrome, admin::ChangeNavidrome, change_navidrome);
 
-admin_read_call!(admin_accounts, admin::ListAccounts, admin_accounts_as);
+/// The admin's list of accounts (C9's), and S22's additive `set_aside` on its first page: the
+/// numbers of the accounts whose rows in the data are damaged, which the list cannot show (the
+/// lead's ruling 3). The page ignores what it does not know; for the admin to see them it would
+/// show, above the list, "N accounts can't be read: their data is damaged" with their numbers.
+async fn admin_accounts(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Response<Body> {
+    if from_a_browser_not_the_page(&calls, &headers) {
+        let _ = read(body, |_| Ok(()));
+        return respond(super::music::refused(admin::Refusal::Malformed));
+    }
+    let Some(session) = bearer(&headers) else {
+        let _ = read(body, |_| Ok(()));
+        return respond(super::music::refused(admin::Refusal::NotSignedIn(NotSignedIn::SessionEnded)));
+    };
+    let passive = crate::admin::is_passive(&headers);
+    let request = match read(body, admin::read::<admin::ListAccounts>) {
+        Ok(request) => request,
+        Err(_) => return respond(super::music::refused(admin::Refusal::Malformed)),
+    };
+    let first = request.after.is_none();
+    let answer = calls.accounts.admin_accounts_as(session, request, passive).await;
+    let mut response = respond(answer);
+    if first && response.status() == StatusCode::OK {
+        let aside: Vec<u64> = calls.accounts.desk.ask(|keeper| keeper.set_aside().iter().copied().collect()).await.unwrap_or_default();
+        if !aside.is_empty() {
+            let bytes = axum::body::to_bytes(std::mem::take(response.body_mut()), crate::bounds::BODY_MAX_BYTES * 2).await.unwrap_or_default();
+            let numbers = aside.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            let spliced = match bytes.strip_prefix(br#"{"done":{"#) {
+                Some(rest) => [format!(r#"{{"done":{{"set_aside":[{numbers}],"#).as_bytes(), rest].concat(),
+                None => bytes.to_vec(),
+            };
+            *response.body_mut() = Body::from(spliced);
+        }
+    }
+    response
+}
 admin_read_call!(admin_devices, admin::ListDevices, admin_devices_as);
 admin_read_call!(get_diagnostics_default, admin::GetDiagnosticsDefault, get_diagnostics_default_as);
 admin_call!(create_account, admin::CreateAccount, create_account);

@@ -37,7 +37,10 @@ fn list_accounts(keeper: &mut Keeper, after: Option<AccountId>, internal: &str) 
     };
     let more = rows.len() > admin::ACCOUNTS_PER_PAGE;
     rows.truncate(admin::ACCOUNTS_PER_PAGE);
-    let rows = rows.into_iter().map(|(number, email, shown)| {
+    // S22, ruling 3: an account whose rows are damaged is not in the list (its row can't be
+    // read); the route names it, by number, in the answer's `set_aside`.
+    let aside = keeper.set_aside().clone();
+    let rows = rows.into_iter().filter(|(number, ..)| u64::try_from(*number).is_ok_and(|number| !aside.contains(&number))).map(|(number, email, shown)| {
         let number = unsigned(number)?;
         let decoded = keeper.load(number).map_err(not_dealt_with)?;
         let state = decoded.state();

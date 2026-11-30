@@ -521,25 +521,28 @@ async fn stats(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> R
             if kind != SessionKind::App {
                 return Err(denied());
             }
-            let db = keeper.data().connection();
-            let page = stats_page(db, number, request.after, account.state().revision).map_err(unavailable)?;
+            let floor = keeper.erasing_floor(number).unwrap_or(0);
+            let page = stats_page(keeper.data().connection(), number, request.after, account.state().revision, floor).map_err(unavailable)?;
             result(Reply::Done { result: page, receipt: receipt(keeper, account.state())? }, account::encode)
         }).await)
     }.await;
     finish(outcome)
 }
 
+/// S22: `floor` hides a deletion's earlier life (the account's events at or below it) while
+/// its purge is under way; 0 hides nothing.
 fn stats_page(
-    db: &Connection, number: u64, after: Option<events::StatsCursor>, revision: u64,
+    db: &Connection, number: u64, after: Option<events::StatsCursor>, revision: u64, floor: u64,
 ) -> rusqlite::Result<events::StatsPage> {
     let number = sql(number)?;
+    let floor = sql(floor)?;
     let total = db.query_row("SELECT starts FROM listening_totals WHERE account = ?1", [number], |row| row.get::<_, i64>(0))
         .optional()?.unwrap_or(0);
     let cursor = match after {
         None => Some((i64::MAX, i64::MAX)),
         Some(id) => db.query_row(
-            "SELECT at_ms, row_id FROM listening_events WHERE row_id = ?1 AND account = ?2 AND is_start = 1",
-            params![sql(id.get())?, number],
+            "SELECT at_ms, row_id FROM listening_events WHERE row_id = ?1 AND account = ?2 AND is_start = 1 AND row_id > ?3",
+            params![sql(id.get())?, number, floor],
             |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?,
     };
@@ -548,10 +551,10 @@ fn stats_page(
     if let Some((time, id)) = cursor {
         let mut query = db.prepare(
             "SELECT row_id, device, line FROM listening_events
-             WHERE account = ?1 AND is_start = 1 AND (at_ms, row_id) < (?2, ?3)
+             WHERE account = ?1 AND is_start = 1 AND (at_ms, row_id) < (?2, ?3) AND row_id > ?5
              ORDER BY at_ms DESC, row_id DESC LIMIT ?4",
         )?;
-        let mut rows = query.query(params![number, time, id, (STATS_PAGE + 1) as i64])?;
+        let mut rows = query.query(params![number, time, id, (STATS_PAGE + 1) as i64, floor])?;
         for index in 0..STATS_PAGE {
             let Some(row) = rows.next()? else { break };
             let id: i64 = row.get(0)?;
@@ -574,17 +577,17 @@ const RECENT_SCAN_ROWS: u32 = 10_000;
 
 /// Life changes erase these rows in the same store commit. The caller has checked
 /// ReadHistory, so rows held after an interrupted deletion cannot be projected.
-pub(crate) fn recent_page(db: &Connection, account: u64, revision: u64) -> rusqlite::Result<RecentPage> {
+pub(crate) fn recent_page(db: &Connection, account: u64, revision: u64, floor: u64) -> rusqlite::Result<RecentPage> {
+    // S22 (the review's LATER): streamed newest first from the index `listening_recent`, with
+    // no sort of the whole selection; only starts with the same time are put in song order,
+    // as the earlier query's `ORDER BY at_ms DESC, song` had them. It stops as soon as
+    // `recent_ordered` has its stretches.
     let mut query = db.prepare(
-        "SELECT json_extract(line, '$.event.song_id') AS song, at_ms
-         FROM (
-             SELECT line, at_ms FROM listening_events
-             WHERE account = ?1 AND is_start = 1
-             ORDER BY at_ms DESC, row_id DESC LIMIT ?2
-         )
-         ORDER BY at_ms DESC, song COLLATE BINARY ASC",
+        "SELECT json_extract(line, '$.event.song_id'), at_ms FROM listening_events
+         WHERE account = ?1 AND is_start = 1 AND row_id > ?3
+         ORDER BY at_ms DESC, row_id DESC LIMIT ?2",
     )?;
-    let rows = query.query_map(params![sql(account)?, RECENT_SCAN_ROWS], |row| {
+    let mut rows = query.query_map(params![sql(account)?, RECENT_SCAN_ROWS, sql(floor)?], |row| {
         let at_ms: i64 = row.get(1)?;
         Ok(Start {
             song: row.get(0)?,
@@ -592,13 +595,35 @@ pub(crate) fn recent_page(db: &Connection, account: u64, revision: u64) -> rusql
         })
     })?;
     let mut failure = None;
-    let starts = recent_ordered(rows.map_while(|row| match row {
-        Ok(start) => Some(start),
-        Err(error) => {
-            failure = Some(error);
+    let mut ahead: Option<Start> = None;
+    let mut ready = Vec::new().into_iter();
+    let mut pull = |failure: &mut Option<rusqlite::Error>| match rows.next() {
+        Some(Ok(start)) => Some(start),
+        Some(Err(error)) => {
+            *failure = Some(error);
             None
         }
-    })).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        None => None,
+    };
+    let stream = std::iter::from_fn(|| loop {
+        if let Some(start) = ready.next() {
+            return Some(start);
+        }
+        let first = ahead.take().or_else(|| pull(&mut failure))?;
+        let mut group = vec![first];
+        loop {
+            match pull(&mut failure) {
+                Some(start) if start.at_ms == group[0].at_ms => group.push(start),
+                other => {
+                    ahead = other;
+                    break;
+                }
+            }
+        }
+        group.sort_by(|a, b| a.song.cmp(&b.song));
+        ready = group.into_iter();
+    });
+    let starts = recent_ordered(stream).map_err(|_| rusqlite::Error::InvalidQuery)?;
     if let Some(error) = failure {
         return Err(error);
     }

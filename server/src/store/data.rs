@@ -580,6 +580,12 @@ impl Data {
         &self.connection
     }
 
+    /// The highest event row there is (0: none): a deletion's floor (S22). Rows are numbered
+    /// upwards and never again (`AUTOINCREMENT`), so every event kept later is above it.
+    pub fn highest_event(&self) -> rusqlite::Result<u64> {
+        self.connection.query_row("SELECT coalesce(max(row_id), 0) FROM listening_events", [], |row| unsigned(row.get(0)?))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -610,6 +616,11 @@ impl Data {
     /// What `compare` reads: every account's rows.
     pub fn view(&self) -> rusqlite::Result<DataView> {
         view_of(&self.connection)
+    }
+
+    /// The accounts whose rows are damaged (`damaged_of`).
+    pub fn damaged(&self) -> rusqlite::Result<std::collections::BTreeSet<u64>> {
+        damaged_of(&self.connection)
     }
 
     /// An account's number, by its email (as tidied: C7's).
@@ -709,27 +720,75 @@ pub fn meta_of(connection: &Connection) -> rusqlite::Result<Meta> {
     })
 }
 
-/// Every account's email, by number.
+/// Up to `limit` of `account`'s events at or below `floor` (its earlier life) gone: one batch
+/// of a deletion (S22). Rows above the floor are the new life's and are never touched. How many.
+pub fn purge(step: &rusqlite::Transaction<'_>, account: u64, floor: u64, limit: u32) -> rusqlite::Result<usize> {
+    step.execute(
+        "DELETE FROM listening_events WHERE row_id IN (SELECT row_id FROM listening_events WHERE account = ?1 AND row_id <= ?2 LIMIT ?3)",
+        params![number(account)?, number(floor)?, i64::from(limit)],
+    )
+}
+
+/// Whether an error reading an account's rows is that one row's damage (a value its column's
+/// type allows but the program can't take: a negative count, an email not as kept, an unknown
+/// word), rather than the file's (S22, ruling 3). A fault of SQLite's own is the file's.
+pub fn row_damage(error: &rusqlite::Error) -> bool {
+    !matches!(error, rusqlite::Error::SqliteFailure(..) | rusqlite::Error::SqlInputError { .. })
+}
+
+/// Every account's email, by number. An account whose number or email is damaged is left out
+/// (`damaged_of` names it).
 pub fn names_of(connection: &Connection) -> rusqlite::Result<BTreeMap<u64, Email>> {
     let mut statement = connection.prepare("SELECT number, email FROM accounts")?;
-    let found = statement.query_map([], |row| Ok((unsigned(row.get(0)?)?, row.get::<_, String>(1)?)))?;
+    let found = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
     let mut names = BTreeMap::new();
     for found in found {
         let (number, email) = found?;
-        let name = canonical(&email).ok_or_else(|| rusqlite::Error::InvalidColumnType(1, "email".into(), rusqlite::types::Type::Text))?;
-        names.insert(number, name);
+        if let (Ok(number), Some(name)) = (u64::try_from(number), canonical(&email)) {
+            names.insert(number, name);
+        }
     }
     Ok(names)
 }
 
-/// What `compare` reads: every account's rows.
+/// The accounts whose rows the program can't read (S22, ruling 3): their number or email, or
+/// any value of their row or their devices' and sessions' rows, damaged. By number (one below
+/// zero as its two's complement: no account has it).
+pub fn damaged_of(connection: &Connection) -> rusqlite::Result<std::collections::BTreeSet<u64>> {
+    let meta = meta_of(connection)?;
+    let names = names_of(connection)?;
+    let mut statement = connection.prepare("SELECT number FROM accounts")?;
+    let numbers: Vec<i64> = statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let mut damaged = std::collections::BTreeSet::new();
+    for number in numbers {
+        let Some(number) = u64::try_from(number).ok().filter(|number| names.contains_key(number)) else {
+            damaged.insert(number as u64);
+            continue;
+        };
+        match rows_of(connection, &meta, number) {
+            Err(error) if row_damage(&error) => {
+                damaged.insert(number);
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+    }
+    Ok(damaged)
+}
+
+/// What `compare` reads: every account's rows, but those damaged (`damaged_of`).
 pub fn view_of(connection: &Connection) -> rusqlite::Result<DataView> {
     let meta = meta_of(connection)?;
     let mut view = DataView { restore: meta.restore, changes: meta.changes, ..Default::default() };
     let numbers: Vec<u64> = names_of(connection)?.into_keys().collect();
     for number in numbers {
-        if let Some(rows) = rows_of(connection, &meta, number)? {
-            view.accounts.insert(number, rows);
+        match rows_of(connection, &meta, number) {
+            Ok(Some(rows)) => {
+                view.accounts.insert(number, rows);
+            }
+            Ok(None) => {}
+            Err(error) if row_damage(&error) => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(view)
@@ -886,9 +945,14 @@ pub enum Change<'a> {
     Heard { device: u64, at: u64 },
     /// An account's whole history: its row and everything of it (12.5).
     Erase { account: u64 },
-    /// A deletion of an account's listening history finished (S22): its events and their
-    /// count gone, its history no longer held, its life at least `life` (the store's).
-    FinishErase { account: u64, life: u64 },
+    /// `Install`, for the deletion of the account's listening history (S22): its life moves on
+    /// and its events stay, for `Purge` to take. Only under the store's note (`apart::Erasing`).
+    InstallErasing { number: u64, rows: &'a Rows, apart: &'a Apart, at: u64 },
+    /// A deletion of an account's listening history begun in the data (S22), under the store's
+    /// note: its life at least `to`, its history no longer held, its count of starts gone (the
+    /// new life counts from nothing). Its events stay, for `Purge`. Done twice, it is the same.
+    EraseBegins { account: u64, to: u64 },
+
     /// An account's password (or none: it waits for one to be chosen).
     Password { account: u64, password: Option<&'a Password> },
     /// The live one-time code's keyed fingerprint, by the number C3r gave it, good until
@@ -922,7 +986,9 @@ impl std::fmt::Debug for Change<'_> {
             Change::Describe { device, .. } => f.debug_struct("Describe").field("device", device).finish_non_exhaustive(),
             Change::Heard { device, at } => f.debug_struct("Heard").field("device", device).field("at", at).finish(),
             Change::Erase { account } => f.debug_struct("Erase").field("account", account).finish(),
-            Change::FinishErase { account, life } => f.debug_struct("FinishErase").field("account", account).field("life", life).finish(),
+            Change::InstallErasing { number, at, .. } => f.debug_struct("InstallErasing").field("number", number).field("at", at).finish_non_exhaustive(),
+            Change::EraseBegins { account, to } => f.debug_struct("EraseBegins").field("account", account).field("to", to).finish(),
+
             Change::Password { account, password } => f.debug_struct("Password").field("account", account).field("set", &password.is_some()).finish(),
             Change::Code { account, number, made_at, until, .. } => f.debug_struct("Code").field("account", account).field("number", number).field("made_at", made_at).field("until", until).finish_non_exhaustive(),
             Change::Codes { account, keep } => f.debug_struct("Codes").field("account", account).field("keep", keep).finish(),
@@ -968,20 +1034,21 @@ fn recovery_word(recovery: Option<MusicRecovery>) -> Option<&'static str> {
     })
 }
 
-fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountState) -> rusqlite::Result<usize> {
-    // S22: an account whose life moves on, and whose history is not held, loses its events
-    // here, by plain deletes, before its row is changed. The trigger `listening_erase_life`
-    // (form 3) would take the same rows, but as part of the UPDATE below: a statement that
-    // can fail half way through, inside a step of several, keeps a journal of its own of
-    // every page it changes, and past 64 KiB SQLite puts that journal in a temporary file.
-    // These deletes need none, whatever the history's size; the trigger then finds nothing.
-    if !state.history_held {
-        let moves_on = "EXISTS (SELECT 1 FROM accounts WHERE number = ?1 AND life < ?2)";
-        let at = params![number(account)?, number(state.life)?];
-        step.execute(&format!("DELETE FROM listening_events WHERE account = ?1 AND {moves_on}"), at)?;
-        step.execute(&format!("DELETE FROM listening_totals WHERE account = ?1 AND {moves_on}"), at)?;
+/// An account's row as `state` has it. S22: it never deletes the account's events. The form 3
+/// trigger `listening_erase_life` would, in this one UPDATE, whenever the life rises and the
+/// history is not held: all of them, holding the one writer for as long as that takes, with a
+/// statement journal as large as the history. So a rising life is written with the history
+/// held (the trigger's condition false) and the hold is then set as `state` says. The events
+/// of an earlier life go only by `Change::Purge`, a bounded batch at a time, under the store's
+/// note of the deletion (`apart::Erasing`). A life that rises with its history not held other
+/// than in that deletion (`keeping`) is refused: nothing else may move a life on.
+fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountState, keeping: bool) -> rusqlite::Result<usize> {
+    let was: Option<i64> = step.query_row("SELECT life FROM accounts WHERE number = ?1", [number(account)?], |row| row.get(0)).optional()?;
+    let rising = was.is_some_and(|life| life < number(state.life).unwrap_or(i64::MAX));
+    if rising && !state.history_held && !keeping {
+        return Err(rusqlite::Error::InvalidQuery);
     }
-    step.execute(
+    let written = step.execute(
         "UPDATE accounts SET email = ?2, life = ?3, status = ?4, password_changes = ?5, reset_required = ?6, code_number = ?7, code_used = ?8, admin = ?9, music_login = ?10, music_managed = ?11, music_recovery = ?12, history_held = ?13, revision = ?14, code_expires = ?15 WHERE number = ?1",
         params![
             number(account)?,
@@ -996,11 +1063,15 @@ fn set_state(step: &rusqlite::Transaction<'_>, account: u64, state: &AccountStat
             number(state.music_login)?,
             i64::from(state.music_managed),
             recovery_word(state.music_recovery),
-            i64::from(state.history_held),
+            i64::from(state.history_held || rising),
             number(state.revision)?,
             state.code.map(|code| number(code.expires)).transpose()?
         ],
-    )
+    )?;
+    if rising && !state.history_held {
+        step.execute("UPDATE accounts SET history_held = 0 WHERE number = ?1", [number(account)?])?;
+    }
+    Ok(written)
 }
 
 impl Change<'_> {
@@ -1012,12 +1083,12 @@ impl Change<'_> {
                     "INSERT INTO accounts (number, email, shown, life, status, password_changes, reset_required, code_used, admin, music_login, music_managed, history_held, revision) VALUES (?1, ?2, ?3, 0, 'on', 0, 0, 0, 0, 0, 0, 0, 0)",
                     params![number(account)?, state.email.as_str(), shown],
                 )?;
-                set_state(step, account, state)?;
+                set_state(step, account, state, false)?;
             }
-            Change::Install { number: account, rows, apart, at } => {
+            Change::Install { number: account, rows, apart, at } | Change::InstallErasing { number: account, rows, apart, at } => {
                 let id = AccountId::new(account).ok_or(rusqlite::Error::InvalidQuery)?;
                 notice = super::sharing::retire_devices(step, id, rows, apart)?.map(|written| (id, written));
-                if set_state(step, account, &rows.account)? != 1 {
+                if set_state(step, account, &rows.account, matches!(self, Change::InstallErasing { .. }))? != 1 {
                     return Err(rusqlite::Error::QueryReturnedNoRows);
                 }
                 let mut ids: Vec<i64> = Vec::new();
@@ -1080,11 +1151,14 @@ impl Change<'_> {
                 }
                 step.execute("DELETE FROM accounts WHERE number = ?1", [number(account)?])?;
             }
-            Change::FinishErase { account, life } => {
-                step.execute("DELETE FROM listening_events WHERE account = ?1", [number(account)?])?;
+            Change::EraseBegins { account, to } => {
+                // The life first with the history held (the trigger's condition false), then
+                // the hold let go: no event goes in this step.
+                step.execute("UPDATE accounts SET history_held = 1, life = max(life, ?2) WHERE number = ?1", params![number(account)?, number(to)?])?;
+                step.execute("UPDATE accounts SET history_held = 0 WHERE number = ?1", [number(account)?])?;
                 step.execute("DELETE FROM listening_totals WHERE account = ?1", [number(account)?])?;
-                step.execute("UPDATE accounts SET history_held = 0, life = max(life, ?2) WHERE number = ?1", params![number(account)?, number(life)?])?;
             }
+
             Change::Password { account, password } => {
                 let (hash, salt, memory, passes, lanes) = match password {
                     Some(p) => (Some(p.hash.to_vec()), Some(p.salt.to_vec()), Some(i64::from(p.memory)), Some(i64::from(p.passes)), Some(i64::from(p.lanes))),
