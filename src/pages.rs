@@ -411,6 +411,34 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
     page
 }
 
+/// Update the search rows that represent an album whose request just changed.
+pub fn mark_search_album(page: &mut PageData, album: &str, requested: bool, card: Option<&CardData>) {
+    for offer in page.offers.iter_mut().filter(|offer| offer.album == album) {
+        offer.requested = requested;
+    }
+    if let Some(card) = card {
+        for old in page.tail.iter_mut().flat_map(|shelf| &mut shelf.cards)
+            .filter(|old| old.kind == Kind::Request && old.id == album)
+        {
+            old.subtitle.clone_from(&card.subtitle);
+        }
+    }
+}
+
+/// Search enrichment may finish after a request was changed on the window.
+pub fn reconcile_search_requests(page: &mut PageData, known: &nexus_core::lidarr::Offers) {
+    for row in &mut page.offers {
+        if let Some(offer) = known.offered(&row.album) {
+            row.requested = offer.requested;
+        }
+    }
+    for card in page.tail.iter_mut().flat_map(|shelf| &mut shelf.cards).filter(|card| card.kind == Kind::Request) {
+        if let Some(offer) = known.offered(&card.id) {
+            card.subtitle = request_card(&offer).subtitle;
+        }
+    }
+}
+
 /// A song that could be asked for, as a row on a page.
 fn offer_data(song: &crate::musicbrainz::SongOffer, requested: bool) -> OfferData {
     // An album or EP by its name; a single is named after the song, so it's just called
