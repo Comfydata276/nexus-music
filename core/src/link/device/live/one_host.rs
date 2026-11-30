@@ -286,6 +286,14 @@ impl LiveDevice {
             let peer = session.peers.values().find(|peer| peer.device == device)?;
             Some((session.line.account_generation, device, peer.name.clone(), peer.state.as_ref().and_then(|heard| heard.view.clone())))
         });
+        // The host shown has changed: what waited for the old one is not sent to it; a start
+        // among it is resolved under its own press (found by the harness, seed 754).
+        if let Some(old) = self.selection.as_ref().map(|selection| selection.device).filter(|old| wanted != Some(*old))
+            && let Some(peer) = self.session.as_mut().and_then(|session| session.peers.values_mut().find(|peer| peer.device == old))
+        {
+            Self::drop_waiting_for(peer, &mut Vec::new(), Reply::Refused);
+            self.resolve_dropped();
+        }
         match found {
             Some((_, device, name, _)) if self.selection.as_ref().is_some_and(|selection| selection.device == device) => {
                 if let Some(selection) = self.selection.as_mut() {

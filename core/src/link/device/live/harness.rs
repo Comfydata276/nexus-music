@@ -221,6 +221,12 @@ struct Expect {
     device: usize,
     moving: bool,
     cancelled: bool,
+    /// The device the expected music would play on, when known.
+    on: Option<usize>,
+    /// The device whose activation won against it, when the word stopped it: the family the
+    /// judge cannot see stays accepted (S25, the lead's ruling of 20:52) when that winner is
+    /// then ended outside the judge's sight.
+    lost_to: Option<usize>,
 }
 
 pub(super) struct World {
@@ -444,7 +450,14 @@ impl World {
         if !moving {
             self.paused_since_start = false;
         }
-        self.expected = Some(Expect { device, moving, cancelled: false });
+        self.expected = Some(Expect { device, moving, cancelled: false, on: None, lost_to: None });
+    }
+
+    /// Where the expected music plays.
+    fn expect_on(&mut self, on: Option<usize>) {
+        if let Some(expect) = self.expected.as_mut().filter(|expect| !expect.cancelled) {
+            expect.on = on;
+        }
     }
 
     fn cancel(&mut self) {
@@ -464,6 +477,7 @@ impl World {
         dev.device.activated(deliberate, false, now);
         self.sync(i);
         self.expect(i, false);
+        self.expect_on(Some(i));
     }
 
     pub(super) fn enabled(&self) -> Vec<Action> {
@@ -527,11 +541,15 @@ impl World {
                 if rule.may_take_from().is_some() {
                     actions.push(Take(i));
                 }
+                // Only rows the device lists, as the list shows them (3.1).
+                let authorized = self.authorized(i);
+                let rows = dev.device.host_view(self.now, &authorized).map(|view| view.play_on).unwrap_or_default();
                 for j in (0..count).filter(|j| *j != i) {
-                    if rule.may_give() && p.sounding {
+                    let listed = self.peer_of(i, j).is_some_and(|peer| rows.iter().any(|row| row.peer == peer && row.tappable));
+                    if rule.may_give() && p.sounding && listed {
                         actions.push(Give(i, j));
                     }
-                    if rule.may_pick() {
+                    if rule.may_pick() && listed {
                         actions.push(Pick(i, j));
                     }
                 }
@@ -649,6 +667,11 @@ impl World {
                     self.paused_since_start = true;
                 } else if matches!(action, FPlay(_) | FJump(_)) {
                     self.expect(i, false);
+                    let host = match self.route(i, Pressed::Transport) {
+                        Some(Route::Host(device)) => Some(device.get() as usize - 1),
+                        _ => None,
+                    };
+                    self.expect_on(host);
                 }
                 let nonce = self.nonce();
                 let authorized = self.authorized(i);
@@ -755,11 +778,27 @@ impl World {
                 }
             }
             Turn(i) => {
+                // A stall that never recovered, stopped by the word: none is expected (as the
+                // judge's model has it).
+                let stalled = self.devs[i].player.stalled;
+                let winner = match self.rule(i).map(|rule| rule.authority()) {
+                    Some(crate::link::host::Authority::Host { device, .. }) => Some(device.get() as usize - 1),
+                    _ => None,
+                };
+                let was_playing = self.devs[i].player.intends;
                 let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone()));
                 let latest = move |line: LineId, act: Act| record.as_ref()
                     .filter(|(id, _)| *id == line)
                     .and_then(|(_, claims)| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq));
                 self.call(i, |device, turn| device.host_turn(turn, &latest).map(|(_, effects)| effects).unwrap_or_default());
+                if stalled && !self.devs[i].player.intends {
+                    self.cancel();
+                }
+                if was_playing && !self.devs[i].player.intends
+                    && let Some(expect) = self.expected.as_mut().filter(|expect| expect.on == Some(i) && expect.lost_to.is_none())
+                {
+                    expect.lost_to = winner.filter(|winner| *winner != i);
+                }
             }
             Housekeep(i) => {
                 let due = self.devs[i].device.looks_due(now);
@@ -931,7 +970,10 @@ impl World {
         let sounding = self.devs.iter().filter(|dev| dev.player.sounding).count();
         let stalled = self.devs.iter().any(|dev| dev.player.stalled);
         let troubled = (0..self.devs.len()).any(|i| self.trouble(i));
-        if self.expected.is_some_and(|expect| !expect.cancelled) && !stalled && !troubled && sounding != 1 {
+        // The accepted family: the expected music lost to a winner the person or the player
+        // then ended outside the judge's sight.
+        let winner_ended = self.expected.and_then(|expect| expect.lost_to).is_some_and(|winner| !self.devs[winner].player.sounding);
+        if self.expected.is_some_and(|expect| !expect.cancelled) && !stalled && !troubled && !winner_ended && sounding != 1 {
             return Err(format!("H2: a press that can play, not cancelled, and {sounding} devices sound"));
         }
         Ok(())
@@ -1135,6 +1177,6 @@ fn the_live_device_survey() {
 #[ignore]
 fn the_live_device_traced() {
     use Action::*;
-    let result = replay(2, &[Press(1), Rest, Advance(5000), FPlay(0), FPause(0), Housekeep(0), Rest, Press(1), Advance(13000), Rest]);
+    let result = replay(2, &[Press(1), Rest, Pause(1), Rest, Take(0), DeliverPeer(0, 1), FNext(0), DeliverPeer(1, 0), Take(0), Housekeep(0), FJump(0), Rest]);
     eprintln!("{result:?}");
 }
