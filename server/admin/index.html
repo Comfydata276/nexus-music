@@ -2151,6 +2151,10 @@ dialog .choice { border-color: #ffffff24; }
       if (reply.reach === "unreachable") {
         if (target === "server") {
           detail = "Check that Navidrome is running and that this address is right where the Nexus server is installed.";
+        } else if (reply.awaiting_devices === true) {
+          kind = "none";
+          text = "Waiting for an app to use this address";
+          detail = "This server couldn’t check the address from where it runs. Sign in again on a phone using mobile data, play a song, then check again.";
         } else if (reply.last_stream_received_ms != null) {
           const last = listeningTime(reply.last_stream_received_ms);
           const when = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(last);
@@ -2167,7 +2171,7 @@ dialog .choice { border-color: #ffffff24; }
       if (!passive) {
         message((target === "server" ? "Address this server uses: " : "Address the apps use: ") +
           text.charAt(0).toLowerCase() + text.slice(1) + ".", false,
-          kind === "good" ? false : kind === "bad" ? true : "warn");
+          kind === "good" || kind === "none" ? false : kind === "bad" ? true : "warn");
       }
     } catch (error) {
       if (session !== current || run !== checkRuns[target]) return;
@@ -3582,7 +3586,7 @@ dialog .choice { border-color: #ffffff24; }
       .map(row => ({ row, waiting: waits(row.after) }));
     const address = Boolean(musicAddress?.public);
     const wrong = address && reach.apps?.reach === "not_music_server";
-    const unverified = address && reach.apps?.reach === "unreachable" && reach.apps.kind === "warn";
+    const unverified = address && reach.apps?.reach === "unreachable" && reach.apps.kind !== "good";
     return [
       { id: "address", begun: address, done: address && !wrong && !unverified, wrong },
       { id: "admin", begun: Boolean(navidrome?.name), done: Boolean(navidrome?.name), optional: true, skipped: kept(guideSkipKey) === "admin" },

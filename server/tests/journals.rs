@@ -1611,8 +1611,31 @@ mod listening {
     #[test]
     fn only_recent_accepted_streams_for_the_current_address_count_as_evidence() {
         use admin::{CheckMusicServer, MusicCheckTarget, MusicReach, MusicServerChecked, MusicServerAddress};
+        use nexus_core::nexus::kept::{DataChange, Effects, Update};
+        use nexus_core::nexus::music::{CredentialBinding, MusicInstallation, SealingKey};
+
         let mut fixture = Fixture::new("apps-address-play-evidence");
         let code = fixture.set_up();
+        let at = now();
+        let mut keeper = open_store(&fixture, at);
+        let owner = keeper.account_named(EMAIL).unwrap().unwrap();
+        let account = keeper.load(owner).unwrap();
+        let (mut rows, mut apart) = (account.rows(), account.apart());
+        rows.account.music_login = 1;
+        apart.account.music_login = 1;
+        let binding = CredentialBinding {
+            backend: keeper.backend(), account: rows.account.id, count: 1,
+            internal: "http://navidrome:4533".into(), name: Name::new("Fixture listener").unwrap(),
+        };
+        let sealed = SealingKey::new(keeper.seal_key()).seal(&binding, b"a fixture music passphrase", [3; 24]).unwrap();
+        keeper.persist(&Effects {
+            high_water: keeper.clock(at).effective(),
+            updates: vec![Update {
+                apart_first: apart.clone(), data: rows, apart_last: apart,
+                change: DataChange::InstallMusicLogin(MusicInstallation { binding, sealed }), music: None,
+            }],
+        }, &[], at).unwrap();
+        keeper.close();
         let clock = fixture.start_with_clock();
         // Exercise the authorization restart allowance without carrying
         // that software clock's future floor into the playback verdict.
@@ -1639,35 +1662,54 @@ mod listening {
             result
         };
         assert_eq!(check(MusicCheckTarget::Apps).reach, MusicReach::NotSet);
+        assert!(matches!(app.music, account::MusicLoginResult::UnusableNow));
         let initial = clock.load(Ordering::SeqCst);
         set("a");
-        assert_eq!(check(MusicCheckTarget::Apps).reach, MusicReach::Unreachable);
-        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, None);
+        let verdict = || check(MusicCheckTarget::Apps);
+        assert_eq!(verdict().reach, MusicReach::Unreachable);
+        assert!(verdict().awaiting_devices);
         clock.fetch_add(10, Ordering::SeqCst);
-        let at = initial + 1;
         let played = |n, when, sound| Record::new(id(n), when, Kind::Start {
             song_id: "music".into(), title: "Song".into(), artist: "Artist".into(), album: "".into(),
             genres: Vec::new(), from: PlayedFrom::Queue, began: Began::PressedHere, sound, position_ms: 0,
         }).unwrap().place(n).unwrap();
-        let send_one = |play| {
-            let batch = batch(&stamp, &[play]);
-            assert_outcomes(send(&fixture, &app, &batch), &batch, &[Outcome::Taken]);
+        let send_one = |who, stamp, play| {
+            let batch = batch(stamp, &[play]);
+            assert_outcomes(send(&fixture, who, &batch), &batch, &[Outcome::Taken]);
         };
-        send_one(played(1, at, Sound::Download));
-        send_one(played(2, at, Sound::KeptCopy));
-        send_one(played(3, initial - 1, Sound::Streamed));
-        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, None);
-        send_one(played(4, at, Sound::Streamed));
-        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, Some(initial + 10));
+        send_one(&app, &stamp, played(1, initial + 1, Sound::Streamed));
+        assert!(verdict().awaiting_devices, "the first sign-in was never given a playable address");
+
+        let music_request = account::encode(&account::GetMusicLogin { head: head(&stamp) }).unwrap();
+        let (status, body) = fixture.post(account::MUSIC_LOGIN, Some(&app), music_request.bytes());
+        let Reply::Done { result: account::MusicLoginResult::Login(login), .. } =
+            account::read_reply(status, &body).unwrap() else { panic!("renewal refused"); };
+        assert_eq!(login.address, address("a"));
+        assert!(!verdict().awaiting_devices);
+        send_one(&app, &stamp, played(2, initial + 10, Sound::Download));
+        send_one(&app, &stamp, played(3, initial + 10, Sound::KeptCopy));
+        send_one(&app, &stamp, played(4, initial + 9, Sound::Streamed));
+        assert_eq!(verdict().last_stream_received_ms, None, "an uploaded stream before the handout is too early");
+        let proved = played(5, initial + 10, Sound::Streamed);
+        send_one(&app, &stamp, proved.clone());
+        assert_eq!(verdict().last_stream_received_ms, Some(initial + 10));
         set("a");
-        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, Some(initial + 10));
+        assert_eq!(verdict().last_stream_received_ms, Some(initial + 10));
         set("b");
         set("a");
-        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, None);
-        send_one(played(4, at, Sound::Streamed)); // a retry of a previously accepted start
-        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, None);
-        send_one(played(5, initial + 10, Sound::Streamed));
-        assert_eq!(check(MusicCheckTarget::Apps).last_stream_received_ms, Some(initial + 10));
+        clock.fetch_add(10, Ordering::SeqCst);
+        send_one(&app, &stamp, played(6, initial + 20, Sound::Streamed));
+        assert!(verdict().awaiting_devices, "the old revision cannot qualify even after saving the same URL again");
+        assert_eq!(verdict().last_stream_received_ms, None);
+
+        let (new_app, new_stamp) = fixture.sign_in(with_password(), 3);
+        assert!(matches!(&new_app.music, account::MusicLoginResult::Login(login) if login.address == address("a")));
+        assert!(!verdict().awaiting_devices);
+        let retry = batch(&stamp, &[proved]);
+        assert_outcomes(send(&fixture, &app, &retry), &retry, &[Outcome::Taken]);
+        assert_eq!(verdict().last_stream_received_ms, None, "a second device on the new revision cannot qualify the old device");
+        send_one(&new_app, &new_stamp, played(7, initial + 20, Sound::Streamed));
+        assert_eq!(verdict().last_stream_received_ms, Some(initial + 20));
 
         // Re-sign into the page after the idle limit, then check expiry.
         clock.fetch_add(DAY + 1, Ordering::SeqCst);
@@ -1677,6 +1719,7 @@ mod listening {
         let admin::Reply::Done(result) = admin::read_reply::<MusicServerChecked>(status, &body).unwrap()
             else { panic!("check refused"); };
         assert_eq!(result.last_stream_received_ms, None);
+        assert!(!result.awaiting_devices);
     }
 
     #[test]

@@ -310,6 +310,10 @@ CREATE INDEX removed_plays_by_listener ON removed_plays (listener, at_ms DESC, r
 CREATE INDEX removed_plays_by_time ON removed_plays (at_ms DESC, row_id DESC);
 ALTER TABLE meta ADD COLUMN music_apps_since INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE meta ADD COLUMN music_apps_revision INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE devices ADD COLUMN music_address_revision INTEGER;
+ALTER TABLE devices ADD COLUMN music_address_given_ms INTEGER;
+CREATE INDEX devices_by_music_address_revision ON devices (music_address_revision)
+    WHERE music_address_revision IS NOT NULL;
 ALTER TABLE listening_events ADD COLUMN stream_received_ms INTEGER;
 ALTER TABLE listening_events ADD COLUMN stream_address_revision INTEGER;
 CREATE INDEX listening_stream_received

@@ -343,6 +343,8 @@ pub struct MusicServerChecked {
     pub reach: MusicReach,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_stream_received_ms: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_devices: bool,
 }
 
 impl wire::Value for MusicServerChecked {
@@ -353,6 +355,8 @@ impl wire::Value for MusicServerChecked {
             reach: fields.get("reach")?,
             last_stream_received_ms: fields.0.get("last_stream_received_ms")
                 .map(|raw| Option::<u64>::read(raw)).transpose()?.flatten(),
+            awaiting_devices: fields.0.get("awaiting_devices")
+                .map(|raw| bool::read(raw)).transpose()?.unwrap_or(false),
         })
     }
 }
@@ -1663,7 +1667,7 @@ mod tests {
             round_trip(CheckMusicServer { head: head(), target });
         }
         for reach in [MusicReach::MusicServer, MusicReach::NotMusicServer, MusicReach::Unreachable, MusicReach::NotSet] {
-            round_trip(Reply::Done(MusicServerChecked { target: MusicCheckTarget::Apps, reach, last_stream_received_ms: None }));
+            round_trip(Reply::Done(MusicServerChecked { target: MusicCheckTarget::Apps, reach, last_stream_received_ms: None, awaiting_devices: false }));
         }
         assert!(read::<CheckMusicServer>(br#"{"head":{"speaks":[1,1],"restore":1},"target":"https://elsewhere.example.test"}"#).is_err());
         assert!(read::<CheckMusicServer>(br#"{"head":{"speaks":[1,1],"restore":1}}"#).is_err());

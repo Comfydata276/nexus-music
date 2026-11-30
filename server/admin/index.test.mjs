@@ -2374,8 +2374,8 @@ function withOwner(mock, music) {
 test("A2 review 1: the guide says the server is ready only when people can listen, and says what stops them", async () => {
   const mock = adminStandIn();
   mock.setMusic("none_set");
-  const answers = [{ reach: "not_music_server" }, { reach: "unreachable" },
-    { reach: "unreachable", last_stream_received_ms: listeningTime }];
+  const answers = [{ reach: "not_music_server" }, { reach: "unreachable", awaiting_devices: true },
+    { reach: "unreachable" }, { reach: "unreachable", last_stream_received_ms: listeningTime }];
   const accounts = withOwner(mock, () => "set");
   const fetch = async (path, options) => {
     if (path !== "/nexus/api/admin/check-music-server") return accounts(path, options);
@@ -2410,6 +2410,11 @@ test("A2 review 1: the guide says the server is ready only when people can liste
   assert.equal(page.from("step-address-go").textContent, "Change the address");
   assert.equal(page.from("step-address-go").className, "primary");
   assert.equal(page.from("nav-guide-count").textContent, "2 steps to do");
+  await page.click("check-apps");
+  assert.equal(page.from("step-address").className, "current");
+  assert.equal(page.from("check-apps-result").children[0].className, "state none");
+  assert.equal(page.from("toast").className, "toast");
+  assert.match(page.from("step-address-done").textContent, /Waiting for an app to use this address.*Sign in again/);
   await page.click("check-apps");
   assert.equal(page.from("step-address").className, "current");
   assert.match(page.from("step-address-done").textContent, /This server couldn’t reach itNo streamed plays arrived in the last 24 hours/);

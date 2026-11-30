@@ -386,8 +386,11 @@ fn insert(
     let mut room = measured_bytes(&mut size)? < budget;
     let mut find = tx.prepare("SELECT device FROM listening_events WHERE account = ?1 AND event_id = ?2")?;
     let address: Option<(i64, i64)> = tx.query_row(
-        "SELECT music_apps_since, music_apps_revision FROM meta WHERE one = 1 AND music_public IS NOT NULL",
-        [], |row| Ok((row.get(0)?, row.get(1)?)),
+        "SELECT max(meta.music_apps_since, devices.music_address_given_ms), meta.music_apps_revision
+         FROM devices JOIN meta ON meta.one = 1
+         WHERE devices.id = ?1 AND devices.music_address_revision = meta.music_apps_revision
+           AND devices.music_address_given_ms IS NOT NULL AND meta.music_public IS NOT NULL",
+        [device], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let received_ms = sql(received)?;
     let oldest_stream_ms = sql(received.saturating_sub(STREAM_EVIDENCE_MS))?;

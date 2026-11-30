@@ -254,6 +254,29 @@ pub fn hand(keeper: &Keeper, number: u64, state: &AccountState, kind: SessionKin
     music::hand_out(state, kind, install.as_ref(), &key, internal, public.as_ref(), MusicSalt::from_random(*salt))
 }
 
+/// Only a login handed to an authenticated app can make that device's
+/// streamed Starts evidence for the configured address.
+pub(super) fn hand_to_device(
+    keeper: &mut Keeper, device: account::DeviceId, state: &AccountState, kind: SessionKind,
+    internal: &str, now: u64,
+) -> MusicLoginResult {
+    let music = hand(keeper, state.id.get(), state, kind, internal);
+    if matches!(music, MusicLoginResult::Login(_)) {
+        // Evidence is advisory. A write failure leaves the device uncounted at
+        // this revision and has no effect on the music login itself.
+        let _ = keeper.write_data(now, |tx| {
+            let changed = tx.execute(
+                "UPDATE devices
+                 SET (music_address_revision, music_address_given_ms) = (SELECT music_apps_revision, ?2 FROM meta WHERE one = 1)
+                 WHERE id = ?1 AND music_address_revision IS NOT (SELECT music_apps_revision FROM meta WHERE one = 1)",
+                rusqlite::params![crate::events::sql(device.get())?, crate::events::sql(now)?],
+            )?;
+            Ok(((), changed != 0))
+        });
+    }
+    music
+}
+
 pub use nexus_core::nexus::admin::MusicState;
 
 /// What the admin's page is told of an account's music login (S10b's `admin::Account.music`,
@@ -570,7 +593,7 @@ impl Accounts {
             MusicCheckTarget::Apps => match &snapshot.address {
                 Some(address) => address.clone(),
                 None => return Ok(answer(Reply::Done(MusicServerChecked {
-                    target, reach: MusicReach::NotSet, last_stream_received_ms: None,
+                    target, reach: MusicReach::NotSet, last_stream_received_ms: None, awaiting_devices: false,
                 }))),
             },
         };
@@ -581,17 +604,18 @@ impl Accounts {
             crate::music::Looked::TooLarge => MusicReach::NotMusicServer,
             crate::music::Looked::Answer(status, body) => admin::music_answer(status, &body),
         };
-        let last_stream_received_ms = self.desk.ask(move |keeper| -> Result<_, Refusal> {
+        let (last_stream_received_ms, awaiting_devices) = self.desk.ask(move |keeper| -> Result<_, Refusal> {
             let now = clock();
             super::listening::authorize(keeper, &head, &hash, now, true)?;
-            if target != MusicCheckTarget::Apps { return Ok(None); }
+            if target != MusicCheckTarget::Apps { return Ok((None, false)); }
             let current = app_address_evidence(keeper)?;
             if current.address != snapshot.address || current.revision != snapshot.revision {
                 return Err(Refusal::NotAllowed(Denial::Conflict));
             }
-            if reach != MusicReach::Unreachable { return Ok(None); }
+            if reach != MusicReach::Unreachable { return Ok((None, false)); }
             let from = crate::events::sql(now.saturating_sub(crate::events::STREAM_EVIDENCE_MS)).map_err(not_dealt_with)?;
-            keeper.data().connection().query_row(
+            let db = keeper.data().connection();
+            let last_stream = db.query_row(
                 "SELECT stream_received_ms
                  FROM listening_events INDEXED BY listening_stream_received
                  JOIN accounts ON accounts.number = listening_events.account
@@ -601,9 +625,15 @@ impl Accounts {
                 rusqlite::params![current.revision, from, crate::events::sql(now).map_err(not_dealt_with)?],
                 |row| row.get::<_, i64>(0),
             ).optional().map_err(not_dealt_with)?
-                .map(u64::try_from).transpose().map_err(not_dealt_with)
+                .map(u64::try_from).transpose().map_err(not_dealt_with)?;
+            let awaiting_devices = last_stream.is_none() && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices WHERE music_address_revision = ?1)",
+                [current.revision],
+                |row| row.get::<_, bool>(0),
+            ).map_err(not_dealt_with)?;
+            Ok((last_stream, awaiting_devices))
         }).await.map_err(|_| busy())??;
-        Ok(answer(Reply::Done(MusicServerChecked { target, reach, last_stream_received_ms })))
+        Ok(answer(Reply::Done(MusicServerChecked { target, reach, last_stream_received_ms, awaiting_devices })))
     }
 }
 
