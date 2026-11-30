@@ -142,6 +142,16 @@ fn open_queue(window: &MainWindow, wide: bool) {
     if wide { app.set_queue_open(true) } else { app.set_queue_over(true) }
 }
 
+/// Settings, About, with the update channel's rows (0.41.6).
+fn about(window: &MainWindow) {
+    window.global::<App>().set_page(Page::Settings);
+    let settings = window.global::<Settings>();
+    settings.set_tab(5);
+    settings.set_update_status("You have the newest version.".into());
+    settings.set_update_channel(0);
+    settings.set_update_channel_detail("Stable: the versions everyone gets.".into());
+}
+
 /// Puts the window in `state`. Returns false for a name it does not know.
 fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> bool {
     #[cfg(not(w21_base))]
@@ -161,6 +171,7 @@ fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> boo
             open_queue(window, wide);
         }
         "off-settings" => window.global::<App>().set_page(Page::Settings),
+        "off-about" => about(window),
         "off-steering" => {
             linked.set_steering("JEREMY-LAPTOP".into());
             linked.set_chosen_device("JEREMY-LAPTOP".into());
@@ -310,6 +321,7 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
             window.global::<App>().set_page(Page::Settings);
             linked.set_settings_line("Your Nexus server has device linking switched off. Each device plays by itself.".into());
         }
+        "on-about" => { nobody(); about(window); }
         "on-settings-none" => { nobody(); window.global::<App>().set_page(Page::Settings); }
         "on-mini" => { host_elsewhere(); mini.show().ok(); }
         "on-mini-held" => { host_elsewhere(); mini.set_dimmed(true); mini.show().ok(); }
