@@ -4,8 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
 target=target/x86_64-pc-windows-msvc/release/nexus-music.exe
+# One-host linking is compiled in, off, unless asked for here: no environment the build or the
+# installed app inherits can turn it on (slice W20). The value goes last, so it wins.
+one_host=0
+if [ "${1:-}" = "--one-host" ]; then one_host=1; fi
 
-scripts/dx cargo xwin build --release --target x86_64-pc-windows-msvc
+DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} -e NEXUS_MUSIC_ONE_HOST=$one_host" \
+  scripts/dx cargo xwin build --release --target x86_64-pc-windows-msvc
 mkdir -p dist
 cp "$target" "dist/NexusMusic-$version-portable.exe"
 scripts/dx makensis -V2 -DVERSION="$version" installer/nexus-music.nsi

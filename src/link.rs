@@ -39,19 +39,28 @@ pub(crate) fn enabled() -> bool {
     *ENABLED.get_or_init(|| crate::nexus::live_line_enabled() && crate::nexus::shared_state_enabled())
 }
 
-/// The one switch (design D2, 5.6): one-host linking. Off unless `NEXUS_MUSIC_ONE_HOST=1` is
-/// set when the app runs, or was set when it was built; off means exactly today's linking.
+/// The one switch (design D2, 5.6): one-host linking, off unless a build says otherwise.
+///
+/// A value compiled in (`NEXUS_MUSIC_ONE_HOST=1` or `0` when the app is built) decides alone:
+/// `scripts/package-windows` always compiles one (`0`, or `1` with `--one-host`), so no
+/// environment a packaged app is started from can turn it on. Only a build made for walking
+/// (`--features one-host-walk`) with nothing compiled in reads `NEXUS_MUSIC_ONE_HOST=1` when
+/// it runs.
 pub(crate) fn one_host() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| enabled() && switched_on(
-        std::env::var(ONE_HOST_SWITCH).ok().as_deref(), option_env!("NEXUS_MUSIC_ONE_HOST"),
+        option_env!("NEXUS_MUSIC_ONE_HOST"), cfg!(feature = "one-host-walk"),
+        std::env::var(ONE_HOST_SWITCH).ok().as_deref(),
     ))
 }
 
 const ONE_HOST_SWITCH: &str = "NEXUS_MUSIC_ONE_HOST";
 
-fn switched_on(run: Option<&str>, built: Option<&str>) -> bool {
-    matches!(run.or(built).map(str::trim), Some("1" | "on" | "true"))
+fn switched_on(built: Option<&str>, walking: bool, run: Option<&str>) -> bool {
+    match built {
+        Some(built) => built == "1",
+        None => walking && run == Some("1"),
+    }
 }
 
 fn seed() -> u64 {
@@ -1219,11 +1228,18 @@ mod tests {
 
     #[test]
     fn the_one_host_switch_is_off_unless_set() {
-        assert!(!switched_on(None, None));
-        assert!(!switched_on(Some("0"), Some("1")));
-        assert!(switched_on(Some("1"), None));
-        assert!(switched_on(None, Some("on")));
-        assert!(!switched_on(Some("yes please"), None));
+        // A packaged build compiles "0": the environment it is started from changes nothing.
+        assert!(!switched_on(Some("0"), false, Some("1")));
+        assert!(!switched_on(Some("0"), true, Some("1")));
+        // The owner's opt-in package compiles "1".
+        assert!(switched_on(Some("1"), false, None));
+        assert!(switched_on(Some("1"), false, Some("0")));
+        // Nothing compiled in: only a walking build reads the variable, and only "1".
+        assert!(!switched_on(None, false, Some("1")));
+        assert!(switched_on(None, true, Some("1")));
+        assert!(!switched_on(None, true, Some("on")));
+        assert!(!switched_on(None, true, None));
+        assert!(!switched_on(Some("true"), false, None));
     }
 
     #[test]

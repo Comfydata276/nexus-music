@@ -64,6 +64,9 @@ windows-sys = { version = "0.61", features = [
 [features]
 # Builds `examples/one_host_screens.rs`, the one-host screens from fixture data (slice W21).
 one-host-preview = []
+# Builds made for walking one-host linking read NEXUS_MUSIC_ONE_HOST=1 when they run (slice
+# W20). Packages never set it: see `scripts/package-windows`.
+one-host-walk = []
 
 [[example]]
 name = "one_host_screens"
