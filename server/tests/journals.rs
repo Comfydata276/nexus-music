@@ -1569,6 +1569,46 @@ mod listening {
     }
 
     #[test]
+    fn damaged_starts_do_not_block_removal_or_restart() {
+        let mut fixture = Fixture::new("damaged-starts-on-removal");
+        let code = fixture.set_up();
+        let member_code = fixture.other();
+        fixture.start();
+        fixture.sign_in(with_code(code), 1);
+        let (member, member_stamp) = fixture.sign_in(with_code(member_code), 2);
+        let (page, stamp) = fixture.sign_in_with(with_password(), 3, BROWSER);
+        let at = now() - 1_000;
+        let valid = batch(&member_stamp, &[
+            song(1, at, "Good start one", "Artist"),
+            song(5, at + 4, "Good start two", "Artist"),
+        ]);
+        assert_outcomes(send(&fixture, &member, &valid), &valid, &[Outcome::Taken; 2]);
+        let db = fixture.db();
+        for (n, line) in [
+            (2, "{"),
+            (3, r#"{"event":{"title":45,"artist":"Artist","album":"Album"}}"#),
+            (4, ""),
+        ] {
+            db.execute(
+                "INSERT INTO listening_events(account, device, event_id, at_ms, is_start, line)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+                params![member.person.id.get() as i64, member.device.get() as i64, id(n).to_hex(), (at + n - 1) as i64, line],
+            ).unwrap();
+        }
+        drop(db);
+
+        delete_account(&fixture, &page, &stamp, member.person.id);
+        assert_eq!(count(&fixture, "listening_events"), 0);
+        assert_eq!(count(&fixture, "removed_plays"), 2);
+        fixture.stop();
+        fixture.start();
+        let (page, stamp) = fixture.sign_in_with(with_password(), 3, BROWSER);
+        let kept = overview(&fixture, &page, &stamp, None, 7);
+        assert_eq!(kept.starts, 2);
+        assert_eq!(kept.people.rows.as_slice()[0].name.as_str(), "A removed account (1)");
+    }
+
+    #[test]
     fn only_recent_accepted_streams_for_the_current_address_count_as_evidence() {
         use admin::{CheckMusicServer, MusicCheckTarget, MusicReach, MusicServerChecked, MusicServerAddress};
         let mut fixture = Fixture::new("apps-address-play-evidence");

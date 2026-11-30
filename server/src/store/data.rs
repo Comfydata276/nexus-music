@@ -996,9 +996,16 @@ fn retain_plays(step: &rusqlite::Transaction<'_>, account: i64, life: i64) -> ru
     // A held history, or rows from before a requested history deletion, must never
     // be copied. An archive has its own group and row numbers, both unrelated to
     // the identifiers shown while the account was live.
+    // CASE guards the JSON access even if SQLite reorders the WHERE terms.
+    let starts = "FROM listening_events WHERE account = ?1 AND is_start = 1
+        AND CASE WHEN json_valid(line) THEN
+            json_type(line, '$.event.title') = 'text'
+            AND json_type(line, '$.event.artist') = 'text'
+            AND json_type(line, '$.event.album') = 'text'
+        END";
     let eligible = step.query_row(
-        "SELECT EXISTS(SELECT 1 FROM accounts WHERE number = ?1 AND life = ?2 AND history_held = 0)
-            AND EXISTS(SELECT 1 FROM listening_events WHERE account = ?1 AND is_start = 1)",
+        &format!("SELECT EXISTS(SELECT 1 FROM accounts WHERE number = ?1 AND life = ?2 AND history_held = 0)
+            AND EXISTS(SELECT 1 {starts})"),
         params![account, life],
         |row| row.get::<_, bool>(0),
     )?;
@@ -1009,11 +1016,12 @@ fn retain_plays(step: &rusqlite::Transaction<'_>, account: i64, life: i64) -> ru
     // Reserve new timeline positions above the live sequence, so the admin's
     // existing (time, position) pagination remains unambiguous across both tables.
     step.execute(
-        "INSERT INTO removed_plays (row_id, listener, at_ms, title, artist, album, genres)
+        &format!("INSERT INTO removed_plays (row_id, listener, at_ms, title, artist, album, genres)
          SELECT row_number() OVER () + (SELECT seq FROM sqlite_sequence WHERE name = 'listening_events'),
                 ?2, at_ms, json_extract(line, '$.event.title'), json_extract(line, '$.event.artist'),
-                json_extract(line, '$.event.album'), json_extract(line, '$.event.genres')
-         FROM listening_events WHERE account = ?1 AND is_start = 1",
+                json_extract(line, '$.event.album'),
+                CASE WHEN json_type(line, '$.event.genres') = 'array' THEN json_extract(line, '$.event.genres') END
+         {starts}"),
         params![account, listener],
     )?;
     step.execute(
