@@ -169,6 +169,10 @@ impl Admission {
         let numbers = super::rows::account_numbers(keeper.data().connection()).map_err(|_| "The accounts couldn't be read from the data.".to_string())?;
         let mut known = Vec::new();
         for number in numbers {
+            // S22, ruling 3: an account set aside for damaged rows knows no device.
+            if keeper.set_aside().contains(&number) {
+                continue;
+            }
             let account = keeper.load(number).map_err(|_| "An account couldn't be read.".to_string())?;
             let rows = account.rows();
             for (id, device) in account.apart().devices {

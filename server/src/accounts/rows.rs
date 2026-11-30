@@ -141,7 +141,8 @@ pub fn devices(data: &Connection, account: u64, after: Option<DeviceId>, limit: 
 /// in: `session::Seen`).
 /// Every account's number.
 pub fn account_numbers(data: &Connection) -> rusqlite::Result<Vec<u64>> {
-    let mut statement = data.prepare("SELECT number FROM accounts ORDER BY number")?;
+    // S22: a number below zero is a damaged row (`data::damaged_of`), no account's.
+    let mut statement = data.prepare("SELECT number FROM accounts WHERE number >= 0 ORDER BY number")?;
     let found = statement.query_map([], |row| unsigned(row.get(0)?))?.collect();
     found
 }
