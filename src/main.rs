@@ -87,6 +87,12 @@ fn main() -> Result<(), slint::PlatformError> {
     if !instance::claim() {
         return Ok(());
     }
+    // A build switched to one-host linking says so once at start (scripts/release-beta
+    // --one-host); a switched-off build says nothing, as before.
+    if link::one_host() {
+        eprintln!("one-host linking: on");
+        nexus::trace(format_args!("one-host linking: on"));
+    }
     let paths = config::Paths::new();
     let requests_upgrade = requests::upgrade::run(&paths);
     apply_interface_size(&paths);

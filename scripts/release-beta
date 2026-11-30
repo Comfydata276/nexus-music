@@ -3,19 +3,38 @@
 # PRE-release. Copies on the beta channel update to it; copies on stable never see it.
 # It never touches main and never makes a full release. Bump `version` in Cargo.toml above
 # every version published so far, commit and push this branch first.
-# Usage: scripts/release-beta [--dry-run] <file with release notes>
-#   --dry-run  makes every check, then says what it would build and publish, and stops.
+# Usage: scripts/release-beta [--dry-run] [--one-host] <file with release notes>
+#   --dry-run   makes every check, then says what it would build and publish, and stops.
+#   --one-host  builds with one-host linking switched on (scripts/package-windows --one-host);
+#               without it the beta is switched off, as every build before. Spelled exactly
+#               so, before the notes file; anything else is refused.
 # The beta is built in its own checkout of the pushed commit (target/release-beta-checkout,
 # kept between runs so the next build is quicker), never from files that may be edited.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(pwd)"
 fail() { echo "$*" >&2; exit 1; }
+usage="scripts/release-beta [--dry-run] [--one-host] <notes file>"
 dry=""
-if [ "${1:-}" = "--dry-run" ]; then dry=1; shift; fi
+one_host=""
+while [ $# -gt 1 ]; do
+  case "$1" in
+    --dry-run) [ -z "$dry" ] || fail "--dry-run given twice. Usage: $usage"; dry=1 ;;
+    --one-host) [ -z "$one_host" ] || fail "--one-host given twice. Usage: $usage"; one_host=1 ;;
+    *) fail "Unknown option $1. Usage: $usage" ;;
+  esac
+  shift
+done
 notes="${1:-}"
-if [ -z "$notes" ] || [ "$notes" = "-" ] || [ ! -f "$notes" ] || [ ! -s "$notes" ]; then
-  fail "Give a file with the release notes: scripts/release-beta [--dry-run] <notes file>"
+case "$notes" in -*) fail "Give the notes file last, after the options. Usage: $usage" ;; esac
+if [ -z "$notes" ] || [ ! -f "$notes" ] || [ ! -s "$notes" ]; then
+  fail "Give a file with the release notes: $usage"
+fi
+kind="one-host linking OFF (as every build before)"
+package=(scripts/package-windows)
+if [ -n "$one_host" ]; then
+  kind="one-host linking ON"
+  package=(scripts/package-windows --one-host)
 fi
 notes="$(realpath "$notes")"
 
@@ -89,7 +108,8 @@ if [ -n "$dry" ]; then
   echo "Would now, in $checkout at $commit, run:"
   echo "  scripts/check"
   echo "  scripts/dx cargo test --workspace --quiet"
-  echo "  DX_DOCKER_ARGS=\"-e NEXUS_BUILD_CHANNEL=beta\" scripts/package-windows"
+  echo "  DX_DOCKER_ARGS=\"-e NEXUS_BUILD_CHANNEL=beta\" ${package[*]}"
+  echo "The build: $kind."
   echo "then claim the tag (only if GitHub has none) and publish:"
   printf ' %q' "${claim[@]}"; echo
   printf ' %q' "${publish[@]}"; echo
@@ -116,8 +136,10 @@ built_from || fail "The build's checkout isn't $commit as committed. Nothing was
   scripts/check
   scripts/dx cargo test --workspace --quiet
   # The build says it is a beta (About shows "(beta)" after the version).
-  DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} -e NEXUS_BUILD_CHANNEL=beta" scripts/package-windows
+  # The build is switched on only when asked (--one-host); it then says so at start.
+  DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} -e NEXUS_BUILD_CHANNEL=beta" "${package[@]}"
 )
+echo "Built $version: $kind."
 built_from || fail "The source changed while the beta was being built. Nothing was published."
 for file in "${files[@]}"; do [ -s "$file" ] || fail "The build left no $file. Nothing was published."; done
 
