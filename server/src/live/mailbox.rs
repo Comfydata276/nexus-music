@@ -46,8 +46,6 @@ impl Stop {
     }
 }
 
-/// How many written words a line remembers the sending time of (D2, 4.3).
-pub(super) const REMEMBERED_WORDS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum OutputKind {
@@ -74,11 +72,11 @@ struct Queue {
     /// The one slot for a host word (D2, 4.2): a word made later takes the place of one made
     /// earlier and not yet written. It is outside the message and byte budget, so it is never
     /// dropped for room. It is written only after the line's first frame, Ready.
-    word: Option<(u64, Bytes)>,
-    writing_word: Option<u64>,
+    word: Option<Bytes>,
+    writing_word: bool,
     said_first: bool,
-    /// When the last few words were written, by serial.
-    written: VecDeque<(u64, Instant)>,
+    /// A word has been written to the line: until then no report is read from it (4.2).
+    word_written: bool,
     /// When a frame was last read on the line.
     heard: Option<Instant>,
 }
@@ -160,11 +158,11 @@ impl Mailbox {
         loop {
             {
                 let mut queue = self.queue();
-                if queue.writing.is_none() && queue.writing_word.is_none() {
+                if queue.writing.is_none() && !queue.writing_word {
                     if queue.said_first
-                        && let Some((n, text)) = queue.word.take()
+                        && let Some(text) = queue.word.take()
                     {
-                        queue.writing_word = Some(n);
+                        queue.writing_word = true;
                         return text;
                     }
                     if let Some((_, text)) = queue.waiting.pop_front() {
@@ -179,12 +177,9 @@ impl Mailbox {
 
     pub(super) fn sent(&self) {
         let mut queue = self.queue();
-        if let Some(n) = queue.writing_word.take() {
-            if queue.written.len() == REMEMBERED_WORDS {
-                queue.written.pop_front();
-            }
-            queue.written.push_back((n, Instant::now()));
-            if !queue.waiting.is_empty() {
+        if std::mem::take(&mut queue.writing_word) {
+            queue.word_written = true;
+            if !queue.waiting.is_empty() || queue.word.is_some() {
                 self.ready.notify_one();
             }
         } else if let Some(bytes) = queue.writing.take() {
@@ -198,18 +193,18 @@ impl Mailbox {
     }
 
     /// Put a host word in the line's slot, in place of any word not yet written.
-    pub(super) fn word(&self, n: u64, text: Bytes) {
+    pub(super) fn word(&self, text: Bytes) {
         let mut queue = self.queue();
         if queue.stopped {
             return;
         }
-        queue.word = Some((n, text));
+        queue.word = Some(text);
         self.ready.notify_one();
     }
 
-    /// When the word with this serial was written, if it is one of the last few.
-    pub(super) fn written(&self, n: u64) -> Option<Instant> {
-        self.queue().written.iter().find(|(serial, _)| *serial == n).map(|(_, at)| *at)
+    /// Whether a word has been written to this line yet.
+    pub(super) fn word_written(&self) -> bool {
+        self.queue().word_written
     }
 
     pub(super) fn heard(&self, at: Instant) {
@@ -328,37 +323,73 @@ mod tests {
         assert!(places.places.find(survivor.key.place).is_some());
     }
 
-    /// D2 4.12's `a_later_word_always_takes_the_slot`.
+    /// D2 4.2: the newest word made always takes the place of what waits.
     #[tokio::test]
     async fn a_later_word_always_takes_the_slot() {
         let output = Mailbox::default();
         assert!(output.push(OutputKind::Other, Bytes::from_static(b"ready")));
-        output.word(1, Bytes::from_static(b"word 1"));
+        output.word(Bytes::from_static(b"word 1"));
         assert_eq!(output.next().await, b"ready".as_slice(), "Ready goes first");
-        output.word(2, Bytes::from_static(b"word 2"));
+        output.word(Bytes::from_static(b"word 2"));
         output.sent();
+        assert!(!output.word_written());
         // The slot is outside the message and byte budget: a full mailbox does not drop it.
         for _ in 0..MAX_WAITING_MESSAGES {
             assert!(output.push(OutputKind::Other, Bytes::from_static(b"other")));
         }
         assert!(!output.fits(1));
-        output.word(3, Bytes::from_static(b"word 3"));
+        output.word(Bytes::from_static(b"word 3"));
         assert_eq!(output.next().await, b"word 3".as_slice(), "the later word took the place of the earlier");
-        assert_eq!(output.written(3), None, "not yet written");
+        assert!(!output.word_written(), "not until the write completes");
         output.sent();
-        assert!(output.written(3).is_some());
-        assert_eq!(output.written(2), None, "a word that was replaced was never written");
-        for n in 4..=7 {
-            output.word(n, Bytes::from_static(b"word"));
-            assert_eq!(output.next().await, b"word".as_slice());
-            output.sent();
-        }
-        assert_eq!(output.written(3), None, "the last four are remembered");
-        assert!((4..=7).all(|n| output.written(n).is_some()));
+        assert!(output.word_written());
         assert_eq!(output.next().await, b"other".as_slice());
         output.stop(Stop::Transport);
-        output.word(8, Bytes::from_static(b"late"));
+        output.word(Bytes::from_static(b"late"));
         assert!(output.queue().word.is_none(), "a stopped line takes no word");
+    }
+
+    /// D2 4.2: the word counter has an end. Past it the account's seat is dropped and its
+    /// judged lines are closed, so that the devices rebuild it on new ones.
+    #[tokio::test]
+    async fn the_word_counter_s_end_closes_the_account_s_judged_lines() {
+        use std::sync::Arc;
+        use nexus_core::nexus::account::{AccountId, DeviceId, DeviceKind, Name, SessionId};
+        use nexus_core::nexus::host::{self, Happened, Kept};
+        use nexus_core::nexus::line::{Act, Place, PlaceId, Revisions, Sound};
+        use nexus_core::nexus::proto::SPEAKS;
+        use super::super::Registry;
+
+        let registry = Arc::new(Registry::new(2));
+        let account = AccountId::new(1).unwrap();
+        let register = |id: u64, host: bool| registry.register_line(
+            account, SessionId::new(id).unwrap(), 0,
+            Place {
+                place: PlaceId::from_bytes([id as u8; 16]),
+                device: DeviceId::new(id).unwrap(),
+                name: Name::new("Fixture device").unwrap(),
+                kind: DeviceKind::Pc,
+                speaks: SPEAKS,
+            },
+            Revisions { record: 0, queue: 0, recent: 0 },
+            host,
+        ).unwrap();
+        let judged = register(1, true);
+        let old_style = register(2, false);
+        {
+            // The account's record, with its counter one word short of the end.
+            let mut state = registry.state();
+            let lines = state.accounts.get_mut(&account).unwrap();
+            let line = lines.places[&judged.key.device].host.unwrap();
+            let opened = Happened::Opened { line, device: judged.key.device, session: judged.key.session };
+            lines.judge = Some(host::judge(Kept::with_counter(u64::MAX - 1), opened, 0).0);
+        }
+        let sound = Sound { seq: 1, act: Act::new(5), sounding: true, age_ms: Some(0), car: false, deliberate: false, leaving: false };
+        assert!(registry.report(judged.key, sound));
+        assert!(matches!(*judged.output.subscribe().borrow(), Some(Stop::Stalled)), "the judged line is closed");
+        assert!(!registry.is_current(account, judged.key.device, judged.key.place));
+        assert!(registry.is_current(account, old_style.key.device, old_style.key.place), "a line that did not ask is untouched");
+        assert_eq!(registry.state().accounts[&account].judge.as_ref().and_then(Kept::seat), None);
     }
 
     #[tokio::test]

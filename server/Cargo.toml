@@ -27,6 +27,9 @@ httparse = "1"
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 # Routing a request, once it has passed the bounds, to what answers it.
 axum = { version = "0.8", default-features = false, features = ["ws"] }
+# The WebSocket library axum's `ws` already uses, named so that a read error can be told
+# apart: a frame the server will not take, or the connection failing (D2, 4.3).
+tungstenite = { version = "=0.29.0", default-features = false }
 # Validate the client's 16-byte WebSocket key before passing the head to hyper.
 base64 = "0.22"
 # Calling the router as a service (axum depends on it already, with this same feature).

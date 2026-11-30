@@ -4,16 +4,19 @@ mod mailbox;
 pub(crate) mod socket;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
-use tokio::time::Instant;
+use tokio::sync::Notify;
+use tokio::time::{Instant, sleep_until};
 
 use axum::body::Bytes;
 use nexus_core::nexus::account::{AccountId, DeviceId, Refusal, SessionId};
 use nexus_core::nexus::host::{self, Happened, Kept, LineId, Time};
+use nexus_core::nexus::kept::Update;
 use nexus_core::nexus::kept::{Effects, SessionKind, Status};
 use nexus_core::nexus::line::{
-    Delivery, End, Epoch, Kind, MAX_LINES, MAX_MESSAGES_PER_SECOND, MAX_PLACES, Notice, Place, PlaceId, PlaceList, Places,
+    Delivery, End, Kind, MAX_LINES, MAX_MESSAGES_PER_SECOND, MAX_PLACES, Notice, Place, PlaceId, PlaceList, Places,
     Ready, Reply, Revisions, ServerFrame, Sound, ToPeer,
 };
 
@@ -39,18 +42,24 @@ pub struct Registry {
     cap: usize,
     clock: Clock,
     state: Mutex<State>,
+    /// Woken whenever an account's earliest deadline may have moved (4.3).
+    wake: Arc<Notify>,
+    timer: AtomicBool,
 }
 
-/// The judge's time: milliseconds since this registry was made, and the server's epoch.
+/// The judge's time: milliseconds since this registry was made.
 #[derive(Clone, Copy)]
 struct Clock {
     base: Instant,
-    epoch: Epoch,
 }
 
 impl Clock {
     fn at(&self, instant: Instant) -> Time {
         Time::try_from(instant.saturating_duration_since(self.base).as_millis()).unwrap_or(Time::MAX)
+    }
+
+    fn instant(&self, at: Time) -> Instant {
+        self.base + Duration::from_millis(u64::try_from(at).unwrap_or(0))
     }
 }
 
@@ -78,7 +87,10 @@ struct AccountLines {
     revisions: Revisions,
     /// The judge's record (D2, 4.3). Only lines that sent `X-Nexus-Host` are in it.
     judge: Option<Kept>,
+    /// The judge's earliest deadline for this account.
+    due: Option<Time>,
     clock: Clock,
+    wake: Arc<Notify>,
 }
 
 struct Entry {
@@ -145,15 +157,36 @@ impl Registry {
     /// The setting parser bounds the cap. A direct construction must use the same range.
     pub fn new(cap: usize) -> Self {
         assert!((1..=MAX_LINES).contains(&cap));
-        let mut epoch = [0; nexus_core::nexus::line::PLACE_BYTES];
-        getrandom::fill(&mut epoch).expect("the system's random source");
-        let clock = Clock { base: Instant::now(), epoch: Epoch::from_bytes(epoch) };
-        Self { cap, clock, state: Mutex::default() }
+        let clock = Clock { base: Instant::now() };
+        Self { cap, clock, state: Mutex::default(), wake: Arc::new(Notify::new()), timer: AtomicBool::new(false) }
     }
 
-    /// The server's epoch: a random id made when it starts (D2, 4.2).
-    pub fn epoch(&self) -> Epoch {
-        self.clock.epoch
+    /// Start, once, the one task that keeps the accounts' deadlines (4.3): it sleeps until
+    /// the earliest due time of any account and checks again under the lock when it wakes.
+    /// It is not found by polling from the tasks that write to sockets.
+    pub(crate) fn keep_time(self: &Arc<Self>) {
+        if self.timer.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let registry = Arc::downgrade(self);
+        let wake = self.wake.clone();
+        tokio::spawn(run_timer(registry, wake));
+    }
+
+    /// The earliest deadline of any account with lines.
+    fn next_due(&self) -> Option<Time> {
+        self.state().accounts.values().filter_map(|lines| lines.due).min()
+    }
+
+    /// Call the judge for every account whose deadline has come.
+    fn fire_due(&self) {
+        let mut state = self.state();
+        let now = self.clock.at(Instant::now());
+        for lines in state.accounts.values_mut() {
+            if lines.due.is_some_and(|due| due <= now) {
+                lines.judge(Happened::Tick);
+            }
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -228,12 +261,15 @@ impl Registry {
             return Err(Refusal::NotDealtWith);
         }
         let clock = self.clock;
+        let wake = self.wake.clone();
         let parked = &mut state.parked;
         let lines = accounts.entry(account).or_insert_with(|| AccountLines {
             places: BTreeMap::new(),
             revisions: revisions.clone(),
             judge: parked.remove(&account),
+            due: None,
             clock,
+            wake,
         });
         lines.revisions.record = lines.revisions.record.max(revisions.record);
         lines.revisions.queue = lines.revisions.queue.max(revisions.queue);
@@ -241,10 +277,17 @@ impl Registry {
         let key = LineKey { account, device, session, restore, place: place.place };
         let output = Arc::new(Mailbox::default());
         output.heard(Instant::now());
-        let line = host.then(|| {
-            state.next_line += 1;
-            LineId(state.next_line)
-        });
+        let line = match host {
+            false => None,
+            // The judge's line numbers have an end: past it, no new judged line opens.
+            true => match state.next_line.checked_add(1) {
+                Some(next) => {
+                    state.next_line = next;
+                    Some(LineId(next))
+                }
+                None => return Err(Refusal::Busy { retry_after_seconds: None }),
+            },
+        };
         let entry = Entry { key, place: place.clone(), output: output.clone(), host: line };
         if let Some(old) = lines.places.insert(device, entry) {
             old.output.stop(Stop::Replaced);
@@ -258,7 +301,7 @@ impl Registry {
         }
         if let Some(line) = line {
             // The first word goes into the slot after Ready (D2, 4.10).
-            lines.judge(Happened::Opened { line, device, place: place.place });
+            lines.judge(Happened::Opened { line, device, session });
         }
         Ok(Registration { registry: self.clone(), key, place, output, host })
     }
@@ -283,19 +326,8 @@ impl Registry {
         let Some(lines) = state.accounts.get_mut(&key.account) else { return true };
         let Some(entry) = lines.current(key) else { return true };
         let Some(line) = entry.host else { return false };
-        let cited_at = entry.output.written(sound.heard).map(|at| lines.clock.at(at));
-        lines.judge(Happened::Reported { line, sound, cited_at });
+        lines.judge(Happened::Reported { line, sound });
         true
-    }
-
-    /// Time passing for a judged line's account: the judge is called when something is due.
-    fn tick(&self, key: LineKey) {
-        let mut state = self.state();
-        let Some(lines) = state.accounts.get_mut(&key.account) else { return };
-        let now = lines.clock.at(Instant::now());
-        if lines.judge.as_ref().and_then(Kept::due).is_some_and(|due| due <= now) {
-            lines.judge(Happened::Tick);
-        }
     }
 
     fn deliver(&self, sender: &Registration, peer: ToPeer) {
@@ -401,10 +433,27 @@ impl Registry {
             for (line, heard) in ended {
                 lines.judge_line_closed(line, Stop::Ended(End::SessionEnded), heard);
             }
+            // A seat held away for ten seconds carries its session: its ending clears it and
+            // tells the followers (4.3).
+            if let Some(session) = lines.judge.as_ref().and_then(Kept::seat).filter(|seat| !session_on(update, seat.device, seat.session)).map(|seat| seat.session) {
+                lines.judge(Happened::Ended { session: Some(session) });
+            }
             if changed {
                 lines.publish_places(None);
             }
             park_if_empty(accounts, parked, state.id);
+        }
+        // An account with no line now: its seat, if away, is cleared the same way.
+        for update in &effects.updates {
+            let id = update.apart_first.account.id;
+            if let Some(kept) = parked.remove(&id) {
+                let ended = kept.seat().filter(|seat| !session_on(update, seat.device, seat.session)).map(|seat| seat.session);
+                let kept = match ended {
+                    Some(session) => host::judge(kept, Happened::Ended { session: Some(session) }, self.clock.at(Instant::now())).0,
+                    None => kept,
+                };
+                parked.insert(id, kept);
+            }
         }
         fence
     }
@@ -423,6 +472,43 @@ impl Registry {
                 state.parked.insert(account, judge);
             }
         }
+        // The store was put back: every seat is cleared, away ones included.
+        let now = self.clock.at(Instant::now());
+        for kept in state.parked.values_mut() {
+            *kept = host::judge(std::mem::take(kept), Happened::Ended { session: None }, now).0;
+        }
+    }
+}
+
+/// The session the seat was taken on is still a live app session of that device, by the
+/// same test the fence applies to open lines.
+fn session_on(update: &Update, device: DeviceId, session: SessionId) -> bool {
+    let state = &update.apart_first.account;
+    let permit = update.apart_first.devices.get(&device).and_then(|row| row.permit.as_ref());
+    let kept = update.data.devices.get(&device).and_then(|row| row.session.as_ref());
+    state.status == Status::On && !state.password_reset_required
+        && permit.is_some_and(|permit| permit.id == session)
+        && kept.is_some_and(|kept| kept.id == session && kept.kind == SessionKind::App)
+}
+
+/// The one task that keeps the accounts' deadlines.
+async fn run_timer(registry: Weak<Registry>, wake: Arc<Notify>) {
+    loop {
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let Some(due) = registry.upgrade().map(|registry| (registry.next_due(), registry.clock)) else { return };
+        match due {
+            (Some(at), clock) => {
+                tokio::select! {
+                    () = sleep_until(clock.instant(at)) => {}
+                    () = &mut notified => {}
+                }
+            }
+            (None, _) => notified.await,
+        }
+        let Some(registry) = registry.upgrade() else { return };
+        registry.fire_due();
     }
 }
 
@@ -479,14 +565,30 @@ impl AccountLines {
     /// Call the judge for this account, then put each word it makes in its line's slot.
     fn judge(&mut self, happened: Happened) {
         let now = self.clock.at(Instant::now());
-        let kept = self.judge.take().unwrap_or_else(|| Kept::new(self.clock.epoch));
+        let kept = self.judge.take().unwrap_or_default();
         let (kept, told) = host::judge(kept, happened, now);
         self.judge = Some(kept);
+        if told.exhausted {
+            // The word counter has reached its end (4.2): the seat is gone, and the account's
+            // judged lines are closed so that the devices rebuild it on new ones.
+            self.places.retain(|_, entry| {
+                if entry.host.is_none() {
+                    return true;
+                }
+                entry.output.stop(Stop::Stalled);
+                false
+            });
+            self.publish_places(None);
+        }
         for (line, word) in told.words {
             let Some(entry) = self.places.values().find(|entry| entry.host == Some(line)) else { continue };
-            if let Some(text) = encode(ServerFrame::Host(word.clone())) {
-                entry.output.word(word.n, text);
+            if let Some(text) = encode(ServerFrame::Host(word)) {
+                entry.output.word(text);
             }
+        }
+        if self.due != told.due {
+            self.due = told.due;
+            self.wake.notify_one();
         }
     }
 

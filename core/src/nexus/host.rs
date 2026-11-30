@@ -181,9 +181,252 @@ impl Kept {
 }
 
 /// The judge. Pure: the same kept record, happening and time always give the same result.
-pub fn judge(kept: Kept, happened: Happened, now: Time) -> (Kept, Told) {
-    let _ = (&happened, now, BTreeSet::<LineId>::new());
-    (kept, Told::default())
+pub fn judge(mut kept: Kept, happened: Happened, now: Time) -> (Kept, Told) {
+    let mut tell = Tell::default();
+    kept.expire(now, &mut tell);
+    let decision = match happened {
+        Happened::Opened { line, device, session } => {
+            kept.lines.insert(line, Line { device, session, seen: 0 });
+            tell.lines.insert(line);
+            None
+        }
+        Happened::Reported { line, sound } => kept.report(line, &sound, now, &mut tell),
+        Happened::Closed { line, cause, heard_at } => {
+            kept.close(line, cause, heard_at, now, &mut tell);
+            None
+        }
+        Happened::Ended { session } => {
+            if kept.seat.is_some_and(|seat| session.is_none_or(|ended| seat.session == ended)) {
+                kept.vacate(&mut tell);
+            }
+            None
+        }
+        Happened::Tick => None,
+    };
+    match kept.words(&tell) {
+        Some(words) => {
+            let due = kept.due();
+            (kept, Told { words, decision, due, exhausted: false })
+        }
+        // The counter has reached its end: drop the seat and the lines; the server closes
+        // them and the devices rebuild the seat on new lines.
+        None => (Kept::new(), Told { words: Vec::new(), decision, due: None, exhausted: true }),
+    }
+}
+
+/// The lines owed a word by this call.
+#[derive(Default)]
+struct Tell {
+    all: bool,
+    lines: BTreeSet<LineId>,
+}
+
+const fn decided(line: u8, outcome: Outcome) -> Option<Decision> {
+    Some(Decision { line, outcome })
+}
+
+/// This start is later than the other: its time is known, and the other's is unknown or a
+/// smaller number. Equal numbers are not later.
+fn later(this: Option<Time>, other: Option<Time>) -> bool {
+    match (this, other) {
+        (Some(this), Some(other)) => this > other,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
+}
+
+impl Kept {
+    /// What time does by itself: the ten seconds away and the fifteen minutes quiet end the
+    /// seat; an unrenewed lease lapses, and a word says so.
+    fn expire(&mut self, now: Time, tell: &mut Tell) {
+        let Some(seat) = &mut self.seat else { return };
+        let away_over = seat.away_until.is_some_and(|until| now >= until);
+        let quiet_over = !seat.sounding && seat.quiet_since.is_some_and(|since| now >= since.saturating_add(QUIET_MS));
+        if away_over || quiet_over {
+            self.vacate(tell);
+        } else if seat.lease_until.is_some_and(|until| now >= until) {
+            seat.lease_until = None;
+            tell.all = true;
+        }
+    }
+
+    fn vacate(&mut self, tell: &mut Tell) {
+        self.seat = None;
+        tell.all = true;
+    }
+
+    /// The close table of 4.3.
+    fn close(&mut self, line: LineId, cause: Cause, heard_at: Time, now: Time, tell: &mut Tell) {
+        if self.lines.remove(&line).is_none() {
+            return;
+        }
+        let Some(seat) = &mut self.seat else { return };
+        if seat.line != Some(line) {
+            return;
+        }
+        if cause.gives_ten_seconds() && now.saturating_sub(heard_at) <= HEARD_WITHIN_MS {
+            seat.line = None;
+            seat.away_until = Some(now.saturating_add(AWAY_MS));
+            // A car lease ends at once when its line closes.
+            seat.lease_until = None;
+            tell.all = true;
+        } else {
+            self.vacate(tell);
+        }
+    }
+
+    /// The device takes the seat with this report's activation and facts.
+    fn take(&mut self, device: DeviceId, line: LineId, session: SessionId, sound: &Sound, act: Act, start: Option<Time>, now: Time, tell: &mut Tell) {
+        self.seat = Some(Seat {
+            device,
+            line: Some(line),
+            act,
+            start,
+            deliberate: sound.deliberate,
+            sounding: sound.sounding,
+            quiet_since: (!sound.sounding).then_some(now),
+            car: sound.car,
+            lease_until: (sound.sounding && sound.car).then(|| now.saturating_add(LEASE_MS)),
+            away_until: None,
+            session,
+        });
+        tell.all = true;
+    }
+
+    /// The order of precedence of 4.3: the first line that applies decides.
+    fn report(&mut self, line: LineId, sound: &Sound, now: Time, tell: &mut Tell) -> Option<Decision> {
+        let (device, session) = {
+            let record = self.lines.get_mut(&line)?;
+            tell.lines.insert(line);
+            // Report numbers must rise on a line: a repeated or lower one changes nothing
+            // and is answered with the current word.
+            if sound.seq <= record.seen {
+                return decided(0, Outcome::Nothing);
+            }
+            record.seen = sound.seq;
+            (record.device, record.session)
+        };
+        let start = sound.age_ms.filter(|age| *age <= MAX_AGE_MS).map(|age| now.saturating_sub(age as Time));
+        let holding = sound.act.is_some() && !sound.sounding && sound.deliberate;
+
+        if let Some(seat) = &mut self.seat
+            && seat.device == device
+        {
+            // 1. Leaving.
+            if sound.leaving {
+                self.vacate(tell);
+                return decided(1, Outcome::Nobody);
+            }
+            // 2. The seat's activation: its facts are brought up to date, and nothing else.
+            if sound.act == Some(seat.act) {
+                if seat.car && !sound.car && !sound.sounding {
+                    // The car's release: not in the car and not sounding.
+                    self.vacate(tell);
+                    return decided(2, Outcome::Nobody);
+                }
+                let had_lease = seat.lease_until.is_some();
+                if seat.away_until.take().is_some() {
+                    tell.all = true;
+                }
+                seat.line = Some(line);
+                seat.session = session;
+                seat.sounding = sound.sounding;
+                if sound.sounding {
+                    seat.quiet_since = None;
+                } else if seat.quiet_since.is_none() {
+                    seat.quiet_since = Some(now);
+                }
+                seat.car = sound.car;
+                seat.lease_until = (sound.sounding && sound.car).then(|| now.saturating_add(LEASE_MS));
+                if had_lease != seat.lease_until.is_some() {
+                    tell.all = true;
+                }
+                return decided(2, Outcome::Nothing);
+            }
+            // 3. A different activation: sounding or holding, it takes the old one's place,
+            // its start taken afresh; anything else, nobody.
+            return match sound.act {
+                Some(act) if sound.sounding || holding => {
+                    self.take(device, line, session, sound, act, start, now, tell);
+                    decided(3, Outcome::Host)
+                }
+                _ => {
+                    self.vacate(tell);
+                    decided(3, Outcome::Nobody)
+                }
+            };
+        }
+
+        // From any other device. A device about to close its line takes nothing.
+        if sound.leaving {
+            return decided(1, Outcome::Nothing);
+        }
+        let Some(act) = sound.act else { return decided(4, Outcome::Nothing) };
+        let seat = self.seat;
+        let open = seat.is_none_or(|seat| seat.away_until.is_some());
+
+        // 4. Not sounding: a holding report takes a seat that is empty or away, or quiet
+        // with an earlier start. Anything else changes nothing.
+        if !sound.sounding {
+            let takes = holding && (open || seat.is_some_and(|seat| !seat.sounding && later(start, seat.start)));
+            if takes {
+                self.take(device, line, session, sound, act, start, now, tell);
+                return decided(4, Outcome::Host);
+            }
+            return decided(4, Outcome::Nothing);
+        }
+
+        // 5. Sounding, and the seat is empty or away.
+        let Some(seat) = seat.filter(|_| !open) else {
+            self.take(device, line, session, sound, act, start, now, tell);
+            return decided(5, Outcome::Host);
+        };
+
+        // 6. Sounding, in the car: the host, unless the host is itself in the car or was
+        // started deliberately, and its start is not earlier than this one.
+        if sound.car && !((seat.car || seat.deliberate) && !later(start, seat.start)) {
+            self.take(device, line, session, sound, act, start, now, tell);
+            return decided(6, Outcome::Host);
+        }
+
+        // 7. The host holds a fresh car lease: told to stop, unless deliberate.
+        if seat.lease_until.is_some() && !sound.deliberate {
+            return decided(7, Outcome::Stop);
+        }
+
+        // 8. Otherwise: later, or unknown and either deliberate or against a host that is
+        // not sounding. Equal times stay with the host.
+        if later(start, seat.start) || (start.is_none() && (sound.deliberate || !seat.sounding)) {
+            self.take(device, line, session, sound, act, start, now, tell);
+            return decided(8, Outcome::Host);
+        }
+        decided(8, Outcome::Stop)
+    }
+
+    /// One word for each line owed one, made from the seat as it is at the end of the call.
+    /// None when the counter cannot rise far enough.
+    fn words(&mut self, tell: &Tell) -> Option<Vec<(LineId, Word)>> {
+        let lines: Vec<LineId> = if tell.all {
+            self.lines.keys().copied().collect()
+        } else {
+            tell.lines.iter().copied().filter(|line| self.lines.contains_key(line)).collect()
+        };
+        let mut words = Vec::with_capacity(lines.len());
+        for id in lines {
+            self.n = self.n.checked_add(1)?;
+            let seat = self.seat;
+            words.push((id, Word {
+                n: self.n,
+                device: seat.map(|seat| seat.device),
+                act: seat.map(|seat| seat.act),
+                away: seat.is_some_and(|seat| seat.away_until.is_some()),
+                // A lease ends when the line closes, so an away seat never holds one.
+                car: seat.is_some_and(|seat| seat.lease_until.is_some() && seat.away_until.is_none()),
+                seen: self.lines[&id].seen,
+            }));
+        }
+        Some(words)
+    }
 }
 
 #[cfg(test)]

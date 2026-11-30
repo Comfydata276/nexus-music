@@ -13,7 +13,7 @@ use nexus_core::nexus::line::{
     SILENCE_MS, ServerFrame,
 };
 use tokio::sync::{Notify, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout, timeout_at};
 
 use super::{Config, Registration, encode, mailbox::{Mailbox, Stop}};
 use crate::accounts::admit::{Caller, Shown};
@@ -24,9 +24,6 @@ const HEARTBEAT: Duration = Duration::from_millis(HEARTBEAT_MS);
 const SILENCE: Duration = Duration::from_millis(SILENCE_MS);
 const REVALIDATE: Duration = Duration::from_millis(REVALIDATE_MS);
 const TOUCH: Duration = Duration::from_secs(60 * 60);
-/// How often a judged line lets the judge see time pass: the ten seconds away, the fifteen
-/// minutes quiet and the car lease end within this of when they are due.
-const JUDGE_TICK: Duration = Duration::from_millis(250);
 
 pub(crate) struct Live {
     pub accounts: Arc<Accounts>,
@@ -47,6 +44,9 @@ impl Live {
         let Ok(upgrade) = WebSocketUpgrade::from_request_parts(&mut parts, &()).await else {
             return crate::serve::refusal(StatusCode::BAD_REQUEST);
         };
+        if host {
+            self.config.registry.keep_time();
+        }
         let opening = self.accounts.open_line(head, &hash, shown, &self.config, host);
         let (line, caller) = match timeout(ANSWER_DEADLINE, opening).await {
             Ok(Ok(line)) => line,
@@ -141,8 +141,6 @@ async fn run(
     let mut heartbeat = interval_at(opened + HEARTBEAT, HEARTBEAT);
     let mut check_by = opened + REVALIDATE;
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut judge_tick = interval(JUDGE_TICK);
-    judge_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let check = || accounts.admission.check_line(line.key.restore, caller).map_err(stop_for);
     if let Err(stop) = check() {
@@ -172,7 +170,6 @@ async fn run(
                     return discarded_ending(&line.output, stopped).await.unwrap_or(Stop::Stalled);
                 }
             }
-            _ = judge_tick.tick(), if line.host => line.registry.tick(line.key),
             text = line.output.next() => {
                 if let Some(stop) = discarded_ending(&line.output, stopped).await {
                     return stop;
@@ -210,7 +207,8 @@ async fn run(
                 line.output.sent();
                 said_ready = true;
             }
-            message = socket.recv(), if said_ready => {
+            // A judged line is not read until its first word has been written (4.2).
+            message = socket.recv(), if said_ready && (!line.host || line.output.word_written()) => {
                 let now = Instant::now();
                 if now >= silent_at {
                     return ending_if_known(stopped);
@@ -230,7 +228,11 @@ async fn run(
                     // Tungstenite handles the protocol pong as the next read/write is polled.
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     Some(Ok(Message::Close(_))) => return Stop::PeerClosed,
-                    _ => return Stop::Transport,
+                    // A frame the server will not take clears the seat at once; only real
+                    // transport trouble gets the ten seconds (4.3).
+                    Some(Ok(Message::Binary(_))) => return Stop::Unreadable,
+                    Some(Err(error)) => return read_failure(&error),
+                    None => return Stop::Transport,
                 };
                 heard = now;
                 line.output.heard(now);
@@ -263,6 +265,20 @@ async fn run(
     }
 }
 
+
+/// Why a read failed: the connection itself, or a frame the decoder would not take (bytes
+/// that are not UTF-8, a frame over the size limit, a protocol error).
+fn read_failure(error: &axum::Error) -> Stop {
+    use std::error::Error;
+    use tungstenite::Error as Ws;
+    use tungstenite::error::ProtocolError;
+    match error.source().and_then(|inner| inner.downcast_ref::<Ws>()) {
+        // The connection ending without a close frame is the connection failing.
+        Some(Ws::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => Stop::Transport,
+        Some(Ws::Capacity(_) | Ws::Protocol(_) | Ws::Utf8(_) | Ws::AttackAttempt) => Stop::Unreadable,
+        _ => Stop::Transport,
+    }
+}
 
 #[cfg(test)]
 mod tests {

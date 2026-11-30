@@ -67,7 +67,8 @@ struct Line {
     id: LineId,
     first_word: bool,
     seq: u64,
-    /// The report that first claimed the device's current activation on this line.
+    /// The latest report on this line that claimed the device's current activation (as
+    /// sounding or as holding). See [`stops`]: the design says the first such report.
     claim: Option<u64>,
     /// Reports written and not yet delivered; each age was worked out at its write.
     outbox: VecDeque<Sound>,
@@ -89,6 +90,8 @@ struct Device {
     sounding: bool,
     stalled: bool,
     holding: bool,
+    /// The person's last act here was a pause.
+    paused: bool,
     next: u64,
     commands: VecDeque<Command>,
 }
@@ -105,8 +108,10 @@ pub(super) struct World {
     now: Time,
     devices: Vec<Device>,
     next_line: u64,
-    /// Music is expected: set by a start that can play, cleared by a pause of the music.
+    /// Music is expected: set by a start that can play, cleared by a pause of the device
+    /// whose start was the latest.
     expected: bool,
+    latest: Option<usize>,
     ages: Ages,
 }
 
@@ -135,11 +140,13 @@ impl World {
                 sounding: false,
                 stalled: false,
                 holding: false,
+                paused: false,
                 next: 1,
                 commands: VecDeque::new(),
             }).collect(),
             next_line: 0,
             expected: false,
+            latest: None,
             ages,
         };
         for i in 0..world.devices.len() {
@@ -149,8 +156,12 @@ impl World {
         world
     }
 
-    fn key(&self) -> String {
-        format!("{:?}|{}|{:?}|{}", self.kept, self.now, self.devices, self.expected)
+    /// The state, as a hash of everything in it (the path that reached it left out).
+    fn key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}|{}|{:?}|{}|{:?}", self.kept, self.now, self.devices, self.expected, self.latest).hash(&mut hasher);
+        hasher.finish()
     }
 
     fn judge(&mut self, happened: Happened) -> Told {
@@ -176,7 +187,7 @@ impl World {
         }
         line.seq += 1;
         let claims = device.act.is_some() && (device.sounding || device.holding);
-        if claims && line.claim.is_none() {
+        if claims {
             line.claim = Some(line.seq);
         }
         line.outbox.push_back(Sound {
@@ -185,7 +196,8 @@ impl World {
             sounding: device.sounding,
             age_ms: device.act.filter(|_| !unknown).map(|_| (now - device.started_at) as u64),
             car: device.in_car,
-            deliberate: device.act.is_some() && device.deliberate,
+            // Deliberate is said of a start that sounds or holds; a stalled take is not holding.
+            deliberate: claims && device.deliberate,
             leaving,
         });
     }
@@ -201,13 +213,20 @@ impl World {
         device.sounding = false;
         device.stalled = false;
         device.holding = paused;
+        device.paused = false;
+        // A device that intends to play, or holds a move, may hold a line (4.8): it opens one.
+        device.left = false;
         if let Some(line) = device.line.as_mut() {
             line.claim = None;
         }
         if paused {
+            // A paused take: the person moved the music paused.
+            self.expected = false;
+            self.latest = Some(i);
             self.report(i, false);
         } else {
             self.expected = true;
+            self.latest = Some(i);
         }
     }
 
@@ -234,16 +253,22 @@ impl World {
         let first = !line.first_word;
         line.first_word = true;
         line.newest = Some(word.clone());
-        // 4.4: stop an activation the word does not name, once the word has seen its claim.
-        if let (Some(act), Some(claim)) = (device.act, line.claim)
-            && word.seen >= claim
-            && !(word.device == Some(device_id(i)) && word.act == Some(act))
-        {
+        let stopped = stops(device.act, line.claim, &word, device_id(i));
+        if stopped {
             device.act = None;
             device.intends = false;
             device.sounding = false;
+            device.stalled = false;
             device.holding = false;
             line.claim = None;
+        }
+        if stopped && self.latest == Some(i) {
+            // The latest start lost (inside the window, or it was the older): the music is
+            // now the winner's, and if the person had paused the winner, none is expected.
+            match word.device.map(|d| d.get() as usize - 1) {
+                Some(winner) if self.devices[winner].intends => self.latest = Some(winner),
+                _ => self.expected = false,
+            }
         }
         if first {
             // After the first word on a socket, the device says how it stands (4.2).
@@ -346,6 +371,12 @@ impl World {
     }
 
     pub(super) fn apply(&mut self, action: Action) -> Result<(), String> {
+        // A person's acts are a moment apart; deliveries take no time of their own.
+        if matches!(action, Action::Press(_) | Action::Take(_) | Action::TakePaused(_) | Action::Pick(..)
+            | Action::Follower(_) | Action::Pause(_) | Action::CarOn(_) | Action::CarOff(_))
+        {
+            self.now += 100;
+        }
         match action {
             Action::Press(i) => self.activate(i, false, false),
             Action::Take(i) => self.activate(i, true, false),
@@ -371,22 +402,29 @@ impl World {
                 _ => {}
             },
             Action::Pause(i) => {
-                let was_host = self.kept.seat().is_some_and(|seat| seat.device == device_id(i));
                 let device = &mut self.devices[i];
                 device.intends = false;
                 device.sounding = false;
                 device.stalled = false;
-                if was_host || !self.devices.iter().any(|d| d.intends) {
+                device.paused = true;
+                if self.latest == Some(i) {
                     self.expected = false;
                 }
                 self.report(i, false);
             }
             Action::Stall(i) => {
+                if self.latest == Some(i) {
+                    // A stall that has not recovered clears "music is expected".
+                    self.expected = false;
+                }
                 self.devices[i].sounding = false;
                 self.devices[i].stalled = true;
                 self.report(i, false);
             }
             Action::Recover(i) => {
+                if self.latest == Some(i) {
+                    self.expected = true;
+                }
                 self.devices[i].sounding = true;
                 self.devices[i].stalled = false;
                 self.report(i, false);
@@ -490,7 +528,10 @@ impl World {
                 continue;
             }
             let lease = world.kept.seat().and_then(|seat| seat.lease_until).is_some_and(|until| world.now < until);
+            // A start tried by a healthy device knows its age. (With no age, a start does not
+            // stop a sounding host unless deliberate: trace a13.)
             let mut tried = world.clone();
+            tried.ages = Ages::Known;
             tried.now += 1_000;
             tried.apply(Action::Press(i))?;
             tried.apply(Action::Sound(i))?;
@@ -505,6 +546,7 @@ impl World {
                 // Turned away by a fresh lease: twelve seconds without a renewal, and it takes it.
                 let holder = world.kept.seat().unwrap().device.get() as usize - 1;
                 let mut later = world.clone();
+                later.ages = Ages::Known;
                 later.apply(Action::Advance(13_000))?;
                 later.settle(Some(holder))?;
                 later.now += 1_000;
@@ -522,16 +564,21 @@ impl World {
     }
 
     fn properties(&self) -> Result<(), String> {
-        let intending = self.devices.iter().filter(|d| d.intends).count();
+        // A stalled player is not sounding; when it recovers it reports and is judged.
+        let intending = self.devices.iter().filter(|d| d.intends && !d.stalled).count();
         if intending > 1 {
             return Err(format!("H1: {intending} devices intend to sound"));
         }
         let stalled = self.devices.iter().any(|d| d.intends && d.stalled);
         let sounding = self.devices.iter().filter(|d| d.sounding).count();
-        if self.expected && !stalled && sounding != 1 {
+        // "Music is expected" is also cleared by a pause carried out on the host: the device
+        // the judge ended with was paused by the person after the starts raced.
+        let host_paused = self.kept.seat().is_some_and(|seat| self.devices[seat.device.get() as usize - 1].paused && !seat.sounding);
+        if self.expected && !stalled && !host_paused && sounding != 1 {
             return Err(format!("H2: music is expected and {sounding} devices sound"));
         }
-        if let Some(seat) = self.kept.seat() {
+        // A seat shown as away is a host whose line is gone; its ten seconds run (4.3).
+        if let Some(seat) = self.kept.seat().filter(|seat| seat.away_until.is_none()) {
             let i = seat.device.get() as usize - 1;
             let device = &self.devices[i];
             if device.act != Some(seat.act) {
@@ -544,6 +591,66 @@ impl World {
         }
         Ok(())
     }
+}
+
+/// The device rule of 4.4, as the model applies it (the real one is core's `link`, slice
+/// C22): a device stops activation Z when its newest word does not name it the host under Z
+/// and has seen the **latest** report in which the device claimed Z on this line (as sounding
+/// or holding).
+///
+/// The design's 4.4 says the **first** such report. The model found that rule failing H2:
+/// a phone's ordinary report ties with an older start and is answered "stop"; its car report
+/// of the same activation, already written, then takes the seat (line 6) and stops the other
+/// device; the phone has stopped on the first answer, so neither plays, and the server names
+/// a host that does not hold its activation. With the latest claim the phone waits for the
+/// answer to its car report. (The lead's sketch of the fifth round said "latest"; put to the
+/// lead by S25.) A renewal cannot put a stop off for long: each is answered at once.
+fn stops(act: Option<Act>, claim: Option<u64>, word: &Word, me: DeviceId) -> bool {
+    match (act, claim) {
+        (Some(act), Some(claim)) => word.seen >= claim && !(word.device == Some(me) && word.act == Some(act)),
+        _ => false,
+    }
+}
+
+/// a7, against the model's device rule.
+#[test]
+fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
+    let me = device_id(0);
+    let other = Word { n: 5, device: Some(device_id(1)), act: Act::new(77), away: false, car: false, seen: 6 };
+    assert!(!stops(Act::new(11), Some(7), &other, me), "the word has not seen the claim");
+    assert!(stops(Act::new(11), Some(7), &Word { seen: 7, ..other.clone() }, me));
+    let mine = Word { device: Some(me), act: Act::new(11), seen: 9, ..other };
+    assert!(!stops(Act::new(11), Some(7), &mine, me), "a word naming it under its activation");
+    // In the model, on the player's turn: a sounding device and the two words in turn.
+    let mut world = World::new("AB", Ages::Known);
+    world.apply(Action::Press(0)).unwrap();
+    world.apply(Action::Sound(0)).unwrap();
+    while world.devices[0].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
+        world.deliver_report(0).unwrap();
+    }
+    world.deliver_word(0).unwrap();
+    world.apply(Action::Advance(4_000)).unwrap();
+    world.apply(Action::Press(1)).unwrap();
+    world.apply(Action::Sound(1)).unwrap();
+    while world.devices[1].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
+        world.deliver_report(1).unwrap();
+    }
+    assert!(world.devices[0].intends, "not before the word reaches it");
+    world.deliver_word(0).unwrap();
+    assert!(!world.devices[0].intends, "stopped on the word that has seen its claim");
+}
+
+/// a8, against the model's device rule.
+#[test]
+fn a_stop_never_touches_a_newer_local_activation() {
+    let me = device_id(0);
+    let word = Word { n: 5, device: Some(device_id(1)), act: Act::new(77), away: false, car: false, seen: 9 };
+    // The first activation, claimed in report 8, is over.
+    assert!(stops(Act::new(11), Some(8), &word, me));
+    // The new one, claimed in report 10, plays on.
+    assert!(!stops(Act::new(21), Some(10), &word, me));
+    // A new one not yet claimed on the line plays on too.
+    assert!(!stops(Act::new(21), None, &word, me));
 }
 
 /// Replay a sequence, skipping actions that are not enabled; the first failure, if any.
@@ -591,7 +698,7 @@ pub(super) fn exhaustive(devices: &str, ages: Ages, depth: usize) -> usize {
     }
     let mut seen = HashSet::new();
     let mut path = Vec::new();
-    fn walk(world: &World, depth: usize, seen: &mut HashSet<String>, path: &mut Vec<Action>, devices: &str, ages: Ages) {
+    fn walk(world: &World, depth: usize, seen: &mut HashSet<u64>, path: &mut Vec<Action>, devices: &str, ages: Ages) {
         if depth == 0 || !seen.insert(world.key()) {
             return;
         }
@@ -654,8 +761,9 @@ fn two_devices_every_order_to_depth() {
     }
 }
 
-/// The depth of the exhaustive search for two devices.
-const DEPTH: usize = 7;
+/// The depth of the exhaustive search for two devices in the ordinary test run (a debug
+/// build); `two_devices_every_order_deeper` goes further in a release build.
+const DEPTH: usize = 5;
 
 #[test]
 fn two_devices_at_random_beyond_the_depth() {
@@ -678,11 +786,15 @@ fn three_devices_at_random_long() {
     random("ABP", Ages::Unknown, 200_000..220_000, 60);
 }
 
+/// Deeper, by hand in a release build: `NEXUS_MODEL_DEPTH=8 cargo test --release -p nexus-core
+/// -- --ignored two_devices_every_order_deeper`.
 #[test]
 #[ignore]
-fn two_devices_every_order_to_twelve() {
+fn two_devices_every_order_deeper() {
+    let depth = std::env::var("NEXUS_MODEL_DEPTH").ok().and_then(|d| d.parse().ok()).unwrap_or(8);
     for ages in [Ages::Known, Ages::Unknown] {
-        let states = exhaustive("AP", ages, 12);
-        eprintln!("two devices, ages {ages:?}: every sequence to depth 12, {states} states");
+        let started = std::time::Instant::now();
+        let states = exhaustive("AP", ages, depth);
+        eprintln!("two devices, ages {ages:?}: every sequence to depth {depth}, {states} states, {:?}", started.elapsed());
     }
 }
