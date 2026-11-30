@@ -1646,7 +1646,9 @@ fn fresh_output(last: Option<Output>, playing: bool, tokens: [u64; 2], sample: O
         Some(Some((token, at))) if token != 0 && tokens.contains(&token) => Some(match last {
             Some(last) if last.token == token && at > last.at => Output { token, at, moved_ms: Some(now_ms) },
             Some(last) if last.token == token => Output { at, ..last },
-            _ => Output { token, at, moved_ms: None },
+            // Another track the player means (the run-on into the next song, a crossfade):
+            // output that was moving a moment ago carries on moving; else wait to see it move.
+            _ => Output { token, at, moved_ms: last.and_then(|last| last.moved_ms).filter(|moved| now_ms.saturating_sub(*moved) <= FRESH_MS) },
         }),
         Some(_) => None,
     };
