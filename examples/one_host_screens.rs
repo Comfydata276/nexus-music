@@ -38,11 +38,14 @@ fn queue() -> Vec<Track> {
 }
 
 fn themed(window: &MainWindow, mini: &MiniPlayer, theme: &str) {
-    // From `THEMES` in src/config.rs: the default, and Graphite (its accent is near white).
-    let (base, panel, raised, overlay, text, muted, faint, accent, bright, on, warm) = if theme == "graphite" {
-        (0x0a0a0b, 0x131315, 0x1e1e21, 0x28282c, 0xf4f4f5, 0xa1a1aa, 0x6b6b74, 0xd4d4d8, 0xf4f4f5, 0x18181b, 0xf5b85c)
-    } else {
-        (0x0b0811, 0x14101d, 0x1e182b, 0x251e35, 0xf3effa, 0xa89fbb, 0x6f6783, 0x8b5cf6, 0xa98bfb, 0x150c2b, 0xf5b85c)
+    // From `THEMES` in src/config.rs.
+    let (base, panel, raised, overlay, text, muted, faint, accent, bright, on, warm) = match theme {
+        "green" => (0x000000, 0x121212, 0x1f1f1f, 0x2a2a2a, 0xffffff, 0xb3b3b3, 0x6a6a6a, 0x1db954, 0x1ed760, 0x04130a, 0x1ed760),
+        "ember" => (0x0e0907, 0x17100c, 0x241811, 0x2f2017, 0xfbf3ec, 0xc2ab98, 0x7f6b5c, 0xf97316, 0xfb923c, 0x2a1203, 0xfbbf24),
+        "ocean" => (0x070b12, 0x0e1420, 0x172033, 0x1e2a42, 0xeef3fb, 0x9fb0c9, 0x647692, 0x3b82f6, 0x60a5fa, 0x06142e, 0xf5b85c),
+        "rose" => (0x110810, 0x1b0f18, 0x291724, 0x341d2e, 0xfbeff6, 0xc4a4b7, 0x866b7b, 0xec4899, 0xf472b6, 0x2d0a1c, 0xf5b85c),
+        "graphite" => (0x0a0a0b, 0x131315, 0x1e1e21, 0x28282c, 0xf4f4f5, 0xa1a1aa, 0x6b6b74, 0xd4d4d8, 0xf4f4f5, 0x18181b, 0xf5b85c),
+        _ => (0x0b0811, 0x14101d, 0x1e182b, 0x251e35, 0xf3effa, 0xa89fbb, 0x6f6783, 0x8b5cf6, 0xa98bfb, 0x150c2b, 0xf5b85c),
     };
     let c = |rgb: u32| slint::Color::from_argb_encoded(0xff00_0000 | rgb);
     for t in [window.global::<Theme>(), mini.global::<Theme>()] {
@@ -141,6 +144,10 @@ fn open_queue(window: &MainWindow, wide: bool) {
 
 /// Puts the window in `state`. Returns false for a name it does not know.
 fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> bool {
+    #[cfg(not(w21_base))]
+    if let Some(op) = state.strip_prefix("op-") {
+        return operate(window, op);
+    }
     reset(window, mini);
     let linked = window.global::<Linked>();
     let player = window.global::<Player>();
@@ -173,12 +180,19 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
     let player = window.global::<Player>();
     let settings = window.global::<Settings>();
     linked.set_one_host(true);
+    // "@long": a 40-character name; "@wide": 38 wide characters.
+    let (state, phone) = match state.split_once('@') {
+        Some((state, "long")) => (state, "Jeremy's Samsung Galaxy S26 Ultra (Work)"),
+        Some((state, "wide")) => (state, "ジェレミーのギャラクシーＳ２６ウルトラ・仕事用の電話・リビングルームの棚の上"),
+        Some((state, "huge")) => (state, "Jeremy's Samsung Galaxy S26 Ultra (Work) in the living room on the shelf by the TV"),
+        Some(_) => return false,
+        None => (state, "Jeremy's S26 Ultra"),
+    };
     let (state, fallback) = match state.strip_suffix("+fallback") {
         Some(state) => (state, true),
         None => (state, false),
     };
     linked.set_no_strip(fallback);
-    let phone = "Jeremy's S26 Ultra";
     let others = |tappable: bool| vec![
         row("p2", "Study PC", "Nothing playing", false, tappable),
     ];
@@ -306,6 +320,43 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
     true
 }
 
+/// Changes made to the state already shown, without resetting it, for keyboard walks.
+#[cfg(not(w21_base))]
+fn operate(window: &MainWindow, op: &str) -> bool {
+    use slint::Model;
+    let linked = window.global::<Linked>();
+    let rows: Vec<HostDevice> = linked.get_play_on().iter().collect();
+    match op {
+        "close" => linked.set_open(false),
+        // The same rows in a new model, one of them with new words, as an app refresh would.
+        "refresh-rows" => {
+            let mut rows = rows;
+            if let Some(last) = rows.last_mut() { last.about = "Something else now".into(); }
+            linked.set_play_on(ModelRc::new(VecModel::from(rows)));
+        }
+        // The rows' own model changed in place, as an app that updates rows would.
+        "update-row" => {
+            let model = linked.get_play_on();
+            let Some(vec) = model.as_any().downcast_ref::<VecModel<HostDevice>>() else { return false };
+            let last = vec.row_count().saturating_sub(1);
+            if let Some(mut row) = vec.row_data(last) {
+                row.about = "Something else now".into();
+                vec.set_row_data(last, row);
+            }
+        }
+        "drop-row" => linked.set_play_on(ModelRc::new(VecModel::from(rows[..rows.len().saturating_sub(1)].to_vec()))),
+        "clear-trouble" => { linked.set_trouble("".into()); linked.set_offer("".into()); }
+        "host-gone" => {
+            linked.set_host_name("".into());
+            linked.set_device_line("".into());
+            linked.set_trouble("".into());
+            linked.set_offer("".into());
+        }
+        _ => return false,
+    }
+    true
+}
+
 #[cfg(not(w21_base))]
 fn set_tracks(rows: Vec<Track>) -> ModelRc<Track> {
     ModelRc::new(VecModel::from(rows))
@@ -316,6 +367,25 @@ fn main() -> Result<(), slint::PlatformError> {
     let mini = MiniPlayer::new()?;
     let control = std::env::var("ONE_HOST_CONTROL").expect("ONE_HOST_CONTROL names the control file");
     let shown: Rc<RefCell<String>> = Rc::default();
+    // Each callback the screens fire is appended to "<control>.events", for keyboard walks.
+    #[cfg(not(w21_base))]
+    {
+        let events = format!("{control}.events");
+        let log = move |line: String| {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&events) {
+                let _ = writeln!(file, "{line}");
+            }
+        };
+        let linked = window.global::<Linked>();
+        let l = log.clone();
+        linked.on_pick(move |place| l(format!("pick {place}")));
+        let l = log.clone();
+        linked.on_pick_here(move || l("pick-here".into()));
+        let l = log.clone();
+        linked.on_take_offer(move || l("take-offer".into()));
+        linked.on_opened(move || log("opened".into()));
+    }
     let timer = slint::Timer::default();
     {
         let window = window.as_weak();

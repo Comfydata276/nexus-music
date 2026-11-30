@@ -1122,8 +1122,8 @@ export component QueuePanel inherits Rectangle {
                             color: Theme.muted;
                             font-size: 11px;
                             font-weight: 600;
-                            // (Steer mode keeps today's layout, which overflows at 820 wide.)
-                            overflow: Linked.one-host ? elide : clip;
+                            // Elided, so the button keeps its room in a narrow panel.
+                            overflow: elide;
                         }
 
                         Text {
@@ -1138,7 +1138,7 @@ export component QueuePanel inherits Rectangle {
                         alignment: center;
                         TextButton {
                             text: Linked.one-host ? "Play here" : "Continue here";
-                            compact: Linked.one-host;
+                            compact: true;
                             clicked => { Player.continue-here(); }
                         }
                     }
@@ -1489,6 +1489,14 @@ export component ConnectPanel inherits Rectangle {
     }
 }
 
+// One-host mode: where the keyboard is, when it is on something that can be removed while
+// it has it (Slint then leaves the window with no keyboard at all; app.slint takes it back).
+export global KeyHome {
+    in-out property <bool> in-connect;
+    in-out property <bool> on-strip;
+    in-out property <bool> on-offer;
+}
+
 // One-host mode (design D2 3.2): a row of Connect's list.
 component HostRowView inherits Rectangle {
     in property <HostDevice> device;
@@ -1500,14 +1508,30 @@ component HostRowView inherits Rectangle {
 
     property <bool> can-click: root.device.tappable && !root.device.moving && !root.top;
     height: root.device.update == "" && root.device.about == "" ? 44px : root.device.update == "" ? 54px : 78px;
-    background: row.has-hover && root.can-click ? Theme.hover : transparent;
+    background: (row.has-hover || keys.has-focus) && root.can-click ? Theme.hover : transparent;
     border-radius: 7px;
+    border-width: keys.has-focus ? 1px : 0px;
+    border-color: Theme.accent-bright;
     opacity: root.away ? 0.55 : 1;
     accessible-role: button;
     accessible-label: root.device.name + (root.device.about == "" ? "" : ", " + root.device.about)
         + (root.device.update == "" ? "" : ". " + root.device.update) + (root.top ? ", playing here" : "");
     accessible-enabled: root.can-click;
     accessible-action-default => { if root.can-click { root.clicked(); } }
+
+    // Tab reaches a row that can be clicked; Enter or Space chooses it.
+    keys := FocusScope {
+        enabled: root.can-click;
+        focus-gained(reason) => { KeyHome.in-connect = true; }
+        focus-lost(reason) => { KeyHome.in-connect = false; }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     row := TouchArea {
         enabled: root.can-click;
@@ -1714,7 +1738,10 @@ export component HostConnectPanel inherits Rectangle {
 // One-host mode: the accent strip along the bottom of the window while another device is the
 // host (design D2 3.2), or carrying the words for a press that did not get through.
 export component DeviceStrip inherits Rectangle {
-    background: Theme.accent;
+    // Black on the accent: at least 4.9:1 in every theme (the theme's on-accent is 4.4:1 on
+    // Violet's accent, under the 4.5:1 small text needs).
+    property <color> ink: #000000;
+    background: strip.has-hover && !Linked.dimmed ? Theme.accent.brighter(0.12) : Theme.accent;
     opacity: Linked.dimmed && Linked.offer == "" ? 0.5 : 1;
     accessible-role: button;
     accessible-label: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
@@ -1726,6 +1753,20 @@ export component DeviceStrip inherits Rectangle {
         }
     }
 
+    keys := FocusScope {
+        enabled: !Linked.dimmed;
+        focus-gained(reason) => { KeyHome.on-strip = true; }
+        focus-lost(reason) => { KeyHome.on-strip = false; }
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " {
+                Linked.open = true;
+                Linked.opened();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
     strip := TouchArea {
         enabled: !Linked.dimmed;
         mouse-cursor: pointer;
@@ -1733,6 +1774,11 @@ export component DeviceStrip inherits Rectangle {
             Linked.open = true;
             Linked.opened();
         }
+    }
+
+    if keys.has-focus: Rectangle {
+        border-width: 2px;
+        border-color: root.ink;
     }
 
     HorizontalLayout {
@@ -1746,14 +1792,14 @@ export component DeviceStrip inherits Rectangle {
             Icon {
                 source: Linked.playing-on.phone ? Icons.smartphone : Icons.monitor;
                 size: 13px;
-                tint: Theme.on-accent;
+                tint: root.ink;
             }
         }
 
         Text {
             text: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
             accessible-role: none;
-            color: Theme.on-accent;
+            color: root.ink;
             font-size: 12px;
             font-weight: 600;
             vertical-alignment: center;
@@ -1766,10 +1812,24 @@ export component DeviceStrip inherits Rectangle {
                 height: 18px;
                 width: offer-label.preferred-width + 16px;
                 border-radius: 9px;
-                background: offer.has-hover ? Theme.on-accent.with-alpha(0.28) : Theme.on-accent.with-alpha(0.16);
+                // A dark pill with light words: at least 16:1 in every theme.
+                background: offer.has-hover || offer-keys.has-focus ? Theme.on-accent.brighter(0.8) : Theme.on-accent;
+                border-width: offer-keys.has-focus ? 1px : 0px;
+                border-color: Theme.text;
                 accessible-role: button;
                 accessible-label: Linked.offer;
                 accessible-action-default => { Linked.take-offer(); }
+                offer-keys := FocusScope {
+                    focus-gained(reason) => { KeyHome.on-offer = true; }
+                    focus-lost(reason) => { KeyHome.on-offer = false; }
+                    key-pressed(event) => {
+                        if event.text == Key.Return || event.text == " " {
+                            Linked.take-offer();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
                 offer := TouchArea {
                     mouse-cursor: pointer;
                     clicked => { Linked.take-offer(); }
@@ -1777,7 +1837,7 @@ export component DeviceStrip inherits Rectangle {
                 offer-label := Text {
                     text: Linked.offer;
                     accessible-role: none;
-                    color: Theme.on-accent;
+                    color: Theme.text;
                     font-size: 12px;
                     font-weight: 700;
                 }
@@ -1884,7 +1944,7 @@ export component PlayerBar inherits Rectangle {
                     font-size: 11px;
                     font-weight: 600;
                     max-height: 26px;
-                    wrap: Linked.steering != "" || self.elsewhere ? word-wrap : no-wrap;
+                    wrap: Linked.steering != "" ? word-wrap : no-wrap;
                     overflow: elide;
                     accessible-label: self.elsewhere || Linked.steering != "" ? self.text : self.waiting != "" ? self.waiting : "Audio format: " + Player.format;
 
@@ -2037,6 +2097,9 @@ export component PlayerBar inherits Rectangle {
                     overflow: elide;
                 }
                 if Linked.offer != "": LinkText {
+                    // The words elide, never the offer.
+                    min-width: self.preferred-width;
+                    keyboard: true;
                     text: Linked.offer;
                     font-size: 12px;
                     ink: Theme.text;
