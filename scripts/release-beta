@@ -5,8 +5,11 @@
 # every version published so far, commit and push this branch first.
 # Usage: scripts/release-beta [--dry-run] <file with release notes>
 #   --dry-run  makes every check, then says what it would build and publish, and stops.
+# The beta is built in its own checkout of the pushed commit (target/release-beta-checkout,
+# kept between runs so the next build is quicker), never from files that may be edited.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+root="$(pwd)"
 fail() { echo "$*" >&2; exit 1; }
 dry=""
 if [ "${1:-}" = "--dry-run" ]; then dry=1; shift; fi
@@ -27,64 +30,78 @@ case "$origin" in
   *) fail "This checkout's origin is ${origin:-not set}, not github.com/$repo, where the app looks for updates." ;;
 esac
 export GH_REPO="$repo" GH_HOST=github.com
-version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "The version in Cargo.toml ($version) isn't three numbers, so the updater would pass it over." >&2
-  exit 1
-fi
 
-if [ -n "$(git status --porcelain)" ]; then
-  echo "There are uncommitted changes. Commit them before releasing." >&2
-  exit 1
-fi
-branch="$(git symbolic-ref --quiet --short HEAD)" || {
-  echo "This checkout isn't on a branch. Check out the branch the beta is built from." >&2
-  exit 1
-}
+[ -z "$(git status --porcelain)" ] || fail "There are uncommitted changes. Commit them before releasing."
+branch="$(git symbolic-ref --quiet --short HEAD)" || fail "This checkout isn't on a branch. Check out the branch the beta is built from."
+# Everything from here is about this one commit, whatever happens to the checkout.
 commit="$(git rev-parse HEAD)"
+version="$(git show "$commit:Cargo.toml" | grep -m1 '^version' | cut -d'"' -f2)"
+[[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+  || fail "The version in Cargo.toml ($version) isn't three plain numbers, so the updater would pass it over."
+tag="v$version"
+
 # The branch itself (refs/heads/), never a tag of the same name.
 heads="$(git ls-remote origin "refs/heads/$branch")" || fail "Couldn't ask GitHub for its branches. Nothing was published."
 pushed="$(awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }' <<<"$heads")"
 [ -n "$pushed" ] || fail "Branch $branch isn't on GitHub. Push it before releasing."
 [ "$pushed" = "$commit" ] || fail "This commit isn't what's on GitHub's $branch branch. Push it before releasing."
-if gh release view "v$version" --repo "$repo" >/dev/null 2>&1; then
-  echo "Version $version is already released. Bump the version in Cargo.toml." >&2
-  exit 1
-fi
-set +e
-git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null
-tagged=$?
-set -e
-if [ "$tagged" -eq 0 ]; then
-  echo "Version $version already has a tag on GitHub (a beta, perhaps). Bump the version in Cargo.toml." >&2
-  exit 1
-elif [ "$tagged" -ne 2 ]; then
-  echo "Couldn't ask GitHub for its tags. Nothing was published." >&2
-  exit 1
-fi
 
+# The tag on GitHub, exactly: its commit, empty when there is none.
+remote_tag() {
+  local found
+  found="$(git ls-remote origin "refs/tags/$tag")" || fail "Couldn't ask GitHub for its tags. Nothing was published."
+  awk -v ref="refs/tags/$tag" '$2 == ref { print $1 }' <<<"$found"
+}
+if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+  fail "Version $version is already released. Bump the version in Cargo.toml."
+fi
+[ -z "$(remote_tag)" ] || fail "Version $version already has a tag on GitHub (a beta, perhaps). Bump the version in Cargo.toml."
+
+checkout="$root/target/release-beta-checkout"
 title="Nexus Music $version (beta)"
-files=("dist/NexusMusic-Setup-$version.exe" "dist/NexusMusic-$version-portable.exe")
-publish=(gh release create "v$version" "${files[@]}" --repo "$repo" --target "$commit" --prerelease --latest=false
+files=("$checkout/dist/NexusMusic-Setup-$version.exe" "$checkout/dist/NexusMusic-$version-portable.exe")
+claim=(git push --porcelain origin "$commit:refs/tags/$tag" "--force-with-lease=refs/tags/$tag:")
+publish=(gh release create "$tag" "${files[@]}" --repo "$repo" --verify-tag --prerelease --latest=false
   --title "$title" --notes-file "$notes")
 if [ -n "$dry" ]; then
-  echo "All checks passed for $version at $commit on $branch. Would now run:"
+  echo "All checks passed for $version at $commit on $branch. Would now, in $checkout at $commit, run:"
   echo "  scripts/check"
   echo "  scripts/dx cargo test --workspace --quiet"
   echo "  DX_DOCKER_ARGS=\"-e NEXUS_BUILD_CHANNEL=beta\" scripts/package-windows"
+  echo "then claim the tag (only if GitHub has none) and publish:"
+  printf ' %q' "${claim[@]}"; echo
   printf ' %q' "${publish[@]}"; echo
   exit 0
 fi
 
-# Nothing is published that doesn't build cleanly and pass its tests.
-scripts/check
-scripts/dx cargo test --workspace --quiet
-
-# The build says it is a beta (About shows "(beta)" after the version).
-DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} -e NEXUS_BUILD_CHANNEL=beta" scripts/package-windows
-# The tag goes on the commit that was built, whatever has been pushed since.
-if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD)" != "$commit" ]; then
-  echo "The source changed while the beta was being built. Nothing was published." >&2
-  exit 1
+# A checkout of exactly this commit, apart from this one.
+git worktree prune
+if [ -e "$checkout/.git" ]; then
+  git -C "$checkout" checkout -q --force --detach "$commit"
+  git -C "$checkout" clean -qfdx -e /target
+else
+  rm -rf "$checkout"
+  git worktree add -q --force --detach "$checkout" "$commit"
 fi
-"${publish[@]}"
+built_from() {
+  [ "$(git -C "$checkout" rev-parse HEAD)" = "$commit" ] && [ -z "$(git -C "$checkout" status --porcelain)" ]
+}
+built_from || fail "The build's checkout isn't $commit as committed. Nothing was published."
+
+# Nothing is published that doesn't build cleanly and pass its tests.
+(
+  cd "$checkout"
+  scripts/check
+  scripts/dx cargo test --workspace --quiet
+  # The build says it is a beta (About shows "(beta)" after the version).
+  DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} -e NEXUS_BUILD_CHANNEL=beta" scripts/package-windows
+)
+built_from || fail "The source changed while the beta was being built. Nothing was published."
+for file in "${files[@]}"; do [ -s "$file" ] || fail "The build left no $file. Nothing was published."; done
+
+# The tag is made on GitHub only if there is none, at this commit; if one appeared during
+# the build, nothing is published.
+"${claim[@]}" >/dev/null 2>&1 \
+  || fail "Version $version's tag appeared on GitHub during the build, or couldn't be made. Nothing was published."
+[ "$(remote_tag)" = "$commit" ] || fail "GitHub's tag $tag isn't at $commit. Nothing was published."
+"${publish[@]}" || fail "The tag $tag is on GitHub at $commit, but the release wasn't made. Run gh release create for that tag by hand, or bump the version."
