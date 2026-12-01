@@ -885,6 +885,9 @@ pub struct Shown {
     pub row: String,
     /// Who is signed in, when someone is: "Ada (ada@example.org)".
     pub who: Option<String>,
+    /// The same account as the list of devices names it, telling two accounts apart: the
+    /// email ("ada@example.org"), or the name when there is no email.
+    pub signed_in_as: Option<String>,
     /// A sentence about the music login, when there is something to say (6.3, 9.4).
     pub music: Option<String>,
     /// A music sign-in problem the person can act on now.

@@ -1701,6 +1701,7 @@ fn show(shown: Shown) {
     }
     settings.set_nexus_row(shown.row.as_str().into());
     settings.set_nexus_who(shown.who.clone().unwrap_or_default().into());
+    settings.set_nexus_signed_in_as(shown.signed_in_as.clone().unwrap_or_default().into());
     let music_message = shown.music.as_deref().unwrap_or_default();
     if shown.music_needs_attention && app.get_signed_in() && settings.get_nexus_music() != music_message {
         crate::controller::with(|ctl| ctl.toast_note(music_message));

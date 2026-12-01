@@ -1367,9 +1367,9 @@ export component ConnectPanel inherits Rectangle {
             }
         }
 
-        // Whose devices these are: the account signed in, as Settings names it (W25).
-        if App.nexus-signed-in && Settings.nexus-who != "": Text {
-            text: "Devices signed in as " + Settings.nexus-who;
+        // Whose devices these are: the account's email, which tells two accounts apart (W25).
+        if App.nexus-signed-in && Settings.nexus-signed-in-as != "": Text {
+            text: "Signed in as " + Settings.nexus-signed-in-as;
             color: Theme.muted;
             font-size: 12px;
             overflow: elide;
@@ -1644,9 +1644,9 @@ export component HostConnectPanel inherits Rectangle {
             }
         }
 
-        // Whose devices these are: the account signed in, as Settings names it (W25).
-        if App.nexus-signed-in && Settings.nexus-who != "": Text {
-            text: "Devices signed in as " + Settings.nexus-who;
+        // Whose devices these are: the account's email, which tells two accounts apart (W25).
+        if App.nexus-signed-in && Settings.nexus-signed-in-as != "": Text {
+            text: "Signed in as " + Settings.nexus-signed-in-as;
             color: Theme.muted;
             font-size: 12px;
             overflow: elide;

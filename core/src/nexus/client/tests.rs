@@ -501,6 +501,7 @@ fn signing_in_asks_hello_at_the_typed_origin_then_signs_in_and_keeps_one_thing()
     let shown = rig.shown();
     assert_eq!(shown.screen, Screen::SignedIn);
     assert_eq!(shown.who.as_deref(), Some("Ada (ada@example.org)"));
+    assert_eq!(shown.signed_in_as.as_deref(), Some("ada@example.org"));
     assert_eq!(shown.notice.as_deref(), Some("What you play is recorded."));
     assert_eq!(shown.row, "Nexus server: connected");
 
@@ -3492,4 +3493,11 @@ fn a_cleared_pc_name_uses_the_same_default_as_a_new_device() {
     assert_eq!(App::pc_name("  Studio  ", "MUSIC-PC").as_str(), "Studio");
     assert_eq!(App::pc_name("   ", "MUSIC-PC").as_str(), "MUSIC-PC");
     assert_eq!(App::pc_name("", "").as_str(), "Windows PC");
+}
+
+#[test]
+fn the_list_of_devices_names_the_account_by_its_email_or_else_its_name() {
+    assert_eq!(super::machine::signed_in_as("Ada", "ada@example.org"), "ada@example.org");
+    assert_eq!(super::machine::signed_in_as("Ada", ""), "Ada");
+    assert_eq!(super::machine::signed_in_as("Ada", "  "), "Ada");
 }
