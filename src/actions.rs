@@ -165,6 +165,9 @@ impl Controller {
             return;
         }
         self.retrying.set(true);
+        // The person is waiting for the server (C32): an unverified Nexus session is checked
+        // at once too.
+        crate::nexus::person_waiting();
         self.ui.global::<ui::App>().set_offline_label(self.offline_label().into());
         self.request(
             |client| client.ping(),

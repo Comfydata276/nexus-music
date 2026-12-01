@@ -2526,8 +2526,18 @@ impl Controller {
         self.navigate_with(route, None);
     }
 
+    /// A page the person opened or refreshed that shows what the Nexus server holds: the
+    /// person is waiting for the server (C32). Stats, Requests, a search (its part from outside
+    /// the library) and the pages of music outside it.
+    pub(crate) fn person_waits_for(&self, route: Option<&Route>) {
+        if route.is_some_and(shows_the_server) {
+            crate::nexus::person_waiting();
+        }
+    }
+
     /// Navigates, drawing `hint` straight away if the page itself isn't cached yet.
     pub fn navigate_with(self: &Rc<Self>, route: Route, hint: Option<PageData>) {
+        self.person_waits_for(Some(&route));
         {
             let mut nav = self.nav.borrow_mut();
             let scroll = self.ui.global::<ui::View>().get_scroll_y();
@@ -2569,6 +2579,7 @@ impl Controller {
             let entry = &nav.history[nav.index];
             (entry.route.clone(), entry.scroll)
         };
+        self.person_waits_for(Some(&route));
         self.show(route, scroll, false, None);
     }
 
@@ -4024,7 +4035,10 @@ impl Controller {
             with(|ctl| ctl.step(1));
         });
         app.on_refresh(|| {
-            with(|ctl| ctl.refresh());
+            with(|ctl| {
+                ctl.person_waits_for(ctl.current_route().as_ref());
+                ctl.refresh();
+            });
         });
         app.on_undo(|| {
             with(|ctl| ctl.undo_last());
@@ -4384,7 +4398,10 @@ impl Controller {
             });
         });
         view.on_offers_refresh(|| {
-            with(|ctl| ctl.refresh());
+            with(|ctl| {
+                ctl.person_waits_for(ctl.current_route().as_ref());
+                ctl.refresh();
+            });
         });
         view.on_offer_request(|index| {
             with(|ctl| {
@@ -4673,6 +4690,73 @@ mod tests {
             assert!(super::read_page(&path).is_none(), "{}", String::from_utf8_lossy(cut));
         }
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// A page that shows what the Nexus server holds (C32): opening or refreshing it is the person
+/// waiting for the server.
+fn shows_the_server(route: &Route) -> bool {
+    matches!(route, Route::Stats(_) | Route::Requests | Route::Search(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_))
+}
+
+#[cfg(test)]
+mod person_waiting_tests {
+    use super::*;
+
+    #[test]
+    fn the_pages_that_show_the_server_are_the_ones_the_person_waits_on() {
+        for route in [Route::Stats(0), Route::Requests, Route::Search("pine".into())] {
+            assert!(shows_the_server(&route), "{route:?}");
+        }
+        for route in [Route::Home, Route::Settings, Route::NowPlaying, Route::Lyrics] {
+            assert!(!shows_the_server(&route), "{route:?}");
+        }
+    }
+
+    /// The source of the functions named, each from its `fn` line to the next line that
+    /// closes a function at its indent.
+    fn body(source: &str, name: &str) -> String {
+        let start = source.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name}"));
+        let line_start = source[..start].rfind('\n').map_or(0, |at| at + 1);
+        let indent = &source[line_start..start];
+        let indent: String = indent.chars().take_while(|c| c.is_whitespace()).collect();
+        let end = source[start..].find(&format!("\n{indent}}}\n")).map_or(source.len(), |at| start + at);
+        source[start..end].to_owned()
+    }
+
+    /// C32: the person waiting is said only at presses (a page opened, moved to in history or
+    /// refreshed; Connect opened; the devices list, forcing out, the password; Try again),
+    /// never by a timer or an answer: the Requests and Stats refresh timers, the session's
+    /// change and the pages filled in after it say nothing of the person.
+    #[test]
+    fn the_person_waiting_is_said_at_presses_and_never_by_a_timer() {
+        let controller = include_str!("controller.rs");
+        let listening = include_str!("listening.rs");
+        let requests = include_str!("requests.rs");
+        let signin = include_str!("nexus/signin.rs");
+        let nexus = include_str!("nexus/mod.rs");
+        let actions = include_str!("actions.rs");
+        for name in ["navigate_with", "step"] {
+            assert!(body(controller, name).contains("self.person_waits_for("), "{name}");
+        }
+        let app = controller.split_once("mod person_waiting_tests").unwrap().0;
+        assert_eq!(app.matches("ctl.person_waits_for(ctl.current_route().as_ref());").count(), 2, "the two refresh presses");
+        assert!(body(nexus, "request_link_devices").contains("signin::person_waiting();"), "Connect opened");
+        for press in ["on_load_devices", "on_force_out", "on_change_password"] {
+            let at = signin.find(&format!("settings.{press}(")).unwrap();
+            let next = signin[at..].find("let weak").map_or(signin.len(), |end| at + end);
+            assert!(signin[at..next].contains("person_waiting();"), "{press}");
+        }
+        assert!(body(actions, "retry_connection").contains("crate::nexus::person_waiting();"), "Try again");
+        for (source, name) in [(controller, "tick_requests"), (controller, "refresh"), (controller, "show"), (listening, "refresh_visible"),
+            (listening, "session_changed"), (listening, "show"), (requests, "refresh")]
+        {
+            let text = body(source, name);
+            assert!(!text.contains("person_wait"), "{name} says the person is waiting");
+        }
+        // Every place that says it (with the two functions that pass it on), and no other.
+        let said: Vec<usize> = [app, listening, requests, signin, nexus, actions].iter().map(|source| source.matches("person_waiting()").count()).collect();
+        assert_eq!(said, [1, 0, 0, 4, 3, 1], "person_waiting() is said somewhere new: check it is a press");
     }
 }
 

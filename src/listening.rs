@@ -102,6 +102,7 @@ thread_local! {
     static READ: RefCell<Option<Read>> = const { RefCell::new(None) };
     static DELETE_OWNER: RefCell<Option<Context>> = const { RefCell::new(None) };
     static TIMER: slint::Timer = slint::Timer::default();
+    static CHECKING_TIMER: slint::Timer = slint::Timer::default();
 }
 
 pub(crate) fn install(window: &ui::MainWindow) {
@@ -203,7 +204,16 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_uploa
         None if ctl.ui.global::<ui::App>().get_nexus_signed_in() => stats::UNREACHABLE,
         None => stats::SIGN_IN,
         Some(now) if now.offline => stats::OFFLINE,
-        Some(now) if !now.verified => stats::UNREACHABLE,
+        // The person opened or refreshed it a moment ago and core is checking the session
+        // (C32): it says so, and looks again when that check has had its time; the session
+        // verified, `session_changed` shows the figures.
+        Some(now) if !now.verified => match crate::nexus::person_checking() {
+            Some(left) => {
+                recheck_after(left);
+                stats::CHECKING
+            }
+            None => stats::UNREACHABLE,
+        },
         Some(_) if !crate::nexus::stats_overview_supported() => stats::UPDATE_SERVER,
         Some(now) => {
             let key = key(now, period);
@@ -221,6 +231,17 @@ pub(crate) fn show(ctl: &Rc<Controller>, period: usize, scroll: f32, after_uploa
         }
     };
     ctl.render_stats(period, scroll, None, status, None);
+}
+
+/// Stats again once the person's check has had its time, if they are still on it (C32).
+fn recheck_after(left: Duration) {
+    CHECKING_TIMER.with(|timer| timer.start(slint::TimerMode::SingleShot, left, || {
+        with(|ctl| {
+            if let Some(Route::Stats(period)) = ctl.current_route() {
+                show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
+            }
+        });
+    }));
 }
 
 pub(crate) fn leave() {

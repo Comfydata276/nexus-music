@@ -686,15 +686,22 @@ pub fn install(ui: &ui::MainWindow) {
     });
     let settings = ui.global::<ui::Settings>();
     let weak = ui.as_weak();
-    settings.on_load_devices(move || press_on(&weak, Press::OpenDevices));
+    // Each of these is the person waiting for the server (C32): said first, so that an
+    // unverified session is checked at once.
+    settings.on_load_devices(move || {
+        person_waiting();
+        press_on(&weak, Press::OpenDevices);
+    });
     let weak = ui.as_weak();
     settings.on_force_out(move |id| {
         if let Ok(device) = id.parse() {
+            person_waiting();
             press_on(&weak, Press::ForceOut { device });
         }
     });
     let weak = ui.as_weak();
     settings.on_change_password(move |current, new, again| {
+        person_waiting();
         press_on(&weak, Press::ChangePassword { current: Typed::new(&current), new: Typed::new(&new), again: Typed::new(&again) });
     });
     // What the last sign-in left, on the sign-in screen at once (nothing is asked for it).
@@ -765,6 +772,28 @@ fn submit_sign_in(weak: &slint::Weak<ui::MainWindow>, press: Press) {
         app.set_login_busy(true);
     }
 }
+
+/// When the person last said they were waiting for the server (C32).
+static PERSON_WAITED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// The person is waiting for the server now (C32): told to core, which decides whether to ask.
+pub(super) fn person_waiting() {
+    if NOT_KEPT.load(Ordering::SeqCst) {
+        return;
+    }
+    *PERSON_WAITED.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+    tell(Happened::Pressed(Press::WaitingForServer));
+}
+
+/// Within core's ten seconds for its check, and one more, of the person saying so: how long
+/// is left.
+pub(super) fn person_checking() -> Option<Duration> {
+    PERSON_WAITED.lock().unwrap_or_else(|poison| poison.into_inner())
+        .and_then(|at| PERSON_CHECKING.checked_sub(at.elapsed())).filter(|left| !left.is_zero())
+}
+
+/// How long a screen says it is checking after the person waited (C32).
+const PERSON_CHECKING: Duration = Duration::from_millis(core::HELLO_WITHIN_MS + 1_000);
 
 fn press_on(_weak: &slint::Weak<ui::MainWindow>, press: Press) {
     if NOT_KEPT.load(Ordering::SeqCst) {
