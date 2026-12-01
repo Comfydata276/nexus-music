@@ -12,7 +12,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Entry, Full, Handed, LiveAsk, Want},
     news::News,
@@ -95,6 +95,48 @@ pub(crate) struct Link {
     news: RefCell<News>,
     telling: RefCell<VecDeque<LivePeer>>,
     pub(crate) host: HostDrive,
+    /// The notice at the foot of Connect about something that just happened (core's `Say`):
+    /// its life is the app's (W27). The timer ends its reading time.
+    note: RefCell<Option<LinkNote>>,
+    note_timer: slint::Timer,
+}
+
+/// A notice in Connect, and what it was said about, to know when that has changed.
+#[derive(Debug, Clone, PartialEq)]
+struct LinkNote {
+    serial: u64,
+    shown_ms: u64,
+    /// The device it names, and that device's line in the list when it was said.
+    about: Option<(u64, String)>,
+    /// What this PC's player showed when it was said: the song and whether it played.
+    here: (String, bool),
+}
+
+/// How long a notice about something that just happened stays to be read: 3 s and 80 ms a
+/// character, at least 8 s and at most 20 s.
+fn reading_ms(words: &str) -> u64 {
+    (3_000 + 80 * words.chars().count() as u64).clamp(8_000, 20_000)
+}
+
+/// Changes within this long of a notice are the ones it reports (a move that just
+/// happened), not news that makes it stale.
+const NOTE_SETTLES_MS: u64 = 2_000;
+
+impl LinkNote {
+    /// Whether what the notice speaks of has changed since: the device it names gone from the
+    /// list or showing other music, or other music started or played here.
+    fn stale(&self, now_ms: u64, about_now: Option<Option<&str>>, here_now: (&str, bool)) -> bool {
+        if now_ms.saturating_sub(self.shown_ms) < NOTE_SETTLES_MS {
+            return false;
+        }
+        let there = match (&self.about, about_now) {
+            (Some(_), Some(None)) => true,
+            (Some((_, then)), Some(Some(now))) => then != now,
+            _ => false,
+        };
+        let here = self.here.0 != here_now.0 || (!self.here.1 && here_now.1);
+        there || here
+    }
 }
 
 impl Link {
@@ -120,6 +162,8 @@ impl Link {
             news: RefCell::default(),
             telling: RefCell::default(),
             host: HostDrive::default(),
+            note: RefCell::default(),
+            note_timer: slint::Timer::default(),
         }
     }
 
@@ -296,7 +340,7 @@ impl Controller {
                 LiveEffect::PauseMarked(key) => self.link_turn(|device, turn| device.pause_marked(key, turn)),
                 LiveEffect::UndoMark(key) => self.undo_link_mark(key),
                 LiveEffect::Say(words) => {
-                    self.ui.global::<ui::Linked>().set_note(words.as_str().into());
+                    self.say_link_note(&words);
                     self.toast_note(words);
                 }
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
@@ -533,7 +577,56 @@ impl Controller {
         true
     }
 
+    /// A notice at the foot of Connect about something that just happened: shown for its
+    /// reading time, and gone sooner when what it speaks of changes (`check_link_note`).
+    fn say_link_note(self: &Rc<Self>, words: &str) {
+        let linked = self.ui.global::<ui::Linked>();
+        linked.set_note(words.into());
+        let now_ms = crate::nexus::link_now_ms();
+        let about = self.link.device.as_ref().and_then(|device| {
+            let rows = device.borrow().rows(now_ms, &authorized);
+            rows.into_iter().filter(|row| !row.name.is_empty() && words.contains(&row.name))
+                .max_by_key(|row| row.name.len())
+                .map(|row| (row.peer.device.get(), row.about))
+        });
+        let player = self.ui.global::<ui::Player>();
+        let serial = self.link.note.borrow().as_ref().map_or(0, |note| note.serial) + 1;
+        *self.link.note.borrow_mut() = Some(LinkNote {
+            serial, shown_ms: now_ms, about, here: (player.get_track_id().to_string(), player.get_playing()),
+        });
+        self.link.note_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(reading_ms(words)), move || {
+            crate::controller::with(|ctl| {
+                if ctl.link.note.borrow().as_ref().is_some_and(|note| note.serial == serial) {
+                    ctl.clear_link_note();
+                }
+            });
+        });
+    }
+
+    fn clear_link_note(&self) {
+        self.link.note_timer.stop();
+        if self.link.note.borrow_mut().take().is_some() || !self.ui.global::<ui::Linked>().get_note().is_empty() {
+            self.ui.global::<ui::Linked>().set_note("".into());
+        }
+    }
+
+    /// The notice goes as soon as what it speaks of has changed.
+    fn check_link_note(&self, rows: &[LiveRow], now_ms: u64) {
+        let stale = self.link.note.borrow().as_ref().is_some_and(|note| {
+            let about_now = note.about.as_ref().map(|(device, _)| {
+                rows.iter().find(|row| row.peer.device.get() == *device).map(|row| row.about.as_str())
+            });
+            let player = self.ui.global::<ui::Player>();
+            note.stale(now_ms, about_now, (player.get_track_id().as_str(), player.get_playing()))
+        });
+        if stale {
+            self.clear_link_note();
+        }
+    }
+
     fn link_choose(self: &Rc<Self>, key: &str, pause: bool) {
+        // Another device chosen: what was said of the last choice is past.
+        self.clear_link_note();
         let peer = self.link.rows.borrow().iter().find(|(place, _)| key == place).map(|(_, peer)| *peer);
         let Some(peer) = peer else { return self.toast_note(words::STEERING_VIEW_CHANGED) };
         self.link_turn(|device, turn| {
@@ -565,6 +658,7 @@ impl Controller {
     }
 
     pub(crate) fn link_let_go(self: &Rc<Self>) {
+        self.clear_link_note();
         if let Some(device) = &self.link.device {
             device.borrow_mut().let_go();
             self.show_link();
@@ -585,7 +679,7 @@ impl Controller {
                 post(|ctl| ctl.resume_shared_queue_if_running());
             }
             self.link.devices.borrow_mut().clear();
-            self.ui.global::<ui::Linked>().set_note("".into());
+            self.clear_link_note();
             self.link_let_go();
         }
         let global = self.ui.global::<ui::Linked>();
@@ -612,11 +706,16 @@ impl Controller {
             return;
         }
         let linked = self.ui.global::<ui::Linked>();
-        linked.on_opened(|| crate::nexus::request_link_devices());
+        linked.on_opened(|| {
+            // Connect opened again: a notice from before is not news.
+            crate::controller::with(|ctl| ctl.clear_link_note());
+            crate::nexus::request_link_devices();
+        });
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });
         linked.on_stop_steering(|| { crate::controller::with(Controller::link_let_go); });
         linked.on_play_here(|| {
+            crate::controller::with(|ctl| ctl.clear_link_note());
             crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
                 let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
                 device.play_here(nonce, turn)
@@ -627,6 +726,7 @@ impl Controller {
             // host); "This computer": the music is taken here; the offer: a start here.
             linked.on_pick(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
             linked.on_pick_here(|| {
+                crate::controller::with(|ctl| ctl.clear_link_note());
                 crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
                     let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
                     device.play_here(nonce, turn)
@@ -691,6 +791,7 @@ impl Controller {
                 name: row.name.as_str().into(), detail: detail(row.id, &row.name).into(),
                 about: words::NOT_HERE.into(), ..Default::default()
             }));
+        self.check_link_note(&rows, now_ms);
         let host_view = one_host().then(|| self.show_host(device, now_ms, &roster, &kinds, &detail)).flatten();
         if let Some(host_keys) = host_view {
             // One-host mode: the steering properties stay empty; the new screens read the host.
@@ -1370,6 +1471,36 @@ fn undo_mark_file(path: &Path, stamp: &str, key: MarkKey, installed: &InstalledM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notice_is_read_for_eight_seconds_and_longer_for_longer_words() {
+        assert_eq!(reading_ms("Pocket Phone couldn't play that. Still playing here."), 8_000);
+        let long = "That hadn't reached Pocket Phone when checked. Still playing here; Pocket Phone may yet start.";
+        assert_eq!(reading_ms(long), 3_000 + 80 * long.chars().count() as u64);
+        assert_eq!(reading_ms(&"word ".repeat(100)), 20_000);
+    }
+
+    #[test]
+    fn a_notice_goes_when_what_it_speaks_of_changes_and_not_while_it_reports_it() {
+        let note = LinkNote { serial: 1, shown_ms: 1_000, about: Some((7, "Song A".into())), here: ("s1".into(), true) };
+        let same = (Some(Some("Song A")), ("s1", true));
+        // Unchanged: it stays (its reading time ends it).
+        assert!(!note.stale(60_000, same.0, same.1));
+        // Within its first two seconds a change is the one it reports: it stays.
+        assert!(!note.stale(2_500, None.or(Some(None)), ("s2", true)));
+        // The device it names is gone from the list, or plays something else: it goes.
+        assert!(note.stale(4_000, Some(None), same.1));
+        assert!(note.stale(4_000, Some(Some("Song B")), same.1));
+        // Other music here, or music started here: it goes.
+        assert!(note.stale(4_000, same.0, ("s2", true)));
+        let paused = LinkNote { here: ("s1".into(), false), ..note.clone() };
+        assert!(paused.stale(4_000, same.0, ("s1", true)));
+        // A pause here is not news about another device: it stays.
+        assert!(!note.stale(4_000, same.0, ("s1", false)));
+        // A notice naming no device in the list goes only by the player here and its time.
+        let unnamed = LinkNote { about: None, ..note };
+        assert!(!unnamed.stale(4_000, None, ("s1", true)));
+    }
 
     fn seen(playing: bool, queue: u64, act: Option<u64>) -> Seen {
         Seen { playing, queue, has: true, act: act.and_then(Act::new) }
