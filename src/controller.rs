@@ -408,6 +408,9 @@ pub struct Controller {
     search_whole: RefCell<Option<PageData>>,
     search_filter: Cell<usize>,
     search_filter_query: RefCell<String>,
+    /// For each search's words, the generation of the newest fetch of them: an earlier
+    /// fetch's answer is shown for the same words only while it is still the newest.
+    search_fetches: RefCell<HashMap<String, u64>>,
     /// Songs kept on this PC as they're played, what fetches the next few ahead of time,
     /// and counters that pace the two.
     pub song_cache: crate::songcache::SongCache,
@@ -593,6 +596,7 @@ impl Controller {
             search_whole: RefCell::new(None),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
+            search_fetches: RefCell::default(),
             song_cache: crate::songcache::SongCache::new({
                 // Somewhere of your choosing, if you've chosen. Then what was kept in the
                 // app's own folder is of no more use, and is cleared.
@@ -2834,6 +2838,9 @@ impl Controller {
             return;
         };
         let file = dir.join(file_name(&key));
+        if matches!(route, Route::Search(_)) {
+            self.search_fetches.borrow_mut().insert(key.clone(), generation);
+        }
         self.api_pool.spawn(move || {
             let first = pages::load(&client, &route);
             let page = match first {
@@ -2879,7 +2886,8 @@ impl Controller {
             // meanwhile (an earlier visit's lookup is still the one that answers them).
             let same_search = matches!(route, Route::Search(_)).then(|| key.clone());
             let on_screen = move |ctl: &Controller| ctl.nav.borrow().generation == generation
-                || same_search.as_ref().is_some_and(|key| ctl.current_route().is_some_and(|route| route.cache_key() == *key));
+                || same_search.as_ref().is_some_and(|key| ctl.current_route().is_some_and(|route| route.cache_key() == *key)
+                    && ctl.search_fetches.borrow().get(key) == Some(&generation));
             let on_screen = std::sync::Arc::new(on_screen);
             let mut publish = {
                 let on_screen = on_screen.clone();
@@ -2901,6 +2909,10 @@ impl Controller {
                 ctl.source_list_now(&key, &whole.songs);
                 if on_screen(ctl) {
                     ctl.apply_if_changed(whole);
+                }
+                let mut fetches = ctl.search_fetches.borrow_mut();
+                if fetches.get(&key) == Some(&generation) {
+                    fetches.remove(&key);
                 }
             });
         });

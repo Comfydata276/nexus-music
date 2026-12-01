@@ -1863,8 +1863,9 @@ pub struct BackendLidarr<'a> {
 // app, with one second between asks while a job is working.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long a read refused "busy" waits its turn: the server admits one request at a time
-/// per account and gives Lidarr 30 seconds for a search.
-pub const READ_TURN_WAIT: Duration = Duration::from_secs(40);
+/// per account and gives Lidarr 30 seconds for each lookup, and a search asks for two; so the
+/// lookups of words searched just after others may wait for both of theirs, and a little more.
+pub const READ_TURN_WAIT: Duration = Duration::from_secs(90);
 const MAX_POLLS: usize = 300;
 const TRANSIENT_POLL_RETRIES: usize = 3;
 
