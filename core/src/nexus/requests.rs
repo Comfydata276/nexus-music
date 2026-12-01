@@ -148,6 +148,7 @@ impl Search {
 
     /// Keep the device's ordinary search usable while the wire stays strict.
     fn from_input(text: &str) -> Result<Option<Self>, String> {
+        let _ = SEARCH_WORDS_REFUSED;
         let text: String = text.chars().take(SEARCH_MAX_CHARS)
             .map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
         if text.trim().is_empty() {
@@ -1871,6 +1872,8 @@ enum Turn {
 // the design does not say how often to poll. Leave the wait/cancellation to the
 // app, with one second between asks while a job is working.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// What a search says of words the server's rule turns down (stub).
+pub const SEARCH_WORDS_REFUSED: &str = "stub";
 /// How long a read refused "busy" waits its turn: the server admits one request at a time
 /// per account and gives Lidarr 30 seconds for each lookup, and a search asks for two; so the
 /// lookups of words searched just after others may wait for both of theirs, and a little more.
@@ -1895,6 +1898,12 @@ impl<'a> BackendLidarr<'a> {
             Answer::FoundArtists { artists, next } => Some((artists, next)),
             _ => None,
         }).map(|items| items.into_iter().map(ArtistOffer::from).collect()).map_err(|error| error.to_string())
+    }
+
+    /// The clock a read's wait for its turn is timed on (stub).
+    pub fn with_clock(self, clock: impl Fn() -> Duration + Send + Sync + 'a) -> Self {
+        let _ = clock;
+        self
     }
 
     /// The last refusal this client was given, other than busy.
@@ -2967,6 +2976,45 @@ mod tests {
             } else {
                 assert_eq!(result, Ok(()));
                 assert_eq!(*trial.lock().unwrap(), 4);
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_waits_its_turn_ninety_seconds_by_the_clock_against_either_server() {
+        // Today's server says "busy" at once; the new one (S27) first holds a read up to 12 s
+        // in its line. Either way a read gives up 90 s after its first try, by the clock, and
+        // never asks more than about once a second.
+        use std::sync::Mutex as Held;
+        let busy = Reply::Refused(account::Refusal::Busy { retry_after_seconds: None });
+        for held in [Duration::ZERO, Duration::from_secs(12)] {
+            let clock = Arc::new(Held::new(Duration::ZERO));
+            let waits = Held::new(Vec::new());
+            let tries = Held::new(0usize);
+            let at = clock.clone();
+            let client = BackendLidarr::new(
+                message(Call::Status).head,
+                |_, _, _| {
+                    *tries.lock().unwrap() += 1;
+                    *clock.lock().unwrap() += held;
+                    Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() })
+                },
+                |_| Ok(()),
+                |wait, _| { waits.lock().unwrap().push(wait); *clock.lock().unwrap() += wait; Ok(()) },
+                || panic!("unexpected change"),
+            ).with_clock(move || *at.lock().unwrap());
+            assert_eq!(client.status(), Err(RequestError::Refused(Refusal::Busy)));
+            let spent = *clock.lock().unwrap();
+            assert!(spent >= READ_TURN_WAIT && spent <= READ_TURN_WAIT + held + POLL_INTERVAL, "held {held:?}: gave up after {spent:?}");
+            let waits = waits.lock().unwrap();
+            if held.is_zero() {
+                // Refused at once: one ask a second, as before.
+                assert!(waits.iter().all(|wait| *wait == POLL_INTERVAL), "{waits:?}");
+            } else {
+                // Refused after waiting in the server's line: asked again at once, so as not to
+                // go further back in a line that is served in order.
+                assert!(waits.iter().all(|wait| wait.is_zero()), "{waits:?}");
+                assert!(*tries.lock().unwrap() <= 9, "{} tries", tries.lock().unwrap());
             }
         }
     }

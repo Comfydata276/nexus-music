@@ -1095,6 +1095,20 @@ mod tests {
     }
 
     #[test]
+    fn words_the_server_would_turn_down_are_said_for_what_they_are_without_asking() {
+        // "lidarr:" names a release by its MusicBrainz ID; anything else after it is turned
+        // down by the server's own rule. Its sentence is said, nothing is asked, and it is not
+        // a failed lookup (no "Try again").
+        let (found, _, asked) = searching(quiet_band(), usize::MAX, "lidarr:not-an-id");
+        let found = found.unwrap();
+        assert_eq!(found.note, crate::nexus::requests::SEARCH_WORDS_REFUSED);
+        assert!(!found.failed);
+        assert!(asked.is_empty(), "{asked:?}");
+        // Ordinary words are not touched by it.
+        assert_ne!(searching(quiet_band(), usize::MAX, "quiet band").0.unwrap().note, crate::nexus::requests::SEARCH_WORDS_REFUSED);
+    }
+
+    #[test]
     fn a_stopped_search_says_so_and_shows_nothing_after() {
         // Stopped at every point it could be: before anything, between Lidarr's answers,
         // while MusicBrainz is asked, while ListenBrainz is. Never "nothing was found", and
