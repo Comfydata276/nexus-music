@@ -104,7 +104,7 @@ fn reset(window: &MainWindow, mini: &MiniPlayer) {
     settings.set_tab(4);
     settings.set_device_name("STUDY-DESKTOP".into());
     // The account signed in, as Settings names it (made up).
-    settings.set_nexus_who("Alex Morgan".into());
+    settings.set_nexus_who("Alex Morgan (alex.morgan@example.org)".into());
     settings.set_nexus_live("".into());
     settings.set_sync_note("".into());
     mini.set_has_track(true);
@@ -169,7 +169,7 @@ fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> boo
         "off-queue" => open_queue(window, wide),
         "off-connect" => linked.set_open(true),
         "off-connect-long-who" => {
-            window.global::<Settings>().set_nexus_who("Alexandra Morgan-Whitfield of the Riverside Listening Club".into());
+            window.global::<Settings>().set_nexus_who("Alexandra Morgan-Whitfield (alexandra.morgan-whitfield@riverside-listening.example.org)".into());
             linked.set_open(true);
         }
         "off-connect-signed-out" => {
@@ -297,7 +297,7 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
         "on-nobody-connect-long-who" => {
             nobody();
             player.set_playing(false);
-            window.global::<Settings>().set_nexus_who("Alexandra Morgan-Whitfield of the Riverside Listening Club".into());
+            window.global::<Settings>().set_nexus_who("Alexandra Morgan-Whitfield (alexandra.morgan-whitfield@riverside-listening.example.org)".into());
             linked.set_open(true);
         }
         "on-nobody-empty" => {
