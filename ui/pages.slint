@@ -813,6 +813,16 @@ component OffersBlock inherits VerticalLayout {
             font-size: 13px;
             wrap: word-wrap;
         }
+
+        if View.offers-retry: HorizontalLayout {
+            alignment: start;
+            LinkText {
+                text: "Try again";
+                font-weight: 600;
+                keyboard: true;
+                clicked => { View.offers-refresh(); }
+            }
+        }
     }
 
     if View.offers.length > 0: SectionTitle {

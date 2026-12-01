@@ -2803,7 +2803,8 @@ impl Controller {
             Route::Search(query) => crate::journal::search_ticket(query),
             _ => None,
         };
-        let cached = if force { None } else { self.cached_page(&key) };
+        // A search whose outside lookups failed is looked up again, never shown as kept.
+        let cached = if force { None } else { self.cached_page(&key).filter(|(_, data)| !data.offers_retry) };
         // Something to draw immediately: a stored copy, or failing that the hint.
         let shown = match cached {
             Some((age, data)) => {
@@ -2873,13 +2874,23 @@ impl Controller {
                     }
                 });
             }
-            // Extras that take a while are shown part by part as they come in.
-            let mut publish = |part: PageData| {
-                post(move |ctl| {
-                    if ctl.nav.borrow().generation == generation {
-                        ctl.apply_if_changed(part);
-                    }
-                });
+            // Extras that take a while are shown part by part as they come in. A search's are
+            // shown while the same words are on screen, even if they were searched again
+            // meanwhile (an earlier visit's lookup is still the one that answers them).
+            let same_search = matches!(route, Route::Search(_)).then(|| key.clone());
+            let on_screen = move |ctl: &Controller| ctl.nav.borrow().generation == generation
+                || same_search.as_ref().is_some_and(|key| ctl.current_route().is_some_and(|route| route.cache_key() == *key));
+            let on_screen = std::sync::Arc::new(on_screen);
+            let mut publish = {
+                let on_screen = on_screen.clone();
+                move |part: PageData| {
+                    let on_screen = on_screen.clone();
+                    post(move |ctl| {
+                        if on_screen(ctl) {
+                            ctl.apply_if_changed(part);
+                        }
+                    });
+                }
             };
             let whole = pages::enrich(&client, &route, &page, &mut publish).unwrap_or(page);
             store_page(&file, &whole);
@@ -2888,7 +2899,7 @@ impl Controller {
                 ctl.remember(&key, Instant::now(), whole.clone());
                 ctl.observe_playlist(&whole);
                 ctl.source_list_now(&key, &whole.songs);
-                if ctl.nav.borrow().generation == generation {
+                if on_screen(ctl) {
                     ctl.apply_if_changed(whole);
                 }
             });
@@ -3068,6 +3079,7 @@ impl Controller {
         view.set_offers_title(data.offers_title.as_str().into());
         view.set_offers_heading(data.offers_heading.as_str().into());
         view.set_offers_note(data.offers_note.as_str().into());
+        view.set_offers_retry(data.offers_retry);
         if self.page.borrow().offers != data.offers || data.offers.is_empty() {
             view.set_offers(ModelRc::new(VecModel::from(
                 data.offers

@@ -293,13 +293,21 @@ pub fn search(
     let have_songs: HashSet<(String, String)> = held.song_names();
     let typed = plain(query);
     let words = typed.split(' ').count();
+    // Whether a lookup failed or ran out of time: what it would have found is not "nothing".
+    let failed = std::cell::Cell::new(false);
+    fn kept<T: Default>(answer: Result<T, String>, failed: &std::cell::Cell<bool>) -> T {
+        answer.unwrap_or_else(|_| {
+            failed.set(true);
+            T::default()
+        })
+    }
 
     std::thread::scope(|scope| {
         let releases = scope.spawn(|| unless_stopped(lidarr.find_releases(query)));
         // Artists named in what was typed. A name that's only a small part of it ("Lonely",
         // when a song's whole title was typed) is a coincidence and is left out.
-        let (exact, named): (Vec<ArtistOffer>, Vec<ArtistOffer>) = unless_stopped(lidarr.find_artists(query))?
-            .unwrap_or_default()
+        let artists_found: Vec<ArtistOffer> = kept(unless_stopped(lidarr.find_artists(query))?, &failed);
+        let (exact, named): (Vec<ArtistOffer>, Vec<ArtistOffer>) = artists_found
             .into_iter()
             .filter(|artist| {
                 let name = plain(&artist.name);
@@ -310,7 +318,7 @@ pub fn search(
             .partition(|artist| plain(&artist.name) == typed);
 
         // Lidarr's part is in: show it while more is being looked for.
-        let (albums, singles_found) = releases.join().unwrap_or(Ok(Ok(Default::default())))?.unwrap_or_default();
+        let (albums, singles_found): (Vec<Offer>, Vec<crate::lidarr::Single>) = kept(releases.join().unwrap_or(Ok(Ok(Default::default())))?, &failed);
         let mut albums: Vec<Offer> = albums.into_iter().filter(|offer| !have_albums.contains(&(plain(&offer.title), plain(&offer.artist)))).take(24).collect();
         // What's been offered before is remembered as it was: asked for, and with its cover.
         for album in &mut albums {
@@ -335,7 +343,7 @@ pub fn search(
         // The songs matching what was typed. Of those that answer it equally well, the most
         // played go first.
         let look = || -> Result<Vec<SongOffer>, Stopped> {
-            let mut found = own(unless_stopped(services.musicbrainz.find_songs(query, singles))?.unwrap_or_default());
+            let mut found = own(kept(unless_stopped(services.musicbrainz.find_songs(query, singles))?, &failed));
             let recordings: Vec<String> = found.iter().flat_map(|song| song.recordings.iter().cloned()).collect();
             if let Ok(counts) = unless_stopped(services.listenbrainz.listens(&recordings))? {
                 crate::musicbrainz::by_listens(&mut found, &counts);
@@ -381,7 +389,11 @@ pub fn search(
         if let Some(artist) = meant {
             publish(outside("Looking for their songs and albums…", &[], &artists, &albums));
             let mut songs = Vec::new();
-            if let Ok((_, releases)) = unless_stopped(services.musicbrainz.artist_releases(&artist.id, singles()))? {
+            let theirs = unless_stopped(services.musicbrainz.artist_releases(&artist.id, singles()))?;
+            if theirs.is_err() {
+                failed.set(true);
+            }
+            if let Ok((_, releases)) = theirs {
                 let theirs: Vec<Offer> = releases
                     .iter()
                     .filter(|offer| offer.kind() == "Album" && !have_albums.contains(&(plain(&offer.title), plain(&artist.name))))
@@ -394,12 +406,14 @@ pub fn search(
                 publish(outside("Looking for their most played songs…", &[], &artists, &albums));
                 songs = popular_songs(&top_of(services.musicbrainz, services.listenbrainz, &artist.id, &releases)?, library, &artist.id, &artist.name, &releases).0;
             }
-            let note = if songs.is_empty() {
+            let note = if failed.get() {
+                PARTLY_LOOKED
+            } else if songs.is_empty() {
                 "Request any of these albums, or open the artist for everything they've made."
             } else {
                 "Their most played songs come first. Request any of these, or open the artist for everything they've made."
             };
-            return Ok(outside(note, &songs, &artists, &albums));
+            return Ok(Outside { failed: failed.get(), ..outside(note, &songs, &artists, &albums) });
         }
         publish(outside("Looking for songs beyond your library…", &[], &artists, &albums));
 
@@ -407,7 +421,7 @@ pub fn search(
         // so the one that's meant is asked for by name and goes first.
         let mut songs: Vec<SongOffer> = Vec::new();
         if let Some(single) = famous {
-            songs = own(unless_stopped(services.musicbrainz.song_by(&single.artist_id, &single.title))?.unwrap_or_default());
+            songs = own(kept(unless_stopped(services.musicbrainz.song_by(&single.artist_id, &single.title))?, &failed));
             songs.truncate(1);
             if !songs.is_empty() {
                 publish(outside("Looking for more songs…", &songs, &artists, &albums));
@@ -459,8 +473,13 @@ pub fn search(
         albums.truncate(12);
         let nothing = songs.is_empty() && artists.is_empty() && albums.is_empty();
         albums.truncate(24);
-        let note = if nothing { "Nothing else was found beyond your library." } else { ASK };
-        let found = outside(note, &songs, &artists, &albums);
+        let note = match (nothing, failed.get()) {
+            (true, true) => COULD_NOT_LOOK,
+            (true, false) => "Nothing else was found beyond your library.",
+            (false, true) => PARTLY_LOOKED,
+            (false, false) => ASK,
+        };
+        let found = Outside { failed: failed.get(), ..outside(note, &songs, &artists, &albums) };
 
         // Last, pictures for the artists that came from songs. Lidarr has those.
         let bare: Vec<&ArtistOffer> = artists.iter().filter(|artist| artist.cover.is_empty() && artist.about.is_empty()).collect();
@@ -485,7 +504,7 @@ pub fn search(
                 *artist = better.clone();
             }
         }
-        Ok(outside(note, &songs, &artists, &albums))
+        Ok(Outside { failed: failed.get(), ..outside(note, &songs, &artists, &albums) })
     })
 }
 

@@ -240,6 +240,10 @@ pub struct PageData {
     /// for, and the shelves beneath them.
     pub offers_title: String,
     pub offers_note: String,
+    /// What's beyond the library couldn't all be looked up (core's `Outside.failed`): the
+    /// note says so and "Try again" is offered. Such a page is never kept as fresh.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offers_retry: bool,
     /// What the songs among them are headed, if not "Songs".
     pub offers_heading: String,
     /// That section goes at the top of the page, not the foot.
@@ -402,7 +406,8 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
         page.offers.clear();
     }
     let outside = !page.offers.is_empty() || !page.tail.is_empty();
-    if !outside && !looking {
+    // A lookup that failed is said to have failed, with "Try again", never left out.
+    if !outside && !looking && !whole.offers_retry {
         page.offers_title.clear();
         page.offers_note.clear();
     }
@@ -476,6 +481,7 @@ fn with_outside(page: &PageData, found: &nexus_core::requests::Outside) -> PageD
     }
     page.offers_title = "Not in your library".into();
     page.offers_note = found.note.clone();
+    page.offers_retry = found.failed;
     page.offers = found.songs.iter().map(|(song, requested)| offer_data(song, *requested)).collect();
     page.tail.clear();
     if !found.artists.is_empty() {
@@ -1493,6 +1499,26 @@ mod tests {
         let looking = PageData { offers_title: "Not in your library".into(), offers_note: "Looking for songs…".into(), ..bare.clone() };
         assert_eq!(search_view(&looking, 3).empty, "");
         assert_eq!(search_view(&looking, 3).offers_note, "Looking for songs…");
+    }
+
+    #[test]
+    fn a_search_whose_outside_lookups_failed_keeps_saying_so_with_try_again() {
+        // Nothing in the library and nothing found beyond it, because the lookups failed:
+        // the note and "Try again" stay, in every chip, never a bare "nothing".
+        let found = nexus_core::requests::Outside { note: nexus_core::requests::COULD_NOT_LOOK.into(), failed: true, ..Default::default() };
+        let base = PageData { empty: "Nothing in your library matches “words”.".into(), context: "“words”".into(), ..Default::default() };
+        let whole = with_outside(&base, &found);
+        assert!(whole.offers_retry);
+        for filter in 0..SEARCH_FILTERS.len() {
+            let shown = search_view(&whole, filter);
+            assert_eq!((shown.offers_title.as_str(), shown.offers_note.as_str(), shown.offers_retry),
+                ("Not in your library", nexus_core::requests::COULD_NOT_LOOK, true), "chip {filter}");
+        }
+        // Found nothing and nothing failed: said as before, with nothing to try again.
+        let quiet = nexus_core::requests::Outside { note: "Nothing else was found beyond your library.".into(), ..Default::default() };
+        let shown = search_view(&with_outside(&base, &quiet), 0);
+        assert_eq!((shown.offers_note.as_str(), shown.offers_retry), ("Nothing else was found beyond your library.", false));
+        assert_eq!(search_view(&with_outside(&base, &quiet), 1).offers_title, "");
     }
 
     #[test]

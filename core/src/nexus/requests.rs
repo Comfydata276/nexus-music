@@ -1897,15 +1897,16 @@ impl<'a> BackendLidarr<'a> {
         let read_only = !matches!(call, Call::Begin { .. } | Call::ResolveBatchLine { .. });
         let head = RequestHead { speaks: self.head.speaks, restore: self.head.restore };
         let body = write_call(&Message { head, call })?;
-        let first = self.checked_reply(body.bytes(), mode)?;
-        // The server admits one request at a time per account. Searches and
-        // separate devices can both have reads ready at the same time.
-        let reply = if read_only && busy_read(&first) {
+        let mut reply = self.checked_reply(body.bytes(), mode)?;
+        // The server admits one request at a time per account, and a search asks Lidarr two
+        // things at once; a term Lidarr has not looked up before can hold the first for many
+        // seconds. A read waits its turn, within a bound; a change is never sent twice.
+        let mut waited = Duration::ZERO;
+        while read_only && busy_read(&reply) && waited < READ_TURN_WAIT {
             (self.pause)(POLL_INTERVAL, mode)?;
-            self.checked_reply(body.bytes(), mode)?
-        } else {
-            first
-        };
+            waited += POLL_INTERVAL;
+            reply = self.checked_reply(body.bytes(), mode)?;
+        }
         match reply {
             Reply::Done { result: Answer::Refused { reason }, .. } => Err(RequestError::Refused(reason)),
             Reply::Done { result, .. } => take(result).ok_or(RequestError::UnexpectedAnswer),

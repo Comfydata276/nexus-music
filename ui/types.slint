@@ -343,6 +343,8 @@ export global View {
     callback offer-request(index: int);
     // Asks for a different set of suggestions.
     callback offers-refresh();
+    // What's beyond the library couldn't all be looked up: "Try again" under the note.
+    in property <bool> offers-retry;
     in property <[Card]> tiles;
     // Shown when the page has nothing to list.
     in property <string> empty;
