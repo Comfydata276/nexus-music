@@ -2112,9 +2112,12 @@ impl<'a> BackendLidarr<'a> {
     }
 
     /// The same, when it is optional (a search's "requested" marks): one try, never a wait
-    /// for the server's turn, so a search's own lookups bound its time (stub).
+    /// for the server's turn, so a search's own lookups bound its time.
     pub fn asked_history_once(&self) -> Result<Vec<AskedRelease>, RequestError> {
-        self.asked_history()
+        self.pages_taking(Turn::Once, |after| Call::AskedHistory { after }, |answer| match answer {
+            Answer::AskedHistory { rows, next } => Some((rows, next)),
+            _ => None,
+        })
     }
 
     pub fn pending_rows(&self) -> Result<Vec<PendingView>, RequestError> {

@@ -563,7 +563,7 @@ fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData)
     let connection = crate::requests::current()?.for_search(wanted.clone());
     let history = std::cell::OnceCell::new();
     let asked = || if connection.server().is_some() {
-        history.get_or_init(|| connection.asked()).clone()
+        history.get_or_init(|| connection.asked_once()).clone()
     } else {
         connection.asked()
     };

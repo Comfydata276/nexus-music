@@ -97,6 +97,16 @@ impl Connection {
         }
     }
 
+    /// The same, for a search's "requested" marks: one try, so the search ends with its own
+    /// lookups even while the account's line at the server is full (W26).
+    pub(crate) fn asked_once(&self) -> Vec<crate::asked::Asked> {
+        match self {
+            Self::Server { client, .. } => client.asked_history_once().map(project_history).unwrap_or_default(),
+            #[cfg(test)]
+            Self::Fixture(_) => crate::asked::shared(),
+        }
+    }
+
     /// Ignore old worker results after the selected session or its access changes.
     pub(crate) fn still_selected(&self) -> bool {
         #[cfg(test)]
