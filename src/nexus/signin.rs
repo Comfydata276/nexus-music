@@ -776,10 +776,26 @@ fn press_on(_weak: &slint::Weak<ui::MainWindow>, press: Press) {
     tell(Happened::Pressed(press));
 }
 
-/// After a look at the backend at `url`: found where the look before **at that same backend**
-/// did not, the network is back (what was owed is asked, by the core's rule). Only a change is
-/// told, kept per backend (SHOULD 10, W7c item 13): one backend's failure is never compared
-/// with another's success.
+/// After a look at the backend at `url` (`super`'s, five seconds after an account is
+/// published and then hourly).
+///
+/// **What the look is for, now that core re-checks an unverified session by itself (C29):**
+/// - With a verified session and a line, a look that found the server asks core for the
+///   line's `CheckHello`: core's own `hello`, to notice the server starting or stopping to
+///   offer linking. It is asked only after the look found the server, so it does not meet
+///   an outage the look saw. If it fails anyway, core counts the server unreached and its
+///   session stays verified (core's rule, not changed here): the line goes by its own
+///   reconnect, as for any outage.
+/// - Found where the look before **at that same backend** did not: core is told the network
+///   is back, the one thing it can be told that renews what waited for the server (a fresh
+///   re-check series, a refused login renewed once, the devices list; by core's rule). Only
+///   a change is told, kept per backend (SHOULD 10, W7c item 13): one backend's failure is
+///   never compared with another's success.
+/// - **Not found is told nothing** (W27 item 3). A look that finds no server learned that one
+///   server did not answer one `GET`, not that this device's network is down. Told as
+///   `Network { up: false }`, core cut the line and kept it off, and kept its own re-check
+///   off, until a later look found the server: up to an hour, with nothing wrong once a
+///   redeploy was over. Core finds an outage from its own asks, and the line from its own.
 pub fn after_look(url: &str, found: bool) {
     if found {
         let mut machine = machine();
@@ -791,9 +807,15 @@ pub fn after_look(url: &str, found: bool) {
             line_step(&mut machine, LineEvent::CheckHello { scope: session.scope }, live::now_ms());
         }
     }
-    if let Some(up) = reachability_changed(url, found) {
-        tell(Happened::Network { up });
+    if let Some(told) = told_after_look(reachability_changed(url, found)) {
+        tell(told);
     }
+}
+
+/// What core is told of a change a look found: the server back is the network back; the
+/// server gone is nothing (see [`after_look`]).
+fn told_after_look(changed: Option<bool>) -> Option<Happened> {
+    (changed == Some(true)).then_some(Happened::Network { up: true })
 }
 
 /// What a look at `url` changed of that backend's reachability, if anything.
@@ -2172,6 +2194,23 @@ mod tests {
         assert_eq!(reachability_changed(b, false), Some(false));
         assert_eq!(reachability_changed(b, true), Some(true));
         assert_eq!(reachability_changed(a, true), Some(true));
+    }
+
+    /// W27 item 3: a look that does not find the server tells core nothing (the server not
+    /// answering one look is not this device's network going down, and core told so would
+    /// cut the line until a later look, up to an hour away); the server found again after
+    /// a look that did not find it is told as the network back, as before.
+    #[test]
+    fn a_look_that_finds_no_server_never_tells_core_the_network_is_down() {
+        let url = "https://w27.example.org/nexus/api/hello";
+        assert!(told_after_look(reachability_changed(url, true)).is_none(), "the first look");
+        assert!(told_after_look(reachability_changed(url, false)).is_none(), "found, then not found: nothing");
+        assert!(told_after_look(reachability_changed(url, false)).is_none());
+        assert!(matches!(told_after_look(reachability_changed(url, true)), Some(Happened::Network { up: true })), "found again");
+        assert!(told_after_look(reachability_changed(url, true)).is_none(), "found, found: nothing");
+        for changed in [None, Some(false), Some(true)] {
+            assert!(!matches!(told_after_look(changed), Some(Happened::Network { up: false })));
+        }
     }
 
     /// W7c item 11: what the journal and Diagnostics acknowledge waits for the real result of
