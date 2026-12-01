@@ -1474,3 +1474,20 @@ impl Client {
 pub(crate) fn signed_in_as(name: &str, email: &str) -> String {
     if email.trim().is_empty() { name.to_owned() } else { email.to_owned() }
 }
+
+#[cfg(test)]
+impl Client {
+    /// For the tests' searches (C30): the backend's answer moves the account's life by one,
+    /// as a history deletion on another device does ([`Client::absorb`]), then the fence that
+    /// follows every step.
+    pub(super) fn move_life_for_test(&mut self) -> Vec<Do> {
+        let mut out = Vec::new();
+        let Some(live) = self.live.as_ref() else { return out };
+        let Some(saved) = live.saved.as_ref() else { return out };
+        let Some(backend) = BackendId::from_hex(&saved.backend_id) else { return out };
+        let seen = Seen { backend, account: saved.account, restore: saved.restore, life: saved.life + 1, change: saved.change, music_count: live.music_seen };
+        self.absorb(seen, &mut out);
+        self.fence_line();
+        out
+    }
+}
