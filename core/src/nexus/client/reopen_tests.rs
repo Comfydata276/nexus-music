@@ -511,6 +511,7 @@ impl World {
             }
             Step::LifeMove => {
                 let Some(scope) = self.scope else { return most };
+                let old = scope;
                 // What is due now is done first, so that what follows is the life move's alone.
                 self.line(LineEvent::Tick { scope });
                 let look = self.client.line_look();
@@ -531,6 +532,18 @@ impl World {
                 let moved = effects.iter().find(|effect| matches!(effect, LineEffect::Cancel { .. } | LineEffect::Open { .. } | LineEffect::Send { .. }));
                 if after != before || moved.is_some() {
                     self.life.get_or_insert(format!("a life move changed the line: {before:?} -> {after:?}, {moved:?}"));
+                }
+                // C31 round 2 (B): a report the app sends still under the old life is taken,
+                // and the line owes it.
+                let judging = after.2.as_ref().is_some_and(|host| host.contains("Judging"));
+                if self.host && judging && self.ready.is_some() {
+                    let changed = LineReport { started_at_ms: Some(2 + self.words), ..sounding_report() };
+                    let update = self.line(LineEvent::Host(HostLineEvent::Report { scope: old, report: changed }));
+                    let owed = self.client.line_host_look().is_some_and(|host| !host.starts_with("None None"));
+                    let sent = update.effects.iter().any(|effect| matches!(effect, LineEffect::Send { .. }));
+                    if !owed && !sent {
+                        self.life.get_or_insert("a report under the old life was lost".into());
+                    }
                 }
             }
             Step::Reconnect => {
@@ -781,4 +794,27 @@ fn a_life_move_answered_with_a_quiet_report_is_harmless() {
             panic!("seed {seed}: {why}\n  steps: {steps:?}");
         }
     }
+}
+
+/// C31 round 2 (C): an event without `at_ms` moves the line's clock by the wall clock's step,
+/// taken as at most two app ticks and never backwards: a jump of the wall clock forward does
+/// not freeze the line's clock ahead of the driver's, and a jump back does not move it.
+#[test]
+fn a_jump_of_the_wall_clock_is_not_time_the_line_saw() {
+    let mut client = Client::default();
+    start_saved(&mut client, 10);
+    let call = |client: &mut Client, now: u64| {
+        let input = json!({"happened": {"event": {"tick": {}}, "given": {"now_ms": now}}});
+        client.call_json(input.to_string().as_bytes());
+    };
+    let t0 = 1_800_000_000_000u64;
+    call(&mut client, t0);
+    let before = client.line_clock();
+    call(&mut client, t0 + 24 * 3_600_000);
+    assert_eq!(client.line_clock(), before + 2 * crate::nexus::client::TICK_MS, "a day forward is two ticks");
+    let ahead = client.line_clock();
+    call(&mut client, t0);
+    assert_eq!(client.line_clock(), ahead, "backwards is no time");
+    call(&mut client, t0 + 30_000);
+    assert_eq!(client.line_clock(), ahead + 30_000, "then the wall clock's steps again");
 }

@@ -779,9 +779,11 @@ impl Client {
     /// The line's clock for an event that came without one (an app with no line driver): the
     /// last clock moved on by the wall clock's step since, so that the session's re-check runs
     /// on the app's tick (C31).
+    /// A wall clock's step is taken as at most two app ticks, and never backwards: a jump of
+    /// the wall clock is not time the line saw (C31 round 2, C).
     pub(super) fn line_clock_by_wall(&self, wall_ms: u64) -> u64 {
         match self.line_wall {
-            Some((wall, at)) => at.saturating_add(wall_ms.saturating_sub(wall)).max(self.line.at_ms),
+            Some((wall, at)) => at.saturating_add(wall_ms.saturating_sub(wall).min(2 * super::TICK_MS)).max(self.line.at_ms),
             None => self.line.at_ms,
         }
     }
@@ -1041,8 +1043,11 @@ impl Client {
         let mut update = LineUpdate::default();
         self.fence_line();
         let current = match &event {
-            LineEvent::Host(HostLineEvent::Configure { scope, .. } | HostLineEvent::Report { scope, .. }) =>
-                self.same_line_scope(*scope),
+            LineEvent::Host(HostLineEvent::Configure { scope, .. }) => self.same_line_scope(*scope),
+            // A report from the same session counts whatever its life: the life is not part of
+            // who the device is for linking, and a report is handed once (C31 round 2, B).
+            LineEvent::Host(HostLineEvent::Report { scope, .. }) =>
+                self.app_session().is_some_and(|session| session.scope.same_session(*scope)),
             LineEvent::Host(HostLineEvent::NotWritten { permit } | HostLineEvent::Written { permit }) => self.line.accepts(permit.line),
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
             | LineEvent::CheckHello { scope } | LineEvent::SharingWaiting { scope, .. } | LineEvent::Refresh { scope }
