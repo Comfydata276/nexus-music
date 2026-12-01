@@ -248,6 +248,9 @@ pub(super) enum Action {
     Rest,
     /// At rest: a deliberate start on a device that is not the host must take the seat.
     TryStart(usize),
+    /// C30: the account's life moves (its history deleted on another device). The same account
+    /// goes on: the app hands the line nothing new (Windows' `Driver::set_scope`).
+    LifeMove(usize),
 }
 
 /// A press that can play, and whether the person has since cancelled it, or been told what
@@ -677,6 +680,7 @@ impl World {
                     if sock.down.is_some() && sock.ready {
                         actions.push(DeliverWord(i));
                     }
+                    actions.push(LifeMove(i));
                 }
             }
             let here = self.route(i, Pressed::Song).is_none_or(|route| route == Route::Here);
@@ -1084,6 +1088,7 @@ impl World {
                 self.devs[i].device.host_tick(now);
                 self.sync(i);
             }
+            LifeMove(i) => self.life_move(i)?,
             Advance(step) => {
                 self.now += step;
                 self.judge(Happened::Tick);
@@ -1142,6 +1147,39 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// H6 (C30): a life move of the same account changes nothing about who sounds, and the
+    /// device's line is handed no report it would not otherwise have. Settled before and after;
+    /// what sounds, the seat and every device's activation are the same. With `life-quiet`
+    /// masked in, the app hands the line a quiet report instead (the phone's fault of 1 Dec).
+    fn life_move(&mut self, i: usize) -> Result<(), String> {
+        self.settle()?;
+        let before = self.who_sounds();
+        let owed = self.devs[i].sock.as_ref().map(|sock| sock.owed);
+        if masked("life-quiet") {
+            let dev = &mut self.devs[i];
+            dev.policy = State::default();
+            if let Some(sock) = dev.sock.as_mut() {
+                sock.owed = true;
+            }
+        }
+        if !masked("life-unreported") && self.devs[i].sock.as_ref().map(|sock| sock.owed) != owed {
+            return Err(format!("H6: a life move on device {i} handed its line a report"));
+        }
+        self.settle()?;
+        let after = self.who_sounds();
+        if after != before {
+            return Err(format!("H6: a life move on device {i} changed who sounds: {before:?} -> {after:?}"));
+        }
+        Ok(())
+    }
+
+    /// What sounds, the seat, and each device's activation.
+    fn who_sounds(&self) -> (Vec<bool>, Option<DeviceId>, Vec<Option<Act>>) {
+        (self.devs.iter().map(|dev| dev.player.sounding).collect(),
+         self.kept.seat().map(|seat| seat.device),
+         self.devs.iter().map(|dev| dev.device.host_rule().and_then(|rule| rule.act())).collect())
     }
 
     fn deliver_report(&mut self, i: usize) -> Result<(), String> {
@@ -1519,6 +1557,21 @@ fn the_live_device_survey() {
     for (key, (count, seed, actions, why)) in &found {
         eprintln!("--- {key}\n  {why}\n  {count} devices, seed {seed}, {} actions:\n    {}", actions.len(),
             actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join("\n    "));
+    }
+}
+
+/// C30: H6 bites. With the app handing its line a quiet report on a life move (the phone's
+/// fault of 1 Dec), the gate's seeds find a change of who sounds.
+#[test]
+fn a_life_move_that_hands_a_quiet_report_is_found() {
+    // Both halves of H6: the report handed, and (with that half left out) who sounds.
+    for mask in [vec!["life-quiet"], vec!["life-quiet", "life-unreported"]] {
+        MASK.with(|m| *m.borrow_mut() = mask.clone());
+        let found = search(2, 0..200, 300);
+        MASK.with(|m| m.borrow_mut().clear());
+        let failure = found.expect_err("the quiet report on a life move is found");
+        eprintln!("{mask:?}: {failure}");
+        assert!(failure.starts_with("H6"), "{failure}");
     }
 }
 

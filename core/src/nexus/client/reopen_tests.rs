@@ -151,6 +151,14 @@ enum Step {
     Stale,
     /// The Ready line goes on this long (the server's heartbeats keep it heard).
     Hold(u64),
+    /// One-host: a word on the Ready line (the first makes it judging), having seen what was
+    /// written.
+    Word,
+    /// One-host: the oldest report the line was handed is written.
+    Write,
+    /// C30: the account's life moves (its history deleted on another device). The app goes on
+    /// with the same session and hands the line nothing (Windows' `Driver::set_scope`).
+    LifeMove,
     Offline(bool),
     Network(bool),
     /// The app wants the line (steering), or not.
@@ -160,7 +168,7 @@ enum Step {
     Pass(u64),
 }
 
-const STEPS: [Step; 33] = [
+const STEPS: [Step; 39] = [
     Step::Name(10), Step::Name(11), Step::Retire,
     Step::OpenFails(Fails::Refused), Step::OpenFails(Fails::Dropped), Step::OpenFails(Fails::Silent),
     Step::Refused(401), Step::Refused(403), Step::Refused(404), Step::Busy(5), Step::Busy(45), Step::SessionEnded,
@@ -170,7 +178,13 @@ const STEPS: [Step; 33] = [
     Step::Offline(true), Step::Offline(false), Step::Network(false), Step::Network(true),
     Step::Wanted(false), Step::Wanted(true), Step::Reconnect, Step::Pass(700),
     Step::Hold(61_000), Step::Lost(6_000), Step::Pass(11 * 60_000),
+    Step::Word, Step::Word, Step::Write, Step::Write, Step::LifeMove, Step::LifeMove,
 ];
+
+/// What a one-host line is configured with: this device sounding activation 1.
+fn sounding_report() -> LineReport {
+    LineReport { act: line::Act::new(1), sounding: true, started_at_ms: Some(1), ..LineReport::default() }
+}
 
 /// The search's own model of whether the line is wanted, kept apart from the client's.
 #[derive(Debug)]
@@ -205,6 +219,16 @@ struct World {
     chance: Seeded,
     /// Two lines open or opening at once.
     twice: Option<String>,
+    /// One-host mode: the line is configured with a report, and words come.
+    host: bool,
+    words: u64,
+    /// Reports the line was handed and not yet written; the last report number written.
+    sends: Vec<LinePermit>,
+    written: u64,
+    /// The phone's fault of 1 Dec: a life move answered with a configure and a quiet report.
+    quiet_on_life: bool,
+    /// What a life move changed about the line, if anything.
+    life: Option<String>,
 }
 
 impl World {
@@ -213,6 +237,7 @@ impl World {
         Self {
             client: Client::default(), scope: None, now: 1, model, opening: None, ready: None, old: None, hello: None,
             chance: Seeded(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), twice: None,
+            host: seed % 2 == 1, words: 0, sends: Vec::new(), written: 0, quiet_on_life: false, life: None,
         }
     }
 
@@ -252,7 +277,9 @@ impl World {
                         self.old = Some(*line);
                     }
                 }
+                LineEffect::Send { permit } => self.sends.push(*permit),
                 LineEffect::Open { permit, .. } => {
+                    self.sends.clear();
                     if self.opening.is_some() || self.ready.is_some() {
                         self.twice.get_or_insert(format!("an open while another line is open or opening: {permit:?}"));
                     }
@@ -270,6 +297,12 @@ impl World {
 
     fn configure(&mut self) {
         let Some(scope) = self.scope else { return };
+        if self.host {
+            self.line(LineEvent::Host(HostLineEvent::Configure {
+                scope, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(), report: sounding_report(),
+            }));
+            return;
+        }
         self.line(LineEvent::Configure {
             scope, steering: self.model.wanted, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
         });
@@ -286,6 +319,7 @@ impl World {
     /// before a reopen it schedules, the gap it must make when a line died young).
     fn apply(&mut self, step: Step) -> (u64, Option<u64>) {
         let ready = self.ready;
+        let watchdog = self.client.line_report_due();
         let most = self.act(step);
         let mut young = None;
         if let Some((line, since)) = ready && self.ready.is_none_or(|(now, _)| now != line) {
@@ -293,6 +327,8 @@ impl World {
             if lived >= line::REOPEN_STABLE_MS {
                 // A line that held a minute clears the count, however it ended.
                 self.model.young = 0;
+            } else if watchdog.is_some_and(|due| self.now >= due) {
+                // The client's own report watchdog closed it first: not counted (C28).
             } else if lived >= line::REOPEN_SETTLED_MS && matches!(step, Step::Lost(_) | Step::Malformed) {
                 if self.now.saturating_sub(self.model.young_at) >= line::REOPEN_QUIET_MS {
                     self.model.young = 0;
@@ -412,7 +448,8 @@ impl World {
                 let mut at = now;
                 while at + 30_000 < since + age {
                     at += 30_000;
-                    super::text(&mut self.client, line, at, HEARTBEAT);
+                    let update = super::text(&mut self.client, line, at, HEARTBEAT);
+                    self.take(&update);
                 }
                 self.now = now.max(since + age);
                 self.line(LineEvent::Closed { line });
@@ -422,7 +459,8 @@ impl World {
                 let mut at = now;
                 while at + 30_000 <= now + ms {
                     at += 30_000;
-                    super::text(&mut self.client, line, at, HEARTBEAT);
+                    let update = super::text(&mut self.client, line, at, HEARTBEAT);
+                    self.take(&update);
                 }
                 self.now = now + ms;
                 if let Some(scope) = self.scope {
@@ -448,9 +486,52 @@ impl World {
                 self.happened(Happened::Network { up });
                 self.model.network = up;
             }
+            // (A one-host app always wants its line.)
+            Step::Wanted(_) if self.host => {}
             Step::Wanted(wanted) => {
                 self.model.wanted = wanted;
                 self.configure();
+            }
+            Step::Word => {
+                let Some((line, _)) = self.ready.filter(|_| self.host) else { return most };
+                self.words += 1;
+                let word = ServerFrame::Host(line::Word { n: self.words, seen: self.written, device: None, act: None, away: false, car: false });
+                let update = super::text(&mut self.client, line, now, word.encode().unwrap().bytes());
+                self.take(&update);
+            }
+            Step::Write => {
+                if self.sends.is_empty() {
+                    return most;
+                }
+                let permit = self.sends.remove(0);
+                if let Some(LineSend::Report { write, .. }) = self.client.waits_for_line(permit, now) {
+                    self.written = write.seq;
+                    self.line(LineEvent::Host(HostLineEvent::Written { permit }));
+                }
+            }
+            Step::LifeMove => {
+                let Some(scope) = self.scope else { return most };
+                // What is due now is done first, so that what follows is the life move's alone.
+                self.line(LineEvent::Tick { scope });
+                let look = self.client.line_look();
+                let before = (look.connection, look.reopen_at, self.client.line_host_look());
+                self.client.move_life_for_test();
+                let Some(scope) = self.client.app_session().map(|session| session.scope) else { return most };
+                self.scope = Some(scope);
+                let mut effects = Vec::new();
+                if self.quiet_on_life && self.host {
+                    let quiet = self.line(LineEvent::Host(HostLineEvent::Configure {
+                        scope, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(), report: LineReport::default(),
+                    }));
+                    effects.extend(quiet.effects);
+                }
+                effects.extend(self.line(LineEvent::Tick { scope }).effects);
+                let look = self.client.line_look();
+                let after = (look.connection, look.reopen_at, self.client.line_host_look());
+                let moved = effects.iter().find(|effect| matches!(effect, LineEffect::Cancel { .. } | LineEffect::Open { .. } | LineEffect::Send { .. }));
+                if after != before || moved.is_some() {
+                    self.life.get_or_insert(format!("a life move changed the line: {before:?} -> {after:?}, {moved:?}"));
+                }
             }
             Step::Reconnect => {
                 if let Some(scope) = self.scope {
@@ -480,6 +561,9 @@ fn check(world: &World, before: Option<u64>, step: Step, (most, young): (u64, Op
     let wants = world.model.wants();
     if let Some(twice) = &world.twice {
         return Err(twice.clone());
+    }
+    if let Some(life) = &world.life {
+        return Err(life.clone());
     }
     if look.wanting != wants {
         return Err(format!("the client says wanted {}, the model {wants}: {:?} {look:?}", look.wanting, world.model));
@@ -524,8 +608,13 @@ impl Seeded {
 }
 
 fn run(seed: u64, length: usize) -> Result<(), (Vec<Step>, String)> {
+    run_as(seed, length, false)
+}
+
+fn run_as(seed: u64, length: usize, quiet_on_life: bool) -> Result<(), (Vec<Step>, String)> {
     let mut chance = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut world = World::new(seed);
+    world.quiet_on_life = quiet_on_life;
     let mut steps = Vec::new();
     for _ in 0..length {
         let step = STEPS[chance.below(STEPS.len())];
@@ -681,3 +770,15 @@ fn a_refusal_that_will_not_change_backs_off_to_fifteen_minutes_and_a_401_from_th
     assert!(client.app_session().is_none());
     assert_eq!(ended.next_ms, None);
 }
+
+/// C30: the life-move check bites. A one-host app that answers a life move with a configure
+/// and a quiet report (the phone's fault of 1 Dec) is found: core owes the line that report.
+#[test]
+fn a_life_move_answered_with_a_quiet_report_is_found() {
+    let found = (0..2_000).find_map(|seed| run_as(seed, 40, true).err().map(|(steps, why)| (seed, steps, why)));
+    // (Only one-host worlds, the odd seeds, answer a life move so.)
+    let (seed, steps, why) = found.expect("found");
+    eprintln!("seed {seed}: {why}\n  steps: {steps:?}");
+    assert!(why.starts_with("a life move changed the line"), "{why}");
+}
+

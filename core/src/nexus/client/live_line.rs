@@ -1408,6 +1408,20 @@ impl Client {
         }
     }
 
+    /// For the tests' search (C30): when the report watchdog closes the line, if a report is owed.
+    #[cfg(test)]
+    pub(super) fn line_report_due(&self) -> Option<u64> {
+        self.line.connection.as_ref()?.host.as_ref()?.report_due()
+    }
+
+    /// For the tests' search (C30): the host side's report state, as a fingerprint: owed since,
+    /// a pending grant, the report numbers, judging.
+    #[cfg(test)]
+    pub(super) fn line_host_look(&self) -> Option<String> {
+        let host = self.line.connection.as_ref()?.host.as_ref()?;
+        Some(format!("{:?} {:?} {} {:?} {}", host.owed_since, host.pending.as_ref().map(|p| p.seq), host.seq, host.status, host.unseen.len()))
+    }
+
     /// For the tests' search (C27): whether the app wants a line now, and what the client holds.
     #[cfg(test)]
     pub(super) fn line_look(&self) -> LineLook {
