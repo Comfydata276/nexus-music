@@ -3,7 +3,7 @@
 import { ListView, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { App, Player, Linked, HostDevice, Settings, View, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
+import { App, Player, Linked, HostDevice, Settings, View, Menu, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
 import { Icon, IconButton, Cover, Slider, LinkText, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton } from "widgets.slint";
 
 // Rows stop `gutter` short of a list's right edge, leaving the scrollbar a lane of its own.
@@ -617,6 +617,10 @@ export component TopBar inherits Rectangle {
         chip-keys := FocusScope {
             enabled: offline-chip.visible;
             key-pressed(event) => {
+                // While its menu is open, the app's own keys move through it and take Enter.
+                if Menu.open {
+                    return reject;
+                }
                 if event.text == Key.Return || event.text == " " {
                     App.offline-menu(offline-chip.absolute-position.x, offline-chip.absolute-position.y + offline-chip.height + 4px, true);
                     return accept;
