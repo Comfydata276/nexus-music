@@ -360,6 +360,53 @@ fn plain(text: &str) -> String {
     crate::search::fold(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Which page is on screen and the newest fetch of each search's words, readable from every
+/// thread: a search's lookups give up waiting for the server's turn once nobody wants them
+/// (W25), and only the newest fetch of some words keeps its page.
+pub(crate) struct Searches {
+    /// The generation of the page on screen, and its cache key.
+    shown: (u64, String),
+    /// For each search's words (cache key), the generation of its newest fetch.
+    newest: std::collections::BTreeMap<String, u64>,
+}
+
+impl Searches {
+    pub(crate) const fn new() -> Self {
+        Self { shown: (0, String::new()), newest: std::collections::BTreeMap::new() }
+    }
+
+    pub(crate) fn shown(&mut self, generation: u64, key: &str) {
+        self.shown = (generation, key.to_owned());
+    }
+
+    pub(crate) fn started(&mut self, key: &str, generation: u64) {
+        self.newest.insert(key.to_owned(), generation);
+    }
+
+    pub(crate) fn finished(&mut self, key: &str, generation: u64) {
+        if self.newest.get(key) == Some(&generation) {
+            self.newest.remove(key);
+        }
+    }
+
+    /// The newest fetch of those words (stub).
+    pub(crate) fn newest(&self, _key: &str, _generation: u64) -> bool {
+        true
+    }
+
+    /// Still wanted (stub).
+    pub(crate) fn wanted(&self, _generation: u64, _key: &str) -> bool {
+        true
+    }
+}
+
+pub(crate) static SEARCHES: std::sync::Mutex<Searches> = std::sync::Mutex::new(Searches::new());
+
+/// Whether the search fetched as `generation` for the words `key` is still wanted.
+pub(crate) fn search_wanted(generation: u64, key: &str) -> bool {
+    SEARCHES.lock().map_or(true, |searches| searches.wanted(generation, key))
+}
+
 /// The kinds of thing a search can be narrowed to, as its chips name them.
 pub const SEARCH_FILTERS: [&str; 5] = ["All", "Songs", "Artists", "Albums", "Playlists"];
 /// How many songs each list shows before "Show all", and how many cards make a shelf worth
@@ -1519,6 +1566,35 @@ mod tests {
         let shown = search_view(&with_outside(&base, &quiet), 0);
         assert_eq!((shown.offers_note.as_str(), shown.offers_retry), ("Nothing else was found beyond your library.", false));
         assert_eq!(search_view(&with_outside(&base, &quiet), 1).offers_title, "");
+    }
+
+    #[test]
+    fn a_search_is_wanted_while_it_is_on_screen_or_the_newest_for_the_words_on_screen() {
+        let mut searches = Searches::new();
+        searches.shown(1, "search:a");
+        searches.started("search:a", 1);
+        assert!(searches.wanted(1, "search:a") && searches.newest("search:a", 1));
+        // Other words searched: A's fetch is no longer wanted, though still A's newest.
+        searches.shown(2, "search:b");
+        searches.started("search:b", 2);
+        assert!(!searches.wanted(1, "search:a"));
+        assert!(searches.newest("search:a", 1));
+        // Back to A with the page kept (no new fetch): A's fetch is wanted again.
+        searches.shown(3, "search:a");
+        assert!(searches.wanted(1, "search:a"));
+        // A fetched again ("Try again"): the earlier fetch is neither wanted nor the newest.
+        searches.shown(4, "search:a");
+        searches.started("search:a", 4);
+        assert!(!searches.wanted(1, "search:a") && !searches.newest("search:a", 1));
+        assert!(searches.wanted(4, "search:a"));
+        // An album opened: no search is wanted.
+        searches.shown(5, "album:x");
+        assert!(!searches.wanted(4, "search:a") && !searches.wanted(2, "search:b"));
+        // A finished fetch is no longer listed; an earlier one finishing leaves the newest.
+        searches.finished("search:a", 1);
+        assert!(searches.newest("search:a", 4));
+        searches.finished("search:a", 4);
+        assert!(!searches.newest("search:a", 4));
     }
 
     #[test]

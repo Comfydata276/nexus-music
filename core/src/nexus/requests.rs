@@ -1880,6 +1880,11 @@ fn busy_read(reply: &Reply) -> bool {
 }
 
 impl<'a> BackendLidarr<'a> {
+    /// The last refusal this client was given (stub).
+    pub fn last_refusal(&self) -> Option<Refusal> {
+        None
+    }
+
     pub fn new(
         head: RequestHead,
         send: impl Fn(&str, &[u8], CallMode) -> Result<TransportReply, TransportError> + Send + Sync + 'a,
@@ -2919,6 +2924,69 @@ mod tests {
                 assert_eq!(*trial.lock().unwrap(), 4);
             }
         }
+    }
+
+    #[test]
+    fn a_job_refused_busy_is_polled_again_within_the_old_total() {
+        // An accepted job's poll refused busy is not a failure of the request; and the polls
+        // keep their total bound (each takes one try, no turn waited for).
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let busy = Reply::Refused(account::Refusal::Busy { retry_after_seconds: None });
+        for done_after in [Some(4usize), None] {
+            let asks = AtomicUsize::new(0);
+            let pauses = AtomicUsize::new(0);
+            let client = BackendLidarr::new(
+                message(Call::Status).head,
+                |_, _, _| {
+                    if done_after == Some(asks.fetch_add(1, Ordering::Relaxed)) {
+                        return transport(Answer::Done { result: Completed::Requested { placed: true } });
+                    }
+                    Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() })
+                },
+                |_| Ok(()),
+                |_, _| { pauses.fetch_add(1, Ordering::Relaxed); Ok(()) },
+                || panic!("polling must not issue a new request ID"),
+            );
+            let change = Change::Request { offer: OfferName(id(2)) };
+            let result = client.finish_change(job(), &change, 10);
+            match done_after {
+                Some(n) => {
+                    assert_eq!(result, Ok(Completed::Requested { placed: true }));
+                    assert_eq!(pauses.load(Ordering::Relaxed), n);
+                }
+                None => {
+                    assert_eq!(result, Err(RequestError::StillWorking(job())));
+                    assert_eq!(pauses.load(Ordering::Relaxed), 10, "one pause per poll, no turn waited for");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optional_reads_take_one_try_and_the_last_refusal_is_kept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let busy = Reply::Refused(account::Refusal::Busy { retry_after_seconds: None });
+        let pauses = AtomicUsize::new(0);
+        let client = BackendLidarr::new(
+            message(Call::Status).head,
+            |_, _, _| Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() }),
+            |_| Ok(()),
+            |_, _| { pauses.fetch_add(1, Ordering::Relaxed); Ok(()) },
+            || panic!("unexpected change"),
+        );
+        // A picture lookup after a search's results: one try, never a wait for the slot.
+        assert!(client.find_artists_once("lidarr:5e1f0000-0000-4000-8000-000000000001").is_err());
+        assert_eq!(pauses.load(Ordering::Relaxed), 0);
+        // A lasting refusal is kept, so the app can say what it is instead of "just now".
+        let off = reply(Answer::Refused { reason: Refusal::SwitchedOff });
+        let client = BackendLidarr::new(
+            message(Call::Status).head,
+            |_, _, _| Ok(TransportReply { status: off.status(), body: write_reply(&off).unwrap().bytes().to_vec() }),
+            |_| Ok(()), |_, _| Ok(()), || panic!("unexpected change"),
+        );
+        assert_eq!(client.last_refusal(), None);
+        assert!(client.find_artists("a term").is_err());
+        assert_eq!(client.last_refusal(), Some(Refusal::SwitchedOff));
     }
 
     #[test]

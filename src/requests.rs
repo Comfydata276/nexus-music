@@ -87,6 +87,18 @@ impl Connection {
     }
 }
 
+/// Whether a search is still wanted (`pages::search_wanted`), asked from its own threads.
+pub(crate) type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The pause of a search's own client (stub).
+pub(crate) fn search_pause(wanted: Wanted) -> impl Fn(std::time::Duration, wire::CallMode) -> Result<(), TransportError> + Send + Sync {
+    let _ = wanted;
+    move |wait, _| {
+        std::thread::sleep(wait);
+        Ok(())
+    }
+}
+
 pub(crate) fn removal_id(row: &PendingView) -> i64 {
     if row.removable { row.id.get() } else { 0 }
 }
@@ -308,4 +320,24 @@ mod tests {
         assert_eq!(history[1].arrived, 0);
     }
 
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_search_nobody_wants_gives_up_its_wait_at_once() {
+        let wanted = Arc::new(AtomicBool::new(true));
+        let still = wanted.clone();
+        let pause = search_pause(Arc::new(move || still.load(Ordering::Relaxed)));
+        assert_eq!(pause(Duration::from_millis(5), wire::CallMode::Interruptible), Ok(()));
+        wanted.store(false, Ordering::Relaxed);
+        let began = Instant::now();
+        assert_eq!(pause(Duration::from_secs(1), wire::CallMode::Interruptible), Err(TransportError::Stopped));
+        assert!(began.elapsed() < Duration::from_millis(200), "waited {:?}", began.elapsed());
+        // An accepted change's polling is never stopped by this.
+        assert_eq!(pause(Duration::from_millis(5), wire::CallMode::FinishChange), Ok(()));
+    }
 }

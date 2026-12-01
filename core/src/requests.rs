@@ -1017,7 +1017,11 @@ mod tests {
                 return Err(crate::http::Failure::Stopped);
             }
             let answer = self.routes.iter().find(|(part, _)| request.url.contains(part)).map(|(_, answer)| answer.clone()).unwrap_or_else(|| "[]".into());
-            // "!": the service failed (or ran out of time) for this one.
+            // "!": the service failed (or ran out of time) for this one; "panic": the thread asking panicked.
+            if answer == "panic" {
+                drop(asked);
+                panic!("a made-up panic while asking");
+            }
             let status = if answer == "!" { 500 } else { 200 };
             Ok(crate::http::Response::new(status, Vec::new(), move || Ok(answer)))
         }
@@ -1077,6 +1081,11 @@ mod tests {
         assert!(found.failed);
         assert_eq!(found.note, PARTLY_LOOKED);
         assert_eq!((found.songs.len(), found.albums.len()), (1, 1));
+        // The thread asking for Lidarr's releases panicked: that is a failed lookup, not "none".
+        let mut panicked = quiet_band();
+        panicked[1].1 = "panic".into();
+        let found = searching(panicked, usize::MAX, "quiet band").0.unwrap();
+        assert!(found.failed, "a panic is not an empty answer");
         // Nothing failed and nothing was found: that is what it says.
         let found = searching(vec![], usize::MAX, "quiet band").0.unwrap();
         assert!(!found.failed);
