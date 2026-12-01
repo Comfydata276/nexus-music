@@ -148,13 +148,12 @@ impl Search {
 
     /// Keep the device's ordinary search usable while the wire stays strict.
     fn from_input(text: &str) -> Result<Option<Self>, String> {
-        let _ = SEARCH_WORDS_REFUSED;
         let text: String = text.chars().take(SEARCH_MAX_CHARS)
             .map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
         if text.trim().is_empty() {
             return Ok(None);
         }
-        Self::try_from(text).map(Some).map_err(|_| "Search by album or artist name, or use a valid MusicBrainz ID.".into())
+        Self::try_from(text).map(Some).map_err(|_| SEARCH_WORDS_REFUSED.into())
     }
 
     /// Hand this to a Lidarr find method, which encodes it as one search value.
@@ -1858,6 +1857,8 @@ pub struct BackendLidarr<'a> {
     see_receipt: Box<SeeReceipt<'a>>,
     pause: Box<Pause<'a>>,
     new_id: Box<NewId<'a>>,
+    /// The time since some fixed moment: what a read's wait for its turn is timed on.
+    clock: Box<dyn Fn() -> Duration + Send + Sync + 'a>,
     /// The last refusal given, other than busy: a lasting one is said for what it is.
     last_refusal: std::sync::Mutex<Option<Refusal>>,
 }
@@ -1872,11 +1873,19 @@ enum Turn {
 // the design does not say how often to poll. Leave the wait/cancellation to the
 // app, with one second between asks while a job is working.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
-/// What a search says of words the server's rule turns down (stub).
-pub const SEARCH_WORDS_REFUSED: &str = "stub";
-/// How long a read refused "busy" waits its turn: the server admits one request at a time
-/// per account and gives Lidarr 30 seconds for each lookup, and a search asks for two; so the
-/// lookups of words searched just after others may wait for both of theirs, and a little more.
+/// What a search says of words the server's rule turns down ("lidarr:" with no MusicBrainz ID).
+pub const SEARCH_WORDS_REFUSED: &str = "Search by album or artist name, or use a valid MusicBrainz ID.";
+
+/// Whether the server's rule turns these search words down: then the search says
+/// [`SEARCH_WORDS_REFUSED`] and asks nothing.
+pub fn search_words_refused(text: &str) -> bool {
+    Search::from_input(text).is_err()
+}
+/// How long a read refused "busy" goes on asking for its turn, from its first try by the clock.
+/// A server before S27 answers one requests call of an account at a time and refuses the
+/// rest at once; from S27 it holds a read in an ordered line up to 12 s first, and answers
+/// within 27 s. Either way words searched just after others may wait for both of their
+/// lookups, and a little more.
 pub const READ_TURN_WAIT: Duration = Duration::from_secs(90);
 const MAX_POLLS: usize = 300;
 const TRANSIENT_POLL_RETRIES: usize = 3;
@@ -1900,9 +1909,9 @@ impl<'a> BackendLidarr<'a> {
         }).map(|items| items.into_iter().map(ArtistOffer::from).collect()).map_err(|error| error.to_string())
     }
 
-    /// The clock a read's wait for its turn is timed on (stub).
-    pub fn with_clock(self, clock: impl Fn() -> Duration + Send + Sync + 'a) -> Self {
-        let _ = clock;
+    /// The clock a read's wait for its turn is timed on (the real one unless given).
+    pub fn with_clock(mut self, clock: impl Fn() -> Duration + Send + Sync + 'a) -> Self {
+        self.clock = Box::new(clock);
         self
     }
 
@@ -1930,6 +1939,10 @@ impl<'a> BackendLidarr<'a> {
         Self {
             head, send: Box::new(send), see_receipt: Box::new(see_receipt), pause: Box::new(pause), new_id: Box::new(new_id),
             last_refusal: std::sync::Mutex::new(None),
+            clock: Box::new({
+                let start = std::time::Instant::now();
+                move || start.elapsed()
+            }),
         }
     }
 
@@ -1941,14 +1954,27 @@ impl<'a> BackendLidarr<'a> {
         let read_only = !matches!(call, Call::Begin { .. } | Call::ResolveBatchLine { .. });
         let head = RequestHead { speaks: self.head.speaks, restore: self.head.restore };
         let body = write_call(&Message { head, call })?;
+        let first = (self.clock)();
+        let mut tried = first;
         let mut reply = self.checked_reply(body.bytes(), mode)?;
-        // The server admits one request at a time per account, and a search asks Lidarr two
-        // things at once; a term Lidarr has not looked up before can hold the first for many
-        // seconds. A read waits its turn, within a bound; a change is never sent twice.
-        let mut waited = Duration::ZERO;
-        while turn == Turn::Wait && read_only && busy_read(&reply) && waited < READ_TURN_WAIT {
-            (self.pause)(POLL_INTERVAL, mode)?;
-            waited += POLL_INTERVAL;
+        // A search asks Lidarr two things at once, and a term Lidarr has not looked up before
+        // can hold one for many seconds. A read refused "busy" asks again until READ_TURN_WAIT
+        // has passed since its first try, by the clock (the pauses count too, for a clock
+        // that does not move). A refusal that came at once (a server before S27) is asked
+        // again a second later; one that came after waiting in the server's line (S27 holds a
+        // read up to 12 s) is asked again at once, since that line is served in order and any
+        // pause only puts the read further back. A change is never sent twice.
+        let mut paused = Duration::ZERO;
+        while turn == Turn::Wait && read_only && busy_read(&reply) {
+            let now = (self.clock)();
+            let spent = now.saturating_sub(first).max(paused);
+            if spent >= READ_TURN_WAIT {
+                break;
+            }
+            let wait = if now.saturating_sub(tried) >= POLL_INTERVAL { Duration::ZERO } else { POLL_INTERVAL };
+            (self.pause)(wait, mode)?;
+            paused += wait;
+            tried = (self.clock)();
             reply = self.checked_reply(body.bytes(), mode)?;
         }
         let refused = |error: RequestError| match error {

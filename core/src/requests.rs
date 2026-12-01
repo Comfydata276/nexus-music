@@ -291,6 +291,10 @@ pub fn search(
     let held = library();
     let have_albums: HashSet<(String, String)> = held.album_names();
     let have_songs: HashSet<(String, String)> = held.song_names();
+    // Words the server's rule turns down: said for what they are, nothing asked.
+    if crate::nexus::requests::search_words_refused(query) {
+        return Ok(outside(crate::nexus::requests::SEARCH_WORDS_REFUSED, &[], &[], &[]));
+    }
     let typed = plain(query);
     let words = typed.split(' ').count();
     // Whether a lookup failed or ran out of time: what it would have found is not "nothing".
