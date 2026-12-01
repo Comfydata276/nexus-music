@@ -2083,3 +2083,367 @@ fn only_an_admin_page_can_remove_another_accounts_placement() {
     let job = begun(server.call(&admin, begin(4, cancelled())));
     assert_eq!(server.done(&admin, job), Completed::Cancelled);
 }
+
+// S27: reads wait their turn at the server, two of an account's reads go to Lidarr
+// together, and a write is not shut out by a read that sits at Lidarr.
+
+const HELD_LOOKUP: (&str, &str) = ("GET", "/api/v1/album/lookup?term=Glass%20Orchard");
+const LOOKUP_CALL: &str = "GET album/lookup?term=Glass%20Orchard";
+
+fn find_any() -> Call {
+    Call::FindAny { search: Search::new("Glass Orchard").unwrap(), after: None }
+}
+
+impl TestServer {
+    /// Sends a call on a socket of its own and leaves its answer to be read later.
+    fn send(&self, who: &Person, call: Call) -> Socket {
+        let sent = body(who.restore, call);
+        let mut socket = self.socket(wire::REQUESTS, Some(&who.signed_in), "", sent.len());
+        socket.write_all(&sent).unwrap();
+        socket
+    }
+}
+
+/// The answer on a socket, or the account-level refusal in words of its own.
+fn answered(socket: Socket) -> Result<Answer, String> {
+    let (status, reply) = read_http(socket);
+    match wire::read_reply(status, &reply).unwrap() {
+        account::Reply::Done { result, .. } => Ok(result),
+        account::Reply::Refused(why) => Err(format!("{why:?}")),
+        account::Reply::RefusedWithReceipt(refused) => Err(format!("{:?}", refused.reason())),
+    }
+}
+
+fn found_one(answer: Result<Answer, String>) {
+    assert!(matches!(answer, Ok(Answer::FoundAny { ref albums, next: None }) if albums.len() == 1), "{answer:?}");
+}
+
+#[test]
+fn a_search_pair_of_one_account_reaches_lidarr_together() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s27-together", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    lidarr.take_calls();
+    lidarr.hold_response(Some(HELD_LOOKUP));
+    let first = server.send(&member, find_any());
+    let second = server.send(&member, find_any());
+    // Both are at Lidarr at once: the second is not refused while the first is held.
+    lidarr.wait_for_calls(LOOKUP_CALL, 2);
+    lidarr.hold_response(None);
+    found_one(answered(first));
+    found_one(answered(second));
+}
+
+#[test]
+fn a_request_is_accepted_while_a_read_sits_at_lidarr() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s27-write", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let offer = server.offer(&member);
+    lidarr.take_calls();
+    lidarr.hold_response(Some(HELD_LOOKUP));
+    let held = server.send(&member, find_any());
+    lidarr.wait_for_call(LOOKUP_CALL);
+    // The write, its poll and a list that does not go to Lidarr are each answered now.
+    let job = begun(server.call(&member, begin(1, Change::Request { offer })));
+    assert!(matches!(server.call(&member, Call::After { job }), Answer::Working | Answer::Done { .. }));
+    assert!(matches!(server.call(&member, Call::AskedHistory { after: None }), Answer::AskedHistory { .. }));
+    lidarr.hold_response(None);
+    found_one(answered(held));
+    assert_eq!(server.done(&member, job), Completed::Requested { placed: true });
+}
+
+fn waiting_for(what: &str, done: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_secs(8);
+    while !done() {
+        assert!(Instant::now() < until, "{what} did not happen");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn requests_of(server: &TestServer) -> Arc<Requests> {
+    server.shell.as_ref().unwrap().upgrade().unwrap().requests().unwrap()
+}
+
+#[test]
+fn a_third_read_waits_its_turn_and_a_caller_who_hangs_up_leaves_the_line() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s27-line", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let requests = requests_of(&server);
+    lidarr.take_calls();
+    lidarr.hold_response(Some(HELD_LOOKUP));
+    let first = server.send(&member, find_any());
+    let second = server.send(&member, find_any());
+    lidarr.wait_for_calls(LOOKUP_CALL, 2);
+    let leaving = server.send(&member, find_any());
+    waiting_for("the third read waiting", || requests.reads() == (1, 2));
+    let fourth = server.send(&member, find_any());
+    waiting_for("the fourth read waiting", || requests.reads() == (2, 2));
+    drop(leaving);
+    waiting_for("the hung-up read leaving the line", || requests.reads() == (1, 2));
+    lidarr.hold_response(None);
+    found_one(answered(first));
+    found_one(answered(second));
+    found_one(answered(fourth));
+    // The read whose caller left never went to Lidarr.
+    assert_eq!(lidarr.take_calls().iter().filter(|call| *call == LOOKUP_CALL).count(), 3);
+    assert_eq!(requests.reads(), (0, 0));
+}
+
+#[test]
+fn a_read_past_its_wait_is_told_busy_in_todays_words() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s27-late", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    requests_of(&server).set_read_wait(Duration::from_millis(300));
+    lidarr.take_calls();
+    lidarr.hold_response(Some(HELD_LOOKUP));
+    let first = server.send(&member, find_any());
+    let second = server.send(&member, find_any());
+    lidarr.wait_for_calls(LOOKUP_CALL, 2);
+    let (status, reply) = server.post(wire::REQUESTS, Some(&member.signed_in), "", &body(member.restore, find_any()));
+    // The same answer as a read refused at the door today: "busy", with a receipt.
+    assert!(matches!(wire::read_reply(status, &reply).unwrap(),
+        account::Reply::Done { result: Answer::Refused { reason: Refusal::Busy }, .. }));
+    assert_eq!(Refusal::Busy.sentence(None), "Requests are busy. Try again in a moment.");
+    lidarr.hold_response(None);
+    found_one(answered(first));
+    found_one(answered(second));
+    assert_eq!(lidarr.take_calls().iter().filter(|call| *call == LOOKUP_CALL).count(), 2);
+}
+
+#[test]
+fn released_apps_that_try_twice_find_every_lookup_of_a_search() {
+    use nexus_core::lidarr::RequestLidarr as _;
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s27-released", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let requests = requests_of(&server);
+    // This tree's core asks as Windows 0.41.7 and the phone's test7 do: "busy" is tried
+    // once more a second later, then given up as nothing found.
+    let app = wire::BackendLidarr::new(
+        RequestHead { speaks: SPEAKS, restore: member.restore },
+        |path, sent, _| {
+            let (status, body) = server.post(path, Some(&member.signed_in), "", sent);
+            Ok(wire::TransportReply { status, body })
+        },
+        |_| Ok(()),
+        |wait, _| {
+            thread::sleep(wait);
+            Ok(())
+        },
+        || Ok(wire::RequestId::new(1).unwrap()),
+    );
+    lidarr.take_calls();
+    lidarr.hold_response(Some(HELD_LOOKUP));
+    thread::scope(|scope| {
+        let looks: Vec<_> = (0..3).map(|_| scope.spawn(|| app.find_any("Glass Orchard"))).collect();
+        lidarr.wait_for_calls(LOOKUP_CALL, 2);
+        waiting_for("the third look waiting", || requests.reads() == (1, 2));
+        lidarr.hold_response(None);
+        for look in looks {
+            assert_eq!(look.join().unwrap().map(|found| found.len()), Ok(1));
+        }
+    });
+    assert_eq!(lidarr.take_calls().iter().filter(|call| *call == LOOKUP_CALL).count(), 3);
+}
+
+// The line itself, on virtual time.
+
+fn far() -> tokio::time::Instant {
+    tokio::time::Instant::now() + READ_WAIT
+}
+
+async fn settle() {
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn waiter(rooms: &Arc<Mutex<Rooms>>, account: u64) -> tokio::task::JoinHandle<Result<Place, NoPlace>> {
+    let rooms = rooms.clone();
+    tokio::spawn(async move { read_place(&rooms, account, far(), &mut None).await })
+}
+
+fn line_and_reading(rooms: &Arc<Mutex<Rooms>>, account: u64) -> (usize, usize) {
+    let held = lock(rooms);
+    (held.line.len(), held.reading(account))
+}
+
+async fn read(rooms: &Arc<Mutex<Rooms>>, account: u64) -> Place {
+    read_place(rooms, account, far(), &mut None).await.unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_reads_of_an_account_start_together_and_the_next_wait_in_arrival_order() {
+    let rooms = Arc::<Mutex<Rooms>>::default();
+    let first = read(&rooms, 1).await;
+    let second = read(&rooms, 1).await;
+    let third = waiter(&rooms, 1);
+    settle().await;
+    let fourth = waiter(&rooms, 1);
+    settle().await;
+    assert_eq!(line_and_reading(&rooms, 1), (2, 2));
+    drop(first);
+    settle().await;
+    assert!(third.is_finished() && !fourth.is_finished());
+    let third = third.await.unwrap().unwrap();
+    drop(second);
+    settle().await;
+    let fourth = fourth.await.unwrap().unwrap();
+    assert_eq!(line_and_reading(&rooms, 1), (0, 2));
+    drop((third, fourth));
+    assert_eq!(lock(&rooms).places(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiter_whose_caller_hangs_up_leaves_at_once_and_the_next_goes() {
+    let rooms = Arc::<Mutex<Rooms>>::default();
+    let held = [read(&rooms, 1).await, read(&rooms, 1).await];
+    let (caller_here, hangup) = hangup();
+    let leaving = {
+        let rooms = rooms.clone();
+        tokio::spawn(async move { read_place(&rooms, 1, far(), &mut Some(hangup)).await.err() })
+    };
+    settle().await;
+    let next = waiter(&rooms, 1);
+    settle().await;
+    assert_eq!(lock(&rooms).line.len(), 2);
+    let start = tokio::time::Instant::now();
+    drop(caller_here);
+    assert_eq!(leaving.await.unwrap(), Some(NoPlace::Gone));
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert_eq!(lock(&rooms).line.len(), 1);
+    let [one, _two] = held;
+    drop(one);
+    settle().await;
+    assert!(next.await.unwrap().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_still_waiting_at_its_deadline_is_refused_and_leaves_the_line() {
+    let rooms = Arc::<Mutex<Rooms>>::default();
+    let _held = [read(&rooms, 1).await, read(&rooms, 1).await];
+    let start = tokio::time::Instant::now();
+    assert_eq!(read_place(&rooms, 1, start + READ_WAIT, &mut None).await.err(), Some(NoPlace::Late));
+    assert_eq!(start.elapsed(), READ_WAIT);
+    assert!(lock(&rooms).line.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_jobs_place_at_lidarr_is_still_its_accounts_alone() {
+    let rooms = Arc::<Mutex<Rooms>>::default();
+    // While a change job holds the account's place, its reads wait; another account's do not.
+    let job = Place::take_upstream(rooms.clone(), 1, Some(7)).unwrap();
+    let waiting = waiter(&rooms, 1);
+    settle().await;
+    assert!(!waiting.is_finished());
+    let other = read(&rooms, 2).await;
+    drop(job);
+    settle().await;
+    let reading = waiting.await.unwrap().unwrap();
+    // A job does not start while a read of its account is at Lidarr ...
+    assert!(Place::take_upstream(rooms.clone(), 1, Some(8)).is_none());
+    let job = {
+        let rooms = rooms.clone();
+        tokio::spawn(async move { job_place(&rooms, 1, 8).await })
+    };
+    settle().await;
+    // ... and the reads that come after it wait for it, though a second read would fit.
+    let later = waiter(&rooms, 1);
+    settle().await;
+    assert!(!job.is_finished() && !later.is_finished());
+    drop(reading);
+    settle().await;
+    assert!(job.is_finished() && !later.is_finished());
+    let job = job.await.unwrap();
+    assert!(lock(&rooms).working_jobs.contains(&8));
+    drop(job);
+    settle().await;
+    assert!(later.await.unwrap().is_ok());
+    assert!(lock(&rooms).working_jobs.is_empty());
+    drop(other);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_account_at_its_share_does_not_hold_back_another_and_the_bounds_hold() {
+    let rooms = Arc::<Mutex<Rooms>>::default();
+    // Account 1 takes its share: two at Lidarr, two waiting; a fifth is "busy" at once.
+    let first = [read(&rooms, 1).await, read(&rooms, 1).await];
+    let third = waiter(&rooms, 1);
+    settle().await;
+    let fourth = waiter(&rooms, 1);
+    settle().await;
+    assert_eq!(read_place(&rooms, 1, far(), &mut None).await.err(), Some(NoPlace::Full));
+    // Account 2's search goes to Lidarr at once, past account 1's waiting reads.
+    let mut second = vec![read(&rooms, 2).await, read(&rooms, 2).await];
+    assert_eq!(lock(&rooms).places(), wire::RUNNING_MAX);
+    // Six reads in the line in all: a seventh, of any account, is "busy" at once.
+    assert_eq!(lock(&rooms).reads_in_line(), READS_IN_LINE);
+    assert_eq!(read_place(&rooms, 3, far(), &mut None).await.err(), Some(NoPlace::Full));
+    // A place frees: account 1's reads ahead cannot start (it has two at Lidarr), and do
+    // not hold back account 3, who starts.
+    drop(second.pop());
+    settle().await;
+    assert!(!third.is_finished() && !fourth.is_finished());
+    let _third_account = read(&rooms, 3).await;
+    assert_eq!(lock(&rooms).places(), wire::RUNNING_MAX);
+    drop((first, second));
+    settle().await;
+    assert!(third.await.unwrap().is_ok() && fourth.await.unwrap().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn places_go_in_arrival_order_across_accounts_and_jobs() {
+    let rooms = Arc::<Mutex<Rooms>>::default();
+    let mut first = vec![read(&rooms, 1).await, read(&rooms, 1).await];
+    let mut second = vec![read(&rooms, 2).await, read(&rooms, 2).await];
+    // Lidarr is full. Account 3 waits, then account 1 asks again.
+    let third_account = waiter(&rooms, 3);
+    settle().await;
+    let again = waiter(&rooms, 1);
+    settle().await;
+    // One of account 1's places frees: either could start; account 3 came first.
+    drop(first.pop());
+    settle().await;
+    assert!(third_account.is_finished() && !again.is_finished());
+    let third_account = third_account.await.unwrap().unwrap();
+    // A job waiting for a place is not overtaken by a read that came after it.
+    let job = {
+        let rooms = rooms.clone();
+        tokio::spawn(async move { job_place(&rooms, 5, 9).await })
+    };
+    settle().await;
+    let after_job = waiter(&rooms, 2);
+    settle().await;
+    drop(second.pop());
+    settle().await;
+    assert!(again.is_finished() && !job.is_finished() && !after_job.is_finished());
+    drop(first.pop());
+    settle().await;
+    assert!(job.is_finished() && !after_job.is_finished());
+    assert_eq!(lock(&rooms).places(), wire::RUNNING_MAX);
+    drop((job.await.unwrap(), third_account, second));
+    settle().await;
+    assert!(again.await.unwrap().is_ok() && after_job.await.unwrap().is_ok());
+    assert_eq!(line_and_reading(&rooms, 1), (0, 0));
+    assert_eq!(lock(&rooms).places(), 0);
+}
+
+#[test]
+fn an_account_has_six_calls_answered_at_once() {
+    let rooms = Arc::<Mutex<Rooms>>::default();
+    let calls: Vec<_> = (0..CALLS_PER_ACCOUNT).map(|_| Place::ingress(rooms.clone(), 1).unwrap()).collect();
+    assert!(Place::ingress(rooms.clone(), 1).is_none());
+    let other = Place::ingress(rooms.clone(), 2).unwrap();
+    drop(calls);
+    assert!(Place::ingress(rooms.clone(), 1).is_some());
+    drop(other);
+    assert!(lock(&rooms).ingress.is_empty());
+}

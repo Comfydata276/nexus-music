@@ -271,6 +271,8 @@ pub(crate) struct Requests {
     wake: Arc<Notify>,
     mutation: Arc<tokio::sync::Mutex<()>>,
     health: Arc<Mutex<Option<Health>>>,
+    /// [`READ_WAIT`], shorter in tests that see a read told "busy" after it.
+    read_wait_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Requests {
@@ -285,7 +287,24 @@ impl Requests {
             wake: Arc::new(Notify::new()),
             mutation: Arc::default(),
             health: Arc::default(),
+            read_wait_ms: std::sync::atomic::AtomicU64::new(READ_WAIT.as_millis() as u64),
         })
+    }
+
+    fn read_wait(&self) -> Duration {
+        Duration::from_millis(self.read_wait_ms.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_wait(&self, wait: Duration) {
+        self.read_wait_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Reads waiting for a place at Lidarr, and reads there now.
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> (usize, usize) {
+        let held = lock(&self.rooms);
+        (held.line.iter().filter(|waiter| waiter.wants == Wants::Read).count(), held.reading.values().sum())
     }
 
     pub(crate) fn router(self: &Arc<Self>, base: Router) -> Router {
@@ -382,14 +401,226 @@ fn lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
     lock.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 
+// Admission (S27). The design's "one at a time for an account; four at a time in all;
+// sixteen waiting" (16.1) is about changes, and holds for them as it did: one job's
+// reservation per account and four in all, and a job's place at Lidarr is the account's
+// alone. Reads are not changes. They wait in a line of stated length (19.3) for one of
+// the same four places at Lidarr, so what protected Lidarr and the server still holds
+// across every account.
+
+/// Calls of one account being answered at once (every requests call). The four reads
+/// in the line below, and two more that do not go to Lidarr (a Request, a job's poll, a
+/// list), so one account never holds every one of the listener's eight answer places.
+const CALLS_PER_ACCOUNT: usize = 6;
+/// Reads of one account at Lidarr at once. A search asks two lookups together (albums
+/// and artists, or albums and singles): two lets them run side by side.
+const READS_AT_LIDARR: usize = 2;
+/// Reads of one account in the line, at Lidarr or waiting: two lookups of a search on
+/// each of two devices.
+const READS_PER_ACCOUNT: usize = 4;
+/// Reads of every account in the line. Two of the listener's eight answer places are
+/// always left for calls that do not go to Lidarr.
+const READS_IN_LINE: usize = 6;
+/// How long a read waits for its place before it is told "busy". Its answer must be out
+/// within the listener's 33 s; a read that waited this long still has 16 s at Lidarr.
+pub(crate) const READ_WAIT: Duration = Duration::from_secs(15);
+/// A read's answer leaves within this of its arrival: the listener's answer deadline,
+/// less two seconds for the writer's last step.
+const READ_ANSWER_WITHIN: Duration = Duration::from_secs(31);
+
 #[derive(Default)]
 struct Rooms {
-    ingress: HashSet<u64>,
+    /// Requests calls being answered, by account.
+    ingress: HashMap<u64, usize>,
+    /// Places at Lidarr that are one account's alone: a change job's, the start-up
+    /// restore's (account 0), the page's.
     upstream: HashSet<u64>,
+    /// Places at Lidarr taken by reads, by account.
+    reading: HashMap<u64, usize>,
+    /// Who waits for a place at Lidarr, in the order they came.
+    line: VecDeque<Waiter>,
+    tickets: u64,
     jobs: HashMap<i64, ClaimedJob>,
     working_jobs: HashSet<i64>,
     recovery_jobs: HashMap<([u8; 32], i64), i64>,
     available: Arc<Notify>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wants {
+    Read,
+    Job(i64),
+}
+
+#[derive(Clone, Copy)]
+struct Waiter {
+    ticket: u64,
+    account: u64,
+    wants: Wants,
+}
+
+impl Rooms {
+    fn places(&self) -> usize {
+        self.upstream.len() + self.reading.values().sum::<usize>()
+    }
+
+    fn reading(&self, account: u64) -> usize {
+        self.reading.get(&account).copied().unwrap_or(0)
+    }
+
+    fn reads_of(&self, account: u64) -> usize {
+        self.reading(account) + self.line.iter().filter(|waiter| waiter.account == account && waiter.wants == Wants::Read).count()
+    }
+
+    fn reads_in_line(&self) -> usize {
+        self.reading.values().sum::<usize>() + self.line.iter().filter(|waiter| waiter.wants == Wants::Read).count()
+    }
+
+    /// Whether the waiter at `index` could take its place now, ignoring who is ahead of it
+    /// of other accounts. A job's place is its account's alone, as before; a job waits
+    /// behind its account's reads that came first, and reads that came after it wait for
+    /// it.
+    fn may_start(&self, index: usize) -> bool {
+        let waiter = self.line[index];
+        let account = waiter.account;
+        if self.places() >= wire::RUNNING_MAX || self.upstream.contains(&account) {
+            return false;
+        }
+        let mut ahead = self.line.iter().take(index).filter(|earlier| earlier.account == account);
+        match waiter.wants {
+            Wants::Read => self.reading(account) < READS_AT_LIDARR && !ahead.any(|earlier| earlier.wants != Wants::Read),
+            Wants::Job(_) => self.reading(account) == 0 && ahead.next().is_none(),
+        }
+    }
+
+    /// The first in the line who could start now: every place goes in the order asked.
+    fn first_ready(&self) -> Option<u64> {
+        (0..self.line.len()).find(|&index| self.may_start(index)).map(|index| self.line[index].ticket)
+    }
+}
+
+/// One place in the line for a place at Lidarr. Leaving the line, by starting, by
+/// giving up or by being dropped (the caller hung up), wakes the rest to look again.
+struct InLine {
+    rooms: Arc<Mutex<Rooms>>,
+    ticket: u64,
+}
+
+impl InLine {
+    fn join(rooms: Arc<Mutex<Rooms>>, held: &mut Rooms, account: u64, wants: Wants) -> Self {
+        held.tickets += 1;
+        let ticket = held.tickets;
+        held.line.push_back(Waiter { ticket, account, wants });
+        Self { rooms, ticket }
+    }
+
+    fn try_start(&self) -> Option<Place> {
+        let mut held = lock(&self.rooms);
+        if held.first_ready() != Some(self.ticket) {
+            return None;
+        }
+        let at = held.line.iter().position(|waiter| waiter.ticket == self.ticket).expect("a waiter is in the line until it leaves");
+        let waiter = held.line.remove(at).expect("found just now");
+        let place = match waiter.wants {
+            Wants::Read => {
+                *held.reading.entry(waiter.account).or_default() += 1;
+                Place { rooms: self.rooms.clone(), account: waiter.account, held: Held::Read, job: None }
+            }
+            Wants::Job(row) => {
+                held.upstream.insert(waiter.account);
+                held.working_jobs.insert(row);
+                Place { rooms: self.rooms.clone(), account: waiter.account, held: Held::Alone, job: Some(row) }
+            }
+        };
+        // Someone behind may be able to start too (a second place was free).
+        held.available.notify_waiters();
+        Some(place)
+    }
+}
+
+impl Drop for InLine {
+    fn drop(&mut self) {
+        let mut held = lock(&self.rooms);
+        if let Some(at) = held.line.iter().position(|waiter| waiter.ticket == self.ticket) {
+            held.line.remove(at);
+            held.available.notify_waiters();
+        }
+    }
+}
+
+/// Said by the listener for each requests call: it ends when the caller hangs up (or the
+/// answer has gone).
+#[derive(Clone)]
+pub(crate) struct Hangup(tokio::sync::watch::Receiver<()>);
+
+/// What the listener keeps while it answers a call, and the call's [`Hangup`].
+pub(crate) fn hangup() -> (tokio::sync::watch::Sender<()>, Hangup) {
+    let (present, gone) = tokio::sync::watch::channel(());
+    (present, Hangup(gone))
+}
+
+async fn hung_up(hangup: &mut Option<Hangup>) {
+    match hangup {
+        Some(Hangup(gone)) => while gone.changed().await.is_ok() {},
+        None => std::future::pending().await,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NoPlace {
+    /// The line is full for this account or for everyone: "busy" at once.
+    Full,
+    /// Waited [`READ_WAIT`]: "busy".
+    Late,
+    /// The caller hung up while it waited.
+    Gone,
+}
+
+/// A read's place at Lidarr: at once if one is free and nobody waits ahead of it, else in
+/// its turn, until `until` or until its caller hangs up.
+async fn read_place(
+    rooms: &Arc<Mutex<Rooms>>, account: u64, until: tokio::time::Instant, hangup: &mut Option<Hangup>,
+) -> Result<Place, NoPlace> {
+    let (available, waiting) = {
+        let mut held = lock(rooms);
+        if held.reads_of(account) >= READS_PER_ACCOUNT || held.reads_in_line() >= READS_IN_LINE {
+            return Err(NoPlace::Full);
+        }
+        let available = held.available.clone();
+        (available, InLine::join(rooms.clone(), &mut held, account, Wants::Read))
+    };
+    loop {
+        let notified = available.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(place) = waiting.try_start() {
+            return Ok(place);
+        }
+        tokio::select! {
+            () = &mut notified => {}
+            () = tokio::time::sleep_until(until) => return Err(NoPlace::Late),
+            () = hung_up(hangup) => return Err(NoPlace::Gone),
+        }
+    }
+}
+
+/// A change job's place at Lidarr, its account's alone, in its turn; it waits as long as
+/// it takes, as it always has.
+async fn job_place(rooms: &Arc<Mutex<Rooms>>, account: u64, row: i64) -> Place {
+    let (available, waiting) = {
+        let mut held = lock(rooms);
+        let available = held.available.clone();
+        (available, InLine::join(rooms.clone(), &mut held, account, Wants::Job(row)))
+    };
+    loop {
+        let notified = available.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(place) = waiting.try_start() {
+            return place;
+        }
+        notified.await;
+    }
 }
 
 // A claimed durable job stays unique while it waits or yields. The separate
@@ -443,48 +674,78 @@ struct MutationTurn {
     _turn: tokio::sync::OwnedMutexGuard<()>,
 }
 
+enum Held {
+    Call,
+    Alone,
+    Read,
+}
+
 struct Place {
     rooms: Arc<Mutex<Rooms>>,
     account: u64,
-    upstream: bool,
+    held: Held,
     job: Option<i64>,
 }
 
 impl Place {
     fn ingress(rooms: Arc<Mutex<Rooms>>, account: u64) -> Option<Self> {
         let mut held = lock(&rooms);
-        if held.ingress.len() == ACCOUNT_SLOT_MAX || !held.ingress.insert(account) {
+        let calls = held.ingress.get(&account).copied().unwrap_or(0);
+        if calls == CALLS_PER_ACCOUNT || (calls == 0 && held.ingress.len() == ACCOUNT_SLOT_MAX) {
             return None;
         }
+        held.ingress.insert(account, calls + 1);
         drop(held);
-        Some(Self { rooms, account, upstream: false, job: None })
+        Some(Self { rooms, account, held: Held::Call, job: None })
     }
 
+    /// The account's place at Lidarr, its alone, if it is free now; it does not wait.
     fn upstream(rooms: Arc<Mutex<Rooms>>, account: u64) -> Option<Self> {
         Self::take_upstream(rooms, account, None)
     }
 
     fn take_upstream(rooms: Arc<Mutex<Rooms>>, account: u64, job: Option<i64>) -> Option<Self> {
         let mut held = lock(&rooms);
-        if held.upstream.len() == wire::RUNNING_MAX || !held.upstream.insert(account) {
+        if held.places() >= wire::RUNNING_MAX || held.upstream.contains(&account) || held.reading(account) != 0 {
             return None;
         }
+        held.upstream.insert(account);
         if let Some(job) = job {
             held.working_jobs.insert(job);
         }
         drop(held);
-        Some(Self { rooms, account, upstream: true, job })
+        Some(Self { rooms, account, held: Held::Alone, job })
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
         let mut held = lock(&self.rooms);
-        if self.upstream { &mut held.upstream } else { &mut held.ingress }.remove(&self.account);
+        match self.held {
+            Held::Call => {
+                if let Some(calls) = held.ingress.get_mut(&self.account) {
+                    *calls -= 1;
+                    if *calls == 0 {
+                        held.ingress.remove(&self.account);
+                    }
+                }
+            }
+            Held::Alone => {
+                held.upstream.remove(&self.account);
+            }
+            Held::Read => {
+                if let Some(reads) = held.reading.get_mut(&self.account) {
+                    *reads -= 1;
+                    if *reads == 0 {
+                        held.reading.remove(&self.account);
+                    }
+                }
+            }
+        }
         if let Some(job) = self.job {
             held.working_jobs.remove(&job);
         }
-        if self.upstream {
+        if !matches!(self.held, Held::Call) {
             held.available.notify_waiters();
         }
     }
@@ -1350,9 +1611,12 @@ async fn call(
     State(service): State<Arc<Requests>>,
     uri: Uri,
     caller: Option<Extension<Caller>>,
+    hangup: Option<Extension<Hangup>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response<Body> {
+    let arrived = tokio::time::Instant::now();
+    let answer_by = Instant::now() + READ_ANSWER_WITHIN;
     let page = uri.path() == wire::ADMIN_REQUESTS;
     if (page || crate::admin::is_browser(&headers))
         && !crate::admin::browser_origin_allowed(&headers, service.origin.as_deref())
@@ -1385,18 +1649,26 @@ async fn call(
         Ok((Ok(Dispatch::Done(answer)), receipt)) => send(Ok(answer), receipt),
         Ok((Err(reason), receipt)) => send(Err(reason), receipt),
         Ok((Ok(Dispatch::Read { ask, actor, credential }), receipt)) => {
-            let Some(place) = Place::upstream(service.rooms.clone(), actor.account.get()) else {
-                return send(Err(Refusal::Busy), receipt);
-            };
+            let mut hangup = hangup.map(|Extension(hangup)| hangup);
+            let until = arrived + service.read_wait();
             let endpoint = service.endpoint.clone().expect("a credential has an endpoint");
-            let for_read = ask.clone();
-            let runtime = Handle::current();
             let binding = binding(&endpoint);
-            let found = tokio::task::spawn_blocking(move || {
-                let _place = place;
-                let lidarr = endpoint.lidarr(runtime, credential.key.expose(), Some(Instant::now() + for_read.timeout()));
-                for_read.ask(&lidarr).map_err(|error| wire::refusal_for(&error, None))
-            }).await.unwrap_or(Err(Refusal::NotDealtWith));
+            let found = match read_place(&service.rooms, actor.account.get(), until, &mut hangup).await {
+                Ok(place) => {
+                    let for_read = ask.clone();
+                    let runtime = Handle::current();
+                    let deadline = (Instant::now() + for_read.timeout()).min(answer_by);
+                    tokio::task::spawn_blocking(move || {
+                        let _place = place;
+                        let lidarr = endpoint.lidarr(runtime, credential.key.expose(), Some(deadline));
+                        for_read.ask(&lidarr).map_err(|error| wire::refusal_for(&error, None))
+                    }).await.unwrap_or(Err(Refusal::NotDealtWith))
+                }
+                // Waited its time: "busy", with a receipt of now (the step below).
+                Err(NoPlace::Late) => Err(Refusal::Busy),
+                // Nobody reads the answer to a call whose caller has gone.
+                Err(NoPlace::Full | NoPlace::Gone) => return send(Err(Refusal::Busy), receipt),
+            };
             let state = service.clone();
             match service.shown(ingress, for_finish, move |keeper, actor| {
                 Ok((|| {
@@ -1674,16 +1946,7 @@ impl Requests {
     }
 
     async fn upstream_for_job(&self, job: &Job) -> Place {
-        let available = lock(&self.rooms).available.clone();
-        loop {
-            let waiting = available.notified();
-            tokio::pin!(waiting);
-            waiting.as_mut().enable();
-            if let Some(place) = Place::take_upstream(self.rooms.clone(), job.account.get(), Some(job.row)) {
-                return place;
-            }
-            waiting.await;
-        }
+        job_place(&self.rooms, job.account.get(), job.row).await
     }
 
     fn mutation_turn(&self, job: &Job, runtime: &Handle) -> MutationTurn {

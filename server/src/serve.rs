@@ -228,6 +228,11 @@ impl Shell {
     }
 
     #[cfg(test)]
+    pub(crate) fn requests(&self) -> Option<Arc<crate::requests::Requests>> {
+        self.requests.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn available_request_answers(&self) -> usize {
         self.request_answers.available_permits()
     }
@@ -744,6 +749,12 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
         None
     };
     let deadline = if requests { crate::requests::ANSWER_TIMEOUT } else { ANSWER_DEADLINE };
+    // Hyper drops this answer when its caller hangs up; the call's own task, which runs on,
+    // is told by this, so that a read waiting its turn at Lidarr gives its place up (S27).
+    let (_caller_here, hangup) = crate::requests::hangup();
+    if requests {
+        parts.extensions.insert(hangup);
+    }
     let request = Request::from_parts(parts, Body::from(bytes));
     let mut task = tokio::spawn(ADMITTED.scope(admitted, shell.router.clone().oneshot(request)));
     let mut response = match tokio::time::timeout(deadline, &mut task).await {
