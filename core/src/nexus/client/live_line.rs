@@ -303,6 +303,8 @@ struct HostSocket {
     seen_claims: HashMap<line::Act, u64>,
     next_report_at: u64,
     closing: Option<(LinePermit, u64)>,
+    /// When the newest word arrived (C31 round 2: an owed claim's hold is measured from it).
+    word_at: u64,
 }
 
 impl HostSocket {
@@ -318,6 +320,7 @@ impl HostSocket {
             seen_claims: HashMap::new(),
             next_report_at: 0,
             closing: None,
+            word_at: 0,
         }
     }
 
@@ -582,6 +585,14 @@ impl LiveLine {
     }
 
     fn configure(&mut self, policy: Policy, cursors: LineCursors) {
+        // C31 (the lead's ruling): on the same session a host configure keeps the line's report;
+        // only a report event changes it, so an app cannot talk itself out of the seat by a
+        // configure. A new session starts from the report the app hands over.
+        let policy = match self.policy.as_ref() {
+            Some(old) if old.scope.same_session(policy.scope) && old.report.is_some() && policy.report.is_some() =>
+                Policy { report: old.report, ..policy },
+            _ => policy,
+        };
         let old = self.policy.as_ref();
         if old.is_none() {
             self.reads = [cursors.record, cursors.queue, cursors.recent].map(|cursor| Read { cursor, ..Read::default() });
@@ -636,12 +647,7 @@ impl LiveLine {
     /// a server's `Retry-After`. The series doubles up to `ceiling`.
     fn retry(&mut self, given: &Given, ceiling: u64, at_least_ms: u64) {
         let delay = self.retry_delay.unwrap_or(line::REOPEN_FIRST_MS);
-        let spread = delay / 4;
-        let jitter = given.random.as_ref().map_or(0, |random| {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(&random.0[..8]);
-            u64::from_be_bytes(bytes) % (spread + 1)
-        });
+        let jitter = given.random.as_ref().map_or(0, |random| random.spread(b"line reopen", delay / 4));
         self.reopen_at = Some(self.at_ms.saturating_add((delay - jitter).max(at_least_ms)));
         self.retry_delay = Some(delay.saturating_mul(2).min(ceiling));
     }
@@ -770,11 +776,28 @@ impl Client {
 
     /// Drive an ordinary account event and the configured line together.
     /// Pass the same monotonic clock used for line events and send checks.
+    /// The line's clock for an event that came without one (an app with no line driver): the
+    /// last clock moved on by the wall clock's step since, so that the session's re-check runs
+    /// on the app's tick (C31).
+    /// A wall clock's step is taken as at most two app ticks, and never backwards: a jump of
+    /// the wall clock is not time the line saw (C31 round 2, C).
+    pub(super) fn line_clock_by_wall(&self, wall_ms: u64) -> u64 {
+        match self.line_wall {
+            Some((wall, at)) => at.saturating_add(wall_ms.saturating_sub(wall).min(2 * super::TICK_MS)).max(self.line.at_ms),
+            None => self.line.at_ms,
+        }
+    }
+
+    fn note_line_wall(&mut self, wall_ms: u64) {
+        self.line_wall = Some((wall_ms, self.line.at_ms));
+    }
+
     pub fn happened_with_line(&mut self, event: Happened, at_ms: u64, given: &Given) -> LineUpdate {
         let configured = self.line.policy.is_some();
         let was_usable = configured && self.line_online() && self.line_supported();
         // An ordinary sharing POST's answer can ask for a scoped hello.
         self.line.at_ms = self.line.at_ms.max(at_ms);
+        self.note_line_wall(given.now_ms);
         let mut things = self.happened(event, given);
         // C29: the session's re-check, on the line's clock.
         let now = self.line.at_ms;
@@ -959,7 +982,27 @@ impl Client {
     /// Read the latest claim under the account driver lock, including grants
     /// after the word being checked. A replaced socket has no claims.
     pub fn line_latest_claim(&self, line: LineId, act: line::Act) -> Option<u64> {
-        self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?.latest_claim(act)
+        let host = self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?;
+        // C31: a report that claims it, handed and not yet written, is the latest claim; it
+        // is numbered past anything a word can have seen.
+        if self.owed_hold(host).is_some() && self.owed_claims(act) {
+            return Some(host.seq.saturating_add(1));
+        }
+        host.latest_claim(act)
+    }
+
+    /// The report the line holds claims `act` (sounding or holding).
+    fn owed_claims(&self, act: line::Act) -> bool {
+        self.line.policy.as_ref().and_then(|policy| policy.report)
+            .is_some_and(|report| report.act == Some(act) && (report.sounding || report.holding) && !report.leaving)
+    }
+
+    /// While the line holds a report it has not written, and the newest word came less than
+    /// `OWED_HOLD_MS` ago: when that hold ends (C31 round 2).
+    fn owed_hold(&self, host: &HostSocket) -> Option<u64> {
+        let until = host.word_at.saturating_add(crate::link::host::OWED_HOLD_MS);
+        (host.status == LineJudging::Judging && (host.owed_since.is_some() || host.pending.is_some()) && self.line.at_ms < until)
+            .then_some(until)
     }
 
     /// True only while this exact epoch can still deliver to the steering layer.
@@ -1000,8 +1043,11 @@ impl Client {
         let mut update = LineUpdate::default();
         self.fence_line();
         let current = match &event {
-            LineEvent::Host(HostLineEvent::Configure { scope, .. } | HostLineEvent::Report { scope, .. }) =>
-                self.same_line_scope(*scope),
+            LineEvent::Host(HostLineEvent::Configure { scope, .. }) => self.same_line_scope(*scope),
+            // A report from the same session counts whatever its life: the life is not part of
+            // who the device is for linking, and a report is handed once (C31 round 2, B).
+            LineEvent::Host(HostLineEvent::Report { scope, .. }) =>
+                self.app_session().is_some_and(|session| session.scope.same_session(*scope)),
             LineEvent::Host(HostLineEvent::NotWritten { permit } | HostLineEvent::Written { permit }) => self.line.accepts(permit.line),
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
             | LineEvent::CheckHello { scope } | LineEvent::SharingWaiting { scope, .. } | LineEvent::Refresh { scope }
@@ -1011,6 +1057,7 @@ impl Client {
         };
         if current {
             self.line.at_ms = self.line.at_ms.max(at_ms);
+            self.note_line_wall(given.now_ms);
             // Check the old grace and connection deadlines before accepting a callback.
             // Configure can renew eligibility afterwards but cannot revive the old socket.
             self.check_line_deadlines(given);
@@ -1206,6 +1253,7 @@ impl Client {
                     update.effects.push(LineEffect::Host(HostLineEffect::Judging { line: id, status: LineJudging::Judging }));
                 }
                 host.acknowledge(word.seen);
+                host.word_at = at;
                 update.effects.push(LineEffect::Host(HostLineEffect::Word { line: id, word }));
             }
             ServerFrame::Places(new) => {
@@ -1416,6 +1464,20 @@ impl Client {
         }
     }
 
+    /// For the tests' search (C30): when the report watchdog closes the line, if a report is owed.
+    #[cfg(test)]
+    pub(super) fn line_report_due(&self) -> Option<u64> {
+        self.line.connection.as_ref()?.host.as_ref()?.report_due()
+    }
+
+    /// For the tests' search (C30): the host side's report state, as a fingerprint: owed since,
+    /// a pending grant, the report numbers, judging.
+    #[cfg(test)]
+    pub(super) fn line_host_look(&self) -> Option<String> {
+        let host = self.line.connection.as_ref()?.host.as_ref()?;
+        Some(format!("{:?} {:?} {} {:?} {}", host.owed_since, host.pending.as_ref().map(|p| p.seq), host.seq, host.status, host.unseen.len()))
+    }
+
     /// For the tests' search (C27): whether the app wants a line now, and what the client holds.
     #[cfg(test)]
     pub(super) fn line_look(&self) -> LineLook {
@@ -1452,10 +1514,12 @@ impl Client {
         let frame_expiry = self.line.frames.iter().map(|frame| frame.expires).min();
         let host = self.line.connection.as_ref().and_then(|conn| conn.host.as_ref());
         let host_due = host.and_then(|host| host.next_ms(at));
+        // The owed claim's hold ends: the device's turn is then told the written claim.
+        let hold = host.and_then(|host| self.owed_hold(host));
         let leave = host.filter(|host| host.status == LineJudging::Judging && host.closing.is_none())
             .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
         [recheck, deadline, connection, self.line.reopen_at, self.line.reconcile_at,
-            self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave]
+            self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave, hold]
             .into_iter().flatten().min()
     }
 }

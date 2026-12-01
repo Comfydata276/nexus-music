@@ -120,9 +120,28 @@ impl Client {
             let Some(backend) = BackendId::from_hex(&backend) else { return false };
             match self.seen(&nexus) {
                 Some(seen) if seen == backend => {}
-                Some(_) => return false,
+                Some(_) => {
+                    // Another backend answered here before: only a call of the person's asks again
+                    // (a hello, nothing secret), at most once in 15 s (C31 round 2).
+                    if what.person() && self.recheck_person_may()
+                        && self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out)
+                    {
+                        self.recheck_person_asked();
+                    }
+                    return false;
+                }
                 None => {
-                    self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out);
+                    // Once the session's re-check has begun, its hello waits for its due time:
+                    // nothing automatic asks it early (C31, the C29 review). A call the person
+                    // waits for on a screen still asks it, at most once in 15 s, and starts the
+                    // series afresh (C31 round 2, the C31 review's MUST).
+                    let may = if what.person() { self.recheck_person_may() } else { !self.recheck_waits(&nexus) };
+                    if may
+                        && self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out)
+                        && what.person()
+                    {
+                        self.recheck_person_asked();
+                    }
                     return false;
                 }
             }
@@ -228,10 +247,19 @@ impl Client {
             return;
         }
         if matches!(why, Reached::Start | Reached::Network | Reached::OfflineOff) {
-            live.check_due = true;
-            // A fresh series for the session's re-check (C29).
-            live.recheck = super::recheck::Recheck::default();
+            // A repeated "network up" (no real change) neither asks an unverified session's
+            // check ahead of its series nor starts the series afresh (C31, the C29 review).
+            let fresh = why != Reached::Network || self.network_came_back;
+            let Some(live) = self.live.as_mut() else { return };
+            if fresh || !live.recheck.begun() {
+                live.check_due = true;
+            }
+            if fresh {
+                // A fresh series for the session's re-check (C29).
+                live.recheck = super::recheck::Recheck::default();
+            }
         }
+        let Some(live) = self.live.as_mut() else { return };
         // 6.3, step 5: the network coming back renews a login the backend had nothing
         // newer for, once more.
         if why == Reached::Network && live.renewal.refused.is_some() && live.renewal.refreshed == live.renewal.refused {
@@ -957,6 +985,9 @@ impl Client {
     fn answered_hello(&mut self, pending: Pending, status: u16, body: &[u8], given: &Given, out: &mut Vec<Do>) {
         let hello = match proto::classify(status, body) {
             Found::Backend(hello) => hello,
+            // A proxy saying the server behind it is not there (a redeploy): can't be reached,
+            // not "no Nexus server at this address" (C31).
+            Found::NoBackend(proto::NoBackend::Status(502..=504)) => return self.set_form(SignInState::CantReach, 0),
             Found::NoBackend(_) => return self.set_form(SignInState::NoNexusServer, 0),
         };
         let at = pending.origin.origin().to_string();
@@ -1473,4 +1504,21 @@ impl Client {
 /// or its name when it has none.
 pub(crate) fn signed_in_as(name: &str, email: &str) -> String {
     if email.trim().is_empty() { name.to_owned() } else { email.to_owned() }
+}
+
+#[cfg(test)]
+impl Client {
+    /// For the tests' searches (C30): the backend's answer moves the account's life by one,
+    /// as a history deletion on another device does ([`Client::absorb`]), then the fence that
+    /// follows every step.
+    pub(super) fn move_life_for_test(&mut self) -> Vec<Do> {
+        let mut out = Vec::new();
+        let Some(live) = self.live.as_ref() else { return out };
+        let Some(saved) = live.saved.as_ref() else { return out };
+        let Some(backend) = BackendId::from_hex(&saved.backend_id) else { return out };
+        let seen = Seen { backend, account: saved.account, restore: saved.restore, life: saved.life + 1, change: saved.change, music_count: live.music_seen };
+        self.absorb(seen, &mut out);
+        self.fence_line();
+        out
+    }
 }

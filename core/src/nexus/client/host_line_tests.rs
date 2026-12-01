@@ -88,7 +88,8 @@ fn the_current_socket_owns_claims_before_words_and_after_partial_acknowledgement
     let act = line::Act::new(1).unwrap();
     let other = line::Act::new(2).unwrap();
     let first = first_report(&mut client, open);
-    assert_eq!(client.line_latest_claim(open.line, act), None, "unsent ticket");
+    // C31: an unsent ticket that claims it is the latest claim, numbered past any word.
+    assert_eq!(client.line_latest_claim(open.line, act), Some(2), "unsent ticket");
     grant(&mut client, first, 3);
     assert_eq!(client.line_latest_claim(open.line, act), Some(1));
     let held = LineReport { holding: true, sounding: false, ..play(1, 0) };
@@ -98,7 +99,8 @@ fn the_current_socket_owns_claims_before_words_and_after_partial_acknowledgement
     assert_eq!(client.line_latest_claim(open.line, act), Some(2), "latest claim beats older seen");
     let retry = host_event(&mut client, 105, HostLineEvent::NotWritten { permit: second });
     assert_eq!(retry.next_ms, Some(203));
-    assert_eq!(client.line_latest_claim(open.line, act), Some(1));
+    // (C31: the held report, not written, is owed again: past any word.)
+    assert_eq!(client.line_latest_claim(open.line, act), Some(3));
     let stalled = LineReport { sounding: false, deliberate: true, ..play(2, 202) };
     assert!(sends(&report(&mut client, scope, 202, stalled)).is_empty());
     let retry = send(&drive(&mut client, 203, LineEvent::Tick { scope }));
@@ -382,10 +384,13 @@ fn resuming_during_terminal_leave_keeps_or_reopens_the_line() {
     let pending = send(&drive(&mut client, 8_000, LineEvent::Tick { scope }));
     let playing = play(2, 8_001);
     assert!(sends(&host_config(&mut client, scope, 8_001, u64::MAX, playing)).is_empty());
+    // (C31: the report itself comes by a report event, as both apps send it.)
+    assert!(sends(&report(&mut client, scope, 8_001, playing)).is_empty());
     let (sound, written) = grant(&mut client, pending, 8_002);
     assert!(sound.sounding && !sound.leaving && written.close_by_ms.is_none());
     word(&mut client, open.line, 8_003, 3, 2);
-    let quiet = send(&host_config(&mut client, scope, 8_104, 20_000, LineReport::default()));
+    host_config(&mut client, scope, 8_104, 20_000, LineReport::default());
+    let quiet = send(&report(&mut client, scope, 8_104, LineReport::default()));
     grant(&mut client, quiet, 8_106);
     word(&mut client, open.line, 8_107, 4, 3);
     let terminal = send(&drive(&mut client, 18_000, LineEvent::Tick { scope }));
@@ -393,6 +398,7 @@ fn resuming_during_terminal_leave_keeps_or_reopens_the_line() {
     let newer = play(3, 18_002);
     let resumed = host_config(&mut client, scope, 18_002, u64::MAX, newer);
     assert!(sends(&resumed).is_empty());
+    assert!(sends(&report(&mut client, scope, 18_002, newer)).is_empty());
     let closed = host_event(&mut client, 18_003, HostLineEvent::Written { permit: terminal });
     assert!(cancelled(&closed, open.line));
     let second = opening(&closed);
@@ -568,4 +574,30 @@ fn the_report_watchdog_reopens_in_a_second_every_time_and_is_not_damped() {
     let cut = now + 3_000;
     let lost = drive(&mut client, cut, LineEvent::Closed { line: open.line });
     assert_eq!(lost.next_ms.unwrap() - cut, 1_000, "the first young death after the trips");
+}
+
+/// C31 (the lead's ruling): on the same session a host `configure` keeps the line's report, and
+/// only a `report` event changes it; a configure for a new session starts from what the app
+/// hands it.
+#[test]
+fn a_configure_on_the_same_session_keeps_the_line_s_report() {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+    let first = first_report(&mut client, open);
+    grant(&mut client, first, 3);
+    host_event(&mut client, 4, HostLineEvent::Written { permit: first });
+    word(&mut client, open.line, 5, 2, 1);
+    // A configure saying "no activation" on the same session: nothing owed, nothing sent.
+    let quiet = host_config(&mut client, scope, 6, u64::MAX, LineReport::default());
+    assert!(sends(&quiet).is_empty(), "a configure does not change the report");
+    assert_eq!(client.line_latest_claim(open.line, line::Act::new(1).unwrap()), Some(1));
+    // A report event does.
+    let reported = report(&mut client, scope, 200, LineReport::default());
+    assert_eq!(sends(&reported).len(), 1, "a report event changes it");
+    // A new session (signed out and in): the app's report is the line's from the start.
+    client.stop_with_line();
+    let scope = start(&mut client, 11, true);
+    let open = opening(&host_config(&mut client, scope, 10, u64::MAX, play(5, 9)));
+    let first = first_report(&mut client, open);
+    let (sound, _) = grant(&mut client, first, 12);
+    assert_eq!(sound.act, line::Act::new(5));
 }

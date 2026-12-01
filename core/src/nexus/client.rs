@@ -248,6 +248,21 @@ impl Random {
     pub fn new(bytes: [u8; 32]) -> Self {
         Random(Zeroizing::new(bytes))
     }
+
+    /// A number from 0 to `most` for timing (a back-off's spread), from a hash of these bytes
+    /// under `label`: never the bytes themselves, which may become a device secret (C31, the
+    /// C29 review).
+    pub(crate) fn spread(&self, label: &[u8], most: u64) -> u64 {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        hash.update(b"nexus-music timing spread\0");
+        hash.update(label);
+        hash.update(self.0.as_slice());
+        let digest = hash.finalize();
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&digest[..8]);
+        u64::from_be_bytes(bytes) % most.saturating_add(1).max(1)
+    }
 }
 
 impl fmt::Debug for Random {
@@ -1071,6 +1086,11 @@ pub struct Client {
     next_read: u64,
     line: live_line::LiveLine,
     line_network_down: bool,
+    /// The wall clock and the line's clock at the last call that carried both: an event
+    /// without `at_ms` moves the line's clock by the wall clock's step (C31, the C29 review).
+    line_wall: Option<(u64, u64)>,
+    /// The network event being handled was a real change, down to up (C31).
+    network_came_back: bool,
     line_hello: Vec<(String, BackendId)>,
     overview_hello: Vec<(String, BackendId)>,
 }
@@ -1135,6 +1155,8 @@ struct Live {
     diagnostics: sending::Diagnostics,
     /// C29: the session's check asked again while it is unverified.
     recheck: recheck::Recheck,
+    /// When a call of the person's last asked the session's check (C31 round 2).
+    person_checked_ms: Option<u64>,
 }
 
 struct Flight {
@@ -1179,6 +1201,21 @@ impl Purpose {
             (Purpose::Verify { origin }, Purpose::Verify { origin: other }) => origin == other,
             (Purpose::App { request, .. }, Purpose::App { request: other, .. }) => request == other,
             (left, right) => std::mem::discriminant(left) == std::mem::discriminant(right),
+        }
+    }
+
+    /// Asked for the person, who waits for it on a screen (C31 round 2): the devices list they
+    /// opened, forcing out a device, a new password, and the app's own calls but sharing
+    /// (Requests, stats, a grant, deleting listening data). Everything else is asked on the
+    /// app's or core's own pacing: the session's check, a renewal of the music login, a
+    /// sign-out's note, the events, Diagnostics, sharing's reads and writes.
+    fn person(&self) -> bool {
+        match self {
+            Purpose::Devices { opened, .. } => *opened,
+            Purpose::ForceOut { .. } | Purpose::ChangePassword => true,
+            Purpose::App { endpoint, .. } => !endpoint.sharing(),
+            Purpose::Hello(_) | Purpose::SignIn { .. } | Purpose::Verify { .. } | Purpose::Music { .. }
+            | Purpose::Tell { .. } | Purpose::Events { .. } | Purpose::Diagnostics => false,
         }
     }
 
@@ -1568,6 +1605,7 @@ impl Client {
             sending: sending::Sending::default(),
             diagnostics,
             recheck: recheck::Recheck::default(),
+            person_checked_ms: None,
         };
         if live.form.state != SignInState::Idle {
             live.form.words = words::sign_in(live.form.state, live.app.kind, 0);
@@ -1638,8 +1676,13 @@ impl Client {
             Happened::Answered { ask, status, body } => self.answered(ask, status, &body, given, &mut out),
             Happened::Failed { ask, failure } => self.failed(ask, failure, given, &mut out),
             Happened::Network { up } => {
+                // Only a real change, down to up, starts the session's re-check afresh (C31, the
+                // C29 review); a repeated "up" goes on as before, but cannot pin the re-check in
+                // its quick phase ([`Client::after_reach`]).
+                let was_down = self.line_network_down;
                 self.line_network_down = !up;
                 if up {
+                    self.network_came_back = was_down;
                     self.after_reach(given, &mut out, Reached::Network);
                 }
             }

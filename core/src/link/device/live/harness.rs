@@ -77,9 +77,24 @@ struct Player {
     stop_act: Option<Act>,
     /// The host named by the word when the stop was handed over.
     stop_winner: Option<usize>,
+    /// The stop was handed while the player was stalled: a stall-out, whatever it does
+    /// before it finishes (C31 round 2, seed 102914).
+    stop_stalled: bool,
 }
 
 const AHEAD: [&str; 2] = ["a1", "a2"];
+
+impl Player {
+    /// New music loaded while a stop is still being finished: the stop was of what played
+    /// before, and does not reach what plays now (C30, seed 105714). Core committed it when
+    /// the new activation was made.
+    fn overtake_stop(&mut self) {
+        self.stopping = false;
+        self.stop_act = None;
+        self.stop_winner = None;
+        self.stop_stalled = false;
+    }
+}
 
 impl LivePlayer for Player {
     fn catch_up(&mut self) -> bool { false }
@@ -105,6 +120,7 @@ impl LivePlayer for Player {
     fn to_come(&self) -> usize { AHEAD.len() }
     fn carry_out(&mut self, command: &Command, _: &Ready, _: Who) -> Carried {
         let start = |player: &mut Player| {
+            player.overtake_stop();
             player.intends = true;
             player.sounding = false;
             player.stalled = false;
@@ -124,6 +140,7 @@ impl LivePlayer for Player {
             // An asynchronous stop: handed over now, finished later.
             Command::Moved if self.style == StopStyle::Async => {
                 self.stopping = true;
+                self.stop_stalled = self.stalled;
                 Carried::Changed
             }
             Command::Pause | Command::Moved => {
@@ -148,8 +165,11 @@ impl LivePlayer for Player {
             }
             Command::AdoptPaused(_) => {
                 self.queue += 1;
+                self.overtake_stop();
                 self.intends = false;
                 self.sounding = false;
+                // Music loaded paused: a stall of what played before is over (C30, seed 104235).
+                self.stalled = false;
                 self.holding = true;
                 Carried::Changed
             }
@@ -184,6 +204,10 @@ struct Sock {
     up: VecDeque<Sound>,
     slot: Option<Word>,
     down: Option<Word>,
+    /// When the newest word reached the device (C31 round 2: the owed claim's hold).
+    word_at: u64,
+    /// The line's writes are stuck while its words still arrive (C31 round 2).
+    stuck: bool,
 }
 
 struct Dev {
@@ -248,6 +272,14 @@ pub(super) enum Action {
     Rest,
     /// At rest: a deliberate start on a device that is not the host must take the seat.
     TryStart(usize),
+    /// C30: the account's life moves (its history deleted on another device). The same account
+    /// goes on: the app hands the line nothing new (Windows' `Driver::set_scope`).
+    LifeMove(usize),
+    /// C31 round 2: device 0 hands the rule's report to its line late, after a turn may have
+    /// come (Windows' order: observe, the turn, then the report).
+    HandOver(usize),
+    /// C31 round 2: the line's writes are stuck from now, while its words still arrive.
+    StallWrites(usize),
 }
 
 /// A press that can play, and whether the person has since cancelled it, or been told what
@@ -288,6 +320,8 @@ pub(super) struct World {
     paused_since_start: Option<usize>,
     /// A device whose stalled activation the word stopped (a contender that never recovered).
     stalled_out: Option<usize>,
+    /// Device 0's report is being handed over now (its own action, C31 round 2).
+    handing: bool,
 }
 
 fn place(i: usize) -> line::Place {
@@ -316,7 +350,7 @@ impl World {
                 beaten_by: None,
             }
         }).collect();
-        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, paused_since_start: None, stalled_out: None }
+        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, paused_since_start: None, stalled_out: None, handing: false }
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -456,6 +490,10 @@ impl World {
             dev.told = now_told;
         }
         dev.told_act = dev.device.host_rule().and_then(|rule| rule.act());
+        // (Device 0 hands its report over late, by its own action.)
+        if i == 0 && !self.handing {
+            return;
+        }
         if let Some(state) = dev.device.host_report(now) {
             dev.policy = state;
             if let Some(sock) = dev.sock.as_mut() {
@@ -493,6 +531,7 @@ impl World {
         bytes[15] = 0xA0 + i as u8;
         self.devs[i].sock = Some(Sock {
             id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
+            word_at: 0, stuck: false,
         });
         let device = self.devs[i].place.device;
         self.judge(Happened::Opened { line: judge, device, session: SessionId::new(100 + i as u64).unwrap() });
@@ -582,6 +621,15 @@ impl World {
         if was_stalled {
             self.stalled_out = Some(d);
         }
+        // The music that beat the expected press was itself beaten: the press's winner is now
+        // what beat it (C30, 3 devices, seed 500119: a give that lost to a second give).
+        if let Some(w) = winner.filter(|w| *w != d) {
+            let ended = !self.devs[w].player.intends || self.devs[w].player.stalled;
+            if let Some(expect) = self.expected.as_mut().filter(|expect| expect.lost_to == Some(d) && expect.on != Some(d)) {
+                expect.lost_to = Some(w);
+                expect.winner_ended |= ended;
+            }
+        }
         if let Some(expect) = self.expected.as_mut().filter(|expect| expect.on == Some(d)) {
             if was_stalled {
                 // A stall that never recovered, stopped by the word: none is expected (as the
@@ -614,10 +662,19 @@ impl World {
 
     /// The claim record of device `i`'s current socket, as `line_latest_claim` reads it.
     fn latest_claims(&self, i: usize) -> impl Fn(LineId, Act) -> Option<u64> + use<> {
-        let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone()));
+        // C31: a report that claims it, handed and not yet written, is the latest claim.
+        let policy = self.devs[i].policy;
+        let now = self.now;
+        let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone(),
+            sock.owed && sock.judging && now < sock.word_at + crate::link::host::OWED_HOLD_MS, sock.seq));
         move |line: LineId, act: Act| record.as_ref()
-            .filter(|(id, _)| *id == line)
-            .and_then(|(_, claims)| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq))
+            .filter(|(id, ..)| *id == line)
+            .and_then(|(_, claims, owed, seq)| {
+                if *owed && policy.act == Some(act) && policy.claims() {
+                    return Some(seq + 1);
+                }
+                claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
+            })
     }
 
     /// Where the expected music plays.
@@ -640,6 +697,7 @@ impl World {
         // tell the device.
         dev.device.counted(crate::ways::Owed { count: true, claim: true });
         dev.beaten_by = None;
+        dev.player.overtake_stop();
         dev.player.queue += 1;
         dev.player.intends = true;
         dev.player.sounding = false;
@@ -665,7 +723,7 @@ impl World {
                     }
                     actions.push(Close(i));
                     actions.push(Flap(i));
-                    if sock.judging && sock.owed {
+                    if sock.judging && sock.owed && !sock.stuck {
                         actions.push(WriteReport(i));
                     }
                     if !sock.up.is_empty() {
@@ -676,6 +734,10 @@ impl World {
                     }
                     if sock.down.is_some() && sock.ready {
                         actions.push(DeliverWord(i));
+                    }
+                    actions.push(LifeMove(i));
+                    if !sock.stuck {
+                        actions.push(StallWrites(i));
                     }
                 }
             }
@@ -798,6 +860,7 @@ impl World {
                 dev.device.counted(crate::ways::Owed { count: true, claim: true });
                 let keeps = taken.play.is_none() && dev.player.intends && dev.player.sounding;
                 if !keeps {
+                    dev.player.overtake_stop();
                     dev.player.queue += 1;
                     dev.player.intends = true;
                     dev.player.sounding = false;
@@ -859,7 +922,7 @@ impl World {
             }
             FinishStop(i) => {
                 let winner = self.devs[i].player.stop_winner.take().or(self.word_host(i));
-                let was_stalled = self.devs[i].player.stalled;
+                let was_stalled = self.devs[i].player.stalled || std::mem::take(&mut self.devs[i].player.stop_stalled);
                 let dev = &mut self.devs[i];
                 dev.player.stopping = false;
                 dev.player.intends = false;
@@ -982,7 +1045,7 @@ impl World {
             WriteReport(i) => {
                 let dev = &mut self.devs[i];
                 let state = dev.policy;
-                let Some(sock) = dev.sock.as_mut().filter(|sock| sock.judging && sock.owed) else { return Ok(()) };
+                let Some(sock) = dev.sock.as_mut().filter(|sock| sock.judging && sock.owed && !sock.stuck) else { return Ok(()) };
                 sock.owed = false;
                 sock.seq += 1;
                 sock.up.push_back(state.frame(sock.seq, now));
@@ -1002,6 +1065,7 @@ impl World {
                 let Some(sock) = self.devs[i].sock.as_mut().filter(|sock| sock.ready) else { return Ok(()) };
                 let Some(word) = sock.down.take() else { return Ok(()) };
                 sock.judging = true;
+                sock.word_at = now;
                 let line = sock.id;
                 let seen_claim = sock.claims.iter().any(|(_, seq)| word.seen >= *seq);
                 let other = word.device.map(|device| device.get() as usize - 1).filter(|host| *host != i);
@@ -1040,6 +1104,9 @@ impl World {
                 }
             }
             Turn(i) => {
+                // As the Windows app does: the rule's time first, then the turn (C31 round 2).
+                self.devs[i].device.host_tick(now);
+                let refusing = self.devs[i].player.refuse_stop;
                 let winner = self.word_host(i);
                 let was_stalled = self.devs[i].player.stalled;
                 let was_playing = self.devs[i].player.intends;
@@ -1059,6 +1126,7 @@ impl World {
                                 player.stopping = true;
                                 player.stop_act = Some(stop.act);
                                 player.stop_winner = winner;
+                                player.stop_stalled = player.stalled;
                             }
                         }
                     }
@@ -1072,6 +1140,7 @@ impl World {
                         }
                     }
                 }
+                self.bounded_hold(i, refusing)?;
             }
             Housekeep(i) => {
                 let due = self.devs[i].device.looks_due(now);
@@ -1083,6 +1152,17 @@ impl World {
                 self.call(i, |device, turn| device.poll(Some(nonce), turn));
                 self.devs[i].device.host_tick(now);
                 self.sync(i);
+            }
+            LifeMove(i) => self.life_move(i)?,
+            HandOver(i) => {
+                self.handing = true;
+                self.sync(i);
+                self.handing = false;
+            }
+            StallWrites(i) => {
+                if let Some(sock) = self.devs[i].sock.as_mut() {
+                    sock.stuck = true;
+                }
             }
             Advance(step) => {
                 self.now += step;
@@ -1098,6 +1178,7 @@ impl World {
                 // Tried at rest: everything delivered, no press of anyone's still waiting or in
                 // flight (a late command may take the seat, b5), and more than three seconds
                 // after any other start.
+                self.heal();
                 self.settle()?;
                 for _ in 0..120 {
                     if self.quiet() {
@@ -1142,6 +1223,71 @@ impl World {
             }
         }
         Ok(())
+    }
+
+    /// Every line's writes go on (at rest the lines are healthy).
+    fn heal(&mut self) {
+        for dev in &mut self.devs {
+            if let Some(sock) = dev.sock.as_mut() {
+                sock.stuck = false;
+            }
+        }
+    }
+
+    /// H7 (C31 round 2), after a turn: once `OWED_HOLD_MS` has passed since the word that
+    /// would stop a device (it names another, and has seen the device's latest written claim),
+    /// the device is stopped or stopping, whatever report is owed; unless its player declined.
+    fn bounded_hold(&self, i: usize, refusing: bool) -> Result<(), String> {
+        let dev = &self.devs[i];
+        let (Some(sock), Some(rule)) = (dev.sock.as_ref(), dev.device.host_rule()) else { return Ok(()) };
+        // (A declined stop is tried again after a short wait.)
+        let retrying = dev.device.host.as_ref().and_then(|side| side.stop_retry_at.get()).is_some_and(|at| at > self.now);
+        if refusing || retrying || dev.player.stopping || !dev.player.intends || rule.stopping().is_some() {
+            return Ok(());
+        }
+        if self.now < sock.word_at + crate::link::host::OWED_HOLD_MS {
+            return Ok(());
+        }
+        let written = sock.claims.clone();
+        let line = sock.id;
+        let latest = move |at: LineId, act: Act| (at == line).then(|| written.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten();
+        if rule.due_unheld(&latest).is_some() {
+            return Err(format!("H7: device {i} plays {} ms after the word that stops it", self.now - sock.word_at));
+        }
+        Ok(())
+    }
+
+    /// H6 (C30): a life move of the same account changes nothing about who sounds, and the
+    /// device's line is handed no report it would not otherwise have. Settled before and after;
+    /// what sounds, the seat and every device's activation are the same. With `life-quiet`
+    /// masked in, the app hands the line a quiet report instead (the phone's fault of 1 Dec).
+    fn life_move(&mut self, i: usize) -> Result<(), String> {
+        self.settle()?;
+        let before = self.who_sounds();
+        let owed = self.devs[i].sock.as_ref().map(|sock| sock.owed);
+        if masked("life-quiet") {
+            let dev = &mut self.devs[i];
+            dev.policy = State::default();
+            if let Some(sock) = dev.sock.as_mut() {
+                sock.owed = true;
+            }
+        }
+        if !masked("life-unreported") && self.devs[i].sock.as_ref().map(|sock| sock.owed) != owed {
+            return Err(format!("H6: a life move on device {i} handed its line a report"));
+        }
+        self.settle()?;
+        let after = self.who_sounds();
+        if after != before {
+            return Err(format!("H6: a life move on device {i} changed who sounds: {before:?} -> {after:?}"));
+        }
+        Ok(())
+    }
+
+    /// What sounds, the seat, and each device's activation.
+    fn who_sounds(&self) -> (Vec<bool>, Option<DeviceId>, Vec<Option<Act>>) {
+        (self.devs.iter().map(|dev| dev.player.sounding).collect(),
+         self.kept.seat().map(|seat| seat.device),
+         self.devs.iter().map(|dev| dev.device.host_rule().and_then(|rule| rule.act())).collect())
     }
 
     fn deliver_report(&mut self, i: usize) -> Result<(), String> {
@@ -1194,6 +1340,9 @@ impl World {
                 if p.intends && !p.sounding && !p.stalled {
                     self.apply(Sound(i))?;
                 }
+                if i == 0 && self.devs[0].device.host_rule().is_some_and(|rule| rule.owed()) {
+                    self.apply(HandOver(0))?;
+                }
                 for _ in 0..8 {
                     if self.devs[i].sock.as_ref().is_some_and(|sock| sock.judging && sock.owed) {
                         self.apply(WriteReport(i))?;
@@ -1234,7 +1383,7 @@ impl World {
         self.peers.values().any(|queue| !queue.is_empty())
             || self.devs.iter().any(|dev| !(dev.works.is_empty() && dev.pulls.is_empty() && dev.marks.is_empty() && dev.pauses.is_empty())
                 || dev.sock.as_ref().is_some_and(|sock| !sock.ready || !sock.up.is_empty() || sock.slot.is_some() || sock.down.is_some()
-                    || (sock.judging && sock.owed))
+                    || (sock.judging && sock.owed && !sock.stuck))
                 || (dev.player.intends && !dev.player.sounding && !dev.player.stalled)
                 || dev.player.stopping)
     }
@@ -1264,6 +1413,9 @@ impl World {
 
     /// Rest with healthy lines and check the properties of the judge's model there.
     fn rest(&mut self) -> Result<(), String> {
+        // At rest the lines are healthy: stuck writes go on (a stuck line is closed by its
+        // watchdog and reopened; here it is let write).
+        self.heal();
         self.settle()?;
         // At rest no press is waiting: time passes (a follower's periodic look) until none is.
         for _ in 0..60 {
@@ -1519,6 +1671,45 @@ fn the_live_device_survey() {
     for (key, (count, seed, actions, why)) in &found {
         eprintln!("--- {key}\n  {why}\n  {count} devices, seed {seed}, {} actions:\n    {}", actions.len(),
             actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join("\n    "));
+    }
+}
+
+/// C31 (the lead's ruling on C30's question 3): a host that stalled 13 s in the car, whose
+/// seat the judge cleared from the stall, recovers a moment before its turn. Its recovery is a
+/// claim owed and not yet written, which no word has seen: it is not stopped, its recovery is
+/// reported, and the judge seats it again (nobody else took the seat). Found by the long run
+/// as 3 devices, seed 506832; before C31 the turn stopped it and nobody played.
+#[test]
+fn a_host_that_recovers_from_a_stall_it_was_never_replaced_during_goes_on_playing() {
+    use Action::*;
+    let mut world = World::new(3);
+    // (`LifeMove(0)` here is a settle with no time passing: the long run's sequence.)
+    // (Its turn comes a second after the word, inside the owed claim's two seconds: a healthy
+    // line has written the claim and been answered well inside them.)
+    for action in [RefuseStop(1), CarOn(1), CarOff(1), Press(1), Rest, Stall(1), Advance(13_000), LifeMove(0), Recover(1), Advance(1_000), Turn(1)] {
+        world.apply(action).unwrap();
+    }
+    assert!(world.devs[1].player.sounding && !world.devs[1].player.stopping, "not stopped at its turn");
+    world.apply(Rest).unwrap();
+    let sounding: Vec<usize> = (0..3).filter(|i| world.devs[*i].player.sounding).collect();
+    let seat = world.kept.seat().map(|seat| seat.device);
+    eprintln!("after the recovery: seat {seat:?}, sounding {sounding:?}");
+    assert_eq!(sounding, vec![1]);
+    assert_eq!(seat, Some(world.devs[1].place.device));
+}
+
+/// C30: H6 bites. With the app handing its line a quiet report on a life move (the phone's
+/// fault of 1 Dec), the gate's seeds find a change of who sounds.
+#[test]
+fn a_life_move_that_hands_a_quiet_report_is_found() {
+    // Both halves of H6: the report handed, and (with that half left out) who sounds.
+    for mask in [vec!["life-quiet"], vec!["life-quiet", "life-unreported"]] {
+        MASK.with(|m| *m.borrow_mut() = mask.clone());
+        let found = search(2, 0..200, 300);
+        MASK.with(|m| m.borrow_mut().clear());
+        let failure = found.expect_err("the quiet report on a life move is found");
+        eprintln!("{mask:?}: {failure}");
+        assert!(failure.starts_with("H6"), "{failure}");
     }
 }
 

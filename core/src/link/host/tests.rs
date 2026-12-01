@@ -341,8 +341,10 @@ fn in_the_car_shown_is_nobody_and_authority_is_the_word() {
     assert_eq!(rule.route(Pressed::Song), Route::Here);
     assert_eq!(rule.authority(), Authority::Host { device: dev(PC), act: act(77), away: false, car: false });
     assert_eq!(rule.admits(Asked::Other), Err(NotHost));
-    // Its claim seen, the word not naming it: it stops, in the car too.
-    hear(&mut rule, line(1), word(3, Some((PC, 77)), 2), 500);
+    // Its claim seen, the word not naming it: it stops, in the car too. (C31: the car's report,
+    // owed, is a claim too; it is written, and the word has seen it.)
+    send(&mut rule, 3, 450);
+    hear(&mut rule, line(1), word(3, Some((PC, 77)), 3), 500);
     assert!(rule.turn(&latest).is_some());
     // As the host in the car, it obeys commands as the host.
     hear(&mut rule, line(1), word(4, Some((ME, 12)), 3), 600);
