@@ -8,11 +8,25 @@ RUN apk add --no-cache musl-dev
 WORKDIR /src
 COPY core core
 COPY server server
-RUN cargo build --release --locked --manifest-path server/Cargo.toml \
-    && mkdir -p /out/data /out/state /out/tmp && chmod 700 /out/tmp
+# The build's own folder and Cargo's downloads are caches that every build of this image
+# shares (BuildKit, Docker's builder since 23), so no image build leaves a whole release
+# build behind it in Docker's build cache. A cache is not part of the layer: the program is
+# copied out of it in the same step. One build at a time uses each (`sharing=locked`).
+# `docker builder prune` empties them; the next build then starts from nothing, as before.
+# Cargo takes a crate of this repository as built when its files are no newer than the build
+# kept, and an archive's files carry their commit's time: an older commit built after a newer
+# one would be given the newer program. So its files are made newer than anything kept first,
+# and core and the server are always compiled again; only what crates.io gave is kept.
+RUN --mount=type=cache,id=nexus-music-server-target,sharing=locked,target=/src/server/target \
+    --mount=type=cache,id=nexus-music-server-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=nexus-music-server-cargo-git,sharing=locked,target=/usr/local/cargo/git \
+    find core server -path server/target -prune -o -type f -exec touch {} + \
+    && cargo build --release --locked --manifest-path server/Cargo.toml \
+    && mkdir -p /out/data /out/state /out/tmp && chmod 700 /out/tmp \
+    && cp server/target/release/nexus-music-server /out/nexus-music-server
 
 FROM scratch
-COPY --from=build /src/server/target/release/nexus-music-server /nexus-music-server
+COPY --from=build /out/nexus-music-server /nexus-music-server
 # The data and the store kept apart (design 13.2): mount a folder of the machine's own disk
 # on each. They are made here only so that the program finds them if none is mounted.
 COPY --from=build --chown=65532:65532 /out/data /data
