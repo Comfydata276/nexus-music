@@ -179,6 +179,9 @@ pub(crate) fn note_sound_output(kind: SoundOutput) {
 struct Session {
     about: diag::About,
     observations: diag::Record,
+    /// How this build links (`Controller::link_diagnostics`): shown on the page and saved,
+    /// never in the report sent, which the server reads back exactly.
+    linking: String,
 }
 
 impl Session {
@@ -202,7 +205,7 @@ impl Session {
         pc.pending = (ctl.pending.borrow().len() as u64).saturating_add(ctl.sending.borrow().len() as u64);
         let mut observations = OBSERVED.take();
         count_notices(&mut observations, ctl.said.borrow_mut().drain(..));
-        Self { about, observations }
+        Self { about, observations, linking: ctl.link_diagnostics() }
     }
 
     fn about(settings: &config::Settings, signed_in: bool) -> diag::About {
@@ -363,11 +366,19 @@ fn render(mut report: diag::Report, crash_path: &Path) -> std::io::Result<String
 }
 
 fn preview_text(paths: &config::Paths, session: Session) -> String {
-    local_text(paths, session).unwrap_or_else(|_| "Diagnostics could not be read.".into())
+    let linking = session.linking.clone();
+    local_text(paths, session).map_or_else(|_| "Diagnostics could not be read.".into(), |text| with_linking(text, &linking))
+}
+
+/// The report, then how this build links. That line is the page's and the saved file's
+/// only: the server reads a sent report back exactly and would refuse one with it.
+fn with_linking(text: String, linking: &str) -> String {
+    if linking.is_empty() { text } else { format!("{text}\n\nOn this PC only, not sent:\n{linking}") }
 }
 
 fn export_report(paths: &config::Paths, session: Session) -> std::io::Result<()> {
-    let text = local_text(paths, session)?;
+    let linking = session.linking.clone();
+    let text = with_linking(local_text(paths, session)?, &linking);
     config::write_surely(&paths.diagnostics, text.as_bytes())
 }
 

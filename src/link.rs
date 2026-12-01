@@ -987,6 +987,33 @@ fn host_lines(view: &HostView, may_take: bool, taking: bool) -> HostLines {
     }
 }
 
+thread_local! {
+    /// The line client's status as it last said (`LineEffect::Show`), for Diagnostics.
+    static LINE_STATUS: std::cell::Cell<Option<nexus_core::nexus::client::LineStatus>> = const { std::cell::Cell::new(None) };
+}
+
+/// Core's own name for one of its states ("ready", "waiting"), as it writes it.
+fn core_word(value: impl serde::Serialize) -> Option<String> {
+    serde_json::to_value(value).ok()?.as_str().map(str::to_owned)
+}
+
+impl Controller {
+    /// What Diagnostics says of linking (W25): how this build links, the line's state as
+    /// core last gave it, and whether the server judges. No account, device or secret.
+    pub(crate) fn link_diagnostics(&self) -> String {
+        let line = LINE_STATUS.get().and_then(core_word).unwrap_or_else(|| "off".into());
+        if one_host() {
+            let judging = self.link.device.as_ref()
+                .and_then(|device| device.try_borrow().ok()?.host_rule().map(|rule| rule.judging()))
+                .and_then(core_word)
+                .unwrap_or_else(|| "not yet known".into());
+            format!("Linking: one host. Line: {line}. Server judges: {judging}.")
+        } else {
+            format!("Linking: steering (one-host not built in). Line: {line}. Server judges: not asked.")
+        }
+    }
+}
+
 /// The line client's status (`LineEffect::Show`) as core's one-host device hears it: Settings'
 /// muted line says when the server has linking switched off (C25; X6 fault 6).
 fn host_status(device: &mut LiveDevice, status: nexus_core::nexus::client::LineStatus) {
@@ -1959,6 +1986,7 @@ impl Controller {
 
     /// The line client's status, for Settings' line in one-host mode (`HostView.settings`).
     pub(crate) fn link_host_line_status(self: &Rc<Self>, status: nexus_core::nexus::client::LineStatus) {
+        LINE_STATUS.set(Some(status));
         if !one_host() {
             return;
         }

@@ -85,8 +85,8 @@ fn preview_save_and_c6_upload_have_the_same_clean_text() -> std::io::Result<()> 
         format!("2023-11-14 22:13:27 UTC version 0.40.13 thread main at {folder}\\{artist}.rs:222: {album}\n{odd}{playlist}\n").as_bytes(),
         b"bad date UTC version 0.40.13 thread main at src/main.rs:76: no message\n",
     ].concat())?;
-    let preview = preview_text(&paths, Session { about, observations });
-    export_report(&paths, Session { about, observations: diag::Record::default() })?;
+    let preview = preview_text(&paths, Session { about, observations, linking: String::new() });
+    export_report(&paths, Session { about, observations: diag::Record::default(), linking: String::new() })?;
     assert_eq!(fs::read(&paths.diagnostics)?, preview.as_bytes());
     let model = diag::Report::read(&preview).unwrap();
     let upload = diag::Upload::new(RequestHead { speaks: SPEAKS, restore: 0 }, RequestId::new(1).unwrap(), &model).unwrap();
@@ -154,6 +154,7 @@ fn crash_tail_and_rendered_entries_are_bounded() -> std::io::Result<()> {
     let session = Session {
         about: Session::about(&config::Settings::default(), false),
         observations: diag::Record::default(),
+        linking: String::new(),
     };
     checkpoint(&paths, session)?;
     let report = report_text(&paths)?;
@@ -197,7 +198,7 @@ fn a_failed_checkpoint_still_shows_the_local_report() -> std::io::Result<()> {
     let mut observations = diag::Record::default();
     observations.note(AT as u64 * 1_000, Line::Fault(Fault::new(FaultPlace::App, FaultShape::Write)));
     let about = Session::about(&config::Settings::default(), false);
-    let text = local_text(&paths, Session { about, observations })?;
+    let text = local_text(&paths, Session { about, observations, linking: String::new() })?;
     assert!(text.contains("Fault in app: write"));
     assert!(!STORE.with_borrow(|store| store.current));
     assert!(report_text(&paths).is_err());
@@ -236,15 +237,15 @@ fn windows_record_survives_a_blocked_replace_and_killed_write() -> std::io::Resu
     let mut observations = diag::Record::default();
     observations.note(AT as u64 * 1_000, Line::Note(Note::DownloadsFolderChanged));
     let mut store = ReportStore::default();
-    store.checkpoint(&path, Session { about, observations: observations.clone() })?;
+    store.checkpoint(&path, Session { about, observations: observations.clone(), linking: String::new() })?;
     let old = fs::read(&path)?;
 
     // Windows denies replacement while this handle withholds delete sharing.
     let reader = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path)?;
-    assert!(store.checkpoint(&path, Session { about, observations }).is_err());
+    assert!(store.checkpoint(&path, Session { about, observations, linking: String::new() }).is_err());
     assert_eq!(fs::read(&path)?, old);
     drop(reader);
-    store.checkpoint(&path, Session { about, observations: diag::Record::default() })?;
+    store.checkpoint(&path, Session { about, observations: diag::Record::default(), linking: String::new() })?;
     let whole = fs::read(&path)?;
     assert_ne!(whole, old);
     let mut child = Command::new(std::env::current_exe()?)
@@ -265,5 +266,26 @@ fn windows_record_survives_a_blocked_replace_and_killed_write() -> std::io::Resu
         .any(|entry| entry.path().extension().is_some_and(|extension| extension == "tmp")));
     assert_eq!(fs::read(&path)?, whole);
     assert!(report_text(&paths)?.contains("Downloads folder changed  (2 times since"));
+    Ok(())
+}
+
+#[test]
+fn the_page_and_the_saved_file_say_how_this_build_links_and_the_report_sent_does_not() -> std::io::Result<()> {
+    let dir = TestFolder::new()?;
+    let paths = dir.paths();
+    let session = || Session {
+        about: Session::about(&config::Settings::default(), true),
+        observations: diag::Record::default(),
+        linking: "Linking: steering (one-host not built in). Line: ready. Server judges: not asked.".into(),
+    };
+    let preview = preview_text(&paths, session());
+    assert!(preview.ends_with("\n\nOn this PC only, not sent:\nLinking: steering (one-host not built in). Line: ready. Server judges: not asked."), "{preview}");
+    export_report(&paths, session())?;
+    assert_eq!(fs::read(&paths.diagnostics)?, preview.as_bytes());
+    // What is sent is the report as kept, which the server reads back exactly.
+    let sent = report_text(&paths)?;
+    assert!(!sent.contains("Linking:"));
+    assert!(diag::Report::read(&sent).is_ok());
+    assert_eq!(preview.strip_suffix("\n\nOn this PC only, not sent:\nLinking: steering (one-host not built in). Line: ready. Server judges: not asked."), Some(sent.as_str()));
     Ok(())
 }
