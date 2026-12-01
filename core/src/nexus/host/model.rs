@@ -181,6 +181,10 @@ fn session(i: usize) -> SessionId {
 /// is not the device's current one.
 fn latest_claim(device: &Device, line: client::LineId, act: Act) -> Option<u64> {
     let current = device.line.as_ref().filter(|current| client_line(current.id) == line)?;
+    // C31: a report that claims it and is owed, not yet written, is the latest claim.
+    if current.owed && device.policy.act == Some(act) && device.policy.claims() {
+        return Some(current.seq + 1);
+    }
     current.claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
 }
 
@@ -389,10 +393,11 @@ impl World {
     /// now, the newest word and the latest claim.
     fn player_turn(&mut self, i: usize) {
         let device = &self.devices[i];
-        let Some(record) = device.line.as_ref().map(|line| (line.id, line.claims.clone())) else { return };
-        let latest = |line: client::LineId, act: Act| {
-            (line == client_line(record.0)).then(|| record.1.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten()
-        };
+        if device.line.is_none() {
+            return;
+        }
+        let record = device.clone();
+        let latest = move |line: client::LineId, act: Act| latest_claim(&record, line, act);
         if self.devices[i].rule.turn(&latest).is_none() {
             return;
         }

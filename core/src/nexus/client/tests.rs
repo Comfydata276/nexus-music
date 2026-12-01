@@ -580,6 +580,11 @@ fn what_is_at_the_address_if_not_a_backend_that_has_accounts() {
         ((404, b"not found".to_vec()), SignInState::NoNexusServer),
         ((200, b"<html>Navidrome</html>".to_vec()), SignInState::NoNexusServer),
         (hello_from(backend(), &["plays"]), SignInState::ServerTooOld),
+        // C31: a proxy's 502, 503 or 504 while the server is redeployed: can't be reached.
+        ((502, b"<html>502 Bad Gateway</html>".to_vec()), SignInState::CantReach),
+        ((503, b"<html>503 Service Unavailable</html>".to_vec()), SignInState::CantReach),
+        ((504, b"<html>504 Gateway Time-out</html>".to_vec()), SignInState::CantReach),
+        ((500, b"<html>500</html>".to_vec()), SignInState::NoNexusServer),
     ];
     for (answer, state) in cases {
         let mut rig = Rig::new(DeviceKind::Pc);
@@ -588,6 +593,9 @@ fn what_is_at_the_address_if_not_a_backend_that_has_accounts() {
         let out = rig.reply(hello_ask, answer);
         assert!(asks(&out).is_empty());
         assert_eq!(rig.shown().sign_in.state, state);
+        if state == SignInState::CantReach {
+            assert!(rig.shown().sign_in.words.starts_with("Your Nexus server can't be reached."), "{}", rig.shown().sign_in.words);
+        }
     }
     let mut rig = Rig::new(DeviceKind::Pc);
     rig.start(Kept::default());

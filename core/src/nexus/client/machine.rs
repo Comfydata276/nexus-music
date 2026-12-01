@@ -957,6 +957,9 @@ impl Client {
     fn answered_hello(&mut self, pending: Pending, status: u16, body: &[u8], given: &Given, out: &mut Vec<Do>) {
         let hello = match proto::classify(status, body) {
             Found::Backend(hello) => hello,
+            // A proxy saying the server behind it is not there (a redeploy): can't be reached,
+            // not "no Nexus server at this address" (C31).
+            Found::NoBackend(proto::NoBackend::Status(502..=504)) => return self.set_form(SignInState::CantReach, 0),
             Found::NoBackend(_) => return self.set_form(SignInState::NoNexusServer, 0),
         };
         let at = pending.origin.origin().to_string();

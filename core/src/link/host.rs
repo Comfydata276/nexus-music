@@ -559,11 +559,17 @@ impl Rule {
     /// The stopping rule (the lead's ruling 1): the activation now playing is to stop when
     /// the newest word on the current line does not name this device the host under it, and
     /// that word's `seen` is at or past the latest report on this line that claimed it, read
-    /// from the line client's record as it stands now.
+    /// from the line client's record as it stands now. A report that claims it and is owed,
+    /// here or in the line client, is the latest claim, and no word can have seen it: no stop
+    /// is due until one has (C31; a player that recovers from a stall goes on playing).
     pub fn due(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
+        let state = self.state();
+        if self.owed && state.act == Some(play.act) && state.claims() {
+            return None;
+        }
         let claim = latest_claim(current.id, play.act)?;
         let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
         (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })

@@ -218,9 +218,6 @@ struct Dev {
     pauses: VecDeque<MarkKey>,
     /// The last other host named by a word that had seen this device's claim.
     beaten_by: Option<usize>,
-    /// The player stalled and no report saying it sounds has been written since: what the
-    /// judge last heard of this music is the stall.
-    stalled_unheard: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,7 +331,7 @@ impl World {
                 device, player, place: place(i), sock: None,
                 policy: State::default(), told: (false, false), told_act: None,
                 works: VecDeque::new(), pulls: VecDeque::new(), marks: VecDeque::new(), pauses: VecDeque::new(),
-                beaten_by: None, stalled_unheard: false,
+                beaten_by: None,
             }
         }).collect();
         World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, paused_since_start: None, stalled_out: None }
@@ -644,10 +641,17 @@ impl World {
 
     /// The claim record of device `i`'s current socket, as `line_latest_claim` reads it.
     fn latest_claims(&self, i: usize) -> impl Fn(LineId, Act) -> Option<u64> + use<> {
-        let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone()));
+        // C31: a report that claims it, handed and not yet written, is the latest claim.
+        let policy = self.devs[i].policy;
+        let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone(), sock.owed && sock.judging, sock.seq));
         move |line: LineId, act: Act| record.as_ref()
-            .filter(|(id, _)| *id == line)
-            .and_then(|(_, claims)| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq))
+            .filter(|(id, ..)| *id == line)
+            .and_then(|(_, claims, owed, seq)| {
+                if *owed && policy.act == Some(act) && policy.claims() {
+                    return Some(seq + 1);
+                }
+                claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
+            })
     }
 
     /// Where the expected music plays.
@@ -670,7 +674,6 @@ impl World {
         // tell the device.
         dev.device.counted(crate::ways::Owed { count: true, claim: true });
         dev.beaten_by = None;
-        dev.stalled_unheard = false;
         dev.player.overtake_stop();
         dev.player.queue += 1;
         dev.player.intends = true;
@@ -859,7 +862,6 @@ impl World {
             Stall(i) => {
                 self.devs[i].player.sounding = false;
                 self.devs[i].player.stalled = true;
-                self.devs[i].stalled_unheard = true;
                 self.sync(i);
                 // A winner whose player stalls is ended outside the judge's sight, unless it recovers.
                 if let Some(expect) = self.expected.as_mut().filter(|expect| expect.lost_to == Some(i)) {
@@ -894,9 +896,7 @@ impl World {
             }
             FinishStop(i) => {
                 let winner = self.devs[i].player.stop_winner.take().or(self.word_host(i));
-                // A word naming nobody, made from the stall the judge last heard of, though the
-                // player recovered before its turn (C30, 3 devices, seed 506832): a stall-out.
-                let was_stalled = self.devs[i].player.stalled || (winner.is_none() && self.devs[i].stalled_unheard);
+                let was_stalled = self.devs[i].player.stalled;
                 let dev = &mut self.devs[i];
                 dev.player.stopping = false;
                 dev.player.intends = false;
@@ -1020,9 +1020,6 @@ impl World {
                 let dev = &mut self.devs[i];
                 let state = dev.policy;
                 let Some(sock) = dev.sock.as_mut().filter(|sock| sock.judging && sock.owed) else { return Ok(()) };
-                if state.sounding {
-                    dev.stalled_unheard = false;
-                }
                 sock.owed = false;
                 sock.seq += 1;
                 sock.up.push_back(state.frame(sock.seq, now));
@@ -1081,8 +1078,7 @@ impl World {
             }
             Turn(i) => {
                 let winner = self.word_host(i);
-                // (As at `FinishStop`: a stall the judge last heard of counts, C30.)
-                let was_stalled = self.devs[i].player.stalled || (winner.is_none() && self.devs[i].stalled_unheard);
+                let was_stalled = self.devs[i].player.stalled;
                 let was_playing = self.devs[i].player.intends;
                 let latest = self.latest_claims(i);
                 match self.devs[i].player.style {
@@ -1595,6 +1591,28 @@ fn the_live_device_survey() {
         eprintln!("--- {key}\n  {why}\n  {count} devices, seed {seed}, {} actions:\n    {}", actions.len(),
             actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join("\n    "));
     }
+}
+
+/// C31 (the lead's ruling on C30's question 3): a host that stalled 13 s in the car, whose
+/// seat the judge cleared from the stall, recovers a moment before its turn. Its recovery is a
+/// claim owed and not yet written, which no word has seen: it is not stopped, its recovery is
+/// reported, and the judge seats it again (nobody else took the seat). Found by the long run
+/// as 3 devices, seed 506832; before C31 the turn stopped it and nobody played.
+#[test]
+fn a_host_that_recovers_from_a_stall_it_was_never_replaced_during_goes_on_playing() {
+    use Action::*;
+    let mut world = World::new(3);
+    // (`LifeMove(0)` here is a settle with no time passing: the long run's sequence.)
+    for action in [RefuseStop(1), CarOn(1), CarOff(1), Press(1), Rest, Stall(1), Advance(13_000), LifeMove(0), Recover(1), Advance(5_000), Turn(1)] {
+        world.apply(action).unwrap();
+    }
+    assert!(world.devs[1].player.sounding && !world.devs[1].player.stopping, "not stopped at its turn");
+    world.apply(Rest).unwrap();
+    let sounding: Vec<usize> = (0..3).filter(|i| world.devs[*i].player.sounding).collect();
+    let seat = world.kept.seat().map(|seat| seat.device);
+    eprintln!("after the recovery: seat {seat:?}, sounding {sounding:?}");
+    assert_eq!(sounding, vec![1]);
+    assert_eq!(seat, Some(world.devs[1].place.device));
 }
 
 /// C30: H6 bites. With the app handing its line a quiet report on a life move (the phone's

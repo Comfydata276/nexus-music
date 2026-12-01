@@ -1076,6 +1076,12 @@ fn the_stop_waits_for_the_app_s_word_that_the_player_stopped() {
     assert!(node.device.host_stopped(act, false, &latest).is_none(), "not stopped: nothing committed");
     assert!(!node.device.host_retired(act));
     assert!(node.device.host_stopped(Act::new(12345).unwrap(), true, &latest).is_none(), "not the activation due");
+    // C31: declined, the claim resumes and is owed: no stop is due until a word has seen it.
+    assert!(node.device.host_stopped(act, true, &latest).is_none(), "the resumed claim is owed");
+    let seq = node.report().expect("the resumed claim");
+    node.word(Some((tablet().device, Act::new(99).unwrap())), seq);
+    let claims = node.claims.clone();
+    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     assert_eq!(node.device.host_stopped(act, true, &latest).map(|(stop, _)| stop.act), Some(act));
     assert!(node.device.host_retired(act));
 }

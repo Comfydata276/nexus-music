@@ -771,14 +771,14 @@ fn a_refusal_that_will_not_change_backs_off_to_fifteen_minutes_and_a_401_from_th
     assert_eq!(ended.next_ms, None);
 }
 
-/// C30: the life-move check bites. A one-host app that answers a life move with a configure
-/// and a quiet report (the phone's fault of 1 Dec) is found: core owes the line that report.
+/// C30's bite, and C31's ruling: a one-host app that answers a life move with a configure
+/// and a quiet report (the phone's fault of 1 Dec) was found at seed 73 (core owed the report
+/// and sent it). On the same session a configure now keeps the line's report: harmless.
 #[test]
-fn a_life_move_answered_with_a_quiet_report_is_found() {
-    let found = (0..2_000).find_map(|seed| run_as(seed, 40, true).err().map(|(steps, why)| (seed, steps, why)));
-    // (Only one-host worlds, the odd seeds, answer a life move so.)
-    let (seed, steps, why) = found.expect("found");
-    eprintln!("seed {seed}: {why}\n  steps: {steps:?}");
-    assert!(why.starts_with("a life move changed the line"), "{why}");
+fn a_life_move_answered_with_a_quiet_report_is_harmless() {
+    for seed in 0..2_000 {
+        if let Err((steps, why)) = run_as(seed, 40, true) {
+            panic!("seed {seed}: {why}\n  steps: {steps:?}");
+        }
+    }
 }
-

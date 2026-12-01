@@ -582,6 +582,14 @@ impl LiveLine {
     }
 
     fn configure(&mut self, policy: Policy, cursors: LineCursors) {
+        // C31 (the lead's ruling): on the same session a host configure keeps the line's report;
+        // only a report event changes it, so an app cannot talk itself out of the seat by a
+        // configure. A new session starts from the report the app hands over.
+        let policy = match self.policy.as_ref() {
+            Some(old) if old.scope.same_session(policy.scope) && old.report.is_some() && policy.report.is_some() =>
+                Policy { report: old.report, ..policy },
+            _ => policy,
+        };
         let old = self.policy.as_ref();
         if old.is_none() {
             self.reads = [cursors.record, cursors.queue, cursors.recent].map(|cursor| Read { cursor, ..Read::default() });
@@ -959,7 +967,15 @@ impl Client {
     /// Read the latest claim under the account driver lock, including grants
     /// after the word being checked. A replaced socket has no claims.
     pub fn line_latest_claim(&self, line: LineId, act: line::Act) -> Option<u64> {
-        self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?.latest_claim(act)
+        let host = self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?;
+        // C31: a report that claims it, handed and not yet written, is the latest claim; it
+        // is numbered past anything a word can have seen.
+        let claims = self.line.policy.as_ref().and_then(|policy| policy.report)
+            .is_some_and(|report| report.act == Some(act) && (report.sounding || report.holding));
+        if claims && (host.owed_since.is_some() || host.pending.is_some()) {
+            return Some(host.seq.saturating_add(1));
+        }
+        host.latest_claim(act)
     }
 
     /// True only while this exact epoch can still deliver to the steering layer.
