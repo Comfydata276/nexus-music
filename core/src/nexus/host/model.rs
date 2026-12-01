@@ -421,6 +421,16 @@ impl World {
             let now = self.now;
             self.devices[i].ended.push((act, now));
         }
+        // The music that beat the expected press is itself beaten: the press's winner is now
+        // what beat it (C31 round 2, ABP Unknown, seed 224927; as the harness has it since C30).
+        if self.lost_to.is_some_and(|(w, act)| w == i && self.devices[i].act == Some(act))
+            && let Some((Some(d), Some(act))) = self.newest(i).map(|w| (w.device, w.act))
+        {
+            let w = d.get() as usize - 1;
+            if w != i {
+                self.lost_to = Some((w, act));
+            }
+        }
         let expected_here = self.expected.is_some_and(|(d, act)| d == i && act.is_some() && act == self.devices[i].act);
         if expected_here {
             if self.devices[i].stalled {
