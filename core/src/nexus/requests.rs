@@ -1857,6 +1857,15 @@ pub struct BackendLidarr<'a> {
     see_receipt: Box<SeeReceipt<'a>>,
     pause: Box<Pause<'a>>,
     new_id: Box<NewId<'a>>,
+    /// The last refusal given, other than busy: a lasting one is said for what it is.
+    last_refusal: std::sync::Mutex<Option<Refusal>>,
+}
+
+/// Whether a read refused busy waits for the server's turn or takes one try.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Wait,
+    Once,
 }
 
 // the design does not say how often to poll. Leave the wait/cancellation to the
@@ -1880,9 +1889,26 @@ fn busy_read(reply: &Reply) -> bool {
 }
 
 impl<'a> BackendLidarr<'a> {
-    /// The last refusal this client was given (stub).
+    fn artists_found(&self, term: &str, turn: Turn) -> Result<Vec<ArtistOffer>, String> {
+        let Some(search) = Search::from_input(term)? else { return Ok(Vec::new()) };
+        self.pages_taking(turn, |after| Call::FindArtists { search: search.clone(), after }, |answer| match answer {
+            Answer::FoundArtists { artists, next } => Some((artists, next)),
+            _ => None,
+        }).map(|items| items.into_iter().map(ArtistOffer::from).collect()).map_err(|error| error.to_string())
+    }
+
+    /// The last refusal this client was given, other than busy.
     pub fn last_refusal(&self) -> Option<Refusal> {
-        None
+        self.last_refusal.lock().ok().and_then(|kept| *kept)
+    }
+
+    fn refused(&self, reason: Refusal) -> RequestError {
+        if reason != Refusal::Busy
+            && let Ok(mut kept) = self.last_refusal.lock()
+        {
+            *kept = Some(reason);
+        }
+        RequestError::Refused(reason)
     }
 
     pub fn new(
@@ -1892,14 +1918,17 @@ impl<'a> BackendLidarr<'a> {
         pause: impl Fn(Duration, CallMode) -> Result<(), TransportError> + Send + Sync + 'a,
         new_id: impl Fn() -> Result<RequestId, TransportError> + Send + Sync + 'a,
     ) -> Self {
-        Self { head, send: Box::new(send), see_receipt: Box::new(see_receipt), pause: Box::new(pause), new_id: Box::new(new_id) }
+        Self {
+            head, send: Box::new(send), see_receipt: Box::new(see_receipt), pause: Box::new(pause), new_id: Box::new(new_id),
+            last_refusal: std::sync::Mutex::new(None),
+        }
     }
 
     fn ask<T>(&self, call: Call, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, RequestError> {
-        self.ask_in_mode(call, CallMode::Interruptible, take)
+        self.ask_in_mode(call, CallMode::Interruptible, Turn::Wait, take)
     }
 
-    fn ask_in_mode<T>(&self, call: Call, mode: CallMode, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, RequestError> {
+    fn ask_in_mode<T>(&self, call: Call, mode: CallMode, turn: Turn, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, RequestError> {
         let read_only = !matches!(call, Call::Begin { .. } | Call::ResolveBatchLine { .. });
         let head = RequestHead { speaks: self.head.speaks, restore: self.head.restore };
         let body = write_call(&Message { head, call })?;
@@ -1908,16 +1937,20 @@ impl<'a> BackendLidarr<'a> {
         // things at once; a term Lidarr has not looked up before can hold the first for many
         // seconds. A read waits its turn, within a bound; a change is never sent twice.
         let mut waited = Duration::ZERO;
-        while read_only && busy_read(&reply) && waited < READ_TURN_WAIT {
+        while turn == Turn::Wait && read_only && busy_read(&reply) && waited < READ_TURN_WAIT {
             (self.pause)(POLL_INTERVAL, mode)?;
             waited += POLL_INTERVAL;
             reply = self.checked_reply(body.bytes(), mode)?;
         }
+        let refused = |error: RequestError| match error {
+            RequestError::Refused(reason) => self.refused(reason),
+            other => other,
+        };
         match reply {
-            Reply::Done { result: Answer::Refused { reason }, .. } => Err(RequestError::Refused(reason)),
+            Reply::Done { result: Answer::Refused { reason }, .. } => Err(self.refused(reason)),
             Reply::Done { result, .. } => take(result).ok_or(RequestError::UnexpectedAnswer),
-            Reply::Refused(reason) => Err(account_refusal(&reason)),
-            Reply::RefusedWithReceipt(refused) => Err(account_refusal(refused.reason())),
+            Reply::Refused(reason) => Err(refused(account_refusal(&reason))),
+            Reply::RefusedWithReceipt(refused_with) => Err(refused(account_refusal(refused_with.reason()))),
         }
     }
 
@@ -1945,10 +1978,19 @@ impl<'a> BackendLidarr<'a> {
         call: impl Fn(Option<PageCursor>) -> Call,
         take: impl Fn(Answer) -> Option<(Vec<T>, Option<PageCursor>)>,
     ) -> Result<Vec<T>, RequestError> {
+        self.pages_taking(Turn::Wait, call, take)
+    }
+
+    fn pages_taking<T>(
+        &self,
+        turn: Turn,
+        call: impl Fn(Option<PageCursor>) -> Call,
+        take: impl Fn(Answer) -> Option<(Vec<T>, Option<PageCursor>)>,
+    ) -> Result<Vec<T>, RequestError> {
         let mut all = Vec::new();
         let mut after: Option<PageCursor> = None;
         loop {
-            let (page, next) = self.ask(call(after), &take)?;
+            let (page, next) = self.ask_in_mode(call(after), CallMode::Interruptible, turn, &take)?;
             let count = all.len().saturating_add(page.len());
             if count > LIST_MAX_ITEMS {
                 return Err(WireError::Bounds.into());
@@ -2056,11 +2098,11 @@ impl<'a> BackendLidarr<'a> {
     }
 
     pub fn after(&self, job: JobId) -> Result<Progress, RequestError> {
-        self.after_in_mode(job, CallMode::Interruptible)
+        self.after_in_mode(job, CallMode::Interruptible, Turn::Wait)
     }
 
-    fn after_in_mode(&self, job: JobId, mode: CallMode) -> Result<Progress, RequestError> {
-        self.ask_in_mode(Call::After { job }, mode, |answer| match answer {
+    fn after_in_mode(&self, job: JobId, mode: CallMode, turn: Turn) -> Result<Progress, RequestError> {
+        self.ask_in_mode(Call::After { job }, mode, turn, |answer| match answer {
             Answer::Working => Some(Progress::Working),
             Answer::Done { result } => Some(Progress::Done(result)),
             Answer::Failed { reason } => Some(Progress::Failed(reason)),
@@ -2103,11 +2145,14 @@ impl<'a> BackendLidarr<'a> {
         let mode = CallMode::FinishChange;
         let mut transient = 0;
         for _ in 0..polls {
-            match self.after_in_mode(job, mode) {
+            // One try each: a busy answer is polled again, within the polls' own total.
+            match self.after_in_mode(job, mode, Turn::Once) {
                 Ok(Progress::Working) => transient = 0,
                 Ok(Progress::Failed(reason)) => return Err(RequestError::Refused(reason)),
                 Ok(Progress::Done(result)) if result.answers(change) => return Ok(result),
                 Ok(Progress::Done(_)) => return Err(RequestError::UnexpectedAnswer),
+                // The account's one place at the server is taken: the accepted job goes on.
+                Err(RequestError::Refused(Refusal::Busy)) => {}
                 Err(RequestError::Transport(TransportError::Stopped)) => {}
                 Err(RequestError::Transport(TransportError::Unreachable)) if transient < TRANSIENT_POLL_RETRIES => transient += 1,
                 Err(RequestError::Transport(TransportError::Unreachable)) => return Err(RequestError::StillWorking(job)),
@@ -2181,11 +2226,11 @@ impl RequestLidarr for BackendLidarr<'_> {
     }
 
     fn find_artists(&self, term: &str) -> Result<Vec<ArtistOffer>, String> {
-        let Some(search) = Search::from_input(term)? else { return Ok(Vec::new()) };
-        self.pages(|after| Call::FindArtists { search: search.clone(), after }, |answer| match answer {
-            Answer::FoundArtists { artists, next } => Some((artists, next)),
-            _ => None,
-        }).map(|items| items.into_iter().map(ArtistOffer::from).collect()).map_err(|error| error.to_string())
+        self.artists_found(term, Turn::Wait)
+    }
+
+    fn find_artists_once(&self, term: &str) -> Result<Vec<ArtistOffer>, String> {
+        self.artists_found(term, Turn::Once)
     }
 
     fn tracked(&self) -> Result<HashSet<String>, String> {

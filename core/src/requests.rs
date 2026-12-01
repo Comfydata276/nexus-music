@@ -318,7 +318,7 @@ pub fn search(
             .partition(|artist| plain(&artist.name) == typed);
 
         // Lidarr's part is in: show it while more is being looked for.
-        let (albums, singles_found): (Vec<Offer>, Vec<crate::lidarr::Single>) = kept(releases.join().unwrap_or(Ok(Ok(Default::default())))?, &failed);
+        let (albums, singles_found): (Vec<Offer>, Vec<crate::lidarr::Single>) = kept(releases.join().unwrap_or_else(|_| Ok(Err("The releases lookup stopped.".into())))?, &failed);
         let mut albums: Vec<Offer> = albums.into_iter().filter(|offer| !have_albums.contains(&(plain(&offer.title), plain(&offer.artist)))).take(24).collect();
         // What's been offered before is remembered as it was: asked for, and with its cover.
         for album in &mut albums {
@@ -491,7 +491,7 @@ pub fn search(
             .iter()
             .map(|artist| {
                 let id = artist.id.clone();
-                scope.spawn(move || unless_stopped(lidarr.find_artists(&format!("lidarr:{id}"))).map(|found| found.ok().and_then(|found| found.into_iter().find(|artist| artist.id == id))))
+                scope.spawn(move || unless_stopped(lidarr.find_artists_once(&format!("lidarr:{id}"))).map(|found| found.ok().and_then(|found| found.into_iter().find(|artist| artist.id == id))))
             })
             .collect();
         let mut pictured: Vec<ArtistOffer> = Vec::new();
