@@ -152,7 +152,7 @@ pub use live_line::{
 };
 mod machine;
 mod recheck;
-pub use recheck::{RECHECK_FIRST_MS, RECHECK_MAX_MS, RECHECK_STRANGE_MAX_MS};
+pub use recheck::{RECHECK_FIRST_MS, RECHECK_MAX_MS, RECHECK_QUICK_FOR_MS, RECHECK_QUICK_MS, RECHECK_STRANGE_MAX_MS};
 mod sending;
 pub mod words;
 

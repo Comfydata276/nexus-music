@@ -344,7 +344,8 @@ fn a_start_with_the_server_down_is_checked_again_until_it_answers() {
         let mut world = World::new(1);
         world.apply(Step::Start);
         let mut gaps = Vec::new();
-        for _ in 0..12 {
+        let began = world.now;
+        for _ in 0..22 {
             world.apply(Step::Check(answer));
             let look = world.client.recheck_look();
             let due = look.due_ms.expect("a check is due");
@@ -355,6 +356,14 @@ fn a_start_with_the_server_down_is_checked_again_until_it_answers() {
         }
         eprintln!("{answer:?}: the gaps (s): {gaps:?}");
         assert!(gaps.iter().all(|gap| *gap * 1_000 <= ceiling));
+        // Quick for the first two minutes: never more than fifteen seconds between checks.
+        let mut at = began;
+        for gap in &gaps {
+            if at - began < RECHECK_QUICK_FOR_MS {
+                assert!(*gap * 1_000 <= RECHECK_QUICK_MS, "{gaps:?}");
+            }
+            at += gap * 1_000;
+        }
         assert!(*gaps.last().unwrap() * 1_000 >= ceiling * 3 / 4 - 1_000, "at its ceiling");
         world.apply(Step::Check(Answer::Hello));
         let look = world.client.recheck_look();

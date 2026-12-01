@@ -4,9 +4,10 @@
 //! redeploy) left the session unverified, and with it the line, Requests and sharing, until the
 //! network changed or the app was restarted.
 //!
-//! The back-off: 2 s, doubling to 5 minutes, less up to a quarter at random. An answer that is
-//! not the Nexus server at all and is not a proxy's "the server is not there" (a 4xx page, a
-//! 200 that is not the hello) doubles on to 15 minutes. A fresh series, asked at once: the
+//! The back-off, less up to a quarter at random: 2, 4, 8, then every 15 s for the first two
+//! minutes of a series (a redeploy is usually back within them), then 30 s doubling to 5
+//! minutes. An answer that is not the Nexus server at all and is not a proxy's "the server is
+//! not there" (a 4xx page, a 200 that is not the hello) doubles on to 15 minutes. A fresh series, asked at once: the
 //! network coming back, Offline turned off, a start, the app in use again, or `Reconnect`.
 //!
 //! The due time is woken by the line's `next_ms` (both apps wake on it) and, failing that, by
@@ -16,6 +17,10 @@ use super::*;
 
 /// The first re-check after a failed one.
 pub const RECHECK_FIRST_MS: u64 = 2_000;
+/// The most between checks in the first two minutes of a series.
+pub const RECHECK_QUICK_MS: u64 = 15_000;
+/// How long a series stays quick.
+pub const RECHECK_QUICK_FOR_MS: u64 = 2 * 60_000;
 /// The ceiling while the server is not there (no answer, or a proxy's 502, 503, 504).
 pub const RECHECK_MAX_MS: u64 = 5 * 60_000;
 /// The ceiling while something that is not the Nexus server answers at its address.
@@ -30,6 +35,8 @@ pub(super) struct Recheck {
     delay_ms: Option<u64>,
     /// The last check was answered by something that is not the Nexus server.
     strange: bool,
+    /// When the series' first check failed.
+    began_ms: u64,
 }
 
 impl Client {
@@ -60,10 +67,14 @@ impl Client {
     /// The check asked at the Nexus server's address failed. `strange`: something that is not
     /// the Nexus server answered, and not with a status that says the server is not there.
     pub(super) fn recheck_failed(&mut self, strange: bool) {
+        let now = self.line_clock();
         if let Some(live) = self.live.as_mut() {
             live.recheck.strange = strange;
             // The series has begun: the next is asked after its delay.
-            live.recheck.delay_ms.get_or_insert(RECHECK_FIRST_MS);
+            if live.recheck.delay_ms.is_none() {
+                live.recheck.delay_ms = Some(RECHECK_FIRST_MS);
+                live.recheck.began_ms = now;
+            }
         }
     }
 
@@ -93,8 +104,9 @@ impl Client {
             live.recheck.due_ms = None;
             let origin = live.saved.as_ref().map(|saved| saved.nexus.clone()).unwrap_or_default();
             if !self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out) {
-                if let Some(live) = self.live.as_mut() {
-                    live.recheck.delay_ms.get_or_insert(RECHECK_FIRST_MS);
+                if let Some(live) = self.live.as_mut() && live.recheck.delay_ms.is_none() {
+                    live.recheck.delay_ms = Some(RECHECK_FIRST_MS);
+                    live.recheck.began_ms = now_ms;
                 }
                 self.schedule_recheck(given, now_ms);
             }
@@ -105,7 +117,12 @@ impl Client {
 
     fn schedule_recheck(&mut self, given: &Given, now_ms: u64) {
         let Some(live) = self.live.as_mut() else { return };
-        let ceiling = if live.recheck.strange { RECHECK_STRANGE_MAX_MS } else { RECHECK_MAX_MS };
+        let quick = now_ms.saturating_sub(live.recheck.began_ms) < RECHECK_QUICK_FOR_MS;
+        let ceiling = match () {
+            _ if quick => RECHECK_QUICK_MS,
+            _ if live.recheck.strange => RECHECK_STRANGE_MAX_MS,
+            _ => RECHECK_MAX_MS,
+        };
         let delay = live.recheck.delay_ms.unwrap_or(RECHECK_FIRST_MS).min(ceiling);
         let spread = delay / 4;
         let jitter = given.random.as_ref().map_or(0, |random| {
