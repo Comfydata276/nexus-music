@@ -81,6 +81,17 @@ struct Player {
 
 const AHEAD: [&str; 2] = ["a1", "a2"];
 
+impl Player {
+    /// New music loaded while a stop is still being finished: the stop was of what played
+    /// before, and does not reach what plays now (C30, seed 105714). Core committed it when
+    /// the new activation was made.
+    fn overtake_stop(&mut self) {
+        self.stopping = false;
+        self.stop_act = None;
+        self.stop_winner = None;
+    }
+}
+
 impl LivePlayer for Player {
     fn catch_up(&mut self) -> bool { false }
     fn facts(&self) -> LiveFacts {
@@ -105,6 +116,7 @@ impl LivePlayer for Player {
     fn to_come(&self) -> usize { AHEAD.len() }
     fn carry_out(&mut self, command: &Command, _: &Ready, _: Who) -> Carried {
         let start = |player: &mut Player| {
+            player.overtake_stop();
             player.intends = true;
             player.sounding = false;
             player.stalled = false;
@@ -148,8 +160,11 @@ impl LivePlayer for Player {
             }
             Command::AdoptPaused(_) => {
                 self.queue += 1;
+                self.overtake_stop();
                 self.intends = false;
                 self.sounding = false;
+                // Music loaded paused: a stall of what played before is over (C30, seed 104235).
+                self.stalled = false;
                 self.holding = true;
                 Carried::Changed
             }
@@ -203,6 +218,9 @@ struct Dev {
     pauses: VecDeque<MarkKey>,
     /// The last other host named by a word that had seen this device's claim.
     beaten_by: Option<usize>,
+    /// The player stalled and no report saying it sounds has been written since: what the
+    /// judge last heard of this music is the stall.
+    stalled_unheard: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,7 +334,7 @@ impl World {
                 device, player, place: place(i), sock: None,
                 policy: State::default(), told: (false, false), told_act: None,
                 works: VecDeque::new(), pulls: VecDeque::new(), marks: VecDeque::new(), pauses: VecDeque::new(),
-                beaten_by: None,
+                beaten_by: None, stalled_unheard: false,
             }
         }).collect();
         World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, paused_since_start: None, stalled_out: None }
@@ -585,6 +603,15 @@ impl World {
         if was_stalled {
             self.stalled_out = Some(d);
         }
+        // The music that beat the expected press was itself beaten: the press's winner is now
+        // what beat it (C30, 3 devices, seed 500119: a give that lost to a second give).
+        if let Some(w) = winner.filter(|w| *w != d) {
+            let ended = !self.devs[w].player.intends || self.devs[w].player.stalled;
+            if let Some(expect) = self.expected.as_mut().filter(|expect| expect.lost_to == Some(d) && expect.on != Some(d)) {
+                expect.lost_to = Some(w);
+                expect.winner_ended |= ended;
+            }
+        }
         if let Some(expect) = self.expected.as_mut().filter(|expect| expect.on == Some(d)) {
             if was_stalled {
                 // A stall that never recovered, stopped by the word: none is expected (as the
@@ -643,6 +670,8 @@ impl World {
         // tell the device.
         dev.device.counted(crate::ways::Owed { count: true, claim: true });
         dev.beaten_by = None;
+        dev.stalled_unheard = false;
+        dev.player.overtake_stop();
         dev.player.queue += 1;
         dev.player.intends = true;
         dev.player.sounding = false;
@@ -802,6 +831,7 @@ impl World {
                 dev.device.counted(crate::ways::Owed { count: true, claim: true });
                 let keeps = taken.play.is_none() && dev.player.intends && dev.player.sounding;
                 if !keeps {
+                    dev.player.overtake_stop();
                     dev.player.queue += 1;
                     dev.player.intends = true;
                     dev.player.sounding = false;
@@ -829,6 +859,7 @@ impl World {
             Stall(i) => {
                 self.devs[i].player.sounding = false;
                 self.devs[i].player.stalled = true;
+                self.devs[i].stalled_unheard = true;
                 self.sync(i);
                 // A winner whose player stalls is ended outside the judge's sight, unless it recovers.
                 if let Some(expect) = self.expected.as_mut().filter(|expect| expect.lost_to == Some(i)) {
@@ -863,7 +894,9 @@ impl World {
             }
             FinishStop(i) => {
                 let winner = self.devs[i].player.stop_winner.take().or(self.word_host(i));
-                let was_stalled = self.devs[i].player.stalled;
+                // A word naming nobody, made from the stall the judge last heard of, though the
+                // player recovered before its turn (C30, 3 devices, seed 506832): a stall-out.
+                let was_stalled = self.devs[i].player.stalled || (winner.is_none() && self.devs[i].stalled_unheard);
                 let dev = &mut self.devs[i];
                 dev.player.stopping = false;
                 dev.player.intends = false;
@@ -987,6 +1020,9 @@ impl World {
                 let dev = &mut self.devs[i];
                 let state = dev.policy;
                 let Some(sock) = dev.sock.as_mut().filter(|sock| sock.judging && sock.owed) else { return Ok(()) };
+                if state.sounding {
+                    dev.stalled_unheard = false;
+                }
                 sock.owed = false;
                 sock.seq += 1;
                 sock.up.push_back(state.frame(sock.seq, now));
@@ -1045,7 +1081,8 @@ impl World {
             }
             Turn(i) => {
                 let winner = self.word_host(i);
-                let was_stalled = self.devs[i].player.stalled;
+                // (As at `FinishStop`: a stall the judge last heard of counts, C30.)
+                let was_stalled = self.devs[i].player.stalled || (winner.is_none() && self.devs[i].stalled_unheard);
                 let was_playing = self.devs[i].player.intends;
                 let latest = self.latest_claims(i);
                 match self.devs[i].player.style {
