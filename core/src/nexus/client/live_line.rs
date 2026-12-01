@@ -468,6 +468,15 @@ impl Read {
     }
 }
 
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct LineLook {
+    pub wanting: bool,
+    pub connection: Option<(LineId, bool)>,
+    pub reopen_at: Option<u64>,
+    pub at_ms: u64,
+}
+
 #[derive(Default)]
 pub(super) struct LiveLine {
     policy: Option<Policy>,
@@ -483,13 +492,21 @@ pub(super) struct LiveLine {
     attempt: bool,
     at_ms: u64,
     reopen_at: Option<u64>,
-    // Some only in a series which began with the drop of an established line.
+    // The next reopen's delay while lines keep failing; None starts a series at a second.
     retry_delay: Option<u64>,
+    // Lines in a row that came back whole and then died within a minute (C27's damping).
+    young: u32,
     serial: u64,
     generation: u64,
     cancelled: Option<LineId>,
     terminal_closed: bool,
     shown: Option<LineStatus>,
+}
+
+/// The first reopen after the `young`th line in a row that came back whole and died within a
+/// minute: 1, 2, 4, 8, 16, 32, then 60 seconds.
+fn young_delay(young: u32) -> u64 {
+    line::REOPEN_FIRST_MS.saturating_mul(1 << young.saturating_sub(1).min(16)).min(line::REOPEN_MAX_MS)
 }
 
 impl LiveLine {
@@ -500,6 +517,7 @@ impl LiveLine {
 
     fn forget(&mut self) {
         self.cancel();
+        self.young = 0;
         self.policy = None;
         self.terminal_closed = false;
         self.reads = Default::default();
@@ -603,26 +621,40 @@ impl LiveLine {
         self.retry_delay = Some((delay * 2).min(line::REOPEN_MAX_MS));
     }
 
+    /// The line is lost, or an open failed before Ready: it is asked for again on the back-off,
+    /// whatever came before (C27: an open that failed before any Ready was never retried).
     fn lost(&mut self, given: &Given, retryable: bool) {
         if self.host_mut().is_some_and(|host| host.closing.is_some()) {
             self.finish_leave();
             return;
         }
-        let ready_since = match self.connection.as_ref().map(|conn| &conn.state) {
-            Some(ConnState::Ready { ready_since, .. }) => Some(*ready_since),
+        let lived = match self.connection.as_ref().map(|conn| &conn.state) {
+            Some(ConnState::Ready { ready_since, .. }) => Some(self.at_ms.saturating_sub(*ready_since)),
             _ => None,
         };
-        // A line that came back whole resets the back-off (C25, X6 fault 5): it held Ready a few
-        // seconds, or (a judging line) its first word came. A line that reaches Ready and drops
-        // at once keeps growing it, so a server that accepts and closes does not cause a storm.
+        // A line that came back whole (C25, X6 fault 5): it held Ready a few seconds, or (a
+        // judging line) its first word came.
         let judged = self.connection.as_ref().and_then(|conn| conn.host.as_ref()).is_some_and(|host| host.status == LineJudging::Judging);
-        let stable = judged || ready_since.is_some_and(|since| self.at_ms.saturating_sub(since) >= line::REOPEN_SETTLED_MS);
-        let series = self.retry_delay.filter(|_| !stable);
+        let whole = judged || lived.is_some_and(|ms| ms >= line::REOPEN_SETTLED_MS);
+        let series = self.retry_delay;
         self.cancel();
-        if retryable && (ready_since.is_some() || series.is_some()) {
-            self.retry_delay = series;
-            self.retry(given);
+        if !retryable {
+            return;
         }
+        self.retry_delay = if lived.is_some_and(|ms| ms >= line::REOPEN_STABLE_MS) {
+            // It lived a minute: back in a second.
+            self.young = 0;
+            None
+        } else if whole {
+            // Back in a second after it came back whole, however long the outage before (C25);
+            // but each such line in a row that dies within a minute doubles that (C27).
+            self.young = self.young.saturating_add(1);
+            Some(young_delay(self.young))
+        } else {
+            // Failed before Ready, or dropped at once: the series goes on.
+            series
+        };
+        self.retry(given);
     }
 
     fn fetch_all(&mut self) {
@@ -1037,10 +1069,15 @@ impl Client {
             return;
         }
         let answer = outcome(account::read_reply::<SignedOut>(status, &body.0));
-        self.line.cancel();
         if matches!(answer, Outcome::Refused(Why::SessionEnded | Why::DataPutBack | Why::Incompatible { .. }, _)) {
+            self.line.cancel();
             self.apply_line_outcome(answer, given, things);
-        } else if matches!(status, 404 | 405) && let Some(scope) = self.line.policy.as_ref().map(|policy| policy.scope) {
+            return;
+        }
+        // Any other refusal is asked again on the back-off (C27); a 404 or 405 also asks whether
+        // the server still links devices, and a no there ends the series.
+        self.line.lost(given, true);
+        if matches!(status, 404 | 405) && let Some(scope) = self.line.policy.as_ref().map(|policy| policy.scope) {
             self.check_line_hello(scope, things);
         }
     }
@@ -1325,6 +1362,20 @@ impl Client {
             read.dirty = false;
             read.refresh = false;
             effects.push(LineEffect::Fetch { scope, fetch, kind, cursor: read.cursor });
+        }
+    }
+
+    /// For the tests' search (C27): whether the app wants a line now, and what the client holds.
+    #[cfg(test)]
+    pub(super) fn line_look(&self) -> LineLook {
+        let at = self.line.at_ms;
+        let wanting = self.line.policy.as_ref().is_some_and(|p| p.steering && p.eligible(at) && !p.leaving(at))
+            && !self.line.terminal_closed && self.line_online() && self.line_supported();
+        LineLook {
+            wanting,
+            connection: self.line.connection.as_ref().map(|conn| (conn.id, matches!(conn.state, ConnState::Ready { .. }))),
+            reopen_at: self.line.reopen_at,
+            at_ms: at,
         }
     }
 

@@ -255,7 +255,8 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
     let unavailable = drive(&mut client, next + 1, LineEvent::Rejected { line: retry.line, status: 404, body: AnswerBody::new(Vec::new()) });
     assert!(cancelled(&unavailable, retry.line));
     assert!(matches!(unavailable.things.as_slice(), [Do::Ask(ask)] if ask.url.ends_with(proto::HELLO)));
-    assert_eq!(unavailable.next_ms, None);
+    // C27: asked for again on the back-off until the hello says the server no longer links.
+    assert_eq!(unavailable.next_ms, Some(next + 1 + line::REOPEN_MAX_MS));
 }
 
 #[test]
@@ -334,7 +335,7 @@ fn departed_peer_loses_its_staged_send_and_server_delivery_does_not_mean_executi
 }
 
 #[test]
-fn unsupported_backends_issue_nothing_and_an_unestablished_line_never_retries() {
+fn unsupported_backends_issue_nothing_and_an_unestablished_line_is_asked_for_again() {
     let mut unsupported = Client::default();
     let scope = start(&mut unsupported, 10, false);
     let out = configure(&mut unsupported, scope, true, u64::MAX);
@@ -347,9 +348,12 @@ fn unsupported_backends_issue_nothing_and_an_unestablished_line_never_retries() 
     assert!(matches!(client.waits_for_line(first, 0), Some(LineSend::Upgrade(_))));
     let out = drive(&mut client, 1, LineEvent::Closed { line: first.line });
     assert!(cancelled(&out, first.line));
-    assert_eq!(out.next_ms, Some(line::RECONCILE_MS));
-    assert!(!opens(&drive(&mut client, 61_000, LineEvent::Tick { scope })));
-    assert!(opens(&drive(&mut client, 61_001, LineEvent::Reconnect { scope })));
+    // C27: it was never asked for again (only a Reconnect from the app opened it).
+    assert_eq!(out.next_ms, Some(1 + line::REOPEN_FIRST_MS));
+    assert!(!opens(&drive(&mut client, line::REOPEN_FIRST_MS, LineEvent::Tick { scope })));
+    let again = opening(&drive(&mut client, 1 + line::REOPEN_FIRST_MS, LineEvent::Tick { scope }));
+    drive(&mut client, 1_002, LineEvent::Closed { line: again.line });
+    assert!(opens(&drive(&mut client, 1_003, LineEvent::Reconnect { scope })), "a Reconnect still opens at once");
 }
 
 #[test]
@@ -557,7 +561,8 @@ fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
         let result = drive(&mut client, 2, LineEvent::Rejected { line: request.line, status, body: AnswerBody::new(body) });
         assert!(cancelled(&result, request.line));
         assert!(result.things.is_empty());
-        assert!(result.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unavailable, .. })));
+        // C27: asked for again on the back-off (it was "unavailable" until a Reconnect).
+        assert!(result.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Reopening, .. })));
         assert!(matches!(client.live.as_ref().unwrap().reach, Reach::Up));
         assert_eq!(client.shown.as_ref(), Some(&baseline));
         request = opening(&drive(&mut client, 3, LineEvent::Reconnect { scope }));
@@ -852,3 +857,6 @@ fn authenticated_session_end_before_ready_signs_out_only_the_current_line() {
 
 #[path = "host_line_tests.rs"]
 mod host_line_tests;
+
+#[path = "reopen_tests.rs"]
+mod reopen_tests;
