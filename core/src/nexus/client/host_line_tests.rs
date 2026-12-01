@@ -601,3 +601,70 @@ fn a_configure_on_the_same_session_keeps_the_line_s_report() {
     let (sound, _) = grant(&mut client, first, 12);
     assert_eq!(sound.act, line::Act::new(5));
 }
+
+/// C32: a line whose act 1 was claimed (seq 1) and then paused (seq 2), both written and seen;
+/// at `owed_at` act 1 sounds again, and that claim is owed and never written (stuck writes).
+fn a_claim_owed_afresh_at(owed_at: u64) -> (Client, AppScope, LineId, line::Act) {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+    let act = line::Act::new(1).unwrap();
+    let first = first_report(&mut client, open);
+    grant(&mut client, first, 3);
+    word(&mut client, open.line, 4, 2, 1);
+    let paused = send(&report(&mut client, scope, 500, LineReport { sounding: false, ..play(1, 0) }));
+    grant(&mut client, paused, 500);
+    word(&mut client, open.line, 501, 3, 2);
+    assert_eq!(client.line_latest_claim(open.line, act), Some(1));
+    report(&mut client, scope, owed_at, play(1, 0));
+    (client, scope, open.line, act)
+}
+
+fn tick(client: &mut Client, scope: AppScope, at: u64) -> LineUpdate {
+    drive(client, at, LineEvent::Tick { scope })
+}
+
+/// C32 (the C31 round 2 review's LATER 3 a): the owed claim's hold is two seconds from when
+/// the claim became owed; a word, and a second word, during it do not restart it.
+#[test]
+fn the_line_s_hold_is_from_the_owed_claim_and_a_second_word_does_not_restart_it() {
+    let (mut client, scope, line, act) = a_claim_owed_afresh_at(1_000);
+    word(&mut client, line, 1_500, 4, 2);
+    assert!(client.line_latest_claim(line, act) > Some(2), "held: numbered past any word");
+    let woken = word(&mut client, line, 2_500, 5, 2);
+    assert!(client.line_latest_claim(line, act) > Some(2), "still held");
+    assert_eq!(woken.next_ms, Some(3_000), "woken when the hold ends, two seconds after the claim became owed");
+    tick(&mut client, scope, 3_000);
+    assert_eq!(client.line_latest_claim(line, act), Some(1), "the hold is over: the written claim, which the words have seen");
+}
+
+/// C32 (LATER 3 b): a word more than three seconds after the claim became owed, the writes
+/// stuck, finds the hold over: the device is stopped before the report watchdog closes the line.
+#[test]
+fn a_word_long_after_the_claim_became_owed_finds_no_hold() {
+    let (mut client, scope, line, act) = a_claim_owed_afresh_at(1_000);
+    tick(&mut client, scope, 4_100);
+    word(&mut client, line, 4_100, 4, 2);
+    assert_eq!(client.line_latest_claim(line, act), Some(1), "no hold: the stop is due at the word");
+    // (The report watchdog closes the line at five seconds from the claim becoming owed.)
+    assert!(cancelled(&tick(&mut client, scope, 6_000), line));
+}
+
+/// C32 (LATER 3 c): a claim owed a second and a half after the word has its own full two
+/// seconds; measured from the word it had half of one.
+#[test]
+fn a_claim_owed_after_the_word_has_its_own_two_seconds() {
+    let (mut client, scope, line, act) = {
+        let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+        let act = line::Act::new(1).unwrap();
+        let first = first_report(&mut client, open);
+        grant(&mut client, first, 3);
+        let paused = send(&report(&mut client, scope, 500, LineReport { sounding: false, ..play(1, 0) }));
+        grant(&mut client, paused, 500);
+        word(&mut client, open.line, 1_000, 2, 2);
+        report(&mut client, scope, 2_500, play(1, 0));
+        (client, scope, open.line, act)
+    };
+    tick(&mut client, scope, 3_500);
+    assert!(client.line_latest_claim(line, act) > Some(2), "held a second after it became owed");
+    tick(&mut client, scope, 4_500);
+    assert_eq!(client.line_latest_claim(line, act), Some(1), "over two seconds after it became owed");
+}

@@ -796,25 +796,60 @@ fn a_life_move_answered_with_a_quiet_report_is_harmless() {
     }
 }
 
-/// C31 round 2 (C): an event without `at_ms` moves the line's clock by the wall clock's step,
-/// taken as at most two app ticks and never backwards: a jump of the wall clock forward does
-/// not freeze the line's clock ahead of the driver's, and a jump back does not move it.
+/// An account event without `at_ms`, at this wall clock (the phone with no line driver).
+fn tick_by_wall(client: &mut Client, now: u64) -> String {
+    let input = json!({"happened": {"event": {"tick": {}}, "given": {"now_ms": now}}});
+    String::from_utf8(client.call_json(input.to_string().as_bytes())).unwrap()
+}
+
+/// C32 (the C31 round 2 review's LATER 4), an app with no line driver: the wall clock's whole
+/// step is the line's time, never backwards. A sleep of an hour is an hour: the session's check
+/// due during it is asked on waking. A correction forward cannot be told from a sleep, and is
+/// taken as time too (the safe side: with no line, only that check can come due, once early).
 #[test]
-fn a_jump_of_the_wall_clock_is_not_time_the_line_saw() {
+fn without_a_line_driver_a_sleep_is_the_time_it_was() {
     let mut client = Client::default();
-    start_saved(&mut client, 10);
-    let call = |client: &mut Client, now: u64| {
-        let input = json!({"happened": {"event": {"tick": {}}, "given": {"now_ms": now}}});
-        client.call_json(input.to_string().as_bytes());
-    };
-    let t0 = 1_800_000_000_000u64;
-    call(&mut client, t0);
+    let things = start_saved(&mut client, 10);
+    let hello = things.iter().find_map(|thing| match thing {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        _ => None,
+    }).expect("the start's check");
+    let t0 = given().now_ms;
+    let failed = json!({"happened": {"event": {"failed": {"ask": hello, "failure": {"how": "connect"}}}, "given": {"now_ms": t0}}});
+    client.call_json(failed.to_string().as_bytes());
     let before = client.line_clock();
-    call(&mut client, t0 + 24 * 3_600_000);
-    assert_eq!(client.line_clock(), before + 2 * crate::nexus::client::TICK_MS, "a day forward is two ticks");
+    // An hour asleep: the check due two seconds after the failure is asked on waking.
+    let woke = tick_by_wall(&mut client, t0 + 3_600_000);
+    assert_eq!(client.line_clock(), before + 3_600_000, "an hour asleep is an hour");
+    assert!(woke.contains("/nexus/api/hello"), "the check asked on waking: {woke}");
+    // A correction back is no time; then the wall clock's steps again.
     let ahead = client.line_clock();
-    call(&mut client, t0);
+    tick_by_wall(&mut client, t0);
     assert_eq!(client.line_clock(), ahead, "backwards is no time");
-    call(&mut client, t0 + 30_000);
-    assert_eq!(client.line_clock(), ahead + 30_000, "then the wall clock's steps again");
+    tick_by_wall(&mut client, t0 + 30_000);
+    assert_eq!(client.line_clock(), ahead + 30_000);
+    // A correction forward of a day is taken as a day.
+    tick_by_wall(&mut client, t0 + 30_000 + 24 * 3_600_000);
+    assert_eq!(client.line_clock(), ahead + 30_000 + 24 * 3_600_000);
+}
+
+/// C32 (LATER 4), an app with a line driver: its line events carry the line's clock, a sleep
+/// included (it counts through suspend). An account event without `at_ms` does not move the
+/// line's clock, so a wall correction forward of a day neither runs out a healthy line's
+/// deadlines nor closes it; the driver's next event goes on from its own clock.
+#[test]
+fn with_a_line_driver_a_wall_correction_is_no_time_for_the_line() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, permit, 1_000);
+    drive(&mut client, 20_000, LineEvent::Tick { scope });
+    let t0 = given().now_ms;
+    let corrected = tick_by_wall(&mut client, t0 + 24 * 3_600_000);
+    assert_eq!(client.line_clock(), 20_000, "the line's clock is the driver's");
+    assert!(!corrected.contains("\"cancel\""), "the line is not closed: {corrected}");
+    assert!(client.line_is_live(permit.line, 20_000));
+    // A sleep: the driver's next event carries the time asleep (its clock counts through it).
+    drive(&mut client, 20_000 + 3_600_000, LineEvent::Tick { scope });
+    assert_eq!(client.line_clock(), 20_000 + 3_600_000, "a sleep comes with the driver's clock");
 }

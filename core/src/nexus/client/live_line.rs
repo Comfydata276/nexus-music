@@ -303,8 +303,9 @@ struct HostSocket {
     seen_claims: HashMap<line::Act, u64>,
     next_report_at: u64,
     closing: Option<(LinePermit, u64)>,
-    /// When the newest word arrived (C31 round 2: an owed claim's hold is measured from it).
-    word_at: u64,
+    /// The claim held and not yet written, and when it became owed on this socket: the owed
+    /// claim's hold is measured from then (C32; no word restarts it).
+    hold_from: Option<(u64, line::Act)>,
 }
 
 impl HostSocket {
@@ -320,7 +321,7 @@ impl HostSocket {
             seen_claims: HashMap::new(),
             next_report_at: 0,
             closing: None,
-            word_at: 0,
+            hold_from: None,
         }
     }
 
@@ -335,6 +336,18 @@ impl HostSocket {
     fn owe(&mut self, at_ms: u64) {
         if self.status == LineJudging::Judging && self.closing.is_none() {
             self.owed_since.get_or_insert(at_ms);
+        }
+    }
+
+    /// After the report became owed (or not): the claim it holds, unwritten, is anchored when
+    /// it first becomes owed here; a report that claims nothing (or another activation) ends
+    /// the old anchor (C32).
+    fn note_claim(&mut self, at_ms: u64, claim: Option<line::Act>) {
+        let unwritten = self.owed_since.is_some() || self.pending.is_some();
+        match claim.filter(|_| unwritten) {
+            Some(act) if self.hold_from.is_some_and(|(_, held)| held == act) => {}
+            Some(act) => self.hold_from = Some((at_ms, act)),
+            None => self.hold_from = None,
         }
     }
 
@@ -370,6 +383,12 @@ impl HostSocket {
         {
             let since = self.owed_since.get_or_insert(report.owed_since);
             *since = (*since).min(report.owed_since);
+            // Its claim is owed again, held from when it was first owed.
+            if let Some(act) = report.claim
+                && self.hold_from.is_none()
+            {
+                self.hold_from = Some((report.owed_since, act));
+            }
             if self.closing.is_some_and(|(closing, _)| closing == permit) {
                 self.closing = None;
             }
@@ -607,6 +626,7 @@ impl LiveLine {
             self.cancel();
         } else if report_changed && let Some(host) = self.host_mut() {
             host.owe(at);
+            host.note_claim(at, policy.report.and_then(|report| report.held_claim()));
         }
         self.attempt |= eligible && policy.steering && start;
         if !policy.sharing {
@@ -626,6 +646,7 @@ impl LiveLine {
         let at = self.at_ms;
         if let Some(host) = self.host_mut() {
             host.owe(at);
+            host.note_claim(at, report.held_claim());
         }
         self.resume_after_leave();
     }
@@ -776,16 +797,34 @@ impl Client {
 
     /// Drive an ordinary account event and the configured line together.
     /// Pass the same monotonic clock used for line events and send checks.
-    /// The line's clock for an event that came without one (an app with no line driver): the
-    /// last clock moved on by the wall clock's step since, so that the session's re-check runs
-    /// on the app's tick (C31).
-    /// A wall clock's step is taken as at most two app ticks, and never backwards: a jump of
-    /// the wall clock is not time the line saw (C31 round 2, C).
+    /// The line's clock for an event that came without one (C31; C32 for a sleep). The wall
+    /// clock alone cannot tell a sleep (real time) from a correction (not time at all), so:
+    /// - **The line configured** (the app has a line driver, which wakes the line at its
+    ///   `next_ms`): the line's clock is not moved. The driver's own events bring the line's
+    ///   time, a sleep included (its clock counts through suspend); a wall jump forward cannot
+    ///   run the line's deadlines out and close a healthy line.
+    /// - **An app without one**: the wall clock's whole step, never backwards. A sleep is then
+    ///   the time it was, and the session's re-check due during it is asked on waking. A
+    ///   correction forward is taken as time too: the safe side, as nothing on this clock but
+    ///   that re-check (with no line) can come due, and it comes due at most once early.
     pub(super) fn line_clock_by_wall(&self, wall_ms: u64) -> u64 {
-        match self.line_wall {
-            Some((wall, at)) => at.saturating_add(wall_ms.saturating_sub(wall).min(2 * super::TICK_MS)).max(self.line.at_ms),
-            None => self.line.at_ms,
+        let Some((wall, at)) = self.line_wall else { return self.line.at_ms };
+        if self.line.policy.is_some() {
+            return self.line.at_ms;
         }
+        at.saturating_add(wall_ms.saturating_sub(wall)).max(self.line.at_ms)
+    }
+
+    /// The line's clock moves on, never back. A check asked before the clock was first told
+    /// (at a start) was asked at the clock's first time (C32: the person's 15 s count from it).
+    fn advance_line_clock(&mut self, at_ms: u64) {
+        if self.line.at_ms == 0
+            && let Some(live) = self.live.as_mut()
+            && live.verify_asked_ms == Some(0)
+        {
+            live.verify_asked_ms = Some(at_ms);
+        }
+        self.line.at_ms = self.line.at_ms.max(at_ms);
     }
 
     fn note_line_wall(&mut self, wall_ms: u64) {
@@ -796,7 +835,7 @@ impl Client {
         let configured = self.line.policy.is_some();
         let was_usable = configured && self.line_online() && self.line_supported();
         // An ordinary sharing POST's answer can ask for a scoped hello.
-        self.line.at_ms = self.line.at_ms.max(at_ms);
+        self.advance_line_clock(at_ms);
         self.note_line_wall(given.now_ms);
         let mut things = self.happened(event, given);
         // C29: the session's re-check, on the line's clock.
@@ -893,7 +932,7 @@ impl Client {
         }
         let sampled_at = at_ms;
         let age_at = (sampled_at >= self.line.at_ms).then_some(sampled_at);
-        self.line.at_ms = self.line.at_ms.max(sampled_at);
+        self.advance_line_clock(sampled_at);
         let at_ms = self.line.at_ms;
         let allowed_at_write = self.steering_allowed(permit.line, at_ms);
         let policy = self.line.policy.as_ref()?;
@@ -922,6 +961,7 @@ impl Client {
                 let body = ClientFrame::Sound(report.sound(ticket.seq, age_at)).encode().ok()?;
                 let text = std::str::from_utf8(body.bytes()).ok()?;
                 host.owed_since = None;
+                host.hold_from = None;
                 host.next_report_at = at_ms.saturating_add(REPORT_SPACING_MS);
                 let claim = report.act.filter(|_| report.sounding || report.holding);
                 host.unseen.push_back(UnseenReport { ticket, owed_since, claim });
@@ -984,8 +1024,9 @@ impl Client {
     pub fn line_latest_claim(&self, line: LineId, act: line::Act) -> Option<u64> {
         let host = self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?;
         // C31: a report that claims it, handed and not yet written, is the latest claim; it
-        // is numbered past anything a word can have seen.
-        if self.owed_hold(host).is_some() && self.owed_claims(act) {
+        // is numbered past anything a word can have seen. For at most `OWED_HOLD_MS` from when
+        // that claim became owed (C32).
+        if self.owed_hold(host).is_some_and(|(_, held)| held == act) && self.owed_claims(act) {
             return Some(host.seq.saturating_add(1));
         }
         host.latest_claim(act)
@@ -994,15 +1035,16 @@ impl Client {
     /// The report the line holds claims `act` (sounding or holding).
     fn owed_claims(&self, act: line::Act) -> bool {
         self.line.policy.as_ref().and_then(|policy| policy.report)
-            .is_some_and(|report| report.act == Some(act) && (report.sounding || report.holding) && !report.leaving)
+            .is_some_and(|report| report.held_claim() == Some(act))
     }
 
-    /// While the line holds a report it has not written, and the newest word came less than
-    /// `OWED_HOLD_MS` ago: when that hold ends (C31 round 2).
-    fn owed_hold(&self, host: &HostSocket) -> Option<u64> {
-        let until = host.word_at.saturating_add(crate::link::host::OWED_HOLD_MS);
+    /// While the line holds a claim it has not written, less than `OWED_HOLD_MS` since it
+    /// became owed: when that hold ends, and the activation claimed (C32).
+    fn owed_hold(&self, host: &HostSocket) -> Option<(u64, line::Act)> {
+        let (from, act) = host.hold_from?;
+        let until = from.saturating_add(crate::link::host::OWED_HOLD_MS);
         (host.status == LineJudging::Judging && (host.owed_since.is_some() || host.pending.is_some()) && self.line.at_ms < until)
-            .then_some(until)
+            .then_some((until, act))
     }
 
     /// True only while this exact epoch can still deliver to the steering layer.
@@ -1056,7 +1098,7 @@ impl Client {
             | LineEvent::Text { line, .. } | LineEvent::Malformed { line } | LineEvent::Peer { line, .. } => self.line.accepts(*line),
         };
         if current {
-            self.line.at_ms = self.line.at_ms.max(at_ms);
+            self.advance_line_clock(at_ms);
             self.note_line_wall(given.now_ms);
             // Check the old grace and connection deadlines before accepting a callback.
             // Configure can renew eligibility afterwards but cannot revive the old socket.
@@ -1189,6 +1231,8 @@ impl Client {
             self.line.lost(given, Lost::Failed, 0);
             return;
         };
+        // The claim the line holds, for its hold's anchor at the first word (C32).
+        let claim = self.line.policy.as_ref().and_then(|policy| policy.report).and_then(|report| report.held_claim());
         let Some(conn) = self.line.connection.as_mut() else { return };
         // The server may retire the authenticated session between the upgrade and Ready.
         if let ServerFrame::End(ending) = frame
@@ -1250,10 +1294,10 @@ impl Client {
                     host.status = LineJudging::Judging;
                     host.first_by = None;
                     host.owe(at);
+                    host.note_claim(at, claim);
                     update.effects.push(LineEffect::Host(HostLineEffect::Judging { line: id, status: LineJudging::Judging }));
                 }
                 host.acknowledge(word.seen);
-                host.word_at = at;
                 update.effects.push(LineEffect::Host(HostLineEffect::Word { line: id, word }));
             }
             ServerFrame::Places(new) => {
@@ -1515,7 +1559,7 @@ impl Client {
         let host = self.line.connection.as_ref().and_then(|conn| conn.host.as_ref());
         let host_due = host.and_then(|host| host.next_ms(at));
         // The owed claim's hold ends: the device's turn is then told the written claim.
-        let hold = host.and_then(|host| self.owed_hold(host));
+        let hold = host.and_then(|host| self.owed_hold(host)).map(|(until, _)| until);
         let leave = host.filter(|host| host.status == LineJudging::Judging && host.closing.is_none())
             .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
         [recheck, deadline, connection, self.line.reopen_at, self.line.reconcile_at,

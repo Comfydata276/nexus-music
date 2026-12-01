@@ -638,6 +638,14 @@ pub enum Press {
     ChangePassword { current: Typed, new: Typed, again: Typed },
     /// The notice of what this server records (13.6) was seen.
     NoticeSeen,
+    /// **The person is waiting for the server now** (C32): made by the app at a press that
+    /// needs the server while the session is unverified (a screen the person opened, a Try
+    /// again, a refresh, the devices list, forcing out, a new password), never by a timer.
+    /// Core asks the server's `hello` at once if none is in flight and none was asked in the
+    /// last 15 s, and brings its re-check series to its quick spacing without restarting it.
+    /// Nothing else is taken as the person waiting: every call is automatic unless this was
+    /// said. Verified, Offline, signed out, or another backend at the address: nothing.
+    WaitingForServer,
 }
 
 /// Text a person typed that is secret: a password or a code. Its debug form shows nothing.
@@ -1155,8 +1163,10 @@ struct Live {
     diagnostics: sending::Diagnostics,
     /// C29: the session's check asked again while it is unverified.
     recheck: recheck::Recheck,
-    /// When a call of the person's last asked the session's check (C31 round 2).
-    person_checked_ms: Option<u64>,
+    /// When the person's waiting last began a quick phase of the re-check (C32).
+    person_quick_ms: Option<u64>,
+    /// When the session's check (a `hello` at the active address) was last asked (C32).
+    verify_asked_ms: Option<u64>,
 }
 
 struct Flight {
@@ -1201,21 +1211,6 @@ impl Purpose {
             (Purpose::Verify { origin }, Purpose::Verify { origin: other }) => origin == other,
             (Purpose::App { request, .. }, Purpose::App { request: other, .. }) => request == other,
             (left, right) => std::mem::discriminant(left) == std::mem::discriminant(right),
-        }
-    }
-
-    /// Asked for the person, who waits for it on a screen (C31 round 2): the devices list they
-    /// opened, forcing out a device, a new password, and the app's own calls but sharing
-    /// (Requests, stats, a grant, deleting listening data). Everything else is asked on the
-    /// app's or core's own pacing: the session's check, a renewal of the music login, a
-    /// sign-out's note, the events, Diagnostics, sharing's reads and writes.
-    fn person(&self) -> bool {
-        match self {
-            Purpose::Devices { opened, .. } => *opened,
-            Purpose::ForceOut { .. } | Purpose::ChangePassword => true,
-            Purpose::App { endpoint, .. } => !endpoint.sharing(),
-            Purpose::Hello(_) | Purpose::SignIn { .. } | Purpose::Verify { .. } | Purpose::Music { .. }
-            | Purpose::Tell { .. } | Purpose::Events { .. } | Purpose::Diagnostics => false,
         }
     }
 
@@ -1605,7 +1600,8 @@ impl Client {
             sending: sending::Sending::default(),
             diagnostics,
             recheck: recheck::Recheck::default(),
-            person_checked_ms: None,
+            person_quick_ms: None,
+            verify_asked_ms: None,
         };
         if live.form.state != SignInState::Idle {
             live.form.words = words::sign_in(live.form.state, live.app.kind, 0);
@@ -1711,6 +1707,7 @@ impl Client {
                 self.in_use(on)
             }
         }
+        self.settle_devices_wait();
         self.fence_line();
         self.show(given, &mut out);
         out

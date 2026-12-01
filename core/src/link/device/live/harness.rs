@@ -204,10 +204,23 @@ struct Sock {
     up: VecDeque<Sound>,
     slot: Option<Word>,
     down: Option<Word>,
-    /// When the newest word reached the device (C31 round 2: the owed claim's hold).
-    word_at: u64,
+    /// The claim the line client holds unwritten, and when it became owed while judging
+    /// (C32: the owed claim's hold is measured from then, as the line client's).
+    hold_from: Option<(u64, Act)>,
     /// The line's writes are stuck while its words still arrive (C31 round 2).
     stuck: bool,
+}
+
+impl Sock {
+    /// As the line client's `note_claim` (C32): a claim held unwritten is anchored when it
+    /// first becomes owed while judging; another claim, or none, ends the old anchor.
+    fn note_claim(&mut self, now: u64, claim: Option<Act>) {
+        match claim {
+            Some(act) if self.hold_from.is_some_and(|(_, held)| held == act) => {}
+            Some(act) => self.hold_from = Some((now, act)),
+            None => self.hold_from = None,
+        }
+    }
 }
 
 struct Dev {
@@ -227,6 +240,9 @@ struct Dev {
     pauses: VecDeque<MarkKey>,
     /// The last other host named by a word that had seen this device's claim.
     beaten_by: Option<usize>,
+    /// H7's own record of the rule's owed claim (C32): the activation, and when the harness
+    /// first saw it owed (not handed to the line yet).
+    rule_owed: Option<(u64, Act)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,6 +364,7 @@ impl World {
                 policy: State::default(), told: (false, false), told_act: None,
                 works: VecDeque::new(), pulls: VecDeque::new(), marks: VecDeque::new(), pauses: VecDeque::new(),
                 beaten_by: None,
+                rule_owed: None,
             }
         }).collect();
         World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, paused_since_start: None, stalled_out: None, handing: false }
@@ -498,6 +515,9 @@ impl World {
             dev.policy = state;
             if let Some(sock) = dev.sock.as_mut() {
                 sock.owed = true;
+                if sock.judging {
+                    sock.note_claim(now, state.held_claim());
+                }
             }
         }
     }
@@ -531,7 +551,7 @@ impl World {
         bytes[15] = 0xA0 + i as u8;
         self.devs[i].sock = Some(Sock {
             id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
-            word_at: 0, stuck: false,
+            hold_from: None, stuck: false,
         });
         let device = self.devs[i].place.device;
         self.judge(Happened::Opened { line: judge, device, session: SessionId::new(100 + i as u64).unwrap() });
@@ -666,7 +686,7 @@ impl World {
         let policy = self.devs[i].policy;
         let now = self.now;
         let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone(),
-            sock.owed && sock.judging && now < sock.word_at + crate::link::host::OWED_HOLD_MS, sock.seq));
+            sock.owed && sock.judging && sock.hold_from.is_some_and(|(from, held)| policy.held_claim() == Some(held) && now < from + crate::link::host::OWED_HOLD_MS), sock.seq));
         move |line: LineId, act: Act| record.as_ref()
             .filter(|(id, ..)| *id == line)
             .and_then(|(_, claims, owed, seq)| {
@@ -816,6 +836,26 @@ impl World {
     }
 
     pub(super) fn apply(&mut self, action: Action) -> Result<(), String> {
+        let result = self.apply_one(action);
+        self.note_rule_owed();
+        result
+    }
+
+    /// H7's record (C32): after every action, the claim each rule owes, unhanded, and when it
+    /// was first seen owed. (Device 0 hands its report late; the others hand it at once.)
+    fn note_rule_owed(&mut self) {
+        let now = self.now;
+        for dev in &mut self.devs {
+            let claim = dev.device.host_rule().filter(|rule| rule.owed()).and_then(|rule| rule.state().held_claim());
+            dev.rule_owed = match (claim, dev.rule_owed) {
+                (Some(act), Some((from, held))) if held == act => Some((from, act)),
+                (Some(act), _) => Some((now, act)),
+                (None, _) => None,
+            };
+        }
+    }
+
+    fn apply_one(&mut self, action: Action) -> Result<(), String> {
         use Action::*;
         if trace() && !matches!(action, Housekeep(_) | Turn(_)) {
             eprintln!("  {action:?} at {}", self.now);
@@ -1047,6 +1087,7 @@ impl World {
                 let state = dev.policy;
                 let Some(sock) = dev.sock.as_mut().filter(|sock| sock.judging && sock.owed && !sock.stuck) else { return Ok(()) };
                 sock.owed = false;
+                sock.hold_from = None;
                 sock.seq += 1;
                 sock.up.push_back(state.frame(sock.seq, now));
                 if let Some(act) = state.act.filter(|_| state.claims()) {
@@ -1062,10 +1103,13 @@ impl World {
                 }
             }
             DeliverWord(i) => {
+                let held = self.devs[i].policy.held_claim();
                 let Some(sock) = self.devs[i].sock.as_mut().filter(|sock| sock.ready) else { return Ok(()) };
                 let Some(word) = sock.down.take() else { return Ok(()) };
+                if !sock.judging && sock.owed {
+                    sock.note_claim(now, held);
+                }
                 sock.judging = true;
-                sock.word_at = now;
                 let line = sock.id;
                 let seen_claim = sock.claims.iter().any(|(_, seq)| word.seen >= *seq);
                 let other = word.device.map(|device| device.get() as usize - 1).filter(|host| *host != i);
@@ -1234,9 +1278,10 @@ impl World {
         }
     }
 
-    /// H7 (C31 round 2), after a turn: once `OWED_HOLD_MS` has passed since the word that
-    /// would stop a device (it names another, and has seen the device's latest written claim),
-    /// the device is stopped or stopping, whatever report is owed; unless its player declined.
+    /// H7 (C31 round 2; C32's anchor), after a turn: once `OWED_HOLD_MS` has passed since the
+    /// device's claim became owed (in its rule, not yet handed; or in its line client, handed
+    /// and not yet written), whatever words have come since, the device is stopped or stopping
+    /// if the word would stop it; unless its player declined.
     fn bounded_hold(&self, i: usize, refusing: bool) -> Result<(), String> {
         let dev = &self.devs[i];
         let (Some(sock), Some(rule)) = (dev.sock.as_ref(), dev.device.host_rule()) else { return Ok(()) };
@@ -1245,14 +1290,21 @@ impl World {
         if refusing || retrying || dev.player.stopping || !dev.player.intends || rule.stopping().is_some() {
             return Ok(());
         }
-        if self.now < sock.word_at + crate::link::host::OWED_HOLD_MS {
+        let playing = rule.act();
+        let in_rule = dev.rule_owed.filter(|(_, act)| Some(*act) == playing).map(|(from, _)| from);
+        let in_line = sock.hold_from.filter(|(_, act)| sock.owed && sock.judging && Some(*act) == playing).map(|(from, _)| from);
+        let owed_from = in_rule.into_iter().chain(in_line).max();
+        if owed_from.is_some_and(|from| self.now < from + crate::link::host::OWED_HOLD_MS) {
             return Ok(());
         }
         let written = sock.claims.clone();
         let line = sock.id;
         let latest = move |at: LineId, act: Act| (at == line).then(|| written.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten();
         if rule.due_unheld(&latest).is_some() {
-            return Err(format!("H7: device {i} plays {} ms after the word that stops it", self.now - sock.word_at));
+            return Err(match owed_from {
+                Some(from) => format!("H7: device {i} plays {} ms after its claim became owed, and a word stops it", self.now - from),
+                None => format!("H7: device {i} plays with no claim owed, and a word stops it"),
+            });
         }
         Ok(())
     }
@@ -1684,9 +1736,12 @@ fn a_host_that_recovers_from_a_stall_it_was_never_replaced_during_goes_on_playin
     use Action::*;
     let mut world = World::new(3);
     // (`LifeMove(0)` here is a settle with no time passing: the long run's sequence.)
-    // (Its turn comes a second after the word, inside the owed claim's two seconds: a healthy
-    // line has written the claim and been answered well inside them.)
-    for action in [RefuseStop(1), CarOn(1), CarOff(1), Press(1), Rest, Stall(1), Advance(13_000), LifeMove(0), Recover(1), Advance(1_000), Turn(1)] {
+    // (C32: its turn comes seconds after the word, as before C31 round 2, and its recovery a
+    // second and a half after the word: the claim has its own two seconds from when it became
+    // owed, which a hold measured from the word would cut to half a second.)
+    for action in [RefuseStop(1), CarOn(1), CarOff(1), Press(1), Rest, Stall(1), Advance(13_000), LifeMove(0), Advance(1_500), Recover(1),
+        Advance(1_000), Turn(1)]
+    {
         world.apply(action).unwrap();
     }
     assert!(world.devs[1].player.sounding && !world.devs[1].player.stopping, "not stopped at its turn");
@@ -1696,6 +1751,57 @@ fn a_host_that_recovers_from_a_stall_it_was_never_replaced_during_goes_on_playin
     eprintln!("after the recovery: seat {seat:?}, sounding {sounding:?}");
     assert_eq!(sounding, vec![1]);
     assert_eq!(seat, Some(world.devs[1].place.device));
+}
+
+/// The device's state after a sequence: (intends, sounding, stopping).
+fn player_of(world: &World, i: usize) -> (bool, bool, bool) {
+    let player = &world.devs[i].player;
+    (player.intends, player.sounding, player.stopping)
+}
+
+/// C32, the C31 round 2 review's LATER 3 (a): the hold is measured from when the claim became
+/// owed, and a second word does not restart it. Device 1 is host; its writes stick; its stream
+/// stalls and recovers, so its claim is owed (t0) and never written. Device 0 starts music: a
+/// word naming device 0 reaches device 1 half a second later, a second word (device 0's line
+/// going away) a second after that; at device 1's turn two and a half seconds after t0 it is stopped. (Measured from the
+/// newest word, C31 round 2's hold ran to t0 + 3.5 s, and words every two seconds would hold
+/// it for ever.)
+#[test]
+fn a_second_word_does_not_restart_the_owed_claim_s_hold() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [Press(1), Rest, StallWrites(1), Stall(1), Recover(1), Advance(500), Press(0), Sound(0), HandOver(0), WriteReport(0),
+        DeliverReport(0), WriteWord(1), DeliverWord(1), Turn(1)]
+    {
+        world.apply(action).unwrap();
+    }
+    eprintln!("seat {:?}", world.kept.seat().map(|seat| seat.device));
+    assert_eq!(player_of(&world, 1), (true, true, false), "held: its claim owed half a second");
+    // Device 0's line goes away: every line is told.
+    for action in [Advance(1_000), Close(0), WriteWord(1), DeliverWord(1), Turn(1)] {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(player_of(&world, 1), (true, true, false), "held: its claim owed a second and a half");
+    for action in [Advance(1_000), Turn(1)] {
+        world.apply(action).unwrap();
+    }
+    assert!(!player_of(&world, 1).1 || player_of(&world, 1).2, "stopped two and a half seconds after its claim became owed: {:?}", player_of(&world, 1));
+}
+
+/// C32, the review's LATER 3 (b): a word that comes more than three seconds after the claim
+/// became owed, with the line's writes stuck, stops the device at once. (Measured from that
+/// word, C31 round 2's hold outlasted the line's five-second report watchdog, which closes the
+/// line; with no claim written on the next line, the device was never stopped.)
+#[test]
+fn a_word_long_after_the_claim_became_owed_stops_at_once() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [Press(1), Rest, StallWrites(1), Stall(1), Recover(1), Advance(3_500), Press(0), Sound(0), HandOver(0), WriteReport(0),
+        DeliverReport(0), WriteWord(1), DeliverWord(1), Turn(1)]
+    {
+        world.apply(action).unwrap();
+    }
+    assert!(!player_of(&world, 1).1 || player_of(&world, 1).2, "stopped at the word's turn: {:?}", player_of(&world, 1));
 }
 
 /// C30: H6 bites. With the app handing its line a quiet report on a life move (the phone's

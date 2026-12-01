@@ -101,8 +101,20 @@ struct Line {
     slot: Option<Word>,
     wire: Option<Word>,
     newest: Option<Word>,
-    /// When the newest word arrived (C31 round 2: an owed claim's hold is measured from it).
-    newest_at: Time,
+    /// The claim held unwritten, and when it became owed once the socket judged (C32: the owed
+    /// claim's hold is measured from then, as the line client's).
+    hold_from: Option<(Time, Act)>,
+}
+
+impl Line {
+    /// As the line client's `note_claim` (C32).
+    fn note_claim(&mut self, now: Time, claim: Option<Act>) {
+        match claim {
+            Some(act) if self.hold_from.is_some_and(|(_, held)| held == act) => {}
+            Some(act) => self.hold_from = Some((now, act)),
+            None => self.hold_from = None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,9 +198,10 @@ fn session(i: usize) -> SessionId {
 fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act) -> Option<u64> {
     let current = device.line.as_ref().filter(|current| client_line(current.id) == line)?;
     // C31: a report that claims it and is owed, not yet written, is the latest claim, for at
-    // most `OWED_HOLD_MS` from the newest word (round 2).
-    let held = now < current.newest_at.saturating_add(crate::link::host::OWED_HOLD_MS as Time);
-    if held && current.owed && device.policy.act == Some(act) && device.policy.claims() {
+    // most `OWED_HOLD_MS` from when that claim became owed (C32).
+    let held = current.hold_from.is_some_and(|(from, held)| held == act
+        && now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
+    if held && current.owed && device.policy.held_claim() == Some(act) {
         return Some(current.seq + 1);
     }
     current.claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
@@ -273,6 +286,9 @@ impl World {
         device.policy = state;
         if let Some(line) = device.line.as_mut() {
             line.owed = true;
+            if line.newest.is_some() {
+                line.note_claim(now, state.held_claim());
+            }
         }
         // C31 round 2: device 0's line writes late (its own action), so a turn can come while a
         // report it was handed is owed; the others write at once.
@@ -292,6 +308,7 @@ impl World {
             return;
         }
         line.owed = false;
+        line.hold_from = None;
         line.seq += 1;
         let state = device.policy;
         let mut sound = state.frame(line.seq, now as u64);
@@ -358,7 +375,7 @@ impl World {
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
-        self.devices[i].line = Some(Line { id, seq: 0, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None, newest_at: 0 });
+        self.devices[i].line = Some(Line { id, seq: 0, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None, hold_from: None });
         let now = self.now;
         self.devices[i].rule.heard(Heard::Ready(client_line(id)), now as u64);
         self.judge(Happened::Opened { line: id, device: device_id(i), session: session(i) });
@@ -384,8 +401,10 @@ impl World {
         let device = &mut self.devices[i];
         let Some(line) = device.line.as_mut() else { return Ok(()) };
         let Some(word) = line.wire.take() else { return Ok(()) };
+        if line.newest.is_none() && line.owed {
+            line.note_claim(self.now, device.policy.held_claim());
+        }
         line.newest = Some(word.clone());
-        line.newest_at = self.now;
         let heard = Heard::Word { line: client_line(line.id), word };
         let now = self.now;
         device.rule.heard(heard, now as u64);

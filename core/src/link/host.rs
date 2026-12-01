@@ -67,6 +67,12 @@ impl LineReport {
         self.act.is_some() && (self.sounding || self.holding)
     }
 
+    /// The activation this report claims, unless it is a leaving report (which holds off no
+    /// stop: written, it closes the line).
+    pub fn held_claim(&self) -> Option<Act> {
+        self.act.filter(|_| self.claims() && !self.leaving)
+    }
+
     /// The frame, with its number on the line and its age worked out at `now_ms` (the write),
     /// as the line client makes it: a start in the future is an unknown age.
     pub fn frame(&self, seq: u64, now_ms: u64) -> Sound {
@@ -259,15 +265,13 @@ struct Current {
     id: LineId,
     judging: Judging,
     newest: Option<Word>,
-    /// When the newest word arrived: an owed claim holds off its stop for at most
-    /// [`OWED_HOLD_MS`] from then.
-    newest_at: u64,
 }
 
-/// The most an owed claim holds off a stop, from the arrival of the word that would make it
-/// (C31 round 2, the lead's number): the line's own limit for writing a report, inside the
-/// design's three seconds. A healthy line has written the claim and been answered well inside
-/// it; a line whose writes are stuck while words still arrive stops the device after it.
+/// The most an owed claim holds off a stop, from the moment the claim became owed (C32; C31
+/// round 2's number, the line's own limit for writing a report, inside the design's three
+/// seconds). No word restarts it, so it always ends before the line's five-second report
+/// watchdog, and every fresh claim has all of it. A healthy line has written the claim and
+/// been answered well inside it; a line whose writes are stuck stops the device after it.
 pub const OWED_HOLD_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,6 +299,10 @@ pub struct Rule {
     car: Car,
     retired: VecDeque<Act>,
     owed: bool,
+    /// The claim owed (the activation the owed state claims), and the rule's clock when it
+    /// became owed: the owed claim's hold is measured from then (C32).
+    owed_claim: Option<Act>,
+    owed_at: u64,
     /// The last state handed to the line named an activation.
     reported: bool,
     /// The app is closing the line on purpose (quit, sign-out): every state handed over says
@@ -324,7 +332,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0 }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: 0, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0 }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -354,7 +362,7 @@ impl Rule {
                     if let Some(old) = self.line.take() {
                         self.drop_line(old, now_ms);
                     }
-                    self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None, newest_at: now_ms });
+                    self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None });
                     self.leave = false;
                 }
             }
@@ -372,7 +380,6 @@ impl Rule {
                 // The first word, even after the five seconds, turns judging on.
                 current.judging = Judging::Yes;
                 current.newest = Some(word);
-                current.newest_at = now_ms;
                 self.dropped = None;
             }
             Heard::Closed(line) => {
@@ -405,7 +412,7 @@ impl Rule {
         }
         self.play = Some(Playing { act, started_ms, deliberate, sounding: false, holding: paused, under_way: !paused });
         if paused || self.reported {
-            self.owed = true;
+            self.owe();
         }
     }
 
@@ -419,7 +426,7 @@ impl Rule {
             if sounding {
                 play.holding = false;
             }
-            self.owed = true;
+            self.owe();
             self.renew_at = None;
         }
     }
@@ -432,7 +439,7 @@ impl Rule {
             if play.sounding || play.holding {
                 play.sounding = false;
                 play.holding = false;
-                self.owed = true;
+                self.owe();
             }
         }
     }
@@ -440,7 +447,7 @@ impl Rule {
     /// The player has nothing (emptied, or given up as a taker that never sounded).
     pub fn ended(&mut self) {
         if self.play.take().is_some() {
-            self.owed = true;
+            self.owe();
         }
     }
 
@@ -453,7 +460,7 @@ impl Rule {
             self.car.gone_since = None;
             if !self.car.in_car {
                 self.car.in_car = true;
-                self.owed = true;
+                self.owe();
                 self.renew_at = None;
             }
         } else if self.car.in_car && self.car.gone_since.is_none() {
@@ -470,15 +477,27 @@ impl Rule {
         self.clock = self.clock.max(now_ms);
         if self.car.gone_since.is_some_and(|since| now_ms >= since.saturating_add(CAR_GONE_MS)) {
             self.car = Car::default();
-            self.owed = true;
+            self.owe();
             self.renew_at = None;
         }
         if self.renew_at.is_some_and(|at| now_ms >= at) && self.renewing() {
-            self.owed = true;
+            self.owe();
         }
         if self.dropped.is_some_and(|dropped| now_ms >= dropped.at_ms.saturating_add(HELD_MS)) {
             self.dropped = None;
         }
+    }
+
+    /// The state has changed since it was last handed to the line. A claim that was not owed
+    /// before (nothing owed, or a state that did not claim this activation) becomes owed now,
+    /// by the rule's clock (C32).
+    fn owe(&mut self) {
+        let claim = self.state().held_claim();
+        if claim.is_some() && (!self.owed || self.owed_claim != claim) {
+            self.owed_at = self.clock;
+        }
+        self.owed = true;
+        self.owed_claim = claim;
     }
 
     fn renewing(&self) -> bool {
@@ -495,16 +514,17 @@ impl Rule {
         ].into_iter().flatten().min()
     }
 
-    /// While a claim of the activation playing is owed here, and the newest word came less
-    /// than [`OWED_HOLD_MS`] ago: when the hold ends.
+    /// While a claim of the activation playing is owed here, less than [`OWED_HOLD_MS`] since
+    /// it became owed (C32: no word restarts it): when the hold ends. Only once a word has
+    /// come: before it, nothing can stop the device.
     fn hold_until(&self) -> Option<u64> {
         let play = self.play?;
-        let current = self.line.as_ref()?;
-        current.newest.as_ref()?;
+        self.line.as_ref()?.newest.as_ref()?;
         let state = self.state();
-        let until = current.newest_at.saturating_add(OWED_HOLD_MS);
+        let until = self.owed_at.saturating_add(OWED_HOLD_MS);
         // (A leaving report closes the line once written: it holds off nothing.)
-        (self.owed && state.act == Some(play.act) && state.claims() && !state.leaving && self.clock < until).then_some(until)
+        (self.owed && self.owed_claim == Some(play.act) && state.act == Some(play.act) && state.claims() && !state.leaving
+            && self.clock < until).then_some(until)
     }
 
     /// How this device stands now.
@@ -564,7 +584,7 @@ impl Rule {
     /// twice: the same state again.
     pub fn leave(&mut self) -> State {
         self.leave = true;
-        self.owed = true;
+        self.owe();
         self.leaving()
     }
 
@@ -626,7 +646,7 @@ impl Rule {
             self.retired.pop_front();
         }
         self.retired.push_back(stop.act);
-        self.owed = true;
+        self.owe();
         Some(stop)
     }
 
@@ -645,7 +665,7 @@ impl Rule {
     pub fn stop_declined(&mut self, act: Act) {
         if self.stopping.get().is_some_and(|stop| stop.act == act) {
             self.stopping.set(None);
-            self.owed = true;
+            self.owe();
         }
     }
 
@@ -668,7 +688,7 @@ impl Rule {
             }
             self.retired.push_back(stop.act);
         }
-        self.owed = true;
+        self.owe();
     }
 
     /// The writer's fence: this activation was stopped by the word, and must not save.

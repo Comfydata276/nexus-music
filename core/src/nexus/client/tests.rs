@@ -228,6 +228,14 @@ impl Rig {
         self.happen(Happened::Pressed(press))
     }
 
+    /// As the apps drive it: with the line's clock (the rig's time), so the session's re-check
+    /// runs (C29, C32).
+    fn happen_lined(&mut self, event: Happened) -> Vec<Do> {
+        let given = self.given();
+        let update = self.client.happened_with_line(event, self.now, &given);
+        self.take(update.things)
+    }
+
     fn reply(&mut self, ask: u64, (status, body): (u16, Vec<u8>)) -> Vec<Do> {
         self.happen(Happened::Answered { ask, status, body: AnswerBody::new(body) })
     }
@@ -3508,4 +3516,60 @@ fn the_list_of_devices_names_the_account_by_its_email_or_else_its_name() {
     assert_eq!(super::machine::signed_in_as("Ada", "ada@example.org"), "ada@example.org");
     assert_eq!(super::machine::signed_in_as("Ada", ""), "Ada");
     assert_eq!(super::machine::signed_in_as("Ada", "  "), "Ada");
+}
+
+/// C32: the list of devices opened while the person's check of the session is out waits for
+/// its answer ("working", not "can't reach"): the server's hello lists them as looked at; a
+/// check that fails says the server can't be reached.
+#[test]
+fn the_devices_list_opened_while_the_person_s_check_is_out_waits_for_it() {
+    for server_back in [true, false] {
+        let mut rig = Rig::new(DeviceKind::Pc);
+        let opening = rig.start(kept_signed_in(4));
+        let hello_ask = ask_to(&opening, proto::HELLO).id;
+        rig.now += 1_000;
+        rig.happen_lined(Happened::Failed { ask: hello_ask, failure: Failure { how: How::Connect, inside: None, permission: None } });
+        // Past 15 s since the start's check: the person waiting asks it again at once.
+        rig.now += RECHECK_QUICK_MS;
+        let out = rig.happen_lined(Happened::Pressed(Press::WaitingForServer));
+        let check = ask_to(&out, proto::HELLO).id;
+        // The devices list, made automatic, asks nothing more and waits for that check.
+        assert!(asks(&rig.happen_lined(Happened::Pressed(Press::OpenDevices))).is_empty());
+        assert_eq!(rig.shown().devices.state, ListState::Working, "waits for the check");
+        assert!(rig.shown().devices.words.is_empty());
+        if server_back {
+            let (status, body) = hello();
+            let out = rig.happen_lined(Happened::Answered { ask: check, status, body: AnswerBody::new(body) });
+            let list = ask_to(&out, account::LIST_DEVICES).id;
+            let (status, body) = devices_body(4, vec![this_device(), device(9, Some(90), false)]);
+            rig.happen_lined(Happened::Answered { ask: list, status, body: AnswerBody::new(body) });
+            assert_eq!(rig.shown().devices.state, ListState::Listed);
+            assert_eq!(rig.shown().devices.rows.len(), 2);
+        } else {
+            rig.happen_lined(Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } });
+            assert_eq!(rig.shown().devices.state, ListState::Failed);
+            assert_eq!(rig.shown().devices.words, words::devices(words::Devices::CantReach));
+        }
+    }
+}
+
+/// C32: the person waiting asks nothing when there is nothing to wait for: verified, Offline,
+/// signed out.
+#[test]
+fn the_person_waiting_asks_nothing_verified_offline_or_signed_out() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let out = rig.start_verified(kept_signed_in(4));
+    let _ = out;
+    rig.now += 60_000;
+    assert!(asks(&rig.happen_lined(Happened::Pressed(Press::WaitingForServer))).is_empty(), "verified");
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let mut kept = kept_signed_in(4);
+    kept.offline = true;
+    rig.start(kept);
+    rig.now += 60_000;
+    assert!(asks(&rig.happen_lined(Happened::Pressed(Press::WaitingForServer))).is_empty(), "Offline");
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.start(Kept::default());
+    rig.now += 60_000;
+    assert!(asks(&rig.happen_lined(Happened::Pressed(Press::WaitingForServer))).is_empty(), "signed out");
 }

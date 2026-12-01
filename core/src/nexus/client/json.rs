@@ -53,6 +53,7 @@
 //!        {"sign_in_with_code":{"address":…,"code":…,"password":…,"again":…,"look":{…}}}
 //!        {"form_closed":{}}  {"sign_out":{}}  {"open_devices":{}}  {"force_out":{"device":12}}
 //!        {"change_password":{"current":…,"new":…,"again":…}}  {"notice_seen":{}}
+//!        {"waiting_for_server":{}}
 //! ```
 //!
 //! `saved`, each of `notes` and `diag_schedule` are what [`Do::Keep`] gave as
@@ -477,6 +478,7 @@ enum PressIn {
         again: Typed,
     },
     NoticeSeen {},
+    WaitingForServer {},
 }
 
 fn random(hex: Option<Hex>) -> Result<Option<Random>, ()> {
@@ -620,6 +622,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
             PressIn::ForceOut { device } => Press::ForceOut { device },
             PressIn::ChangePassword { current, new, again } => Press::ChangePassword { current, new, again },
             PressIn::NoticeSeen {} => Press::NoticeSeen,
+            PressIn::WaitingForServer {} => Press::WaitingForServer,
         }),
         EventIn::AppPost { request, scope, path, body } => Happened::AppPost {
             request, scope: scope.checked().ok_or(())?, path, body,
@@ -717,7 +720,7 @@ impl Client {
                 {
                     return error();
                 }
-                // Without the line's clock, it is moved on by the wall clock's step (C31).
+                // Without the line's clock, it is worked out from the wall clock (C31, C32).
                 let at_ms = at_ms.unwrap_or_else(|| self.line_clock_by_wall(given.now_ms));
                 self.happened_with_line(event, at_ms, &given)
             }

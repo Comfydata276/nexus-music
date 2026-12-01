@@ -120,27 +120,15 @@ impl Client {
             let Some(backend) = BackendId::from_hex(&backend) else { return false };
             match self.seen(&nexus) {
                 Some(seen) if seen == backend => {}
-                Some(_) => {
-                    // Another backend answered here before: only a call of the person's asks again
-                    // (a hello, nothing secret), at most once in 15 s (C31 round 2).
-                    if what.person() && self.recheck_person_may()
-                        && self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out)
-                    {
-                        self.recheck_person_asked();
-                    }
-                    return false;
-                }
+                // Another backend answered here before: nothing is asked in its place. Only the
+                // person waiting asks again ([`Press::WaitingForServer`], C32).
+                Some(_) => return false,
                 None => {
                     // Once the session's re-check has begun, its hello waits for its due time:
-                    // nothing automatic asks it early (C31, the C29 review). A call the person
-                    // waits for on a screen still asks it, at most once in 15 s, and starts the
-                    // series afresh (C31 round 2, the C31 review's MUST).
-                    let may = if what.person() { self.recheck_person_may() } else { !self.recheck_waits(&nexus) };
-                    if may
-                        && self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out)
-                        && what.person()
-                    {
-                        self.recheck_person_asked();
+                    // no call asks it early (C31, the C29 review). Every call is automatic: the
+                    // person waiting is said by the app, not guessed from the call (C32).
+                    if !self.recheck_waits(&nexus) {
+                        self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out);
                     }
                     return false;
                 }
@@ -161,7 +149,13 @@ impl Client {
         if (method == Method::Post) != body.is_some() {
             return false;
         }
+        let now = self.line_clock();
         let Some(live) = self.live.as_mut() else { return false };
+        if let Purpose::Verify { origin } = &what
+            && live.saved.as_ref().is_some_and(|saved| saved.nexus == *origin)
+        {
+            live.verify_asked_ms = Some(now);
+        }
         self.next_ask = self.next_ask.wrapping_add(1);
         let id = self.next_ask;
         let authorization = credential.map(|session| Hidden(session.authorization()));
@@ -282,7 +276,9 @@ impl Client {
             self.ask_music(seen, false, out);
         }
         if check {
-            self.ask_devices(0, None, false, out);
+            // Opened while the session's check was out: asked as looked at (C32).
+            let opened = self.live.as_ref().is_some_and(|live| live.devices.state == ListState::Working);
+            self.ask_devices(0, None, opened, out);
         }
         // The sending half: a hold is lifted by the backend being reachable again, never by
         // the answer that made it.
@@ -345,6 +341,7 @@ impl Client {
             Press::OpenDevices => self.open_devices(given, out),
             Press::ForceOut { device } => self.press_force_out(device, given, out),
             Press::ChangePassword { current, new, again } => self.press_change(current, new, again, given, out),
+            Press::WaitingForServer => self.person_waiting(out),
             Press::NoticeSeen => {
                 if let Some(live) = self.live.as_mut()
                     && let Some(saved) = live.saved.as_mut()
@@ -591,10 +588,30 @@ impl Client {
                 live.devices.words.clear();
                 live.devices.reading.clear();
             }
+        } else if self.recheck_in_flight() {
+            // The session's check is out (the person waiting asked it): the list waits for its
+            // answer, and is asked when it names the backend (C32).
+            if let Some(live) = self.live.as_mut() {
+                live.devices.state = ListState::Working;
+                live.devices.words.clear();
+                live.check_due = true;
+            }
         } else if let Some(live) = self.live.as_mut() {
             live.devices.state = ListState::Failed;
             live.devices.words = words::devices(words::Devices::CantReach);
         }
+    }
+
+    /// After every step: a list shown as being fetched with nothing out for it (no list asked,
+    /// no session's check it waits on) says why it is not there (C32).
+    pub(super) fn settle_devices_wait(&mut self) {
+        let waits = self.recheck_in_flight();
+        let Some(live) = self.live.as_mut() else { return };
+        if live.devices.state != ListState::Working || waits || live.waiting(|what| matches!(what, Purpose::Devices { .. })) {
+            return;
+        }
+        live.devices.state = ListState::Failed;
+        live.devices.words = words::devices(if live.offline { words::Devices::Offline } else { words::Devices::CantReach });
     }
 
     fn press_force_out(&mut self, device: u64, given: &Given, out: &mut Vec<Do>) {

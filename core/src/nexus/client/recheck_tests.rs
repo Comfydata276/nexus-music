@@ -39,17 +39,19 @@ enum Step {
     Pass(u64),
     /// Time passes and only the app's tick comes.
     Tick(u64),
-    /// The person opens the list of devices: a call they wait for (C31 round 2).
+    /// The list of devices is asked for, with nothing said of the person: automatic (C32).
     OpenDevices,
+    /// The app says the person is waiting for the server now (C32).
+    Waiting,
 }
 
-const STEPS: [Step; 23] = [
+const STEPS: [Step; 26] = [
     Step::Start, Step::SignIn, Step::SignOut,
     Step::Check(Answer::Fails), Step::Check(Answer::Fails), Step::Check(Answer::Proxy502), Step::Check(Answer::Proxy502),
     Step::Check(Answer::Page404), Step::Check(Answer::Hello), Step::Check(Answer::Stranger),
     Step::SessionEnded, Step::Offline(true), Step::Offline(false), Step::Network(false), Step::Network(true),
     Step::InUse(true), Step::InUse(false), Step::Reconnect, Step::Pass(1_000), Step::Pass(60_000), Step::Tick(60_000),
-    Step::OpenDevices, Step::OpenDevices,
+    Step::OpenDevices, Step::Waiting, Step::Waiting, Step::Pass(15_000), Step::Pass(15_000),
 ];
 
 /// The search's own model of when a check is wanted.
@@ -89,9 +91,10 @@ struct World {
     asked: Vec<u64>,
     fresh: Vec<u64>,
     asked_now: usize,
-    /// When a call of the person's last asked the session's check; two within 15 s.
-    person: Option<u64>,
-    person_twice: bool,
+    /// When the person said they were waiting (C32's budget).
+    waits: Vec<u64>,
+    /// The person's waiting asked a check within 15 s of another.
+    person_early: bool,
 }
 
 /// A small fixed generator, so a seed always gives the same sequence.
@@ -111,7 +114,7 @@ impl World {
         Self {
             client: Client::default(), model: Model::default(), now: 1, hellos: Vec::new(), calls: Vec::new(),
             chance: Seeded(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), backend: None, wake: None,
-            asked: Vec::new(), fresh: Vec::new(), asked_now: 0, person: None, person_twice: false,
+            asked: Vec::new(), fresh: Vec::new(), asked_now: 0, waits: Vec::new(), person_early: false,
         }
     }
 
@@ -153,8 +156,6 @@ impl World {
 
     /// A start with the saved sign-in, then the line configured as the apps do.
     fn start(&mut self) {
-        // (A new session: what was asked for the person before is the old session's.)
-        self.person = None;
         let things = start_saved(&mut self.client, 10);
         self.take(&things);
         self.model = Model { running: true, signed_in: true, seen: self.model.seen, ..Model::default() };
@@ -176,16 +177,16 @@ impl World {
             _ => false,
         };
         self.asked_now = 0;
+        let last = self.asked.last().copied();
         self.act(step);
         let prompt = prompt && self.model.running;
         if prompt || matches!(step, Step::SignOut | Step::SessionEnded) {
             self.fresh.push(self.now);
         }
-        // A call of the person's that asked the check is a fresh series too.
-        if matches!(step, Step::OpenDevices) && self.asked_now > 0 {
-            self.person_twice |= self.person.is_some_and(|at| self.now < at + RECHECK_QUICK_MS);
-            self.person = Some(self.now);
-            self.fresh.push(self.now);
+        // The person waiting is not a fresh series (C32): it buys one check per 15 s.
+        if matches!(step, Step::Waiting) && self.model.running {
+            self.waits.push(self.now);
+            self.person_early |= self.asked_now > 0 && last.is_some_and(|at| self.now < at + RECHECK_QUICK_MS);
         }
         prompt
     }
@@ -285,6 +286,7 @@ impl World {
                 }
             }
             Step::OpenDevices if self.model.running => self.happened(Happened::Pressed(Press::OpenDevices)),
+            Step::Waiting if self.model.running => self.happened(Happened::Pressed(Press::WaitingForServer)),
             Step::Tick(ms) if self.model.running => {
                 self.now += ms;
                 self.happened(Happened::Tick);
@@ -300,18 +302,21 @@ impl World {
 fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result<(), String> {
     let look = world.client.recheck_look();
     let wants = world.model.wants();
-    // C31: a check is asked only by a fresh series, a sign-in or sign-out, or its due time; a
-    // repeated "network up" cannot ask one.
-    let may_ask = prompt || matches!(step, Step::Start | Step::SignIn | Step::SignOut | Step::SessionEnded | Step::Pass(_) | Step::Tick(_) | Step::OpenDevices);
-    // C31 round 2: a call of the person's, while a check is wanted, is never left without one
-    // in flight for longer than 15 s; and at most one is asked for the person in 15 s.
-    if matches!(step, Step::OpenDevices) && wants && !look.in_flight
-        && world.person.is_none_or(|at| look.now_ms >= at + RECHECK_QUICK_MS)
-    {
-        return Err(format!("the person's call, and no check in flight: {look:?}"));
+    // C31: a check is asked only by a fresh series, a sign-in or sign-out, its due time, or
+    // the person waiting; a repeated "network up" cannot ask one.
+    let may_ask = prompt || matches!(step, Step::Start | Step::SignIn | Step::SignOut | Step::SessionEnded | Step::Pass(_) | Step::Tick(_) | Step::OpenDevices | Step::Waiting);
+    // C32: a call with nothing said of the person is automatic, and never asks the check
+    // before the series' due time.
+    if matches!(step, Step::OpenDevices) && world.asked_now > 0 && before.is_some_and(|due| due > look.now_ms) {
+        return Err(format!("an automatic call asked the check before its due time {before:?}: {look:?}"));
     }
-    if world.person_twice {
-        return Err("two checks asked for the person within 15 s".into());
+    // C32: the person waiting, while a check is wanted, has one in flight or one due within
+    // 15 s; and asks one only if none was asked in the 15 s before.
+    if matches!(step, Step::Waiting) && wants && !look.in_flight && look.due_ms.is_none_or(|due| due > look.now_ms + RECHECK_QUICK_MS) {
+        return Err(format!("the person waiting, and no check in flight or due within 15 s: {look:?}"));
+    }
+    if world.person_early {
+        return Err("the person waiting asked a check within 15 s of another".into());
     }
     // (Signed out, a sign-out's note is told on its own pacing, and a network event asks it.)
     if world.asked_now > 0 && !may_ask && world.model.signed_in {
@@ -320,12 +325,12 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
     if world.hellos.len() > 1 {
         return Err(format!("{} checks in flight", world.hellos.len()));
     }
-    // The budget: in any ten minutes, at most twenty checks for each series begun in them.
-    let window = world.now.saturating_sub(10 * 60_000);
-    let asked = world.asked.iter().filter(|at| **at >= window).count();
-    let began = world.fresh.iter().filter(|at| **at >= window).count();
-    if asked > 20 * (began + 1) {
-        return Err(format!("{asked} checks in ten minutes, with {began} fresh series"));
+    // The budget: in any ten minutes, at most twenty checks for each series begun in them,
+    // and one per 15 s that the person was waiting in them (the two minutes after each time
+    // they said so). The person's waiting never restarts the series' ramp (C32).
+    let (asked, allowed) = budget(world);
+    if asked > allowed {
+        return Err(format!("{asked} checks in ten minutes, {allowed} allowed"));
     }
     if prompt && wants && !look.in_flight {
         return Err(format!("a fresh series, and no check asked at once: {look:?}"));
@@ -352,6 +357,25 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
         }
     }
     Ok(())
+}
+
+/// The checks asked in the last ten minutes, and how many the budget allows.
+fn budget(world: &World) -> (usize, usize) {
+    let window = world.now.saturating_sub(10 * 60_000);
+    let asked = world.asked.iter().filter(|at| **at >= window).count();
+    let began = world.fresh.iter().filter(|at| **at >= window).count();
+    // The time in the window within two minutes after a time the person said they waited.
+    let mut waiting = 0;
+    let mut covered = window;
+    for at in &world.waits {
+        let from = (*at).max(covered);
+        let to = (at + RECHECK_QUICK_FOR_MS).min(world.now.max(window));
+        if to > from {
+            waiting += to - from;
+            covered = to;
+        }
+    }
+    (asked, 20 * (began + 1) + waiting.div_ceil(RECHECK_QUICK_MS) as usize + 1)
 }
 
 fn run(seed: u64, length: usize) -> Result<(), (Vec<Step>, String)> {
@@ -484,11 +508,9 @@ fn without_the_line_s_clock_the_check_comes_on_the_tick() {
     assert!(tick.contains("/nexus/api/hello"), "asked again on the tick: {tick}");
 }
 
-/// C31 round 2 (the C31 review's MUST): in the series' long phase, the server back, the
-/// person's call asks the session's check at once, not at the series' due time minutes later;
-/// a second call within 15 s does not ask again.
-#[test]
-fn in_the_long_phase_a_call_of_the_person_s_asks_the_check_at_once() {
+/// A world in the series' long phase: the server not there (a proxy's 502) for more than two
+/// minutes since a start.
+fn in_the_long_phase() -> World {
     let mut world = World::new(1);
     world.apply(Step::Start);
     while world.now < RECHECK_QUICK_FOR_MS + 60_000 {
@@ -500,12 +522,66 @@ fn in_the_long_phase_a_call_of_the_person_s_asks_the_check_at_once() {
     world.apply(Step::Check(Answer::Proxy502));
     let look = world.client.recheck_look();
     assert!(look.due_ms.unwrap() - look.now_ms > RECHECK_QUICK_MS, "in the long phase: {look:?}");
+    world
+}
+
+/// C32 (the C31 round 2 review's MUST and LATER 2): in the series' long phase, the person
+/// waiting asks the session's check at once; the same again within 15 s asks nothing but has
+/// the series' next check due within 15 s of the last; after 15 s it asks again. A call with
+/// nothing said of the person (the devices list asked) is automatic and asks nothing early.
+#[test]
+fn in_the_long_phase_the_person_waiting_asks_the_check_at_once() {
+    let mut world = in_the_long_phase();
+    // Half a minute after the series' last check, with its next minutes away.
+    world.now += 30_000;
     world.apply(Step::OpenDevices);
+    assert_eq!(world.asked_now, 0, "an automatic call waits for the series");
+    world.apply(Step::Waiting);
     assert!(world.client.recheck_look().in_flight, "asked at once");
+    let asked = world.now;
     world.apply(Step::Check(Answer::Proxy502));
-    world.apply(Step::OpenDevices);
+    let look = world.client.recheck_look();
+    assert!(look.due_ms.unwrap() <= asked + RECHECK_QUICK_MS, "the series at its quick spacing: {look:?}");
+    world.now += 5_000;
+    world.apply(Step::Waiting);
     assert_eq!(world.asked_now, 0, "not again within 15 s");
-    world.now += RECHECK_QUICK_MS;
-    world.apply(Step::OpenDevices);
+    assert!(world.client.recheck_look().due_ms.unwrap() <= asked + RECHECK_QUICK_MS);
+    world.now = asked + RECHECK_QUICK_MS;
+    world.apply(Step::Waiting);
     assert!(world.client.recheck_look().in_flight, "again after 15 s");
+    // The server back: the check names the backend, and the session is verified.
+    world.apply(Step::Check(Answer::Hello));
+    assert!(world.client.app_session().unwrap().verified);
+}
+
+/// The person waiting, at `every` ms, for ten minutes, with the server not there: every check
+/// fails as soon as it is asked. Gives the checks asked in the last ten minutes and the budget.
+fn waiting_every(every: u64) -> (usize, usize) {
+    let mut world = in_the_long_phase();
+    let end = world.now + 11 * 60_000;
+    let mut next = world.now;
+    while world.now < end {
+        if world.now >= next {
+            world.apply(Step::Waiting);
+            next = world.now + every;
+        }
+        while !world.hellos.is_empty() {
+            world.apply(Step::Check(Answer::Proxy502));
+        }
+        world.apply(Step::Pass(500));
+    }
+    budget(&world)
+}
+
+/// C32 (the C31 round 2 review's LATER 2): the person's waiting brings the series to its quick
+/// spacing without restarting its 2, 4, 8 s ramp, so it adds at most one check per 15 s. With
+/// the person's ask restarting the series (C31 round 2's `Recheck::default()`), waiting every
+/// 15 s asks about four checks per 15 s, and the budget finds it.
+#[test]
+fn the_person_waiting_adds_at_most_one_check_per_15_s() {
+    for every in [RECHECK_QUICK_MS, 30_000, 60_000, RECHECK_QUICK_FOR_MS + 1_000, 5 * 60_000] {
+        let (asked, allowed) = waiting_every(every);
+        eprintln!("waiting every {} s: {asked} checks in ten minutes, {allowed} allowed", every / 1_000);
+        assert!(asked <= allowed, "waiting every {every} ms: {asked} checks, {allowed} allowed");
+    }
 }

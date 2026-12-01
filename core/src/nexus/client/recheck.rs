@@ -12,6 +12,11 @@
 //!
 //! The due time is woken by the line's `next_ms` (both apps wake on it) and, failing that, by
 //! the app's tick.
+//!
+//! C32: every call is automatic and waits for the series' due time, unless the app has said
+//! **the person is waiting for the server** ([`Press::WaitingForServer`], at a press that needs
+//! it): then the check is asked at once (if none is in flight and none was asked in the last
+//! 15 s), and the series is brought to its quick spacing without restarting its ramp.
 
 use super::*;
 
@@ -57,7 +62,7 @@ impl Client {
             && BackendId::from_hex(&saved.backend_id).is_some_and(|backend| self.seen(&saved.nexus) != Some(backend))
     }
 
-    fn recheck_in_flight(&self) -> bool {
+    pub(super) fn recheck_in_flight(&self) -> bool {
         let Some(live) = self.live.as_ref() else { return false };
         let Some(origin) = live.saved.as_ref().map(|saved| saved.nexus.as_str()) else { return false };
         live.waiting(|what| matches!(what, Purpose::Verify { origin: asked } if asked == origin))
@@ -145,20 +150,52 @@ impl Client {
             && live.recheck.due_ms.is_some_and(|due| self.line_clock() < due)
     }
 
-    /// A call of the person's may ask the session's check: none asked for the person in the
-    /// last 15 s (C31 round 2).
-    pub(super) fn recheck_person_may(&self) -> bool {
+    /// **The person is waiting for the server now** ([`Press::WaitingForServer`], C32). Signed
+    /// in, not Offline, no other backend heard at the address, the session not verified:
+    /// - the session's check is asked at once if none is in flight and none was asked in the
+    ///   last [`RECHECK_QUICK_MS`] (by anything: the series, a call in its place, the person);
+    /// - otherwise the series' next check is due no later than that gap after the last one;
+    /// - the series is brought to its quick spacing (its next delay at most
+    ///   [`RECHECK_QUICK_MS`]) without restarting its ramp; and its quick phase is counted
+    ///   from now unless the person's waiting began one within the last
+    ///   [`RECHECK_QUICK_FOR_MS`].
+    ///
+    /// So the person's waiting adds at most one check per 15 s, for as long as they keep
+    /// waiting, to what the series asks.
+    pub(super) fn person_waiting(&mut self, out: &mut Vec<Do>) {
         let now = self.line_clock();
-        self.live.as_ref().is_some_and(|live| live.person_checked_ms.is_none_or(|at| now >= at.saturating_add(RECHECK_QUICK_MS)))
-    }
-
-    /// A call of the person's asked the session's check: a fresh series (it begins again,
-    /// quick, if this one fails).
-    pub(super) fn recheck_person_asked(&mut self) {
-        let now = self.line_clock();
-        if let Some(live) = self.live.as_mut() {
-            live.person_checked_ms = Some(now);
-            live.recheck = Recheck::default();
+        let Some(live) = self.live.as_ref() else { return };
+        let Some(saved) = live.saved.as_ref().filter(|_| live.signed_in()) else { return };
+        if live.offline || live.stranger || live.too_old.is_some() {
+            return;
+        }
+        let Some(backend) = BackendId::from_hex(&saved.backend_id) else { return };
+        if self.seen(&saved.nexus) == Some(backend) {
+            return;
+        }
+        let origin = saved.nexus.clone();
+        let in_flight = self.recheck_in_flight();
+        let Some(live) = self.live.as_mut() else { return };
+        if live.person_quick_ms.is_none_or(|at| now >= at.saturating_add(RECHECK_QUICK_FOR_MS)) {
+            live.person_quick_ms = Some(now);
+            live.recheck.began_ms = now;
+        }
+        if let Some(delay) = live.recheck.delay_ms {
+            live.recheck.delay_ms = Some(delay.min(RECHECK_QUICK_MS));
+        }
+        if in_flight {
+            return;
+        }
+        match live.verify_asked_ms.filter(|at| now < at.saturating_add(RECHECK_QUICK_MS)) {
+            Some(at) => {
+                if live.recheck.begun() {
+                    let soon = at.saturating_add(RECHECK_QUICK_MS).max(now.saturating_add(RECHECK_FIRST_MS));
+                    live.recheck.due_ms = Some(live.recheck.due_ms.map_or(soon, |due| due.min(soon)));
+                }
+            }
+            None => {
+                self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out);
+            }
         }
     }
 
