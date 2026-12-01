@@ -1862,6 +1862,9 @@ pub struct BackendLidarr<'a> {
 // the design does not say how often to poll. Leave the wait/cancellation to the
 // app, with one second between asks while a job is working.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a read refused "busy" waits its turn: the server admits one request at a time
+/// per account and gives Lidarr 30 seconds for a search.
+pub const READ_TURN_WAIT: Duration = Duration::from_secs(40);
 const MAX_POLLS: usize = 300;
 const TRANSIENT_POLL_RETRIES: usize = 3;
 
@@ -2669,7 +2672,7 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_read_can_retry_once_and_a_change_keeps_its_single_begin() {
+    fn a_busy_read_is_tried_again_and_a_change_keeps_its_single_begin() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         for busy in [
             Reply::Refused(account::Refusal::Busy { retry_after_seconds: None }),
@@ -2704,6 +2707,45 @@ mod tests {
             assert_eq!(changes.load(Ordering::Relaxed), 1);
             assert_eq!(pauses.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[test]
+    fn a_read_refused_busy_waits_its_turn_within_a_bound() {
+        // The server admits one request at a time per account: a search's second lookup is
+        // refused while the first is at Lidarr, which can take many seconds for a term it
+        // has not looked up before. The read waits its turn; it is not taken as nothing.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let busy = Reply::Refused(account::Refusal::Busy { retry_after_seconds: None });
+        for refusals in [5usize, 25] {
+            let reads = AtomicUsize::new(0);
+            let pauses = AtomicUsize::new(0);
+            let client = BackendLidarr::new(
+                message(Call::Status).head,
+                |_, _, _| {
+                    if reads.fetch_add(1, Ordering::Relaxed) == refusals {
+                        return transport(Answer::Status { lidarr: Availability::Ready });
+                    }
+                    Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() })
+                },
+                |_| Ok(()),
+                |wait, _| { assert_eq!(wait, POLL_INTERVAL); pauses.fetch_add(1, Ordering::Relaxed); Ok(()) },
+                || panic!("unexpected change"),
+            );
+            assert_eq!(client.status(), Ok(Availability::Ready), "after {refusals} refusals");
+            assert_eq!(pauses.load(Ordering::Relaxed), refusals);
+        }
+        // Refused for longer than any search may take: it gives up, saying busy.
+        let pauses = AtomicUsize::new(0);
+        let client = BackendLidarr::new(
+            message(Call::Status).head,
+            |_, _, _| Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() }),
+            |_| Ok(()),
+            |_, _| { pauses.fetch_add(1, Ordering::Relaxed); Ok(()) },
+            || panic!("unexpected change"),
+        );
+        assert_eq!(client.status(), Err(RequestError::Refused(Refusal::Busy)));
+        let waited = pauses.load(Ordering::Relaxed) as u64 * POLL_INTERVAL.as_secs();
+        assert_eq!(waited, READ_TURN_WAIT.as_secs());
     }
 
     #[test]

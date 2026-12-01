@@ -239,7 +239,15 @@ pub struct Outside {
     pub songs: Vec<(SongOffer, bool)>,
     pub artists: Vec<ArtistOffer>,
     pub albums: Vec<Offer>,
+    /// A lookup failed or ran out of time: the app offers to try again. Never shown as
+    /// "nothing was found".
+    pub failed: bool,
 }
+
+/// What a search says when its lookups failed and nothing was found.
+pub const COULD_NOT_LOOK: &str = "Couldn't look beyond your library just now.";
+/// What it says when some of its lookups failed and something was found.
+pub const PARTLY_LOOKED: &str = "Some of what's beyond your library couldn't be looked up just now.";
 
 /// Songs, artists and albums matching a search that aren't in the library. Songs come from
 /// MusicBrainz; artists and albums from Lidarr, which answers sooner. `publish` is handed
@@ -276,6 +284,7 @@ pub fn search(
                 .collect(),
             artists: artists.to_vec(),
             albums: albums.to_vec(),
+            failed: false,
         }
     };
     // Leave out what the library already has.
@@ -989,7 +998,9 @@ mod tests {
                 return Err(crate::http::Failure::Stopped);
             }
             let answer = self.routes.iter().find(|(part, _)| request.url.contains(part)).map(|(_, answer)| answer.clone()).unwrap_or_else(|| "[]".into());
-            Ok(crate::http::Response::new(200, Vec::new(), move || Ok(answer)))
+            // "!": the service failed (or ran out of time) for this one.
+            let status = if answer == "!" { 500 } else { 200 };
+            Ok(crate::http::Response::new(status, Vec::new(), move || Ok(answer)))
         }
 
         fn pause(&self, _: std::time::Duration) -> Result<(), crate::http::Failure> {
@@ -1030,6 +1041,29 @@ mod tests {
         assert_eq!((found.songs.len(), found.artists.len(), found.albums.len()), (1, 1, 1));
         // The artist found has no picture yet: what's found is shown while one is looked for.
         assert_eq!(published.iter().map(|stage| stage.note.as_str()).collect::<Vec<_>>(), ["Looking for songs beyond your library…", found.note.as_str()]);
+    }
+
+    #[test]
+    fn a_search_whose_lookups_failed_says_so_and_never_that_nothing_was_found() {
+        // Lidarr and MusicBrainz both failed (or ran out of time): not "nothing was found".
+        let failed = vec![("artist/lookup", "!".to_string()), ("album/lookup", "!".to_string()), ("recording?query", "!".to_string())];
+        let found = searching(failed, usize::MAX, "quiet band").0.unwrap();
+        assert!(found.failed);
+        assert_eq!(found.note, COULD_NOT_LOOK);
+        assert!(found.songs.is_empty() && found.artists.is_empty() && found.albums.is_empty());
+        // Only Lidarr's artists failed: what was found is shown, and that part is said to have failed.
+        let mut partly = quiet_band();
+        partly[0].1 = "!".into();
+        let found = searching(partly, usize::MAX, "quiet band").0.unwrap();
+        assert!(found.failed);
+        assert_eq!(found.note, PARTLY_LOOKED);
+        assert_eq!((found.songs.len(), found.albums.len()), (1, 1));
+        // Nothing failed and nothing was found: that is what it says.
+        let found = searching(vec![], usize::MAX, "quiet band").0.unwrap();
+        assert!(!found.failed);
+        assert_eq!(found.note, "Nothing else was found beyond your library.");
+        // And a search that ran its course is not marked.
+        assert!(!searching(quiet_band(), usize::MAX, "quiet band").0.unwrap().failed);
     }
 
     #[test]
