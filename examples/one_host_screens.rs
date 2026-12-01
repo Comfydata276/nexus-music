@@ -73,6 +73,9 @@ fn reset(window: &MainWindow, mini: &MiniPlayer) {
     app.set_queue_open(false);
     app.set_queue_over(false);
     app.set_queue_tab(0);
+    app.set_offline(false);
+    app.set_offline_label("Offline mode".into());
+    window.global::<Menu>().set_open(false);
     let view = window.global::<View>();
     view.set_loading(false);
     view.set_error("".into());
@@ -105,7 +108,6 @@ fn reset(window: &MainWindow, mini: &MiniPlayer) {
     settings.set_device_name("STUDY-DESKTOP".into());
     // The account signed in, as Settings names it (made up).
     settings.set_nexus_who("Alex Morgan (alex.morgan@example.org)".into());
-    #[cfg(not(w21_base))]
     settings.set_nexus_signed_in_as("alex.morgan@example.org".into());
     settings.set_nexus_live("".into());
     settings.set_sync_note("".into());
@@ -172,14 +174,12 @@ fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> boo
         "off-connect" => linked.set_open(true),
         "off-connect-long-who" => {
             window.global::<Settings>().set_nexus_who("Alexandra Morgan-Whitfield (alexandra.morgan-whitfield@riverside-listening.example.org)".into());
-            #[cfg(not(w21_base))]
             window.global::<Settings>().set_nexus_signed_in_as("alexandra.morgan-whitfield@riverside-listening-club.example.org".into());
             linked.set_open(true);
         }
         "off-connect-signed-out" => {
             window.global::<App>().set_nexus_signed_in(false);
             window.global::<Settings>().set_nexus_who("".into());
-            #[cfg(not(w21_base))]
             window.global::<Settings>().set_nexus_signed_in_as("".into());
             linked.set_open(true);
         }
@@ -194,6 +194,13 @@ fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> boo
             linked.set_chosen_device("STUDY-LAPTOP".into());
         }
         "off-mini" => mini.show().map(|_| ()).unwrap_or(()),
+        // The offline chip (W27): Offline mode switched on, and the server out of reach. The
+        // capture script clicks the chip for the "-menu" states.
+        "off-offline" | "off-offline-menu" => window.global::<App>().set_offline(true),
+        "off-unreachable" | "off-unreachable-menu" => {
+            window.global::<App>().set_offline(true);
+            window.global::<App>().set_offline_label("Can't reach server".into());
+        }
         #[cfg(not(w21_base))]
         other => return one_host(window, mini, other, wide),
         #[cfg(w21_base)]
@@ -304,7 +311,6 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
             nobody();
             player.set_playing(false);
             window.global::<Settings>().set_nexus_who("Alexandra Morgan-Whitfield (alexandra.morgan-whitfield@riverside-listening.example.org)".into());
-            #[cfg(not(w21_base))]
             window.global::<Settings>().set_nexus_signed_in_as("alexandra.morgan-whitfield@riverside-listening-club.example.org".into());
             linked.set_open(true);
         }
@@ -422,6 +428,30 @@ fn main() -> Result<(), slint::PlatformError> {
         let l = log.clone();
         linked.on_take_offer(move || l("take-offer".into()));
         linked.on_opened(move || log("opened".into()));
+        // The offline chip's menu, with the app's words (src/actions.rs, open_offline_menu).
+        let weak = window.as_weak();
+        window.global::<App>().on_offline_menu(move |x, y, _keyboard| {
+            let Some(window) = weak.upgrade() else { return };
+            let manual = window.global::<App>().get_offline_label() == "Offline mode";
+            let icons = window.global::<Icons>();
+            let entry = |id: &str, label: &str, icon: slint::Image| MenuEntry { id: id.into(), label: label.into(), icon, ..Default::default() };
+            let first = if manual {
+                entry("offline-off", "Turn off offline mode", icons.get_wifi_off())
+            } else {
+                entry("offline-retry", "Try again", icons.get_refresh_cw())
+            };
+            let menu = window.global::<Menu>();
+            menu.set_title(if manual { "Offline mode is on" } else { "Can't reach your server" }.into());
+            menu.set_entries(ModelRc::new(VecModel::from(vec![first, entry("offline-downloads", "Downloads", icons.get_download())])));
+            menu.set_x(x);
+            menu.set_y(y);
+            menu.set_cursor(-1);
+            menu.set_open(true);
+        });
+        let weak = window.as_weak();
+        window.global::<Menu>().on_dismissed(move || {
+            if let Some(window) = weak.upgrade() { window.global::<Menu>().set_open(false); }
+        });
     }
     let timer = slint::Timer::default();
     {
