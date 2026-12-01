@@ -3,7 +3,7 @@
 import { ListView, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { App, Player, Linked, HostDevice, Settings, View, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
+import { App, Player, Linked, HostDevice, Settings, View, Menu, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
 import { Icon, IconButton, Cover, Slider, LinkText, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton } from "widgets.slint";
 
 // Rows stop `gutter` short of a list's right edge, leaving the scrollbar a lane of its own.
@@ -599,14 +599,41 @@ export component TopBar inherits Rectangle {
         }
     }
 
-    Rectangle {
+    // The offline chip: it says why only downloads play, and opens what can be done about it.
+    offline-chip := Rectangle {
         visible: App.signed-in && App.offline;
         x: root.controls-left;
         y: (parent.height - self.height) / 2;
         height: 28px;
         width: offline-label.preferred-width + 24px;
         border-radius: 14px;
-        background: Theme.warm.with-alpha(0.16);
+        background: Theme.warm.with-alpha(chip-touch.has-hover || chip-keys.has-focus ? 0.26 : 0.16);
+        border-width: chip-keys.has-focus ? 1px : 0px;
+        border-color: Theme.warm;
+        accessible-role: button;
+        accessible-label: App.offline-label + ". Shows what you can do about it";
+        accessible-action-default => { App.offline-menu(self.absolute-position.x, self.absolute-position.y + self.height + 4px, true); }
+
+        chip-keys := FocusScope {
+            enabled: offline-chip.visible;
+            key-pressed(event) => {
+                // While its menu is open, the app's own keys move through it and take Enter.
+                if Menu.open {
+                    return reject;
+                }
+                if event.text == Key.Return || event.text == " " {
+                    App.offline-menu(offline-chip.absolute-position.x, offline-chip.absolute-position.y + offline-chip.height + 4px, true);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        chip-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { App.offline-menu(offline-chip.absolute-position.x, offline-chip.absolute-position.y + offline-chip.height + 4px, false); }
+        }
+
         offline-label := Text {
             text: App.offline-label;
             color: Theme.warm;

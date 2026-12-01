@@ -100,12 +100,92 @@ impl Controller {
         menu.set_entries(ModelRc::new(VecModel::from(entries.clone())));
         menu.set_x(x);
         menu.set_y(y);
+        // A menu opens with no entry under the keyboard, whatever the last one left.
+        menu.set_cursor(-1);
         menu.set_open(true);
         *self.menu.borrow_mut() = MenuState { target, root: entries, title: title.to_string() };
     }
 
+    /// The offline chip's menu, with the phone's words: with Offline mode on, turn it off or
+    /// go to Downloads; with the server out of reach, try again or go to Downloads.
+    pub(crate) fn open_offline_menu(&self, x: f32, y: f32, keyboard: bool) {
+        let manual = self.settings.borrow().offline;
+        if !manual && !self.unreachable.get() {
+            return;
+        }
+        let entry = |id: &str, label: &str, icon: slint::Image| ui::MenuEntry { id: id.into(), label: label.into(), icon, ..Default::default() };
+        let icons = self.ui.global::<ui::Icons>();
+        let first = if manual {
+            entry("offline-off", "Turn off offline mode", icons.get_wifi_off())
+        } else if self.retrying.get() {
+            // A try is out: it is not asked again until it is answered.
+            entry("offline-trying", "Trying again…", icons.get_refresh_cw())
+        } else {
+            entry("offline-retry", "Try again", icons.get_refresh_cw())
+        };
+        let title = if manual { "Offline mode is on" } else { "Can't reach your server" };
+        self.open_menu(Target::None, title, vec![first, entry("offline-downloads", "Downloads", icons.get_download())], x, y);
+        // From the keyboard, the first choice is the one Enter takes.
+        if keyboard {
+            self.move_menu_cursor(1);
+        }
+    }
+
     fn close_menu(&self) {
         self.ui.global::<ui::Menu>().set_open(false);
+    }
+
+    /// The offline chip's menu, if it is open and no longer fits what the chip says (the chip
+    /// gone, or saying something else now): closed.
+    pub(crate) fn close_stale_offline_menu(&self) {
+        let menu = self.ui.global::<ui::Menu>();
+        let first = self.menu.borrow().root.first().map(|entry| entry.id.to_string()).unwrap_or_default();
+        if !menu.get_open() || !first.starts_with("offline-") {
+            return;
+        }
+        let fits = if self.settings.borrow().offline {
+            first == "offline-off"
+        } else if !self.unreachable.get() {
+            false
+        } else if self.retrying.get() {
+            first == "offline-trying"
+        } else {
+            first == "offline-retry"
+        };
+        if !fits {
+            self.close_menu();
+        }
+    }
+
+    /// "Try again" on the offline chip: one ask of the server, shown on the chip while it is
+    /// out, and not asked again until it is answered. Found: back online, as always. Not
+    /// found: said, and the quiet retries go on.
+    fn retry_connection(self: &Rc<Self>) {
+        if self.retrying.get() || self.settings.borrow().offline {
+            return;
+        }
+        self.retrying.set(true);
+        self.ui.global::<ui::App>().set_offline_label(self.offline_label().into());
+        self.request(
+            |client| client.ping(),
+            |ctl, result| {
+                ctl.retrying.set(false);
+                match result {
+                    Ok(info) => {
+                        ctl.ui.global::<ui::App>().set_server_version(info.version.into());
+                        ctl.set_unreachable(false);
+                        ctl.came_online();
+                    }
+                    Err(error) => {
+                        crate::diagnostics::music_connection_failed(&error);
+                        ctl.set_unreachable(true);
+                        ctl.toast("Still can't reach your server");
+                    }
+                }
+                ctl.ui.global::<ui::App>().set_offline_label(ctl.offline_label().into());
+                ctl.close_stale_offline_menu();
+            },
+        );
     }
 
     /// Does what choosing `id` from the open menu would, if the menu offers it; either way
@@ -583,6 +663,22 @@ impl Controller {
     }
 
     fn menu_activated(self: &Rc<Self>, id: &str) {
+        match id {
+            "offline-off" => {
+                self.close_menu();
+                return self.switch_offline(false);
+            }
+            "offline-retry" => {
+                self.close_menu();
+                return self.retry_connection();
+            }
+            "offline-trying" => return self.close_menu(),
+            "offline-downloads" => {
+                self.close_menu();
+                return self.navigate(Route::Downloads);
+            }
+            _ => {}
+        }
         if let Some(artist) = id.strip_prefix("go-artist:") {
             self.close_menu();
             return self.navigate(Route::Artist(artist.to_string()));

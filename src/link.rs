@@ -12,7 +12,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveTurn, Ready},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Entry, Full, Handed, LiveAsk, Want},
     news::News,
@@ -95,6 +95,143 @@ pub(crate) struct Link {
     news: RefCell<News>,
     telling: RefCell<VecDeque<LivePeer>>,
     pub(crate) host: HostDrive,
+    /// The notice at the foot of Connect about something that just happened (core's `Say`):
+    /// its life is the app's (W27). The timer ends its reading time.
+    note: RefCell<Notes>,
+    note_timer: slint::Timer,
+}
+
+/// A notice in Connect, and what it was said about, to know when that has changed.
+#[derive(Debug, Clone, PartialEq)]
+struct LinkNote {
+    serial: u64,
+    said_ms: u64,
+    /// The device it names, and that device's line in the list when it was said, without
+    /// its age (`about_now`).
+    about: Option<(u64, String)>,
+    /// What this PC's player showed when it was said: the song and whether it played.
+    here: (String, bool),
+    /// Shown in an open Connect: its reading time has begun.
+    seen: bool,
+    /// "Moving what's playing to …": a move in progress, which lasts until the move ends.
+    moving: bool,
+}
+
+/// How long a notice about something that just happened stays to be read: 3 s and 80 ms a
+/// character, at least 8 s and at most 20 s. Counted from when it is first shown.
+fn reading_ms(words: &str) -> u64 {
+    (3_000 + 80 * words.chars().count() as u64).clamp(8_000, 20_000)
+}
+
+/// Changes within this long of a notice are the ones it reports (a move that just
+/// happened), not news that makes it stale.
+const NOTE_SETTLES_MS: u64 = 2_000;
+
+/// The most a "Moving…" notice is kept with no outcome said: a move ends, one way or the
+/// other, within core's `MOVE_MS`, and its outcome is said then (which replaces it).
+const MOVING_AT_MOST_MS: u64 = nexus_core::link::moving::MOVE_MS + 5_000;
+
+/// A device's line without the age core adds once its news is 50 s old ("Playing X (as of
+/// 52 seconds ago)"), which changes every second while the device does not.
+fn about_now(about: &str) -> &str {
+    match about.rfind(" (as of ") {
+        Some(at) if about.ends_with(" seconds ago)") => &about[..at],
+        _ => about,
+    }
+}
+
+/// Whether `words` are core's "Moving what's playing to <device>…".
+fn is_moving(words: &str) -> bool {
+    let marked = words::moving("\u{0}");
+    let (before, after) = marked.split_once('\u{0}').unwrap_or((marked.as_str(), ""));
+    words.len() > before.len() + after.len() && words.starts_with(before) && words.ends_with(after)
+}
+
+/// What the window is to do about the notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteDo {
+    /// Nothing changes.
+    Keep,
+    /// Show these words (already given) and, if any, run the timer: `(serial, ms)`.
+    Timer(Option<(u64, u64)>),
+    /// Take it away.
+    Clear,
+}
+
+/// The notice at the foot of Connect and its life. The window's side only shows the words
+/// and runs the one timer this asks for; every decision is here, where it is tested.
+#[derive(Debug, Default)]
+struct Notes {
+    note: Option<LinkNote>,
+    serial: u64,
+}
+
+impl Notes {
+    /// Core said `words`. `rows`: the list now, `(device, name, about)`; `here`: this PC's
+    /// song and whether it plays; `open`: whether Connect is open to show it.
+    fn say<'a>(&mut self, words: &str, rows: impl IntoIterator<Item = (u64, &'a str, &'a str)>, here: (&str, bool),
+        open: bool, now_ms: u64) -> NoteDo {
+        self.serial += 1;
+        // The device it is about: the longest name in the list the words contain.
+        let about = rows.into_iter().filter(|(_, name, _)| !name.is_empty() && words.contains(name))
+            .max_by_key(|(_, name, _)| name.len())
+            .map(|(device, _, about)| (device, about_now(about).to_string()));
+        let moving = is_moving(words);
+        self.note = Some(LinkNote {
+            serial: self.serial, said_ms: now_ms, about, here: (here.0.to_string(), here.1), seen: open, moving,
+        });
+        let ms = if moving { Some(MOVING_AT_MOST_MS) } else { open.then(|| reading_ms(words)) };
+        NoteDo::Timer(ms.map(|ms| (self.serial, ms)))
+    }
+
+    /// Connect was opened. A notice already read is not news; one said while Connect was
+    /// closed is shown now, and its reading time begins.
+    fn opened(&mut self, words: &str) -> NoteDo {
+        let Some(note) = self.note.as_mut() else { return NoteDo::Keep };
+        if note.moving {
+            return NoteDo::Keep;
+        }
+        if note.seen {
+            self.note = None;
+            return NoteDo::Clear;
+        }
+        note.seen = true;
+        NoteDo::Timer(Some((note.serial, reading_ms(words))))
+    }
+
+    /// The timer of notice `serial` ran out.
+    fn ran_out(&mut self, serial: u64) -> NoteDo {
+        if self.note.as_ref().is_some_and(|note| note.serial == serial) {
+            self.note = None;
+            NoteDo::Clear
+        } else {
+            NoteDo::Keep
+        }
+    }
+
+    /// The list or the player changed: the notice goes if what it speaks of has changed (a
+    /// move in progress goes by its outcome instead).
+    fn check<'a>(&mut self, rows: impl IntoIterator<Item = (u64, &'a str)>, here: (&str, bool), now_ms: u64) -> NoteDo {
+        let Some(note) = &self.note else { return NoteDo::Keep };
+        if note.moving || now_ms.saturating_sub(note.said_ms) < NOTE_SETTLES_MS {
+            return NoteDo::Keep;
+        }
+        let there = note.about.as_ref().is_some_and(|(device, then)| {
+            rows.into_iter().find(|(id, _)| id == device).is_none_or(|(_, about)| about_now(about) != then)
+        });
+        let changed_here = note.here.0 != here.0 || (!note.here.1 && here.1);
+        if there || changed_here {
+            self.note = None;
+            NoteDo::Clear
+        } else {
+            NoteDo::Keep
+        }
+    }
+
+    /// Taken away by a press or a change of account.
+    fn clear(&mut self) -> NoteDo {
+        if self.note.take().is_some() { NoteDo::Clear } else { NoteDo::Keep }
+    }
 }
 
 impl Link {
@@ -120,6 +257,8 @@ impl Link {
             news: RefCell::default(),
             telling: RefCell::default(),
             host: HostDrive::default(),
+            note: RefCell::default(),
+            note_timer: slint::Timer::default(),
         }
     }
 
@@ -296,7 +435,7 @@ impl Controller {
                 LiveEffect::PauseMarked(key) => self.link_turn(|device, turn| device.pause_marked(key, turn)),
                 LiveEffect::UndoMark(key) => self.undo_link_mark(key),
                 LiveEffect::Say(words) => {
-                    self.ui.global::<ui::Linked>().set_note(words.as_str().into());
+                    self.say_link_note(&words);
                     self.toast_note(words);
                 }
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
@@ -533,7 +672,76 @@ impl Controller {
         true
     }
 
+    /// A notice at the foot of Connect about something that just happened: shown for its
+    /// reading time once Connect shows it, and gone sooner when what it speaks of changes
+    /// (`Notes`, where every decision is made and tested).
+    fn say_link_note(self: &Rc<Self>, words: &str) {
+        let linked = self.ui.global::<ui::Linked>();
+        linked.set_note(words.into());
+        let now_ms = crate::nexus::link_now_ms();
+        let rows = self.link.device.as_ref().map(|device| device.borrow().rows(now_ms, &authorized)).unwrap_or_default();
+        let player = self.ui.global::<ui::Player>();
+        let todo = self.link.note.borrow_mut().say(
+            words,
+            rows.iter().map(|row| (row.peer.device.get(), row.name.as_str(), row.about.as_str())),
+            (player.get_track_id().as_str(), player.get_playing()),
+            linked.get_open(),
+            now_ms,
+        );
+        self.apply_note(todo);
+    }
+
+    /// Does what `Notes` decided.
+    fn apply_note(&self, todo: NoteDo) {
+        match todo {
+            NoteDo::Keep => {}
+            NoteDo::Clear => {
+                self.link.note_timer.stop();
+                self.ui.global::<ui::Linked>().set_note("".into());
+            }
+            NoteDo::Timer(None) => self.link.note_timer.stop(),
+            NoteDo::Timer(Some((serial, ms))) => {
+                self.link.note_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(ms), move || {
+                    crate::controller::with(|ctl| {
+                        let todo = ctl.link.note.borrow_mut().ran_out(serial);
+                        ctl.apply_note(todo);
+                    });
+                });
+            }
+        }
+    }
+
+    fn clear_link_note(&self) {
+        let todo = self.link.note.borrow_mut().clear();
+        self.apply_note(todo);
+        // (Words set by anything else are not left behind either.)
+        if !self.ui.global::<ui::Linked>().get_note().is_empty() {
+            self.apply_note(NoteDo::Clear);
+        }
+    }
+
+    /// Connect was opened: a notice it has shown before goes; one said while it was closed is
+    /// shown now and read from now.
+    fn link_note_opened(&self) {
+        let words = self.ui.global::<ui::Linked>().get_note();
+        let todo = self.link.note.borrow_mut().opened(&words);
+        self.apply_note(todo);
+    }
+
+    /// The notice goes as soon as what it speaks of has changed.
+    fn check_link_note(&self, rows: &[LiveRow], now_ms: u64) {
+        let player = self.ui.global::<ui::Player>();
+        let todo = self.link.note.borrow_mut().check(
+            rows.iter().map(|row| (row.peer.device.get(), row.about.as_str())),
+            (player.get_track_id().as_str(), player.get_playing()),
+            now_ms,
+        );
+        self.apply_note(todo);
+    }
+
     fn link_choose(self: &Rc<Self>, key: &str, pause: bool) {
+        // Another device chosen: what was said of the last choice is past.
+        self.clear_link_note();
         let peer = self.link.rows.borrow().iter().find(|(place, _)| key == place).map(|(_, peer)| *peer);
         let Some(peer) = peer else { return self.toast_note(words::STEERING_VIEW_CHANGED) };
         self.link_turn(|device, turn| {
@@ -565,6 +773,7 @@ impl Controller {
     }
 
     pub(crate) fn link_let_go(self: &Rc<Self>) {
+        self.clear_link_note();
         if let Some(device) = &self.link.device {
             device.borrow_mut().let_go();
             self.show_link();
@@ -585,7 +794,7 @@ impl Controller {
                 post(|ctl| ctl.resume_shared_queue_if_running());
             }
             self.link.devices.borrow_mut().clear();
-            self.ui.global::<ui::Linked>().set_note("".into());
+            self.clear_link_note();
             self.link_let_go();
         }
         let global = self.ui.global::<ui::Linked>();
@@ -612,11 +821,17 @@ impl Controller {
             return;
         }
         let linked = self.ui.global::<ui::Linked>();
-        linked.on_opened(|| crate::nexus::request_link_devices());
+        linked.on_opened(|| {
+            // Connect opened: a notice it showed before is not news; one said while it was
+            // closed is read from now.
+            crate::controller::with(|ctl| ctl.link_note_opened());
+            crate::nexus::request_link_devices();
+        });
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });
         linked.on_stop_steering(|| { crate::controller::with(Controller::link_let_go); });
         linked.on_play_here(|| {
+            crate::controller::with(|ctl| ctl.clear_link_note());
             crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
                 let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
                 device.play_here(nonce, turn)
@@ -627,6 +842,7 @@ impl Controller {
             // host); "This computer": the music is taken here; the offer: a start here.
             linked.on_pick(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
             linked.on_pick_here(|| {
+                crate::controller::with(|ctl| ctl.clear_link_note());
                 crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
                     let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
                     device.play_here(nonce, turn)
@@ -691,6 +907,7 @@ impl Controller {
                 name: row.name.as_str().into(), detail: detail(row.id, &row.name).into(),
                 about: words::NOT_HERE.into(), ..Default::default()
             }));
+        self.check_link_note(&rows, now_ms);
         let host_view = one_host().then(|| self.show_host(device, now_ms, &roster, &kinds, &detail)).flatten();
         if let Some(host_keys) = host_view {
             // One-host mode: the steering properties stay empty; the new screens read the host.
@@ -1370,6 +1587,138 @@ fn undo_mark_file(path: &Path, stamp: &str, key: MarkKey, installed: &InstalledM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notice_is_read_for_eight_seconds_and_longer_for_longer_words() {
+        assert_eq!(reading_ms("Pocket Phone couldn't play that. Still playing here."), 8_000);
+        let long = "That hadn't reached Pocket Phone when checked. Still playing here; Pocket Phone may yet start.";
+        assert_eq!(reading_ms(long), 3_000 + 80 * long.chars().count() as u64);
+        assert_eq!(reading_ms(&"word ".repeat(100)), 20_000);
+    }
+
+    const PHONE: u64 = 7;
+    const TABLET: u64 = 8;
+    const REFUSED: &str = "Pocket Phone couldn't play that. Still playing here.";
+
+    /// The list as `Notes` reads it: (device, name, about).
+    fn listed<'a>(phone: &'a str, tablet: &'a str) -> Vec<(u64, &'a str, &'a str)> {
+        vec![(PHONE, "Pocket Phone", phone), (TABLET, "Pocket Phone Mini", tablet)]
+    }
+
+    fn abouts<'a>(rows: &[(u64, &'a str, &'a str)]) -> Vec<(u64, &'a str)> {
+        rows.iter().map(|(device, _, about)| (*device, *about)).collect()
+    }
+
+    #[test]
+    fn a_notice_goes_when_what_it_speaks_of_changes_and_not_while_it_reports_it() {
+        let rows = listed("Playing Song A", "Nothing playing");
+        let here = ("s1", true);
+        let mut notes = Notes::default();
+        // Said with Connect open: its reading time runs from now.
+        assert_eq!(notes.say(REFUSED, rows.clone(), here, true, 1_000), NoteDo::Timer(Some((1, 8_000))));
+        // The device it names is the longest name the words contain: the phone, not the
+        // tablet whose name also starts "Pocket Phone".
+        assert_eq!(notes.note.as_ref().unwrap().about, Some((PHONE, "Playing Song A".into())));
+        // Unchanged: it stays (its reading time ends it).
+        assert_eq!(notes.check(abouts(&rows), here, 60_000), NoteDo::Keep);
+        // Within its first two seconds a change is the one it reports: it stays.
+        assert_eq!(notes.check(Vec::new(), ("s2", true), 2_500), NoteDo::Keep);
+        // Another device's change is not news about this one.
+        assert_eq!(notes.check(abouts(&listed("Playing Song A", "Playing Song C")), here, 4_000), NoteDo::Keep);
+        // A pause here is not news about another device.
+        assert_eq!(notes.check(abouts(&rows), ("s1", false), 4_000), NoteDo::Keep);
+        // The device's news growing old (core adds its age once it is 50 s old, and the age
+        // changes every second) is not the device doing something else (round 2, MUST 2).
+        for age in [50, 51, 52, 90] {
+            let old = format!("Playing Song A (as of {age} seconds ago)");
+            assert_eq!(notes.check(vec![(PHONE, old.as_str())], here, 4_000 + age), NoteDo::Keep, "{old}");
+        }
+        // The device gone from the list, or playing something else: it goes.
+        assert_eq!(notes.check(vec![(TABLET, "Nothing playing")], here, 4_000), NoteDo::Clear);
+        assert!(notes.note.is_none());
+        notes.say(REFUSED, rows.clone(), here, true, 10_000);
+        assert_eq!(notes.check(vec![(PHONE, "Playing Song B (as of 61 seconds ago)")], here, 14_000), NoteDo::Clear);
+        // Said when the device's news was already old, the same news later is still the same.
+        notes.say(REFUSED, vec![(PHONE, "Pocket Phone", "Paused on Song A (as of 55 seconds ago)")], here, true, 20_000);
+        assert_eq!(notes.check(vec![(PHONE, "Paused on Song A (as of 58 seconds ago)")], here, 23_000), NoteDo::Keep);
+        assert_eq!(notes.check(vec![(PHONE, "Paused on Song A")], here, 24_000), NoteDo::Keep);
+        // Other music here, or music started here: it goes.
+        assert_eq!(notes.check(vec![(PHONE, "Paused on Song A")], ("s2", true), 25_000), NoteDo::Clear);
+        notes.say(REFUSED, rows.clone(), ("s1", false), true, 30_000);
+        assert_eq!(notes.check(abouts(&rows), ("s1", true), 33_000), NoteDo::Clear);
+        // A notice naming no device in the list goes only by the player here and its time.
+        notes.say("Couldn't make random numbers, so linking is off.", rows.clone(), here, true, 40_000);
+        assert_eq!(notes.note.as_ref().unwrap().about, None);
+        assert_eq!(notes.check(Vec::new(), here, 44_000), NoteDo::Keep);
+    }
+
+    /// Round 2 (LATER 7): the life of a notice as the window lives it, step by step: the
+    /// timer of an earlier notice does not end a later one; a press clears; Connect opened
+    /// again clears a notice it has shown, and a notice said while it was closed is read
+    /// from when Connect shows it (LATER 6).
+    #[test]
+    fn a_notice_is_read_once_shown_and_its_timer_ends_only_itself() {
+        let rows = listed("Playing Song A", "Nothing playing");
+        let here = ("s1", true);
+        let mut notes = Notes::default();
+        assert_eq!(notes.say(REFUSED, rows.clone(), here, true, 0), NoteDo::Timer(Some((1, 8_000))));
+        let later = "That took too long to reach Pocket Phone, so nothing was moved. Still playing here.";
+        assert_eq!(notes.say(later, rows.clone(), here, true, 3_000), NoteDo::Timer(Some((2, reading_ms(later)))));
+        // The first notice's timer (stopped by the window, and guarded here) ends nothing.
+        assert_eq!(notes.ran_out(1), NoteDo::Keep);
+        assert!(notes.note.is_some());
+        assert_eq!(notes.ran_out(2), NoteDo::Clear);
+        assert_eq!(notes.ran_out(2), NoteDo::Keep);
+        // A press (another device, Play here, Stop steering, an account) clears it.
+        notes.say(REFUSED, rows.clone(), here, true, 20_000);
+        assert_eq!(notes.clear(), NoteDo::Clear);
+        assert_eq!(notes.clear(), NoteDo::Keep);
+        // Shown, then Connect closed and opened again: it was read; it goes.
+        notes.say(REFUSED, rows.clone(), here, true, 30_000);
+        assert_eq!(notes.opened(REFUSED), NoteDo::Clear);
+        // Said while Connect was closed: no reading time yet, however long it waits ...
+        assert_eq!(notes.say(REFUSED, rows.clone(), here, false, 40_000), NoteDo::Timer(None));
+        assert_eq!(notes.check(abouts(&rows), here, 400_000), NoteDo::Keep);
+        // ... Connect opened: it is shown, and read from now.
+        let serial = notes.serial;
+        assert_eq!(notes.opened(REFUSED), NoteDo::Timer(Some((serial, 8_000))));
+        // Opened again later: it has been read now.
+        assert_eq!(notes.opened(REFUSED), NoteDo::Clear);
+        // Unseen, it still goes if what it speaks of changes meanwhile.
+        notes.say(REFUSED, rows.clone(), here, false, 500_000);
+        assert_eq!(notes.check(vec![(PHONE, "Playing Song B")], here, 510_000), NoteDo::Clear);
+        assert_eq!(notes.opened(REFUSED), NoteDo::Keep);
+    }
+
+    /// Round 2 (LATER 3): "Moving … to <device>…" is a move in progress: it is not read out
+    /// and does not go by the device's line changing mid-move; it goes when the move's
+    /// outcome is said (which replaces it), by a press, or at the latest when a move must
+    /// have ended.
+    #[test]
+    fn a_move_in_progress_lasts_until_the_move_ends() {
+        let rows = listed("Playing Song A", "Nothing playing");
+        let here = ("s1", true);
+        let moving = words::moving("Pocket Phone");
+        assert!(is_moving(&moving));
+        assert!(is_moving(&words::moving("this computer")));
+        assert!(!is_moving(REFUSED));
+        assert!(!is_moving(&words::moving("")));
+        let mut notes = Notes::default();
+        assert_eq!(notes.say(&moving, rows.clone(), here, true, 0), NoteDo::Timer(Some((1, MOVING_AT_MOST_MS))));
+        assert!(MOVING_AT_MOST_MS > nexus_core::link::moving::MOVE_MS);
+        // Mid-move the phone takes the queue and this PC stops: still moving.
+        assert_eq!(notes.check(vec![(PHONE, "In the middle of something…")], ("s1", false), 12_000), NoteDo::Keep);
+        assert_eq!(notes.check(vec![(PHONE, "Playing Song A")], ("", false), 20_000), NoteDo::Keep);
+        // Connect opened mid-move: it stays.
+        assert_eq!(notes.opened(&moving), NoteDo::Keep);
+        // Said while Connect was closed, it is bounded all the same.
+        let mut closed = Notes::default();
+        assert_eq!(closed.say(&moving, rows.clone(), here, false, 0), NoteDo::Timer(Some((1, MOVING_AT_MOST_MS))));
+        // The outcome replaces it, and is read as any notice.
+        let outcome = "Playing on Pocket Phone.";
+        assert_eq!(notes.say(outcome, rows.clone(), here, true, 25_000), NoteDo::Timer(Some((2, 8_000))));
+        assert_eq!(notes.ran_out(1), NoteDo::Keep);
+    }
 
     fn seen(playing: bool, queue: u64, act: Option<u64>) -> Seen {
         Seen { playing, queue, has: true, act: act.and_then(Act::new) }

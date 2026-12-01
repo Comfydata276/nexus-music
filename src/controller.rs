@@ -386,6 +386,8 @@ pub struct Controller {
     pub sending: RefCell<Vec<crate::offline::Pending>>,
     /// The server isn't answering.
     pub unreachable: Cell<bool>,
+    /// "Try again" from the offline chip is asking the server now (W27).
+    pub retrying: Cell<bool>,
     pub reconnect_timer: slint::Timer,
     /// Waits before asking again for a song whose stream stopped arriving.
     pub retry_timer: slint::Timer,
@@ -582,6 +584,7 @@ impl Controller {
             pending: RefCell::default(),
             sending: RefCell::default(),
             unreachable: Cell::new(false),
+            retrying: Cell::new(false),
             reconnect_timer: slint::Timer::default(),
             retry_timer: slint::Timer::default(),
             import_report: RefCell::new(None),
@@ -2974,6 +2977,21 @@ impl Controller {
         self.apply_page(data, scroll);
     }
 
+    /// Offline mode switched on or off by the person: from Settings' switch or from the
+    /// offline chip's menu, by the one path (linking, sharing and Requests follow it).
+    pub(crate) fn switch_offline(self: &Rc<Self>, on: bool) {
+        let changed = self.settings.borrow().offline != on;
+        crate::nexus::offline_is(on);
+        if changed && on {
+            self.shared_session_changed();
+            diagnostics::offline_changed(true);
+        }
+        self.set_offline_mode(on);
+        if changed && !on {
+            diagnostics::offline_changed(false);
+        }
+    }
+
     pub fn apply_page(self: &Rc<Self>, mut data: PageData, scroll: f32) {
         let view = self.ui.global::<ui::View>();
         // A search is shown through whichever of its chips is chosen; everything it found is
@@ -3969,6 +3987,9 @@ impl Controller {
                 window.set_maximized(!window.is_maximized());
             });
         });
+        app.on_offline_menu(|x, y, keyboard| {
+            with(|ctl| ctl.open_offline_menu(x, y, keyboard));
+        });
         app.on_window_close(|| {
             // The same as closing it any other way: to the tray, or quit, as set.
             with(|ctl| ctl.ui.window().dispatch_event(slint::platform::WindowEvent::CloseRequested));
@@ -4404,18 +4425,7 @@ impl Controller {
             });
         });
         settings.on_set_offline(|on| {
-            with(|ctl| {
-                let changed = ctl.settings.borrow().offline != on;
-                crate::nexus::offline_is(on);
-                if changed && on {
-                    ctl.shared_session_changed();
-                    diagnostics::offline_changed(true);
-                }
-                ctl.set_offline_mode(on);
-                if changed && !on {
-                    diagnostics::offline_changed(false);
-                }
-            });
+            with(|ctl| ctl.switch_offline(on));
         });
         settings.on_change_songs_folder(|| {
             with(|ctl| ctl.change_songs_folder());

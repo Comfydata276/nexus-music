@@ -200,12 +200,26 @@ impl Controller {
         let manual = self.settings.borrow().offline;
         let app = self.ui.global::<ui::App>();
         app.set_offline(manual || self.unreachable.get());
-        app.set_offline_label(if manual { "Offline mode" } else { "Can't reach server" }.into());
+        app.set_offline_label(self.offline_label().into());
+        // The chip's menu is about what the chip says: it goes with the chip, or when the chip
+        // comes to say something else.
+        self.close_stale_offline_menu();
         self.ui.global::<ui::Settings>().set_offline(manual);
         // Songs that can't be played right now are shown dimmed.
         self.rebuild_tracks();
         self.sync_queue();
         self.sync_history();
+    }
+
+    /// What the offline chip says.
+    pub(crate) fn offline_label(&self) -> &'static str {
+        if self.settings.borrow().offline {
+            "Offline mode"
+        } else if self.retrying.get() {
+            "Trying again…"
+        } else {
+            "Can't reach server"
+        }
     }
 
     /// Turns offline mode on or off.
@@ -305,7 +319,7 @@ impl Controller {
     }
 
     /// The server is reachable: send what was held back, and top up downloaded playlists.
-    fn came_online(self: &Rc<Self>) {
+    pub(crate) fn came_online(self: &Rc<Self>) {
         self.flush_pending();
         self.covers.retry_failed(self);
         self.resume_waiting();
