@@ -269,6 +269,7 @@ impl LiveDevice {
         if sounding && let Some(side) = self.host.as_mut() && side.arriving.is_some_and(|(arriving, ..)| Some(arriving) == act) {
             side.arriving = None;
         }
+        self.sync_selection();
     }
 
     /// The line client's status (`LineEffect::Show`), handed on by the app: a server with
@@ -323,6 +324,7 @@ impl LiveDevice {
         if !stopped {
             // Declined: the claim resumes; the stop is handed again on a later turn.
             self.host_rule_mut()?.stop_declined(act);
+            self.sync_selection();
             return None;
         }
         // A stop not handed through `host_stop_due` is handed now, if it is due.
@@ -376,6 +378,7 @@ impl LiveDevice {
         if let Some(rule) = self.host_rule_mut() {
             rule.ended();
         }
+        self.sync_selection();
         let name = from.and_then(|device| self.host.as_ref().and_then(|side| side.names.get(&device).cloned())).unwrap_or_default();
         out.push(LiveEffect::Say(words::did_not_start_here(&name, self.here)));
     }
@@ -586,6 +589,7 @@ impl LiveDevice {
                 side.arriving_stop_sent = false;
             }
         }
+        self.sync_selection();
     }
 
     /// A take ("This phone") loaded here: a deliberate start, its age from the press (4.7). Its
@@ -601,6 +605,7 @@ impl LiveDevice {
                 side.arriving_stop_sent = false;
             }
         }
+        self.sync_selection();
     }
 
     /// What a follower's press sent to the host came to (4.6), for the line under the

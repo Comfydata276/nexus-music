@@ -195,6 +195,8 @@ struct Dev {
     policy: State,
     /// What the app last told the device about its player: (intends, sounding).
     told: (bool, bool),
+    /// The activation the app last saw (a pause is not told for one core has just made).
+    told_act: Option<Act>,
     works: VecDeque<AskId>,
     pulls: VecDeque<AskId>,
     marks: VecDeque<MarkRequest>,
@@ -309,7 +311,7 @@ impl World {
             let player = Player { style, gapless: i % 2 == 0, ..Player::default() };
             Dev {
                 device, player, place: place(i), sock: None,
-                policy: State::default(), told: (false, false),
+                policy: State::default(), told: (false, false), told_act: None,
                 works: VecDeque::new(), pulls: VecDeque::new(), marks: VecDeque::new(), pauses: VecDeque::new(),
                 beaten_by: None,
             }
@@ -441,15 +443,19 @@ impl World {
         let now = self.now;
         let dev = &mut self.devs[i];
         let now_told = (dev.player.intends, dev.player.sounding);
+        let act = dev.device.host_rule().and_then(|rule| rule.act());
+        // As the Windows app has it: a paused move loaded here holds; it was not paused.
+        let core_made = act.is_some() && act != dev.told_act;
         if now_told != dev.told {
             if now_told.1 != dev.told.1 {
                 dev.device.host_sounding(now_told.1);
             }
-            if !now_told.0 && dev.told.0 {
+            if !now_told.0 && dev.told.0 && !core_made {
                 dev.device.host_paused();
             }
             dev.told = now_told;
         }
+        dev.told_act = dev.device.host_rule().and_then(|rule| rule.act());
         if let Some(state) = dev.device.host_report(now) {
             dev.policy = state;
             if let Some(sock) = dev.sock.as_mut() {
@@ -1517,6 +1523,23 @@ fn the_live_device_survey() {
 }
 
 /// By hand: one sequence, traced (`NEXUS_HARNESS_TRACE=1`).
+/// C26, found by H5's first long run (seed 106219): a follower's Play waits for the paused
+/// host while that host gives its music here paused; the paused move lands (this device shows
+/// itself) and the old host's line closes. The press is resolved under its own words and
+/// offer, which stay: they were cleared at once when the selection lagged the rule.
+#[test]
+fn a_press_out_when_a_paused_move_lands_here_keeps_its_words() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [Press(1), Rest, Pause(1), Pick(1, 0), FPause(0), DeliverPeer(1, 0), FPlay(0), Finish(0)] {
+        world.apply(action).unwrap();
+    }
+    let press = world.expected.and_then(|expect| expect.press);
+    world.apply(Close(1)).unwrap();
+    assert_eq!(world.devs[0].device.host_trouble_press(), press, "the words are the press's");
+    world.apply(Rest).unwrap();
+}
+
 #[test]
 #[ignore]
 fn the_live_device_traced() {

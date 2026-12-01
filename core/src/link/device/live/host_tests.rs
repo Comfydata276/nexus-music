@@ -485,8 +485,10 @@ fn a_take_begun_while_following() {
     assert!(matches!(phone_node.player.applies.last(), Some((Command::AdoptPaused(_), Who::Here))));
     let state = phone_node.device.host_report(NOW).unwrap();
     assert!(state.holding && state.deliberate && state.started_at_ms == Some(pressed));
-    // Shown stays with the PC until the word names the phone.
-    assert_eq!(phone_node.device.steering(), Some("Den"));
+    // C26: holding its own take, the phone shows itself (section 6 had the PC until the word
+    // names the phone).
+    assert_eq!(phone_node.device.steering(), None);
+    assert_eq!(phone_node.device.host_view(NOW, &|_, _| true).unwrap().shown, Shown::Here);
 }
 
 /// Section 6: a give whose taker's word arrives before its answer. The PC gives; the judge's
