@@ -127,18 +127,30 @@ fn a_first_open_that_fails_is_asked_for_again_whatever_came_before() {
 /// One step of the search over what the app, the person, the network and the server do.
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    /// Sign in as this account (signing out of another first), and want the line.
+    /// Sign in as this account (signing out first), and want the line as the world does.
     Name(u64),
     /// Sign out.
     Retire,
     /// The open under way fails this way.
     OpenFails(Fails),
-    /// The open under way is refused with this status (not a 5xx).
+    /// Refused with this status and a body the client cannot read (a proxy's).
     Refused(u16),
+    /// Refused with the server's own "busy, come back in this many seconds" (429).
+    Busy(u64),
+    /// Refused with the server's "this session has ended" (401): the person is signed out.
+    SessionEnded,
+    /// The open under way, or the Ready line, sends something that is not a frame.
+    Malformed,
+    /// The hello the client asked after a 404 is answered: with the live line, or without.
+    Hello(bool),
     /// The open under way reaches Ready.
     OpenSucceeds,
     /// The Ready line is lost this long after its Ready.
     Lost(u64),
+    /// A late Closed for a line that has already been replaced.
+    Stale,
+    /// The Ready line goes on this long (the server's heartbeats keep it heard).
+    Hold(u64),
     Offline(bool),
     Network(bool),
     /// The app wants the line (steering), or not.
@@ -148,30 +160,83 @@ enum Step {
     Pass(u64),
 }
 
-const STEPS: [Step; 22] = [
+const STEPS: [Step; 33] = [
     Step::Name(10), Step::Name(11), Step::Retire,
     Step::OpenFails(Fails::Refused), Step::OpenFails(Fails::Dropped), Step::OpenFails(Fails::Silent),
-    Step::Refused(403), Step::Refused(404),
-    Step::OpenSucceeds, Step::OpenSucceeds,
-    Step::Lost(20), Step::Lost(6_000), Step::Lost(61_000),
+    Step::Refused(401), Step::Refused(403), Step::Refused(404), Step::Busy(5), Step::Busy(45), Step::SessionEnded,
+    Step::Malformed, Step::Hello(true), Step::Hello(false),
+    Step::OpenSucceeds, Step::OpenSucceeds, Step::OpenSucceeds,
+    Step::Lost(20), Step::Lost(6_000), Step::Lost(61_000), Step::Stale,
     Step::Offline(true), Step::Offline(false), Step::Network(false), Step::Network(true),
-    Step::Wanted(false), Step::Wanted(true), Step::Reconnect,
-    Step::Pass(700), Step::Pass(20_000),
+    Step::Wanted(false), Step::Wanted(true), Step::Reconnect, Step::Pass(700),
+    Step::Hold(61_000), Step::Lost(6_000), Step::Pass(11 * 60_000),
 ];
+
+/// The search's own model of whether the line is wanted, kept apart from the client's.
+#[derive(Debug)]
+struct Model {
+    signed_in: bool,
+    offline: bool,
+    network: bool,
+    wanted: bool,
+    supported: bool,
+    /// The damping's count as the model keeps it, and when the last young death was.
+    young: u32,
+    young_at: u64,
+}
+
+impl Model {
+    fn wants(&self) -> bool {
+        self.signed_in && !self.offline && self.network && self.wanted && self.supported
+    }
+}
 
 struct World {
     client: Client,
     scope: Option<AppScope>,
     now: u64,
-    wanted: bool,
+    model: Model,
     /// The open asked for and not yet failed or Ready, and whether it was upgraded.
     opening: Option<(LinePermit, bool)>,
     ready: Option<(LineId, u64)>,
+    /// A line already replaced, for a stale callback.
+    old: Option<LineId>,
+    hello: Option<u64>,
+    chance: Seeded,
+    /// Two lines open or opening at once.
+    twice: Option<String>,
 }
 
 impl World {
-    fn new() -> Self {
-        Self { client: Client::default(), scope: None, now: 1, wanted: true, opening: None, ready: None }
+    fn new(seed: u64) -> Self {
+        let model = Model { signed_in: false, offline: false, network: true, wanted: true, supported: true, young: 0, young_at: 0 };
+        Self {
+            client: Client::default(), scope: None, now: 1, model, opening: None, ready: None, old: None, hello: None,
+            chance: Seeded(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), twice: None,
+        }
+    }
+
+    /// A given with random bytes, so the back-off's spread is drawn.
+    fn given(&mut self) -> Given {
+        let mut bytes = [0; 32];
+        for byte in &mut bytes {
+            *byte = self.chance.below(256) as u8;
+        }
+        Given { random: Some(Random::new(bytes)), ..given() }
+    }
+
+    fn line(&mut self, event: LineEvent) -> LineUpdate {
+        let given = self.given();
+        let update = self.client.line_happened(event, self.now, &given);
+        self.take(&update);
+        update
+    }
+
+    fn happened(&mut self, event: Happened) -> LineUpdate {
+        let given = self.given();
+        let update = self.client.happened_with_line(event, self.now, &given);
+        self.take(&update);
+        update
     }
 
     fn take(&mut self, update: &LineUpdate) {
@@ -180,66 +245,100 @@ impl World {
                 LineEffect::Cancel { line } => {
                     if self.opening.is_some_and(|(permit, _)| permit.line == *line) {
                         self.opening = None;
+                        self.old = Some(*line);
                     }
                     if self.ready.is_some_and(|(ready, _)| ready == *line) {
                         self.ready = None;
+                        self.old = Some(*line);
                     }
                 }
-                LineEffect::Open { permit, .. } => self.opening = Some((*permit, false)),
+                LineEffect::Open { permit, .. } => {
+                    if self.opening.is_some() || self.ready.is_some() {
+                        self.twice.get_or_insert(format!("an open while another line is open or opening: {permit:?}"));
+                    }
+                    self.opening = Some((*permit, false));
+                }
                 _ => {}
+            }
+        }
+        for thing in &update.things {
+            if let Do::Ask(ask) = thing && ask.url.ends_with(proto::HELLO) {
+                self.hello = Some(ask.id);
             }
         }
     }
 
     fn configure(&mut self) {
         let Some(scope) = self.scope else { return };
-        let update = drive(&mut self.client, self.now, LineEvent::Configure {
-            scope, steering: self.wanted, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+        self.line(LineEvent::Configure {
+            scope, steering: self.model.wanted, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
         });
-        self.take(&update);
     }
 
-    fn tick(&mut self) {
-        if let Some(scope) = self.scope {
-            let update = drive(&mut self.client, self.now, LineEvent::Tick { scope });
-            self.take(&update);
+    fn reject(&mut self, status: u16, body: Vec<u8>) -> bool {
+        let Some((permit, false)) = self.opening else { return false };
+        assert!(self.client.waits_for_line(permit, self.now).is_some());
+        self.line(LineEvent::Rejected { line: permit.line, status, body: AnswerBody::new(body) });
+        true
+    }
+
+    /// Applies a step and keeps the model's damping: (the most the step may make the gap
+    /// before a reopen it schedules, the gap it must make when a line died young).
+    fn apply(&mut self, step: Step) -> (u64, Option<u64>) {
+        let ready = self.ready;
+        let most = self.act(step);
+        let mut young = None;
+        if let Some((line, since)) = ready && self.ready.is_none_or(|(now, _)| now != line) {
+            let lived = self.now.saturating_sub(since);
+            if lived >= line::REOPEN_STABLE_MS {
+                // A line that held a minute clears the count, however it ended.
+                self.model.young = 0;
+            } else if lived >= line::REOPEN_SETTLED_MS && matches!(step, Step::Lost(_) | Step::Malformed) {
+                if self.now.saturating_sub(self.model.young_at) >= line::REOPEN_QUIET_MS {
+                    self.model.young = 0;
+                }
+                self.model.young += 1;
+                self.model.young_at = self.now;
+                young = Some(line::REOPEN_FIRST_MS.saturating_mul(1 << (self.model.young - 1).min(16)).min(line::REOPEN_MAX_MS));
+            }
         }
+        (most, young)
     }
 
-    fn apply(&mut self, step: Step) {
+    fn act(&mut self, step: Step) -> u64 {
         let now = self.now;
+        let mut most = line::REOPEN_MAX_MS;
         match step {
             Step::Name(account) => {
-                if self.scope.is_some() {
-                    self.client.stop_with_line();
-                }
+                self.client.stop_with_line();
                 self.scope = Some(start(&mut self.client, account, true));
+                // What the server said of the live line is kept for the run (a sign-in does not
+                // ask again; the apps check it on their own clocks).
+                self.model = Model { signed_in: true, offline: false, network: true, young: 0, ..self.model };
                 self.opening = None;
                 self.ready = None;
+                self.hello = None;
                 self.configure();
             }
             Step::Retire => {
-                if self.scope.take().is_some() {
-                    self.client.stop_with_line();
-                }
+                self.client.stop_with_line();
+                self.scope = None;
+                self.hello = None;
+                self.model = Model { signed_in: false, network: true, young: 0, ..self.model };
                 self.opening = None;
                 self.ready = None;
             }
             Step::OpenFails(how) => {
-                let Some((permit, upgraded)) = self.opening else { return };
-                let scope = self.scope.unwrap();
+                let Some((permit, upgraded)) = self.opening else { return most };
                 match how {
                     Fails::Refused if !upgraded => {
-                        assert!(self.client.waits_for_line(permit, now).is_some());
-                        let update = drive(&mut self.client, now, LineEvent::Rejected { line: permit.line, status: 503, body: AnswerBody::new(Vec::new()) });
-                        self.take(&update);
+                        self.reject(503, Vec::new());
                     }
                     Fails::Refused | Fails::Dropped => {
                         if !upgraded {
                             upgrade(&mut self.client, permit, now);
                         }
-                        let update = drive(&mut self.client, now, LineEvent::Closed { line: permit.line });
-                        self.take(&update);
+                        self.line(LineEvent::Closed { line: permit.line });
                     }
                     Fails::Silent => {
                         if !upgraded {
@@ -247,20 +346,52 @@ impl World {
                             self.opening = Some((permit, true));
                         }
                         self.now = now + line::OPEN_WITHIN_MS;
-                        let _ = scope;
-                        self.tick();
+                        if let Some(scope) = self.scope {
+                            self.line(LineEvent::Tick { scope });
+                        }
                     }
                 }
-                self.opening = self.opening.filter(|(open, _)| open.line != permit.line || matches!(how, Fails::Silent));
             }
             Step::Refused(status) => {
-                let Some((permit, false)) = self.opening else { return };
-                assert!(self.client.waits_for_line(permit, now).is_some());
-                let update = drive(&mut self.client, now, LineEvent::Rejected { line: permit.line, status, body: AnswerBody::new(Vec::new()) });
-                self.take(&update);
+                if self.reject(status, b"<html>not the server</html>".to_vec()) {
+                    most = line::REOPEN_REFUSED_MAX_MS;
+                }
+            }
+            Step::Busy(seconds) => {
+                let body = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::Busy { retry_after_seconds: account::Wait::new(seconds) })).unwrap();
+                if self.reject(429, body) {
+                    most = most.max(seconds * 1_000);
+                }
+            }
+            Step::SessionEnded => {
+                let body = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::NotSignedIn(NotSignedIn::SessionEnded))).unwrap();
+                if self.reject(401, body) {
+                    self.model.signed_in = false;
+                    self.scope = None;
+                    self.hello = None;
+                }
+            }
+            Step::Malformed => {
+                let line = match (self.opening, self.ready) {
+                    (Some((permit, true)), _) => permit.line,
+                    (_, Some((line, _))) => line,
+                    _ => return most,
+                };
+                self.line(LineEvent::Malformed { line });
+            }
+            Step::Hello(live) => {
+                // (Offline, the client takes no answer: Offline is no to everything but a sign-out.)
+                if self.model.offline || !self.model.network {
+                    return most;
+                }
+                let (Some(ask), Some(scope)) = (self.hello.take(), self.scope) else { return most };
+                let has = if live { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
+                let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), scope.backend, SPEAKS, has).unwrap();
+                self.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) });
+                self.model.supported = live;
             }
             Step::OpenSucceeds => {
-                let Some((permit, upgraded)) = self.opening.take() else { return };
+                let Some((permit, upgraded)) = self.opening.take() else { return most };
                 if upgraded {
                     let mut text = std::str::from_utf8(READY).unwrap().to_owned();
                     if permit.line.line_generation != 1 {
@@ -276,7 +407,7 @@ impl World {
                 self.ready = Some((permit.line, now));
             }
             Step::Lost(age) => {
-                let Some((line, since)) = self.ready else { return };
+                let Some((line, since)) = self.ready else { return most };
                 // The server's heartbeats keep the line heard meanwhile.
                 let mut at = now;
                 while at + 30_000 < since + age {
@@ -284,53 +415,98 @@ impl World {
                     super::text(&mut self.client, line, at, HEARTBEAT);
                 }
                 self.now = now.max(since + age);
-                let update = drive(&mut self.client, self.now, LineEvent::Closed { line });
-                self.take(&update);
+                self.line(LineEvent::Closed { line });
+            }
+            Step::Hold(ms) => {
+                let Some((line, _)) = self.ready else { return most };
+                let mut at = now;
+                while at + 30_000 <= now + ms {
+                    at += 30_000;
+                    super::text(&mut self.client, line, at, HEARTBEAT);
+                }
+                self.now = now + ms;
+                if let Some(scope) = self.scope {
+                    self.line(LineEvent::Tick { scope });
+                }
+            }
+            Step::Stale => {
+                if let Some(line) = self.old {
+                    self.line(LineEvent::Closed { line });
+                }
             }
             Step::Offline(on) => {
-                let update = self.client.happened_with_line(Happened::Offline(on), now, &given());
-                self.take(&update);
+                // Offline drops what was asked (the hello among it).
+                if on {
+                    self.hello = None;
+                }
+                self.happened(Happened::Offline(on));
+                if self.scope.is_some() {
+                    self.model.offline = on;
+                }
             }
             Step::Network(up) => {
-                let update = self.client.happened_with_line(Happened::Network { up }, now, &given());
-                self.take(&update);
+                self.happened(Happened::Network { up });
+                self.model.network = up;
             }
             Step::Wanted(wanted) => {
-                self.wanted = wanted;
+                self.model.wanted = wanted;
                 self.configure();
             }
             Step::Reconnect => {
                 if let Some(scope) = self.scope {
-                    let update = drive(&mut self.client, now, LineEvent::Reconnect { scope });
-                    self.take(&update);
+                    self.line(LineEvent::Reconnect { scope });
                 }
             }
             Step::Pass(ms) => {
                 self.now = now + ms;
-                self.tick();
+                if let Some(scope) = self.scope {
+                    self.line(LineEvent::Tick { scope });
+                }
             }
         }
         if self.ready.is_some_and(|(line, _)| !self.client.line_is_live(line, self.now)) {
             self.ready = None;
         }
+        most
     }
 }
 
-/// C27's rule, after every step: an account signed in and wanting the line always has a line
-/// open or opening, or a reopen scheduled, no sooner than three quarters of a second away;
-/// nothing is open or scheduled when signed out, Offline, without the network, or not wanted.
-fn check(world: &World, before: Option<u64>) -> Result<(), String> {
+/// The rule, after every step, against the search's own model: an account signed in and
+/// wanting the line has a line open or opening, or a reopen scheduled between three quarters
+/// of a second (or the server's own wait) and the step's ceiling away; nothing is open or
+/// scheduled when the model says the line is not wanted; never two lines at once.
+fn check(world: &World, before: Option<u64>, step: Step, (most, young): (u64, Option<u64>)) -> Result<(), String> {
     let look = world.client.line_look();
-    if look.wanting && look.connection.is_none() && look.reopen_at.is_none_or(|due| due <= look.at_ms) {
+    let wants = world.model.wants();
+    if let Some(twice) = &world.twice {
+        return Err(twice.clone());
+    }
+    if look.wanting != wants {
+        return Err(format!("the client says wanted {}, the model {wants}: {:?} {look:?}", look.wanting, world.model));
+    }
+    if wants && look.connection.is_none() && look.reopen_at.is_none_or(|due| due <= look.at_ms) {
         return Err(format!("wanted, and nothing open or scheduled: {look:?}"));
     }
-    if !look.wanting && (look.connection.is_some() || look.reopen_at.is_some()) {
+    if !wants && (look.connection.is_some() || look.reopen_at.is_some()) {
         return Err(format!("not wanted, yet open or scheduled: {look:?}"));
     }
-    if let Some(due) = look.reopen_at.filter(|due| Some(*due) != before)
-        && due < look.at_ms + line::REOPEN_FIRST_MS * 3 / 4
-    {
-        return Err(format!("a reopen sooner than the back-off allows: {look:?}"));
+    if let Some(due) = look.reopen_at.filter(|due| Some(*due) != before) {
+        let least = match step {
+            Step::Busy(seconds) => seconds * 1_000,
+            _ => line::REOPEN_FIRST_MS * 3 / 4,
+        };
+        if due < look.at_ms + least {
+            return Err(format!("a reopen sooner than the back-off allows: {look:?}"));
+        }
+        if due > look.at_ms + most {
+            return Err(format!("a reopen later than the ceiling ({most} ms): {look:?}"));
+        }
+        // A line that came back whole and died young: exactly the damping's gap, less the spread.
+        if let Some(gap) = young.filter(|_| world.model.wants())
+            && !(look.at_ms + gap - gap / 4..=look.at_ms + gap).contains(&due)
+        {
+            return Err(format!("young death {} of the model: the gap should be {gap} ms: {look:?}", world.model.young));
+        }
     }
     Ok(())
 }
@@ -349,21 +525,58 @@ impl Seeded {
 
 fn run(seed: u64, length: usize) -> Result<(), (Vec<Step>, String)> {
     let mut chance = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut world = World::new();
+    let mut world = World::new(seed);
     let mut steps = Vec::new();
     for _ in 0..length {
         let step = STEPS[chance.below(STEPS.len())];
         steps.push(step);
         let before = world.client.line_look().reopen_at;
-        world.apply(step);
-        check(&world, before).map_err(|why| (steps.clone(), why))?;
+        let made = world.apply(step);
+        check(&world, before, step, made).map_err(|why| (steps.clone(), why))?;
     }
     Ok(())
 }
 
-/// The rule over random sequences of name, retire, opens that fail or succeed, lost lines,
-/// Offline, the network, wanting the line or not, Reconnect and time passing. The search stops
-/// at `NEXUS_REOPEN_SEQUENCES` sequences (default 20,000) of 40 steps, or 60 seconds.
+/// Replays fixed steps through the search's world and check.
+fn replay(steps: &[Step]) -> Result<(), String> {
+    let mut world = World::new(7);
+    for (i, step) in steps.iter().enumerate() {
+        let before = world.client.line_look().reopen_at;
+        let made = world.apply(*step);
+        check(&world, before, *step, made).map_err(|why| format!("step {i} {step:?}: {why}"))?;
+    }
+    Ok(())
+}
+
+/// C28, review 1, through the search's model: a line that held Ready a minute clears the
+/// damping however it ends (Offline, the network, no longer wanted), and an old count is
+/// forgotten after ten quiet minutes; so the first young death after either is followed in a
+/// second, not after the old count's 2 to 60 seconds.
+#[test]
+fn the_damping_is_cleared_by_a_line_that_held_a_minute_however_it_ended_and_by_quiet() {
+    use Step::*;
+    let flaps = [Name(10), OpenSucceeds, Lost(6_000), Pass(700), OpenSucceeds, Lost(6_000), Pass(2_000), OpenSucceeds];
+    for (name, end) in [
+        ("Offline", vec![Offline(true), Offline(false)]),
+        ("the network", vec![Network(false), Network(true)]),
+        ("no longer wanted", vec![Wanted(false), Wanted(true)]),
+    ] {
+        let mut steps = flaps.to_vec();
+        steps.extend([Hold(61_000)]);
+        steps.extend(end);
+        steps.extend([OpenSucceeds, Lost(6_000)]);
+        replay(&steps).unwrap_or_else(|why| panic!("{name}: {why}"));
+    }
+    let mut steps = flaps.to_vec();
+    steps.extend([Lost(6_000), Pass(11 * 60_000), OpenSucceeds, Lost(6_000)]);
+    replay(&steps).unwrap_or_else(|why| panic!("quiet: {why}"));
+}
+
+/// The rule over random sequences of name, retire, opens that fail, are refused (readable or
+/// not, busy, session ended) or succeed, the hello's answer, lost and malformed lines, stale
+/// callbacks, Offline, the network, wanting the line or not, Reconnect and time passing, with
+/// the back-off's random spread drawn. The search stops at `NEXUS_REOPEN_SEQUENCES` sequences
+/// (default 20,000) of 40 steps, or 60 seconds, and must reach its count.
 #[test]
 fn a_signed_in_account_that_wants_the_line_always_has_one_open_or_a_reopen_scheduled() {
     let sequences: u64 = std::env::var("NEXUS_REOPEN_SEQUENCES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
@@ -425,4 +638,46 @@ fn a_line_that_keeps_dying_young_backs_off_and_one_that_lives_resets_it() {
     permit = opening(&drive(&mut client, due, LineEvent::Tick { scope }));
     let (failed, update) = fail(&mut client, scope, permit, due, Fails::Dropped);
     assert_eq!(update.next_ms.unwrap() - failed, 4_000);
+}
+
+/// C28, review 2: a refusal that will not change by itself (a proxy's 403 or a 401 the client
+/// cannot read) backs off to fifteen minutes and is shown "unavailable"; a server that is down
+/// (502) or busy stays within a minute (or its own wait); the person signed in stays signed in.
+/// The server's own 401 (`session_ended`, a revoked or ended session) signs the person out
+/// and is not retried. Prints the numbers.
+#[test]
+fn a_refusal_that_will_not_change_backs_off_to_fifteen_minutes_and_a_401_from_the_server_signs_out() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let mut permit = steer(&mut client, scope);
+    let mut now = 1;
+    let mut gaps = Vec::new();
+    for status in [403, 401, 403, 403, 403, 403, 403, 403, 403, 403, 403, 403] {
+        assert!(client.waits_for_line(permit, now).is_some());
+        let refused = drive(&mut client, now, LineEvent::Rejected { line: permit.line, status, body: AnswerBody::new(b"<html>proxy</html>".to_vec()) });
+        assert!(refused.things.is_empty() && client.app_session().is_some(), "still signed in");
+        assert_eq!(client.line_look().connection, None);
+        let due = refused.next_ms.unwrap();
+        gaps.push((due - now) / 1_000);
+        now = due;
+        permit = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
+    }
+    eprintln!("a refusal that will not change, the gaps (s): {gaps:?}");
+    assert_eq!(gaps, [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 900, 900]);
+    // The server down behind the proxy (502): back within a minute.
+    assert!(client.waits_for_line(permit, now).is_some());
+    let down = drive(&mut client, now, LineEvent::Rejected { line: permit.line, status: 502, body: AnswerBody::new(Vec::new()) });
+    assert_eq!(down.next_ms.unwrap() - now, line::REOPEN_MAX_MS);
+    assert!(down.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Reopening, .. })));
+
+    // The server's own 401: signed out, told, nothing retried.
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let permit = steer(&mut client, scope);
+    assert!(client.waits_for_line(permit, 1).is_some());
+    let body = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::NotSignedIn(NotSignedIn::SessionEnded))).unwrap();
+    let ended = drive(&mut client, 1, LineEvent::Rejected { line: permit.line, status: 401, body: AnswerBody::new(body) });
+    assert!(ended.things.iter().any(|step| matches!(step, Do::Show(shown) if shown.sign_in.state == SignInState::ForcedOut)));
+    assert!(client.app_session().is_none());
+    assert_eq!(ended.next_ms, None);
 }

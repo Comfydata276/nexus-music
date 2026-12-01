@@ -540,3 +540,32 @@ fn a_judging_line_that_had_its_first_word_resets_the_back_off() {
     let drop = drive(&mut client, cut, LineEvent::Closed { line: open.line });
     assert_eq!(drop.next_ms, Some(cut + line::REOPEN_FIRST_MS), "back in a second after the first word");
 }
+
+/// C28 (review 5): a host whose five-second report watchdog keeps tripping (its reports are
+/// stuck) reopens a second after each trip, as before C27, so a host in the middle of a move
+/// is back inside the judge's ten seconds; the trips do not count against the server, and an
+/// ordinary young death after them is still followed in a second.
+#[test]
+fn the_report_watchdog_reopens_in_a_second_every_time_and_is_not_damped() {
+    let (mut client, scope, mut open) = start_host(u64::MAX, play(1, 0));
+    let mut now = 1;
+    let mut gaps = Vec::new();
+    for _ in 0..5 {
+        ready(&mut client, open, now);
+        send(&word(&mut client, open.line, now + 1, 1, 0));
+        // Nothing is written: the report is owed from the first word.
+        let trip = now + 1 + 5_000;
+        let overdue = drive(&mut client, trip, LineEvent::Tick { scope });
+        assert!(cancelled(&overdue, open.line));
+        gaps.push(overdue.next_ms.unwrap() - trip);
+        now = overdue.next_ms.unwrap();
+        open = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
+    }
+    assert_eq!(gaps, [1_000; 5], "a second after every trip");
+    // A judging line the server cuts after three seconds: counted, and the first is a second.
+    ready(&mut client, open, now);
+    send(&word(&mut client, open.line, now + 1, 1, 0));
+    let cut = now + 3_000;
+    let lost = drive(&mut client, cut, LineEvent::Closed { line: open.line });
+    assert_eq!(lost.next_ms.unwrap() - cut, 1_000, "the first young death after the trips");
+}

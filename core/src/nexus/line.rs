@@ -46,6 +46,11 @@ pub const REOPEN_STABLE_MS: u64 = 60_000;
 /// restarts the backoff (C25: a host that drops has ten seconds to come back). Lines in a row
 /// that do so and die before `REOPEN_STABLE_MS` start it at 1, 2, 4 ... 60 seconds (C27).
 pub const REOPEN_SETTLED_MS: u64 = 5_000;
+/// The damping's count is forgotten after this long with no line dying young (C28).
+pub const REOPEN_QUIET_MS: u64 = 10 * 60_000;
+/// The ceiling of the back-off for a refusal that will not change by itself (a proxy's 401 or
+/// 403): fifteen minutes (C28). A server that is down (no answer, 502, 503) stays at a minute.
+pub const REOPEN_REFUSED_MAX_MS: u64 = 15 * 60_000;
 
 pub fn head_headers(head: &RequestHead) -> [(&'static str, String); 2] {
     [

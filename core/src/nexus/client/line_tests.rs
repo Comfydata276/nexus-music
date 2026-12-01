@@ -238,8 +238,9 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
     let busy = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::Busy { retry_after_seconds: account::Wait::new(9) })).unwrap();
     let throttled = drive(&mut client, 3_005, LineEvent::Rejected { line: third.line, status: 429, body: AnswerBody::new(busy) });
     assert!(cancelled(&throttled, third.line));
-    assert_eq!(throttled.next_ms, Some(7_005));
-    let mut next = 7_005;
+    // C28: the server's nine seconds are honoured (the series alone would wait four).
+    assert_eq!(throttled.next_ms, Some(12_005));
+    let mut next = 12_005;
     for (status, delay) in [(502, 8_000), (408, 16_000), (503, 32_000), (429, 60_000), (500, 60_000)] {
         let retry = opening(&drive(&mut client, next, LineEvent::Tick { scope }));
         assert!(matches!(client.waits_for_line(retry, next), Some(LineSend::Upgrade(_))));
@@ -561,8 +562,11 @@ fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
         let result = drive(&mut client, 2, LineEvent::Rejected { line: request.line, status, body: AnswerBody::new(body) });
         assert!(cancelled(&result, request.line));
         assert!(result.things.is_empty());
-        // C27: asked for again on the back-off (it was "unavailable" until a Reconnect).
-        assert!(result.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Reopening, .. })));
+        // C27: asked for again. C28: a refusal that will not change by itself is shown
+        // "unavailable" (its long back-off), a 503 "reopening"; the same words.
+        let shown = if status >= 500 { LineStatus::Reopening } else { LineStatus::Unavailable };
+        assert!(result.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status, .. } if *status == shown)), "{status}");
+        assert!(client.line_look().reopen_at.is_some());
         assert!(matches!(client.live.as_ref().unwrap().reach, Reach::Up));
         assert_eq!(client.shown.as_ref(), Some(&baseline));
         request = opening(&drive(&mut client, 3, LineEvent::Reconnect { scope }));

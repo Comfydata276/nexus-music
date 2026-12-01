@@ -494,13 +494,29 @@ pub(super) struct LiveLine {
     reopen_at: Option<u64>,
     // The next reopen's delay while lines keep failing; None starts a series at a second.
     retry_delay: Option<u64>,
-    // Lines in a row that came back whole and then died within a minute (C27's damping).
+    // Lines in a row that came back whole and then died within a minute (C27's damping), and
+    // when the last of them died: the count is forgotten after a quiet `REOPEN_QUIET_MS` (C28).
     young: u32,
+    young_at: u64,
+    // The series is of refusals that will not change by themselves (C28): its ceiling is long.
+    refused: bool,
     serial: u64,
     generation: u64,
     cancelled: Option<LineId>,
     terminal_closed: bool,
     shown: Option<LineStatus>,
+}
+
+/// Why a line ended or an open failed, for the back-off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lost {
+    /// The server or the way to it: dropped, silent, malformed, or refused with 408, 429 or 5xx.
+    Failed,
+    /// Refused in a way that will not change by itself: a proxy's 401 or 403, a 404 or 405
+    /// while the hello still says the server links, an answer that is not the server's.
+    Refused,
+    /// This client's own report watchdog (one-host: reports owed five seconds and not written).
+    Watchdog,
 }
 
 /// The first reopen after the `young`th line in a row that came back whole and died within a
@@ -531,12 +547,19 @@ impl LiveLine {
 
     fn cancel(&mut self) {
         if let Some(connection) = self.connection.take() {
+            // A line that held Ready a minute clears the damping, however it ended (C28).
+            if let ConnState::Ready { ready_since, .. } = connection.state
+                && self.at_ms.saturating_sub(ready_since) >= line::REOPEN_STABLE_MS
+            {
+                self.young = 0;
+            }
             self.cancelled = Some(connection.id);
         }
         self.discard_frames(|_| true);
         self.attempt = false;
         self.reopen_at = None;
         self.retry_delay = None;
+        self.refused = false;
     }
 
     fn discard_frames(&mut self, discard: impl Fn(&PendingFrame) -> bool) {
@@ -609,7 +632,9 @@ impl LiveLine {
         self.resume_after_leave();
     }
 
-    fn retry(&mut self, given: &Given) {
+    /// The next reopen: the series' delay less up to a quarter at random, and never sooner than
+    /// a server's `Retry-After`. The series doubles up to `ceiling`.
+    fn retry(&mut self, given: &Given, ceiling: u64, at_least_ms: u64) {
         let delay = self.retry_delay.unwrap_or(line::REOPEN_FIRST_MS);
         let spread = delay / 4;
         let jitter = given.random.as_ref().map_or(0, |random| {
@@ -617,13 +642,14 @@ impl LiveLine {
             bytes.copy_from_slice(&random.0[..8]);
             u64::from_be_bytes(bytes) % (spread + 1)
         });
-        self.reopen_at = Some(self.at_ms.saturating_add(delay - jitter));
-        self.retry_delay = Some((delay * 2).min(line::REOPEN_MAX_MS));
+        self.reopen_at = Some(self.at_ms.saturating_add((delay - jitter).max(at_least_ms)));
+        self.retry_delay = Some(delay.saturating_mul(2).min(ceiling));
     }
 
     /// The line is lost, or an open failed before Ready: it is asked for again on the back-off,
     /// whatever came before (C27: an open that failed before any Ready was never retried).
-    fn lost(&mut self, given: &Given, retryable: bool) {
+    /// `retry_after_ms`: a server's own wait (`Busy`), honoured as the least.
+    fn lost(&mut self, given: &Given, why: Lost, retry_after_ms: u64) {
         if self.host_mut().is_some_and(|host| host.closing.is_some()) {
             self.finish_leave();
             return;
@@ -637,24 +663,32 @@ impl LiveLine {
         let judged = self.connection.as_ref().and_then(|conn| conn.host.as_ref()).is_some_and(|host| host.status == LineJudging::Judging);
         let whole = judged || lived.is_some_and(|ms| ms >= line::REOPEN_SETTLED_MS);
         let series = self.retry_delay;
+        // `cancel` also clears the damping for a line that lived a minute.
         self.cancel();
-        if !retryable {
-            return;
-        }
-        self.retry_delay = if lived.is_some_and(|ms| ms >= line::REOPEN_STABLE_MS) {
-            // It lived a minute: back in a second.
+        // An old count is forgotten after a quiet stretch with no line dying young (C28).
+        if self.at_ms.saturating_sub(self.young_at) >= line::REOPEN_QUIET_MS {
             self.young = 0;
-            None
-        } else if whole {
+        }
+        self.retry_delay = match why {
+            // This client's own five-second report watchdog closed a stuck line (a host in the
+            // middle of a move has ten seconds at the judge): back in a second, not counted.
+            Lost::Watchdog => None,
+            _ if lived.is_some_and(|ms| ms >= line::REOPEN_STABLE_MS) => None,
             // Back in a second after it came back whole, however long the outage before (C25);
             // but each such line in a row that dies within a minute doubles that (C27).
-            self.young = self.young.saturating_add(1);
-            Some(young_delay(self.young))
-        } else {
-            // Failed before Ready, or dropped at once: the series goes on.
-            series
+            _ if whole => {
+                self.young = self.young.saturating_add(1);
+                self.young_at = self.at_ms;
+                Some(young_delay(self.young))
+            }
+            // A refusal that will not change by itself: the series goes on, up to the long ceiling.
+            Lost::Refused => series,
+            // Failed before Ready, or dropped at once: the series goes on, within a minute.
+            Lost::Failed => series.map(|delay| delay.min(line::REOPEN_MAX_MS)),
         };
-        self.retry(given);
+        self.refused = why == Lost::Refused;
+        let ceiling = if self.refused { line::REOPEN_REFUSED_MAX_MS } else { line::REOPEN_MAX_MS };
+        self.retry(given, ceiling, retry_after_ms.min(line::REOPEN_REFUSED_MAX_MS));
     }
 
     fn fetch_all(&mut self) {
@@ -1021,8 +1055,8 @@ impl Client {
                 LineEvent::Rejected { line, status, body } if self.line.accepts(line) && self.line.opening_sent() => {
                     self.reject_line(status, body, given, &mut update.things);
                 }
-                LineEvent::Closed { line } if self.line.accepts(line) => self.line.lost(given, true),
-                LineEvent::Malformed { line } if self.line.accepts(line) => self.line.lost(given, true),
+                LineEvent::Closed { line } if self.line.accepts(line) => self.line.lost(given, Lost::Failed, 0),
+                LineEvent::Malformed { line } if self.line.accepts(line) => self.line.lost(given, Lost::Failed, 0),
                 LineEvent::Text { line, body } if self.line.accepts(line) => self.line_text(body, given, &mut update),
                 LineEvent::Peer { line, peer } => {
                     if self.line_is_live(line, at_ms) && self.peer_mode_ready() {
@@ -1052,10 +1086,13 @@ impl Client {
             self.line.finish_leave();
         } else if self.line.connection.as_ref().is_some_and(|conn| match conn.state {
             ConnState::Opening { deadline, .. } => at >= deadline,
-            ConnState::Ready { heard, .. } => at >= heard.saturating_add(line::SILENCE_MS)
-                || conn.host.as_ref().is_some_and(|host| host.closing.is_none() && host.report_due().is_some_and(|due| at >= due)),
+            ConnState::Ready { heard, .. } => at >= heard.saturating_add(line::SILENCE_MS),
         }) {
-            self.line.lost(given, true);
+            self.line.lost(given, Lost::Failed, 0);
+        } else if self.line.connection.as_ref().and_then(|conn| conn.host.as_ref())
+            .is_some_and(|host| host.closing.is_none() && host.report_due().is_some_and(|due| at >= due))
+        {
+            self.line.lost(given, Lost::Watchdog, 0);
         }
         self.line.discard_frames(|frame| at >= frame.expires);
         if let Some(host) = self.line.host_mut() && host.pending.is_some_and(|p| at >= p.expires) {
@@ -1064,19 +1101,24 @@ impl Client {
     }
 
     fn reject_line(&mut self, status: u16, body: AnswerBody, given: &Given, things: &mut Vec<Do>) {
+        let answer = outcome(account::read_reply::<SignedOut>(status, &body.0));
         if matches!(status, 408 | 429 | 500..=599) {
-            self.line.lost(given, true);
+            // The server's own wait, when it says one (C28).
+            let wait = match answer {
+                Outcome::Refused(Why::Busy { seconds: Some(seconds) }, _) => seconds.saturating_mul(1_000),
+                _ => 0,
+            };
+            self.line.lost(given, Lost::Failed, wait);
             return;
         }
-        let answer = outcome(account::read_reply::<SignedOut>(status, &body.0));
         if matches!(answer, Outcome::Refused(Why::SessionEnded | Why::DataPutBack | Why::Incompatible { .. }, _)) {
             self.line.cancel();
             self.apply_line_outcome(answer, given, things);
             return;
         }
-        // Any other refusal is asked again on the back-off (C27); a 404 or 405 also asks whether
-        // the server still links devices, and a no there ends the series.
-        self.line.lost(given, true);
+        // Any other refusal is asked again (C27), on its own long back-off (C28); a 404 or 405
+        // also asks whether the server still links devices, and a no there ends the series.
+        self.line.lost(given, Lost::Refused, 0);
         if matches!(status, 404 | 405) && let Some(scope) = self.line.policy.as_ref().map(|policy| policy.scope) {
             self.check_line_hello(scope, things);
         }
@@ -1089,7 +1131,7 @@ impl Client {
 
     fn line_text(&mut self, body: AnswerBody, given: &Given, update: &mut LineUpdate) {
         let Ok(frame) = ServerFrame::read(&body.0) else {
-            self.line.lost(given, true);
+            self.line.lost(given, Lost::Failed, 0);
             return;
         };
         let Some(conn) = self.line.connection.as_mut() else { return };
@@ -1112,12 +1154,12 @@ impl Client {
                 return;
             }
             let ServerFrame::Ready(ready) = frame else {
-                self.line.lost(given, true);
+                self.line.lost(given, Lost::Failed, 0);
                 return;
             };
             let device = self.live.as_ref().and_then(|live| live.saved.as_ref()).and_then(|saved| DeviceId::new(saved.device));
             let Some(device) = device.filter(|device| ready.places.find(ready.place).is_some_and(|own| own.device == *device)) else {
-                self.line.lost(given, true);
+                self.line.lost(given, Lost::Failed, 0);
                 return;
             };
             conn.state = ConnState::Ready { place: ready.place, device, places: ready.places.clone(), ready_since: at, heard: at, sent: at };
@@ -1138,14 +1180,14 @@ impl Client {
         let ConnState::Ready { place, device, places, heard, .. } = &mut conn.state else { return };
         *heard = at;
         match frame {
-            ServerFrame::Ready(_) => self.line.lost(given, true),
+            ServerFrame::Ready(_) => self.line.lost(given, Lost::Failed, 0),
             ServerFrame::Host(word) => {
                 let Some(host) = &mut conn.host else {
-                    self.line.lost(given, true);
+                    self.line.lost(given, Lost::Failed, 0);
                     return;
                 };
                 if word.seen > host.latest_grant() {
-                    self.line.lost(given, true);
+                    self.line.lost(given, Lost::Failed, 0);
                     return;
                 }
                 host.check_first_word(id, at, &mut update.effects);
@@ -1160,7 +1202,7 @@ impl Client {
             }
             ServerFrame::Places(new) => {
                 if new.places.find(*place).is_none_or(|own| own.device != *device) {
-                    self.line.lost(given, true);
+                    self.line.lost(given, Lost::Failed, 0);
                     return;
                 }
                 *places = new.places.clone();
@@ -1303,7 +1345,8 @@ impl Client {
             match self.line.connection.as_ref().map(|conn| &conn.state) {
                 Some(ConnState::Opening { .. }) => LineStatus::Opening,
                 Some(ConnState::Ready { .. }) => LineStatus::Ready,
-                None if self.line.reopen_at.is_some() => LineStatus::Reopening,
+                // A refusal that will not change by itself is "unavailable" (C28; the same words).
+                None if self.line.reopen_at.is_some() && !self.line.refused => LineStatus::Reopening,
                 None => LineStatus::Unavailable,
             }
         };
@@ -1326,7 +1369,7 @@ impl Client {
         }
         let line = *id;
         let Some((seq, serial)) = host.seq.checked_add(1).zip(self.line.serial.checked_add(1)) else {
-            self.line.lost(given, true);
+            self.line.lost(given, Lost::Failed, 0);
             return;
         };
         let permit = LinePermit { line, serial };
