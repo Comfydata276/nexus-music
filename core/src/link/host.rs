@@ -259,7 +259,16 @@ struct Current {
     id: LineId,
     judging: Judging,
     newest: Option<Word>,
+    /// When the newest word arrived: an owed claim holds off its stop for at most
+    /// [`OWED_HOLD_MS`] from then.
+    newest_at: u64,
 }
+
+/// The most an owed claim holds off a stop, from the arrival of the word that would make it
+/// (C31 round 2, the lead's number): the line's own limit for writing a report, inside the
+/// design's three seconds. A healthy line has written the claim and been answered well inside
+/// it; a line whose writes are stuck while words still arrive stops the device after it.
+pub const OWED_HOLD_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Dropped {
@@ -298,6 +307,9 @@ pub struct Rule {
     /// The last state handed to the line claimed its activation.
     claimed: bool,
     renew_at: Option<u64>,
+    /// The latest time this rule was told (a word, a tick, a report, the car): what the owed
+    /// claim's hold is measured by.
+    clock: u64,
 }
 
 fn newer(line: LineId, than: LineId) -> bool {
@@ -312,7 +324,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0 }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -335,13 +347,14 @@ impl Rule {
 
     /// What the line heard. A word or a write for a line that is not current changes nothing.
     pub fn heard(&mut self, heard: Heard, now_ms: u64) {
+        self.clock = self.clock.max(now_ms);
         match heard {
             Heard::Ready(line) => {
                 if self.line.as_ref().is_none_or(|current| newer(line, current.id)) {
                     if let Some(old) = self.line.take() {
                         self.drop_line(old, now_ms);
                     }
-                    self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None });
+                    self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None, newest_at: now_ms });
                     self.leave = false;
                 }
             }
@@ -359,6 +372,7 @@ impl Rule {
                 // The first word, even after the five seconds, turns judging on.
                 current.judging = Judging::Yes;
                 current.newest = Some(word);
+                current.newest_at = now_ms;
                 self.dropped = None;
             }
             Heard::Closed(line) => {
@@ -433,6 +447,7 @@ impl Rule {
     /// The car's connection, as the phone sees it (4.9): connecting takes effect at once,
     /// disconnecting after five seconds of staying so.
     pub fn car(&mut self, connected: bool, now_ms: u64) {
+        self.clock = self.clock.max(now_ms);
         self.car.connected = connected;
         if connected {
             self.car.gone_since = None;
@@ -452,6 +467,7 @@ impl Rule {
 
     /// Time passed: the car's five seconds, the renewal, a held view's ten seconds.
     pub fn tick(&mut self, now_ms: u64) {
+        self.clock = self.clock.max(now_ms);
         if self.car.gone_since.is_some_and(|since| now_ms >= since.saturating_add(CAR_GONE_MS)) {
             self.car = Car::default();
             self.owed = true;
@@ -475,7 +491,20 @@ impl Rule {
             self.car.gone_since.map(|since| since.saturating_add(CAR_GONE_MS)),
             self.renew_at.filter(|_| self.renewing()),
             self.dropped.map(|dropped| dropped.at_ms.saturating_add(HELD_MS)),
+            self.hold_until(),
         ].into_iter().flatten().min()
+    }
+
+    /// While a claim of the activation playing is owed here, and the newest word came less
+    /// than [`OWED_HOLD_MS`] ago: when the hold ends.
+    fn hold_until(&self) -> Option<u64> {
+        let play = self.play?;
+        let current = self.line.as_ref()?;
+        current.newest.as_ref()?;
+        let state = self.state();
+        let until = current.newest_at.saturating_add(OWED_HOLD_MS);
+        // (A leaving report closes the line once written: it holds off nothing.)
+        (self.owed && state.act == Some(play.act) && state.claims() && !state.leaving && self.clock < until).then_some(until)
     }
 
     /// How this device stands now.
@@ -506,6 +535,7 @@ impl Rule {
 
     /// The state to hand the line now, if it is owed; it is no longer owed once taken.
     pub fn report(&mut self, now_ms: u64) -> Option<State> {
+        self.clock = self.clock.max(now_ms);
         if !self.owed() {
             return None;
         }
@@ -566,10 +596,20 @@ impl Rule {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
-        let state = self.state();
-        if self.owed && state.act == Some(play.act) && state.claims() {
+        if self.hold_until().is_some() {
             return None;
         }
+        let claim = latest_claim(current.id, play.act)?;
+        let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
+        (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
+    }
+
+    /// The stopping rule without the owed claim's hold: for the harness's H7 (C31 round 2).
+    #[cfg(test)]
+    pub fn due_unheld(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
+        let play = self.play?;
+        let current = self.line.as_ref()?;
+        let word = current.newest.as_ref()?;
         let claim = latest_claim(current.id, play.act)?;
         let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
         (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })

@@ -303,6 +303,8 @@ struct HostSocket {
     seen_claims: HashMap<line::Act, u64>,
     next_report_at: u64,
     closing: Option<(LinePermit, u64)>,
+    /// When the newest word arrived (C31 round 2: an owed claim's hold is measured from it).
+    word_at: u64,
 }
 
 impl HostSocket {
@@ -318,6 +320,7 @@ impl HostSocket {
             seen_claims: HashMap::new(),
             next_report_at: 0,
             closing: None,
+            word_at: 0,
         }
     }
 
@@ -980,12 +983,24 @@ impl Client {
         let host = self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?;
         // C31: a report that claims it, handed and not yet written, is the latest claim; it
         // is numbered past anything a word can have seen.
-        let claims = self.line.policy.as_ref().and_then(|policy| policy.report)
-            .is_some_and(|report| report.act == Some(act) && (report.sounding || report.holding));
-        if claims && (host.owed_since.is_some() || host.pending.is_some()) {
+        if self.owed_hold(host).is_some() && self.owed_claims(act) {
             return Some(host.seq.saturating_add(1));
         }
         host.latest_claim(act)
+    }
+
+    /// The report the line holds claims `act` (sounding or holding).
+    fn owed_claims(&self, act: line::Act) -> bool {
+        self.line.policy.as_ref().and_then(|policy| policy.report)
+            .is_some_and(|report| report.act == Some(act) && (report.sounding || report.holding) && !report.leaving)
+    }
+
+    /// While the line holds a report it has not written, and the newest word came less than
+    /// `OWED_HOLD_MS` ago: when that hold ends (C31 round 2).
+    fn owed_hold(&self, host: &HostSocket) -> Option<u64> {
+        let until = host.word_at.saturating_add(crate::link::host::OWED_HOLD_MS);
+        (host.status == LineJudging::Judging && (host.owed_since.is_some() || host.pending.is_some()) && self.line.at_ms < until)
+            .then_some(until)
     }
 
     /// True only while this exact epoch can still deliver to the steering layer.
@@ -1233,6 +1248,7 @@ impl Client {
                     update.effects.push(LineEffect::Host(HostLineEffect::Judging { line: id, status: LineJudging::Judging }));
                 }
                 host.acknowledge(word.seen);
+                host.word_at = at;
                 update.effects.push(LineEffect::Host(HostLineEffect::Word { line: id, word }));
             }
             ServerFrame::Places(new) => {
@@ -1493,10 +1509,12 @@ impl Client {
         let frame_expiry = self.line.frames.iter().map(|frame| frame.expires).min();
         let host = self.line.connection.as_ref().and_then(|conn| conn.host.as_ref());
         let host_due = host.and_then(|host| host.next_ms(at));
+        // The owed claim's hold ends: the device's turn is then told the written claim.
+        let hold = host.and_then(|host| self.owed_hold(host));
         let leave = host.filter(|host| host.status == LineJudging::Judging && host.closing.is_none())
             .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
         [recheck, deadline, connection, self.line.reopen_at, self.line.reconcile_at,
-            self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave]
+            self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave, hold]
             .into_iter().flatten().min()
     }
 }

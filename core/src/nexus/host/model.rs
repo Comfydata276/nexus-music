@@ -80,6 +80,8 @@ pub(super) enum Action {
     /// An admitted command that fails or times out before its apply.
     CommandFail(usize),
     Advance(Time),
+    /// C31 round 2: device 0's line writes the report it holds, late.
+    WriteReport(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +101,8 @@ struct Line {
     slot: Option<Word>,
     wire: Option<Word>,
     newest: Option<Word>,
+    /// When the newest word arrived (C31 round 2: an owed claim's hold is measured from it).
+    newest_at: Time,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,10 +183,12 @@ fn session(i: usize) -> SessionId {
 
 /// The line client's record, as `Client::line_latest_claim` reads it: none for a line that
 /// is not the device's current one.
-fn latest_claim(device: &Device, line: client::LineId, act: Act) -> Option<u64> {
+fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act) -> Option<u64> {
     let current = device.line.as_ref().filter(|current| client_line(current.id) == line)?;
-    // C31: a report that claims it and is owed, not yet written, is the latest claim.
-    if current.owed && device.policy.act == Some(act) && device.policy.claims() {
+    // C31: a report that claims it and is owed, not yet written, is the latest claim, for at
+    // most `OWED_HOLD_MS` from the newest word (round 2).
+    let held = now < current.newest_at.saturating_add(crate::link::host::OWED_HOLD_MS as Time);
+    if held && current.owed && device.policy.act == Some(act) && device.policy.claims() {
         return Some(current.seq + 1);
     }
     current.claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
@@ -268,7 +274,11 @@ impl World {
         if let Some(line) = device.line.as_mut() {
             line.owed = true;
         }
-        self.write(i);
+        // C31 round 2: device 0's line writes late (its own action), so a turn can come while a
+        // report it was handed is owed; the others write at once.
+        if i != 0 {
+            self.write(i);
+        }
     }
 
     /// The line client writes the state it holds, once its socket judges (it has had a word):
@@ -348,7 +358,7 @@ impl World {
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
-        self.devices[i].line = Some(Line { id, seq: 0, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None });
+        self.devices[i].line = Some(Line { id, seq: 0, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None, newest_at: 0 });
         let now = self.now;
         self.devices[i].rule.heard(Heard::Ready(client_line(id)), now as u64);
         self.judge(Happened::Opened { line: id, device: device_id(i), session: session(i) });
@@ -375,6 +385,7 @@ impl World {
         let Some(line) = device.line.as_mut() else { return Ok(()) };
         let Some(word) = line.wire.take() else { return Ok(()) };
         line.newest = Some(word.clone());
+        line.newest_at = self.now;
         let heard = Heard::Word { line: client_line(line.id), word };
         let now = self.now;
         device.rule.heard(heard, now as u64);
@@ -386,7 +397,8 @@ impl World {
     /// Whether the player's turn would stop the device's activation now: the real rule.
     fn would_stop(&self, i: usize) -> bool {
         let device = &self.devices[i];
-        device.line.is_some() && device.rule.due(&|line, act| latest_claim(device, line, act)).is_some()
+        let now = self.now;
+        device.line.is_some() && device.rule.due(&|line, act| latest_claim(device, now, line, act)).is_some()
     }
 
     /// 4.4, on the player's turn: checked against the current line, the activation playing
@@ -397,7 +409,8 @@ impl World {
             return;
         }
         let record = device.clone();
-        let latest = move |line: client::LineId, act: Act| latest_claim(&record, line, act);
+        let now = self.now;
+        let latest = move |line: client::LineId, act: Act| latest_claim(&record, now, line, act);
         if self.devices[i].rule.turn(&latest).is_none() {
             return;
         }
@@ -580,6 +593,9 @@ impl World {
                 if line.is_some_and(|l| !l.outbox.is_empty()) {
                     actions.push(Action::DeliverReport(i));
                 }
+                if i == 0 && line.is_some_and(|l| l.owed && l.newest.is_some()) {
+                    actions.push(Action::WriteReport(i));
+                }
                 if line.is_some_and(|l| l.slot.is_some() && l.wire.is_none()) {
                     actions.push(Action::WriteWord(i));
                 }
@@ -728,6 +744,7 @@ impl World {
                 }
             }
             Action::DeliverReport(i) => self.deliver_report(i)?,
+            Action::WriteReport(i) => self.write(i),
             Action::WriteWord(i) => self.write_word(i),
             Action::DeliverWord(i) => self.deliver_word(i)?,
             Action::PlayerTurn(i) => self.player_turn(i),
@@ -776,6 +793,10 @@ impl World {
                     self.apply(Action::Sound(i))?;
                     moved = true;
                 }
+                if self.devices[i].line.as_ref().is_some_and(|l| l.owed && l.newest.is_some()) {
+                    self.write(i);
+                    moved = true;
+                }
                 if Some(i) != hold_reports_of && self.devices[i].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
                     self.deliver_report(i)?;
                     moved = true;
@@ -821,6 +842,7 @@ impl World {
             tried.now += 1_000;
             tried.apply(Action::Press(i))?;
             tried.apply(Action::Sound(i))?;
+            tried.write(i);
             while tried.devices[i].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
                 tried.deliver_report(i)?;
             }
@@ -838,6 +860,7 @@ impl World {
                 later.now += 1_000;
                 later.apply(Action::Press(i))?;
                 later.apply(Action::Sound(i))?;
+                later.write(i);
                 while later.devices[i].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
                     later.deliver_report(i)?;
                 }
@@ -920,6 +943,8 @@ fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
     let mut world = World::new("AB", Ages::Known);
     world.apply(Action::Press(0)).unwrap();
     world.apply(Action::Sound(0)).unwrap();
+    // (C31 round 2: device 0's line writes late, as its own action.)
+    world.apply(Action::WriteReport(0)).unwrap();
     while world.devices[0].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
         world.deliver_report(0).unwrap();
     }
@@ -1105,7 +1130,7 @@ pub(super) fn random(devices: &str, ages: Ages, seeds: std::ops::Range<u64>, ste
                 actions[chance.below(actions.len())]
             } else {
                 let deliveries: Vec<Action> = actions.iter().copied()
-                    .filter(|a| matches!(a, Action::DeliverReport(_) | Action::DeliverWord(_) | Action::DeliverCommand(_) | Action::Sound(_)))
+                    .filter(|a| matches!(a, Action::DeliverReport(_) | Action::WriteReport(_) | Action::DeliverWord(_) | Action::DeliverCommand(_) | Action::Sound(_)))
                     .collect();
                 if deliveries.is_empty() { actions[chance.below(actions.len())] } else { deliveries[chance.below(deliveries.len())] }
             };
@@ -1204,7 +1229,7 @@ fn a_claim_written_between_a_word_and_the_turn_puts_the_stop_off() {
         world.deliver_word(1).unwrap();
     }
     assert_eq!(world.kept.seat().map(|s| s.device), Some(device_id(1)));
-    for action in [Action::Advance(4_000), Action::Press(0), Action::Sound(0)] {
+    for action in [Action::Advance(4_000), Action::Press(0), Action::Sound(0), Action::WriteReport(0)] {
         step(&mut world, action);
     }
     while world.devices[0].line.as_ref().is_some_and(|l| !l.outbox.is_empty()) {
