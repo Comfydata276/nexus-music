@@ -15,12 +15,13 @@ COPY server server
 # `docker builder prune` empties them; the next build then starts from nothing, as before.
 # Cargo takes a crate of this repository as built when its files are no newer than the build
 # kept, and an archive's files carry their commit's time: an older commit built after a newer
-# one would be given the newer program. So its files are made newer than anything kept first,
-# and core and the server are always compiled again; only what crates.io gave is kept.
+# one would be given the newer program. So what was built of core and the server is removed
+# first, whatever any clock says, and both are always compiled again; only what crates.io
+# gave is kept.
 RUN --mount=type=cache,id=nexus-music-server-target,sharing=locked,target=/src/server/target \
     --mount=type=cache,id=nexus-music-server-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=nexus-music-server-cargo-git,sharing=locked,target=/usr/local/cargo/git \
-    find core server -path server/target -prune -o -type f -exec touch {} + \
+    cargo clean --release --locked --manifest-path server/Cargo.toml -p nexus-music-server -p nexus-core \
     && cargo build --release --locked --manifest-path server/Cargo.toml \
     && mkdir -p /out/data /out/state /out/tmp && chmod 700 /out/tmp \
     && cp server/target/release/nexus-music-server /out/nexus-music-server
