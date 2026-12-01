@@ -248,6 +248,21 @@ impl Random {
     pub fn new(bytes: [u8; 32]) -> Self {
         Random(Zeroizing::new(bytes))
     }
+
+    /// A number from 0 to `most` for timing (a back-off's spread), from a hash of these bytes
+    /// under `label`: never the bytes themselves, which may become a device secret (C31, the
+    /// C29 review).
+    pub(crate) fn spread(&self, label: &[u8], most: u64) -> u64 {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        hash.update(b"nexus-music timing spread\0");
+        hash.update(label);
+        hash.update(self.0.as_slice());
+        let digest = hash.finalize();
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&digest[..8]);
+        u64::from_be_bytes(bytes) % most.saturating_add(1).max(1)
+    }
 }
 
 impl fmt::Debug for Random {
@@ -1071,6 +1086,11 @@ pub struct Client {
     next_read: u64,
     line: live_line::LiveLine,
     line_network_down: bool,
+    /// The wall clock and the line's clock at the last call that carried both: an event
+    /// without `at_ms` moves the line's clock by the wall clock's step (C31, the C29 review).
+    line_wall: Option<(u64, u64)>,
+    /// The network event being handled was a real change, down to up (C31).
+    network_came_back: bool,
     line_hello: Vec<(String, BackendId)>,
     overview_hello: Vec<(String, BackendId)>,
 }
@@ -1638,8 +1658,13 @@ impl Client {
             Happened::Answered { ask, status, body } => self.answered(ask, status, &body, given, &mut out),
             Happened::Failed { ask, failure } => self.failed(ask, failure, given, &mut out),
             Happened::Network { up } => {
+                // Only a real change, down to up, starts the session's re-check afresh (C31, the
+                // C29 review); a repeated "up" goes on as before, but cannot pin the re-check in
+                // its quick phase ([`Client::after_reach`]).
+                let was_down = self.line_network_down;
                 self.line_network_down = !up;
                 if up {
+                    self.network_came_back = was_down;
                     self.after_reach(given, &mut out, Reached::Network);
                 }
             }

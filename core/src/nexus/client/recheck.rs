@@ -39,6 +39,13 @@ pub(super) struct Recheck {
     began_ms: u64,
 }
 
+impl Recheck {
+    /// A series has begun: a check has failed since it was fresh.
+    pub(super) fn begun(&self) -> bool {
+        self.delay_ms.is_some()
+    }
+}
+
 impl Client {
     /// The rule's condition: signed in, the session not verified this run, the app neither
     /// Offline nor without a network. A backend of another id, or one too old, answered: that
@@ -124,14 +131,18 @@ impl Client {
             _ => RECHECK_MAX_MS,
         };
         let delay = live.recheck.delay_ms.unwrap_or(RECHECK_FIRST_MS).min(ceiling);
-        let spread = delay / 4;
-        let jitter = given.random.as_ref().map_or(0, |random| {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(&random.0[8..16]);
-            u64::from_be_bytes(bytes) % (spread + 1)
-        });
+        let jitter = given.random.as_ref().map_or(0, |random| random.spread(b"session recheck", delay / 4));
         live.recheck.due_ms = Some(now_ms.saturating_add(delay - jitter));
         live.recheck.delay_ms = Some(delay.saturating_mul(2).min(ceiling));
+    }
+
+    /// The session's re-check has begun and its next check is not due yet: a hello at the
+    /// active origin waits for it.
+    pub(super) fn recheck_waits(&self, origin: &str) -> bool {
+        let Some(live) = self.live.as_ref() else { return false };
+        live.saved.as_ref().is_some_and(|saved| saved.nexus == origin)
+            && live.recheck.begun()
+            && live.recheck.due_ms.is_some_and(|due| self.line_clock() < due)
     }
 
     /// When the next re-check is due, for the line's `next_ms`.

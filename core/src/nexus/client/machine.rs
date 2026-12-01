@@ -122,7 +122,11 @@ impl Client {
                 Some(seen) if seen == backend => {}
                 Some(_) => return false,
                 None => {
-                    self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out);
+                    // Once the session's re-check has begun, its hello waits for its due time:
+                    // nothing else asks it early (C31, the C29 review).
+                    if !self.recheck_waits(&nexus) {
+                        self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out);
+                    }
                     return false;
                 }
             }
@@ -228,10 +232,19 @@ impl Client {
             return;
         }
         if matches!(why, Reached::Start | Reached::Network | Reached::OfflineOff) {
-            live.check_due = true;
-            // A fresh series for the session's re-check (C29).
-            live.recheck = super::recheck::Recheck::default();
+            // A repeated "network up" (no real change) neither asks an unverified session's
+            // check ahead of its series nor starts the series afresh (C31, the C29 review).
+            let fresh = why != Reached::Network || self.network_came_back;
+            let Some(live) = self.live.as_mut() else { return };
+            if fresh || !live.recheck.begun() {
+                live.check_due = true;
+            }
+            if fresh {
+                // A fresh series for the session's re-check (C29).
+                live.recheck = super::recheck::Recheck::default();
+            }
         }
+        let Some(live) = self.live.as_mut() else { return };
         // 6.3, step 5: the network coming back renews a login the backend had nothing
         // newer for, once more.
         if why == Reached::Network && live.renewal.refused.is_some() && live.renewal.refreshed == live.renewal.refused {

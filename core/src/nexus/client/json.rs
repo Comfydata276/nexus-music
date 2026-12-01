@@ -717,7 +717,9 @@ impl Client {
                 {
                     return error();
                 }
-                self.happened_with_line(event, at_ms.unwrap_or_default(), &given)
+                // Without the line's clock, it is moved on by the wall clock's step (C31).
+                let at_ms = at_ms.unwrap_or_else(|| self.line_clock_by_wall(given.now_ms));
+                self.happened_with_line(event, at_ms, &given)
             }
             Call::Stop {} => self.stop_with_line(),
             Call::Line { event, at_ms, given: given_in } => {

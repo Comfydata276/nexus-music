@@ -644,12 +644,7 @@ impl LiveLine {
     /// a server's `Retry-After`. The series doubles up to `ceiling`.
     fn retry(&mut self, given: &Given, ceiling: u64, at_least_ms: u64) {
         let delay = self.retry_delay.unwrap_or(line::REOPEN_FIRST_MS);
-        let spread = delay / 4;
-        let jitter = given.random.as_ref().map_or(0, |random| {
-            let mut bytes = [0; 8];
-            bytes.copy_from_slice(&random.0[..8]);
-            u64::from_be_bytes(bytes) % (spread + 1)
-        });
+        let jitter = given.random.as_ref().map_or(0, |random| random.spread(b"line reopen", delay / 4));
         self.reopen_at = Some(self.at_ms.saturating_add((delay - jitter).max(at_least_ms)));
         self.retry_delay = Some(delay.saturating_mul(2).min(ceiling));
     }
@@ -778,11 +773,26 @@ impl Client {
 
     /// Drive an ordinary account event and the configured line together.
     /// Pass the same monotonic clock used for line events and send checks.
+    /// The line's clock for an event that came without one (an app with no line driver): the
+    /// last clock moved on by the wall clock's step since, so that the session's re-check runs
+    /// on the app's tick (C31).
+    pub(super) fn line_clock_by_wall(&self, wall_ms: u64) -> u64 {
+        match self.line_wall {
+            Some((wall, at)) => at.saturating_add(wall_ms.saturating_sub(wall)).max(self.line.at_ms),
+            None => self.line.at_ms,
+        }
+    }
+
+    fn note_line_wall(&mut self, wall_ms: u64) {
+        self.line_wall = Some((wall_ms, self.line.at_ms));
+    }
+
     pub fn happened_with_line(&mut self, event: Happened, at_ms: u64, given: &Given) -> LineUpdate {
         let configured = self.line.policy.is_some();
         let was_usable = configured && self.line_online() && self.line_supported();
         // An ordinary sharing POST's answer can ask for a scoped hello.
         self.line.at_ms = self.line.at_ms.max(at_ms);
+        self.note_line_wall(given.now_ms);
         let mut things = self.happened(event, given);
         // C29: the session's re-check, on the line's clock.
         let now = self.line.at_ms;
@@ -1027,6 +1037,7 @@ impl Client {
         };
         if current {
             self.line.at_ms = self.line.at_ms.max(at_ms);
+            self.note_line_wall(given.now_ms);
             // Check the old grace and connection deadlines before accepting a callback.
             // Configure can renew eligibility afterwards but cannot revive the old socket.
             self.check_line_deadlines(given);

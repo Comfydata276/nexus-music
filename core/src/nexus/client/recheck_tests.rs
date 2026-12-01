@@ -82,6 +82,10 @@ struct World {
     backend: Option<BackendId>,
     /// The app's next wake, as the last update said.
     wake: Option<u64>,
+    /// When each check was asked, and when each fresh series began (C31's budget).
+    asked: Vec<u64>,
+    fresh: Vec<u64>,
+    asked_now: usize,
 }
 
 /// A small fixed generator, so a seed always gives the same sequence.
@@ -101,6 +105,7 @@ impl World {
         Self {
             client: Client::default(), model: Model::default(), now: 1, hellos: Vec::new(), calls: Vec::new(),
             chance: Seeded(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), backend: None, wake: None,
+            asked: Vec::new(), fresh: Vec::new(), asked_now: 0,
         }
     }
 
@@ -117,6 +122,8 @@ impl World {
             if let Do::Ask(ask) = thing {
                 if ask.url.ends_with(proto::HELLO) {
                     self.hellos.push(ask.id);
+                    self.asked.push(self.now);
+                    self.asked_now += 1;
                 } else {
                     self.calls.push(ask.id);
                 }
@@ -153,13 +160,20 @@ impl World {
     /// Applies a step; whether it must ask at once (a fresh series) if a check is wanted.
     fn apply(&mut self, step: Step) -> bool {
         let prompt = match step {
-            Step::Start | Step::SignIn | Step::Reconnect | Step::Network(true) => true,
+            Step::Start | Step::SignIn | Step::Reconnect => true,
+            // Only a real change, down to up (C31).
+            Step::Network(true) => self.model.network_down,
             Step::Offline(false) => self.model.offline,
             Step::InUse(true) => !self.model.in_use,
             _ => false,
         };
+        self.asked_now = 0;
         self.act(step);
-        prompt && self.model.running
+        let prompt = prompt && self.model.running;
+        if prompt || matches!(step, Step::SignOut | Step::SessionEnded) {
+            self.fresh.push(self.now);
+        }
+        prompt
     }
 
     fn act(&mut self, step: Step) {
@@ -268,9 +282,26 @@ impl World {
 /// The rule, after every step, against the search's model: a signed-in, unverified account,
 /// online and not Offline, has a check in flight or one due between 1.5 s and the series'
 /// ceiling away; otherwise nothing is due.
-fn check(world: &World, before: Option<u64>, prompt: bool) -> Result<(), String> {
+fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result<(), String> {
     let look = world.client.recheck_look();
     let wants = world.model.wants();
+    // C31: a check is asked only by a fresh series, a sign-in or sign-out, or its due time; a
+    // repeated "network up" cannot ask one.
+    let may_ask = prompt || matches!(step, Step::Start | Step::SignIn | Step::SignOut | Step::SessionEnded | Step::Pass(_) | Step::Tick(_));
+    // (Signed out, a sign-out's note is told on its own pacing, and a network event asks it.)
+    if world.asked_now > 0 && !may_ask && world.model.signed_in {
+        return Err(format!("{} check(s) asked by {step:?}, neither fresh nor due", world.asked_now));
+    }
+    if world.hellos.len() > 1 {
+        return Err(format!("{} checks in flight", world.hellos.len()));
+    }
+    // The budget: in any ten minutes, at most twenty checks for each series begun in them.
+    let window = world.now.saturating_sub(10 * 60_000);
+    let asked = world.asked.iter().filter(|at| **at >= window).count();
+    let began = world.fresh.iter().filter(|at| **at >= window).count();
+    if asked > 20 * (began + 1) {
+        return Err(format!("{asked} checks in ten minutes, with {began} fresh series"));
+    }
     if prompt && wants && !look.in_flight {
         return Err(format!("a fresh series, and no check asked at once: {look:?}"));
     }
@@ -307,7 +338,7 @@ fn run(seed: u64, length: usize) -> Result<(), (Vec<Step>, String)> {
         steps.push(step);
         let before = world.client.recheck_look().due_ms;
         let prompt = world.apply(step);
-        check(&world, before, prompt).map_err(|why| (steps.clone(), why))?;
+        check(&world, before, prompt, step).map_err(|why| (steps.clone(), why))?;
     }
     Ok(())
 }
@@ -370,4 +401,60 @@ fn a_start_with_the_server_down_is_checked_again_until_it_answers() {
         assert!(!look.wanting && look.due_ms.is_none(), "verified: {look:?}");
         assert!(world.client.app_session().unwrap().verified);
     }
+}
+
+/// C31 (the C29 review): the back-offs' spread comes from a hash of the random bytes under its
+/// own label, never from the bytes themselves, which may become a device secret: no window of
+/// the bytes is the number used, the two labels differ, and the line's retry uses the hash.
+#[test]
+fn the_timing_spread_is_never_the_bytes_of_a_secret() {
+    let most = u64::MAX - 1;
+    for fill in 0..64u8 {
+        let mut bytes = [0u8; 32];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = fill ^ (i as u8).wrapping_mul(29);
+        }
+        let random = Random::new(bytes);
+        let line = random.spread(b"line reopen", most);
+        let recheck = random.spread(b"session recheck", most);
+        assert_ne!(line, recheck);
+        for at in 0..=24 {
+            let mut window = [0; 8];
+            window.copy_from_slice(&bytes[at..at + 8]);
+            let raw = u64::from_be_bytes(window);
+            assert!(line != raw && recheck != raw, "a window of the bytes is the spread");
+        }
+    }
+    // The line's retry: its spread is the hash's.
+    let bytes = [0x5c; 32];
+    let mut client = Client::default();
+    let scope = super::start(&mut client, 10, true);
+    let permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, permit, 1);
+    let given = Given { random: Some(Random::new(bytes)), ..given() };
+    let lost = client.line_happened(LineEvent::Closed { line: permit.line }, 10, &given);
+    let spread = Random::new(bytes).spread(b"line reopen", line::REOPEN_FIRST_MS / 4);
+    assert_eq!(lost.next_ms, Some(10 + line::REOPEN_FIRST_MS - spread));
+}
+
+/// C31 (the C29 review): an app that leaves out `at_ms` (the phone with no line driver) still
+/// has the session checked again: the line's clock is moved on by the wall clock's step, and
+/// the check comes on the app's tick.
+#[test]
+fn without_the_line_s_clock_the_check_comes_on_the_tick() {
+    let mut client = Client::default();
+    let things = start_saved(&mut client, 10);
+    let hello = things.iter().find_map(|thing| match thing {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        _ => None,
+    }).expect("the start's check");
+    let call = |client: &mut Client, event: serde_json::Value, now: u64| -> String {
+        let input = json!({"happened": {"event": event, "given": {"now_ms": now}}});
+        String::from_utf8(client.call_json(input.to_string().as_bytes())).unwrap()
+    };
+    let t0 = 1_800_000_000_000u64;
+    let failed = call(&mut client, json!({"failed": {"ask": hello, "failure": {"how": "connect"}}}), t0);
+    assert!(!failed.contains("/nexus/api/hello"), "not asked again at once");
+    let tick = call(&mut client, json!({"tick": {}}), t0 + 60_000);
+    assert!(tick.contains("/nexus/api/hello"), "asked again on the tick: {tick}");
 }
