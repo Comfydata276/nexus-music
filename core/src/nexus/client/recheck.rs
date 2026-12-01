@@ -1,0 +1,159 @@
+//! C29: **while an account is signed in but unverified, and the app has said neither Offline
+//! nor no network, core asks the Nexus server again on a back-off of its own**, until its
+//! `hello` names the backend the session belongs to. A start with the server down (a
+//! redeploy) left the session unverified, and with it the line, Requests and sharing, until the
+//! network changed or the app was restarted.
+//!
+//! The back-off, less up to a quarter at random: 2, 4, 8, then every 15 s for the first two
+//! minutes of a series (a redeploy is usually back within them), then 30 s doubling to 5
+//! minutes. An answer that is not the Nexus server at all and is not a proxy's "the server is
+//! not there" (a 4xx page, a 200 that is not the hello) doubles on to 15 minutes. A fresh series, asked at once: the
+//! network coming back, Offline turned off, a start, the app in use again, or `Reconnect`.
+//!
+//! The due time is woken by the line's `next_ms` (both apps wake on it) and, failing that, by
+//! the app's tick.
+
+use super::*;
+
+/// The first re-check after a failed one.
+pub const RECHECK_FIRST_MS: u64 = 2_000;
+/// The most between checks in the first two minutes of a series.
+pub const RECHECK_QUICK_MS: u64 = 15_000;
+/// How long a series stays quick.
+pub const RECHECK_QUICK_FOR_MS: u64 = 2 * 60_000;
+/// The ceiling while the server is not there (no answer, or a proxy's 502, 503, 504).
+pub const RECHECK_MAX_MS: u64 = 5 * 60_000;
+/// The ceiling while something that is not the Nexus server answers at its address.
+pub const RECHECK_STRANGE_MAX_MS: u64 = 15 * 60_000;
+
+/// The re-check's series.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Recheck {
+    /// When the next check is asked.
+    pub(super) due_ms: Option<u64>,
+    /// The next delay; None starts a series.
+    delay_ms: Option<u64>,
+    /// The last check was answered by something that is not the Nexus server.
+    strange: bool,
+    /// When the series' first check failed.
+    began_ms: u64,
+}
+
+impl Client {
+    /// The rule's condition: signed in, the session not verified this run, the app neither
+    /// Offline nor without a network. A backend of another id, or one too old, answered: that
+    /// is an answer, not an absence, and is not asked again here.
+    pub(super) fn wants_recheck(&self) -> bool {
+        let Some(live) = self.live.as_ref() else { return false };
+        let Some(saved) = live.saved.as_ref().filter(|_| live.signed_in()) else { return false };
+        !live.offline && !self.line_network_down && !live.stranger && live.too_old.is_none()
+            && BackendId::from_hex(&saved.backend_id).is_some_and(|backend| self.seen(&saved.nexus) != Some(backend))
+    }
+
+    fn recheck_in_flight(&self) -> bool {
+        let Some(live) = self.live.as_ref() else { return false };
+        let Some(origin) = live.saved.as_ref().map(|saved| saved.nexus.as_str()) else { return false };
+        live.waiting(|what| matches!(what, Purpose::Verify { origin: asked } if asked == origin))
+    }
+
+    /// A fresh series, asked at once (the network back, Offline off, a start, in use again,
+    /// `Reconnect`).
+    pub(super) fn recheck_now(&mut self, now_ms: u64) {
+        if let Some(live) = self.live.as_mut() {
+            live.recheck = Recheck { due_ms: Some(now_ms), ..Recheck::default() };
+        }
+    }
+
+    /// The check asked at the Nexus server's address failed. `strange`: something that is not
+    /// the Nexus server answered, and not with a status that says the server is not there.
+    pub(super) fn recheck_failed(&mut self, strange: bool) {
+        let now = self.line_clock();
+        if let Some(live) = self.live.as_mut() {
+            live.recheck.strange = strange;
+            // The series has begun: the next is asked after its delay.
+            if live.recheck.delay_ms.is_none() {
+                live.recheck.delay_ms = Some(RECHECK_FIRST_MS);
+                live.recheck.began_ms = now;
+            }
+        }
+    }
+
+    /// After every step: keep the rule. Asks when due; schedules the next when nothing is in
+    /// flight; forgets the series when the rule does not hold.
+    pub(super) fn keep_rechecking(&mut self, given: &Given, now_ms: u64, out: &mut Vec<Do>) {
+        if !self.wants_recheck() {
+            if let Some(live) = self.live.as_mut() {
+                live.recheck = Recheck::default();
+            }
+            return;
+        }
+        if self.recheck_in_flight() {
+            if let Some(live) = self.live.as_mut() {
+                live.recheck.due_ms = None;
+            }
+            return;
+        }
+        let Some(live) = self.live.as_mut() else { return };
+        // Due, or a fresh series (nothing has failed since it began): asked now. After a
+        // failure with nothing due: the next is scheduled.
+        let ask_now = match live.recheck.due_ms {
+            Some(due) => now_ms >= due,
+            None => live.recheck.delay_ms.is_none(),
+        };
+        if ask_now {
+            live.recheck.due_ms = None;
+            let origin = live.saved.as_ref().map(|saved| saved.nexus.clone()).unwrap_or_default();
+            if !self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out) {
+                if let Some(live) = self.live.as_mut() && live.recheck.delay_ms.is_none() {
+                    live.recheck.delay_ms = Some(RECHECK_FIRST_MS);
+                    live.recheck.began_ms = now_ms;
+                }
+                self.schedule_recheck(given, now_ms);
+            }
+        } else if live.recheck.due_ms.is_none() {
+            self.schedule_recheck(given, now_ms);
+        }
+    }
+
+    fn schedule_recheck(&mut self, given: &Given, now_ms: u64) {
+        let Some(live) = self.live.as_mut() else { return };
+        let quick = now_ms.saturating_sub(live.recheck.began_ms) < RECHECK_QUICK_FOR_MS;
+        let ceiling = match () {
+            _ if quick => RECHECK_QUICK_MS,
+            _ if live.recheck.strange => RECHECK_STRANGE_MAX_MS,
+            _ => RECHECK_MAX_MS,
+        };
+        let delay = live.recheck.delay_ms.unwrap_or(RECHECK_FIRST_MS).min(ceiling);
+        let spread = delay / 4;
+        let jitter = given.random.as_ref().map_or(0, |random| {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(&random.0[8..16]);
+            u64::from_be_bytes(bytes) % (spread + 1)
+        });
+        live.recheck.due_ms = Some(now_ms.saturating_add(delay - jitter));
+        live.recheck.delay_ms = Some(delay.saturating_mul(2).min(ceiling));
+    }
+
+    /// When the next re-check is due, for the line's `next_ms`.
+    pub(super) fn recheck_due(&self) -> Option<u64> {
+        self.live.as_ref()?.recheck.due_ms
+    }
+}
+
+/// For the tests' search: the rule's condition as the code has it, a check in flight, the
+/// next due time, and the line's clock.
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct RecheckLook {
+    pub wanting: bool,
+    pub in_flight: bool,
+    pub due_ms: Option<u64>,
+    pub now_ms: u64,
+}
+
+#[cfg(test)]
+impl Client {
+    pub(super) fn recheck_look(&self) -> RecheckLook {
+        RecheckLook { wanting: self.wants_recheck(), in_flight: self.recheck_in_flight(), due_ms: self.recheck_due(), now_ms: self.line_clock() }
+    }
+}

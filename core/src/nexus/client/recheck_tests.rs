@@ -1,0 +1,373 @@
+//! C29: while an account is signed in but unverified, online and not Offline, core asks the
+//! Nexus server again on a back-off of its own (P35: a start with the server down stayed
+//! unverified until the network changed or the app restarted).
+
+use super::*;
+
+/// What the session's check is answered with.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    /// No connection, or no answer in time.
+    Fails,
+    /// A proxy's 502 page: the server is not there (a redeploy).
+    Proxy502,
+    /// A page that is not the Nexus server's (a 404 from something else at the address).
+    Page404,
+    /// The Nexus server's hello, naming the session's backend.
+    Hello,
+    /// The hello of another backend at the address.
+    Stranger,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// The app starts (a new process) with its saved sign-in.
+    Start,
+    /// A sign-out and a sign-in again in the same run (what was heard of the server is kept).
+    SignIn,
+    SignOut,
+    /// The oldest check in flight is answered.
+    Check(Answer),
+    /// The server answers the session's next call "this session has ended".
+    SessionEnded,
+    Offline(bool),
+    Network(bool),
+    /// The app in use again, or not.
+    InUse(bool),
+    Reconnect,
+    /// Time passes and the line's timer wakes.
+    Pass(u64),
+    /// Time passes and only the app's tick comes.
+    Tick(u64),
+}
+
+const STEPS: [Step; 21] = [
+    Step::Start, Step::SignIn, Step::SignOut,
+    Step::Check(Answer::Fails), Step::Check(Answer::Fails), Step::Check(Answer::Proxy502), Step::Check(Answer::Proxy502),
+    Step::Check(Answer::Page404), Step::Check(Answer::Hello), Step::Check(Answer::Stranger),
+    Step::SessionEnded, Step::Offline(true), Step::Offline(false), Step::Network(false), Step::Network(true),
+    Step::InUse(true), Step::InUse(false), Step::Reconnect, Step::Pass(1_000), Step::Pass(60_000), Step::Tick(60_000),
+];
+
+/// The search's own model of when a check is wanted.
+#[derive(Debug, Default)]
+struct Model {
+    running: bool,
+    signed_in: bool,
+    offline: bool,
+    network_down: bool,
+    /// The server's hello was heard, naming the session's backend, in this run.
+    seen: bool,
+    stranger: bool,
+    /// The last answer was something that is not the Nexus server.
+    strange: bool,
+    in_use: bool,
+}
+
+impl Model {
+    fn wants(&self) -> bool {
+        self.running && self.signed_in && !self.offline && !self.network_down && !self.seen && !self.stranger
+    }
+}
+
+struct World {
+    client: Client,
+    model: Model,
+    now: u64,
+    /// Checks asked and not answered, oldest first; the session's other calls.
+    hellos: Vec<u64>,
+    calls: Vec<u64>,
+    chance: Seeded,
+    /// The saved session's backend, as its start named it.
+    backend: Option<BackendId>,
+    /// The app's next wake, as the last update said.
+    wake: Option<u64>,
+}
+
+/// A small fixed generator, so a seed always gives the same sequence.
+struct Seeded(u64);
+
+impl Seeded {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+impl World {
+    fn new(seed: u64) -> Self {
+        Self {
+            client: Client::default(), model: Model::default(), now: 1, hellos: Vec::new(), calls: Vec::new(),
+            chance: Seeded(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), backend: None, wake: None,
+        }
+    }
+
+    fn given(&mut self) -> Given {
+        let mut bytes = [0; 32];
+        for byte in &mut bytes {
+            *byte = self.chance.below(256) as u8;
+        }
+        Given { random: Some(Random::new(bytes)), ..given() }
+    }
+
+    fn take(&mut self, things: &[Do]) {
+        for thing in things {
+            if let Do::Ask(ask) = thing {
+                if ask.url.ends_with(proto::HELLO) {
+                    self.hellos.push(ask.id);
+                } else {
+                    self.calls.push(ask.id);
+                }
+            }
+        }
+    }
+
+    fn happened(&mut self, event: Happened) {
+        let given = self.given();
+        let update = self.client.happened_with_line(event, self.now, &given);
+        self.wake = update.next_ms;
+        self.take(&update.things);
+    }
+
+    fn line(&mut self, event: LineEvent) {
+        let given = self.given();
+        let update = self.client.line_happened(event, self.now, &given);
+        self.wake = update.next_ms;
+        self.take(&update.things);
+    }
+
+    /// A start with the saved sign-in, then the line configured as the apps do.
+    fn start(&mut self) {
+        let things = start_saved(&mut self.client, 10);
+        self.take(&things);
+        self.model = Model { running: true, signed_in: true, seen: self.model.seen, ..Model::default() };
+        let scope = self.client.app_session().unwrap().scope;
+        self.backend = Some(scope.backend);
+        self.line(LineEvent::Configure {
+            scope, steering: true, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+        });
+    }
+
+    /// Applies a step; whether it must ask at once (a fresh series) if a check is wanted.
+    fn apply(&mut self, step: Step) -> bool {
+        let prompt = match step {
+            Step::Start | Step::SignIn | Step::Reconnect | Step::Network(true) => true,
+            Step::Offline(false) => self.model.offline,
+            Step::InUse(true) => !self.model.in_use,
+            _ => false,
+        };
+        self.act(step);
+        prompt && self.model.running
+    }
+
+    fn act(&mut self, step: Step) {
+        match step {
+            Step::Start => {
+                self.client = Client::default();
+                self.model.seen = false;
+                self.hellos.clear();
+                self.calls.clear();
+                self.start();
+            }
+            Step::SignIn => {
+                self.client.stop_with_line();
+                self.hellos.clear();
+                self.calls.clear();
+                self.start();
+            }
+            Step::SignOut if self.model.running => {
+                self.happened(Happened::Pressed(Press::SignOut));
+                // The account's asks are fenced: their answers are not taken.
+                self.hellos.clear();
+                self.calls.clear();
+                self.model.signed_in = false;
+                self.model.stranger = false;
+            }
+            Step::Check(answer) if !self.hellos.is_empty() => {
+                let ask = self.hellos.remove(0);
+                let ours = self.backend;
+                let event = match answer {
+                    Answer::Fails => Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } },
+                    Answer::Proxy502 => Happened::Answered { ask, status: 502, body: AnswerBody::new(b"<html>502 Bad Gateway</html>".to_vec()) },
+                    Answer::Page404 => Happened::Answered { ask, status: 404, body: AnswerBody::new(b"<html>Not Found</html>".to_vec()) },
+                    Answer::Hello | Answer::Stranger => {
+                        let backend = match (answer, ours) {
+                            (Answer::Hello, Some(ours)) => ours,
+                            _ => BackendId::from_bytes([0x5a; 16]),
+                        };
+                        let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]).unwrap();
+                        Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }
+                    }
+                };
+                self.happened(event);
+                // An answer after Offline, a sign-out or a new start is not taken.
+                if self.model.running && !self.model.offline {
+                    match answer {
+                        Answer::Hello => self.model.seen = true,
+                        // What was heard at the address is now another backend.
+                        Answer::Stranger => {
+                            self.model.seen = false;
+                            self.model.stranger |= self.model.signed_in;
+                        }
+                        Answer::Page404 => self.model.strange = true,
+                        _ => self.model.strange = false,
+                    }
+                }
+            }
+            Step::SessionEnded if !self.calls.is_empty() && self.model.seen => {
+                let ask = self.calls.remove(0);
+                let body = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::NotSignedIn(NotSignedIn::SessionEnded))).unwrap();
+                let signed_before = self.client.app_session().is_some();
+                self.happened(Happened::Answered { ask, status: 401, body: AnswerBody::new(body) });
+                if signed_before && self.client.app_session().is_none() {
+                    self.hellos.clear();
+                    self.calls.clear();
+                    self.model.signed_in = false;
+                }
+            }
+            Step::Offline(on) if self.model.running => {
+                if on {
+                    self.hellos.clear();
+                    self.calls.clear();
+                }
+                self.happened(Happened::Offline(on));
+                self.model.offline = on;
+            }
+            Step::Network(up) if self.model.running => {
+                self.happened(Happened::Network { up });
+                self.model.network_down = !up;
+            }
+            Step::InUse(on) if self.model.running => {
+                self.happened(Happened::InUse(on));
+                self.model.in_use = on;
+            }
+            Step::Reconnect if self.model.running => {
+                if let Some(scope) = self.client.app_session().map(|session| session.scope) {
+                    self.line(LineEvent::Reconnect { scope });
+                }
+            }
+            Step::Pass(ms) if self.model.running => {
+                self.now += ms;
+                if let Some(scope) = self.client.app_session().map(|session| session.scope) {
+                    self.line(LineEvent::Tick { scope });
+                } else {
+                    self.happened(Happened::Tick);
+                }
+            }
+            Step::Tick(ms) if self.model.running => {
+                self.now += ms;
+                self.happened(Happened::Tick);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The rule, after every step, against the search's model: a signed-in, unverified account,
+/// online and not Offline, has a check in flight or one due between 1.5 s and the series'
+/// ceiling away; otherwise nothing is due.
+fn check(world: &World, before: Option<u64>, prompt: bool) -> Result<(), String> {
+    let look = world.client.recheck_look();
+    let wants = world.model.wants();
+    if prompt && wants && !look.in_flight {
+        return Err(format!("a fresh series, and no check asked at once: {look:?}"));
+    }
+    if look.wanting != wants {
+        return Err(format!("the client says wanted {}, the model {wants}: {:?} {look:?}", look.wanting, world.model));
+    }
+    if wants && !look.in_flight && look.due_ms.is_none_or(|due| due <= look.now_ms) {
+        return Err(format!("unverified, and no check in flight or due: {look:?}"));
+    }
+    // The app wakes for it: the next wake it was given is no later than the check.
+    if let Some(due) = look.due_ms
+        && world.wake.is_none_or(|wake| wake > due)
+    {
+        return Err(format!("a check due at {due} and the app's next wake {:?}", world.wake));
+    }
+    if !wants && look.due_ms.is_some() {
+        return Err(format!("not wanted, yet a check is due: {look:?}"));
+    }
+    if let Some(due) = look.due_ms.filter(|due| Some(*due) != before) {
+        let most = if world.model.strange { RECHECK_STRANGE_MAX_MS } else { RECHECK_MAX_MS };
+        if due < look.now_ms + RECHECK_FIRST_MS * 3 / 4 || due > look.now_ms + most {
+            return Err(format!("a check due outside [{} ms, {most} ms]: {look:?}", RECHECK_FIRST_MS * 3 / 4));
+        }
+    }
+    Ok(())
+}
+
+fn run(seed: u64, length: usize) -> Result<(), (Vec<Step>, String)> {
+    let mut chance = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut world = World::new(seed);
+    let mut steps = Vec::new();
+    for _ in 0..length {
+        let step = STEPS[chance.below(STEPS.len())];
+        steps.push(step);
+        let before = world.client.recheck_look().due_ms;
+        let prompt = world.apply(step);
+        check(&world, before, prompt).map_err(|why| (steps.clone(), why))?;
+    }
+    Ok(())
+}
+
+/// The rule over random sequences of start, sign-in, sign-out, checks failing each way and
+/// succeeding, another backend answering, the session ended, Offline, the network, in use,
+/// Reconnect, and time passing (by the line's timer or only the tick), with the random spread
+/// drawn. The search stops at `NEXUS_RECHECK_SEQUENCES` sequences (default 20,000) of 40
+/// steps, or 60 seconds, and must reach its count.
+#[test]
+fn a_signed_in_unverified_account_online_always_has_a_check_in_flight_or_due() {
+    let sequences: u64 = std::env::var("NEXUS_RECHECK_SEQUENCES").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut ran = 0;
+    for seed in 0..sequences {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        if let Err((steps, why)) = run(seed, 40) {
+            panic!("seed {seed}: {why}\n  steps: {steps:?}");
+        }
+        ran += 1;
+    }
+    eprintln!("the re-check rule: {ran} sequences of 40 steps, no failure");
+    assert_eq!(ran, sequences, "the search was cut short by its time limit");
+}
+
+/// P35's case and the numbers: a start with the server down (a proxy's 502), the checks back
+/// off 2, 4, 8 … 300 s; a page that is not the Nexus server doubles on to 15 minutes; the
+/// server back, the next check verifies, and nothing more is due. Prints the gaps.
+#[test]
+fn a_start_with_the_server_down_is_checked_again_until_it_answers() {
+    for (answer, ceiling) in [(Answer::Proxy502, RECHECK_MAX_MS), (Answer::Page404, RECHECK_STRANGE_MAX_MS)] {
+        let mut world = World::new(1);
+        world.apply(Step::Start);
+        let mut gaps = Vec::new();
+        let began = world.now;
+        for _ in 0..22 {
+            world.apply(Step::Check(answer));
+            let look = world.client.recheck_look();
+            let due = look.due_ms.expect("a check is due");
+            gaps.push((due - look.now_ms) / 1_000);
+            world.now = due;
+            world.apply(Step::Pass(0));
+            assert!(world.client.recheck_look().in_flight, "asked when due");
+        }
+        eprintln!("{answer:?}: the gaps (s): {gaps:?}");
+        assert!(gaps.iter().all(|gap| *gap * 1_000 <= ceiling));
+        // Quick for the first two minutes: never more than fifteen seconds between checks.
+        let mut at = began;
+        for gap in &gaps {
+            if at - began < RECHECK_QUICK_FOR_MS {
+                assert!(*gap * 1_000 <= RECHECK_QUICK_MS, "{gaps:?}");
+            }
+            at += gap * 1_000;
+        }
+        assert!(*gaps.last().unwrap() * 1_000 >= ceiling * 3 / 4 - 1_000, "at its ceiling");
+        world.apply(Step::Check(Answer::Hello));
+        let look = world.client.recheck_look();
+        assert!(!look.wanting && look.due_ms.is_none(), "verified: {look:?}");
+        assert!(world.client.app_session().unwrap().verified);
+    }
+}

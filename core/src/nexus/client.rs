@@ -151,6 +151,8 @@ pub use live_line::{
     LineReport, LineReportWrite, LineSend, LineStatus, LineUpdate,
 };
 mod machine;
+mod recheck;
+pub use recheck::{RECHECK_FIRST_MS, RECHECK_MAX_MS, RECHECK_QUICK_FOR_MS, RECHECK_QUICK_MS, RECHECK_STRANGE_MAX_MS};
 mod sending;
 pub mod words;
 
@@ -1131,6 +1133,8 @@ struct Live {
     sending: sending::Sending,
     /// Diagnostics (14).
     diagnostics: sending::Diagnostics,
+    /// C29: the session's check asked again while it is unverified.
+    recheck: recheck::Recheck,
 }
 
 struct Flight {
@@ -1563,6 +1567,7 @@ impl Client {
             stranger: false,
             sending: sending::Sending::default(),
             diagnostics,
+            recheck: recheck::Recheck::default(),
         };
         if live.form.state != SignInState::Idle {
             live.form.words = words::sign_in(live.form.state, live.app.kind, 0);
@@ -1654,7 +1659,14 @@ impl Client {
             Happened::DiagnosticsRead { read, text } => self.diagnostics_read(read, text, given, &mut out),
             Happened::DiagnosticsSwitch(choice) => self.diagnostics_switch(choice),
             Happened::DiagnosticsFault { at_ms } => self.diagnostics_fault(at_ms, &mut out),
-            Happened::InUse(on) => self.in_use(on),
+            Happened::InUse(on) => {
+                // The app in use again: the session's re-check, if it is owed, at once (C29).
+                if on && self.live.as_ref().is_some_and(|live| !live.diagnostics.in_use) {
+                    let now = self.line_clock();
+                    self.recheck_now(now);
+                }
+                self.in_use(on)
+            }
         }
         self.fence_line();
         self.show(given, &mut out);

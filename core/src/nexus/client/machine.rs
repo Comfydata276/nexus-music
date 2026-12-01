@@ -229,6 +229,8 @@ impl Client {
         }
         if matches!(why, Reached::Start | Reached::Network | Reached::OfflineOff) {
             live.check_due = true;
+            // A fresh series for the session's re-check (C29).
+            live.recheck = super::recheck::Recheck::default();
         }
         // 6.3, step 5: the network coming back renews a login the backend had nothing
         // newer for, once more.
@@ -893,6 +895,8 @@ impl Client {
         let Found::Backend(hello) = proto::classify(status, body) else {
             if active {
                 self.unreached(given);
+                // Not the Nexus server, and not a proxy saying it is not there: the slow series.
+                self.recheck_failed(!matches!(status, 408 | 429 | 500..=599));
             }
             return;
         };
@@ -1268,6 +1272,7 @@ impl Client {
             Purpose::Verify { .. } => {
                 if here {
                     self.unreached(given);
+                    self.recheck_failed(false);
                 }
             }
             Purpose::Devices { opened, .. } => {

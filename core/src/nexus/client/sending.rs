@@ -62,7 +62,7 @@ pub(super) struct Diagnostics {
     schedule: Option<diag::Schedule>,
     /// The person's own choice on this device.
     choice: Option<bool>,
-    in_use: bool,
+    pub(super) in_use: bool,
     /// The read waited for, by its number.
     reading: Option<u64>,
 }
