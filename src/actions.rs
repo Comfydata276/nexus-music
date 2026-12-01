@@ -104,6 +104,28 @@ impl Controller {
         *self.menu.borrow_mut() = MenuState { target, root: entries, title: title.to_string() };
     }
 
+    /// The offline chip's menu, with the phone's words: with Offline mode on, turn it off or
+    /// go to Downloads; with the server out of reach, try again or go to Downloads.
+    pub(crate) fn open_offline_menu(&self, x: f32, y: f32, keyboard: bool) {
+        let manual = self.settings.borrow().offline;
+        if !manual && !self.unreachable.get() {
+            return;
+        }
+        let entry = |id: &str, label: &str, icon: slint::Image| ui::MenuEntry { id: id.into(), label: label.into(), icon, ..Default::default() };
+        let icons = self.ui.global::<ui::Icons>();
+        let first = if manual {
+            entry("offline-off", "Turn off offline mode", icons.get_wifi_off())
+        } else {
+            entry("offline-retry", "Try again", icons.get_refresh_cw())
+        };
+        let title = if manual { "Offline mode is on" } else { "Can't reach your server" };
+        self.open_menu(Target::None, title, vec![first, entry("offline-downloads", "Downloads", icons.get_download())], x, y);
+        // From the keyboard, the first choice is the one Enter takes.
+        if keyboard {
+            self.move_menu_cursor(1);
+        }
+    }
+
     fn close_menu(&self) {
         self.ui.global::<ui::Menu>().set_open(false);
     }
@@ -583,6 +605,21 @@ impl Controller {
     }
 
     fn menu_activated(self: &Rc<Self>, id: &str) {
+        match id {
+            "offline-off" => {
+                self.close_menu();
+                return self.switch_offline(false);
+            }
+            "offline-retry" => {
+                self.close_menu();
+                return self.check_connection();
+            }
+            "offline-downloads" => {
+                self.close_menu();
+                return self.navigate(Route::Downloads);
+            }
+            _ => {}
+        }
         if let Some(artist) = id.strip_prefix("go-artist:") {
             self.close_menu();
             return self.navigate(Route::Artist(artist.to_string()));

@@ -242,6 +242,9 @@ export global App {
     // The server can't be reached, or offline mode is on: only downloads will play.
     in property <bool> offline;
     in property <string> offline-label;
+    // The offline chip was clicked (or pressed by the keyboard): what can be done about it,
+    // as a menu under it.
+    callback offline-menu(x: length, y: length, keyboard: bool);
     // A newer version has been published.
     in property <bool> update-available;
     callback set-queue-open(open: bool);
