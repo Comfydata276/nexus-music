@@ -325,9 +325,10 @@ pub fn load(client: &Client, route: &Route) -> ApiResult<PageData> {
 
 /// Fetches a page's extras. Returns `None` when the route has none.
 /// `publish` is handed the page whenever more of it is known before the whole is.
-pub fn enrich(client: &Client, route: &Route, page: &PageData, publish: &mut dyn FnMut(PageData)) -> Option<PageData> {
+/// `wanted` says whether a search is still wanted (`search_wanted`); other pages ignore it.
+pub fn enrich(client: &Client, route: &Route, page: &PageData, publish: &mut dyn FnMut(PageData), wanted: &crate::requests::Wanted) -> Option<PageData> {
     match route {
-        Route::Search(query) if !query.is_empty() => search_extras(query, page, publish),
+        Route::Search(query) if !query.is_empty() => search_extras(query, page, publish, wanted),
         Route::Album(id) => album_extras(client, id, page),
         Route::Home => home_extras(client, page),
         Route::Artist(id) => artist_extras(client, id, page, publish),
@@ -389,14 +390,14 @@ impl Searches {
         }
     }
 
-    /// The newest fetch of those words (stub).
-    pub(crate) fn newest(&self, _key: &str, _generation: u64) -> bool {
-        true
+    /// The newest fetch of those words: only it keeps its page.
+    pub(crate) fn newest(&self, key: &str, generation: u64) -> bool {
+        self.newest.get(key) == Some(&generation)
     }
 
-    /// Still wanted (stub).
-    pub(crate) fn wanted(&self, _generation: u64, _key: &str) -> bool {
-        true
+    /// Its page is on screen, or the same words are and it is their newest fetch.
+    pub(crate) fn wanted(&self, generation: u64, key: &str) -> bool {
+        self.shown.0 == generation || (self.shown.1 == key && self.newest(key, generation))
     }
 }
 
@@ -557,8 +558,9 @@ fn library() -> std::sync::Arc<dyn nexus_core::requests::Library> {
 /// Songs, artists and albums matching a search that aren't in the library, if requests are
 /// switched on (see `nexus_core::requests::search`). `publish` is handed the page each time
 /// more of it is known, so what's found shows as it arrives; the finished page is returned.
-fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData)) -> Option<PageData> {
-    let connection = crate::requests::current()?;
+fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData), wanted: &crate::requests::Wanted) -> Option<PageData> {
+    // The search's own client: its waits for the server's turn end once nobody wants it.
+    let connection = crate::requests::current()?.for_search(wanted.clone());
     let history = std::cell::OnceCell::new();
     let asked = || if connection.server().is_some() {
         history.get_or_init(|| connection.asked()).clone()
@@ -580,7 +582,27 @@ fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData)
             }
         },
     );
-    found.ok().filter(|_| connection.still_selected()).map(|found| with_outside(&base, &found))
+    let found = found.ok().filter(|_| connection.still_selected())?;
+    let mut page = with_outside(&base, &found);
+    // A lasting refusal is said for what it is, with nothing to try again; switched off or
+    // Lidarr not set up goes where the Requests page sends it.
+    use nexus_core::nexus::requests::Refusal;
+    match connection.last_refusal().filter(|_| found.failed) {
+        Some(Refusal::SwitchedOff | Refusal::LidarrNotSetUp) => {
+            if let Some((context, ..)) = connection.server() {
+                crate::requests::switched_off(context);
+            }
+            return None;
+        }
+        Some(reason @ (Refusal::LidarrNoProfiles | Refusal::LidarrSinglesProfileNoNumber | Refusal::LidarrSoundtracksProfileNoNumber
+            | Refusal::LidarrBehindSignIn | Refusal::LidarrSignInRejected | Refusal::LidarrKeyRefused | Refusal::LidarrUnrecognized
+            | Refusal::Incompatible | Refusal::NotAllowed | Refusal::NotSignedIn | Refusal::StartAgain)) => {
+            page.offers_note = reason.app_sentence().into_owned();
+            page.offers_retry = false;
+        }
+        _ => {}
+    }
+    Some(page)
 }
 
 fn outside_artist_card(artist: &nexus_core::lidarr::ArtistOffer) -> CardData {

@@ -408,9 +408,6 @@ pub struct Controller {
     search_whole: RefCell<Option<PageData>>,
     search_filter: Cell<usize>,
     search_filter_query: RefCell<String>,
-    /// For each search's words, the generation of the newest fetch of them: an earlier
-    /// fetch's answer is shown for the same words only while it is still the newest.
-    search_fetches: RefCell<HashMap<String, u64>>,
     /// Songs kept on this PC as they're played, what fetches the next few ahead of time,
     /// and counters that pace the two.
     pub song_cache: crate::songcache::SongCache,
@@ -596,7 +593,6 @@ impl Controller {
             search_whole: RefCell::new(None),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
-            search_fetches: RefCell::default(),
             song_cache: crate::songcache::SongCache::new({
                 // Somewhere of your choosing, if you've chosen. Then what was kept in the
                 // app's own folder is of no more use, and is cleared.
@@ -2720,6 +2716,10 @@ impl Controller {
             nav.generation += 1;
             nav.generation
         };
+        // Which page is on screen, for a search's threads to ask (`pages::search_wanted`).
+        if let Ok(mut searches) = pages::SEARCHES.lock() {
+            searches.shown(generation, &route.cache_key());
+        }
         let app = self.ui.global::<ui::App>();
         let (index, len) = {
             let nav = self.nav.borrow();
@@ -2838,14 +2838,18 @@ impl Controller {
             return;
         };
         let file = dir.join(file_name(&key));
-        if matches!(route, Route::Search(_)) {
-            self.search_fetches.borrow_mut().insert(key.clone(), generation);
+        let search = matches!(route, Route::Search(_));
+        if search && let Ok(mut searches) = pages::SEARCHES.lock() {
+            searches.started(&key, generation);
         }
         self.api_pool.spawn(move || {
             let first = pages::load(&client, &route);
             let page = match first {
                 Ok(page) => page,
                 Err(e) => {
+                    if let Ok(mut searches) = pages::SEARCHES.lock() {
+                        searches.finished(&key, generation);
+                    }
                     let network = matches!(e, crate::subsonic::ApiError::Network(_));
                     let offline_home = matches!(route, Route::Home) && network;
                     return post(move |ctl| {
@@ -2882,12 +2886,19 @@ impl Controller {
                 });
             }
             // Extras that take a while are shown part by part as they come in. A search's are
-            // shown while the same words are on screen, even if they were searched again
-            // meanwhile (an earlier visit's lookup is still the one that answers them).
-            let same_search = matches!(route, Route::Search(_)).then(|| key.clone());
-            let on_screen = move |ctl: &Controller| ctl.nav.borrow().generation == generation
-                || same_search.as_ref().is_some_and(|key| ctl.current_route().is_some_and(|route| route.cache_key() == *key)
-                    && ctl.search_fetches.borrow().get(key) == Some(&generation));
+            // shown while it is wanted: its page is on screen, or the same words are and it is
+            // their newest fetch (an earlier visit's lookup is still the one that answers
+            // them). Its lookups stop waiting for the server's turn once it is not.
+            let wanted: crate::requests::Wanted = if search {
+                let key = key.clone();
+                std::sync::Arc::new(move || pages::search_wanted(generation, &key))
+            } else {
+                crate::requests::always_wanted()
+            };
+            let on_screen = {
+                let wanted = wanted.clone();
+                move |ctl: &Controller| if search { wanted() } else { ctl.nav.borrow().generation == generation }
+            };
             let on_screen = std::sync::Arc::new(on_screen);
             let mut publish = {
                 let on_screen = on_screen.clone();
@@ -2900,19 +2911,31 @@ impl Controller {
                     });
                 }
             };
-            let whole = pages::enrich(&client, &route, &page, &mut publish).unwrap_or(page);
-            store_page(&file, &whole);
+            let whole = pages::enrich(&client, &route, &page, &mut publish, &wanted).unwrap_or(page);
+            // Only the newest fetch of a search's words keeps its page, and only a finished
+            // one: a search that stopped (nobody wanted it) is still "Looking…", and coming
+            // back to its words must look again, not show that with nothing in flight.
+            let newest = !search || pages::SEARCHES.lock().map_or(true, |searches| searches.newest(&key, generation));
+            let unfinished = search && whole.offers_note.starts_with("Looking");
+            let keep = newest && !unfinished;
+            if keep {
+                store_page(&file, &whole);
+            }
             post(move |ctl| {
                 note_search_results(search_ticket, &whole);
-                ctl.remember(&key, Instant::now(), whole.clone());
+                if keep {
+                    ctl.remember(&key, Instant::now(), whole.clone());
+                } else if newest {
+                    // The first paint's copy, kept while this was looking, goes too.
+                    ctl.cache.borrow_mut().remove(&key);
+                }
                 ctl.observe_playlist(&whole);
                 ctl.source_list_now(&key, &whole.songs);
                 if on_screen(ctl) {
                     ctl.apply_if_changed(whole);
                 }
-                let mut fetches = ctl.search_fetches.borrow_mut();
-                if fetches.get(&key) == Some(&generation) {
-                    fetches.remove(&key);
+                if let Ok(mut searches) = pages::SEARCHES.lock() {
+                    searches.finished(&key, generation);
                 }
             });
         });
@@ -4490,7 +4513,7 @@ fn card_route(card: &ui::Card) -> Option<Route> {
 /// Loads a page with its extras and writes it to the disk cache.
 fn fetch_whole(client: &Client, route: &Route, file: &std::path::Path) -> ApiResult<PageData> {
     let page = pages::load(client, route)?;
-    let whole = pages::enrich(client, route, &page, &mut |_| {}).unwrap_or(page);
+    let whole = pages::enrich(client, route, &page, &mut |_| {}, &crate::requests::always_wanted()).unwrap_or(page);
     store_page(file, &whole);
     Ok(whole)
 }

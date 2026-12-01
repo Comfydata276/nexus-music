@@ -218,7 +218,7 @@ pub fn walk(route: Route, base: Option<PageData>) -> Vec<PageData> {
         }
     };
     let mut published = Vec::new();
-    if let Some(done) = crate::pages::enrich(&client, &route, &page, &mut |stage| published.push(stage)) {
+    if let Some(done) = crate::pages::enrich(&client, &route, &page, &mut |stage| published.push(stage), &crate::requests::always_wanted()) {
         stages.extend(published);
         stages.push(done);
     }
@@ -650,7 +650,7 @@ fn artists_you_might_like() {
     let client = crate::subsonic::Client::new(&server, "tester", "secret");
     let home = PageData { title: "Home".into(), shelves: vec![crate::pages::ShelfData { title: "Recently played".into(), ..Default::default() }], ..Default::default() };
     let mut stages = Vec::new();
-    stages.extend(crate::pages::enrich(&client, &Route::Home, &home, &mut |_| {}));
+    stages.extend(crate::pages::enrich(&client, &Route::Home, &home, &mut |_| {}, &crate::requests::always_wanted()));
     pinned_threads("artists-you-might-like", asked_by_thread());
     let mut log = asked();
     log.sort();
