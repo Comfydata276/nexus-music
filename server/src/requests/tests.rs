@@ -2218,15 +2218,16 @@ fn a_read_past_its_wait_is_told_busy_in_todays_words() {
 }
 
 #[test]
-fn released_apps_that_try_twice_find_every_lookup_of_a_search() {
+fn core_clients_find_every_lookup_of_a_search() {
     use nexus_core::lidarr::RequestLidarr as _;
     let lidarr = MockLidarr::start();
     let (server, [admin, member, _]) = TestServer::start("s27-released", Some(endpoint(lidarr.address)));
     server.configure(&server.redeem(admin, 1, TEST_PAGE));
     let member = server.redeem(member, 2, "");
     let requests = requests_of(&server);
-    // This tree's core asks as Windows 0.41.7 and the phone's test7 do: "busy" is tried
-    // once more a second later, then given up as nothing found.
+    // This tree's core (Windows 0.41.8: a read told "busy" is asked again every second).
+    // None of these meets "busy": the third waits its turn at the server instead. Apps
+    // already out (one more try, then nothing found) are walked against the image.
     let app = wire::BackendLidarr::new(
         RequestHead { speaks: SPEAKS, restore: member.restore },
         |path, sent, _| {
@@ -2513,4 +2514,76 @@ fn two_answer_places_stay_free_while_the_reads_line_is_full() {
         found_one(answered(socket));
     }
     assert_eq!(server.done(&three, job), Completed::Requested { placed: true });
+}
+
+/// The S27 walk's real pairing, run by hand against a running server: this tree's core client
+/// (a read told "busy" is asked again every second, up to 90 s of its own pauses) makes the
+/// two lookups core's search makes, side by side, through a front that adds the proxy's mark.
+/// `NEXUS_WALK_FRONT` (host:port, plain HTTP), `NEXUS_WALK_EMAIL`, `NEXUS_WALK_PASSWORD`,
+/// `NEXUS_WALK_WORDS` (one search's words per device, `|` between devices). Prints one line a
+/// lookup: device, call, seconds, tries, outcome.
+#[test]
+#[ignore = "walk only: needs a running server, its front and stand-in Lidarr (NEXUS_WALK_*)"]
+fn walk_core_client_against_a_running_server() {
+    use nexus_core::lidarr::RequestLidarr as _;
+    let front = std::env::var("NEXUS_WALK_FRONT").unwrap();
+    let email = std::env::var("NEXUS_WALK_EMAIL").unwrap();
+    let password = std::env::var("NEXUS_WALK_PASSWORD").unwrap();
+    let words = std::env::var("NEXUS_WALK_WORDS").unwrap();
+    let post = |path: &str, session: Option<&account::Session>, sent: &[u8]| -> (u16, Vec<u8>) {
+        let mut socket = Socket::connect(&front).unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(nexus_core::nexus::client::REQUESTS_WITHIN_MS))).unwrap();
+        write!(socket, "POST {path} HTTP/1.1\r\nHost: {front}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", sent.len()).unwrap();
+        if let Some(session) = session {
+            write!(socket, "Authorization: {}\r\n", session.authorization().as_str()).unwrap();
+        }
+        write!(socket, "Connection: close\r\n\r\n").unwrap();
+        socket.write_all(sent).unwrap();
+        read_http(socket)
+    };
+    let devices: Vec<(SignedIn, u64)> = words.split('|').enumerate().map(|(device, _)| {
+        let body = account::encode(&SignIn {
+            credential: SignInCredential::Password { email: account::Email::new(&email).unwrap(), password: Password::presented(&password).unwrap() },
+            device_secret: DeviceSecret::from_bytes([40 + device as u8; 32]),
+            device_name: Name::new("S27 walk").unwrap(),
+            device_kind: DeviceKind::Pc,
+            app_version: Version::parse("0.41.8").unwrap(),
+            speaks: SPEAKS,
+            restore: None,
+        }).unwrap();
+        let (status, reply) = post(account::SIGN_IN, None, body.bytes());
+        match account::read_reply::<SignedIn>(status, &reply).unwrap() {
+            account::Reply::Done { result, receipt } => (result, receipt.stamp.restore),
+            refusal => panic!("sign-in failed: {refusal:?}"),
+        }
+    }).collect();
+    let began = Instant::now();
+    thread::scope(|scope| {
+        for (device, (terms, (signed, restore))) in words.split('|').zip(&devices).enumerate() {
+            let client = Arc::new(wire::BackendLidarr::new(
+                RequestHead { speaks: SPEAKS, restore: *restore },
+                move |path, sent, _| {
+                    let (status, body) = post(path, Some(&signed.session), sent);
+                    Ok(wire::TransportReply { status, body })
+                },
+                |_| Ok(()),
+                |wait, _| {
+                    thread::sleep(wait);
+                    Ok(())
+                },
+                || Ok(wire::RequestId::new(1).unwrap()),
+            ));
+            for call in ["find_releases", "find_artists"] {
+                let client = client.clone();
+                scope.spawn(move || {
+                    let outcome = match call {
+                        "find_releases" => client.find_releases(terms).map(|(albums, singles)| format!("{} found", albums.len() + singles.len())),
+                        _ => client.find_artists(terms).map(|artists| format!("{} found", artists.len())),
+                    };
+                    println!("S27-WALK device={device} call={call} seconds={:.2} outcome={outcome:?} last_refusal={:?}",
+                        began.elapsed().as_secs_f64(), client.last_refusal());
+                });
+            }
+        }
+    });
 }
