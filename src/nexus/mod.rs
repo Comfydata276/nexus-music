@@ -855,13 +855,15 @@ mod tests {
         ];
         // The controller's seams to it, each of which returns at once and waits for nothing
         // (W7b): the legacy passwords' removal (on a thread of its own), a trace line, the
-        // machine stopped at quitting, a refusal told, Offline noted.
+        // machine stopped at quitting, a refusal told, Offline noted, the person waiting for the
+        // server told (C32: one step of the machine, as a refusal is; nothing waits on it).
         let seams = [
             "crate::nexus::vault::forget_legacy_passwords",
             "crate::nexus::trace",
             "crate::nexus::quitting",
             "crate::nexus::music_refused",
             "crate::nexus::offline_is",
+            "crate::nexus::person_waiting",
         ];
         for (name, text) in paths {
             let mut text = text.to_string();
