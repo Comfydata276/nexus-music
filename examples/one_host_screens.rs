@@ -103,6 +103,8 @@ fn reset(window: &MainWindow, mini: &MiniPlayer) {
     let settings = window.global::<Settings>();
     settings.set_tab(4);
     settings.set_device_name("STUDY-DESKTOP".into());
+    // The account signed in, as Settings names it (made up).
+    settings.set_nexus_who("Alex Morgan".into());
     settings.set_nexus_live("".into());
     settings.set_sync_note("".into());
     mini.set_has_track(true);
@@ -166,6 +168,15 @@ fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> boo
         "off-idle" => {}
         "off-queue" => open_queue(window, wide),
         "off-connect" => linked.set_open(true),
+        "off-connect-long-who" => {
+            window.global::<Settings>().set_nexus_who("Alexandra Morgan-Whitfield of the Riverside Listening Club".into());
+            linked.set_open(true);
+        }
+        "off-connect-signed-out" => {
+            window.global::<App>().set_nexus_signed_in(false);
+            window.global::<Settings>().set_nexus_who("".into());
+            linked.set_open(true);
+        }
         "off-continue" => {
             player.set_elsewhere("Let You Down — NF".into());
             open_queue(window, wide);
@@ -283,6 +294,12 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
         "on-here-connect" => { host_here(); linked.set_open(true); }
         "on-nobody" => { nobody(); player.set_playing(false); }
         "on-nobody-connect" => { nobody(); player.set_playing(false); linked.set_open(true); }
+        "on-nobody-connect-long-who" => {
+            nobody();
+            player.set_playing(false);
+            window.global::<Settings>().set_nexus_who("Alexandra Morgan-Whitfield of the Riverside Listening Club".into());
+            linked.set_open(true);
+        }
         "on-nobody-empty" => {
             player.set_has_track(false);
             player.set_playing(false);
