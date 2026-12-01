@@ -1857,11 +1857,24 @@ pub struct BackendLidarr<'a> {
     see_receipt: Box<SeeReceipt<'a>>,
     pause: Box<Pause<'a>>,
     new_id: Box<NewId<'a>>,
+    /// The last refusal given, other than busy: a lasting one is said for what it is.
+    last_refusal: std::sync::Mutex<Option<Refusal>>,
+}
+
+/// Whether a read refused busy waits for the server's turn or takes one try.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Wait,
+    Once,
 }
 
 // the design does not say how often to poll. Leave the wait/cancellation to the
 // app, with one second between asks while a job is working.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a read refused "busy" waits its turn: the server admits one request at a time
+/// per account and gives Lidarr 30 seconds for each lookup, and a search asks for two; so the
+/// lookups of words searched just after others may wait for both of theirs, and a little more.
+pub const READ_TURN_WAIT: Duration = Duration::from_secs(90);
 const MAX_POLLS: usize = 300;
 const TRANSIENT_POLL_RETRIES: usize = 3;
 
@@ -1876,6 +1889,28 @@ fn busy_read(reply: &Reply) -> bool {
 }
 
 impl<'a> BackendLidarr<'a> {
+    fn artists_found(&self, term: &str, turn: Turn) -> Result<Vec<ArtistOffer>, String> {
+        let Some(search) = Search::from_input(term)? else { return Ok(Vec::new()) };
+        self.pages_taking(turn, |after| Call::FindArtists { search: search.clone(), after }, |answer| match answer {
+            Answer::FoundArtists { artists, next } => Some((artists, next)),
+            _ => None,
+        }).map(|items| items.into_iter().map(ArtistOffer::from).collect()).map_err(|error| error.to_string())
+    }
+
+    /// The last refusal this client was given, other than busy.
+    pub fn last_refusal(&self) -> Option<Refusal> {
+        self.last_refusal.lock().ok().and_then(|kept| *kept)
+    }
+
+    fn refused(&self, reason: Refusal) -> RequestError {
+        if reason != Refusal::Busy
+            && let Ok(mut kept) = self.last_refusal.lock()
+        {
+            *kept = Some(reason);
+        }
+        RequestError::Refused(reason)
+    }
+
     pub fn new(
         head: RequestHead,
         send: impl Fn(&str, &[u8], CallMode) -> Result<TransportReply, TransportError> + Send + Sync + 'a,
@@ -1883,31 +1918,39 @@ impl<'a> BackendLidarr<'a> {
         pause: impl Fn(Duration, CallMode) -> Result<(), TransportError> + Send + Sync + 'a,
         new_id: impl Fn() -> Result<RequestId, TransportError> + Send + Sync + 'a,
     ) -> Self {
-        Self { head, send: Box::new(send), see_receipt: Box::new(see_receipt), pause: Box::new(pause), new_id: Box::new(new_id) }
+        Self {
+            head, send: Box::new(send), see_receipt: Box::new(see_receipt), pause: Box::new(pause), new_id: Box::new(new_id),
+            last_refusal: std::sync::Mutex::new(None),
+        }
     }
 
     fn ask<T>(&self, call: Call, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, RequestError> {
-        self.ask_in_mode(call, CallMode::Interruptible, take)
+        self.ask_in_mode(call, CallMode::Interruptible, Turn::Wait, take)
     }
 
-    fn ask_in_mode<T>(&self, call: Call, mode: CallMode, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, RequestError> {
+    fn ask_in_mode<T>(&self, call: Call, mode: CallMode, turn: Turn, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, RequestError> {
         let read_only = !matches!(call, Call::Begin { .. } | Call::ResolveBatchLine { .. });
         let head = RequestHead { speaks: self.head.speaks, restore: self.head.restore };
         let body = write_call(&Message { head, call })?;
-        let first = self.checked_reply(body.bytes(), mode)?;
-        // The server admits one request at a time per account. Searches and
-        // separate devices can both have reads ready at the same time.
-        let reply = if read_only && busy_read(&first) {
+        let mut reply = self.checked_reply(body.bytes(), mode)?;
+        // The server admits one request at a time per account, and a search asks Lidarr two
+        // things at once; a term Lidarr has not looked up before can hold the first for many
+        // seconds. A read waits its turn, within a bound; a change is never sent twice.
+        let mut waited = Duration::ZERO;
+        while turn == Turn::Wait && read_only && busy_read(&reply) && waited < READ_TURN_WAIT {
             (self.pause)(POLL_INTERVAL, mode)?;
-            self.checked_reply(body.bytes(), mode)?
-        } else {
-            first
+            waited += POLL_INTERVAL;
+            reply = self.checked_reply(body.bytes(), mode)?;
+        }
+        let refused = |error: RequestError| match error {
+            RequestError::Refused(reason) => self.refused(reason),
+            other => other,
         };
         match reply {
-            Reply::Done { result: Answer::Refused { reason }, .. } => Err(RequestError::Refused(reason)),
+            Reply::Done { result: Answer::Refused { reason }, .. } => Err(self.refused(reason)),
             Reply::Done { result, .. } => take(result).ok_or(RequestError::UnexpectedAnswer),
-            Reply::Refused(reason) => Err(account_refusal(&reason)),
-            Reply::RefusedWithReceipt(refused) => Err(account_refusal(refused.reason())),
+            Reply::Refused(reason) => Err(refused(account_refusal(&reason))),
+            Reply::RefusedWithReceipt(refused_with) => Err(refused(account_refusal(refused_with.reason()))),
         }
     }
 
@@ -1935,10 +1978,19 @@ impl<'a> BackendLidarr<'a> {
         call: impl Fn(Option<PageCursor>) -> Call,
         take: impl Fn(Answer) -> Option<(Vec<T>, Option<PageCursor>)>,
     ) -> Result<Vec<T>, RequestError> {
+        self.pages_taking(Turn::Wait, call, take)
+    }
+
+    fn pages_taking<T>(
+        &self,
+        turn: Turn,
+        call: impl Fn(Option<PageCursor>) -> Call,
+        take: impl Fn(Answer) -> Option<(Vec<T>, Option<PageCursor>)>,
+    ) -> Result<Vec<T>, RequestError> {
         let mut all = Vec::new();
         let mut after: Option<PageCursor> = None;
         loop {
-            let (page, next) = self.ask(call(after), &take)?;
+            let (page, next) = self.ask_in_mode(call(after), CallMode::Interruptible, turn, &take)?;
             let count = all.len().saturating_add(page.len());
             if count > LIST_MAX_ITEMS {
                 return Err(WireError::Bounds.into());
@@ -2046,11 +2098,11 @@ impl<'a> BackendLidarr<'a> {
     }
 
     pub fn after(&self, job: JobId) -> Result<Progress, RequestError> {
-        self.after_in_mode(job, CallMode::Interruptible)
+        self.after_in_mode(job, CallMode::Interruptible, Turn::Wait)
     }
 
-    fn after_in_mode(&self, job: JobId, mode: CallMode) -> Result<Progress, RequestError> {
-        self.ask_in_mode(Call::After { job }, mode, |answer| match answer {
+    fn after_in_mode(&self, job: JobId, mode: CallMode, turn: Turn) -> Result<Progress, RequestError> {
+        self.ask_in_mode(Call::After { job }, mode, turn, |answer| match answer {
             Answer::Working => Some(Progress::Working),
             Answer::Done { result } => Some(Progress::Done(result)),
             Answer::Failed { reason } => Some(Progress::Failed(reason)),
@@ -2093,11 +2145,14 @@ impl<'a> BackendLidarr<'a> {
         let mode = CallMode::FinishChange;
         let mut transient = 0;
         for _ in 0..polls {
-            match self.after_in_mode(job, mode) {
+            // One try each: a busy answer is polled again, within the polls' own total.
+            match self.after_in_mode(job, mode, Turn::Once) {
                 Ok(Progress::Working) => transient = 0,
                 Ok(Progress::Failed(reason)) => return Err(RequestError::Refused(reason)),
                 Ok(Progress::Done(result)) if result.answers(change) => return Ok(result),
                 Ok(Progress::Done(_)) => return Err(RequestError::UnexpectedAnswer),
+                // The account's one place at the server is taken: the accepted job goes on.
+                Err(RequestError::Refused(Refusal::Busy)) => {}
                 Err(RequestError::Transport(TransportError::Stopped)) => {}
                 Err(RequestError::Transport(TransportError::Unreachable)) if transient < TRANSIENT_POLL_RETRIES => transient += 1,
                 Err(RequestError::Transport(TransportError::Unreachable)) => return Err(RequestError::StillWorking(job)),
@@ -2171,11 +2226,11 @@ impl RequestLidarr for BackendLidarr<'_> {
     }
 
     fn find_artists(&self, term: &str) -> Result<Vec<ArtistOffer>, String> {
-        let Some(search) = Search::from_input(term)? else { return Ok(Vec::new()) };
-        self.pages(|after| Call::FindArtists { search: search.clone(), after }, |answer| match answer {
-            Answer::FoundArtists { artists, next } => Some((artists, next)),
-            _ => None,
-        }).map(|items| items.into_iter().map(ArtistOffer::from).collect()).map_err(|error| error.to_string())
+        self.artists_found(term, Turn::Wait)
+    }
+
+    fn find_artists_once(&self, term: &str) -> Result<Vec<ArtistOffer>, String> {
+        self.artists_found(term, Turn::Once)
     }
 
     fn tracked(&self) -> Result<HashSet<String>, String> {
@@ -2669,7 +2724,7 @@ mod tests {
     }
 
     #[test]
-    fn a_busy_read_can_retry_once_and_a_change_keeps_its_single_begin() {
+    fn a_busy_read_is_tried_again_and_a_change_keeps_its_single_begin() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         for busy in [
             Reply::Refused(account::Refusal::Busy { retry_after_seconds: None }),
@@ -2704,6 +2759,45 @@ mod tests {
             assert_eq!(changes.load(Ordering::Relaxed), 1);
             assert_eq!(pauses.load(Ordering::Relaxed), 1);
         }
+    }
+
+    #[test]
+    fn a_read_refused_busy_waits_its_turn_within_a_bound() {
+        // The server admits one request at a time per account: a search's second lookup is
+        // refused while the first is at Lidarr, which can take many seconds for a term it
+        // has not looked up before. The read waits its turn; it is not taken as nothing.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let busy = Reply::Refused(account::Refusal::Busy { retry_after_seconds: None });
+        for refusals in [5usize, 25] {
+            let reads = AtomicUsize::new(0);
+            let pauses = AtomicUsize::new(0);
+            let client = BackendLidarr::new(
+                message(Call::Status).head,
+                |_, _, _| {
+                    if reads.fetch_add(1, Ordering::Relaxed) == refusals {
+                        return transport(Answer::Status { lidarr: Availability::Ready });
+                    }
+                    Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() })
+                },
+                |_| Ok(()),
+                |wait, _| { assert_eq!(wait, POLL_INTERVAL); pauses.fetch_add(1, Ordering::Relaxed); Ok(()) },
+                || panic!("unexpected change"),
+            );
+            assert_eq!(client.status(), Ok(Availability::Ready), "after {refusals} refusals");
+            assert_eq!(pauses.load(Ordering::Relaxed), refusals);
+        }
+        // Refused for longer than any search may take: it gives up, saying busy.
+        let pauses = AtomicUsize::new(0);
+        let client = BackendLidarr::new(
+            message(Call::Status).head,
+            |_, _, _| Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() }),
+            |_| Ok(()),
+            |_, _| { pauses.fetch_add(1, Ordering::Relaxed); Ok(()) },
+            || panic!("unexpected change"),
+        );
+        assert_eq!(client.status(), Err(RequestError::Refused(Refusal::Busy)));
+        let waited = pauses.load(Ordering::Relaxed) as u64 * POLL_INTERVAL.as_secs();
+        assert_eq!(waited, READ_TURN_WAIT.as_secs());
     }
 
     #[test]
@@ -2875,6 +2969,69 @@ mod tests {
                 assert_eq!(*trial.lock().unwrap(), 4);
             }
         }
+    }
+
+    #[test]
+    fn a_job_refused_busy_is_polled_again_within_the_old_total() {
+        // An accepted job's poll refused busy is not a failure of the request; and the polls
+        // keep their total bound (each takes one try, no turn waited for).
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let busy = Reply::Refused(account::Refusal::Busy { retry_after_seconds: None });
+        for done_after in [Some(4usize), None] {
+            let asks = AtomicUsize::new(0);
+            let pauses = AtomicUsize::new(0);
+            let client = BackendLidarr::new(
+                message(Call::Status).head,
+                |_, _, _| {
+                    if done_after == Some(asks.fetch_add(1, Ordering::Relaxed)) {
+                        return transport(Answer::Done { result: Completed::Requested { placed: true } });
+                    }
+                    Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() })
+                },
+                |_| Ok(()),
+                |_, _| { pauses.fetch_add(1, Ordering::Relaxed); Ok(()) },
+                || panic!("polling must not issue a new request ID"),
+            );
+            let change = Change::Request { offer: OfferName(id(2)) };
+            let result = client.finish_change(job(), &change, 10);
+            match done_after {
+                Some(n) => {
+                    assert_eq!(result, Ok(Completed::Requested { placed: true }));
+                    assert_eq!(pauses.load(Ordering::Relaxed), n);
+                }
+                None => {
+                    assert_eq!(result, Err(RequestError::StillWorking(job())));
+                    assert_eq!(pauses.load(Ordering::Relaxed), 10, "one pause per poll, no turn waited for");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn optional_reads_take_one_try_and_the_last_refusal_is_kept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let busy = Reply::Refused(account::Refusal::Busy { retry_after_seconds: None });
+        let pauses = AtomicUsize::new(0);
+        let client = BackendLidarr::new(
+            message(Call::Status).head,
+            |_, _, _| Ok(TransportReply { status: busy.status(), body: write_reply(&busy).unwrap().bytes().to_vec() }),
+            |_| Ok(()),
+            |_, _| { pauses.fetch_add(1, Ordering::Relaxed); Ok(()) },
+            || panic!("unexpected change"),
+        );
+        // A picture lookup after a search's results: one try, never a wait for the slot.
+        assert!(client.find_artists_once("lidarr:5e1f0000-0000-4000-8000-000000000001").is_err());
+        assert_eq!(pauses.load(Ordering::Relaxed), 0);
+        // A lasting refusal is kept, so the app can say what it is instead of "just now".
+        let off = reply(Answer::Refused { reason: Refusal::SwitchedOff });
+        let client = BackendLidarr::new(
+            message(Call::Status).head,
+            |_, _, _| Ok(TransportReply { status: off.status(), body: write_reply(&off).unwrap().bytes().to_vec() }),
+            |_| Ok(()), |_, _| Ok(()), || panic!("unexpected change"),
+        );
+        assert_eq!(client.last_refusal(), None);
+        assert!(client.find_artists("a term").is_err());
+        assert_eq!(client.last_refusal(), Some(Refusal::SwitchedOff));
     }
 
     #[test]

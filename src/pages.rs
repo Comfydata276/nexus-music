@@ -240,6 +240,10 @@ pub struct PageData {
     /// for, and the shelves beneath them.
     pub offers_title: String,
     pub offers_note: String,
+    /// What's beyond the library couldn't all be looked up (core's `Outside.failed`): the
+    /// note says so and "Try again" is offered. Such a page is never kept as fresh.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offers_retry: bool,
     /// What the songs among them are headed, if not "Songs".
     pub offers_heading: String,
     /// That section goes at the top of the page, not the foot.
@@ -321,9 +325,10 @@ pub fn load(client: &Client, route: &Route) -> ApiResult<PageData> {
 
 /// Fetches a page's extras. Returns `None` when the route has none.
 /// `publish` is handed the page whenever more of it is known before the whole is.
-pub fn enrich(client: &Client, route: &Route, page: &PageData, publish: &mut dyn FnMut(PageData)) -> Option<PageData> {
+/// `wanted` says whether a search is still wanted (`search_wanted`); other pages ignore it.
+pub fn enrich(client: &Client, route: &Route, page: &PageData, publish: &mut dyn FnMut(PageData), wanted: &crate::requests::Wanted) -> Option<PageData> {
     match route {
-        Route::Search(query) if !query.is_empty() => search_extras(query, page, publish),
+        Route::Search(query) if !query.is_empty() => search_extras(query, page, publish, wanted),
         Route::Album(id) => album_extras(client, id, page),
         Route::Home => home_extras(client, page),
         Route::Artist(id) => artist_extras(client, id, page, publish),
@@ -354,6 +359,53 @@ fn shelf(title: &str, route: &str, albums: &[Album]) -> Option<ShelfData> {
 /// Text as it's compared: folded, with runs of spaces closed up.
 fn plain(text: &str) -> String {
     crate::search::fold(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Which page is on screen and the newest fetch of each search's words, readable from every
+/// thread: a search's lookups give up waiting for the server's turn once nobody wants them
+/// (W25), and only the newest fetch of some words keeps its page.
+pub(crate) struct Searches {
+    /// The generation of the page on screen, and its cache key.
+    shown: (u64, String),
+    /// For each search's words (cache key), the generation of its newest fetch.
+    newest: std::collections::BTreeMap<String, u64>,
+}
+
+impl Searches {
+    pub(crate) const fn new() -> Self {
+        Self { shown: (0, String::new()), newest: std::collections::BTreeMap::new() }
+    }
+
+    pub(crate) fn shown(&mut self, generation: u64, key: &str) {
+        self.shown = (generation, key.to_owned());
+    }
+
+    pub(crate) fn started(&mut self, key: &str, generation: u64) {
+        self.newest.insert(key.to_owned(), generation);
+    }
+
+    pub(crate) fn finished(&mut self, key: &str, generation: u64) {
+        if self.newest.get(key) == Some(&generation) {
+            self.newest.remove(key);
+        }
+    }
+
+    /// The newest fetch of those words: only it keeps its page.
+    pub(crate) fn newest(&self, key: &str, generation: u64) -> bool {
+        self.newest.get(key) == Some(&generation)
+    }
+
+    /// Its page is on screen, or the same words are and it is their newest fetch.
+    pub(crate) fn wanted(&self, generation: u64, key: &str) -> bool {
+        self.shown.0 == generation || (self.shown.1 == key && self.newest(key, generation))
+    }
+}
+
+pub(crate) static SEARCHES: std::sync::Mutex<Searches> = std::sync::Mutex::new(Searches::new());
+
+/// Whether the search fetched as `generation` for the words `key` is still wanted.
+pub(crate) fn search_wanted(generation: u64, key: &str) -> bool {
+    SEARCHES.lock().map_or(true, |searches| searches.wanted(generation, key))
 }
 
 /// The kinds of thing a search can be narrowed to, as its chips name them.
@@ -402,7 +454,8 @@ pub fn search_view(whole: &PageData, filter: usize) -> PageData {
         page.offers.clear();
     }
     let outside = !page.offers.is_empty() || !page.tail.is_empty();
-    if !outside && !looking {
+    // A lookup that failed is said to have failed, with "Try again", never left out.
+    if !outside && !looking && !whole.offers_retry {
         page.offers_title.clear();
         page.offers_note.clear();
     }
@@ -476,6 +529,7 @@ fn with_outside(page: &PageData, found: &nexus_core::requests::Outside) -> PageD
     }
     page.offers_title = "Not in your library".into();
     page.offers_note = found.note.clone();
+    page.offers_retry = found.failed;
     page.offers = found.songs.iter().map(|(song, requested)| offer_data(song, *requested)).collect();
     page.tail.clear();
     if !found.artists.is_empty() {
@@ -504,8 +558,9 @@ fn library() -> std::sync::Arc<dyn nexus_core::requests::Library> {
 /// Songs, artists and albums matching a search that aren't in the library, if requests are
 /// switched on (see `nexus_core::requests::search`). `publish` is handed the page each time
 /// more of it is known, so what's found shows as it arrives; the finished page is returned.
-fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData)) -> Option<PageData> {
-    let connection = crate::requests::current()?;
+fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData), wanted: &crate::requests::Wanted) -> Option<PageData> {
+    // The search's own client: its waits for the server's turn end once nobody wants it.
+    let connection = crate::requests::current()?.for_search(wanted.clone());
     let history = std::cell::OnceCell::new();
     let asked = || if connection.server().is_some() {
         history.get_or_init(|| connection.asked()).clone()
@@ -527,7 +582,27 @@ fn search_extras(query: &str, page: &PageData, publish: &mut dyn FnMut(PageData)
             }
         },
     );
-    found.ok().filter(|_| connection.still_selected()).map(|found| with_outside(&base, &found))
+    let found = found.ok().filter(|_| connection.still_selected())?;
+    let mut page = with_outside(&base, &found);
+    // A lasting refusal is said for what it is, with nothing to try again; switched off or
+    // Lidarr not set up goes where the Requests page sends it.
+    use nexus_core::nexus::requests::Refusal;
+    match connection.last_refusal().filter(|_| found.failed) {
+        Some(Refusal::SwitchedOff | Refusal::LidarrNotSetUp) => {
+            if let Some((context, ..)) = connection.server() {
+                crate::requests::switched_off(context);
+            }
+            return None;
+        }
+        Some(reason @ (Refusal::LidarrNoProfiles | Refusal::LidarrSinglesProfileNoNumber | Refusal::LidarrSoundtracksProfileNoNumber
+            | Refusal::LidarrBehindSignIn | Refusal::LidarrSignInRejected | Refusal::LidarrKeyRefused | Refusal::LidarrUnrecognized
+            | Refusal::Incompatible | Refusal::NotAllowed | Refusal::NotSignedIn | Refusal::StartAgain)) => {
+            page.offers_note = reason.app_sentence().into_owned();
+            page.offers_retry = false;
+        }
+        _ => {}
+    }
+    Some(page)
 }
 
 fn outside_artist_card(artist: &nexus_core::lidarr::ArtistOffer) -> CardData {
@@ -1493,6 +1568,55 @@ mod tests {
         let looking = PageData { offers_title: "Not in your library".into(), offers_note: "Looking for songs…".into(), ..bare.clone() };
         assert_eq!(search_view(&looking, 3).empty, "");
         assert_eq!(search_view(&looking, 3).offers_note, "Looking for songs…");
+    }
+
+    #[test]
+    fn a_search_whose_outside_lookups_failed_keeps_saying_so_with_try_again() {
+        // Nothing in the library and nothing found beyond it, because the lookups failed:
+        // the note and "Try again" stay, in every chip, never a bare "nothing".
+        let found = nexus_core::requests::Outside { note: nexus_core::requests::COULD_NOT_LOOK.into(), failed: true, ..Default::default() };
+        let base = PageData { empty: "Nothing in your library matches “words”.".into(), context: "“words”".into(), ..Default::default() };
+        let whole = with_outside(&base, &found);
+        assert!(whole.offers_retry);
+        for filter in 0..SEARCH_FILTERS.len() {
+            let shown = search_view(&whole, filter);
+            assert_eq!((shown.offers_title.as_str(), shown.offers_note.as_str(), shown.offers_retry),
+                ("Not in your library", nexus_core::requests::COULD_NOT_LOOK, true), "chip {filter}");
+        }
+        // Found nothing and nothing failed: said as before, with nothing to try again.
+        let quiet = nexus_core::requests::Outside { note: "Nothing else was found beyond your library.".into(), ..Default::default() };
+        let shown = search_view(&with_outside(&base, &quiet), 0);
+        assert_eq!((shown.offers_note.as_str(), shown.offers_retry), ("Nothing else was found beyond your library.", false));
+        assert_eq!(search_view(&with_outside(&base, &quiet), 1).offers_title, "");
+    }
+
+    #[test]
+    fn a_search_is_wanted_while_it_is_on_screen_or_the_newest_for_the_words_on_screen() {
+        let mut searches = Searches::new();
+        searches.shown(1, "search:a");
+        searches.started("search:a", 1);
+        assert!(searches.wanted(1, "search:a") && searches.newest("search:a", 1));
+        // Other words searched: A's fetch is no longer wanted, though still A's newest.
+        searches.shown(2, "search:b");
+        searches.started("search:b", 2);
+        assert!(!searches.wanted(1, "search:a"));
+        assert!(searches.newest("search:a", 1));
+        // Back to A with the page kept (no new fetch): A's fetch is wanted again.
+        searches.shown(3, "search:a");
+        assert!(searches.wanted(1, "search:a"));
+        // A fetched again ("Try again"): the earlier fetch is neither wanted nor the newest.
+        searches.shown(4, "search:a");
+        searches.started("search:a", 4);
+        assert!(!searches.wanted(1, "search:a") && !searches.newest("search:a", 1));
+        assert!(searches.wanted(4, "search:a"));
+        // An album opened: no search is wanted.
+        searches.shown(5, "album:x");
+        assert!(!searches.wanted(4, "search:a") && !searches.wanted(2, "search:b"));
+        // A finished fetch is no longer listed; an earlier one finishing leaves the newest.
+        searches.finished("search:a", 1);
+        assert!(searches.newest("search:a", 4));
+        searches.finished("search:a", 4);
+        assert!(!searches.newest("search:a", 4));
     }
 
     #[test]

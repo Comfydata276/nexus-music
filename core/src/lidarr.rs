@@ -38,6 +38,11 @@ pub trait RequestLidarr: Send + Sync {
     fn find_releases(&self, term: &str) -> Result<(Vec<Offer>, Vec<Single>), String>;
     fn find_any(&self, term: &str) -> Result<Vec<Offer>, String>;
     fn find_artists(&self, term: &str) -> Result<Vec<ArtistOffer>, String>;
+    /// The same, when the answer is optional (an artist's picture after a search): one try,
+    /// never a wait for the server's turn.
+    fn find_artists_once(&self, term: &str) -> Result<Vec<ArtistOffer>, String> {
+        self.find_artists(term)
+    }
     fn tracked(&self) -> Result<HashSet<String>, String>;
     fn known_artist(&self, artist: &str) -> Result<Option<(i64, String)>, String>;
     fn albums_of(&self, artist: i64, name: &str) -> Result<Vec<(Offer, bool)>, String>;

@@ -239,7 +239,15 @@ pub struct Outside {
     pub songs: Vec<(SongOffer, bool)>,
     pub artists: Vec<ArtistOffer>,
     pub albums: Vec<Offer>,
+    /// A lookup failed or ran out of time: the app offers to try again. Never shown as
+    /// "nothing was found".
+    pub failed: bool,
 }
+
+/// What a search says when its lookups failed and nothing was found.
+pub const COULD_NOT_LOOK: &str = "Couldn't look beyond your library just now.";
+/// What it says when some of its lookups failed and something was found.
+pub const PARTLY_LOOKED: &str = "Some of what's beyond your library couldn't be looked up just now.";
 
 /// Songs, artists and albums matching a search that aren't in the library. Songs come from
 /// MusicBrainz; artists and albums from Lidarr, which answers sooner. `publish` is handed
@@ -276,6 +284,7 @@ pub fn search(
                 .collect(),
             artists: artists.to_vec(),
             albums: albums.to_vec(),
+            failed: false,
         }
     };
     // Leave out what the library already has.
@@ -284,13 +293,21 @@ pub fn search(
     let have_songs: HashSet<(String, String)> = held.song_names();
     let typed = plain(query);
     let words = typed.split(' ').count();
+    // Whether a lookup failed or ran out of time: what it would have found is not "nothing".
+    let failed = std::cell::Cell::new(false);
+    fn kept<T: Default>(answer: Result<T, String>, failed: &std::cell::Cell<bool>) -> T {
+        answer.unwrap_or_else(|_| {
+            failed.set(true);
+            T::default()
+        })
+    }
 
     std::thread::scope(|scope| {
         let releases = scope.spawn(|| unless_stopped(lidarr.find_releases(query)));
         // Artists named in what was typed. A name that's only a small part of it ("Lonely",
         // when a song's whole title was typed) is a coincidence and is left out.
-        let (exact, named): (Vec<ArtistOffer>, Vec<ArtistOffer>) = unless_stopped(lidarr.find_artists(query))?
-            .unwrap_or_default()
+        let artists_found: Vec<ArtistOffer> = kept(unless_stopped(lidarr.find_artists(query))?, &failed);
+        let (exact, named): (Vec<ArtistOffer>, Vec<ArtistOffer>) = artists_found
             .into_iter()
             .filter(|artist| {
                 let name = plain(&artist.name);
@@ -301,7 +318,7 @@ pub fn search(
             .partition(|artist| plain(&artist.name) == typed);
 
         // Lidarr's part is in: show it while more is being looked for.
-        let (albums, singles_found) = releases.join().unwrap_or(Ok(Ok(Default::default())))?.unwrap_or_default();
+        let (albums, singles_found): (Vec<Offer>, Vec<crate::lidarr::Single>) = kept(releases.join().unwrap_or_else(|_| Ok(Err("The releases lookup stopped.".into())))?, &failed);
         let mut albums: Vec<Offer> = albums.into_iter().filter(|offer| !have_albums.contains(&(plain(&offer.title), plain(&offer.artist)))).take(24).collect();
         // What's been offered before is remembered as it was: asked for, and with its cover.
         for album in &mut albums {
@@ -326,7 +343,7 @@ pub fn search(
         // The songs matching what was typed. Of those that answer it equally well, the most
         // played go first.
         let look = || -> Result<Vec<SongOffer>, Stopped> {
-            let mut found = own(unless_stopped(services.musicbrainz.find_songs(query, singles))?.unwrap_or_default());
+            let mut found = own(kept(unless_stopped(services.musicbrainz.find_songs(query, singles))?, &failed));
             let recordings: Vec<String> = found.iter().flat_map(|song| song.recordings.iter().cloned()).collect();
             if let Ok(counts) = unless_stopped(services.listenbrainz.listens(&recordings))? {
                 crate::musicbrainz::by_listens(&mut found, &counts);
@@ -372,7 +389,11 @@ pub fn search(
         if let Some(artist) = meant {
             publish(outside("Looking for their songs and albums…", &[], &artists, &albums));
             let mut songs = Vec::new();
-            if let Ok((_, releases)) = unless_stopped(services.musicbrainz.artist_releases(&artist.id, singles()))? {
+            let theirs = unless_stopped(services.musicbrainz.artist_releases(&artist.id, singles()))?;
+            if theirs.is_err() {
+                failed.set(true);
+            }
+            if let Ok((_, releases)) = theirs {
                 let theirs: Vec<Offer> = releases
                     .iter()
                     .filter(|offer| offer.kind() == "Album" && !have_albums.contains(&(plain(&offer.title), plain(&artist.name))))
@@ -385,12 +406,14 @@ pub fn search(
                 publish(outside("Looking for their most played songs…", &[], &artists, &albums));
                 songs = popular_songs(&top_of(services.musicbrainz, services.listenbrainz, &artist.id, &releases)?, library, &artist.id, &artist.name, &releases).0;
             }
-            let note = if songs.is_empty() {
+            let note = if failed.get() {
+                PARTLY_LOOKED
+            } else if songs.is_empty() {
                 "Request any of these albums, or open the artist for everything they've made."
             } else {
                 "Their most played songs come first. Request any of these, or open the artist for everything they've made."
             };
-            return Ok(outside(note, &songs, &artists, &albums));
+            return Ok(Outside { failed: failed.get(), ..outside(note, &songs, &artists, &albums) });
         }
         publish(outside("Looking for songs beyond your library…", &[], &artists, &albums));
 
@@ -398,7 +421,7 @@ pub fn search(
         // so the one that's meant is asked for by name and goes first.
         let mut songs: Vec<SongOffer> = Vec::new();
         if let Some(single) = famous {
-            songs = own(unless_stopped(services.musicbrainz.song_by(&single.artist_id, &single.title))?.unwrap_or_default());
+            songs = own(kept(unless_stopped(services.musicbrainz.song_by(&single.artist_id, &single.title))?, &failed));
             songs.truncate(1);
             if !songs.is_empty() {
                 publish(outside("Looking for more songs…", &songs, &artists, &albums));
@@ -450,8 +473,13 @@ pub fn search(
         albums.truncate(12);
         let nothing = songs.is_empty() && artists.is_empty() && albums.is_empty();
         albums.truncate(24);
-        let note = if nothing { "Nothing else was found beyond your library." } else { ASK };
-        let found = outside(note, &songs, &artists, &albums);
+        let note = match (nothing, failed.get()) {
+            (true, true) => COULD_NOT_LOOK,
+            (true, false) => "Nothing else was found beyond your library.",
+            (false, true) => PARTLY_LOOKED,
+            (false, false) => ASK,
+        };
+        let found = Outside { failed: failed.get(), ..outside(note, &songs, &artists, &albums) };
 
         // Last, pictures for the artists that came from songs. Lidarr has those.
         let bare: Vec<&ArtistOffer> = artists.iter().filter(|artist| artist.cover.is_empty() && artist.about.is_empty()).collect();
@@ -463,7 +491,7 @@ pub fn search(
             .iter()
             .map(|artist| {
                 let id = artist.id.clone();
-                scope.spawn(move || unless_stopped(lidarr.find_artists(&format!("lidarr:{id}"))).map(|found| found.ok().and_then(|found| found.into_iter().find(|artist| artist.id == id))))
+                scope.spawn(move || unless_stopped(lidarr.find_artists_once(&format!("lidarr:{id}"))).map(|found| found.ok().and_then(|found| found.into_iter().find(|artist| artist.id == id))))
             })
             .collect();
         let mut pictured: Vec<ArtistOffer> = Vec::new();
@@ -476,7 +504,7 @@ pub fn search(
                 *artist = better.clone();
             }
         }
-        Ok(outside(note, &songs, &artists, &albums))
+        Ok(Outside { failed: failed.get(), ..outside(note, &songs, &artists, &albums) })
     })
 }
 
@@ -989,7 +1017,13 @@ mod tests {
                 return Err(crate::http::Failure::Stopped);
             }
             let answer = self.routes.iter().find(|(part, _)| request.url.contains(part)).map(|(_, answer)| answer.clone()).unwrap_or_else(|| "[]".into());
-            Ok(crate::http::Response::new(200, Vec::new(), move || Ok(answer)))
+            // "!": the service failed (or ran out of time) for this one; "panic": the thread asking panicked.
+            if answer == "panic" {
+                drop(asked);
+                panic!("a made-up panic while asking");
+            }
+            let status = if answer == "!" { 500 } else { 200 };
+            Ok(crate::http::Response::new(status, Vec::new(), move || Ok(answer)))
         }
 
         fn pause(&self, _: std::time::Duration) -> Result<(), crate::http::Failure> {
@@ -1030,6 +1064,34 @@ mod tests {
         assert_eq!((found.songs.len(), found.artists.len(), found.albums.len()), (1, 1, 1));
         // The artist found has no picture yet: what's found is shown while one is looked for.
         assert_eq!(published.iter().map(|stage| stage.note.as_str()).collect::<Vec<_>>(), ["Looking for songs beyond your library…", found.note.as_str()]);
+    }
+
+    #[test]
+    fn a_search_whose_lookups_failed_says_so_and_never_that_nothing_was_found() {
+        // Lidarr and MusicBrainz both failed (or ran out of time): not "nothing was found".
+        let failed = vec![("artist/lookup", "!".to_string()), ("album/lookup", "!".to_string()), ("recording?query", "!".to_string())];
+        let found = searching(failed, usize::MAX, "quiet band").0.unwrap();
+        assert!(found.failed);
+        assert_eq!(found.note, COULD_NOT_LOOK);
+        assert!(found.songs.is_empty() && found.artists.is_empty() && found.albums.is_empty());
+        // Only Lidarr's artists failed: what was found is shown, and that part is said to have failed.
+        let mut partly = quiet_band();
+        partly[0].1 = "!".into();
+        let found = searching(partly, usize::MAX, "quiet band").0.unwrap();
+        assert!(found.failed);
+        assert_eq!(found.note, PARTLY_LOOKED);
+        assert_eq!((found.songs.len(), found.albums.len()), (1, 1));
+        // The thread asking for Lidarr's releases panicked: that is a failed lookup, not "none".
+        let mut panicked = quiet_band();
+        panicked[1].1 = "panic".into();
+        let found = searching(panicked, usize::MAX, "quiet band").0.unwrap();
+        assert!(found.failed, "a panic is not an empty answer");
+        // Nothing failed and nothing was found: that is what it says.
+        let found = searching(vec![], usize::MAX, "quiet band").0.unwrap();
+        assert!(!found.failed);
+        assert_eq!(found.note, "Nothing else was found beyond your library.");
+        // And a search that ran its course is not marked.
+        assert!(!searching(quiet_band(), usize::MAX, "quiet band").0.unwrap().failed);
     }
 
     #[test]

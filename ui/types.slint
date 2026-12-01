@@ -343,6 +343,8 @@ export global View {
     callback offer-request(index: int);
     // Asks for a different set of suggestions.
     callback offers-refresh();
+    // What's beyond the library couldn't all be looked up: "Try again" under the note.
+    in property <bool> offers-retry;
     in property <[Card]> tiles;
     // Shown when the page has nothing to list.
     in property <string> empty;
@@ -667,6 +669,8 @@ export global Settings {
     in property <string> nexus-row;
     in property <string> nexus-live;
     in property <string> nexus-who;
+    // The same account as Connect names it: the email, or the name when there is none.
+    in property <string> nexus-signed-in-as;
     in property <string> nexus-music;
     // The person's devices, and forcing one out.
     in property <[DeviceRow]> devices;

@@ -1444,6 +1444,7 @@ impl Client {
             },
             row,
             who: signed.map(|saved| format!("{} ({})", saved.name, saved.email)),
+            signed_in_as: signed.map(|saved| signed_in_as(&saved.name, &saved.email)),
             music: live.music_state.or(live.music_blocked.then_some(words::Music::NeedsPermission)).map(words::music),
             music_needs_attention: live.music_state.is_some_and(words::Music::needs_attention),
             music_ask_permission: live.music_blocked,
@@ -1461,4 +1462,10 @@ impl Client {
             self.shown = Some(shown);
         }
     }
+}
+
+/// The account as the list of devices names it: its email (what tells two accounts apart),
+/// or its name when it has none.
+pub(crate) fn signed_in_as(name: &str, email: &str) -> String {
+    if email.trim().is_empty() { name.to_owned() } else { email.to_owned() }
 }

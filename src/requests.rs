@@ -51,6 +51,27 @@ impl Connection {
         }
     }
 
+    /// The same connection with a client of its own for one search, whose waits for the
+    /// server's turn end once nobody wants the search.
+    pub(crate) fn for_search(&self, wanted: Wanted) -> Connection {
+        match self {
+            Self::Server { context, number, offers, .. } => Self::Server {
+                context: *context, client: Arc::new(backend_pausing(*context, search_pause(wanted))), number: *number, offers: offers.clone(),
+            },
+            #[cfg(test)]
+            Self::Fixture(_) => self.clone(),
+        }
+    }
+
+    /// The last refusal its client was given, other than busy.
+    pub(crate) fn last_refusal(&self) -> Option<Refusal> {
+        match self {
+            Self::Server { client, .. } => client.last_refusal(),
+            #[cfg(test)]
+            Self::Fixture(_) => None,
+        }
+    }
+
     pub(crate) fn offers(&self) -> &Offers {
         match self {
             Self::Server { offers, .. } => offers,
@@ -87,6 +108,30 @@ impl Connection {
     }
 }
 
+/// Whether a search is still wanted (`pages::search_wanted`), asked from its own threads.
+pub(crate) type Wanted = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Always wanted: for what is not a search.
+pub(crate) fn always_wanted() -> Wanted {
+    Arc::new(|| true)
+}
+
+/// The pause of a search's own client: a wait for the server's turn ends, as stopped, once
+/// nobody wants the search (it is neither on screen nor the newest fetch of the words on
+/// screen). An accepted change's polling is never stopped by this.
+pub(crate) fn search_pause(wanted: Wanted) -> impl Fn(std::time::Duration, wire::CallMode) -> Result<(), TransportError> + Send + Sync {
+    move |wait, mode| {
+        if mode == wire::CallMode::Interruptible && !wanted() {
+            return Err(TransportError::Stopped);
+        }
+        std::thread::sleep(wait);
+        if mode == wire::CallMode::Interruptible && !wanted() {
+            return Err(TransportError::Stopped);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn removal_id(row: &PendingView) -> i64 {
     if row.removable { row.id.get() } else { 0 }
 }
@@ -99,6 +144,16 @@ pub(crate) fn cancel(client: &BackendLidarr<'_>, id: i64, album: &str) -> Result
 }
 
 pub(crate) fn backend(context: Context) -> BackendLidarr<'static> {
+    backend_pausing(context, |wait, _| {
+        std::thread::sleep(wait);
+        Ok(())
+    })
+}
+
+fn backend_pausing(
+    context: Context,
+    pause: impl Fn(std::time::Duration, wire::CallMode) -> Result<(), TransportError> + Send + Sync + 'static,
+) -> BackendLidarr<'static> {
     BackendLidarr::new(
         context.head(),
         move |path, body, _| calls::post(context, path, body),
@@ -110,10 +165,7 @@ pub(crate) fn backend(context: Context) -> BackendLidarr<'static> {
             }
             calls::active(context).then_some(()).ok_or(TransportError::Stopped.into())
         },
-        |wait, _| {
-            std::thread::sleep(wait);
-            Ok(())
-        },
+        pause,
         calls::new_id,
     )
 }
@@ -308,4 +360,24 @@ mod tests {
         assert_eq!(history[1].arrived, 0);
     }
 
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_search_nobody_wants_gives_up_its_wait_at_once() {
+        let wanted = Arc::new(AtomicBool::new(true));
+        let still = wanted.clone();
+        let pause = search_pause(Arc::new(move || still.load(Ordering::Relaxed)));
+        assert_eq!(pause(Duration::from_millis(5), wire::CallMode::Interruptible), Ok(()));
+        wanted.store(false, Ordering::Relaxed);
+        let began = Instant::now();
+        assert_eq!(pause(Duration::from_secs(1), wire::CallMode::Interruptible), Err(TransportError::Stopped));
+        assert!(began.elapsed() < Duration::from_millis(200), "waited {:?}", began.elapsed());
+        // An accepted change's polling is never stopped by this.
+        assert_eq!(pause(Duration::from_millis(5), wire::CallMode::FinishChange), Ok(()));
+    }
 }

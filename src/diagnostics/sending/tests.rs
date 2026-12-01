@@ -17,6 +17,7 @@ fn session() -> Session {
     Session {
         about: Session::about(&config::Settings { server: NEXUS.into(), ..Default::default() }, true),
         observations: diag::Record::default(),
+        linking: String::new(),
     }
 }
 
@@ -285,7 +286,7 @@ fn the_record_keeps_typed_observations_across_restart() -> io::Result<()> {
     for at in [START, START + 1_000] {
         let mut observations = diag::Record::default();
         observations.note(at, diag::Line::Note(diag::Note::DownloadsFolderChanged));
-        ReportStore::default().checkpoint(&record_path(&paths), Session { about, observations })?;
+        ReportStore::default().checkpoint(&record_path(&paths), Session { about, observations, linking: String::new() })?;
     }
     let text = report_text(&paths)?;
     assert!(text.contains("Downloads folder changed  (2 times since"));
