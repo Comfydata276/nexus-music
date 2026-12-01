@@ -39,14 +39,17 @@ enum Step {
     Pass(u64),
     /// Time passes and only the app's tick comes.
     Tick(u64),
+    /// The person opens the list of devices: a call they wait for (C31 round 2).
+    OpenDevices,
 }
 
-const STEPS: [Step; 21] = [
+const STEPS: [Step; 23] = [
     Step::Start, Step::SignIn, Step::SignOut,
     Step::Check(Answer::Fails), Step::Check(Answer::Fails), Step::Check(Answer::Proxy502), Step::Check(Answer::Proxy502),
     Step::Check(Answer::Page404), Step::Check(Answer::Hello), Step::Check(Answer::Stranger),
     Step::SessionEnded, Step::Offline(true), Step::Offline(false), Step::Network(false), Step::Network(true),
     Step::InUse(true), Step::InUse(false), Step::Reconnect, Step::Pass(1_000), Step::Pass(60_000), Step::Tick(60_000),
+    Step::OpenDevices, Step::OpenDevices,
 ];
 
 /// The search's own model of when a check is wanted.
@@ -86,6 +89,9 @@ struct World {
     asked: Vec<u64>,
     fresh: Vec<u64>,
     asked_now: usize,
+    /// When a call of the person's last asked the session's check; two within 15 s.
+    person: Option<u64>,
+    person_twice: bool,
 }
 
 /// A small fixed generator, so a seed always gives the same sequence.
@@ -105,7 +111,7 @@ impl World {
         Self {
             client: Client::default(), model: Model::default(), now: 1, hellos: Vec::new(), calls: Vec::new(),
             chance: Seeded(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), backend: None, wake: None,
-            asked: Vec::new(), fresh: Vec::new(), asked_now: 0,
+            asked: Vec::new(), fresh: Vec::new(), asked_now: 0, person: None, person_twice: false,
         }
     }
 
@@ -147,6 +153,8 @@ impl World {
 
     /// A start with the saved sign-in, then the line configured as the apps do.
     fn start(&mut self) {
+        // (A new session: what was asked for the person before is the old session's.)
+        self.person = None;
         let things = start_saved(&mut self.client, 10);
         self.take(&things);
         self.model = Model { running: true, signed_in: true, seen: self.model.seen, ..Model::default() };
@@ -171,6 +179,12 @@ impl World {
         self.act(step);
         let prompt = prompt && self.model.running;
         if prompt || matches!(step, Step::SignOut | Step::SessionEnded) {
+            self.fresh.push(self.now);
+        }
+        // A call of the person's that asked the check is a fresh series too.
+        if matches!(step, Step::OpenDevices) && self.asked_now > 0 {
+            self.person_twice |= self.person.is_some_and(|at| self.now < at + RECHECK_QUICK_MS);
+            self.person = Some(self.now);
             self.fresh.push(self.now);
         }
         prompt
@@ -270,6 +284,7 @@ impl World {
                     self.happened(Happened::Tick);
                 }
             }
+            Step::OpenDevices if self.model.running => self.happened(Happened::Pressed(Press::OpenDevices)),
             Step::Tick(ms) if self.model.running => {
                 self.now += ms;
                 self.happened(Happened::Tick);
@@ -287,7 +302,17 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
     let wants = world.model.wants();
     // C31: a check is asked only by a fresh series, a sign-in or sign-out, or its due time; a
     // repeated "network up" cannot ask one.
-    let may_ask = prompt || matches!(step, Step::Start | Step::SignIn | Step::SignOut | Step::SessionEnded | Step::Pass(_) | Step::Tick(_));
+    let may_ask = prompt || matches!(step, Step::Start | Step::SignIn | Step::SignOut | Step::SessionEnded | Step::Pass(_) | Step::Tick(_) | Step::OpenDevices);
+    // C31 round 2: a call of the person's, while a check is wanted, is never left without one
+    // in flight for longer than 15 s; and at most one is asked for the person in 15 s.
+    if matches!(step, Step::OpenDevices) && wants && !look.in_flight
+        && world.person.is_none_or(|at| look.now_ms >= at + RECHECK_QUICK_MS)
+    {
+        return Err(format!("the person's call, and no check in flight: {look:?}"));
+    }
+    if world.person_twice {
+        return Err("two checks asked for the person within 15 s".into());
+    }
     // (Signed out, a sign-out's note is told on its own pacing, and a network event asks it.)
     if world.asked_now > 0 && !may_ask && world.model.signed_in {
         return Err(format!("{} check(s) asked by {step:?}, neither fresh nor due", world.asked_now));
@@ -457,4 +482,30 @@ fn without_the_line_s_clock_the_check_comes_on_the_tick() {
     assert!(!failed.contains("/nexus/api/hello"), "not asked again at once");
     let tick = call(&mut client, json!({"tick": {}}), t0 + 60_000);
     assert!(tick.contains("/nexus/api/hello"), "asked again on the tick: {tick}");
+}
+
+/// C31 round 2 (the C31 review's MUST): in the series' long phase, the server back, the
+/// person's call asks the session's check at once, not at the series' due time minutes later;
+/// a second call within 15 s does not ask again.
+#[test]
+fn in_the_long_phase_a_call_of_the_person_s_asks_the_check_at_once() {
+    let mut world = World::new(1);
+    world.apply(Step::Start);
+    while world.now < RECHECK_QUICK_FOR_MS + 60_000 {
+        world.apply(Step::Check(Answer::Proxy502));
+        let due = world.client.recheck_look().due_ms.expect("due");
+        world.now = due;
+        world.apply(Step::Pass(0));
+    }
+    world.apply(Step::Check(Answer::Proxy502));
+    let look = world.client.recheck_look();
+    assert!(look.due_ms.unwrap() - look.now_ms > RECHECK_QUICK_MS, "in the long phase: {look:?}");
+    world.apply(Step::OpenDevices);
+    assert!(world.client.recheck_look().in_flight, "asked at once");
+    world.apply(Step::Check(Answer::Proxy502));
+    world.apply(Step::OpenDevices);
+    assert_eq!(world.asked_now, 0, "not again within 15 s");
+    world.now += RECHECK_QUICK_MS;
+    world.apply(Step::OpenDevices);
+    assert!(world.client.recheck_look().in_flight, "again after 15 s");
 }

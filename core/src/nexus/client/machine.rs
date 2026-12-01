@@ -120,12 +120,27 @@ impl Client {
             let Some(backend) = BackendId::from_hex(&backend) else { return false };
             match self.seen(&nexus) {
                 Some(seen) if seen == backend => {}
-                Some(_) => return false,
+                Some(_) => {
+                    // Another backend answered here before: only a call of the person's asks again
+                    // (a hello, nothing secret), at most once in 15 s (C31 round 2).
+                    if what.person() && self.recheck_person_may()
+                        && self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out)
+                    {
+                        self.recheck_person_asked();
+                    }
+                    return false;
+                }
                 None => {
                     // Once the session's re-check has begun, its hello waits for its due time:
-                    // nothing else asks it early (C31, the C29 review).
-                    if !self.recheck_waits(&nexus) {
-                        self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out);
+                    // nothing automatic asks it early (C31, the C29 review). A call the person
+                    // waits for on a screen still asks it, at most once in 15 s, and starts the
+                    // series afresh (C31 round 2, the C31 review's MUST).
+                    let may = if what.person() { self.recheck_person_may() } else { !self.recheck_waits(&nexus) };
+                    if may
+                        && self.ask(Purpose::Verify { origin: nexus }, proto::HELLO, None, None, out)
+                        && what.person()
+                    {
+                        self.recheck_person_asked();
                     }
                     return false;
                 }

@@ -145,6 +145,23 @@ impl Client {
             && live.recheck.due_ms.is_some_and(|due| self.line_clock() < due)
     }
 
+    /// A call of the person's may ask the session's check: none asked for the person in the
+    /// last 15 s (C31 round 2).
+    pub(super) fn recheck_person_may(&self) -> bool {
+        let now = self.line_clock();
+        self.live.as_ref().is_some_and(|live| live.person_checked_ms.is_none_or(|at| now >= at.saturating_add(RECHECK_QUICK_MS)))
+    }
+
+    /// A call of the person's asked the session's check: a fresh series (it begins again,
+    /// quick, if this one fails).
+    pub(super) fn recheck_person_asked(&mut self) {
+        let now = self.line_clock();
+        if let Some(live) = self.live.as_mut() {
+            live.person_checked_ms = Some(now);
+            live.recheck = Recheck::default();
+        }
+    }
+
     /// When the next re-check is due, for the line's `next_ms`.
     pub(super) fn recheck_due(&self) -> Option<u64> {
         self.live.as_ref()?.recheck.due_ms
