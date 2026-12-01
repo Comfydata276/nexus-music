@@ -776,6 +776,9 @@ impl Client {
         // An ordinary sharing POST's answer can ask for a scoped hello.
         self.line.at_ms = self.line.at_ms.max(at_ms);
         let mut things = self.happened(event, given);
+        // C29: the session's re-check, on the line's clock.
+        let now = self.line.at_ms;
+        self.keep_rechecking(given, now, &mut things);
         if self.line.policy.is_none() {
             return self.finish_account_line_update(things, configured);
         }
@@ -1033,6 +1036,9 @@ impl Client {
                     if self.line.connection.is_none() {
                         self.line.attempt = true;
                     }
+                    // And the session's re-check, if it is owed, at once (C29).
+                    let now = self.line.at_ms;
+                    self.recheck_now(now);
                 }
                 LineEvent::Tick { .. } => {}
                 LineEvent::CheckHello { scope } => self.check_line_hello(scope, &mut update.things),
@@ -1072,6 +1078,8 @@ impl Client {
         } else if let LineEvent::Peer { line, peer } = event {
             update.effects.push(not_delivered(line, peer.to, peer.nonce));
         }
+        let now = self.line.at_ms;
+        self.keep_rechecking(given, now, &mut update.things);
         self.drain_line_effects(&mut update.effects);
         update.next_ms = self.next_line_ms();
         update
@@ -1422,8 +1430,15 @@ impl Client {
         }
     }
 
+    /// The line's clock as last told (monotonic; what `next_ms` is in).
+    pub(super) fn line_clock(&self) -> u64 {
+        self.line.at_ms
+    }
+
     pub(super) fn next_line_ms(&self) -> Option<u64> {
-        let policy = self.line.policy.as_ref()?;
+        // The session's re-check is woken by the same timer (C29).
+        let recheck = self.recheck_due();
+        let Some(policy) = self.line.policy.as_ref() else { return recheck };
         let at = self.line.at_ms;
         let deadline = policy.until.filter(|deadline| *deadline > at && *deadline != u64::MAX);
         let connection = self.line.connection.as_ref().map(|conn| match conn.state {
@@ -1439,7 +1454,7 @@ impl Client {
         let host_due = host.and_then(|host| host.next_ms(at));
         let leave = host.filter(|host| host.status == LineJudging::Judging && host.closing.is_none())
             .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
-        [deadline, connection, self.line.reopen_at, self.line.reconcile_at,
+        [recheck, deadline, connection, self.line.reopen_at, self.line.reconcile_at,
             self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave]
             .into_iter().flatten().min()
     }
