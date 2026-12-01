@@ -98,7 +98,7 @@ impl Endpoint {
             Self::Stats => (CALL_WITHIN_MS, events::STATS_REPLY_BYTES),
             Self::StatsOverview => (CALL_WITHIN_MS, events::stats::REPLY_BYTES),
             Self::Grant | Self::Delete => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
-            Self::Requests => (35_000, requests::LIST_REPLY_MAX_BYTES),
+            Self::Requests => (REQUESTS_WITHIN_MS, requests::LIST_REPLY_MAX_BYTES),
             Self::Sharing(SharingPost::Read(_)) => (CALL_WITHIN_MS, account::LIST_REPLY_MAX_BYTES),
             Self::Sharing(SharingPost::RecordWrite) => (CALL_WITHIN_MS, record::WriteAnswer::MAX_DONE_BYTES),
             Self::Sharing(SharingPost::QueueSave) => (CALL_WITHIN_MS, queue::SaveAnswer::MAX_DONE_BYTES),

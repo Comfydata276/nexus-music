@@ -174,6 +174,10 @@ pub const SIGN_IN_WITHIN_MS: u64 = 90_000;
 /// How long any other call may take.
 // the design does not say.
 pub const CALL_WITHIN_MS: u64 = 15_000;
+/// How long a requests call may take: a search may wait 30 s at Lidarr (the released Lidarr
+/// line's limit), and the server answers within its own 33 s.
+// the design does not say.
+pub const REQUESTS_WITHIN_MS: u64 = 35_000;
 /// How often the backend is told again of a sign-out it has not taken, besides every
 /// start, the network coming back and Offline going off.
 // the design does not say.

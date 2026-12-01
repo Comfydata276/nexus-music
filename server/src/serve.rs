@@ -132,6 +132,11 @@ pub enum Refusal {
     Stalled,
 }
 
+/// Requests calls answered at once, every account together (S13b): a slow Lidarr then
+/// holds at most these, never the slots kept for sign-in and the rest. Sign-in, the live
+/// line, statistics and the admin page's other calls do not take one.
+pub(crate) const REQUEST_ANSWERS: usize = 8;
+
 const REFUSALS: [(Refusal, &str); 16] = [
     (Refusal::Stranger, "from an address other than the proxy's"),
     (Refusal::Full, "with every connection taken"),
@@ -224,7 +229,7 @@ impl Shell {
 
     /// As [`Shell::with_routes`], with the proxy at an address or by a name ([`Proxy`]).
     pub fn with_proxy(proxy: impl Into<Proxy>, router: Router, routes: Vec<Route>) -> Arc<Self> {
-        Arc::new(Shell { proxy: proxy.into(), router, routes, admit: None, requests: None, live: None, request_answers: Semaphore::new(8), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
+        Arc::new(Shell { proxy: proxy.into(), router, routes, admit: None, requests: None, live: None, request_answers: Semaphore::new(REQUEST_ANSWERS), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
     }
 
     #[cfg(test)]

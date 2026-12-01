@@ -103,7 +103,16 @@ impl Endpoint {
     ) -> Lidarr {
         let within = deadline.map_or(UPSTREAM_TIMEOUT, |deadline| deadline.saturating_duration_since(Instant::now()));
         Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
-            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage,
+            endpoint: self.clone(), runtime, deadline, within, before_write, batch_outage, ran_out: None,
+        }))
+    }
+
+    /// A read's line, which says when an exchange's time ran out.
+    fn lidarr_timed(&self, runtime: Handle, key: &str, deadline: Instant, ran_out: Arc<AtomicBool>) -> Lidarr {
+        let within = deadline.saturating_duration_since(Instant::now());
+        Lidarr::new(self.url.as_str(), key, None, Arc::new(Line {
+            endpoint: self.clone(), runtime, deadline: Some(deadline), within, before_write: None,
+            batch_outage: None, ran_out: Some(ran_out),
         }))
     }
 
@@ -188,6 +197,16 @@ struct Line {
     within: Duration,
     before_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     batch_outage: Option<Arc<AtomicBool>>,
+    /// Set when an exchange ended because its time ran out.
+    ran_out: Option<Arc<AtomicBool>>,
+}
+
+impl Line {
+    fn ran_out(&self) {
+        if let Some(ran_out) = &self.ran_out {
+            ran_out.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 impl http::Http for Line {
@@ -206,10 +225,15 @@ impl http::Http for Line {
             if let Some(outage) = &self.batch_outage {
                 outage.store(true, Ordering::Relaxed);
             }
+            self.ran_out();
             return Err(unreachable());
         }
         let answer = self.runtime.block_on(async {
-            tokio::time::timeout(within, self.endpoint.ask(request)).await.ok().flatten()
+            tokio::time::timeout(within, self.endpoint.ask(request)).await
+        });
+        let answer = answer.unwrap_or_else(|_| {
+            self.ran_out();
+            None
         });
         if let Some(outage) = &self.batch_outage
             && answer.as_ref().is_none_or(|(status, _)| matches!(status, 502..=504))
@@ -271,8 +295,10 @@ pub(crate) struct Requests {
     wake: Arc<Notify>,
     mutation: Arc<tokio::sync::Mutex<()>>,
     health: Arc<Mutex<Option<Health>>>,
-    /// [`READ_WAIT`], shorter in tests that see a read told "busy" after it.
+    /// [`READ_WAIT`] and [`READ_ANSWER_WITHIN`], shorter in tests that see a read told
+    /// "busy" after them.
     read_wait_ms: std::sync::atomic::AtomicU64,
+    read_answer_within_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Requests {
@@ -288,6 +314,7 @@ impl Requests {
             mutation: Arc::default(),
             health: Arc::default(),
             read_wait_ms: std::sync::atomic::AtomicU64::new(READ_WAIT.as_millis() as u64),
+            read_answer_within_ms: std::sync::atomic::AtomicU64::new(READ_ANSWER_WITHIN.as_millis() as u64),
         })
     }
 
@@ -295,9 +322,18 @@ impl Requests {
         Duration::from_millis(self.read_wait_ms.load(Ordering::Relaxed))
     }
 
+    fn read_answer_within(&self) -> Duration {
+        Duration::from_millis(self.read_answer_within_ms.load(Ordering::Relaxed))
+    }
+
     #[cfg(test)]
     pub(crate) fn set_read_wait(&self, wait: Duration) {
         self.read_wait_ms.store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_read_answer_within(&self, within: Duration) {
+        self.read_answer_within_ms.store(within.as_millis() as u64, Ordering::Relaxed);
     }
 
     /// Reads waiting for a place at Lidarr, and reads there now.
@@ -418,15 +454,43 @@ const READS_AT_LIDARR: usize = 2;
 /// Reads of one account in the line, at Lidarr or waiting: two lookups of a search on
 /// each of two devices.
 const READS_PER_ACCOUNT: usize = 4;
-/// Reads of every account in the line. Two of the listener's eight answer places are
-/// always left for calls that do not go to Lidarr.
+/// Reads of every account in the line. Two of the listener's eight answer places
+/// ([`crate::serve::REQUEST_ANSWERS`]) are always left for calls that do not go to Lidarr.
 const READS_IN_LINE: usize = 6;
-/// How long a read waits for its place before it is told "busy". Its answer must be out
-/// within the listener's 33 s; a read that waited this long still has 16 s at Lidarr.
-pub(crate) const READ_WAIT: Duration = Duration::from_secs(15);
-/// A read's answer leaves within this of its arrival: the listener's answer deadline,
-/// less two seconds for the writer's last step.
-const READ_ANSWER_WITHIN: Duration = Duration::from_secs(31);
+/// How long a read waits for its place before it is told "busy": a read that waited this
+/// long still has 15 s at Lidarr ([`READ_ANSWER_WITHIN`] less this), half a search's 30.
+pub(crate) const READ_WAIT: Duration = Duration::from_secs(12);
+/// A read's answer leaves within this of its arrival, waiting and Lidarr together, so that
+/// it reaches the slowest-to-wait app still listening: the phone stops listening after
+/// [`PHONE_SILENCE_LIMIT`] without a byte, and the proxy and the network take their share.
+const READ_ANSWER_WITHIN: Duration = Duration::from_secs(27);
+/// The phone's transport gives up after 30 s with nothing read (the Android repository's
+/// `CoreHttp.kt`, `ANSWER_SECONDS = 30`, its `readTimeout` on every call but linking). The
+/// server sends nothing before the answer, so this bounds a whole requests call.
+const PHONE_SILENCE_LIMIT: Duration = Duration::from_secs(30);
+/// What the answer's way back to the phone may take: the writer's last step, the proxy,
+/// the network.
+const ANSWER_MARGIN: Duration = Duration::from_secs(3);
+
+// The bounds a requests read lives by, checked as the program is built.
+const _: () = {
+    let (wait, within) = (READ_WAIT.as_millis(), READ_ANSWER_WITHIN.as_millis());
+    // A read that waited its whole time still has half a search's time at Lidarr.
+    assert!(within - wait >= SEARCH_TIMEOUT.as_millis() / 2);
+    // Its answer is out before the phone stops listening, with room for the way back ...
+    assert!(within + ANSWER_MARGIN.as_millis() <= PHONE_SILENCE_LIMIT.as_millis());
+    // ... and so before core's own limit for a requests call (Windows: the same, less
+    // 250 ms for its call process, `src/nexus/call.rs`) ...
+    assert!(PHONE_SILENCE_LIMIT.as_millis() <= nexus_core::nexus::client::REQUESTS_WITHIN_MS as u128);
+    // ... and before the listener gives up on the answer and says 503.
+    assert!(within + 2_000 <= ANSWER_TIMEOUT.as_millis());
+    // Two of the listener's answer places are always free for calls that do not go to
+    // Lidarr, and one account never holds them all.
+    assert!(READS_IN_LINE + 2 <= crate::serve::REQUEST_ANSWERS);
+    assert!(CALLS_PER_ACCOUNT < crate::serve::REQUEST_ANSWERS);
+    assert!(READS_AT_LIDARR <= READS_PER_ACCOUNT && READS_PER_ACCOUNT + 2 <= CALLS_PER_ACCOUNT);
+    assert!(READS_AT_LIDARR < wire::RUNNING_MAX);
+};
 
 #[derive(Default)]
 struct Rooms {
@@ -576,11 +640,18 @@ enum NoPlace {
     Gone,
 }
 
+/// Whether a read had its place at once or waited for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    AtOnce,
+    Waited,
+}
+
 /// A read's place at Lidarr: at once if one is free and nobody waits ahead of it, else in
 /// its turn, until `until` or until its caller hangs up.
 async fn read_place(
     rooms: &Arc<Mutex<Rooms>>, account: u64, until: tokio::time::Instant, hangup: &mut Option<Hangup>,
-) -> Result<Place, NoPlace> {
+) -> Result<(Place, Turn), NoPlace> {
     let (available, waiting) = {
         let mut held = lock(rooms);
         if held.reads_of(account) >= READS_PER_ACCOUNT || held.reads_in_line() >= READS_IN_LINE {
@@ -589,13 +660,15 @@ async fn read_place(
         let available = held.available.clone();
         (available, InLine::join(rooms.clone(), &mut held, account, Wants::Read))
     };
+    let mut turn = Turn::AtOnce;
     loop {
         let notified = available.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
         if let Some(place) = waiting.try_start() {
-            return Ok(place);
+            return Ok((place, turn));
         }
+        turn = Turn::Waited;
         tokio::select! {
             () = &mut notified => {}
             () = tokio::time::sleep_until(until) => return Err(NoPlace::Late),
@@ -1616,7 +1689,7 @@ async fn call(
     body: Bytes,
 ) -> Response<Body> {
     let arrived = tokio::time::Instant::now();
-    let answer_by = Instant::now() + READ_ANSWER_WITHIN;
+    let answer_by = Instant::now() + service.read_answer_within();
     let page = uri.path() == wire::ADMIN_REQUESTS;
     if (page || crate::admin::is_browser(&headers))
         && !crate::admin::browser_origin_allowed(&headers, service.origin.as_deref())
@@ -1654,15 +1727,26 @@ async fn call(
             let endpoint = service.endpoint.clone().expect("a credential has an endpoint");
             let binding = binding(&endpoint);
             let found = match read_place(&service.rooms, actor.account.get(), until, &mut hangup).await {
-                Ok(place) => {
+                Ok((place, turn)) => {
                     let for_read = ask.clone();
                     let runtime = Handle::current();
-                    let deadline = (Instant::now() + for_read.timeout()).min(answer_by);
-                    tokio::task::spawn_blocking(move || {
+                    let own = Instant::now() + for_read.timeout();
+                    let deadline = own.min(answer_by);
+                    // A read that waited for its place has less of its own time at Lidarr.
+                    // If that shortened time runs out, the read is told "busy", worth asking
+                    // again, not that Lidarr could not be reached; any other failure stays.
+                    let shortened = turn == Turn::Waited && deadline < own;
+                    let ran_out = Arc::new(AtomicBool::new(false));
+                    let timed = ran_out.clone();
+                    let found = tokio::task::spawn_blocking(move || {
                         let _place = place;
-                        let lidarr = endpoint.lidarr(runtime, credential.key.expose(), Some(deadline));
+                        let lidarr = endpoint.lidarr_timed(runtime, credential.key.expose(), deadline, timed);
                         for_read.ask(&lidarr).map_err(|error| wire::refusal_for(&error, None))
-                    }).await.unwrap_or(Err(Refusal::NotDealtWith))
+                    }).await.unwrap_or(Err(Refusal::NotDealtWith));
+                    match found {
+                        Err(_) if shortened && ran_out.load(Ordering::Relaxed) => Err(Refusal::Busy),
+                        found => found,
+                    }
                 }
                 // Waited its time: "busy", with a receipt of now (the step below).
                 Err(NoPlace::Late) => Err(Refusal::Busy),

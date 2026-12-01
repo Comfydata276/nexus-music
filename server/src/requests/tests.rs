@@ -103,7 +103,7 @@ fn the_fixed_line_will_not_follow_a_redirect_or_dial_a_different_origin() {
     let runtime = runtime();
     let endpoint = endpoint(address);
     let line = Line { endpoint: endpoint.clone(), runtime: runtime.handle().clone(), deadline: None,
-        within: UPSTREAM_TIMEOUT, before_write: None, batch_outage: None };
+        within: UPSTREAM_TIMEOUT, before_write: None, batch_outage: None, ran_out: None };
     assert!(line.send(&http::Request::get(&trap_url)).is_err());
     let lidarr = endpoint.lidarr(runtime.handle().clone(), TEST_KEY, None);
     let error = lidarr.artist_numbers().unwrap_err();
@@ -2266,7 +2266,7 @@ async fn settle() {
     }
 }
 
-fn waiter(rooms: &Arc<Mutex<Rooms>>, account: u64) -> tokio::task::JoinHandle<Result<Place, NoPlace>> {
+fn waiter(rooms: &Arc<Mutex<Rooms>>, account: u64) -> tokio::task::JoinHandle<Result<(Place, Turn), NoPlace>> {
     let rooms = rooms.clone();
     tokio::spawn(async move { read_place(&rooms, account, far(), &mut None).await })
 }
@@ -2277,7 +2277,9 @@ fn line_and_reading(rooms: &Arc<Mutex<Rooms>>, account: u64) -> (usize, usize) {
 }
 
 async fn read(rooms: &Arc<Mutex<Rooms>>, account: u64) -> Place {
-    read_place(rooms, account, far(), &mut None).await.unwrap()
+    let (place, turn) = read_place(rooms, account, far(), &mut None).await.unwrap();
+    assert_eq!(turn, Turn::AtOnce);
+    place
 }
 
 #[tokio::test(start_paused = true)]
@@ -2294,6 +2296,7 @@ async fn two_reads_of_an_account_start_together_and_the_next_wait_in_arrival_ord
     settle().await;
     assert!(third.is_finished() && !fourth.is_finished());
     let third = third.await.unwrap().unwrap();
+    assert_eq!(third.1, Turn::Waited);
     drop(second);
     settle().await;
     let fourth = fourth.await.unwrap().unwrap();
@@ -2446,4 +2449,68 @@ fn an_account_has_six_calls_answered_at_once() {
     assert!(Place::ingress(rooms.clone(), 1).is_some());
     drop(other);
     assert!(lock(&rooms).ingress.is_empty());
+}
+
+#[test]
+fn a_waited_read_cut_short_is_told_busy_and_one_that_did_not_wait_keeps_its_failure() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, member, _]) = TestServer::start("s27-cut", Some(endpoint(lidarr.address)));
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let member = server.redeem(member, 2, "");
+    let requests = requests_of(&server);
+    // Shorter bounds than the real 12 s and 27 s, the same relation: a read that waits gets
+    // its place when the two ahead of it run out, and has less of its time left.
+    requests.set_read_answer_within(Duration::from_millis(3_000));
+    requests.set_read_wait(Duration::from_millis(2_500));
+    lidarr.take_calls();
+    lidarr.hold_response(Some(HELD_LOOKUP));
+    let first = server.send(&member, find_any());
+    let second = server.send(&member, find_any());
+    lidarr.wait_for_calls(LOOKUP_CALL, 2);
+    thread::sleep(Duration::from_millis(1_000));
+    let waited = server.send(&member, find_any());
+    waiting_for("the third read waiting", || requests.reads() == (1, 2));
+    // The two that had their places at once ran out of their own time: Lidarr's failure.
+    for unwaited in [first, second] {
+        assert!(matches!(answered(unwaited), Ok(Answer::Refused { reason: Refusal::LidarrUnavailable })));
+    }
+    // The one that waited went to Lidarr with less time, and that ran out: "busy".
+    lidarr.wait_for_calls(LOOKUP_CALL, 3);
+    assert!(matches!(answered(waited), Ok(Answer::Refused { reason: Refusal::Busy })));
+    lidarr.hold_response(None);
+    assert_eq!(requests.reads(), (0, 0));
+}
+
+#[test]
+fn two_answer_places_stay_free_while_the_reads_line_is_full() {
+    let lidarr = MockLidarr::start();
+    let (server, [admin, one, two, three, late]) = TestServer::start_with_clock::<5>(
+        "s27-answers", Some(endpoint(lidarr.address)), Arc::new(now),
+    );
+    server.configure(&server.redeem(admin, 1, TEST_PAGE));
+    let (one, two, three) = (server.redeem(one, 2, ""), server.redeem(two, 3, ""), server.redeem(three, 4, ""));
+    let offer = server.offer(&three);
+    let shell = server.shell.as_ref().unwrap().upgrade().unwrap();
+    let requests = shell.requests().unwrap();
+    lidarr.take_calls();
+    lidarr.hold_response(Some(HELD_LOOKUP));
+    // Account one: two at Lidarr, two waiting. Account two: two at Lidarr. The line is full.
+    let mut held: Vec<_> = (0..4).map(|_| server.send(&one, find_any())).collect();
+    waiting_for("account one's four reads in the line", || requests.reads() == (2, 2));
+    held.extend((0..2).map(|_| server.send(&two, find_any())));
+    waiting_for("the line full", || requests.reads() == (2, 4));
+    assert_eq!(shell.available_request_answers(), crate::serve::REQUEST_ANSWERS - READS_IN_LINE);
+    // A third account's read is "busy" at once and takes no answer place with it.
+    assert!(matches!(server.call(&three, find_any()), Answer::Refused { reason: Refusal::Busy }));
+    // Its Request, the Request's poll and a list are answered; a sign-in is not held up.
+    let job = begun(server.call(&three, begin(1, Change::Request { offer })));
+    assert!(matches!(server.call(&three, Call::After { job }), Answer::Working | Answer::Done { .. }));
+    assert!(matches!(server.call(&three, Call::AskedHistory { after: None }), Answer::AskedHistory { .. }));
+    let _signed_in = server.redeem(late, 5, "");
+    assert_eq!(shell.available_request_answers(), crate::serve::REQUEST_ANSWERS - READS_IN_LINE);
+    lidarr.hold_response(None);
+    for socket in held {
+        found_one(answered(socket));
+    }
+    assert_eq!(server.done(&three, job), Completed::Requested { placed: true });
 }
