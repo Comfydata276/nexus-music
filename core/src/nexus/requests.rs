@@ -2111,6 +2111,12 @@ impl<'a> BackendLidarr<'a> {
         })
     }
 
+    /// The same, when it is optional (a search's "requested" marks): one try, never a wait
+    /// for the server's turn, so a search's own lookups bound its time (stub).
+    pub fn asked_history_once(&self) -> Result<Vec<AskedRelease>, RequestError> {
+        self.asked_history()
+    }
+
     pub fn pending_rows(&self) -> Result<Vec<PendingView>, RequestError> {
         self.pages(|after| Call::Pending { after }, |answer| match answer {
             Answer::Pending { albums, next } => Some((albums, next)),
@@ -3095,6 +3101,9 @@ mod tests {
         );
         // A picture lookup after a search's results: one try, never a wait for the slot.
         assert!(client.find_artists_once("lidarr:5e1f0000-0000-4000-8000-000000000001").is_err());
+        assert_eq!(pauses.load(Ordering::Relaxed), 0);
+        // A search's "requested" marks: one try too, so the search ends with its lookups.
+        assert!(client.asked_history_once().is_err());
         assert_eq!(pauses.load(Ordering::Relaxed), 0);
         // A lasting refusal is kept, so the app can say what it is instead of "just now".
         let off = reply(Answer::Refused { reason: Refusal::SwitchedOff });
