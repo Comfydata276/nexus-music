@@ -3,7 +3,7 @@
 import { ListView, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { App, Player, Linked, HostDevice, View, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
+import { App, Player, Linked, HostDevice, Settings, View, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
 import { Icon, IconButton, Cover, Slider, LinkText, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton } from "widgets.slint";
 
 // Rows stop `gutter` short of a list's right edge, leaving the scrollbar a lane of its own.
@@ -1367,6 +1367,14 @@ export component ConnectPanel inherits Rectangle {
             }
         }
 
+        // Whose devices these are: the account signed in, as Settings names it (W25).
+        if App.nexus-signed-in && Settings.nexus-who != "": Text {
+            text: "Devices signed in as " + Settings.nexus-who;
+            color: Theme.muted;
+            font-size: 12px;
+            overflow: elide;
+        }
+
         ScrollView {
             VerticalLayout {
                 width: parent.width;
@@ -1634,6 +1642,14 @@ export component HostConnectPanel inherits Rectangle {
                 label: "Close";
                 clicked => { Linked.open = false; }
             }
+        }
+
+        // Whose devices these are: the account signed in, as Settings names it (W25).
+        if App.nexus-signed-in && Settings.nexus-who != "": Text {
+            text: "Devices signed in as " + Settings.nexus-who;
+            color: Theme.muted;
+            font-size: 12px;
+            overflow: elide;
         }
 
         ScrollView {
