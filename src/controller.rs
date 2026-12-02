@@ -2785,7 +2785,8 @@ impl Controller {
                 crate::listening::show(self, period, scroll, false);
                 return;
             }
-            Route::Requests if !force => {
+            // (Kept while unverified, with no connection: drawn at once with its words, C34.)
+            Route::Requests if !force && crate::requests::current().is_some() => {
                 self.requests_ticks.set(0);
                 view.set_error("".into());
                 view.set_loading(true);
