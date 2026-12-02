@@ -299,10 +299,11 @@ export component MainWindow inherits Window {
     property <bool> connect-open: Linked.has-connect && Linked.open;
     property <bool> panel-open: self.connect-open || (self.wide ? App.queue-open : App.queue-over);
     property <length> panel-width: clamp(self.width * 0.26, 280px, 360px);
-    // How far right a toast may reach: the window's edge, or the usual gap short of an open
-    // side panel (beside the page, or lying over it in a narrow window) (W28).
-    property <length> toast-right: App.signed-in && self.panel-open
-        ? self.width - self.panel-width - Theme.gap * 2 : self.width;
+    // With a side panel open (beside the page, or lying over it in a narrow window), the
+    // toast lives between the sidebar and the panel, the usual gap clear of each (W28).
+    property <bool> toast-beside-panel: App.signed-in && self.panel-open;
+    property <length> toast-left: Theme.gap * 2 + self.side-width;
+    property <length> toast-right: self.width - self.panel-width - Theme.gap * 2;
     changed wide => {
         if self.wide {
             App.queue-over = false;
@@ -701,12 +702,15 @@ export component MainWindow inherits Window {
         }
 
         // One toast, one rule (W28): centred on the window, the axis of the search box and the
-        // play button; only where an open side panel leaves no room for that, moved left just
-        // far enough to clear it, never over it. At most 560 px wide, 16 px clear of the
-        // window's edges, and no wider than the room left of an open panel: a long one wraps.
+        // play button, at most 560 px wide and 16 px clear of its edges. With a side panel
+        // open it stays between the sidebar and the panel, no wider than that room (a note
+        // wraps, a plain toast is cut short), as near the window's centre as it fits there.
         ToastOverlay {
-            available-width: min(560px, root.width - 32px, root.toast-right - 16px);
-            x: min((root.width - self.width) / 2, root.toast-right - self.width);
+            available-width: root.toast-beside-panel ? min(560px, root.toast-right - root.toast-left)
+                : min(560px, root.width - 32px);
+            x: root.toast-beside-panel
+                ? max(root.toast-left, min((root.width - self.width) / 2, root.toast-right - self.width))
+                : (root.width - self.width) / 2;
             y: root.height - self.height - (App.signed-in ? 100px : 32px)
                 - (App.signed-in && Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "") ? 22px : 0px);
         }
