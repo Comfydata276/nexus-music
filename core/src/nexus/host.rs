@@ -368,14 +368,14 @@ impl Kept {
                 }
                 return decided(2, Outcome::Nothing);
             }
-            // 3. Reports on the host's line have already passed the sequence fence.
-            // Its next activation takes the seat as reported, even when quiet.
+            // 3. The host's next activation takes the seat as reported. A quiet
+            // new activation on return from away cannot end the absence.
             return match sound.act {
-                Some(act) => {
+                Some(act) if seat.away_until.is_none() || sound.sounding || holding => {
                     self.take(device, line, session, sound, act, start, now, tell);
                     decided(3, Outcome::Host)
                 }
-                None => {
+                _ => {
                     self.vacate(tell);
                     decided(3, Outcome::Nobody)
                 }

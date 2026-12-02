@@ -527,26 +527,14 @@ fn the_away_host_returns_as_it_reports() {
 
 #[test]
 fn an_away_host_that_returns_with_nothing_is_nobody() {
-    let mut rig = Rig::hosted("AB", 'A', s(5));
-    rig.close('A', Cause::Transport, 0);
-    rig.open('A');
-    assert_eq!(rig.report('A', nothing()), d(3, Nobody));
-    assert_eq!(rig.host(), None, "at once, not after fifteen minutes");
-    rig.told('B', None, 0);
-}
-
-#[test]
-fn an_away_host_returns_under_its_new_quiet_activation() {
-    let mut rig = Rig::hosted("AB", 'A', s(5));
-    rig.close('A', Cause::Transport, 0);
-    rig.at(s(8));
-    rig.open('A');
-    assert_eq!(rig.report('A', quiet(2).at(s(7))), d(3, Hosts));
-    assert_eq!(rig.host(), Some(('A', 2)));
-    let seat = rig.seat();
-    assert_eq!((seat.away_until, seat.sounding, seat.quiet_since), (None, false, Some(s(8))));
-    assert_eq!(rig.word('B').act, Some(act('A', 2)));
-    assert!(!rig.word('B').away);
+    for back in [nothing(), quiet(2)] {
+        let mut rig = Rig::hosted("AB", 'A', s(5));
+        rig.close('A', Cause::Transport, 0);
+        rig.open('A');
+        assert_eq!(rig.report('A', back), d(3, Nobody));
+        assert_eq!(rig.host(), None, "at once, not after fifteen minutes");
+        rig.told('B', None, 0);
+    }
 }
 
 #[test]
