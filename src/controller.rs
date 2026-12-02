@@ -1250,7 +1250,7 @@ impl Controller {
         // One-host mode: the line says `leaving` first, bounded, so followers show nobody at
         // once rather than holding this computer for ten seconds (MUST 6). The windows go at
         // once; the app ends behind them when the line has closed.
-        self.link_host_leave_then(Controller::finish_quit);
+        self.link_host_leave_then(true, Controller::finish_quit);
     }
 
     fn finish_quit(self: &Rc<Self>) {

@@ -2445,7 +2445,7 @@ impl Controller {
     /// Quit or sign-out without holding the window: `leaving` goes to the line, the windows
     /// are hidden for a quit, and `then` runs once the line has closed, or after [`LEAVE_MS`].
     /// Off, or with no live line: `then` at once. Asked again while one is under way: nothing.
-    pub(crate) fn link_host_leave_then(self: &Rc<Self>, then: impl FnOnce(&Rc<Controller>) + 'static) {
+    pub(crate) fn link_host_leave_then(self: &Rc<Self>, hide_windows: bool, then: impl FnOnce(&Rc<Controller>) + 'static) {
         if !one_host() {
             return then(self);
         }
@@ -2455,9 +2455,11 @@ impl Controller {
         if !self.link_host_leave_start() {
             return then(self);
         }
-        let _ = self.ui.hide();
-        if let Some(mini) = self.mini.borrow().as_ref() {
-            let _ = mini.hide();
+        if hide_windows {
+            let _ = self.ui.hide();
+            if let Some(mini) = self.mini.borrow().as_ref() {
+                let _ = mini.hide();
+            }
         }
         let until = crate::nexus::link_now_ms().saturating_add(LEAVE_MS);
         self.link.host.leaving.set(true);

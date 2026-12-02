@@ -697,7 +697,8 @@ pub fn install(ui: &ui::MainWindow) {
                 move |ctl| {
                     if !same_confirmation_session(session) { return; }
                     // Tell linked followers the host is leaving before ending its session.
-                    ctl.link_host_leave_then(move |ctl| {
+                    // The window stays available to display the sign-in form after the leave.
+                    ctl.link_host_leave_then(false, move |ctl| {
                         if !same_confirmation_session(session) { return; }
                         let left_offline = ctl.leave_offline_for_sign_out();
                         if left_offline {
