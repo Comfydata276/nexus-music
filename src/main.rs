@@ -7,6 +7,7 @@ mod asked;
 mod added;
 mod audio;
 mod config;
+mod confirmation;
 mod controller;
 mod corehttp;
 mod covers;

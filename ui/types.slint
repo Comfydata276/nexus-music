@@ -582,7 +582,7 @@ export global Player {
     callback queue-activated(index: int);
     callback queue-menu(index: int, x: length, y: length);
     // Empties "Next in queue" (`queued`) or the rest of what's to come.
-    callback clear-queue(queued: bool);
+    callback clear-queue(queued: bool, keyboard: bool);
     callback save-queue();
     // What another device is playing ("Song — Artist"), when that's more recent than
     // anything done here; empty otherwise.
@@ -621,6 +621,7 @@ export global Menu {
 
 export global Prompt {
     in property <bool> open;
+    in property <int> revision;
     in property <string> title;
     in property <string> message;
     in property <string> confirm-label;

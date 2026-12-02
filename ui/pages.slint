@@ -299,6 +299,7 @@ component ActionBar inherits Rectangle {
         if View.can-download && View.download-state != 1: VerticalLayout {
             alignment: center;
             IconButton {
+                keyboard: true;
                 width: 40px;
                 height: 40px;
                 icon: View.download-state == 2 ? Icons.circle-arrow-down : Icons.download;
@@ -325,6 +326,18 @@ component ActionBar inherits Rectangle {
                     accessible-role: button;
                     accessible-label: "Cancel downloading";
                     accessible-action-default => { View.download(); }
+
+                    stop-keys := FocusScope {
+                        key-pressed(event) => {
+                            if event.text == Key.Return || event.text == " " {
+                                View.download();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
+                    if stop-keys.has-focus: FocusRing { radius: 20px; }
 
                     stop := TouchArea {
                         mouse-cursor: pointer;
@@ -375,6 +388,8 @@ component ActionBar inherits Rectangle {
         if View.has-menu: VerticalLayout {
             alignment: center;
             more := IconButton {
+                keyboard: true;
+                opens-menu: true;
                 width: 40px;
                 height: 40px;
                 icon: Icons.ellipsis;
@@ -1880,7 +1895,7 @@ component NexusAccount inherits VerticalLayout {
         }
         property <bool> showing: self.open && (!Settings.password-changed || self.again);
         title: "Change password";
-        detail: "Your other devices are signed out when you change it.";
+        detail: password-row.showing ? "" : "Your other devices are signed out when you change it.";
         TextButton {
             text: password-row.showing ? "Cancel" : "Change";
             keyboard: true;
@@ -1953,14 +1968,22 @@ component NexusAccount inherits VerticalLayout {
             HorizontalLayout {
                 alignment: start;
                 padding-top: 6px;
+                spacing: 12px;
                 TextButton {
                     primary: true;
                     keyboard: true;
                     height: 36px;
-                    text: Settings.password-busy ? "Saving…" : "Save password";
+                    text: Settings.password-busy ? "Saving…" : "Change password";
                     busy: Settings.password-busy;
                     enabled: password-form.can-save;
                     clicked => { password-form.save(); }
+                }
+                Text {
+                    text: "Other devices will be signed out.";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
                 }
             }
         }

@@ -157,75 +157,110 @@ export component MenuOverlay inherits Rectangle {
 export component PromptOverlay inherits Rectangle {
     background: #000000a6;
     callback focus-input();
-    focus-input => { input.focus(); }
-
-    // Block clicks from reaching the window behind. Clicking outside the box closes it
-    // without choosing either answer.
-    TouchArea {
-        clicked => { Prompt.dismissed(); }
+    focus-input => {
+        if Prompt.danger {
+            confirm-selected = false;
+            modal-keys.focus();
+        } else if Prompt.wants-text {
+            input.focus();
+        } else {
+            modal-keys.focus();
+        }
     }
+    property <bool> confirm-selected;
 
-    Rectangle {
-        width: min(440px, root.width - 48px);
-        height: content.preferred-height;
-        border-radius: 12px;
-        background: Theme.overlay;
-        border-width: 1px;
-        border-color: Theme.line;
-        drop-shadow-blur: 48px;
-        drop-shadow-offset-y: 16px;
-        drop-shadow-color: #000000a0;
-
-        TouchArea { }
-
-        content := VerticalLayout {
-            padding: 24px;
-            spacing: 16px;
-
-            Text {
-                text: Prompt.title;
-                color: Theme.text;
-                font-family: Theme.display;
-                font-size: 22px;
-                font-weight: 700;
-                wrap: word-wrap;
+    modal-keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                Prompt.dismissed();
+                return accept;
             }
-
-            if Prompt.message != "": Text {
-                text: Prompt.message;
-                color: Theme.muted;
-                font-size: 14px;
-                wrap: word-wrap;
-            }
-
-            input := Field {
-                visible: Prompt.wants-text;
-                height: Prompt.wants-text ? 44px : 0px;
-                text <=> Prompt.text;
-                label: Prompt.title;
-                accepted => {
-                    if Prompt.text != "" {
-                        Prompt.confirmed(Prompt.text);
+            if Prompt.danger {
+                if event.text == Key.Tab || event.text == Key.Backtab {
+                    root.confirm-selected = !root.confirm-selected;
+                } else if event.text == Key.Return || event.text == " " {
+                    if root.confirm-selected {
+                        Prompt.confirmed("");
+                    } else {
+                        Prompt.cancelled();
                     }
                 }
+                return accept;
             }
+            return reject;
+        }
 
-            HorizontalLayout {
-                alignment: end;
-                spacing: 8px;
+        // Block clicks from reaching the window behind. Clicking outside the box closes it
+        // without choosing either answer.
+        TouchArea {
+            clicked => { Prompt.dismissed(); }
+            scroll-event => { return accept; }
+        }
 
-                // Something that's only there to be read has one button, to close it.
-                if Prompt.cancel-label != "": TextButton {
-                    text: Prompt.cancel-label;
-                    clicked => { Prompt.cancelled(); }
+        Rectangle {
+            width: min(440px, root.width - 48px);
+            height: content.preferred-height;
+            border-radius: 12px;
+            background: Theme.overlay;
+            border-width: 1px;
+            border-color: Theme.line;
+            drop-shadow-blur: 48px;
+            drop-shadow-offset-y: 16px;
+            drop-shadow-color: #000000a0;
+
+            TouchArea { }
+
+            content := VerticalLayout {
+                padding: 24px;
+                spacing: 16px;
+
+                Text {
+                    text: Prompt.title;
+                    color: Theme.text;
+                    font-family: Theme.display;
+                    font-size: 22px;
+                    font-weight: 700;
+                    wrap: word-wrap;
                 }
 
-                TextButton {
-                    text: Prompt.confirm-label;
-                    primary: !Prompt.danger;
-                    danger: Prompt.danger;
-                    enabled: !Prompt.wants-text || Prompt.text != "";
-                    clicked => { Prompt.confirmed(Prompt.text); }
+                if Prompt.message != "": Text {
+                    text: Prompt.message;
+                    color: Theme.muted;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+
+                input := Field {
+                    visible: Prompt.wants-text;
+                    height: Prompt.wants-text ? 44px : 0px;
+                    text <=> Prompt.text;
+                    label: Prompt.title;
+                    accepted => {
+                        if Prompt.text != "" {
+                            Prompt.confirmed(Prompt.text);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+
+                    // Something that's only there to be read has one button, to close it.
+                    if Prompt.cancel-label != "": TextButton {
+                        text: Prompt.cancel-label;
+                        dialog-focus: Prompt.danger && !root.confirm-selected && modal-keys.has-focus;
+                        clicked => { Prompt.cancelled(); }
+                    }
+
+                    TextButton {
+                        text: Prompt.confirm-label;
+                        primary: !Prompt.danger;
+                        danger: Prompt.danger;
+                        dialog-focus: Prompt.danger && root.confirm-selected && modal-keys.has-focus;
+                        enabled: !Prompt.wants-text || Prompt.text != "";
+                        clicked => { Prompt.confirmed(Prompt.text); }
+                    }
                 }
             }
         }

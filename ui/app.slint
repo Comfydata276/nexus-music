@@ -364,7 +364,7 @@ export component MainWindow inherits Window {
         KeyHome.on-offer = false;
         keys.focus();
     }
-    // The Rust side bumps this after navigating, to take the keyboard back from the search box.
+    // The Rust side bumps this to return the keyboard to the window's shortcuts.
     property <int> focus-request: App.main-focus;
     changed focus-request => { keys.focus(); }
 
@@ -741,11 +741,7 @@ export component MainWindow inherits Window {
 
         if Menu.open: MenuOverlay { }
 
-        if Prompt.open: prompt := PromptOverlay {
-            init => { self.focus-input(); }
-        }
-
-        if Listening.page != "": ListeningOverlay { }
+        if Listening.page == "recording": ListeningOverlay { }
         if App.nexus-notice != "": NoticeOverlay {
             heading: "What your Nexus server records";
             message: App.nexus-notice;
@@ -755,6 +751,45 @@ export component MainWindow inherits Window {
             heading: App.requests-upgrade-title;
             message: App.requests-upgrade;
             seen => { App.requests-upgrade-seen(); }
+        }
+    }
+
+    property <int> prompt-revision: Prompt.revision;
+    changed prompt-revision => {
+        if Prompt.open { prompt-popup.show(); }
+    }
+    property <bool> prompt-open: Prompt.open;
+    changed prompt-open => {
+        if !self.prompt-open { prompt-popup.close(); }
+    }
+    prompt-popup := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        close-policy: no-auto-close;
+        PromptOverlay {
+            init => { self.focus-input(); }
+        }
+    }
+
+    property <bool> history-password-open: Listening.page == "delete";
+    changed history-password-open => {
+        if self.history-password-open {
+            prompt-popup.close();
+            history-password-popup.show();
+        } else {
+            history-password-popup.close();
+        }
+    }
+    history-password-popup := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        close-policy: no-auto-close;
+        ListeningOverlay {
+            init => { self.focus-password(); }
         }
     }
 }

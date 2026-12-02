@@ -81,6 +81,7 @@ export component IconButton inherits Rectangle {
     // Reachable by Tab and worked by Space and Enter, with a ring while it has the keyboard
     // (W29): opt-in, so that a place adds it without changing every page's Tab order.
     in property <bool> keyboard;
+    in property <bool> opens-menu;
     out property <bool> has-hover: touch.has-hover;
     callback clicked;
 
@@ -100,8 +101,12 @@ export component IconButton inherits Rectangle {
     keys := FocusScope {
         enabled: root.keyboard && root.enabled;
         key-pressed(event) => {
+            if root.opens-menu && Menu.open {
+                return reject;
+            }
             if event.text == " " || event.text == Key.Return {
                 root.clicked();
+                if root.opens-menu && Menu.open { Menu.move(1); }
                 return accept;
             }
             return reject;
@@ -180,6 +185,7 @@ export component TextButton inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> busy;
     in property <bool> keyboard;
+    in property <bool> dialog-focus;
     callback clicked;
     // The keyboard came to the button, or left it (for a window that must take it back if the
     // button goes while it has it).
@@ -189,8 +195,8 @@ export component TextButton inherits Rectangle {
     height: 40px;
     min-width: label.preferred-width + (self.compact ? 28px : 40px) + (self.busy ? 25px : 0px);
     border-radius: self.height / 2;
-    border-width: keys.has-focus && !self.primary ? 2px : self.primary || self.danger ? 0px : 1px;
-    border-color: keys.has-focus || touch.has-hover ? Theme.text : Theme.faint;
+    border-width: (keys.has-focus && !self.primary) || (self.dialog-focus && !self.danger) ? 2px : self.primary || self.danger ? 0px : 1px;
+    border-color: keys.has-focus || self.dialog-focus || touch.has-hover ? Theme.text : Theme.faint;
     background: self.danger ? (touch.has-hover ? Theme.danger.brighter(0.1) : Theme.danger)
         : self.primary ? (touch.has-hover ? Theme.accent-bright.brighter(0.12) : Theme.accent-bright)
         : transparent;
@@ -225,7 +231,7 @@ export component TextButton inherits Rectangle {
 
     // On a primary button (the accent, as light as the text in some themes) the ring is the
     // page's own dark, 3 px inside its edge, so that it shows in every theme (W29).
-    if keys.has-focus && root.primary: Rectangle {
+    if (keys.has-focus && root.primary) || (root.dialog-focus && root.danger): Rectangle {
         x: 3px;
         y: 3px;
         width: root.width - 6px;
@@ -263,6 +269,8 @@ export component LinkText inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> keyboard;
     callback clicked;
+    callback keyboard-clicked();
+    keyboard-clicked => { root.clicked(); }
 
     height: label.preferred-height;
     preferred-width: label.preferred-width;
@@ -294,7 +302,7 @@ export component LinkText inherits Rectangle {
         enabled: root.enabled && root.keyboard;
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
-                root.clicked();
+                root.keyboard-clicked();
                 return accept;
             }
             return reject;

@@ -82,6 +82,19 @@ impl SongCache {
         crate::config::dir_size(&self.dir)
     }
 
+    /// Bytes in completed copies that a positive limit is allowed to evict.
+    pub fn completed_size(&self) -> u64 {
+        self.completed_files().map(|(meta, _)| meta.len()).sum()
+    }
+
+    fn completed_files(&self) -> impl Iterator<Item = (fs::Metadata, PathBuf)> {
+        fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            let path = entry.path();
+            (meta.is_file() && !is_arriving(&path)).then_some((meta, path))
+        })
+    }
+
     pub fn clear(&self) {
         for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let _ = fs::remove_file(entry.path());
@@ -91,14 +104,8 @@ impl SongCache {
     /// Makes room: removes the songs played longest ago until what's kept fits in `limit`
     /// bytes. Those in `keep` (playing now, or about to) are left alone.
     pub fn trim(&self, limit: u64, keep: &HashSet<PathBuf>) {
-        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let meta = entry.metadata().ok()?;
-                (meta.is_file() && !is_arriving(&entry.path())).then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), entry.path()))
-            })
+        let mut files: Vec<_> = self.completed_files()
+            .map(|(meta, path)| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), path))
             .collect();
         let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
         files.sort();
@@ -313,6 +320,9 @@ mod tests {
             fs::File::options().write(true).open(path).unwrap().set_modified(old + std::time::Duration::from_secs(10 - age)).unwrap();
         }
         assert_eq!(cache.size(), 3000);
+        fs::write(dir.join("another.fetch"), vec![0u8; 2000]).unwrap();
+        assert_eq!(cache.size(), 5000);
+        assert_eq!(cache.completed_size(), 3000);
         assert!(ready(&a) && !ready(&dir.join("missing")));
         // The quick check goes by a list of the folder, not by asking about each file.
         assert!(cache.holds(&a) && cache.holds(&b) && !cache.holds(&dir.join("missing.raw.flac")));
@@ -320,6 +330,7 @@ mod tests {
         // Room for two: the oldest goes, unless it's being kept for playing.
         cache.trim(2000, &HashSet::from([a.clone()]));
         assert!(a.exists() && !b.exists() && c.exists());
+        assert!(dir.join("another.fetch").exists());
         // Played just now, it outlasts the other.
         touch(&a);
         cache.trim(1000, &HashSet::new());
