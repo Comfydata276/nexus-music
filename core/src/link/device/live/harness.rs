@@ -75,6 +75,8 @@ struct Player {
     gapless: bool,
     /// A stop handed to the player and not finished yet; with the activation it is for (split).
     stopping: bool,
+    stop_requested_at: Option<u64>,
+    stop_requests: usize,
     stop_act: Option<Act>,
     /// The host named by the word when the stop was handed over.
     stop_winner: Option<usize>,
@@ -82,6 +84,10 @@ struct Player {
     /// before it finishes (C31 round 2, seed 102914).
     stop_stalled: bool,
 }
+
+// A shared player assumption for both H7 paths. Sync completes in the request turn,
+// and an accepted asynchronous stop finishes within one 1,000 ms player interval.
+const PLAYER_STOP_MS: u64 = 1_000;
 
 const AHEAD: [&str; 2] = ["a1", "a2"];
 
@@ -91,6 +97,7 @@ impl Player {
     /// the new activation was made.
     fn overtake_stop(&mut self) {
         self.stopping = false;
+        self.stop_requested_at = None;
         self.stop_act = None;
         self.stop_winner = None;
         self.stop_stalled = false;
@@ -127,6 +134,9 @@ impl LivePlayer for Player {
             player.stalled = false;
             player.holding = false;
         };
+        if matches!(command, Command::Moved) {
+            self.stop_requests += 1;
+        }
         match command {
             Command::Play if self.intends => Carried::AlreadySo,
             Command::Play => {
@@ -839,9 +849,32 @@ impl World {
     }
 
     pub(super) fn apply(&mut self, action: Action) -> Result<(), String> {
-        let result = self.apply_one(action);
+        self.apply_one(action)?;
         self.note_rule_owed();
-        result
+        for (i, dev) in self.devs.iter().enumerate() {
+            if let Some(at) = dev.player.stop_requested_at
+                && dev.player.sounding && self.now > at + PLAYER_STOP_MS
+            {
+                return Err(format!("H7: player {i} still sounds {} ms after its stop request", self.now - at));
+            }
+        }
+        Ok(())
+    }
+
+    /// Deliver due stop completions before crossing their deadline. At the deadline itself
+    /// a verdict or a reconnect can be applied before the completion, at the same time.
+    fn advance_clock(&mut self, step: u64) -> Result<(), String> {
+        let to = self.now + step;
+        while let Some((at, i)) = self.devs.iter().enumerate()
+            .filter_map(|(i, dev)| dev.player.stop_requested_at.map(|at| (at + PLAYER_STOP_MS, i)))
+            .filter(|(at, _)| *at < to)
+            .min()
+        {
+            self.now = at;
+            self.apply(Action::FinishStop(i))?;
+        }
+        self.now = to;
+        Ok(())
     }
 
     /// H7's record (C32): after every action, the claim each rule owes, unhanded, and when it
@@ -870,7 +903,7 @@ impl World {
         if matches!(action, Press(_) | Offer(_) | Pause(_) | FPlay(_) | FPause(_) | FNext(_) | FVolume(_) | FPlayThis(_)
             | FJump(_) | Take(_) | Give(..) | Pick(..) | CarOn(_) | CarOff(_))
         {
-            self.now += 100;
+            self.advance_clock(100)?;
         }
         let now = self.now;
         match action {
@@ -971,6 +1004,7 @@ impl World {
                 let was_stalled = self.devs[i].player.stalled || std::mem::take(&mut self.devs[i].player.stop_stalled);
                 let dev = &mut self.devs[i];
                 dev.player.stopping = false;
+                dev.player.stop_requested_at = None;
                 dev.player.intends = false;
                 dev.player.sounding = false;
                 dev.player.stalled = false;
@@ -1160,6 +1194,7 @@ impl World {
                 let winner = self.word_host(i);
                 let was_stalled = self.devs[i].player.stalled;
                 let was_playing = self.devs[i].player.intends;
+                let was_stopping = self.devs[i].player.stopping;
                 let latest = self.latest_claims(i);
                 match self.devs[i].player.style {
                     StopStyle::Split => {
@@ -1168,6 +1203,7 @@ impl World {
                             && let Some(stop) = self.devs[i].device.host_stop_due(&latest)
                         {
                             let player = &mut self.devs[i].player;
+                            player.stop_requests += 1;
                             if player.refuse_stop {
                                 // Declined: the app says so.
                                 player.refuse_stop = false;
@@ -1189,6 +1225,10 @@ impl World {
                             self.stopped_by_word(i, winner, was_stalled);
                         }
                     }
+                }
+                let player = &mut self.devs[i].player;
+                if player.stopping && !was_stopping {
+                    player.stop_requested_at = Some(now);
                 }
                 self.bounded_hold(i, refusing)?;
             }
@@ -1215,7 +1255,7 @@ impl World {
                 }
             }
             Advance(step) => {
-                self.now += step;
+                self.advance_clock(step)?;
                 self.judge(Happened::Tick);
                 for i in 0..self.devs.len() {
                     let now = self.now;
@@ -1234,16 +1274,16 @@ impl World {
                     if self.quiet() {
                         break;
                     }
-                    self.now += 1_000;
+                    self.advance_clock(1_000)?;
                     self.judge(Happened::Tick);
                     self.settle()?;
                 }
-                self.now += 4_000;
+                self.advance_clock(4_000)?;
                 self.judge(Happened::Tick);
                 self.settle()?;
                 self.start_here(i, true);
                 self.settle()?;
-                self.now += 1_000;
+                self.advance_clock(1_000)?;
                 self.judge(Happened::Tick);
                 self.settle()?;
                 let seat = self.kept.seat().map(|seat| seat.device);
@@ -1489,11 +1529,11 @@ impl World {
             if self.quiet() {
                 break;
             }
-            self.now += 1_000;
+            self.advance_clock(1_000)?;
             self.judge(Happened::Tick);
             self.settle()?;
         }
-        self.now += 1_000;
+        self.advance_clock(1_000)?;
         self.judge(Happened::Tick);
         self.settle()?;
         // 1: at most one device intends to sound.
@@ -1993,13 +2033,15 @@ fn expire_stalled_recovery(world: &mut World, device: usize) {
 }
 
 #[test]
-fn a_delayed_rival_cannot_overlap_past_the_report_watchdog() {
+fn watchdog_stop_survives_reopen_and_late_rival_verdict() {
     use Action::*;
     let mut world = World::new(2);
     release_the_car(&mut world);
     world.apply(Recover(1)).unwrap();
     world.apply(StallWrites(1)).unwrap();
     let recover_at = world.now;
+    let old_act = world.rule(1).unwrap().act().unwrap();
+    let requests = world.devs[1].player.stop_requests;
     seat_the_rival(&mut world);
     let overlap_at = world.now;
     assert_eq!(world.who_sounds().0, [true, true]);
@@ -2007,17 +2049,29 @@ fn a_delayed_rival_cannot_overlap_past_the_report_watchdog() {
 
     world.apply(Advance(recover_at + REPORT_WATCHDOG_MS - world.now)).unwrap();
     expire_stalled_recovery(&mut world, 1);
-    assert!(world.devs[1].player.stopping || !world.devs[1].player.sounding);
+    let requested_at = world.devs[1].player.stop_requested_at.expect("watchdog must hand the stop to the player");
+    assert!(requested_at - recover_at <= REPORT_WATCHDOG_MS);
+    assert_eq!(world.devs[1].player.stop_requests, requests + 1);
+    assert_eq!(world.rule(1).unwrap().stopping().unwrap().act, old_act);
     assert!(world.devs[1].sock.is_none());
 
     // The queued word was for the retired line. The first matching rival word on
     // the new line arrives at the reopen. The async player has not yet finished.
-    for action in [Advance(1_000), Open(1), DeliverReady(1), WriteWord(1), DeliverWord(1), Turn(1)] {
+    for action in [Advance(PLAYER_STOP_MS), Open(1), DeliverReady(1), WriteWord(1), DeliverWord(1), Turn(1)] {
         world.apply(action).unwrap();
     }
     assert_eq!(world.word_host(1), Some(0));
-    let overlap = world.now - overlap_at;
-    assert!(overlap <= REPORT_WATCHDOG_MS || !world.devs[1].player.sounding,
-        "H7: the two players sound after {overlap} ms, through the report watchdog and reopen");
+    assert_eq!(world.rule(1).unwrap().stopping().unwrap().act, old_act);
+    assert_eq!(world.devs[1].player.stop_requested_at, Some(requested_at));
+    assert_eq!(world.devs[1].player.stop_requests, requests + 1);
     world.apply(FinishStop(1)).unwrap();
+    world.apply(Turn(1)).unwrap();
+    assert_eq!(world.who_sounds().0, [true, false]);
+    assert!(world.rule(1).unwrap().retired(old_act));
+    assert_eq!(world.rule(1).unwrap().stopping(), None);
+    assert_eq!(world.devs[1].player.stop_requests, requests + 1);
+    assert!(world.now - requested_at <= PLAYER_STOP_MS);
+    assert!(world.now - overlap_at <= REPORT_WATCHDOG_MS + PLAYER_STOP_MS);
+    eprintln!("H7: requested at {} ms, completed {} ms after request, overlap {} ms, one request",
+        requested_at - recover_at, world.now - requested_at, world.now - overlap_at);
 }
