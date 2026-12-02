@@ -2055,6 +2055,7 @@ export component PlayerBar inherits Rectangle {
             if Player.has-track: VerticalLayout {
                 alignment: center;
                 IconButton {
+                    keyboard: true;
                     icon: Player.track.starred ? Icons.heart-fill : Icons.heart;
                     icon-size: 17px;
                     tint: Player.track.starred ? Theme.warm : Theme.muted;
@@ -2098,6 +2099,7 @@ export component PlayerBar inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     IconButton {
+                        keyboard: true;
                         icon: Icons.shuffle;
                         icon-size: 17px;
                         active: Player.shuffle;
@@ -2110,6 +2112,7 @@ export component PlayerBar inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     IconButton {
+                        keyboard: true;
                         icon: Icons.prev-fill;
                         icon-size: 17px;
                         tint: Theme.text;
@@ -2128,6 +2131,20 @@ export component PlayerBar inherits Rectangle {
                     accessible-role: button;
                     accessible-label: Player.playing ? "Pause" : "Play";
                     accessible-action-default => { Player.toggle(); }
+                    // Reachable by Tab, worked by Space and Enter (W29).
+                    border-width: play-keys.has-focus ? 2px : 0px;
+                    border-color: Theme.accent-bright;
+
+                    play-keys := FocusScope {
+                        enabled: transport.can-transport;
+                        key-pressed(event) => {
+                            if event.text == " " || event.text == Key.Return {
+                                Player.toggle();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
 
                     toggle := TouchArea {
                         enabled: transport.can-transport;
@@ -2145,6 +2162,7 @@ export component PlayerBar inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     IconButton {
+                        keyboard: true;
                         icon: Icons.next-fill;
                         icon-size: 17px;
                         tint: Theme.text;
@@ -2157,6 +2175,7 @@ export component PlayerBar inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     IconButton {
+                        keyboard: true;
                         icon: Player.repeat == 2 ? Icons.repeat-1 : Icons.repeat;
                         icon-size: 17px;
                         active: Player.repeat != 0;
@@ -2246,6 +2265,7 @@ export component PlayerBar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 sleep := IconButton {
+                    keyboard: true;
                     icon: Icons.moon;
                     icon-size: 17px;
                     active: Player.sleep != "";
@@ -2257,6 +2277,7 @@ export component PlayerBar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 IconButton {
+                    keyboard: true;
                     icon: Icons.mic-vocal;
                     icon-size: 17px;
                     active: App.page == Page.lyrics;
@@ -2275,6 +2296,7 @@ export component PlayerBar inherits Rectangle {
             if root.side >= 264px: VerticalLayout {
                 alignment: center;
                 IconButton {
+                    keyboard: true;
                     icon: Icons.picture-in-picture-2;
                     icon-size: 17px;
                     enabled: Player.has-track;
@@ -2286,6 +2308,7 @@ export component PlayerBar inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 IconButton {
+                    keyboard: true;
                     icon: Icons.list-music;
                     icon-size: 17px;
                     active: root.queue-open;
@@ -2306,6 +2329,7 @@ export component PlayerBar inherits Rectangle {
             if Linked.has-connect: VerticalLayout {
                 alignment: center;
                 IconButton {
+                    keyboard: true;
                     icon: Icons.monitor-speaker;
                     icon-size: 17px;
                     active: Linked.open || Linked.steering != "" || (Linked.one-host && Linked.host-name != "");
@@ -2320,6 +2344,7 @@ export component PlayerBar inherits Rectangle {
             if Linked.can-set-volume: VerticalLayout {
                 alignment: center;
                 IconButton {
+                    keyboard: true;
                     icon: Player.muted || Player.volume == 0 ? Icons.volume-x : Player.volume < 0.5 ? Icons.volume-1 : Icons.volume-2;
                     icon-size: 17px;
                     enabled: !transport.held;
