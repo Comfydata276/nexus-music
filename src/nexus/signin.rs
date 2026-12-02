@@ -1809,13 +1809,26 @@ mod tests {
 
     /// C34, the walk's second fault: a line tick that changed only the app session (core's
     /// "checking" turning by time) gave no list, so nothing was published and Stats kept
-    /// "Couldn't reach" into the 15 s before a check. A change of the session alone gives one;
-    /// a step with nothing at all does not.
+    /// "Couldn't reach" into the 15 s before a check. `queue_batch` itself, with a real client
+    /// signed in: a step that changes the app session alone gives a list (counted by
+    /// `made`; with no worker in a test nothing is sent), and the session is noted, so the same
+    /// session again with nothing to do gives none.
     #[test]
     fn a_step_that_changes_only_the_app_session_gives_a_list() {
-        assert!(gives_a_list(true, false, true), "the session alone changed");
-        assert!(!gives_a_list(true, false, false), "nothing at all");
-        assert!(gives_a_list(false, false, false) && gives_a_list(true, true, false));
+        assert!(gives_a_list(true, false, true) && !gives_a_list(true, false, false));
+        let mut machine = Machine { client: Client::default(), epoch: 0, started: true, app: None, asks: HashMap::new(),
+            started_at: None, made: 0, line: None, session: None };
+        let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Pc, device_name: crate::config::device_name("") };
+        let mut signed = saved();
+        signed.notice = None;
+        machine.client.start(app, Kept { saved: Some(signed), ..Kept::default() }, &given());
+        let session = machine.client.app_session().expect("signed in");
+        machine.session = Some(core::AppSession { checking: !session.checking, ..session });
+        queue_batch(&mut machine, LineUpdate::default(), Cause::Other);
+        assert_eq!(machine.made, 1, "only the session changed: a list, so it is published");
+        assert_eq!(machine.session, Some(session), "noted");
+        queue_batch(&mut machine, LineUpdate::default(), Cause::Other);
+        assert_eq!(machine.made, 1, "nothing to do and the same session: no list");
     }
 
     /// A profile of its own, and nothing kept under the names a test reads (on Windows the

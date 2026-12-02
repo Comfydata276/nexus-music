@@ -1708,6 +1708,10 @@ impl Controller {
             }
         }
         self.show(Route::Home, 0.0, false, None);
+        // (Never to a hidden window: it plays to nobody, and is stale by the time it is shown.)
+        if !self.requests_window_visible() {
+            return;
+        }
         let note = if crate::requests::account_status() == crate::requests::wire::APP_DISABLED {
             crate::requests::wire::APP_REVOKED
         } else {
@@ -2528,16 +2532,20 @@ impl Controller {
         self.navigate_with(route, None);
     }
 
-    /// A page the person opened, moved to or refreshed, whichever it is: a person using the
-    /// app wants it connected, so an unverified session is checked (C34; core asks nothing
-    /// when verified, and at most once in 15 s). Only presses call this: never a redraw or a
-    /// timer.
+    /// A page opened, moved to or refreshed, whichever it is: a person using the app wants it
+    /// connected, so an unverified session is checked (C34; core asks nothing when verified,
+    /// and at most once in 15 s). Called at the person's presses (a page chosen, Back or
+    /// Forward, the refresh buttons) and by the few navigations that follow one answer: the
+    /// first page after a start or a sign-in (`enter`), Home falling back to Downloads, the
+    /// import's report, a deleted playlist's page. So once per press or sign-in; never from a
+    /// timer or a redraw.
     pub(crate) fn person_waits(&self) {
         crate::nexus::person_waiting();
     }
 
-    /// The Requests entry stays in the sidebar while this account's session is unverified, or
-    /// verified with its Requests status still being asked, if Requests was available the last
+    /// The Requests entry and page stay while this account's session is unverified, or verified
+    /// with its Requests status not yet answered as available or switched off (`probing`: no
+    /// status asked yet, one out, or "can't be reached"), if Requests was available the last
     /// time a session of it was verified (C34).
     pub(crate) fn requests_kept(&self) -> bool {
         requests_kept_for(crate::app_nexus_calls::current(), crate::requests::probing(), &self.settings.borrow().requests_account)
@@ -4716,8 +4724,8 @@ mod tests {
 }
 
 /// The rule of [`Controller::requests_kept`]: this account remembered, not Offline, and the
-/// session unverified or its Requests status still being asked (C34).
-fn requests_kept_for(now: Option<crate::app_nexus_calls::Context>, probing: bool, remembered: &str) -> bool {
+/// session unverified or its Requests status not yet answered (C34).
+pub(crate) fn requests_kept_for(now: Option<crate::app_nexus_calls::Context>, probing: bool, remembered: &str) -> bool {
     now.is_some_and(|now| !now.offline && (!now.verified || probing)
         && remembered == config::person_folder(&now.backend.to_hex(), now.account.get()))
 }
@@ -4763,11 +4771,12 @@ mod person_waiting_tests {
         source[start..end].to_owned()
     }
 
-    /// C32, C34: the person waiting is said only at presses (any page opened, moved to in
-    /// history or refreshed; Connect opened; the devices list, forcing out, the password; Try
-    /// again),
-    /// never by a timer or an answer: the Requests and Stats refresh timers, the session's
-    /// change and the pages filled in after it say nothing of the person.
+    /// C32, C34: the person waiting is said at presses (any page opened, moved to in history
+    /// or refreshed, which includes the few one-shot navigations an answer makes: `enter`,
+    /// Home's fall-back to Downloads, the import report, a deleted playlist; Connect opened; the
+    /// devices list, forcing out, the password; Try again), never by a timer or a redraw: the
+    /// Requests and Stats refresh timers, the session's change and the pages filled in after it
+    /// say nothing of the person.
     #[test]
     fn the_person_waiting_is_said_at_presses_and_never_by_a_timer() {
         let controller = include_str!("controller.rs");
