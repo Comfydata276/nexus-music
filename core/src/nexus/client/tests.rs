@@ -3594,6 +3594,48 @@ fn the_person_waiting_asks_nothing_verified_offline_or_signed_out() {
 /// verified follows `checking` both ways in the series' long phase: "can't reach" while no
 /// check is near, "working" from 15 s before a check and while it is out, "can't reach" again
 /// when it fails, and the list itself once a check names the backend.
+/// W28: Connect's reason follows `checking` both ways, from the same state the devices list
+/// follows: "Connecting…" while a check is out or near, "can't reach" between checks in the
+/// long phase.
+#[test]
+fn connects_reason_follows_checking_both_ways() {
+    let reason = |rig: &Rig| rig.client.connect_shows(false);
+    let connecting = ConnectShows::Reason(ConnectReason::Connecting);
+    let cant = ConnectShows::Reason(ConnectReason::CantReach);
+    let fail = |rig: &mut Rig, ask: u64| {
+        rig.happen_lined(Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } });
+    };
+    let hello_in = |out: &[Do]| out.iter().find_map(|thing| match thing { Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id), _ => None });
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(4));
+    assert_eq!(reason(&rig), connecting, "a start: the first check is out");
+    let first = ask_to(&opening, proto::HELLO).id;
+    rig.now += 1_000;
+    fail(&mut rig, first);
+    let mut guard = 0;
+    while rig.client.app_session().unwrap().checking {
+        assert_eq!(reason(&rig), connecting);
+        rig.now = rig.now.max(rig.client.recheck_look().due_ms.unwrap());
+        let out = rig.happen_lined(Happened::Tick);
+        if let Some(ask) = hello_in(&out) {
+            fail(&mut rig, ask);
+        }
+        guard += 1;
+        assert!(guard < 40);
+    }
+    assert_eq!(reason(&rig), cant, "no check near: can't reach");
+    let due = rig.client.recheck_look().due_ms.unwrap();
+    rig.now = due - RECHECK_QUICK_MS;
+    rig.happen_lined(Happened::Tick);
+    assert_eq!(reason(&rig), connecting, "15 s before the next check: connecting");
+    rig.now = due;
+    let out = rig.happen_lined(Happened::Tick);
+    let check = hello_in(&out).expect("the check at its due time");
+    assert_eq!(reason(&rig), connecting, "the check out: connecting");
+    fail(&mut rig, check);
+    assert_eq!(reason(&rig), cant, "the check failed, the next far off: can't reach");
+}
+
 #[test]
 fn the_devices_list_follows_checking_both_ways() {
     let fail = |rig: &mut Rig, ask: u64| {

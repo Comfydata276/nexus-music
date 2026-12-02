@@ -278,6 +278,7 @@ pub(super) fn connect(reason: super::ConnectReason) -> &'static str {
         Connecting => "Connecting to your Nexus server…",
         CantReach => "Can't reach your Nexus server. Linking comes back by itself when it can.",
         NoLinking => line(super::LineStatus::Unsupported),
+        TooOld => "This copy of Nexus Music is too old for your Nexus server. Update it.",
     }
 }
 
@@ -305,5 +306,6 @@ mod connect_tests {
         assert_eq!(ConnectReason::Connecting.words(), "Connecting to your Nexus server…");
         assert_eq!(ConnectReason::CantReach.words(), "Can't reach your Nexus server. Linking comes back by itself when it can.");
         assert_eq!(ConnectReason::NoLinking.words(), "This Nexus server does not offer device linking.");
+        assert_eq!(ConnectReason::TooOld.words(), "This copy of Nexus Music is too old for your Nexus server. Update it.");
     }
 }

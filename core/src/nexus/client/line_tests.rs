@@ -865,5 +865,8 @@ mod host_line_tests;
 #[path = "reopen_tests.rs"]
 mod reopen_tests;
 
+#[path = "connect_shows_tests.rs"]
+mod connect_shows_tests;
+
 #[path = "recheck_tests.rs"]
 mod recheck_tests;
