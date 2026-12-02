@@ -285,6 +285,8 @@ pub(super) fn connect(reason: super::ConnectReason) -> &'static str {
         CantReach => "Can't reach your Nexus server. Linking comes back by itself when it can.",
         NoLinking => line(super::LineStatus::Unsupported),
         TooOld => "This copy of Nexus Music is too old for your Nexus server. Update it.",
+        // (C28: it keeps trying, the wait doubling up to 15 minutes and then every 15 minutes.)
+        Refused => "The linking connection was refused by your server or something in front of it. Nexus Music keeps trying, less often each time, up to every 15 minutes.",
     }
 }
 
