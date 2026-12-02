@@ -513,6 +513,12 @@ pub(super) struct LiveLine {
     reopen_at: Option<u64>,
     // The next reopen's delay while lines keep failing; None starts a series at a second.
     retry_delay: Option<u64>,
+    /// C37: an opening was due while a fresh check of the server was owed: the check was
+    /// asked in its place, and its failure counts as the opening's (the same back-off).
+    checking_first: bool,
+    /// C37: the line was lost (failed, dropped, refused or stuck) since the client last
+    /// looked: a fresh check of the server is owed before the session goes there again.
+    lost_since: bool,
     // Lines in a row that came back whole and then died within a minute (C27's damping), and
     // when the last of them died: the count is forgotten after a quiet `REOPEN_QUIET_MS` (C28).
     young: u32,
@@ -687,6 +693,7 @@ impl LiveLine {
         let judged = self.connection.as_ref().and_then(|conn| conn.host.as_ref()).is_some_and(|host| host.status == LineJudging::Judging);
         let whole = judged || lived.is_some_and(|ms| ms >= line::REOPEN_SETTLED_MS);
         let series = self.retry_delay;
+        self.lost_since = true;
         // `cancel` also clears the damping for a line that lived a minute.
         self.cancel();
         // An old count is forgotten after a quiet stretch with no line dying young (C28).
@@ -1235,11 +1242,13 @@ impl Client {
             && matches!(conn.state, ConnState::Opening { upgraded: true, .. } | ConnState::Ready { .. })
         {
             self.line.cancel();
-            let why = match ending {
-                line::End::SessionEnded => Why::SessionEnded,
-                line::End::DataPutBack => Why::DataPutBack,
-            };
-            self.apply_line_outcome(Outcome::Refused(why, None), given, &mut update.things);
+            // Said on a line opened only after the server showed it is ours, over that same
+            // connection: obeyed at once (C37).
+            match ending {
+                line::End::SessionEnded => self.forced_out(&mut update.things),
+                line::End::DataPutBack => self.start_again(&mut update.things),
+            }
+            self.show(given, &mut update.things);
             return;
         }
         let id = conn.id;
@@ -1370,6 +1379,9 @@ impl Client {
     }
 
     fn drive_line(&mut self, given: &Given, effects: &mut Vec<LineEffect>, things: &mut Vec<Do>) {
+        if std::mem::take(&mut self.line.lost_since) && let Some(live) = self.live.as_mut() {
+            live.owed_check = true;
+        }
         let Some(policy) = &self.line.policy else { return };
         let at = self.line.at_ms;
         let scope = policy.scope;
@@ -1390,7 +1402,16 @@ impl Client {
         } else if self.line.connection.is_none() && !self.line.terminal_closed
             && (self.line.attempt || self.line.reopen_at.is_some_and(|due| at >= due))
         {
-            self.issue_open(scope, effects);
+            // C37: after a failure the server shows it is ours (a hello, no secret) before
+            // the line carries the session there again; the opening follows its answer.
+            if self.live.as_ref().is_some_and(|live| live.owed_check) {
+                if !self.line.checking_first && self.ask_owed_check(things) {
+                    self.line.checking_first = true;
+                }
+            } else {
+                self.line.checking_first = false;
+                self.issue_open(scope, effects);
+            }
         }
         self.drive_host(given, effects);
         if let Some(Conn { state: ConnState::Ready { sent, .. }, host, .. }) = &self.line.connection
@@ -1401,7 +1422,8 @@ impl Client {
             self.stage_frame(ClientFrame::Heartbeat {}, FrameKind::Heartbeat, effects);
         }
 
-        if eligible && capable && online && sharing {
+        let owed = self.live.as_ref().is_some_and(|live| live.owed_check);
+        if eligible && capable && online && sharing && !owed {
             if self.line.reconcile_at.is_none_or(|due| at >= due) {
                 self.line.fetch_all();
                 self.line.reconcile_at = Some(at.saturating_add(line::RECONCILE_MS));
@@ -1487,6 +1509,14 @@ impl Client {
         let host = self.line.policy.as_ref().and_then(|policy| policy.report).map(|_| HostSocket::new());
         self.line.connection = Some(Conn { id, state: ConnState::Opening { deadline, permit: Some(permit), upgraded: false }, host });
         effects.push(LineEffect::Open { permit, deadline_ms: deadline });
+    }
+
+    /// C37: the check asked in place of an opening failed: it counts as the opening's
+    /// failure, on the line's own back-off.
+    pub(super) fn line_check_failed(&mut self, given: &Given) {
+        if std::mem::take(&mut self.line.checking_first) {
+            self.line.lost(given, Lost::Failed, 0);
+        }
     }
 
     fn issue_fetches(&mut self, scope: AppScope, effects: &mut Vec<LineEffect>) {

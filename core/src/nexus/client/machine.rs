@@ -113,13 +113,22 @@ impl Client {
         }
         let Some((origin, expected)) = live.origin_for(&what) else { return false };
         let at = origin.origin().to_string();
+        // C37: after a failure, what carries the session to the active server waits for a fresh
+        // check that the backend there is ours.
+        let mut hold = None;
         if !matches!(what, Purpose::Hello(_) | Purpose::Verify { .. }) && live.too_old.as_deref() == Some(at.as_str()) {
             return false;
         }
         if let Some((nexus, backend)) = expected {
             let Some(backend) = BackendId::from_hex(&backend) else { return false };
             match self.seen(&nexus) {
-                Some(seen) if seen == backend => {}
+                Some(seen) if seen == backend => {
+                    let owed = self.live.as_ref().is_some_and(|live| live.owed_check
+                        && live.saved.as_ref().is_some_and(|saved| saved.nexus == nexus));
+                    if owed {
+                        hold = Some(nexus);
+                    }
+                }
                 // Another backend answered here before: nothing is asked in its place. Only the
                 // person waiting asks again ([`Press::WaitingForServer`], C32).
                 Some(_) => return false,
@@ -163,9 +172,58 @@ impl Client {
             Purpose::App { request, .. } => Some(*request),
             _ => None,
         };
-        live.flight.push(Flight { id, what, max_body });
-        out.push(Do::Ask(Ask { id, generation: self.generation, method, url: address.wire(), authorization, body, within_ms, max_body, app_request }));
+        let ask = Ask { id, generation: self.generation, method, url: address.wire(), authorization, body, within_ms, max_body, app_request };
+        let Some(origin) = hold else {
+            live.flight.push(Flight { id, what, max_body, held: None });
+            out.push(Do::Ask(ask));
+            return true;
+        };
+        live.flight.push(Flight { id, what, max_body, held: Some(ask) });
+        if !self.recheck_in_flight() {
+            self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out);
+        }
         true
+    }
+
+    /// C37: the check owed after a failure, asked now if none is out. Says whether one is out.
+    pub(super) fn ask_owed_check(&mut self, out: &mut Vec<Do>) -> bool {
+        let Some(origin) = self.live.as_ref().filter(|live| live.owed_check).and_then(|live| live.saved.as_ref()).map(|saved| saved.nexus.clone()) else {
+            return false;
+        };
+        self.recheck_in_flight() || self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out)
+    }
+
+    /// C37: the fresh check named our backend: what was held goes now, and a refusal that was
+    /// waiting for it is obeyed.
+    fn check_confirmed(&mut self, out: &mut Vec<Do>) {
+        let Some(live) = self.live.as_mut() else { return };
+        live.owed_check = false;
+        if let Some(why) = live.pending_end.take() {
+            match why {
+                Why::DataPutBack => self.start_again(out),
+                _ => self.forced_out(out),
+            }
+            return;
+        }
+        for flight in &mut live.flight {
+            if let Some(ask) = flight.held.take() {
+                out.push(Do::Ask(ask));
+            }
+        }
+    }
+
+    /// C37: the fresh check did not name our backend (it failed, or something else answered):
+    /// what was held fails as if it had been sent and not answered. Nothing of it went out.
+    fn check_not_confirmed(&mut self, given: &Given, out: &mut Vec<Do>) {
+        let Some(live) = self.live.as_mut() else { return };
+        let (held, kept): (Vec<Flight>, Vec<Flight>) = std::mem::take(&mut live.flight).into_iter().partition(|flight| flight.held.is_some());
+        live.flight = kept;
+        for flight in held {
+            if let Purpose::App { request, .. } = flight.what {
+                out.push(Do::AppResult { request, result: AppResult::Unreachable });
+            }
+            self.failed_purpose(flight.what, Failure { how: How::Connect, inside: None, permission: None }, given);
+        }
     }
 
     pub(super) fn head(&self) -> Option<RequestHead> {
@@ -247,6 +305,11 @@ impl Client {
             let Some(live) = self.live.as_mut() else { return };
             if fresh || !live.recheck.begun() {
                 live.check_due = true;
+            }
+            // C37: on another network, or after Offline, the address may lead elsewhere: a
+            // fresh check first.
+            if why != Reached::Start {
+                live.owed_check = true;
             }
             if fresh {
                 // A fresh series for the session's re-check (C29).
@@ -556,6 +619,8 @@ impl Client {
             live.reach = Reach::Unknown;
             live.check_due = false;
             live.stranger = false;
+            live.owed_check = false;
+            live.pending_end = None;
             live.backend_blocked = false;
             live.sending.reset();
             live.diagnostics.drop_read();
@@ -715,7 +780,8 @@ impl Client {
 
     fn take_flight(&mut self, ask: u64) -> Option<(Purpose, usize)> {
         let live = self.live.as_mut()?;
-        let index = live.flight.iter().position(|flight| flight.id == ask)?;
+        // A held ask was never handed out: an answer under its id is not its.
+        let index = live.flight.iter().position(|flight| flight.id == ask && flight.held.is_none())?;
         let flight = live.flight.remove(index);
         Some((flight.what, flight.max_body))
     }
@@ -733,10 +799,12 @@ impl Client {
     }
 
     pub(super) fn unreached(&mut self, given: &Given) {
-        if let Some(live) = self.live.as_mut()
-            && !matches!(live.reach, Reach::Down { .. })
-        {
-            live.reach = Reach::Down { since_ms: given.now_ms };
+        if let Some(live) = self.live.as_mut() {
+            // C37: whatever answers there next may not be ours: a fresh check first.
+            live.owed_check = true;
+            if !matches!(live.reach, Reach::Down { .. }) {
+                live.reach = Reach::Down { since_ms: given.now_ms };
+            }
         }
     }
 
@@ -769,11 +837,23 @@ impl Client {
             }
         }
         match &outcome {
-            Outcome::Refused(Why::SessionEnded, _) => {
+            // C37: a refusal that would sign out or forget, not stamped by our backend, is
+            // obeyed only once a fresh check names our backend at the address. Until then
+            // nothing else carrying the session goes out.
+            Outcome::Refused(why @ (Why::SessionEnded | Why::DataPutBack), None) => {
+                let why = *why;
+                if let Some(live) = self.live.as_mut() {
+                    live.owed_check = true;
+                    live.pending_end = Some(why);
+                }
+                self.ask_owed_check(out);
+                return None;
+            }
+            Outcome::Refused(Why::SessionEnded, Some(_)) => {
                 self.forced_out(out);
                 return None;
             }
-            Outcome::Refused(Why::DataPutBack, _) => {
+            Outcome::Refused(Why::DataPutBack, Some(_)) => {
                 self.start_again(out);
                 return None;
             }
@@ -839,7 +919,7 @@ impl Client {
     /// The backend said, to this session, that this session has ended (8.7): the one
     /// thing that signs a device out (6.3's table). What signing in left goes, the music
     /// login with it; downloads and settings stay.
-    fn forced_out(&mut self, out: &mut Vec<Do>) {
+    pub(super) fn forced_out(&mut self, out: &mut Vec<Do>) {
         let Some(live) = self.live.as_mut() else { return };
         live.saved = None;
         out.push(Do::Forget(Forget::Saved));
@@ -849,7 +929,7 @@ impl Client {
     /// "The server's data was put back, sign in again" (12.3, 12.4): the session goes, and
     /// how far it had fetched; the music login stays, and plays. A login set aside stays
     /// set aside, and the person is told signing in renews it.
-    fn start_again(&mut self, out: &mut Vec<Do>) {
+    pub(super) fn start_again(&mut self, out: &mut Vec<Do>) {
         let Some(live) = self.live.as_mut() else { return };
         let refused = live.renewal.refused;
         // 13.3: every event still held for this backend is sent again, each under its own
@@ -962,6 +1042,8 @@ impl Client {
                 self.unreached(given);
                 // Not the Nexus server, and not a proxy saying it is not there: the slow series.
                 self.recheck_failed(!matches!(status, 408 | 429 | 500..=599));
+                self.check_not_confirmed(given, out);
+                self.line_check_failed(given);
             }
             return;
         };
@@ -974,8 +1056,24 @@ impl Client {
         let ours = live.saved.as_ref().filter(|saved| saved.nexus == origin).map(|saved| BackendId::from_hex(&saved.backend_id) == Some(hello.id));
         if ours == Some(false) && live.signed_in() {
             self.became_stranger(out);
+            // Watched on the slow series, without sending anything else: the right server
+            // coming back at the address restores everything (C37).
+            if active {
+                self.recheck_failed(true);
+                self.line_check_failed(given);
+            }
             return;
         }
+        // Our backend: a session kept through a different server answering here carries on,
+        // with no sign-in (C37).
+        if ours == Some(true) && active && live.stranger && live.signed_in() {
+            live.stranger = false;
+            self.set_form(SignInState::Idle, 0);
+        }
+        if ours == Some(true) && active {
+            self.check_confirmed(out);
+        }
+        let Some(live) = self.live.as_mut() else { return };
         // A verified backend can announce new recording terms for a kept login.
         if active {
             let version = account::Notice::version_at(&hello);
@@ -1009,6 +1107,10 @@ impl Client {
     fn became_stranger(&mut self, out: &mut Vec<Do>) {
         if let Some(live) = self.live.as_mut() {
             live.stranger = true;
+            // A refusal from it is not obeyed, and nothing held goes to it (C37).
+            live.pending_end = None;
+            live.owed_check = true;
+            live.flight.retain(|flight| flight.held.is_none());
             live.retain_flights(out, Purpose::parting);
             live.sending.reset();
             live.diagnostics.drop_read();
@@ -1017,6 +1119,9 @@ impl Client {
             }
         }
         self.set_form(SignInState::StartAgain, 0);
+        if let Some(live) = self.live.as_mut() {
+            live.form.words = words::different_server().to_owned();
+        }
     }
 
     fn answered_hello(&mut self, pending: Pending, status: u16, body: &[u8], given: &Given, out: &mut Vec<Do>) {
@@ -1309,7 +1414,13 @@ impl Client {
         if let Purpose::App { request, .. } = what {
             out.push(Do::AppResult { request, result: AppResult::Unreachable });
         }
+        let active = self.live.as_ref().and_then(|live| live.saved.as_ref()).map(|saved| saved.nexus.clone());
+        let check = matches!(&what, Purpose::Verify { origin } if active.as_deref() == Some(origin.as_str()));
         self.failed_purpose(what, failure, given);
+        if check {
+            self.check_not_confirmed(given, out);
+            self.line_check_failed(given);
+        }
     }
 
     fn failed_purpose(&mut self, what: Purpose, failure: Failure, given: &Given) {

@@ -1167,6 +1167,13 @@ struct Live {
     person_quick_ms: Option<u64>,
     /// When the session's check (a `hello` at the active address) was last asked (C32).
     verify_asked_ms: Option<u64>,
+    /// C37: something failed since the server last showed it is ours (a call or the line not
+    /// connecting or not answering, a proxy's page, the network changing). Until a fresh
+    /// `hello` names the signed-in backend, nothing carrying the session goes out: it is held.
+    owed_check: bool,
+    /// C37: an unstamped refusal that would sign this device out or forget what it holds,
+    /// waiting for that fresh check: obeyed if the check names our backend, never otherwise.
+    pending_end: Option<Why>,
 }
 
 struct Flight {
@@ -1174,6 +1181,9 @@ struct Flight {
     what: Purpose,
     /// The most its answer may be: a larger one is taken as cut.
     max_body: usize,
+    /// Held, not yet handed to the app: it carries the session and a fresh check of the
+    /// server is owed first (C37). Sent when the check names the backend; failed with it.
+    held: Option<Ask>,
 }
 
 enum Purpose {
@@ -1608,6 +1618,8 @@ impl Client {
             diagnostics,
             recheck: recheck::Recheck::default(),
             person_quick_ms: None,
+            owed_check: false,
+            pending_end: None,
             verify_asked_ms: None,
         };
         if live.form.state != SignInState::Idle {

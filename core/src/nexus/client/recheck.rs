@@ -58,7 +58,9 @@ impl Client {
     pub(super) fn wants_recheck(&self) -> bool {
         let Some(live) = self.live.as_ref() else { return false };
         let Some(saved) = live.saved.as_ref().filter(|_| live.signed_in()) else { return false };
-        !live.offline && !self.line_network_down && !live.stranger && live.too_old.is_none()
+        // A different server answering at the address is watched on the slow series too, so
+        // that ours coming back there restores the session (C37); it is never "checking".
+        !live.offline && !self.line_network_down && live.too_old.is_none()
             && BackendId::from_hex(&saved.backend_id).is_some_and(|backend| self.seen(&saved.nexus) != Some(backend))
     }
 
@@ -210,7 +212,7 @@ impl Client {
     /// The session's check is wanted and out, or due within [`RECHECK_QUICK_MS`] (C34).
     pub(super) fn session_checking(&self) -> bool {
         let now = self.line_clock();
-        self.wants_recheck()
+        self.wants_recheck() && !self.live.as_ref().is_some_and(|live| live.stranger)
             && (self.recheck_in_flight() || self.recheck_due().is_some_and(|due| due <= now.saturating_add(RECHECK_QUICK_MS)))
     }
 
