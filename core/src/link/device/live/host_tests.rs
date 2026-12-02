@@ -169,7 +169,12 @@ impl Node {
     }
 
     fn turn<T>(&mut self, now_ms: u64, f: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> T) -> T {
-        f(&mut self.device, &mut LiveTurn { now_ms, player: &mut self.player, authorized: &|peer, _| peer.line == LINE })
+        let out = f(&mut self.device, &mut LiveTurn { now_ms, player: &mut self.player, authorized: &|peer, _| peer.line == LINE });
+        // After every step (W31 review, MUST 1): core's next deadline is absent or ahead.
+        if let Err(fault) = self.device.deadline_kept(now_ms) {
+            panic!("core's next deadline: {fault}");
+        }
+        out
     }
 
     fn me(&self) -> DeviceId {

@@ -226,7 +226,7 @@ pub(crate) fn ingress(effect: LineEffect) {
         LineEffect::Dispatch { line, peer } => {
             let marked = MarkedPeer::at_ingress(line, peer);
             post(move |ctl| {
-                ctl.link_apply(|device, turn| device.receive(marked, turn));
+                ctl.link_receive(marked);
                 ctl.link_host_step();
             });
         }
@@ -240,6 +240,16 @@ pub(crate) fn ingress(effect: LineEffect) {
         }
         _ => {}
     }
+}
+
+/// How often the player tick runs `link_tick`.
+const LINK_TICK_MS: u64 = 250;
+
+/// The looks core says are due now, asked.
+fn due_looks(device: &mut LiveDevice, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+    device.looks_due(turn.now_ms).into_iter()
+        .filter_map(|(peer, want)| nonce().and_then(|nonce| device.ask(peer, LiveAsk::Look(want), nonce, turn)))
+        .collect()
 }
 
 fn authorized(peer: LivePeer, now_ms: u64) -> bool {
@@ -278,6 +288,40 @@ impl Controller {
         Some(event(&mut device, &mut turn))
     }
 
+    /// A frame from another device. An answer is shown at once, and a full look it leaves owed
+    /// (the steered device moved on past the view shown) goes out at once, rather than both on
+    /// the player's next tick (W31). Other frames are painted on the tick, as before.
+    fn link_receive(self: &Rc<Self>, marked: MarkedPeer) {
+        let wake = Cell::new(None);
+        let Some(effects) = self.link_with(&Songs::default(), |device, turn| {
+            let mut out = device.receive(marked, turn);
+            if out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
+                out.extend(due_looks(device, turn));
+                wake.set(device.next_deadline_ms().filter(|due| *due > turn.now_ms).map(|due| due - turn.now_ms));
+            }
+            out
+        }) else { return };
+        let answered = effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }));
+        self.link_effects(effects);
+        if answered {
+            self.show_link();
+        }
+        // A look core owes sooner than the next player tick (W31: the steered device was still
+        // loading when it answered) is sent on time, not up to a tick late. This one-shot must
+        // only ever be armed (or, if anyone adds it, re-armed) for a deadline in the future that
+        // the look can meet: core gives no owed time while the look cannot go (W31 review,
+        // MUST 1 and LATER 6), and a past deadline kept as the next wake would spin or hide
+        // every later one.
+        if let Some(ms) = wake.get().filter(|ms| *ms < LINK_TICK_MS) {
+            let this = Rc::downgrade(self);
+            slint::Timer::single_shot(std::time::Duration::from_millis(ms.max(1)), move || {
+                if let Some(this) = this.upgrade() {
+                    this.link_turn(due_looks);
+                }
+            });
+        }
+    }
+
     // Inbound state and acknowledgements are painted together on the player
     // tick. Explicit controls and roster changes get an immediate paint.
     fn link_apply(self: &Rc<Self>, event: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> Vec<LiveEffect>) {
@@ -298,15 +342,11 @@ impl Controller {
         self.link_account();
         self.link_turn(|device, turn| {
             let mut effects = device.poll(nonce(), turn);
-            let looks = device.looks_due(turn.now_ms);
+            let looks = due_looks(device, turn);
             if looks.is_empty() && effects.is_empty() {
                 return self.link_news(device, turn);
             }
-            for (peer, want) in looks {
-                if let Some(effect) = nonce().and_then(|nonce| device.ask(peer, LiveAsk::Look(want), nonce, turn)) {
-                    effects.push(effect);
-                }
-            }
+            effects.extend(looks);
             effects
         });
         if one_host() {

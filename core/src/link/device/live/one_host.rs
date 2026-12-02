@@ -534,6 +534,7 @@ impl LiveDevice {
             None if wanted.is_some_and(|device| self.selection.as_ref().is_some_and(|selection| selection.device == device)) => {}
             None => self.selection = None,
         }
+        self.release_unselected();
     }
 
     /// The fence at admission and at the final apply (4.5). `Ok` in steer mode.

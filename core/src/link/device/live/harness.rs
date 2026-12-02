@@ -1256,6 +1256,8 @@ impl World {
     fn own_shown(&self) -> Result<(), String> {
         use crate::link::host::Shown;
         for (i, dev) in self.devs.iter().enumerate() {
+            // W31 review, MUST 1: core's next deadline is absent or ahead after every action.
+            dev.device.deadline_kept(self.now).map_err(|fault| format!("core's next deadline on device {i}: {fault}"))?;
             let Some(rule) = dev.device.host_rule() else { continue };
             let own = (dev.player.intends || dev.player.holding) && !dev.player.stopping
                 && rule.act().is_some() && rule.stopping().is_none();

@@ -179,11 +179,16 @@ impl Node {
 
     fn turn<T>(&mut self, now_ms: u64, f: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> T) -> T {
         let (active, connected, revoked) = (self.line, self.connected, self.revoked);
-        f(&mut self.device, &mut LiveTurn {
+        let out = f(&mut self.device, &mut LiveTurn {
             now_ms,
             player: &mut self.player,
             authorized: &|peer, _| connected && peer.line == active && Some(peer.place) != revoked,
-        })
+        });
+        // After every step (W31 review, MUST 1): core's next deadline is absent or ahead.
+        if let Err(fault) = self.device.deadline_kept(now_ms) {
+            panic!("core's next deadline: {fault}");
+        }
+        out
     }
 
     fn authority(&self, peer: LivePeer, _: u64) -> bool {
@@ -1439,4 +1444,409 @@ fn two_notices_with_the_same_words_keep_their_own_records() {
     let two = device.said(&words);
     assert_eq!((one.about, one.reason), (Some(first), Some(Reason::here("too-late"))));
     assert_eq!((two.about, two.reason), (Some(second), Some(Reason::device(Why::Busy))));
+}
+
+/// W31: the steered device answering a command that moves it past the full view shown (a
+/// Next, a Play or Pause) owes a full look at once, not at the next periodic one up to
+/// `LOOK_EVERY_MS` away; the look's answer brings the view up to date.
+#[test]
+fn an_answered_steered_command_owes_a_full_look_at_once() {
+    for press in [Press::Next, Press::Toggle, Press::Previous] {
+        let (mut node, mut other) = pair();
+        let target = peer(node.line, &other.own);
+        assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+        node.hear(&mut other, Want::Full);
+        let view = node.view(NOW).unwrap();
+        let mut asked = node.turn(NOW + 1_000, |device, turn| device.press(Some(&view), press, nonce(1), turn));
+        let effects = other.receive(&node.own, take_send(&mut asked), NOW + 1_000);
+        let answer = take_send(&mut other.finish(work(&effects), NOW + 1_000));
+        node.receive(&other.own, answer, NOW + 1_200);
+        assert!(node.view(NOW + 1_200).unwrap().stale, "{press:?}: moved past the view shown");
+        assert_eq!(node.device.looks_due(NOW + 1_200), vec![(target, Want::Full)], "{press:?}: owed at once");
+        node.hear_at(&mut other, Want::Full, NOW + 1_250);
+        assert!(!node.view(NOW + 1_250).unwrap().stale, "{press:?}: up to date");
+        assert!(node.device.looks_due(NOW + 1_300).is_empty(), "{press:?}: the owed look was the one sent");
+    }
+}
+
+/// W31: an owed look is no sooner than `LOOK_SOON_MS` after the last look began, and the
+/// device asks to be woken then.
+#[test]
+fn an_owed_look_waits_for_the_last_one_to_be_look_soon_ms_old() {
+    let (mut node, mut other) = pair();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let view = node.view(NOW).unwrap();
+    let mut asked = node.turn(NOW + 50, |device, turn| device.press(Some(&view), Press::Next, nonce(1), turn));
+    let effects = other.receive(&node.own, take_send(&mut asked), NOW + 50);
+    let answer = take_send(&mut other.finish(work(&effects), NOW + 50));
+    node.receive(&other.own, answer, NOW + 100);
+    assert!(node.device.looks_due(NOW + 100).is_empty(), "the last look began 100 ms ago");
+    assert!(node.device.next_deadline_ms().is_some_and(|wake| wake <= NOW + LOOK_SOON_MS), "woken for it");
+    assert_eq!(node.device.looks_due(NOW + LOOK_SOON_MS), vec![(target, Want::Full)]);
+}
+
+/// W31: no full look goes while a command is out to the device or a press waits for it. So
+/// presses closer together than the answer time (a held key) end in one look; presses spaced
+/// wider than that get at most one look each (`presses_spaced_wider_than_the_answer_get_at_most_one_look_each`).
+#[test]
+fn no_full_look_goes_while_a_press_is_out_or_waiting() {
+    let (mut node, mut other) = pair();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let view = node.view(NOW).unwrap();
+    let mut sends = Vec::new();
+    for n in 1..=4 {
+        sends.extend(node.turn(NOW + 1_000, |device, turn| device.press(Some(&view), Press::Next, nonce(n), turn)));
+    }
+    assert_eq!(sends.len(), 1, "one command out at a time");
+    let mut now = NOW + 1_000;
+    let mut looks_mid_run = Vec::new();
+    let mut answered = 0;
+    while !sends.is_empty() {
+        now += 100;
+        let ask = take_send(&mut sends);
+        let effects = other.receive(&node.own, ask, now);
+        let answer = take_send(&mut other.finish(work(&effects), now));
+        // The next waiting press goes out with the answer: keep only what is sent.
+        sends = node.receive(&other.own, answer, now).into_iter().filter(|effect| matches!(effect, LiveEffect::Send { .. })).collect();
+        answered += 1;
+        let due = node.device.looks_due(now);
+        if !sends.is_empty() && !due.is_empty() {
+            looks_mid_run.push((answered, due));
+        }
+    }
+    eprintln!("a run of four Next presses: {answered} answered; looks due mid-run: {looks_mid_run:?}");
+    assert!(looks_mid_run.iter().all(|(_, due)| due.iter().all(|(_, want)| *want != Want::Full)) || looks_mid_run.is_empty(),
+        "no owed full look while the run goes on");
+    assert_eq!(node.device.looks_due(now), vec![(target, Want::Full)], "the run ends in its one look");
+}
+
+/// W31: the owed look's answer can find the steered device not yet as the command leaves it
+/// (Next answered while the next song loads; a seek while it buffers): then it is looked at
+/// again, `LOOK_SOON_MS` apart, until it is so, and no longer than `EXPECT_MS`.
+#[test]
+fn a_device_still_loading_after_a_command_is_looked_at_again_until_it_plays() {
+    // (Next, loading when it answers), (a seek, buffering when it answers), (a seek answered
+    // while it still plays, buffering just after).
+    for (press, seek, after) in [(Press::Next, false, false), (Press::Next, true, false), (Press::Next, true, true)] {
+        let (mut node, mut other) = pair();
+        other.player.sound();
+        let target = peer(node.line, &other.own);
+        assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+        node.hear(&mut other, Want::Full);
+        let view = node.view(NOW).unwrap();
+        assert!(view.player.playing);
+        let press = if seek { Press::Seek(40.0) } else { press };
+        let mut asked = node.turn(NOW + 1_000, |device, turn| device.press(Some(&view), press, nonce(1), turn));
+        // The device takes the command and is loading (or buffering): it means to play, nothing sounds.
+        if !after {
+            other.player.facts.sounding_queue = None;
+        }
+        let effects = other.receive(&node.own, take_send(&mut asked), NOW + 1_000);
+        let answer = take_send(&mut other.finish(work(&effects), NOW + 1_000));
+        node.receive(&other.own, answer, NOW + 1_000);
+        other.player.facts.sounding_queue = None;
+        let mut now = NOW + 1_000;
+        let mut looks = 0;
+        for _ in 0..3 {
+            now += LOOK_SOON_MS;
+            assert_eq!(node.device.looks_due(now), vec![(target, Want::Full)], "seek {seek} after {after}: looked at again at +{}", now - NOW - 1_000);
+            node.hear_at(&mut other, Want::Full, now);
+            looks += 1;
+            assert!(!node.view(now).unwrap().player.playing, "seek {seek}: shown as it is, loading");
+        }
+        other.player.sound();
+        now += LOOK_SOON_MS;
+        assert_eq!(node.device.looks_due(now), vec![(target, Want::Full)]);
+        node.hear_at(&mut other, Want::Full, now);
+        looks += 1;
+        let shown = node.view(now).unwrap();
+        assert!(shown.player.playing && !shown.stale, "seek {seek}: up to date once it plays");
+        assert!(node.device.looks_due(now + LOOK_SOON_MS).is_empty(), "seek {seek}: no more looks owed after {looks}");
+    }
+    // A device that never starts: `LOOK_SOON_MS` apart for `EXPECT_MS`, then `LOOK_AGAIN_MS`
+    // apart until `EXPECT_LONG_MS` after the answer (W31 review, MUST 3), then the 5 s look.
+    let (mut node, mut other) = pair();
+    other.player.sound();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let view = node.view(NOW).unwrap();
+    let mut asked = node.turn(NOW + 1_000, |device, turn| device.press(Some(&view), Press::Next, nonce(1), turn));
+    other.player.facts.sounding_queue = None;
+    let effects = other.receive(&node.own, take_send(&mut asked), NOW + 1_000);
+    let answer = take_send(&mut other.finish(work(&effects), NOW + 1_000));
+    node.receive(&other.own, answer, NOW + 1_000);
+    let answered = NOW + 1_000;
+    let mut now = answered;
+    let (mut soon, mut again, mut after) = (Vec::new(), Vec::new(), Vec::new());
+    while now < answered + EXPECT_LONG_MS + 2 * LOOK_EVERY_MS {
+        now += 50;
+        if node.device.looks_due(now).is_empty() {
+            continue;
+        }
+        node.hear_at(&mut other, Want::Full, now);
+        let at = now - answered;
+        if at <= EXPECT_MS + LOOK_SOON_MS { soon.push(at) } else if at <= EXPECT_LONG_MS { again.push(at) } else { after.push(at) }
+    }
+    eprintln!("a device that never starts, looked at (ms after the answer): {soon:?} then {again:?} then {after:?}");
+    assert!(soon.len() >= 2 && soon.len() <= (EXPECT_MS / LOOK_SOON_MS) as usize + 1, "{soon:?}");
+    assert!(soon.windows(2).all(|pair| pair[1] - pair[0] >= LOOK_SOON_MS));
+    assert!(again.len() <= ((EXPECT_LONG_MS - EXPECT_MS) / LOOK_AGAIN_MS) as usize, "at most ten more: {again:?}");
+    assert!(again.windows(2).all(|pair| pair[1] - pair[0] >= LOOK_AGAIN_MS), "{again:?}");
+    assert!(after.windows(2).all(|pair| pair[1] - pair[0] >= LOOK_EVERY_MS), "then only the 5 s look: {after:?}");
+}
+
+/// Steering `other`, its full view heard, a Next answered while it loads: a look is owed and
+/// a playing state expected. Returns the node, the device and the time of the answer.
+fn steered_and_loading_after_next() -> (Node, Node, LivePeer, u64) {
+    let (mut node, mut other) = pair();
+    other.player.sound();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let view = node.view(NOW).unwrap();
+    let mut asked = node.turn(NOW + 1_000, |device, turn| device.press(Some(&view), Press::Next, nonce(1), turn));
+    other.player.facts.sounding_queue = None;
+    let effects = other.receive(&node.own, take_send(&mut asked), NOW + 1_000);
+    let answer = take_send(&mut other.finish(work(&effects), NOW + 1_000));
+    node.receive(&other.own, answer, NOW + 1_000);
+    assert_eq!(node.device.looks_due(NOW + 1_000 + LOOK_SOON_MS), vec![(target, Want::Full)], "a look is owed");
+    (node, other, target, NOW + 1_000)
+}
+
+/// W31 review MUST 1: letting go with a look owed leaves no owed look and no past deadline.
+#[test]
+fn letting_go_with_a_look_owed_leaves_no_deadline_behind() {
+    let (mut node, _other, target, answered) = steered_and_loading_after_next();
+    node.turn(answered + 20, |device, _| device.let_go());
+    for now in [answered + 20, answered + LOOK_SOON_MS, answered + EXPECT_MS, answered + EXPECT_LONG_MS] {
+        assert!(node.device.next_deadline_ms().is_none_or(|at| at > now), "no deadline left in the past at +{}", now - answered);
+        assert!(!node.device.looks_due(now).contains(&(target, Want::Full)), "no full look to a device let go");
+    }
+}
+
+/// W31 review MUST 1: Play here with a look owed: the owed look goes with the steering.
+#[test]
+fn play_here_with_a_look_owed_leaves_no_deadline_behind() {
+    let (mut node, mut other, target, answered) = steered_and_loading_after_next();
+    // The owed look finds it still loading: the view is whole, and a look is owed again.
+    node.hear_at(&mut other, Want::Full, answered + LOOK_SOON_MS);
+    let pressed = answered + LOOK_SOON_MS + 20;
+    assert!(node.device.peer(target).unwrap().look_owed.is_some());
+    let pull = node.turn(pressed, |device, turn| device.play_here(nonce(7), turn));
+    assert!(pull.iter().any(|effect| matches!(effect, LiveEffect::Send { .. })), "the pull is asked: {pull:?}");
+    assert_eq!(node.device.selected_peer(), None);
+    for now in [pressed, pressed + LOOK_SOON_MS, answered + EXPECT_MS] {
+        assert!(node.device.next_deadline_ms().is_none_or(|at| at > now), "no deadline left in the past at +{}", now - answered);
+        assert!(!node.device.looks_due(now).contains(&(target, Want::Full)));
+    }
+}
+
+/// W31 review MUST 1: an owed look held back behind a command that is out is no deadline: the
+/// next deadline is that command's own (`WAIT_MS`), not a time the look cannot meet.
+#[test]
+fn an_owed_look_behind_a_command_out_is_no_deadline() {
+    let (mut node, _other, target, answered) = steered_and_loading_after_next();
+    let view = node.view(answered).unwrap();
+    let asked = node.turn(answered + 10, |device, turn| device.press(Some(&view), Press::Next, nonce(2), turn));
+    assert!(asked.iter().any(|effect| matches!(effect, LiveEffect::Send { .. })), "the second Next is out");
+    assert_eq!(node.device.next_deadline_ms(), Some(answered + 10 + WAIT_MS), "the command's own deadline");
+    assert!(node.device.looks_due(answered + 10 + LOOK_SOON_MS).is_empty(), "no look while it is out");
+    let _ = target;
+}
+
+/// W31 review LATER 5: an owed look that is never answered holds the look slot for `WAIT_MS`,
+/// as any look does; then the 5 s look goes, and the deadline is never left behind.
+#[test]
+fn an_owed_look_never_answered_holds_its_slot_for_wait_ms() {
+    let (mut node, _other, target, answered) = steered_and_loading_after_next();
+    let asked = node.turn(answered + LOOK_SOON_MS, |device, turn| device.ask(target, LiveAsk::Look(Want::Full), nonce(3), turn));
+    assert!(asked.is_some(), "the owed look goes");
+    let sent = answered + LOOK_SOON_MS;
+    assert_eq!(node.device.next_deadline_ms(), Some(sent + WAIT_MS), "the look's own wait");
+    assert!(node.device.looks_due(sent + WAIT_MS - 1).is_empty(), "nothing more while it is out");
+    assert!(node.view(sent + 1_000).unwrap().stale, "Looking for it… meanwhile");
+    node.poll(sent + WAIT_MS);
+    assert_eq!(node.device.looks_due(sent + WAIT_MS), vec![(target, Want::Full)], "then a look again");
+}
+
+/// W31 review MUST 2 and LATER 5: presses spaced wider than the answer time get at most one
+/// full look each, never more, and none while the press is out.
+#[test]
+fn presses_spaced_wider_than_the_answer_get_at_most_one_look_each() {
+    let (mut node, mut other) = pair();
+    other.player.sound();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let mut now = NOW + 1_000;
+    let mut looks = 0;
+    for n in 0..6u8 {
+        let view = node.view(now).unwrap();
+        let mut asked = node.turn(now, |device, turn| device.press(Some(&view), Press::Next, nonce(10 + n), turn));
+        let effects = other.receive(&node.own, take_send(&mut asked), now + 100);
+        let answer = take_send(&mut other.finish(work(&effects), now + 100));
+        node.receive(&other.own, answer, now + 170);
+        // Clicked every 0.3 s: 0.13 s with nothing out before the next press.
+        for t in [now + 170, now + 250, now + 299] {
+            if node.device.looks_due(t).contains(&(target, Want::Full)) {
+                node.hear_at(&mut other, Want::Full, t);
+                looks += 1;
+            }
+        }
+        now += 300;
+    }
+    eprintln!("six presses 0.3 s apart: {looks} full looks");
+    assert!(looks <= 6, "at most one full look per answered command: {looks}");
+}
+
+/// W31 review LATER 2 (raised in MUST 3): a command with no expectation of its own (a volume
+/// change) leaves a standing one as it is, so a device still loading is still looked at again.
+#[test]
+fn a_volume_change_leaves_a_standing_expectation() {
+    let (mut node, mut other, target, answered) = steered_and_loading_after_next();
+    node.hear_at(&mut other, Want::Full, answered + LOOK_SOON_MS);
+    let view = node.view(answered + 200).unwrap();
+    let mut asked = node.turn(answered + 200, |device, turn| device.press(Some(&view), Press::Volume(0.4), nonce(4), turn));
+    let effects = other.receive(&node.own, take_send(&mut asked), answered + 200);
+    let answer = take_send(&mut other.finish(work(&effects), answered + 200));
+    node.receive(&other.own, answer, answer_time(answered));
+    assert!(node.device.peer(target).unwrap().expect.is_some_and(|expect| expect.playing), "still expected to play");
+    // Still loading: looked at again.
+    let mut again = false;
+    for t in (answered + 300..answered + EXPECT_MS).step_by(50) {
+        if node.device.looks_due(t).contains(&(target, Want::Full)) {
+            again = true;
+            break;
+        }
+    }
+    assert!(again, "the volume change did not stop the looks again");
+}
+
+fn answer_time(answered: u64) -> u64 {
+    answered + 220
+}
+
+/// W31 review MUST 1: steer mode at random, with a stand-in device: choose it, press, answer
+/// at once, late, while loading or never, let go, Play here, the device gone and back, time
+/// passing. After every step core's next deadline is absent or ahead (the check in `turn`),
+/// and full looks stay within the bound: one per answered command plus the repeats while it
+/// loads, and the 5 s look. Small on purpose: it is not a model of steering.
+#[test]
+fn steer_mode_at_random_keeps_its_deadline_and_the_look_bound() {
+    for seed in 0..300u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let (mut node, mut other) = pair();
+        other.player.sound();
+        let target = peer(node.line, &other.own);
+        let mut now = NOW;
+        let mut to_other: Vec<(u64, LiveEffect)> = Vec::new();
+        let mut to_node: Vec<(u64, LiveEffect)> = Vec::new();
+        let (mut full_looks, mut done, mut steers) = (0u64, 0u64, 0u64);
+        let mut next_nonce = 0u64;
+        let mut fresh = || {
+            next_nonce += 1;
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&next_nonce.to_le_bytes());
+            bytes[8] = 0xA7;
+            Nonce::from_bytes(bytes)
+        };
+        let start = now;
+        for _ in 0..200 {
+            let mut out = Vec::new();
+            match roll(12) {
+                0 => {
+                    if node.turn(now, |device, turn| device.steer(target, turn)) {
+                        steers += 1;
+                    }
+                }
+                1 | 2 => {
+                    let press = [Press::Next, Press::Toggle, Press::Previous, Press::Seek(30.0), Press::Volume(0.5)][roll(5) as usize];
+                    let view = node.view(now);
+                    let nonce = fresh();
+                    out = node.turn(now, |device, turn| device.press(view.as_ref(), press, nonce, turn));
+                }
+                3 => node.turn(now, |device, _| device.let_go()),
+                4 if roll(4) == 0 => {
+                    let nonce = fresh();
+                    out = node.turn(now, |device, turn| device.play_here(nonce, turn));
+                }
+                5 => node.revoked = if node.revoked.is_some() { None } else { Some(other.own.place) },
+                6 => {
+                    if other.player.facts.sounding_queue.is_some() { other.player.facts.sounding_queue = None } else { other.player.sound() }
+                }
+                7 | 8 => now += [10, 50, 150, 400, 1_000, 3_000, 6_000][roll(7) as usize],
+                _ => {
+                    let nonce = fresh();
+                    out = node.turn(now, |device, turn| device.poll(Some(nonce), turn));
+                    for (peer_id, want) in node.device.looks_due(now) {
+                        let nonce = fresh();
+                        out.extend(node.turn(now, |device, turn| device.ask(peer_id, LiveAsk::Look(want), nonce, turn)));
+                    }
+                }
+            }
+            // What the node sends goes to the device: delivered now, a moment later, or never.
+            for effect in out {
+                if let LiveEffect::Send { peer: message, .. } = &effect {
+                    if message.kind == PeerKind::Ask && matches!(LiveAsk::read(&message.payload), Some((LiveAsk::Look(Want::Full), _))) {
+                        full_looks += 1;
+                    }
+                    match roll(6) {
+                        0 => {}
+                        n => to_other.push((now + [0, 0, 80, 200, 900, 13_000][n as usize], effect)),
+                    }
+                }
+            }
+            // Deliveries due now, each way.
+            to_other.sort_by_key(|(at, _)| *at);
+            while to_other.first().is_some_and(|(at, _)| *at <= now) {
+                let (_, effect) = to_other.remove(0);
+                let effects = other.receive(&node.own, effect, now);
+                for effect in effects {
+                    match effect {
+                        LiveEffect::Work { id, .. } => {
+                            for answer in other.finish(id, now) {
+                                if matches!(answer, LiveEffect::Send { .. }) {
+                                    to_node.push((now + [0, 60, 170, 700][roll(4) as usize], answer));
+                                }
+                            }
+                        }
+                        send @ LiveEffect::Send { .. } => to_node.push((now + [0, 60, 170, 700][roll(4) as usize], send)),
+                        _ => {}
+                    }
+                }
+            }
+            to_node.sort_by_key(|(at, _)| *at);
+            while to_node.first().is_some_and(|(at, _)| *at <= now) {
+                let (_, effect) = to_node.remove(0);
+                if let LiveEffect::Send { peer: message, .. } = &effect
+                    && message.kind == PeerKind::Answer
+                    && matches!(LiveAnswer::read(&message.payload), Some(LiveAnswer::Changed | LiveAnswer::Done | LiveAnswer::AlreadySo))
+                {
+                    done += 1;
+                }
+                let more = node.receive(&other.own, effect, now);
+                for effect in more {
+                    if matches!(effect, LiveEffect::Send { .. }) {
+                        to_other.push((now, effect));
+                    }
+                }
+            }
+        }
+        // One full look per answered command, the repeats while it loads, the 5 s look, and
+        // the first look on each choice.
+        let repeats = EXPECT_MS / LOOK_SOON_MS + (EXPECT_LONG_MS - EXPECT_MS) / LOOK_AGAIN_MS + 1;
+        let bound = done * (1 + repeats) + (now - start) / LOOK_EVERY_MS + 1 + steers * 2 + 2;
+        assert!(full_looks <= bound, "seed {seed}: {full_looks} full looks, bound {bound} ({done} answered, {steers} choices, {} ms)", now - start);
+    }
 }

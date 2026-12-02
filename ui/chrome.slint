@@ -4,7 +4,7 @@ import { ListView, ScrollView, Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
 import { App, Player, Linked, HostDevice, Settings, View, Menu, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
-import { Icon, IconButton, Cover, Slider, LinkText, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton } from "widgets.slint";
+import { Icon, IconButton, Cover, Slider, LinkText, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton, FocusRing } from "widgets.slint";
 
 // Rows stop `gutter` short of a list's right edge, leaving the scrollbar a lane of its own.
 // The lists run `reach` into the panel's padding so that lane sits at the panel's edge.
@@ -1966,8 +1966,42 @@ export component PlayerBar inherits Rectangle {
                         detail: 64px;
                     }
 
-                    // The artwork opens (and closes) the Now Playing screen.
-                    if expand.has-hover: Rectangle {
+                    // The artwork opens (and closes) the Now Playing screen: by the keyboard too,
+                    // the first stop in the bar, Enter or Space (W31).
+                    cover-keys := FocusScope {
+                        key-pressed(event) => {
+                            if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
+                                && (event.text == Key.Return || event.text == " ") {
+                                // A held key opens or closes it once, not at the key-repeat
+                                // rate; its repeats are taken here, so Space does not play/pause.
+                                if !event.repeat {
+                                    expand.clicked();
+                                    // A change of page gives the keyboard back to the window's
+                                    // shortcuts (`main-focus`); pressed here, it comes back here.
+                                    keep-keys.running = true;
+                                }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
+                    keep-keys := Timer {
+                        interval: 1ms;
+                        running: false;
+                        triggered => {
+                            self.running = false;
+                            cover-keys.focus();
+                        }
+                    }
+
+                    if cover-keys.has-focus: FocusRing {
+                        width: parent.width + 6px;
+                        height: parent.height + 6px;
+                        radius: now-art.border-radius;
+                    }
+
+                    if expand.has-hover || cover-keys.has-focus: Rectangle {
                         border-radius: now-art.border-radius;
                         background: #000000a0;
                         Icon {

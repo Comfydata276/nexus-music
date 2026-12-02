@@ -13,7 +13,7 @@ use crate::diagnostics::{self, FaultPlace, FaultShape};
 use crate::audio::engine::Engine;
 use crate::audio::dsp::{EQ_BANDS, EQ_RANGE};
 use crate::config::{self, EQ_PRESETS, Paths, QUALITIES, Settings, VOLUME_LEVELS};
-use nexus_core::update::{Answered, Downloaded};
+use nexus_core::update::{Answered, CheckDecision, Downloaded};
 use crate::covers::Covers;
 use crate::pages::{self, CardData, Kind, PageData};
 use crate::playback::Playback;
@@ -380,6 +380,8 @@ pub struct Controller {
     toast_timer: slint::Timer,
     pub tick_timer: slint::Timer,
     update_timer: slint::Timer,
+    update_retry_timer: slint::Timer,
+    automatic_update_in_flight: Cell<bool>,
     /// Changes waiting to be sent to the server.
     pub pending: RefCell<Vec<crate::offline::Pending>>,
     /// The held changes being sent to the server right now.
@@ -473,6 +475,7 @@ pub struct Controller {
     /// The newer release found by the last check, if any.
     update: RefCell<Option<crate::update::Release>>,
     offers: RefCell<nexus_core::update::Offers>,
+    update_checker: crate::update::Checker,
     #[cfg(windows)]
     tray: RefCell<Option<ui::Tray>>,
     /// The small player's window, once it's been opened, and whether it's showing.
@@ -581,6 +584,8 @@ impl Controller {
             toast_timer: slint::Timer::default(),
             tick_timer: slint::Timer::default(),
             update_timer: slint::Timer::default(),
+            update_retry_timer: slint::Timer::default(),
+            automatic_update_in_flight: Cell::new(false),
             pending: RefCell::default(),
             sending: RefCell::default(),
             unreachable: Cell::new(false),
@@ -640,6 +645,7 @@ impl Controller {
             devices: RefCell::default(),
             update: RefCell::new(None),
             offers: RefCell::new(Default::default()),
+            update_checker: Default::default(),
             #[cfg(windows)]
             tray: RefCell::new(None),
             mini: RefCell::new(None),
@@ -1238,25 +1244,60 @@ impl Controller {
     // ---- updates -------------------------------------------------------------------------------
 
     /// Asks GitHub whether a newer version exists. `manual` is a check the user asked for:
-    /// it always runs, and reports problems instead of staying quiet.
+    /// it also runs in Offline mode, and reports problems instead of staying quiet.
     pub fn check_for_updates(self: &Rc<Self>, manual: bool) {
         // Offline mode means not going online for anything, unless asked to directly.
-        if !manual && (!self.settings.borrow().check_updates || self.settings.borrow().offline) {
+        if !manual && (!self.settings.borrow().check_updates || self.settings.borrow().offline || self.automatic_update_in_flight.get()) {
             return;
         }
         if self.offers.borrow().busy() {
             return;
         }
         let page = self.ui.global::<ui::Settings>();
+        match self.update_checker.before(manual) {
+            CheckDecision::Request => {}
+            CheckDecision::Skip => return,
+            CheckDecision::Show(limit) => {
+                page.set_update_status(crate::update::local_rate_limit_message(limit).into());
+                return;
+            }
+        }
         if manual {
             page.set_update_status("Checking…".into());
+        } else {
+            // A regular automatic check can use the retry if it is already due.
+            if self.update_checker.take_automatic_retry() {
+                self.update_retry_timer.stop();
+            }
+            self.automatic_update_in_flight.set(true);
         }
         let beta = self.settings.borrow().beta_channel();
         let ticket = self.offers.borrow().ticket();
+        let checker = self.update_checker.clone();
         self.api_pool.spawn(move || {
-            let result = crate::update::check(beta);
+            use crate::update::CheckOutcome;
+            let outcome = checker.check(beta, manual);
             post(move |ctl| {
+                if !manual {
+                    ctl.automatic_update_in_flight.set(false);
+                }
                 let page = ctl.ui.global::<ui::Settings>();
+                let result = match outcome {
+                    CheckOutcome::Finished(result) => result,
+                    CheckOutcome::Held(limit) => {
+                        ctl.show_limited_update_check(limit, manual, ticket);
+                        return;
+                    }
+                    CheckOutcome::Limited(recorded) => {
+                        if recorded.changed {
+                            diagnostics::fault(FaultPlace::Updates, FaultShape::Refused);
+                            crate::update::trace_rate_limit(recorded.limit);
+                        }
+                        ctl.schedule_update_retry();
+                        ctl.show_limited_update_check(recorded.limit, manual, ticket);
+                        return;
+                    }
+                };
                 if let Err(reason) = &result {
                     diagnostics::fault(FaultPlace::Updates, reason.fault_shape());
                 }
@@ -1300,6 +1341,26 @@ impl Controller {
                         ctl.clear_update_offer();
                         page.set_update_status("You have the latest version.".into());
                     }
+                }
+            });
+        });
+    }
+
+    fn show_limited_update_check(&self, limit: nexus_core::update::RateLimit, manual: bool, ticket: u64) {
+        if manual && self.offers.borrow().ticket() == ticket {
+            self.ui.global::<ui::Settings>().set_update_status(crate::update::local_rate_limit_message(limit).into());
+        }
+    }
+
+    fn schedule_update_retry(&self) {
+        let Some(delay) = self.update_checker.automatic_retry_delay() else { return };
+        self.update_retry_timer.start(slint::TimerMode::SingleShot, delay, || {
+            with(|ctl| {
+                if ctl.update_checker.take_automatic_retry() {
+                    ctl.check_for_updates(false);
+                } else {
+                    // The wall clock may have moved or another reply extended the hold.
+                    ctl.schedule_update_retry();
                 }
             });
         });

@@ -153,6 +153,17 @@ struct Peer {
     last_sent: u64,
     last_read: u64,
     last_look: Option<(u64, Want)>,
+    /// Since when a full look is owed to the steered device (W31): it answered a command and
+    /// moved on past the full view shown, or is not yet as the command left it. Sent as soon
+    /// as nothing waits for the device (`owed_look_due`); let go when the device stops being
+    /// the one steered (`release_unselected`).
+    look_owed: Option<u64>,
+    /// After an answered command: whether the steered device should end up playing (Play, or
+    /// Next, Previous, a seek or a Jump while it played) or paused (Pause), and since when. A
+    /// full look that finds it otherwise (still loading, buffering) owes another:
+    /// `LOOK_SOON_MS` apart for `EXPECT_MS`, then `LOOK_AGAIN_MS` apart until `EXPECT_LONG_MS`
+    /// (W31).
+    expect: Option<Expect>,
     outgoing: Option<Sent>,
     look: Option<Sent>,
     pressed: VecDeque<Pressed>,
@@ -163,6 +174,21 @@ struct Peer {
     confirming: Option<Against>,
     /// One-host mode: starts dropped unsent, to be resolved under their own press (4.6).
     unresolved: Vec<(Nonce, Reply, Option<Adopt>)>,
+}
+
+/// What an answered command should leave the steered device as (W31; `Peer::expect`).
+#[derive(Debug, Clone, Copy)]
+struct Expect {
+    playing: bool,
+    since_ms: u64,
+}
+
+impl Expect {
+    /// Standing for `EXPECT_MS`; a device that should be playing and is still loading, for
+    /// `EXPECT_LONG_MS` (the looks after `EXPECT_MS` are only for that).
+    fn standing(&self, now_ms: u64) -> bool {
+        now_ms < self.since_ms.saturating_add(if self.playing { EXPECT_LONG_MS } else { EXPECT_MS })
+    }
 }
 
 #[derive(Debug)]
@@ -180,6 +206,8 @@ struct Sent {
     until_ms: u64,
     purpose: Purpose,
     projection: Option<(Command, Against)>,
+    /// Whether the command should leave the device playing (W31; `Peer::expect`).
+    expects: Option<bool>,
     /// One-host mode: a press that starts music (Play, a tapped song or list, `start`, a
     /// Jump), which is resolved once with words and the offer when it does not get through
     /// (4.6), and what was tapped.
@@ -729,6 +757,7 @@ impl LiveDevice {
             self.let_go();
         }
         self.selection = Some(selection);
+        self.release_unselected();
         true
     }
 
@@ -740,6 +769,7 @@ impl LiveDevice {
         if !self.one_host_mode() {
             self.selection = None;
         }
+        self.release_unselected();
     }
 
     /// Call immediately before the ordinary local start. Remote still uses
@@ -1229,7 +1259,7 @@ impl LiveDevice {
             let waiting_for_state = target.outgoing.is_none() && target.pressed.front().is_some_and(|press|
                 target.state.as_ref().is_none_or(|heard| !heard.fresh(now_ms)
                     || press.action.needs_full() && heard.view.is_none()));
-            (target.look.is_none() && (waiting_for_state
+            (target.look.is_none() && (waiting_for_state || owed_look_due(target, want, now_ms)
                 || target.last_look.is_none_or(|(last, previous)| now_ms.saturating_sub(last) >= every
                     || want == Want::Full && previous != Want::Full)))
                 .then_some((peer, want))
@@ -1377,11 +1407,23 @@ impl LiveDevice {
         let id = AskId { peer: target, nonce, number };
         if let LiveAsk::Look(want) = ask {
             peer.last_look = Some((turn.now_ms, want));
+            if want == Want::Full {
+                peer.look_owed = None;
+            }
         }
         let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_), .. }) { MOVE_MS } else { WAIT_MS };
         let asked_against = match &ask {
             LiveAsk::Do { against, .. } => Some(*against),
             LiveAsk::Look(_) => None,
+        };
+        let expects = match &ask {
+            LiveAsk::Do { command: Command::Play, .. } => Some(true),
+            LiveAsk::Do { command: Command::Pause, .. } => Some(false),
+            // These keep the play state: what a run of them began with, or what was last heard.
+            LiveAsk::Do { command: Command::Next | Command::Previous | Command::Seek { .. } | Command::Jump { .. }, .. } =>
+                peer.expect.filter(|expect| expect.standing(turn.now_ms)).map(|expect| expect.playing)
+                    .or_else(|| peer.state.as_ref().map(|heard| heard.state.playing)),
+            _ => None,
         };
         let (starts, tapped) = match &ask {
             LiveAsk::Do { command, .. } => (starts(command), match command {
@@ -1395,7 +1437,7 @@ impl LiveDevice {
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped, against: asked_against, pressed_ms: turn.now_ms });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, expects, starts, tapped, against: asked_against, pressed_ms: turn.now_ms });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -1607,6 +1649,10 @@ impl LiveDevice {
                 (Want::Brief, None, None) | (Want::Full, Some(_), None)))
             {
                 self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, None);
+                let steered = self.selected_peer() == Some(id.peer);
+                if let Some(peer) = self.peer_mut(id.peer) && steered && *want == Want::Full && !Self::as_expected(peer, turn.now_ms) {
+                    peer.look_owed.get_or_insert(turn.now_ms);
+                }
                 self.send_waiting(id.peer, turn, &mut out);
             } else if let Some(peer) = self.peer_mut(id.peer) && peer.outgoing.is_none() {
                 Self::drop_waiting_for(peer, &mut out, Reply::Refused);
@@ -1649,6 +1695,24 @@ impl LiveDevice {
                     }
             });
             self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, confirmed);
+            // The steered device moved on past the full view shown (a Next, a Play, a Pause):
+            // the view is stale until a full look, owed now rather than at the next periodic
+            // one, up to `LOOK_EVERY_MS` away (W31).
+            // So too when the answer finds it not yet as the command should leave it (Next
+            // answered while the next song loads): looked again until it is (`Peer::expect`).
+            let steered = self.selected_peer() == Some(id.peer);
+            if let Some(peer) = self.peer_mut(id.peer)
+                && steered && outcome == Outcome::Done
+            {
+                // A command with no expectation of its own (a volume change) leaves a standing
+                // one as it is (W31 review, LATER 2).
+                if let Some(playing) = sent.expects {
+                    peer.expect = Some(Expect { playing, since_ms: turn.now_ms });
+                }
+                if peer.state.as_ref().is_some_and(|heard| heard.view.is_none()) || !Self::as_expected(peer, turn.now_ms) {
+                    peer.look_owed.get_or_insert(turn.now_ms);
+                }
+            }
         } else if let Some(peer) = self.peer_mut(id.peer) {
             // A bare answer cannot be used as the basis of the next press.
             peer.state = None;
@@ -1748,6 +1812,32 @@ impl LiveDevice {
             && selection.last_view.as_ref().is_some_and(|view| view.against.queue_number != against.queue_number)
         {
             selection.last_view = None;
+        }
+    }
+
+    /// Whether the steered device is as its last answered command should leave it (W31). The
+    /// expectation is kept while it stands (`Expect::standing`), not let go at the first look
+    /// that finds it so: a seek is answered while it still plays, and the buffering comes after.
+    fn as_expected(peer: &mut Peer, now_ms: u64) -> bool {
+        let Some(expect) = peer.expect else { return true };
+        if !expect.standing(now_ms) {
+            peer.expect = None;
+            return true;
+        }
+        peer.state.as_ref().is_some_and(|heard| heard.state.playing == expect.playing)
+    }
+
+    /// A device that is not the one steered owes no look and expects nothing (W31 review,
+    /// MUST 1): called wherever the selection changes, so that no owed time outlives it.
+    pub(super) fn release_unselected(&mut self) {
+        let selected = self.selected_peer();
+        let Some(session) = self.session.as_mut() else { return };
+        let line = session.line;
+        for (place, peer) in &mut session.peers {
+            if selected != Some(LivePeer { line, place: *place, device: peer.device }) {
+                peer.look_owed = None;
+                peer.expect = None;
+            }
         }
     }
 
@@ -2096,6 +2186,7 @@ impl LiveDevice {
             selection.lost_ms.is_some_and(|lost| now_ms.saturating_sub(lost) >= LOST_MS)
         ) {
             out.push(LiveEffect::Say(words::gone(&selection.name, self.here)));
+            self.release_unselected();
         }
     }
 
@@ -2192,6 +2283,14 @@ impl LiveDevice {
     /// The next active deadline. Apps may poll on player changes or audible
     /// start sooner than this. A worker acknowledgment is an event of its own.
     pub fn next_deadline_ms(&self) -> Option<u64> {
+        // A full look owed to the device steered, held back by its spacing: only when the look
+        // could go then (W31 review, MUST 1).
+        let owed = self.selected_peer().and_then(|id| self.peer(id)).and_then(owed_look_at);
+        self.expiries_ms().into_iter().chain(owed).min()
+    }
+
+    /// The deadlines a poll carries out: once one is not in the future, a poll then has work.
+    fn expiries_ms(&self) -> Option<u64> {
         self.session.iter().flat_map(|session| session.peers.values())
             .flat_map(|peer| [
                 peer.outgoing.as_ref().map(|sent| sent.until_ms),
@@ -2209,6 +2308,58 @@ impl LiveDevice {
             .chain(self.host_deadline())
             .min()
     }
+
+    /// The property core's wake schedule rests on (W31 review, MUST 1): the next deadline is
+    /// absent or in the future, unless a poll or a look at that moment has work to do; and it
+    /// is never 0. A deadline kept once it has passed hides every later one from a caller that
+    /// drops past deadlines (the phone's bridge) or sleeps to the earliest (Windows' wake).
+    #[cfg(test)]
+    pub(super) fn deadline_kept(&self, now_ms: u64) -> Result<(), String> {
+        let Some(at) = self.next_deadline_ms() else { return Ok(()) };
+        if at == 0 {
+            return Err("the next deadline is 0".into());
+        }
+        if at > now_ms || self.expiries_ms().is_some_and(|expiry| expiry <= now_ms) || !self.looks_due(now_ms).is_empty() {
+            return Ok(());
+        }
+        Err(format!("the next deadline {at} is not in the future at {now_ms}, and neither a poll nor a look has work then"))
+    }
+}
+
+/// The least time between the start of one look at the steered device and an owed full look
+/// (W31). At most one full look is owed per answered command, and none goes while a command
+/// is out to the device or a press waits for it; a device still loading after a command is
+/// looked at again no more often than this for `EXPECT_MS`.
+pub const LOOK_SOON_MS: u64 = 150;
+/// How long after an answered command a device not yet playing or paused as the command left
+/// it is looked at again `LOOK_SOON_MS` apart (W31): at most `EXPECT_MS / LOOK_SOON_MS` looks.
+pub const EXPECT_MS: u64 = 2_000;
+/// After `EXPECT_MS`, a device still loading is looked at again this far apart (W31 review,
+/// MUST 3: a phone loading over mobile data), until it is as the command left it or
+/// `EXPECT_LONG_MS` from the answer: at most ten looks more.
+pub const LOOK_AGAIN_MS: u64 = 1_000;
+pub const EXPECT_LONG_MS: u64 = 12_000;
+
+/// When the owed full look may go (W31): no sooner than it was owed, and `LOOK_SOON_MS` (or,
+/// for a device still loading after `EXPECT_MS`, `LOOK_AGAIN_MS`) after the last look began.
+/// None while nothing is owed, or while a look or a command is out to the device or a press
+/// waits for it: then the look cannot go, and its time is no deadline.
+fn owed_look_at(target: &Peer) -> Option<u64> {
+    let owed = target.look_owed?;
+    if target.look.is_some() || target.outgoing.is_some() || !target.pressed.is_empty() {
+        return None;
+    }
+    let late = target.expect.is_some_and(|expect| {
+        let last = target.last_look.map_or(owed, |(last, _)| last);
+        last >= expect.since_ms.saturating_add(EXPECT_MS)
+    });
+    let spacing = if late { LOOK_AGAIN_MS } else { LOOK_SOON_MS };
+    Some(target.last_look.map_or(owed, |(last, _)| owed.max(last.saturating_add(spacing))))
+}
+
+/// An owed full look (W31) is due at `owed_look_at`.
+fn owed_look_due(target: &Peer, want: Want, now_ms: u64) -> bool {
+    want == Want::Full && owed_look_at(target).is_some_and(|at| now_ms >= at)
 }
 
 impl Heard {
@@ -2222,7 +2373,7 @@ impl Peer {
         Self {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
-            last_read: 0, last_look: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
+            last_read: 0, last_look: None, look_owed: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
             unresolved: Vec::new(),
         }
     }
