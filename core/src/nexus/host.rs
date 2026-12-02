@@ -368,18 +368,14 @@ impl Kept {
                 }
                 return decided(2, Outcome::Nothing);
             }
-            // 3. A different activation: sounding or holding, it takes the old one's place,
-            // its start taken afresh. While it is quiet, keep the incumbent and its activation.
+            // 3. The host's newer activation takes its place as reported. If it is
+            // quiet, its quiet time starts now, just as for a paused take.
             return match sound.act {
-                Some(act) if sound.sounding || holding => {
+                Some(act) if later(start, seat.start) => {
                     self.take(device, line, session, sound, act, start, now, tell);
                     decided(3, Outcome::Host)
                 }
-                Some(_) => {
-                    seat.sounding = false;
-                    seat.quiet_since.get_or_insert(now);
-                    decided(3, Outcome::Nothing)
-                }
+                Some(_) => decided(3, Outcome::Nothing),
                 None => {
                     self.vacate(tell);
                     decided(3, Outcome::Nobody)

@@ -536,6 +536,20 @@ fn an_away_host_that_returns_with_nothing_is_nobody() {
 }
 
 #[test]
+fn an_away_host_returns_under_its_new_quiet_activation() {
+    let mut rig = Rig::hosted("AB", 'A', s(5));
+    rig.close('A', Cause::Transport, 0);
+    rig.at(s(8));
+    rig.open('A');
+    assert_eq!(rig.report('A', quiet(2).at(s(7))), d(3, Hosts));
+    assert_eq!(rig.host(), Some(('A', 2)));
+    let seat = rig.seat();
+    assert_eq!((seat.away_until, seat.sounding, seat.quiet_since), (None, false, Some(s(8))));
+    assert_eq!(rig.word('B').act, Some(act('A', 2)));
+    assert!(!rig.word('B').away);
+}
+
+#[test]
 fn a_lapsed_lease_lets_an_ordinary_start_win() {
     let mut rig = Rig::car_host("PB", 'P', s(10));
     rig.at(s(100));
@@ -776,14 +790,41 @@ fn line_2_the_seat_s_activation_updates_only_its_facts() {
 #[test]
 fn line_3_a_different_activation_of_the_host() {
     let mut rig = Rig::hosted("AB", 'A', s(10));
-    assert_eq!(rig.report('A', sounding(2).at(s(5))), d(3, Hosts), "no comparison with the old one");
-    assert_eq!(rig.seat().start, Some(s(5)));
+    assert_eq!(rig.report('A', sounding(2).at(s(15))), d(3, Hosts));
+    assert_eq!(rig.seat().start, Some(s(15)));
     rig.at(s(20));
     assert_eq!(rig.report('A', holding(3).at(s(18))), d(3, Hosts));
     assert_eq!((rig.seat().sounding, rig.seat().quiet_since), (false, Some(s(20))));
-    assert_eq!(rig.report('A', quiet(4)), d(3, Nothing));
-    assert_eq!(rig.host(), Some(('A', 3)));
+    rig.at(s(22));
+    assert_eq!(rig.report('A', quiet(4).at(s(21))), d(3, Hosts));
+    assert_eq!(rig.host(), Some(('A', 4)));
+    assert_eq!((rig.seat().sounding, rig.seat().quiet_since), (false, Some(s(22))));
+    assert_eq!(rig.word('B').act, Some(act('A', 4)));
     assert_eq!(rig.report('A', nothing()), d(3, Nobody));
+}
+
+#[test]
+fn a_late_report_of_the_hosts_older_activation_does_not_replace_it() {
+    let mut rig = Rig::hosted("AB", 'A', s(10));
+    let delayed = rig.sound('A', &sounding(1).at(s(10)));
+    assert_eq!(rig.report('A', quiet(2).at(s(20))), d(3, Hosts));
+    let seat = rig.seat();
+    let words = rig.words_to('B').len();
+    assert_eq!(rig.send('A', delayed), d(0, Nothing), "the line's sequence fence");
+    assert_eq!(rig.report('A', sounding(1).at(s(10))), d(3, Nothing), "older start with a higher sequence");
+    assert_eq!(rig.report('A', holding(3).at(s(20))), d(3, Nothing), "equal start time");
+    assert_eq!(rig.report('A', sounding(3)), d(3, Nothing), "unknown start time");
+    assert_eq!(rig.seat(), seat);
+    assert_eq!(rig.words_to('B').len(), words);
+    assert_eq!(rig.word('A').act, Some(act('A', 2)));
+}
+
+#[test]
+fn a_known_new_start_replaces_the_hosts_activation_with_unknown_age() {
+    let mut rig = Rig::new("AB");
+    assert_eq!(rig.report('A', sounding(1)), d(5, Hosts));
+    assert_eq!(rig.report('A', quiet(2).at(s(20))), d(3, Hosts));
+    assert_eq!(rig.host(), Some(('A', 2)));
 }
 
 #[test]
@@ -1127,41 +1168,38 @@ fn w32_a_paused_host_starting_again_stays_the_host_until_it_sounds() {
     let before = rig.words_to('B').len();
     rig.at(s(22));
     // The follower's Play, carried out on the host: a new activation, not yet sounding.
-    let paused = rig.seat();
-    assert_eq!(rig.report('A', quiet(2).age(5)), d(3, Nothing));
-    assert_eq!(rig.seat(), paused, "the pending start changes no fact of an already quiet seat");
-    assert_eq!(rig.words_to('B').len(), before, "no word goes to the follower");
-    assert_eq!(rig.word('A').act, Some(act('A', 1)), "the reporter gets the current word");
+    assert_eq!(rig.report('A', quiet(2).age(5)), d(3, Hosts));
+    assert_eq!(rig.host(), Some(('A', 2)));
+    assert!(!rig.seat().sounding);
+    assert_eq!(rig.words_to('B').len(), before + 1, "the follower learns the new activation");
+    assert_eq!(rig.word('B').act, Some(act('A', 2)));
+    assert_eq!(rig.word('A').act, Some(act('A', 2)));
     rig.at(s(22) + 110);
-    assert_eq!(rig.report('A', sounding(2).age(115)), d(3, Hosts));
+    assert_eq!(rig.report('A', sounding(2).age(115)), d(2, Nothing));
+    assert!(rig.seat().sounding);
     let named: Vec<_> = rig.words_to('B')[before..].iter().map(|word| word.device).collect();
     assert!(named.iter().all(|host| *host == Some(dev('A'))), "B is never told nobody is the host: {named:?}");
 }
 
 #[test]
-fn a_host_that_never_sounds_expires_fifteen_minutes_from_first_quiet() {
-    for had_paused in [true, false] {
-        let mut rig = Rig::hosted("AB", 'A', s(10));
-        let quiet_at = s(20);
-        rig.at(quiet_at);
-        if had_paused {
-            assert_eq!(rig.report('A', quiet(1)), d(2, Nothing));
-            rig.at(s(22));
-        }
-        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
-        let expiry = quiet_at + QUIET_MS;
-        assert_eq!(rig.kept().due(), Some(expiry));
+fn a_quiet_activation_expires_fifteen_minutes_after_adoption() {
+    let mut rig = Rig::hosted("AB", 'A', s(10));
+    rig.at(s(20));
+    assert_eq!(rig.report('A', quiet(1)), d(2, Nothing));
+    let adopted_at = s(22);
+    rig.at(adopted_at);
+    assert_eq!(rig.report('A', quiet(2).at(s(21))), d(3, Hosts));
+    let expiry = adopted_at + QUIET_MS;
+    assert_eq!(rig.kept().due(), Some(expiry));
 
-        rig.at(expiry - 1);
-        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
-        assert_eq!(rig.report('A', quiet(3)), d(3, Nothing));
-        assert_eq!(rig.kept().due(), Some(expiry), "neither a repeat nor a new attempt renews it");
-        assert_eq!(rig.host(), Some(('A', 1)));
-        rig.at(expiry);
-        assert_eq!(rig.host(), None);
-        rig.told('B', None, 0);
-        assert_eq!(rig.report('A', quiet(3)), d(4, Nothing));
-    }
+    rig.at(expiry - 1);
+    assert_eq!(rig.report('A', quiet(2).at(s(21))), d(2, Nothing));
+    assert_eq!(rig.kept().due(), Some(expiry), "a repeat does not restart the clock");
+    assert_eq!(rig.host(), Some(('A', 2)));
+    rig.at(expiry);
+    assert_eq!(rig.host(), None);
+    rig.told('B', None, 0);
+    assert_eq!(rig.report('A', quiet(2).at(s(21))), d(4, Nothing));
 }
 
 #[test]
@@ -1171,16 +1209,16 @@ fn two_starts_in_the_same_second_are_judged_while_the_hosts_start_is_pending() {
         rig.at(s(20));
         assert_eq!(rig.report('A', quiet(1)), d(2, Nothing));
         rig.at(s(22));
-        assert_eq!(rig.report('A', quiet(2).at(s(22))), d(3, Nothing));
+        assert_eq!(rig.report('A', quiet(2).at(s(22))), d(3, Hosts));
         assert_eq!(rig.report('B', quiet(1).at(s(22) + 100)), d(4, Nothing));
-        assert_eq!(rig.host(), Some(('A', 1)));
+        assert_eq!(rig.host(), Some(('A', 2)));
 
         rig.at(s(22) + 200);
         if challenger_first {
             assert_eq!(rig.report('B', sounding(1).at(s(22) + 100)), d(8, Hosts));
             assert_eq!(rig.report('A', sounding(2).at(s(22))), d(8, Stop));
         } else {
-            assert_eq!(rig.report('A', sounding(2).at(s(22))), d(3, Hosts));
+            assert_eq!(rig.report('A', sounding(2).at(s(22))), d(2, Nothing));
             assert_eq!(rig.report('B', sounding(1).at(s(22) + 100)), d(8, Hosts));
         }
         assert_eq!(rig.host(), Some(('B', 1)));
@@ -1189,23 +1227,22 @@ fn two_starts_in_the_same_second_are_judged_while_the_hosts_start_is_pending() {
 }
 
 #[test]
-fn a_host_that_pauses_its_pending_start_keeps_the_original_quiet_deadline() {
+fn a_host_that_pauses_its_pending_start_keeps_that_activations_quiet_deadline() {
     let mut rig = Rig::hosted("AB", 'A', s(10));
     rig.at(s(20));
     assert_eq!(rig.report('A', quiet(1)), d(2, Nothing));
+    rig.at(s(22));
+    assert_eq!(rig.report('A', quiet(2).at(s(22))), d(3, Hosts));
     let paused = rig.seat();
     let words = rig.words_to('B').len();
-    rig.at(s(22));
-    assert_eq!(rig.report('A', quiet(2).at(s(22))), d(3, Nothing));
     rig.at(s(22) + 50);
-    assert_eq!(rig.report('A', quiet(2).at(s(22))), d(3, Nothing));
+    assert_eq!(rig.report('A', quiet(2).at(s(22))), d(2, Nothing));
     assert_eq!(rig.seat(), paused);
     assert_eq!(rig.words_to('B').len(), words);
-    assert_eq!(rig.kept().due(), Some(s(20) + QUIET_MS));
+    assert_eq!(rig.kept().due(), Some(s(22) + QUIET_MS));
 
-    // A later Play still takes the seat on its first sounding report.
-    assert_eq!(rig.report('A', quiet(3).at(s(23))), d(3, Nothing));
-    assert_eq!(rig.report('A', sounding(3).at(s(23))), d(3, Hosts));
+    assert_eq!(rig.report('A', quiet(3).at(s(23))), d(3, Hosts));
+    assert_eq!(rig.report('A', sounding(3).at(s(23))), d(2, Nothing));
     assert_eq!(rig.host(), Some(('A', 3)));
     assert_eq!(rig.kept().due(), None);
 }
@@ -1215,7 +1252,7 @@ fn a_host_can_sign_out_while_its_start_is_pending() {
     for away in [false, true] {
         let mut rig = Rig::hosted("AB", 'A', s(10));
         rig.at(s(20));
-        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
+        assert_eq!(rig.report('A', quiet(2).at(s(20))), d(3, Hosts));
         if away {
             rig.close('A', Cause::Transport, 0);
         }
@@ -1227,25 +1264,24 @@ fn a_host_can_sign_out_while_its_start_is_pending() {
 
 #[test]
 fn a_host_line_that_drops_during_a_pending_start_gets_its_ten_seconds() {
-    for comes_back_sounding in [false, true] {
+    for returns in [false, true] {
         let mut rig = Rig::hosted("AB", 'A', s(10));
         rig.at(s(20));
-        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
+        assert_eq!(rig.report('A', quiet(2).at(s(20))), d(3, Hosts));
         rig.close('A', Cause::Transport, 0);
         assert!(rig.word('B').away);
         rig.told('B', Some('A'), 0);
         assert_eq!(rig.kept().due(), Some(s(20) + AWAY_MS));
 
         rig.at(s(20) + AWAY_MS - 1);
-        assert_eq!(rig.host(), Some(('A', 1)));
-        rig.open('A');
-        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
-        assert!(rig.word('B').away, "the pending report leaves the away seat as it is");
-        if comes_back_sounding {
-            assert_eq!(rig.report('A', sounding(2)), d(3, Hosts));
+        assert_eq!(rig.host(), Some(('A', 2)));
+        if returns {
+            rig.open('A');
+            assert_eq!(rig.report('A', quiet(2)), d(2, Nothing));
+            assert!(!rig.word('B').away, "the seated activation is reachable again");
+            assert_eq!(rig.kept().due(), Some(s(20) + QUIET_MS));
             rig.at(s(20) + AWAY_MS);
             assert_eq!(rig.host(), Some(('A', 2)));
-            assert!(!rig.word('B').away);
         } else {
             rig.at(s(20) + AWAY_MS);
             assert_eq!(rig.host(), None);
