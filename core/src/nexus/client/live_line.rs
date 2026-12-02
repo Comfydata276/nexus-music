@@ -151,6 +151,7 @@ pub enum LineEvent {
     Refresh { scope: AppScope },
     Tick { scope: AppScope },
     Upgraded { line: LineId },
+    IdentifiedUpgrade { line: LineId, backend: BackendId },
     Rejected { line: LineId, status: u16, body: AnswerBody },
     Closed { line: LineId },
     Text { line: LineId, body: AnswerBody },
@@ -237,8 +238,8 @@ pub enum ConnectReason {
 }
 
 /// C37 R5: the line's last refusal of the kind that will not change by itself, for the app's
-/// record: its status, and whether the body was the Nexus server's own refusal (its form,
-/// unstamped: the server stamps none today) or something else (a proxy's or a front's page).
+/// record: its status, and whether the body was a recognised Nexus refusal or a page from
+/// a proxy or front. The reply's stamp is handled independently by the confirmation rules.
 /// No address and no body. `serial` rises with each one. `scope`: the account and session the
 /// line was for when it was refused, so the record goes to that account and no other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -333,6 +334,8 @@ enum ConnState {
 
 struct Conn {
     id: LineId,
+    epoch: u64,
+    backend: Option<BackendId>,
     state: ConnState,
     host: Option<HostSocket>,
 }
@@ -552,6 +555,12 @@ pub(super) struct LineLook {
     pub connection: Option<(LineId, bool)>,
     pub reopen_at: Option<u64>,
     pub at_ms: u64,
+    /// C37: the opening is due and waits for the owed check of the server, which is out.
+    pub checking: bool,
+    /// C37 (the review's M5): something is held, or the opening was set to wait for a check;
+    /// and whether any check (`Verify`) is out.
+    pub waiting_for_check: bool,
+    pub all_checks_scheduled: bool,
 }
 
 #[derive(Default)]
@@ -569,10 +578,14 @@ pub(super) struct LiveLine {
     attempt: bool,
     at_ms: u64,
     reopen_at: Option<u64>,
+    fast_check_retried: bool,
     // The next reopen's delay while lines keep failing; None starts a series at a second.
     retry_delay: Option<u64>,
     /// C37 R5: the last refusal that will not change by itself, for the app's record.
     last_refusal: Option<LineRefusal>,
+    /// C37: the line was lost (failed, dropped, refused or stuck) since the client last
+    /// looked: a fresh check of the server is owed before the session goes there again.
+    lost_since: bool,
     // Lines in a row that came back whole and then died within a minute (C27's damping), and
     // when the last of them died: the count is forgotten after a quiet `REOPEN_QUIET_MS` (C28).
     young: u32,
@@ -644,6 +657,7 @@ impl LiveLine {
         self.discard_frames(|_| true);
         self.attempt = false;
         self.reopen_at = None;
+        self.fast_check_retried = false;
         self.retry_delay = None;
         self.refused = false;
     }
@@ -754,6 +768,7 @@ impl LiveLine {
         let judged = self.connection.as_ref().and_then(|conn| conn.host.as_ref()).is_some_and(|host| host.status == LineJudging::Judging);
         let whole = judged || lived.is_some_and(|ms| ms >= line::REOPEN_SETTLED_MS);
         let series = self.retry_delay;
+        self.lost_since = true;
         // `cancel` also clears the damping for a line that lived a minute.
         self.cancel();
         // An old count is forgotten after a quiet stretch with no line dying young (C28).
@@ -852,6 +867,12 @@ impl Client {
         self.finish_account_line_update(things, configured)
     }
 
+    /// Start with the same clock that the driver will use for its first write.
+    pub fn start_with_line_at(&mut self, app: App, kept: Kept, at_ms: u64, given: &Given) -> LineUpdate {
+        self.advance_line_clock(at_ms);
+        self.start_with_line(app, kept, given)
+    }
+
     /// Stop the account machine and retire its exact line and next wake.
     pub fn stop_with_line(&mut self) -> LineUpdate {
         let configured = self.line.policy.is_some();
@@ -881,7 +902,7 @@ impl Client {
 
     /// The line's clock moves on, never back. A check asked before the clock was first told
     /// (at a start) was asked at the clock's first time (C32: the person's 15 s count from it).
-    fn advance_line_clock(&mut self, at_ms: u64) {
+    pub(super) fn advance_line_clock(&mut self, at_ms: u64) {
         if self.line.at_ms == 0
             && let Some(live) = self.live.as_mut()
             && live.verify_asked_ms == Some(0)
@@ -891,7 +912,7 @@ impl Client {
         self.line.at_ms = self.line.at_ms.max(at_ms);
     }
 
-    fn note_line_wall(&mut self, wall_ms: u64) {
+    pub(super) fn note_line_wall(&mut self, wall_ms: u64) {
         self.line_wall = Some((wall_ms, self.line.at_ms));
     }
 
@@ -904,6 +925,13 @@ impl Client {
         // An ordinary sharing POST's answer can ask for a scoped hello.
         self.advance_line_clock(at_ms);
         self.note_line_wall(given.now_ms);
+        // C37 (the review's M3): the line's deadlines first. After a sleep (Windows tells core
+        // nothing of one) the first thing heard, even a press, finds the line's silence over:
+        // the line is lost and the check owed before that event's call can go.
+        if self.line.policy.is_some() {
+            self.check_line_deadlines(given);
+            self.invalidate_lost_line();
+        }
         let mut things = self.happened(event, given);
         // C29: the session's re-check, on the line's clock.
         let now = self.line.at_ms;
@@ -921,6 +949,7 @@ impl Client {
         }
         let mut effects = Vec::new();
         self.drive_line(given, &mut effects, &mut things);
+        self.flush_checks(&mut things);
         self.drain_line_effects(&mut effects);
         LineUpdate { effects, things, next_ms: self.next_line_ms() }
     }
@@ -962,6 +991,14 @@ impl Client {
         self.line_hello.retain(|(at, _)| at != origin);
         if supports {
             self.line_hello.push((origin.to_owned(), hello.id));
+        }
+        if self.active_identity().as_ref().is_some_and(|(at, expected)| at == origin && *expected == hello.id)
+            && self.confirmed(origin) == Some(hello.id)
+        {
+            let epoch = self.epoch(origin);
+            if let Some(conn) = self.line.connection.as_mut().filter(|conn| matches!(conn.state, ConnState::Ready { .. })) {
+                conn.epoch = epoch;
+            }
         }
     }
 
@@ -1006,6 +1043,9 @@ impl Client {
         self.advance_line_clock(sampled_at);
         let at_ms = self.line.at_ms;
         let allowed_at_write = self.steering_allowed(permit.line, at_ms);
+        self.expire_quiet_origins();
+        let current = self.active_origin().map(|origin| self.epoch(origin));
+        let confirmed = self.active_confirmed();
         let policy = self.line.policy.as_ref()?;
         let conn = self.line.connection.as_mut()?;
         if let Some(host) = &mut conn.host {
@@ -1046,7 +1086,12 @@ impl Client {
         }
         match &mut conn.state {
             ConnState::Opening { deadline, permit: allowed, .. } => {
-                if !allowed_at_write || *allowed != Some(permit) || at_ms >= *deadline {
+                // Checked again as it is written (the review's M4): a call that failed while the
+                // connection was being made owes a check, and the upgrade with the session does
+                // not go; the opening then fails and comes back, the hello first.
+                if !allowed_at_write || *allowed != Some(permit) || at_ms >= *deadline
+                    || !confirmed || current != Some(conn.epoch)
+                {
                     return None;
                 }
                 let deadline_ms = *deadline;
@@ -1164,7 +1209,7 @@ impl Client {
             LineEvent::Configure { scope, .. } | LineEvent::Tick { scope } | LineEvent::Reconnect { scope }
             | LineEvent::CheckHello { scope } | LineEvent::SharingWaiting { scope, .. } | LineEvent::Refresh { scope }
             | LineEvent::Fetched { scope, .. } => self.same_line_scope(*scope),
-            LineEvent::Upgraded { line } | LineEvent::Rejected { line, .. } | LineEvent::Closed { line }
+            LineEvent::Upgraded { line } | LineEvent::IdentifiedUpgrade { line, .. } | LineEvent::Rejected { line, .. } | LineEvent::Closed { line }
             | LineEvent::Text { line, .. } | LineEvent::Malformed { line } | LineEvent::Peer { line, .. } => self.line.accepts(*line),
         };
         if current {
@@ -1173,6 +1218,8 @@ impl Client {
             // Check the old grace and connection deadlines before accepting a callback.
             // Configure can renew eligibility afterwards but cannot revive the old socket.
             self.check_line_deadlines(given);
+            self.invalidate_lost_line();
+            self.expire_authority(given, &mut update.things);
             match event {
                 LineEvent::Configure { scope, steering, sharing, eligible_until_ms, cursors } => {
                     self.line.configure(Policy { scope, steering, sharing, until: eligible_until_ms, report: None }, cursors);
@@ -1213,9 +1260,10 @@ impl Client {
                     }
                 }
                 LineEvent::Upgraded { line } if self.line.accepts(line) && self.line.opening_sent() => {
-                    if let Some(Conn { state: ConnState::Opening { upgraded, .. }, .. }) = &mut self.line.connection {
-                        *upgraded = true;
-                    }
+                    self.accept_upgrade(None, given, &mut update.things);
+                }
+                LineEvent::IdentifiedUpgrade { line, backend } if self.line.accepts(line) && self.line.opening_sent() => {
+                    self.accept_upgrade(Some(backend), given, &mut update.things);
                 }
                 LineEvent::Rejected { line, status, body } if self.line.accepts(line) && self.line.opening_sent() => {
                     self.reject_line(status, body, given, &mut update.things);
@@ -1239,9 +1287,24 @@ impl Client {
         }
         let now = self.line.at_ms;
         self.keep_rechecking(given, now, &mut update.things);
+        self.ask_for_held(&mut update.things);
+        self.flush_checks(&mut update.things);
         self.drain_line_effects(&mut update.effects);
         update.next_ms = self.next_line_ms();
         update
+    }
+
+    // The transport can reach its grant before the clock's next turn. Fence its
+    // origin even then. The next account step also retires the expired connection.
+    pub(super) fn expired_line_origin(&self) -> Option<String> {
+        let conn = self.line.connection.as_ref()?;
+        let at = self.line.at_ms;
+        let expired = match conn.state {
+            ConnState::Opening { deadline, .. } => at >= deadline,
+            ConnState::Ready { heard, .. } => at >= heard.saturating_add(line::SILENCE_MS),
+        };
+        let origin = self.active_origin()?;
+        (expired && conn.epoch == self.epoch(origin)).then(|| origin.to_owned())
     }
 
     fn check_line_deadlines(&mut self, given: &Given) {
@@ -1267,8 +1330,62 @@ impl Client {
         }
     }
 
+    fn active_identity(&self) -> Option<(String, BackendId)> {
+        let saved = self.live.as_ref()?.saved.as_ref()?;
+        Some((saved.nexus.clone(), BackendId::from_hex(&saved.backend_id)?))
+    }
+
+    fn accept_upgrade(&mut self, stamp: Option<BackendId>, given: &Given, things: &mut Vec<Do>) {
+        let Some((origin, expected)) = self.active_identity() else { return };
+        if self.foreign_reply(&origin, Some(expected), stamp, things) {
+            self.line.cancel();
+            return;
+        }
+        let epoch = self.epoch(&origin);
+        if self.line.connection.as_ref().is_none_or(|conn| conn.epoch != epoch) {
+            self.line.lost(given, Lost::Failed, 0);
+            return;
+        }
+        self.heard_at(&origin);
+        if let Some(Conn { state: ConnState::Opening { upgraded, .. }, backend, .. }) = &mut self.line.connection {
+            *upgraded = true;
+            *backend = stamp;
+        }
+    }
+
+    pub(super) fn reach_changed(&mut self) {
+        if self.line.policy.is_some() {
+            self.line.cancel();
+            self.line.suspend_reads();
+            self.line.attempt = !self.line_network_down;
+        }
+    }
+
+    fn invalidate_lost_line(&mut self) {
+        if std::mem::take(&mut self.line.lost_since)
+            && let Some(origin) = self.active_origin().map(str::to_owned)
+        {
+            self.invalidate(&origin);
+        }
+    }
+
     fn reject_line(&mut self, status: u16, body: AnswerBody, given: &Given, things: &mut Vec<Do>) {
+        let Some((origin, expected)) = self.active_identity() else { return };
+        if self.foreign_reply(&origin, Some(expected), body.1, things) {
+            self.line.cancel();
+            return;
+        }
         let answer = outcome(account::read_reply::<SignedOut>(status, &body.0));
+        if let Outcome::Refused(why @ (Why::SessionEnded | Why::DataPutBack), _) = answer {
+            self.line.cancel();
+            self.line.attempt = true;
+            self.terminal_reply(&origin, expected, body.1, Ending::Session(why), things);
+            return;
+        }
+        if self.line.connection.as_ref().is_none_or(|conn| conn.epoch != self.epoch(&origin)) {
+            self.line.lost(given, Lost::Failed, 0);
+            return;
+        }
         if matches!(status, 408 | 429 | 500..=599) {
             // The server's own wait, when it says one (C28).
             let wait = match answer {
@@ -1278,7 +1395,8 @@ impl Client {
             self.line.lost(given, Lost::Failed, wait);
             return;
         }
-        if matches!(answer, Outcome::Refused(Why::SessionEnded | Why::DataPutBack | Why::Incompatible { .. }, _)) {
+        if matches!(answer, Outcome::Refused(Why::Incompatible { .. }, _)) {
+            self.invalidate(&origin);
             self.line.cancel();
             self.apply_line_outcome(answer, given, things);
             return;
@@ -1296,7 +1414,7 @@ impl Client {
     }
 
     fn apply_line_outcome(&mut self, answer: Outcome<SignedOut>, given: &Given, things: &mut Vec<Do>) {
-        self.common(answer, given, things);
+        self.common(answer, AnswerContext { current: true, stamp: None }, given, things);
         self.show(given, things);
     }
 
@@ -1307,19 +1425,31 @@ impl Client {
         };
         // The claim the line holds, for its hold's anchor at the first word (C32).
         let claim = self.line.policy.as_ref().and_then(|policy| policy.report).and_then(|report| report.held_claim());
-        let Some(conn) = self.line.connection.as_mut() else { return };
-        // The server may retire the authenticated session between the upgrade and Ready.
         if let ServerFrame::End(ending) = frame
+            && let Some(conn) = self.line.connection.as_ref()
             && matches!(conn.state, ConnState::Opening { upgraded: true, .. } | ConnState::Ready { .. })
         {
+            let (sent, stamp) = (conn.epoch, conn.backend);
             self.line.cancel();
-            let why = match ending {
-                line::End::SessionEnded => Why::SessionEnded,
-                line::End::DataPutBack => Why::DataPutBack,
-            };
-            self.apply_line_outcome(Outcome::Refused(why, None), given, &mut update.things);
+            self.line.attempt = true;
+            if let Some((origin, backend)) = self.active_identity()
+                && self.epoch(&origin) == sent
+            {
+                let why = match ending {
+                    line::End::SessionEnded => Why::SessionEnded,
+                    line::End::DataPutBack => Why::DataPutBack,
+                };
+                self.terminal_reply(&origin, backend, stamp, Ending::Session(why), &mut update.things);
+            }
+            self.show(given, &mut update.things);
             return;
         }
+        if let Some((origin, _)) = self.active_identity()
+            && self.line.connection.as_ref().is_some_and(|conn| conn.epoch == self.epoch(&origin))
+        {
+            self.heard_at(&origin);
+        }
+        let Some(conn) = self.line.connection.as_mut() else { return };
         let id = conn.id;
         let at = self.line.at_ms;
         if let ConnState::Opening { upgraded, .. } = conn.state {
@@ -1448,6 +1578,7 @@ impl Client {
     }
 
     fn drive_line(&mut self, given: &Given, effects: &mut Vec<LineEffect>, things: &mut Vec<Do>) {
+        self.invalidate_lost_line();
         let Some(policy) = &self.line.policy else { return };
         let at = self.line.at_ms;
         let scope = policy.scope;
@@ -1468,7 +1599,12 @@ impl Client {
         } else if self.line.connection.is_none() && !self.line.terminal_closed
             && (self.line.attempt || self.line.reopen_at.is_some_and(|due| at >= due))
         {
-            self.issue_open(scope, effects);
+            if self.active_confirmed() {
+                self.issue_open(scope, effects);
+            } else if let Some(origin) = self.active_origin().map(str::to_owned) {
+                self.shorten_reopen_check(&origin);
+                self.ask_check(&origin, things);
+            }
         }
         self.drive_host(given, effects);
         if let Some(Conn { state: ConnState::Ready { sent, .. }, host, .. }) = &self.line.connection
@@ -1483,8 +1619,16 @@ impl Client {
             if self.line.reconcile_at.is_none_or(|due| at >= due) {
                 self.line.fetch_all();
                 self.line.reconcile_at = Some(at.saturating_add(line::RECONCILE_MS));
+                if !self.active_confirmed()
+                    && let Some(origin) = self.active_origin().map(str::to_owned)
+                    && self.line.reopen_at.is_none_or(|reopen| reopen <= at)
+                {
+                    self.ask_check(&origin, things);
+                }
             }
-            self.issue_fetches(scope, effects);
+            if self.active_confirmed() {
+                self.issue_fetches(scope, effects);
+            }
         } else {
             self.line.suspend_reads();
         }
@@ -1546,9 +1690,6 @@ impl Client {
         self.line.lost_at.is_some_and(|lost| self.line.at_ms < lost.saturating_add(CONNECT_HOLD_MS))
     }
 
-    /// What an app's Connect shows (W28): core's answer from the session and the line, the
-    /// same on the PC and the phone. `offline_here`: Offline mode as the app has it this
-    /// moment (core is told of it too, a step later).
     /// The session ended (signed out, or out by the server): its line's refusal goes with it.
     pub(super) fn forget_line_refusal(&mut self) {
         self.line.last_refusal = None;
@@ -1561,6 +1702,9 @@ impl Client {
         self.line.last_refusal.filter(|refusal| refusal.scope.same_session(now))
     }
 
+    /// What an app's Connect shows (W28): core's answer from the session and the line, the
+    /// same on the PC and the phone. `offline_here`: Offline mode as the app has it this
+    /// moment (core is told of it too, a step later).
     pub fn connect_shows(&self, offline_here: bool) -> ConnectShows {
         let Some(live) = self.live.as_ref().filter(|live| live.signed_in()) else { return ConnectShows::Hidden };
         let Some(session) = self.app_session() else { return ConnectShows::Hidden };
@@ -1633,8 +1777,52 @@ impl Client {
         let permit = LinePermit { line: id, serial };
         let deadline = self.line.at_ms.saturating_add(line::OPEN_WITHIN_MS);
         let host = self.line.policy.as_ref().and_then(|policy| policy.report).map(|_| HostSocket::new());
-        self.line.connection = Some(Conn { id, state: ConnState::Opening { deadline, permit: Some(permit), upgraded: false }, host });
+        let epoch = self.active_origin().map_or(0, |origin| self.epoch(origin));
+        self.line.connection = Some(Conn { id, epoch, backend: None, state: ConnState::Opening { deadline, permit: Some(permit), upgraded: false }, host });
         effects.push(LineEffect::Open { permit, deadline_ms: deadline });
+    }
+
+    /// C37: the check asked in place of an opening failed: it counts as the opening's
+    /// failure, on the line's own back-off.
+    pub(super) fn line_check_failed(&mut self, given: &Given) {
+        if self.open_awaits_confirmation() {
+            self.line.lost(given, Lost::Failed, 0);
+        }
+    }
+
+    pub(super) fn fast_reopen_check(&self, origin: &str) -> bool {
+        self.active_origin() == Some(origin) && self.open_awaits_confirmation()
+            && self.line.reopen_at.is_some() && !self.line.fast_check_retried
+    }
+
+    pub(super) fn retry_fast_reopen_check(&mut self, origin: &str, out: &mut Vec<Do>) -> bool {
+        if !self.fast_reopen_check(origin) {
+            return false;
+        }
+        // A slow, healthy backend gets the normal timeout on the second try.
+        self.line.fast_check_retried = true;
+        self.ask_check(origin, out);
+        true
+    }
+
+    fn shorten_reopen_check(&mut self, origin: &str) {
+        if !self.fast_reopen_check(origin) {
+            return;
+        }
+        let Some((id, until)) = self.origin_state(origin).and_then(|state| state.hello) else { return };
+        let short = until.min(self.line.at_ms.saturating_add(confirmation::REOPEN_HELLO_MS));
+        if let Some(flight) = self.live.as_mut().and_then(|live| live.flight.iter_mut()
+            .find(|flight| flight.id == id && matches!(flight.what, Purpose::Verify { .. })))
+        {
+            flight.until = Some(short);
+            flight.fast_check = true;
+            self.origin_state_mut(origin).hello = Some((id, short));
+        }
+    }
+
+    pub(super) fn open_awaits_confirmation(&self) -> bool {
+        self.line.connection.is_none() && !self.active_confirmed()
+            && (self.line.attempt || self.line.reopen_at.is_some_and(|due| due <= self.line.at_ms))
     }
 
     fn issue_fetches(&mut self, scope: AppScope, effects: &mut Vec<LineEffect>) {
@@ -1677,6 +1865,11 @@ impl Client {
             connection: self.line.connection.as_ref().map(|conn| (conn.id, matches!(conn.state, ConnState::Ready { .. }))),
             reopen_at: self.line.reopen_at,
             at_ms: at,
+            checking: self.open_awaits_confirmation() && self.active_origin().is_some_and(|origin| self.check_scheduled(origin)),
+            waiting_for_check: self.open_awaits_confirmation()
+                || self.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.held.is_some())),
+            all_checks_scheduled: (!self.open_awaits_confirmation() || self.active_origin().is_some_and(|origin| self.check_scheduled(origin)))
+                && self.live.as_ref().is_none_or(|live| live.flight.iter().all(|flight| flight.held.is_none() || self.check_scheduled(&flight.origin))),
         }
     }
 
@@ -1685,9 +1878,9 @@ impl Client {
         self.line.at_ms
     }
 
-    pub(super) fn next_line_ms(&self) -> Option<u64> {
+    pub fn next_line_ms(&self) -> Option<u64> {
         // The session's re-check is woken by the same timer (C29).
-        let recheck = [self.recheck_due(), self.recheck_checking_from()].into_iter().flatten().min();
+        let recheck = [self.recheck_due(), self.recheck_checking_from(), self.confirmation_wake()].into_iter().flatten().min();
         let Some(policy) = self.line.policy.as_ref() else { return recheck };
         let at = self.line.at_ms;
         let deadline = policy.until.filter(|deadline| *deadline > at && *deadline != u64::MAX);
@@ -1708,7 +1901,10 @@ impl Client {
             .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
         // Connect's hold of a young loss ends (W28).
         let held_until = self.line.lost_at.map(|lost| lost.saturating_add(CONNECT_HOLD_MS)).filter(|until| *until > at);
-        [recheck, deadline, connection, self.line.reopen_at, self.line.reconcile_at, held_until,
+        // While the check stands in for a due opening, its answer or failure is what moves the
+        // line on: the opening's passed due time is not a wake (C37; it spun the app's clock).
+        let reopen = self.line.reopen_at.filter(|_| !self.open_awaits_confirmation());
+        [recheck, deadline, connection, reopen, self.line.reconcile_at, held_until,
             self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave, hold]
             .into_iter().flatten().min()
     }

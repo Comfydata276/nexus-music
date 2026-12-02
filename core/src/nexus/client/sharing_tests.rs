@@ -124,22 +124,32 @@ fn missing_sharing_routes_check_hello_on_pc_with_steering_on_or_off() {
             Happened::Answered { ask, status, body: AnswerBody::new(Vec::new()) }, at, &given,
         );
         let read = SAMPLES[0].ask(&mut rig, scope, 11);
-        let write = SAMPLES[1].ask(&mut rig, scope, 12);
-        let first = absent(&mut rig, read, 404, 100);
+        let at = rig.client.line_clock() + HELLO_FLOOR_MS;
+        let first = absent(&mut rig, read, 404, at);
         let check = ask_to(&first.things, proto::HELLO);
         assert!(check.authorization.is_none());
         rig.reply(check.id, hello_from(scope.backend, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]));
-        let retry = absent(&mut rig, write, 405, 102);
+        let write = SAMPLES[1].ask(&mut rig, scope, 12);
+        let retry_at = rig.client.line_clock() + 1;
+        let retry = absent(&mut rig, write, 405, retry_at);
         assert_eq!(asks_to(&retry.things, proto::HELLO), 0);
 
-        let due = 100 + crate::nexus::line::RECONCILE_MS;
+        let due = at + crate::nexus::line::RECONCILE_MS;
         let early = rig.client.line_happened(LineEvent::Tick { scope }, due - 1, &given);
-        assert_eq!(asks_to(&early.things, proto::HELLO), 0);
-        let tick = rig.client.line_happened(LineEvent::Tick { scope }, due, &given);
-        let check = only_ask(&tick.things);
+        let check_id = if let Some(check) = asks(&early.things).into_iter().find(|ask| ask.url.ends_with(proto::HELLO)) {
+            // Reconciliation and the open also see the epoch invalidated by the proxy
+            // response. They share the slot with the scoped hello.
+            assert!(check.authorization.is_none());
+            let tick = rig.client.line_happened(LineEvent::Tick { scope }, due, &given);
+            assert_eq!(asks_to(&tick.things, proto::HELLO), 0);
+            check.id
+        } else {
+            let tick = rig.client.line_happened(LineEvent::Tick { scope }, due, &given);
+            only_ask(&tick.things).id
+        };
         let (status, body) = hello_from(scope.backend, &[proto::HAS_ACCOUNTS]);
         rig.client.happened_with_line(
-            Happened::Answered { ask: check.id, status, body: AnswerBody::new(body) }, due + 1, &given,
+            Happened::Answered { ask: check_id, status, body: AnswerBody::new(body) }, due + 1, &given,
         );
         assert!(!rig.client.line_supported());
         assert!(asks(&SAMPLES[0].post(&mut rig, scope, 13)).is_empty());
@@ -205,12 +215,14 @@ fn sharing_terminal_refusals_reach_the_account_machine_before_completion() {
             let out = rig.reply(ask, answer);
             let completion = index_of(&out, |item| matches!(item, Do::AppResult { request: 1, result: AppResult::Stopped }));
             match effect {
+                // C37: the call completes stopped at once; the sign-out follows once the fresh
+                // check names our backend (answered at once here), never before it.
                 "ended" => {
-                    assert!(index_of(&out, |item| matches!(item, Do::Forget(Forget::Saved))) < completion);
+                    assert!(completion < index_of(&out, |item| matches!(item, Do::Forget(Forget::Saved))));
                     assert!(rig.client.app_session().is_none());
                 }
                 "restored" => {
-                    assert!(index_of(&out, |item| matches!(item, Do::Journal(JournalDo::ResendAll { .. }))) < completion);
+                    assert!(completion < index_of(&out, |item| matches!(item, Do::Journal(JournalDo::ResendAll { .. }))));
                     assert!(rig.client.app_session().is_none());
                 }
                 "off" => {
@@ -431,5 +443,21 @@ fn sharing_reads_keep_the_small_typed_refusal_limit() {
         let out = rig.reply(ask, (status, oversized));
         assert_eq!(app_result(&out, 1), Some(AppResult::Invalid));
         assert!(rig.client.app_session().unwrap().verified);
+    }
+}
+
+#[test]
+fn each_sharing_path_finishes_a_foreign_reply_without_publishing_it() {
+    for (i, sample) in SAMPLES.iter().enumerate() {
+        let (mut rig, scope) = capable();
+        let request = i as u64 + 1;
+        let id = sample.ask(&mut rig, scope, request);
+        assert!(rig.client.grant_ask(id, rig.client.line_clock()));
+        let (status, body) = session_ended();
+        let out = rig.happen(Happened::Answered { ask: id, status, body: AnswerBody::new(body).with_backend(Some(stranger())) });
+        assert_eq!(app_result(&out, request), Some(AppResult::Stopped));
+        assert!(forgets(&out).is_empty());
+        assert!(!rig.client.knows_ask(id));
+        assert!(rig.client.app_session().is_some());
     }
 }

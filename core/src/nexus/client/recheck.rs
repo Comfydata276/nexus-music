@@ -58,14 +58,18 @@ impl Client {
     pub(super) fn wants_recheck(&self) -> bool {
         let Some(live) = self.live.as_ref() else { return false };
         let Some(saved) = live.saved.as_ref().filter(|_| live.signed_in()) else { return false };
-        !live.offline && !self.line_network_down && !live.stranger && live.too_old.is_none()
+        // A different server answering at the address is watched on the slow series too, so
+        // that ours coming back there restores the session (C37); it is never "checking".
+        !live.offline && !self.line_network_down && live.too_old.is_none()
             && BackendId::from_hex(&saved.backend_id).is_some_and(|backend| self.seen(&saved.nexus) != Some(backend))
     }
 
     pub(super) fn recheck_in_flight(&self) -> bool {
         let Some(live) = self.live.as_ref() else { return false };
         let Some(origin) = live.saved.as_ref().map(|saved| saved.nexus.as_str()) else { return false };
-        live.waiting(|what| matches!(what, Purpose::Verify { origin: asked } if asked == origin))
+        live.flight.iter().any(|flight| {
+            flight.epoch == self.epoch(origin) && matches!(&flight.what, Purpose::Verify { origin: asked } if asked == origin)
+        })
     }
 
     /// A fresh series, asked at once (the network back, Offline off, a start, in use again,
@@ -210,7 +214,7 @@ impl Client {
     /// The session's check is wanted and out, or due within [`RECHECK_QUICK_MS`] (C34).
     pub(super) fn session_checking(&self) -> bool {
         let now = self.line_clock();
-        self.wants_recheck()
+        self.wants_recheck() && !self.live.as_ref().is_some_and(|live| live.stranger)
             && (self.recheck_in_flight() || self.recheck_due().is_some_and(|due| due <= now.saturating_add(RECHECK_QUICK_MS)))
     }
 
@@ -223,7 +227,14 @@ impl Client {
 
     /// When the next re-check is due, for the line's `next_ms`.
     pub(super) fn recheck_due(&self) -> Option<u64> {
-        self.live.as_ref()?.recheck.due_ms
+        let live = self.live.as_ref()?;
+        let scheduled = self.active_origin().and_then(|origin| {
+            let state = self.origin_state(origin)?;
+            self.wants_recheck().then(|| state.verify_due.map(|at| {
+                at.max(state.next_hello).max(state.hello.map_or(0, |(_, until)| until))
+            })).flatten()
+        });
+        [live.recheck.due_ms, scheduled].into_iter().flatten().min()
     }
 }
 

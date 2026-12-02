@@ -151,6 +151,9 @@ pub use live_line::{
     LineReport, LineReportWrite, LineSend, LineStatus, LineUpdate, ConnectReason, ConnectShows, CONNECT_HOLD_MS, LineRefusal,
 };
 mod machine;
+mod confirmation;
+use confirmation::{DISPATCH_ROOM_MS, Ending, OriginState};
+pub use confirmation::HELLO_FLOOR_MS;
 mod recheck;
 pub use recheck::{RECHECK_FIRST_MS, RECHECK_MAX_MS, RECHECK_QUICK_FOR_MS, RECHECK_QUICK_MS, RECHECK_STRANGE_MAX_MS};
 mod sending;
@@ -516,6 +519,16 @@ pub enum Happened {
     /// it (never more than the ask's `max_body`; a body cut short is [`How::Cut`] instead).
     /// A redirect is handed in as it came: it is never followed.
     Answered { ask: u64, status: u16, body: AnswerBody },
+    /// The transport discarded a request before writing it.
+    AskCancelled { ask: u64 },
+    /// A suspend ended, or the active network path changed.
+    TransportChanged,
+    /// The response named its backend before its body was read.
+    ResponseHead { ask: u64, backend: BackendId },
+    /// The driver reached the machine's next wake.
+    Wake,
+    /// Refresh the reachability view through the same paced origin check.
+    Look { origin: String },
     /// An ask had no answer.
     Failed { ask: u64, failure: Failure },
     /// The device's network went away or came back.
@@ -565,6 +578,11 @@ impl fmt::Debug for Happened {
             Happened::AppCancelled { request } => f.debug_struct("AppCancelled").field("request", request).finish(),
             Happened::Pressed(press) => f.debug_tuple("Pressed").field(press).finish(),
             Happened::Answered { ask, status, body } => f.debug_struct("Answered").field("ask", ask).field("status", status).field("body", body).finish(),
+            Happened::AskCancelled { ask } => f.debug_tuple("AskCancelled").field(ask).finish(),
+            Happened::TransportChanged => f.write_str("TransportChanged"),
+            Happened::ResponseHead { ask, backend } => f.debug_struct("ResponseHead").field("ask", ask).field("backend", backend).finish(),
+            Happened::Wake => f.write_str("Wake"),
+            Happened::Look { origin } => f.debug_tuple("Look").field(origin).finish(),
             Happened::Failed { ask, failure } => f.debug_struct("Failed").field("ask", ask).field("failure", failure).finish(),
             Happened::Network { up } => f.debug_struct("Network").field("up", up).finish(),
             Happened::Offline(on) => f.debug_tuple("Offline").field(on).finish(),
@@ -668,11 +686,16 @@ impl fmt::Debug for Typed {
 }
 
 /// An answer's body, as read. Its debug form gives only its length: it may hold a session.
-pub struct AnswerBody(Zeroizing<Vec<u8>>);
+pub struct AnswerBody(Zeroizing<Vec<u8>>, Option<BackendId>);
 
 impl AnswerBody {
     pub fn new(bytes: Vec<u8>) -> Self {
-        AnswerBody(Zeroizing::new(bytes))
+        AnswerBody(Zeroizing::new(bytes), None)
+    }
+
+    pub fn with_backend(mut self, backend: Option<BackendId>) -> Self {
+        self.1 = backend;
+        self
     }
 }
 
@@ -1079,16 +1102,9 @@ pub struct Client {
     live: Option<Live>,
     /// The last thing shown, so that `Show` is given only when it changes.
     shown: Option<Shown>,
-    /// Sign-outs being told when the account changed or Offline went on: still waited for
-    /// (the one exception to the fence), and their answers dropped.
-    parting: Vec<Parting>,
-    /// The backend id last seen at each origin this run, from every `hello` and every
-    /// stamped answer (7.1, as ruled: the one value). Nothing that carries a session, a
-    /// device secret or a note goes to an origin unless it names the backend expected; a
-    /// sign-out's ask is no longer waited for once its origin names another.
-    seen_at: Vec<(String, BackendId)>,
+    origins: std::collections::BTreeMap<String, OriginState>,
     /// What each origin's `hello` said Diagnostics start as (14.3), this run: read at a
-    /// start's `hello` and a sign-in's, and lasting across `stop` as `seen_at` does.
+    /// start's `hello` and a sign-in's, and lasting across `stop` like the last sighting.
     defaults_at: Vec<(String, Option<bool>)>,
     /// The number of the last read asked of the journal or the Diagnostics record.
     next_read: u64,
@@ -1101,14 +1117,6 @@ pub struct Client {
     network_came_back: bool,
     line_hello: Vec<(String, BackendId)>,
     overview_hello: Vec<(String, BackendId)>,
-}
-
-/// A sign-out told across the fence, with where it goes and for which backend.
-struct Parting {
-    ask: u64,
-    origin: String,
-    backend: BackendId,
-    session: u64,
 }
 
 impl fmt::Debug for Client {
@@ -1167,13 +1175,30 @@ struct Live {
     person_quick_ms: Option<u64>,
     /// When the session's check (a `hello` at the active address) was last asked (C32).
     verify_asked_ms: Option<u64>,
+
+}
+
+#[derive(Clone, Copy)]
+struct AnswerContext {
+    current: bool,
+    stamp: Option<BackendId>,
 }
 
 struct Flight {
+    origin: String,
+    epoch: u64,
+    expected: Option<BackendId>,
+    granted: bool,
+    fast_check: bool,
+    until: Option<u64>,
     id: u64,
     what: Purpose,
     /// The most its answer may be: a larger one is taken as cut.
     max_body: usize,
+    /// Held, not yet handed to the app, at this origin: it carries the session (or a sign-out's
+    /// secret) and a fresh check of that origin is owed first (C37). Sent when a check of that
+    /// origin names its backend; failed with it.
+    held: Option<(String, Ask)>,
 }
 
 enum Purpose {
@@ -1219,7 +1244,7 @@ impl Purpose {
 
     /// A sign-out being told: the one ask the fence does not reach.
     fn parting(&self) -> bool {
-        matches!(self, Purpose::Tell { .. })
+        matches!(self, Purpose::Tell { .. } | Purpose::Verify { .. })
     }
 }
 
@@ -1471,32 +1496,35 @@ impl Client {
     }
 
     /// Whether the machine still waits for the answer to this ask. **The app asks this
-    /// immediately before it sends each [`Ask`] and drops the ask unsent if it is no**: after
-    /// `Offline(true)` and `stop` it is no for everything but a sign-out being told, and for
-    /// that it is no once its origin has been seen to name another backend.
+    /// immediately before it sends each [`Ask`] and drops the ask unsent if it is no**.
+    /// A transport with its own clock uses [`Client::grant_ask`] to sample freshness first.
     pub fn waits_for(&self, ask: u64) -> bool {
-        if let Some(parting) = self.parting.iter().find(|parting| parting.ask == ask) {
-            return self.seen(&parting.origin) == Some(parting.backend);
+        let Some(live) = &self.live else { return false };
+        let Some(flight) = live.flight.iter().find(|flight| flight.id == ask) else { return false };
+        if live.offline || self.line_network_down || flight.held.is_some()
+            || flight.epoch != self.epoch(&flight.origin)
+            || flight.until.is_none_or(|until| self.line_clock() >= until)
+            || flight.expected.is_some_and(|backend| self.confirmed(&flight.origin) != Some(backend))
+        {
+            return false;
         }
-        let Some(flight) = self.live.as_ref().and_then(|live| live.flight.iter().find(|flight| flight.id == ask)) else { return false };
-        match &flight.what {
-            Purpose::Tell { backend, origin, .. } => self.seen(origin) == Some(*backend),
-            Purpose::App { endpoint, scope, .. } if endpoint.sharing() => self.sharing_current(*scope),
+        match flight.what {
+            Purpose::App { endpoint, scope, .. } if endpoint.sharing() => self.sharing_current(scope),
             _ => true,
         }
     }
 
-    /// The backend id last seen at this origin this run.
-    fn seen(&self, origin: &str) -> Option<BackendId> {
-        let origin = canonical(origin);
-        self.seen_at.iter().find(|(at, _)| *at == origin).map(|(_, id)| *id)
+    /// Whether an emitted ask still has a registered result to settle.
+    pub fn knows_ask(&self, ask: u64) -> bool {
+        self.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.id == ask && flight.held.is_none()))
     }
 
-    /// Records the backend id an answer at this origin named.
+    fn seen(&self, origin: &str) -> Option<BackendId> {
+        self.origin_state(origin)?.seen
+    }
+
     fn saw(&mut self, origin: &str, id: BackendId) {
-        let origin = canonical(origin);
-        self.seen_at.retain(|(at, _)| *at != origin);
-        self.seen_at.push((origin, id));
+        self.origin_state_mut(origin).seen = Some(id);
     }
 
     /// **Start**, after the app is already usable: hand over what was kept. A kept music
@@ -1622,25 +1650,23 @@ impl Client {
             live.device_secret = Some(key);
         }
         self.live = Some(live);
+        self.note_line_wall(given.now_ms);
         self.after_reach(given, &mut out, Reached::Start);
         self.show(given, &mut out);
         out
     }
 
-    /// **Stop**, at the moment the account changes: nothing asked before is acted on or sent
-    /// (but a sign-out being told, to the backend it is for), and nothing more is done until
-    /// the next `start`.
+    /// **Stop**, at the moment the account changes: retire every request. Sign-out notes
+    /// are durable and can be told after a new confirmation on the next start.
     pub fn stop(&mut self) {
         self.stop_line();
-        if let Some(live) = self.live.take() {
+        self.invalidate_origins();
+        for state in self.origins.values_mut() {
+            state.verify_due = None;
+            state.sign_in = None;
+        }
+        if self.live.take().is_some() {
             self.generation = self.generation.wrapping_add(1);
-            for flight in live.flight {
-                if let Purpose::Tell { backend, origin, session } = flight.what {
-                    self.parting.push(Parting { ask: flight.id, origin, backend, session });
-                }
-            }
-            let over = self.parting.len().saturating_sub(NOTES_MAX);
-            self.parting.drain(..over);
         }
         self.shown = None;
     }
@@ -1649,14 +1675,9 @@ impl Client {
     /// `stop`, nothing.
     pub fn happened(&mut self, event: Happened, given: &Given) -> Vec<Do> {
         let mut out = Vec::new();
-        if let Happened::Answered { ask, .. } | Happened::Failed { ask, .. } = &event {
-            // A sign-out told across the fence: its answer is dropped (the note it came from
-            // is told again from what is kept).
-            if let Some(index) = self.parting.iter().position(|parting| parting.ask == *ask) {
-                self.parting.remove(index);
-                return out;
-            }
-        }
+        self.advance_line_clock(self.line_clock_by_wall(given.now_ms));
+        self.note_line_wall(given.now_ms);
+        self.expire_authority(given, &mut out);
         if self.live.is_none() {
             if let Happened::AppPost { request, .. } = event {
                 out.push(Do::AppResult { request, result: AppResult::Stopped });
@@ -1676,14 +1697,33 @@ impl Client {
                 }
             }
             Happened::Pressed(press) => self.pressed(press, given, &mut out),
+            Happened::ResponseHead { ask, backend } => { self.reject_foreign_answer(ask, Some(backend), given, &mut out); }
             Happened::Answered { ask, status, body } => self.answered(ask, status, &body, given, &mut out),
             Happened::Failed { ask, failure } => self.failed(ask, failure, given, &mut out),
+            Happened::AskCancelled { ask } => self.cancel_ask(ask, given, &mut out),
+            Happened::TransportChanged => {
+                self.invalidate_origins();
+                self.reach_changed();
+                self.after_reach(given, &mut out, Reached::Transport);
+            }
+            Happened::Wake => {}
+            Happened::Look { origin } => {
+                if self.active_origin() == Some(&origin) && !self.line_network_down
+                    && self.live.as_ref().is_some_and(|live| !live.offline)
+                {
+                    self.ask_check(&origin, &mut out);
+                }
+            }
             Happened::Network { up } => {
-                // Only a real change, down to up, starts the session's re-check afresh (C31, the
-                // C29 review); a repeated "up" goes on as before, but cannot pin the re-check in
-                // its quick phase ([`Client::after_reach`]).
                 let was_down = self.line_network_down;
                 self.line_network_down = !up;
+                if was_down == up {
+                    self.invalidate_origins();
+                    self.reach_changed();
+                    if !up && let Some(live) = &mut self.live {
+                        live.drop_held(None, &mut out);
+                    }
+                }
                 if up {
                     self.network_came_back = was_down;
                     self.after_reach(given, &mut out, Reached::Network);
@@ -1714,6 +1754,9 @@ impl Client {
                 self.in_use(on)
             }
         }
+        // Nothing held waits with no check out to release or fail it (C37, the review's M5).
+        self.ask_for_held(&mut out);
+        self.flush_checks(&mut out);
         self.fence_line();
         self.show(given, &mut out);
         out
@@ -1737,6 +1780,7 @@ enum Reached {
     /// The network came back: the one thing besides a moved number that renews a login
     /// the backend had nothing newer for (6.3).
     Network,
+    Transport,
     OfflineOff,
     /// An answer came after the backend could not be reached.
     Answer,

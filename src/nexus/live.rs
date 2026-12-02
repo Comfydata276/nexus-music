@@ -685,24 +685,29 @@ impl Wire<'_> {
 
     fn write_opening(&mut self, permit: LinePermit, url: &str, bytes: &[u8]) -> io::Result<usize> {
         let Some(head) = bytes.strip_suffix(b"\r\n\r\n") else { return Err(io::ErrorKind::InvalidData.into()) };
-        let Some(LineSend::Upgrade(opening)) = signin::line_grant(permit) else { return Err(io::ErrorKind::PermissionDenied.into()) };
-        if opening.url != url || opening.method != line::METHOD || now_ms() >= opening.deadline_ms
-            || account::Session::from_authorization(opening.authorization.expose()).is_none()
-        {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        let mut request = Zeroizing::new(head.to_vec());
-        write!(request, "\r\n{}: {}", line::AUTHORIZATION_HEADER, opening.authorization.expose())?;
-        for (name, value) in opening.headers {
-            write!(request, "\r\n{name}: {value}")?;
-        }
-        request.extend_from_slice(b"\r\n\r\n");
-        self.check()?;
-        if !signin::line_io_allowed() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        self.stream.write_all(&request)?;
-        Ok(bytes.len())
+        signin::with_line_grant(permit, |grant| {
+            let Some(LineSend::Upgrade(opening)) = grant else { return Err(io::ErrorKind::PermissionDenied.into()) };
+            if opening.url != url || opening.method != line::METHOD || now_ms() >= opening.deadline_ms
+                || account::Session::from_authorization(opening.authorization.expose()).is_none()
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let mut request = Zeroizing::new(head.to_vec());
+            write!(request, "\r\n{}: {}", line::AUTHORIZATION_HEADER, opening.authorization.expose())?;
+            for (name, value) in opening.headers {
+                write!(request, "\r\n{name}: {value}")?;
+            }
+            request.extend_from_slice(b"\r\n\r\n");
+            self.check()?;
+            if !signin::line_io_allowed() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let old = self.stream.raw().deadline;
+            self.stream.raw().deadline = Some(now_ms().saturating_add(50).min(opening.deadline_ms));
+            let written = self.stream.write_all(&request);
+            self.stream.raw().deadline = old;
+            written.map(|()| bytes.len())
+        }).unwrap_or_else(|| Err(io::ErrorKind::PermissionDenied.into()))
     }
 }
 
@@ -764,7 +769,8 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
     wire.deadline = None; // Core retains the opening-to-Ready deadline.
     let received = clock::Point::now();
     let sample = call::server_time(answer.headers()).and_then(|time| clock::Observation::measure(time, sent, received));
-    signin::line_upgraded(line, sample);
+    let Ok(backend) = call::response_backend(answer.headers()) else { return malformed };
+    signin::line_upgraded(line, sample, backend);
     loop {
         if ws.get_mut().cancel.check().is_err() {
             return closed;
@@ -842,6 +848,7 @@ fn drain_inbox(inbox: &Receiver<LinePermit>, mut send: impl FnMut(LinePermit) ->
 
 fn refusal(answer: Response<Option<Vec<u8>>>, wire: &mut Wire<'_>) -> AnswerBody {
     let (head, tail) = answer.into_parts();
+    let Ok(backend) = call::response_backend(&head.headers) else { return AnswerBody::new(Vec::new()) };
     let mut body = tail.unwrap_or_default();
     let mut lengths = head.headers.get_all(header::CONTENT_LENGTH).iter();
     let length = lengths.next().and_then(|value| value.to_str().ok()).and_then(|text| text.parse::<usize>().ok());
@@ -853,10 +860,10 @@ fn refusal(answer: Response<Option<Vec<u8>>>, wire: &mut Wire<'_>) -> AnswerBody
         let buffered = body.len();
         body.resize(length, 0);
         if wire.read_exact(&mut body[buffered..]).is_ok() {
-            return AnswerBody::new(body);
+            return AnswerBody::new(body).with_backend(backend);
         }
     }
-    AnswerBody::new(Vec::new())
+    AnswerBody::new(Vec::new()).with_backend(backend)
 }
 
 #[cfg(test)]

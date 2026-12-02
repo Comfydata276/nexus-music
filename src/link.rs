@@ -105,14 +105,14 @@ pub(crate) struct Link {
     /// The file the refusals above belong to: the signed-in account's. None signed out.
     refusals_file: RefCell<Option<std::path::PathBuf>>,
     /// C37 R5: the serial of the line refusal last recorded.
-    line_refusal_seen: Cell<u64>,
+    line_refusal_seen: Cell<Option<nexus_core::nexus::client::LineRefusal>>,
 }
 
 /// C37 R5: a refusal of the line's opening, as a line of the refusals record: when, the
 /// status, and what answered. No address and no body.
 fn line_refusal_line(at: &str, refusal: nexus_core::nexus::client::LineRefusal) -> String {
     let who = if refusal.from_server {
-        "the Nexus server's own refusal (unstamped)"
+        "the Nexus server's own refusal"
     } else {
         "not the Nexus server's own answer (a proxy's or a front's page)"
     };
@@ -176,7 +176,7 @@ impl Link {
             note_timer: slint::Timer::default(),
             refusals: RefCell::default(),
             refusals_file: RefCell::default(),
-            line_refusal_seen: Cell::new(0),
+            line_refusal_seen: Cell::new(None),
         }
     }
 
@@ -703,12 +703,14 @@ impl Controller {
     /// into the same record, seen on the link tick (the time is when it was seen, within a tick).
     fn note_line_refusal(&self) {
         let Some(refusal) = crate::nexus::line_refusal() else { return };
-        if self.link.line_refusal_seen.replace(refusal.serial) == refusal.serial {
-            return;
-        }
         // Only into the record of the account it was made under (never the next one's).
         let own = refusals_path(&self.paths.settings, &refusal.scope.backend.to_hex(), refusal.scope.account.get());
         if self.link.refusals_file.borrow().as_ref() != Some(&own) {
+            return;
+        }
+        if self.link.line_refusal_seen.replace(Some(refusal)).is_some_and(|seen| {
+            seen.serial == refusal.serial && seen.scope.same_session(refusal.scope)
+        }) {
             return;
         }
         let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -1324,12 +1326,14 @@ impl Controller {
 
     /// The last refusals, one a line, for Diagnostics' linking part (C36).
     fn refusals_text(&self) -> String {
+        let held = crate::nexus::line_clock_held_back();
+        let held = if held == 0 { String::new() } else { format!("\nLine clock held back on a wake left due: {held} times (a fault: please send Diagnostics)") };
         let refusals = self.link.refusals.borrow();
         if refusals.is_empty() {
-            return String::new();
+            return held;
         }
         let lines: String = refusals.iter().map(|line| format!("\n  {line}")).collect();
-        format!("\nLast refusals (moves, and the linking connection), newest last:{lines}")
+        format!("{held}\nLast refusals (moves, and the linking connection), newest last:{lines}")
     }
 }
 
@@ -1702,7 +1706,7 @@ mod tests {
             session: SessionId::new(9).unwrap(), restore: 1, life: 1,
         };
         let ours = line_refusal_line("2026-12-02 19:00:00", LineRefusal { serial: 1, status: 403, from_server: true, scope });
-        assert_eq!(ours, "2026-12-02 19:00:00 linking connection refused: status 403; the Nexus server's own refusal (unstamped)");
+        assert_eq!(ours, "2026-12-02 19:00:00 linking connection refused: status 403; the Nexus server's own refusal");
         let front = line_refusal_line("2026-12-02 19:00:01", LineRefusal { serial: 2, status: 403, from_server: false, scope });
         assert!(front.ends_with("status 403; not the Nexus server's own answer (a proxy's or a front's page)"));
         assert!(!front.contains('\n') && !front.contains("http"));

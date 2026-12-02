@@ -273,8 +273,10 @@ impl Client {
         self.line_supported() && self.app_session().is_some_and(|now| !now.offline && now.scope == scope)
     }
 
-    pub(super) fn answer_for_app(&mut self, endpoint: Endpoint, scope: AppScope, write: Option<write::Identity>, status: u16, body: &[u8], given: &Given, out: &mut Vec<Do>) -> AppResult {
-        if endpoint.sharing() && !self.sharing_current(scope) {
+    pub(super) fn answer_for_app(&mut self, endpoint: Endpoint, scope: AppScope, write: Option<write::Identity>, status: u16, body: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) -> AppResult {
+        if endpoint.sharing() && if from.current { !self.sharing_current(scope) } else {
+            self.app_session().is_none_or(|now| now.scope != scope)
+        } {
             return AppResult::Stopped;
         }
         let (answer, scoped) = endpoint.answer(status, body, scope);
@@ -293,7 +295,7 @@ impl Client {
             return AppResult::Stopped;
         }
         let account_off = endpoint.sharing() && matches!(answer, Outcome::Refused(Why::AccountOff, _));
-        match self.common(answer, given, out) {
+        match self.common(answer, from, given, out) {
             None => AppResult::Stopped,
             Some(_) if !scoped || account_off => AppResult::Stopped,
             Some(Outcome::Nothing) => AppResult::Invalid,

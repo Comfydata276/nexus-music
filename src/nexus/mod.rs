@@ -8,64 +8,18 @@
 //! track the account for it; and `--nexus-probe` is not obeyed (the app starts as it would
 //! with any argument it does not know).
 //!
-//! At this stage (slice W1) it is an empty shell, and does one thing: for the account the
-//! window has published it asks the backend's `hello`, and says under Settings, Account,
-//! whether there is a Nexus server at that address. It reads, sends and keeps nothing else:
-//! no sign-in, no plays, no file.
+//! An account's Settings row refreshes its origin on the account machine's check
+//! schedule. The window only requests a check. Its result is posted to the window
+//! for the currently published origin. Scheduled checks, sign-in, and reconnects
+//! all share the same per-origin floor and transport.
 //!
-//! **When it asks.** Five seconds after an account is published (not on the window's first
-//! tick), then an hour after each answer, for as long as the account is in use. That goes on
-//! while the window is hidden in the notification area; nothing wakes a sleeping PC for it.
-//! Not while Offline mode is on (it looks again a minute later), and never for an address
-//! that is not HTTPS (`proto::hello_url`), for which the row says "None found" at once.
-//!
-//! **A look is dispatched on the window's thread, and that is the boundary.** At that moment
-//! the account the window publishes must be the one the look is for, and Offline mode must be
-//! off; a look dispatched is a look started, whatever happens on the window afterwards, and
-//! its answer is shown only if, when it comes back to the window's thread, that account is
-//! still published (and its generation still the one in use) and Offline mode is still off.
-//! The row is shown only while the account it was set for is signed in.
-//!
-//! **How it asks: in a process of its own, under one deadline.** Each look runs this same
-//! program (the file it was started from, unchanged since) again with exactly two arguments,
-//! `--nexus-probe <address>`, and no standard input, output or error. That process makes one
-//! agent, sends one `GET`, and says what it found by its exit status alone: [`FOUND`],
-//! [`NO_BACKEND`]; anything else is no answer. The component's supervisor, a thread of its
-//! own, gives it [`DEADLINE`] from before it is started: whatever it is doing then (being
-//! started, a name look-up, a forward proxy, connecting, TLS and the certificate check, the
-//! headers or the body) it is killed, and reaped for at most [`REAP`] without ever blocking;
-//! an answer that comes after the deadline is no answer. When the app quits, a look still
-//! running is killed and reaped the same way ([`shutdown`]). So:
-//!
-//! - a panic, which the shipped build turns into an abort (`panic = "abort"` in Cargo.toml),
-//!   ends that look and never this process;
-//! - nothing a look waits on outlives the deadline: the process, its threads (ureq's own for
-//!   a timed name look-up among them), its connection and its pool go with it;
-//! - one look is one request on the wire: a fresh process has no connection to reuse, and
-//!   ureq sends again only by following a redirect, which is switched off.
-//!
-//! What the look's process is given: the environment (a forward proxy's variables are
-//! honoured, as by the app; Windows needs its own variables to reach the network), the
-//! current folder, and on Unix no descriptor but the three standard ones, all `/dev/null`
-//! (Rust opens every other with close-on-exec). On Windows, Rust's standard library makes
-//! the handles it opens not inheritable and starts the process with no console window
-//! (`CREATE_NO_WINDOW`); which other handles it inherits is to be checked there (README).
-//!
-//! **Nothing that plays, queues, downloads or counts music waits for it** (design 5):
-//!
-//! - It is not made by the controller, and nothing on those paths names it (a test below
-//!   reads their source). `main` installs it after the controller is made.
-//! - On the window's thread it does only this: reads three properties of the window and
-//!   whether Offline mode is on (`try_borrow` of the settings: busy counts as on), arms a
-//!   timer, starts a thread, and sets its own row. Nothing waits for the thread.
-//! - It reaches the rest of the app through one seam: the row under Settings
-//!   (`Settings.nexus-server`, for `Settings.nexus-for`), which it sets and nothing else reads.
+//! The explicit probe mode remains available for the inspection rig. Its isolated
+//! child can be killed if DNS, TLS or HTTP runs over the deadline.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -134,7 +88,6 @@ thread_local! {
 }
 
 /// A look is running (of any account): one at a time.
-static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// The look's process while it runs: the supervisor's, and `shutdown`'s at the app's end.
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 /// This program's own file as it was when the component was installed: a look is only ever
@@ -204,11 +157,16 @@ pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, Opt
     signin::link_account()
 }
 
-/// What Connect shows, as core says (W28): hidden, today's panel, or why it can't link.
+/// How many times the line's clock held back on a wake left due (C37); zero normally.
+pub(crate) fn line_clock_held_back() -> u64 {
+    signin::LINE_CLOCK_HELD_BACK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn line_refusal() -> Option<nexus_core::nexus::client::LineRefusal> {
     signin::line_refusal()
 }
 
+/// What Connect shows, as core says (W28): hidden, today's panel, or why it can't link.
 pub(crate) fn connect_shows(offline_here: bool) -> nexus_core::nexus::client::ConnectShows {
     signin::connect_shows(offline_here)
 }
@@ -406,7 +364,7 @@ fn due(ui: &ui::MainWindow, generation: u64) {
     // The account published now, which a change of account may not yet have told us of.
     let ours = published(ui) == account || test_var("NEXUS_TEST_SABOTAGE_NO_GENERATION").is_some();
     let offline = offline() && test_var("NEXUS_TEST_SABOTAGE_NO_OFFLINE").is_none();
-    match decide(true, ours, offline, IN_FLIGHT.load(Ordering::SeqCst)) {
+    match decide(true, ours, offline, false) {
         Dispatch::NotOurs => {
             note(format_args!("not-ours {generation}"));
             // The window has published another account: follow it now.
@@ -418,20 +376,11 @@ fn due(ui: &ui::MainWindow, generation: u64) {
         }
         Dispatch::Busy => schedule(ui, generation, test_ms("NEXUS_TEST_PROBE_AGAIN_MS").unwrap_or(BUSY)),
         Dispatch::Go => {
-            IN_FLIGHT.store(true, Ordering::SeqCst);
             note(format_args!("dispatch {generation} offline=false"));
-            let weak = ui.as_weak();
-            let started = std::thread::Builder::new().name("nexus-probe".into()).spawn(move || {
-                hold_for_tests();
-                let outcome = supervise(&url, generation, deadline());
-                IN_FLIGHT.store(false, Ordering::SeqCst);
-                hold_result_for_tests(outcome);
-                let _ = weak.upgrade_in_event_loop(move |ui| commit(&ui, generation, &account, &url, outcome));
-            });
-            if started.is_err() {
-                IN_FLIGHT.store(false, Ordering::SeqCst);
-                schedule(ui, generation, later());
+            if let Some(origin) = url.strip_suffix(proto::HELLO) {
+                signin::tell(nexus_core::nexus::client::Happened::Look { origin: origin.to_owned() });
             }
+            schedule(ui, generation, again());
         }
     }
 }
@@ -458,9 +407,18 @@ fn commit(ui: &ui::MainWindow, generation: u64, account: &str, url: &str, outcom
     settings.set_nexus_for(if sabotaged { published(ui) } else { account.to_string() }.into());
     note(format_args!("shown {generation} {outcome:?}"));
     schedule(ui, generation, again());
-    if !sabotaged {
-        signin::after_look(url, outcome == Outcome::Found);
-    }
+}
+
+pub(super) fn observed_check(url: &str, found: Option<bool>) {
+    let Some((generation, account)) = RUNNING.with(|running| running.borrow().as_ref()
+        .filter(|running| running.url.as_deref() == Some(url))
+        .map(|running| (running.generation, running.account.clone()))) else { return };
+    let outcome = match found {
+        Some(true) => Outcome::Found,
+        Some(false) => Outcome::NoBackend,
+        None => Outcome::NoAnswer,
+    };
+    crate::controller::with(|ctl| commit(&ctl.ui, generation, &account, url, outcome));
 }
 
 /// Whether Offline mode is switched on, as the controller's settings have it (the window's
@@ -728,7 +686,7 @@ fn fds_for_tests() {
 
 /// `NEXUS_TEST_HOLD_NEXUS=<file>`: the look's thread is held in a call that never returns,
 /// after writing which thread it is to the file.
-fn hold_for_tests() {
+pub(super) fn hold_for_tests() {
     if let Some(path) = test_var("NEXUS_TEST_HOLD_NEXUS") {
         let thread = std::fs::read_link("/proc/thread-self").map(|link| link.display().to_string()).unwrap_or_default();
         let _ = std::fs::write(path, thread);
@@ -740,8 +698,8 @@ fn hold_for_tests() {
 
 /// `NEXUS_TEST_HOLD_NEXUS_RESULT=<file>`: a look that found the backend waits, before its
 /// answer is handed to the window, until the file exists (and says so in `<file>.waiting`).
-fn hold_result_for_tests(outcome: Outcome) {
-    if let (Some(path), Outcome::Found) = (test_var("NEXUS_TEST_HOLD_NEXUS_RESULT"), outcome) {
+pub(super) fn hold_result_for_tests(found: bool) {
+    if let (Some(path), true) = (test_var("NEXUS_TEST_HOLD_NEXUS_RESULT"), found) {
         let _ = std::fs::write(format!("{path}.waiting"), "");
         while std::fs::metadata(&path).is_err() {
             std::thread::sleep(Duration::from_millis(50));

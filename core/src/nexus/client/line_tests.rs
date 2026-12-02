@@ -48,21 +48,90 @@ fn start_saved_as(client: &mut Client, account: u64, kind: DeviceKind) -> Vec<Do
 }
 
 fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
-    let effects = start_saved(client, account);
+    start_as(client, account, supports_live, DeviceKind::Phone)
+}
+
+fn start_as(client: &mut Client, account: u64, supports_live: bool, kind: DeviceKind) -> AppScope {
+    // This fixture stands for a completed sign-in. Pace before asking its hello;
+    // the start_saved fixture exercises an actual unverified cold start.
+    for state in client.origins.values_mut() {
+        state.next_hello = 0;
+    }
+    let mut effects = start_saved_as(client, account, kind);
+    if !client.app_session().unwrap().verified && !effects.iter().any(|thing| matches!(thing, Do::Ask(ask) if ask.url.ends_with(proto::HELLO))) {
+        effects.extend(client.happened_with_line(Happened::Wake, client.line_clock(), &given()).things);
+    }
     if let Some(ask) = effects.iter().find_map(|effect| match effect {
         Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
         _ => None,
     }) {
         let has = if supports_live { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
         let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), client.app_session().unwrap().scope.backend, SPEAKS, has).unwrap();
-        client.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, &given());
+        let replied = client.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, &given());
+        // This fixture is about the line. Its ordinary startup reads finish at the
+        // same time so their request deadlines do not age into a simulated outage.
+        let scope = client.app_session().unwrap().scope;
+        let receipt = || Receipt {
+            stamp: account::Stamp { backend: scope.backend, account: scope.account, restore: scope.restore,
+                life: scope.life, change: 1, tag: account::StampTag::from_bytes([1; 32]) },
+            music_login_count: 0,
+        };
+        for effect in replied {
+            let Do::Ask(ask) = effect else { continue };
+            let (status, bytes) = if ask.url.ends_with(account::LIST_DEVICES) {
+                let reply = Reply::Done { result: DevicePage::new(Vec::new(), false).unwrap(), receipt: receipt() };
+                (reply.status(), serde_json::to_vec(&reply).unwrap())
+            } else if ask.url.ends_with(account::MUSIC_LOGIN) {
+                let reply = Reply::Done { result: MusicLoginResult::NoneSetYet, receipt: receipt() };
+                (reply.status(), serde_json::to_vec(&reply).unwrap())
+            } else {
+                continue;
+            };
+            client.happened(Happened::Answered { ask: ask.id, status, body: AnswerBody::new(bytes).with_backend(Some(scope.backend)) }, &given());
+        }
     }
+    let origin = client.active_origin().unwrap().to_owned();
+    client.origins.get_mut(&origin).unwrap().next_hello = 0;
     let session = client.app_session().unwrap();
     assert!(session.verified);
     session.scope
 }
 
 fn drive(client: &mut Client, at_ms: u64, event: LineEvent) -> LineUpdate {
+    let mut update = client.line_happened(event, at_ms, &given());
+    answer_checks(client, at_ms, &mut update);
+    update
+}
+
+/// C37: after a failure the line's opening waits for a hello that names our backend. In these
+/// tests (about the line's own schedule) our server answers it at once, as it did when the
+/// opening went at once; C37's own tests answer, fail or hold it by hand with `drive_raw`.
+fn answer_checks(client: &mut Client, at_ms: u64, update: &mut LineUpdate) {
+    let owed = |client: &Client, id: u64| !client.active_confirmed() && client.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.id == id && matches!(flight.what, Purpose::Verify { .. })));
+    while let Some(ask) = update.things.iter().find_map(|thing| match thing {
+        Do::Ask(ask) if owed(client, ask.id) => Some(ask.id),
+        _ => None,
+    }) {
+        update.things.retain(|thing| !matches!(thing, Do::Ask(asked) if asked.id == ask));
+        let Some(session) = client.app_session() else { return };
+        let has = if client.line_supported() { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
+        let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), session.scope.backend, SPEAKS, has).unwrap();
+        let more = client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, at_ms, &given());
+        update.effects.extend(more.effects);
+        update.things.extend(more.things);
+        update.next_ms = more.next_ms;
+    }
+}
+
+/// C37 (the review's M3): our server answers, at once, the hello owed after Offline or the
+/// network coming back; what that answer makes (the line's opening) is in the update.
+fn confirm(client: &mut Client, at_ms: u64, mut update: LineUpdate) -> LineUpdate {
+    answer_checks(client, at_ms, &mut update);
+    update
+}
+
+#[allow(dead_code)]
+fn drive_raw(client: &mut Client, at_ms: u64, event: LineEvent) -> LineUpdate {
     client.line_happened(event, at_ms, &given())
 }
 
@@ -90,7 +159,8 @@ fn text(client: &mut Client, line: LineId, at_ms: u64, bytes: &[u8]) -> LineUpda
 
 fn upgrade(client: &mut Client, permit: LinePermit, at_ms: u64) {
     assert!(matches!(client.waits_for_line(permit, at_ms), Some(LineSend::Upgrade(_))));
-    drive(client, at_ms, LineEvent::Upgraded { line: permit.line });
+    let backend = client.app_session().unwrap().scope.backend;
+    drive(client, at_ms, LineEvent::IdentifiedUpgrade { line: permit.line, backend });
 }
 
 fn ready(client: &mut Client, permit: LinePermit, at_ms: u64) -> LineUpdate {
@@ -254,11 +324,16 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
     }
     let retry = opening(&drive(&mut client, next, LineEvent::Tick { scope }));
     assert!(matches!(client.waits_for_line(retry, next), Some(LineSend::Upgrade(_))));
-    let unavailable = drive(&mut client, next + 1, LineEvent::Rejected { line: retry.line, status: 404, body: AnswerBody::new(Vec::new()) });
+    // (Raw: the hello it asks is also the check owed after the losses above, C37.)
+    let unavailable = drive_raw(&mut client, next + 1, LineEvent::Rejected { line: retry.line, status: 404, body: AnswerBody::new(Vec::new()) });
     assert!(cancelled(&unavailable, retry.line));
-    assert!(matches!(unavailable.things.as_slice(), [Do::Ask(ask)] if ask.url.ends_with(proto::HELLO)));
-    // C27: asked for again on the back-off until the hello says the server no longer links.
-    assert_eq!(unavailable.next_ms, Some(next + 1 + line::REOPEN_MAX_MS));
+    assert!(unavailable.things.is_empty());
+    let check_due = unavailable.next_ms.expect("the paced hello");
+    assert_eq!(check_due, next + HELLO_FLOOR_MS);
+    let check = drive_raw(&mut client, check_due, LineEvent::Tick { scope });
+    assert!(matches!(check.things.as_slice(), [Do::Ask(ask)] if ask.url.ends_with(proto::HELLO) && ask.authorization.is_none()), "{:?}", check.things);
+    // C27: the retry remains due until the hello says the server no longer links.
+    assert!(client.line_look().reopen_at.is_some());
 }
 
 #[test]
@@ -307,7 +382,8 @@ fn expires_and_offline_stop_revoke_an_open_and_even_an_unsent_heartbeat() {
     assert!(!client.line_is_live(second.line, 30_101));
     assert!(client.waits_for_line(pulse, 30_101).is_none());
     assert_eq!(client.take_line_cancellation(), Some(second.line));
-    client.happened(Happened::Offline(false), &given());
+    let back = client.happened(Happened::Offline(false), &given());
+    confirm(&mut client, 30_101, LineUpdate { things: back, ..LineUpdate::default() });
     let third = opening(&drive(&mut client, 30_101, LineEvent::Reconnect { scope }));
     client.stop();
     assert!(client.waits_for_line(third, 30_101).is_none());
@@ -355,7 +431,11 @@ fn unsupported_backends_issue_nothing_and_an_unestablished_line_is_asked_for_aga
     assert!(!opens(&drive(&mut client, line::REOPEN_FIRST_MS, LineEvent::Tick { scope })));
     let again = opening(&drive(&mut client, 1 + line::REOPEN_FIRST_MS, LineEvent::Tick { scope }));
     drive(&mut client, 1_002, LineEvent::Closed { line: again.line });
-    assert!(opens(&drive(&mut client, 1_003, LineEvent::Reconnect { scope })), "a Reconnect still opens at once");
+    let at = 1_001 + HELLO_FLOOR_MS;
+    let reconnect = drive_raw(&mut client, at, LineEvent::Reconnect { scope });
+    assert!(!opens(&reconnect));
+    assert!(reconnect.things.iter().any(|effect| matches!(effect, Do::Ask(ask) if ask.url.ends_with(proto::HELLO))));
+    assert!(opens(&confirm(&mut client, at, reconnect)));
 }
 
 #[test]
@@ -469,7 +549,7 @@ fn upgrade_refusals_follow_the_account_machine_and_end_a_reopen_series() {
         let retry = opening(&drive(&mut client, 1_002, LineEvent::Tick { scope }));
         assert!(matches!(client.waits_for_line(retry, 1_002), Some(LineSend::Upgrade(_))));
         let status = refusal.status();
-        let body = AnswerBody::new(serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap());
+        let body = AnswerBody::new(serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap()).with_backend(Some(scope.backend));
         let update = drive(&mut client, 1_003, LineEvent::Rejected { line: retry.line, status, body });
         assert!(cancelled(&update, retry.line));
         assert_eq!(update.next_ms, None);
@@ -558,9 +638,10 @@ fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
     let refusals = [Refusal::Malformed, Refusal::NotDealtWith].map(|refusal| {
         (refusal.status(), serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap())
     });
+    let mut at = 1;
     for (status, body) in [proxy].into_iter().chain(refusals) {
-        assert!(matches!(client.waits_for_line(request, 1), Some(LineSend::Upgrade(_))));
-        let result = drive(&mut client, 2, LineEvent::Rejected { line: request.line, status, body: AnswerBody::new(body) });
+        assert!(matches!(client.waits_for_line(request, at), Some(LineSend::Upgrade(_))));
+        let result = drive(&mut client, at + 1, LineEvent::Rejected { line: request.line, status, body: AnswerBody::new(body) });
         assert!(cancelled(&result, request.line));
         assert!(result.things.is_empty());
         // C27: asked for again. C28: a refusal that will not change by itself is shown
@@ -570,7 +651,12 @@ fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
         assert!(client.line_look().reopen_at.is_some());
         assert!(matches!(client.live.as_ref().unwrap().reach, Reach::Up));
         assert_eq!(client.shown.as_ref(), Some(&baseline));
-        request = opening(&drive(&mut client, 3, LineEvent::Reconnect { scope }));
+        at += HELLO_FLOOR_MS;
+        let reconnect = drive(&mut client, at, LineEvent::Reconnect { scope });
+        request = if opens(&reconnect) { opening(&reconnect) } else {
+            at = reconnect.next_ms.unwrap();
+            opening(&drive(&mut client, at, LineEvent::Tick { scope }))
+        };
     }
 }
 
@@ -582,7 +668,7 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
     assert!(!opens(&initial) && fetches(&initial).is_empty());
 
     fn hello_ask(update: LineUpdate) -> u64 {
-        let [Do::Ask(ask)] = update.things.as_slice() else { panic!("one verification ask") };
+        let [Do::Ask(ask)] = update.things.as_slice() else { panic!("one verification ask: {:?}", update.things) };
         assert!(ask.url.ends_with(proto::HELLO) && ask.authorization.is_none());
         ask.id
     }
@@ -593,7 +679,7 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
         client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, at, &given())
     };
 
-    let ask = hello_ask(drive(&mut client, 1, LineEvent::CheckHello { scope }));
+    let ask = hello_ask(drive_raw(&mut client, 1, LineEvent::CheckHello { scope }));
     assert!(drive(&mut client, 2, LineEvent::CheckHello { scope }).things.is_empty());
     let gained = answer(&mut client, ask, 3, true);
     let permit = opening(&gained);
@@ -603,9 +689,15 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
     let refused = drive(&mut client, 5, LineEvent::Rejected { line: permit.line, status: 404, body: AnswerBody::new(Vec::new()) });
     assert!(cancelled(&refused, permit.line));
     assert!(refused.things.is_empty(), "an upgrade and sharing 404 share the budget");
-    let next_check = 1 + line::RECONCILE_MS;
-    assert!(drive(&mut client, next_check - 1, LineEvent::Tick { scope }).things.is_empty());
-    let due = drive(&mut client, next_check, LineEvent::Tick { scope });
+    let reconcile = 1 + line::RECONCILE_MS;
+    // A due reopen and the periodic capability check can both want a hello.
+    // Neither gets a second slot while the other is out.
+    let mut next_check = reconcile - 1;
+    let mut due = drive_raw(&mut client, next_check, LineEvent::Tick { scope });
+    if due.things.is_empty() {
+        next_check = reconcile;
+        due = drive_raw(&mut client, next_check, LineEvent::Tick { scope });
+    }
     let lost = answer(&mut client, hello_ask(due), next_check + 2, false);
     assert!(lost.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unsupported, .. })));
     assert_eq!(lost.next_ms, None);
@@ -622,13 +714,13 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
     assert!(started.things.is_empty());
     assert_eq!(started.next_ms, Some(first_due));
     assert!(drive(&mut client, first_due - 1, LineEvent::Refresh { scope }).things.is_empty());
-    let first_check = drive(&mut client, first_due, LineEvent::Tick { scope });
+    let first_check = drive_raw(&mut client, first_due, LineEvent::Tick { scope });
     let second_due = first_due + line::RECONCILE_MS;
-    assert_eq!(first_check.next_ms, Some(second_due));
+    assert_eq!(first_check.next_ms, Some(first_due + HELLO_WITHIN_MS + DISPATCH_ROOM_MS));
     let still_missing = answer(&mut client, hello_ask(first_check), first_due + 1, false);
     assert_eq!(still_missing.next_ms, Some(second_due));
     assert!(drive(&mut client, second_due - 1, LineEvent::Tick { scope }).things.is_empty());
-    let ask = hello_ask(drive(&mut client, second_due, LineEvent::Tick { scope }));
+    let ask = hello_ask(drive_raw(&mut client, second_due, LineEvent::Tick { scope }));
     let regained = answer(&mut client, ask, second_due + 1, true);
     assert_ne!(opening(&regained).line, permit.line);
     assert_eq!(fetches(&regained).len(), 3);
@@ -639,22 +731,19 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
 fn only_an_idle_pc_with_steering_keeps_checking_for_linking_without_waiting_edits() {
     for (kind, steering, checks) in [(DeviceKind::Pc, true, true), (DeviceKind::Pc, false, false), (DeviceKind::Phone, true, false)] {
         let mut client = Client::default();
-        let start = start_saved_as(&mut client, 10, kind);
-        let scope = client.app_session().unwrap().scope;
-        let ask = start.iter().find_map(|step| match step { Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id), _ => None }).unwrap();
+        let scope = start_as(&mut client, 10, false, kind);
         let answer = |client: &mut Client, ask, at, has: &[&str]| {
             let hello = proto::Hello::new(Version::parse("0.1.0").unwrap(), scope.backend, SPEAKS, has).unwrap();
             client.happened_with_line(Happened::Answered {
                 ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()),
             }, at, &given())
         };
-        answer(&mut client, ask, 0, &[proto::HAS_ACCOUNTS]);
         let unavailable = drive(&mut client, 0, LineEvent::Configure {
             scope, steering, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: Default::default(),
         });
         assert_eq!(unavailable.next_ms, checks.then_some(line::RECONCILE_MS));
         assert!(drive(&mut client, line::RECONCILE_MS - 1, LineEvent::Tick { scope }).things.is_empty());
-        let first = drive(&mut client, line::RECONCILE_MS, LineEvent::Tick { scope });
+        let first = drive_raw(&mut client, line::RECONCILE_MS, LineEvent::Tick { scope });
         if !checks {
             assert!(first.things.is_empty());
             continue;
@@ -662,7 +751,7 @@ fn only_an_idle_pc_with_steering_keeps_checking_for_linking_without_waiting_edit
         let [Do::Ask(ask)] = first.things.as_slice() else { panic!("one scoped hello") };
         let still_off = answer(&mut client, ask.id, line::RECONCILE_MS + 1, &[proto::HAS_ACCOUNTS]);
         assert_eq!(still_off.next_ms, Some(2 * line::RECONCILE_MS));
-        let next = drive(&mut client, 2 * line::RECONCILE_MS, LineEvent::Tick { scope });
+        let next = drive_raw(&mut client, 2 * line::RECONCILE_MS, LineEvent::Tick { scope });
         let [Do::Ask(ask)] = next.things.as_slice() else { panic!("one scoped hello") };
         let regained = answer(&mut client, ask.id, 2 * line::RECONCILE_MS + 1, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]);
         assert!(opens(&regained));
@@ -697,18 +786,28 @@ fn ordinary_hello_offline_and_network_calls_drive_status_and_the_next_wake() {
     assert!(offline["line"]["next_ms"].is_null());
     assert!(!client.line_is_live(first.line, 30));
 
-    let online = ordinary(&mut client, json!({"offline":false}), 40);
-    let second: LinePermit = serde_json::from_value(online["line"]["effects"][0]["open"]["permit"].clone()).unwrap();
+    // C37 (M3): after Offline, the hello first (no secret), then the line on its answer.
+    let online = ordinary(&mut client, json!({"offline":false}), 1_020);
+    assert!(online["line"]["effects"].as_array().unwrap().iter().all(|effect| effect.get("open").is_none()));
+    let check = online["line"]["things"].as_array().or(online["do"].as_array()).unwrap().iter()
+        .find_map(|thing| thing.get("ask").filter(|ask| ask["url"].as_str().unwrap().ends_with(proto::HELLO))).expect("the hello")["id"].as_u64().unwrap();
+    let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), scope.backend, SPEAKS, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]).unwrap();
+    let answered = client.happened_with_line(Happened::Answered { ask: check, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, 1_021, &given());
+    let second = opening(&answered);
     assert_ne!(first.line, second.line);
-    assert_eq!(online["line"]["next_ms"], 40 + line::OPEN_WITHIN_MS);
-    assert_eq!(online["line"]["effects"].as_array().unwrap().iter().filter(|effect| effect.get("fetch").is_some()).count(), 3);
+    assert_eq!(answered.next_ms, Some(1_021 + line::OPEN_WITHIN_MS));
+    assert_eq!(fetches(&answered).len(), 3);
 
-    let down = client.happened_with_line(Happened::Network { up: false }, 50, &given());
+    let down = client.happened_with_line(Happened::Network { up: false }, 1_030, &given());
     assert!(cancelled(&down, second.line));
-    assert_eq!(down.next_ms, None);
-    let up = client.happened_with_line(Happened::Network { up: true }, 60, &given());
+    // Any previously sent HTTP request retains its finite collection deadline.
+    assert_eq!(down.next_ms, Some(1_021 + CALL_WITHIN_MS + DISPATCH_ROOM_MS));
+    // C37 (M3): the network back after a real loss: the hello first, the line on its answer.
+    let up = client.happened_with_line(Happened::Network { up: true }, 2_021, &given());
+    assert!(!opens(&up));
+    let up = confirm(&mut client, 2_021, up);
     assert_ne!(opening(&up).line, second.line);
-    assert_eq!(up.next_ms, Some(60 + line::OPEN_WITHIN_MS));
+    assert_eq!(up.next_ms, Some(2_021 + line::OPEN_WITHIN_MS));
 }
 
 #[test]
@@ -872,37 +971,58 @@ mod connect_shows_tests;
 #[path = "recheck_tests.rs"]
 mod recheck_tests;
 
-/// C37 R4: switching Offline off is the person's act: the line opens at once, and the damping
-/// of young losses from before is reset, so a line that then dies young is back in a second, not
-/// after the old count's 2 to 60 seconds.
+/// C37: after the line is lost, its reopening first asks a hello (no secret) and opens only when
+/// that names our backend, in the same step as the answer; a check that fails counts as the
+/// opening's failure, on the same back-off; another backend: no opening at all.
 #[test]
-fn offline_off_opens_the_line_at_once_with_the_damping_reset() {
+fn c37_a_lost_line_reopens_only_after_a_fresh_check() {
+    let hello_in = |update: &LineUpdate| update.things.iter().find_map(|thing| match thing {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some((ask.id, ask.authorization.is_none())),
+        _ => None,
+    });
+    let answer = |client: &mut Client, ask: u64, at: u64, backend: BackendId| {
+        let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]).unwrap();
+        client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, at, &given())
+    };
     let mut client = Client::default();
     let scope = start(&mut client, 10, true);
-    let mut permit = opening(&configure(&mut client, scope, false, u64::MAX));
-    let mut at = 1;
-    // Three lines that came back whole (Ready over 5 s) and died within the minute: damped.
-    for _ in 0..3 {
-        ready(&mut client, permit, at);
-        at += line::REOPEN_SETTLED_MS + 1_000;
-        drive(&mut client, at, LineEvent::Closed { line: permit.line });
-        let due = client.line_look().reopen_at.unwrap();
-        at = due;
-        permit = opening(&drive(&mut client, at, LineEvent::Tick { scope }));
-    }
-    ready(&mut client, permit, at);
-    // Offline on, then off: the line at once.
-    at += 1_000;
-    client.happened_with_line(Happened::Offline(true), at, &given());
-    at += 2_000;
-    let back = client.happened_with_line(Happened::Offline(false), at, &given());
-    let again = opening(&back);
-    // It comes back whole and dies young: back in a second, as a first young loss is.
-    ready(&mut client, again, at);
-    at += line::REOPEN_SETTLED_MS + 1_000;
-    drive(&mut client, at, LineEvent::Closed { line: again.line });
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    drive_raw(&mut client, 2, LineEvent::Closed { line: open.line });
     let due = client.line_look().reopen_at.unwrap();
-    assert!(due - at <= line::REOPEN_FIRST_MS, "the damping from before Offline is gone: {} ms", due - at);
+    // Due: the check, not the opening.
+    let at_due = drive_raw(&mut client, due, LineEvent::Tick { scope });
+    assert!(!opens(&at_due));
+    let (check, plain) = hello_in(&at_due).expect("the check in the opening's place");
+    assert!(plain, "the check carries nothing");
+    assert!(client.line_look().checking);
+    // The passed due time is not a wake while the check is out (C37's walk: the app's clock
+    // spun on it).
+    assert!(at_due.next_ms.is_none_or(|next| next > due), "{:?} at {due}", at_due.next_ms);
+    assert!(drive_raw(&mut client, due + 1, LineEvent::Tick { scope }).next_ms.is_none_or(|next| next > due + 1));
+    // Its failure: the opening's failure, on the line's back-off (as a failed open would be).
+    client.happened_with_line(Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } }, due + 5, &given());
+    let next = client.line_look().reopen_at.expect("the back-off goes on");
+    assert_eq!(next, due + 5 + 2 * line::REOPEN_FIRST_MS);
+    // Next time: ours answers, and the line opens in that same step.
+    let again = drive_raw(&mut client, next, LineEvent::Tick { scope });
+    let (check, _) = hello_in(&again).expect("asked again");
+    let confirmed = answer(&mut client, check, next + 3, scope.backend);
+    assert!(opens(&confirmed), "opened on the answer: {:?}", confirmed.effects);
+
+    // Another backend answers the check: no opening, now or later.
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    drive_raw(&mut client, 2, LineEvent::Closed { line: open.line });
+    let due = client.line_look().reopen_at.unwrap();
+    let (check, _) = hello_in(&drive_raw(&mut client, due, LineEvent::Tick { scope })).unwrap();
+    let other = answer(&mut client, check, due + 3, BackendId::from_bytes([0x5a; 16]));
+    assert!(!opens(&other));
+    for at in [due + 10_000, due + 120_000, due + 1_000_000] {
+        assert!(!opens(&drive_raw(&mut client, at, LineEvent::Tick { scope })), "no opening to another server");
+    }
 }
 
 /// C37 R5: a refusal that will not change by itself (C28) shows its reason in Connect at once
@@ -946,4 +1066,113 @@ fn c37_a_refused_line_says_so_in_connect_and_is_recorded() {
     assert!(client.line_refusal().unwrap().scope.same_session(scope));
     client.happened(Happened::Pressed(Press::SignOut), &given());
     assert!(client.line_refusal().is_none(), "not given once signed out, nor to the next account");
+}
+
+/// C37 R4: switching Offline off is the person's act: the line opens at once, and the damping
+/// of young losses from before is reset, so a line that then dies young is back in a second, not
+/// after the old count's 2 to 60 seconds.
+#[test]
+fn offline_off_opens_the_line_at_once_with_the_damping_reset() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let mut permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    let mut at = 1;
+    // Three lines that came back whole (Ready over 5 s) and died within the minute: damped.
+    for _ in 0..3 {
+        ready(&mut client, permit, at);
+        at += line::REOPEN_SETTLED_MS + 1_000;
+        drive(&mut client, at, LineEvent::Closed { line: permit.line });
+        let due = client.line_look().reopen_at.unwrap();
+        at = due;
+        permit = opening(&drive(&mut client, at, LineEvent::Tick { scope }));
+    }
+    ready(&mut client, permit, at);
+    // Offline on, then off: the line at once.
+    at += 1_000;
+    client.happened_with_line(Happened::Offline(true), at, &given());
+    at += 2_000;
+    // The hello at once (M3), no opening before its answer; the line the moment it answers.
+    let back = client.happened_with_line(Happened::Offline(false), at, &given());
+    assert!(!opens(&back), "no secret before the hello");
+    assert!(back.things.iter().any(|thing| matches!(thing, Do::Ask(ask) if ask.url.ends_with(proto::HELLO) && ask.authorization.is_none())));
+    let back = confirm(&mut client, at, back);
+    let again = opening(&back);
+    // It comes back whole and dies young: back in a second, as a first young loss is.
+    ready(&mut client, again, at);
+    at += line::REOPEN_SETTLED_MS + 1_000;
+    drive(&mut client, at, LineEvent::Closed { line: again.line });
+    let due = client.line_look().reopen_at.unwrap();
+    assert!(due - at <= line::REOPEN_FIRST_MS, "the damping from before Offline is gone: {} ms", due - at);
+}
+
+/// C37 (the review's M4): the upgrade is checked against the hold as it is written: a call that
+/// fails while the connection is being made owes a check, and the upgrade with the session does
+/// not go.
+#[test]
+fn m4_a_failure_during_the_connect_stops_the_upgrade() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    let list = a_call_out(&mut client);
+    client.happened(Happened::Failed { ask: list, failure: Failure { how: How::Connect, inside: None, permission: None } }, &given());
+    assert!(client.waits_for_line(permit, 5).is_none(), "no upgrade with the session after the failure");
+}
+
+/// C37 (the review's M3): after a real loss of the network (a sleep), a call carrying the
+/// session waits for a fresh hello, as after a failure.
+#[test]
+fn m3_the_network_back_owes_a_check() {
+    let mut client = Client::default();
+    let _scope = start(&mut client, 10, true);
+    assert!(client.active_confirmed(), "confirmed at the start");
+    // The list the start asked is answered, so it can be asked again.
+    let out = a_call_out(&mut client);
+    client.happened(Happened::Answered { ask: out, status: 503, body: AnswerBody::new(Vec::new()) }, &given());
+    let check = client.live.as_ref().unwrap().flight.iter().find(|flight| matches!(flight.what, Purpose::Verify { .. })).map(|flight| flight.id);
+    let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), client.app_session().unwrap().scope.backend, SPEAKS, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]).unwrap();
+    if let Some(check) = check {
+        client.happened(Happened::Answered { ask: check, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, &given());
+    }
+    let origin = client.active_origin().unwrap().to_owned();
+    let backend = client.app_session().unwrap().scope.backend;
+    client.observed_hello(&origin, backend);
+    client.happened(Happened::Network { up: false }, &given());
+    client.happened(Happened::Network { up: true }, &given());
+    assert!(!client.active_confirmed(), "a real loss of the network owes a check");
+    let out = client.happened(Happened::Pressed(Press::OpenDevices), &given());
+    assert!(!out.iter().any(|thing| matches!(thing, Do::Ask(ask) if ask.url.ends_with(account::LIST_DEVICES))), "held: {out:?}");
+}
+
+/// A call the client has out now (asking the devices list if none is).
+fn a_call_out(client: &mut Client) -> u64 {
+    let out = |client: &Client| client.live.as_ref().unwrap().flight.iter()
+        .find(|flight| flight.held.is_none() && !matches!(flight.what, Purpose::Verify { .. } | Purpose::Hello(_))).map(|flight| flight.id);
+    if let Some(id) = out(client) {
+        return id;
+    }
+    client.happened(Happened::Pressed(Press::OpenDevices), &given());
+    out(client).expect("a call out")
+}
+
+/// A long idle period owes a check before the first authenticated call.
+#[test]
+fn m3_after_a_sleep_the_first_press_waits_for_a_check() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    // Whatever the start asked has ended, so the press below asks the list again.
+    let out: Vec<u64> = client.live.as_ref().unwrap().flight.iter().map(|flight| flight.id).collect();
+    for ask in out {
+        client.happened_with_line(Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } }, 2, &given());
+    }
+    let origin = client.active_origin().unwrap().to_owned();
+    let backend = client.app_session().unwrap().scope.backend;
+    client.observed_hello(&origin, backend);
+    client.live.as_mut().unwrap().flight.clear();
+    // Asleep for an hour: nothing at all happens. Then the person opens the devices list.
+    let woke = 2 + 3_600_000;
+    let out = client.happened_with_line(Happened::Pressed(Press::OpenDevices), woke, &given());
+    assert!(!out.things.iter().any(|thing| matches!(thing, Do::Ask(ask) if ask.authorization.is_some())), "no session before the check: {:?}", out.things);
+    assert!(out.things.iter().any(|thing| matches!(thing, Do::Ask(ask) if ask.url.ends_with(proto::HELLO))), "{:?} {:?}", out.things, client.live.as_ref().unwrap().flight.iter().map(|f| (f.id, f.held.is_some())).collect::<Vec<_>>());
 }

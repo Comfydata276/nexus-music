@@ -58,6 +58,7 @@ use crate::config::{self, SignedIn};
 use crate::ui;
 
 mod app_calls;
+mod boundaries;
 
 /// Where this device's own secret is kept.
 const DEVICE: &str = "nexus-device";
@@ -97,13 +98,15 @@ struct Machine {
     /// How many steps have given a list: each list's number ([`Batch::made`]).
     made: u64,
     line: Option<live::Driver>,
+    hold_wake_until: Option<u64>,
+    boundaries: boundaries::Sample,
     /// The app session as the last list carried it: a step that changes only it (core's
     /// "checking", turning by time on a line tick) still gives a list, so it is published (C34).
     session: Option<core::AppSession>,
 }
 
 static MACHINE: LazyLock<Mutex<Machine>> =
-    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, session: None }));
+    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None }));
 
 static LINE_WAKE: Condvar = Condvar::new();
 
@@ -119,19 +122,16 @@ impl Machine {
     }
 }
 
+/// How many times the line's clock found its wake still due after a step and held back (a
+/// fault in core's next time, C37): shown in Diagnostics' linking part when not zero.
+pub(super) static LINE_CLOCK_HELD_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn line_clock() {
     let mut machine = machine();
     while !NOT_KEPT.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) {
-        let wake = machine.line.as_ref().and_then(live::Driver::wake);
-        if let Some((scope, at)) = wake {
-            let now = live::now_ms();
-            if now >= at {
-                line_step(&mut machine, LineEvent::Tick { scope }, now);
-                continue;
-            }
-            // Recheck the boot clock after suspend, even on platforms whose condition
-            // variable timeout counts only awake time.
-            let wait = Duration::from_millis((at - now).min(1000));
+        let now = live::now_ms();
+        if let Some(at) = drive_due(&mut machine, now) {
+            let wait = Duration::from_millis(at.saturating_sub(now).min(1_000));
             machine = LINE_WAKE.wait_timeout(machine, wait).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         } else {
             machine = LINE_WAKE.wait(machine).unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -139,15 +139,51 @@ fn line_clock() {
     }
 }
 
-/// Drive an elapsed core deadline and give the socket worker the next wait time.
+/// Both deadline consumers share the same absolute retry time.
+fn drive_due(machine: &mut Machine, now: u64) -> Option<u64> {
+    sample_boundaries(machine, now);
+    let next = machine.client.next_line_ms();
+    if next.is_none_or(|at| at > now) {
+        machine.hold_wake_until = None;
+        return next;
+    }
+    if let Some(retry) = machine.hold_wake_until.filter(|retry| now < *retry) {
+        return Some(retry);
+    }
+    account_step(machine, Happened::Wake, now, Cause::Other);
+    let next = machine.client.next_line_ms();
+    if next.is_some_and(|at| at <= now) {
+        if machine.hold_wake_until.is_none() {
+            LINE_CLOCK_HELD_BACK.fetch_add(1, Ordering::Relaxed);
+            super::trace(format_args!("linking: core left the wake due; retrying no sooner than 250 ms"));
+        }
+        let retry = now.saturating_add(250);
+        machine.hold_wake_until = Some(retry);
+        Some(retry)
+    } else {
+        machine.hold_wake_until = None;
+        next
+    }
+}
+
 pub(super) fn line_deadline() -> Option<u64> {
     let mut machine = machine();
-    let (scope, due) = machine.line.as_ref()?.wake()?;
-    let now = live::now_ms();
-    if due <= now {
-        line_step(&mut machine, LineEvent::Tick { scope }, now);
+    drive_due(&mut machine, live::now_ms())
+}
+
+fn account_step(machine: &mut Machine, event: Happened, at: u64, cause: Cause) {
+    let given = given();
+    let update = machine.client.happened_with_line(event, at, &given);
+    let update = machine.drive_line(update, at, &given);
+    queue_batch(machine, update, cause);
+}
+
+fn sample_boundaries(machine: &mut Machine, at: u64) {
+    let simulated = super::test_var("NEXUS_TEST_TRANSPORT_CHANGED")
+        .is_some_and(|path| std::fs::remove_file(path).is_ok());
+    if machine.started && (machine.boundaries.changed() || simulated) {
+        account_step(machine, Happened::TransportChanged, at, Cause::Other);
     }
-    machine.line.as_ref()?.wake().map(|(_, due)| due)
 }
 
 pub(super) fn line_event(event: LineEvent) {
@@ -157,10 +193,12 @@ pub(super) fn line_event(event: LineEvent) {
     }
 }
 
-pub(super) fn line_upgraded(line: LineId, clock: Option<super::clock::Observation>) {
+pub(super) fn line_upgraded(line: LineId, clock: Option<super::clock::Observation>, backend: Option<proto::BackendId>) {
     let mut machine = machine();
     if machine.started && line_io_allowed() && machine.line.as_mut().is_some_and(|driver| driver.upgraded(line, clock)) {
-        line_step(&mut machine, LineEvent::Upgraded { line }, live::now_ms());
+        let now = live::now_ms();
+        let event = backend.map_or(LineEvent::Upgraded { line }, |backend| LineEvent::IdentifiedUpgrade { line, backend });
+        line_step(&mut machine, event, now);
     }
 }
 
@@ -204,6 +242,7 @@ pub(super) fn set_sharing(scope: core::AppScope, sharing: bool) {
 }
 
 fn line_step(machine: &mut Machine, event: LineEvent, at_ms: u64) {
+    sample_boundaries(machine, at_ms);
     let given = given();
     let update = machine.client.line_happened(event, at_ms, &given);
     let update = machine.drive_line(update, at_ms, &given);
@@ -271,17 +310,23 @@ pub(super) fn link_latest_claim(line: LineId, act: nexus_core::nexus::line::Act)
 }
 
 pub(super) fn line_grant(permit: LinePermit) -> Option<LineSend> {
+    with_line_grant(permit, |grant| grant).flatten()
+}
+
+pub(super) fn with_line_grant<T>(permit: LinePermit, use_grant: impl FnOnce(Option<LineSend>) -> T) -> Option<T> {
     let mut machine = machine();
     if !machine.started || !line_io_allowed() {
         return None;
     }
-    let grant = machine.client.waits_for_line(permit, live::now_ms());
+    let now = live::now_ms();
+    sample_boundaries(&mut machine, now);
+    let grant = machine.client.waits_for_line(permit, now);
     for effect in machine.client.take_line_deliveries() {
         if crate::link::enabled() {
             crate::link::ingress(effect);
         }
     }
-    grant
+    Some(use_grant(grant))
 }
 
 fn machine() -> MutexGuard<'static, Machine> {
@@ -351,10 +396,11 @@ pub fn tell(event: Happened) {
     tell_for(event, None);
 }
 
-fn tell_for(event: Happened, app_request: Option<u64>) {
+fn tell_for(event: Happened, app_request: Option<u64>) -> bool {
     if QUITTING.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
+    let mut current = false;
     if let Happened::Offline(on) = event {
         OFFLINE.store(on, Ordering::SeqCst);
     }
@@ -367,7 +413,7 @@ fn tell_for(event: Happened, app_request: Option<u64>) {
         }
         if let Some(request) = app_request
             && let Happened::Answered { ask, .. } | Happened::Failed { ask, .. } = &event
-            && !machine.client.waits_for(*ask)
+            && !machine.client.knows_ask(*ask)
         {
             machine.asks.remove(ask);
             app_calls::finish(request, core::AppResult::Stopped);
@@ -376,25 +422,24 @@ fn tell_for(event: Happened, app_request: Option<u64>) {
         // Where an answer's ask was sent, taken under the same lock as the step it causes.
         let cause = match &event {
             Happened::Answered { ask, .. } => machine.asks.remove(ask).map_or(Cause::Other, Cause::Answer),
-            Happened::Failed { ask, .. } => {
+            Happened::Failed { ask, .. } | Happened::AskCancelled { ask } => {
                 machine.asks.remove(ask);
                 Cause::Other
             }
             _ => Cause::Other,
         };
         let given = given();
-        let update = if machine.line.is_some() {
-            let now = live::now_ms();
-            let update = machine.client.happened_with_line(event, now, &given);
-            machine.drive_line(update, now, &given)
-        } else {
-            // No line driver (a debug build with shared state off): the client still has the
-            // line's clock, so the session's re-check runs on it (C34, the C32 review's 5).
-            let things = machine.client.happened_with_line(event, live::now_ms(), &given).things;
-            LineUpdate { things, ..Default::default() }
+        let now = live::now_ms();
+        sample_boundaries(machine, now);
+        current = match &event {
+            Happened::Answered { ask, .. } | Happened::Failed { ask, .. } => machine.client.waits_for(*ask),
+            _ => true,
         };
+        let update = machine.client.happened_with_line(event, now, &given);
+        let update = machine.drive_line(update, now, &given);
         Some((update, cause))
     });
+    current
 }
 
 /// One step of the machine, and **its list given to the worker under the same lock** (the
@@ -420,6 +465,10 @@ fn gives_a_list(nothing_to_do: bool, answered_hello: bool, session_changed: bool
 }
 
 fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
+    if update.next_ms.is_none_or(|at| at > live::now_ms()) {
+        machine.hold_wake_until = None;
+    }
+    LINE_WAKE.notify_one();
     // Hello can change the published capability without producing an effect when Link is off.
     let answered_hello = matches!(&cause, Cause::Answer(url) if url.ends_with(proto::HELLO));
     let session = machine.client.app_session();
@@ -760,10 +809,9 @@ pub fn install(ui: &ui::MainWindow) {
     machine().app = Some(app());
     if super::shared_state_enabled() {
         machine().line = Some(live::Driver::new(crate::link::enabled(), crate::link::one_host()));
-        if std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock).is_err() {
-            machine().line = None;
-        }
     }
+    boundaries::register();
+    let _ = std::thread::Builder::new().name("nexus-live-clock".into()).spawn(line_clock);
     send_job(Job::Legacy(legacy));
     send_job(Job::Start);
     // A tick: the machine keeps its own times. And what the journal has waiting.
@@ -785,6 +833,8 @@ pub fn install(ui: &ui::MainWindow) {
 /// ask is granted its send, and nothing more is done.
 pub fn stop() {
     QUITTING.store(true, Ordering::SeqCst);
+    boundaries::unregister();
+    LINE_WAKE.notify_one();
     let mut machine = machine();
     stop_machine(&mut machine);
     machine.started = false;
@@ -843,55 +893,6 @@ fn press_on(_weak: &slint::Weak<ui::MainWindow>, press: Press) {
     tell(Happened::Pressed(press));
 }
 
-/// After a look at the backend at `url` (`super`'s, five seconds after an account is
-/// published and then hourly).
-///
-/// **What the look is for, now that core re-checks an unverified session by itself (C29):**
-/// - With a verified session and a line, a look that found the server asks core for the
-///   line's `CheckHello`: core's own `hello`, to notice the server starting or stopping to
-///   offer linking. It is asked only after the look found the server, so it does not meet
-///   an outage the look saw. If it fails anyway, core counts the server unreached and its
-///   session stays verified (core's rule, not changed here): the line goes by its own
-///   reconnect, as for any outage.
-/// - Found where the look before **at that same backend** did not: core is told the network
-///   is back, the one thing it can be told that renews what waited for the server (a fresh
-///   re-check series, a refused login renewed once, the devices list; by core's rule). Only
-///   a change is told, kept per backend (SHOULD 10, W7c item 13): one backend's failure is
-///   never compared with another's success.
-/// - **Not found is told nothing** (W27 item 3). A look that finds no server learned that one
-///   server did not answer one `GET`, not that this device's network is down. Told as
-///   `Network { up: false }`, core cut the line and kept it off, and kept its own re-check
-///   off, until a later look found the server: up to an hour, with nothing wrong once a
-///   redeploy was over. Core finds an outage from its own asks, and the line from its own.
-pub fn after_look(url: &str, found: bool) {
-    if found {
-        let mut machine = machine();
-        let active_url = machine.client.app_session().filter(|session| session.verified && !session.offline)
-            .zip(view().record.saved.as_ref().and_then(|saved| saved["nexus"].as_str()).and_then(proto::hello_url));
-        if let Some((session, active_url)) = active_url
-            && active_url == url && machine.started && machine.line.is_some() && line_io_allowed()
-        {
-            line_step(&mut machine, LineEvent::CheckHello { scope: session.scope }, live::now_ms());
-        }
-    }
-    if let Some(told) = told_after_look(reachability_changed(url, found)) {
-        tell(told);
-    }
-}
-
-/// What core is told of a change a look found: the server back is the network back; the
-/// server gone is nothing (see [`after_look`]).
-fn told_after_look(changed: Option<bool>) -> Option<Happened> {
-    (changed == Some(true)).then_some(Happened::Network { up: true })
-}
-
-/// What a look at `url` changed of that backend's reachability, if anything.
-fn reachability_changed(url: &str, found: bool) -> Option<bool> {
-    static LAST: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
-    let before = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(HashMap::new).insert(url.to_string(), found);
-    (before == Some(!found)).then_some(found)
-}
-
 /// The music server refused the login of this number, handed under this generation (the
 /// pair the client was made with, not whatever was handed since): told to the machine.
 pub fn music_refused(count: u64, generation: u64) {
@@ -931,7 +932,23 @@ fn run(paths: &config::Paths, batch: Batch) {
         Do::AppResult { request, result } => Some((*request, *result)),
         _ => None,
     }).collect::<Vec<_>>();
+    let asks: Vec<_> = batch.dos.iter().filter_map(|effect| match effect {
+        Do::Ask(ask) => Some(ask.id),
+        _ => None,
+    }).collect();
+    let epoch = batch.epoch;
     let done = if batch.epoch == epoch_now() { run_current(paths, batch) } else { Done::Stopped };
+    if done == Done::Stopped {
+        let mut machine = machine();
+        if machine.epoch == epoch {
+            let now = live::now_ms();
+            for ask in asks {
+                if !machine.asks.contains_key(&ask) && machine.client.knows_ask(ask) {
+                    account_step(&mut machine, Happened::AskCancelled { ask }, now, Cause::Other);
+                }
+            }
+        }
+    }
     for (request, result) in results {
         app_calls::finish(request, if done == Done::All { result } else { core::AppResult::Stopped });
     }
@@ -1104,12 +1121,11 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
             kept.offline = OFFLINE.load(Ordering::SeqCst);
             kept.offline
         });
-        let update = if machine.line.is_some() {
-            let update = machine.client.start_with_line(app, kept, &given);
-            machine.drive_line(update, live::now_ms(), &given)
-        } else {
-            LineUpdate { things: machine.client.start_with_line(app, kept, &given).things, ..Default::default() }
-        };
+        let now = live::now_ms();
+        let _ = machine.boundaries.changed();
+        let update = machine.client.start_with_line_at(app, kept, now, &given);
+        let update = machine.drive_line(update, now, &given);
+        LINE_WAKE.notify_one();
         machine.made += 1;
         let batch = Batch { epoch: machine.epoch, dos: update.things, line: update.effects, cause: Cause::Start, made: machine.made };
         (batch, boot_offline)
@@ -1538,6 +1554,21 @@ fn record_decision_kept_before(paths: &config::Paths, kept: &Kept, record: &mut 
 
 // ---- asking ------------------------------------------------------------------------------------
 
+/// The local two-backend walk pauses one Devices request after TLS, before asking core.
+fn wait_for_devices_grant_for_tests() {
+    let Some(path) = super::test_var("NEXUS_TEST_DEVICES_GRANT") else { return };
+    if std::fs::remove_file(&path).is_err() {
+        return;
+    }
+    let _ = std::fs::write(format!("{path}.queued"), "");
+    let until = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < until && !QUITTING.load(Ordering::SeqCst)
+        && std::fs::remove_file(format!("{path}.release")).is_err()
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Sends one ask, on a thread of its own. **Its send is granted by the machine immediately
 /// before the request's first byte goes** (`call::send`'s `grant`): not waited for any more
 /// (Offline, a sign-out, a newer press, the app ending), it goes unsent and nothing is told.
@@ -1554,7 +1585,7 @@ fn dispatch(ask: Ask) {
         if !delay.is_zero() && wait_or_quit(delay) {
             return;
         }
-        let waited = || {
+        let registered = || {
             let machine = machine();
             !QUITTING.load(Ordering::SeqCst)
                 && app_request.is_none_or(|request| !OFFLINE.load(Ordering::SeqCst)
@@ -1562,19 +1593,39 @@ fn dispatch(ask: Ask) {
                         machine.client.app_session().is_some_and(|session| session.scope == scope)
                             && machine.client.line_supported()
                     }))
-                && machine.client.waits_for(id)
+                && machine.client.knows_ask(id)
+        };
+        let grant = |write: &mut dyn FnMut()| {
+            if url.ends_with(nexus_core::nexus::account::LIST_DEVICES) {
+                wait_for_devices_grant_for_tests();
+            }
+            let mut machine = machine();
+            let now = live::now_ms();
+            sample_boundaries(&mut machine, now);
+            let allowed = !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst)
+                && app_request.is_none_or(|request| app_calls::waiting(request, |scope| {
+                    machine.client.app_session().is_some_and(|session| session.scope == scope)
+                        && machine.client.line_supported()
+                }))
+                && machine.client.grant_ask(id, now);
+            if allowed {
+                write();
+            }
+            allowed
         };
         let stopped = || {
+            tell(Happened::AskCancelled { ask: id });
             if let Some(request) = app_request {
                 app_calls::finish(request, core::AppResult::Stopped);
-                tell(Happened::AppCancelled { request });
-                machine().asks.remove(&id);
             }
         };
-        if !waited() {
+        if !registered() {
             note(format_args!("ask {id} dropped unsent"));
             stopped();
             return;
+        }
+        if url.ends_with(proto::HELLO) {
+            super::hold_for_tests();
         }
         let request = call::Request {
             get: ask.method == Method::Get,
@@ -1585,12 +1636,14 @@ fn dispatch(ask: Ask) {
         };
         note(format_args!("dispatch ask{id}"));
         let sent = super::clock::Point::now();
-        let answer = call::send(&request, deadline, &waited);
+        let active = || !QUITTING.load(Ordering::SeqCst) && machine().client.knows_ask(id);
+        let identified = |backend| tell(Happened::ResponseHead { ask: id, backend });
+        let answer = call::send(&request, deadline, &grant, &active, &identified);
         let received = super::clock::Point::now();
         drop(ask);
         match answer {
-            Ok(call::Reply { status, body, server_ms }) => {
-                if !waited() {
+            Ok(call::Reply { status, body, server_ms, backend }) => {
+                if !active() {
                     note(format_args!("ask {id} answer dropped"));
                     stopped();
                     return;
@@ -1600,10 +1653,17 @@ fn dispatch(ask: Ask) {
                     app_calls::stage(request, status, &body, clock);
                 }
                 let hello = request_hello(&url, status, &body);
-                tell_for(Happened::Answered { ask: id, status, body: AnswerBody::new(body.to_vec()) }, app_request);
-                if let Some(hello) = hello {
-                    let origin = url.strip_suffix(proto::HELLO).unwrap_or_default().to_string();
-                    window_now(move || crate::diagnostics::publish_hello(&origin, &hello));
+                let current = tell_for(Happened::Answered { ask: id, status, body: AnswerBody::new(body.to_vec()).with_backend(backend) }, app_request);
+                if current && url.ends_with(proto::HELLO) {
+                    super::hold_result_for_tests(hello.is_some());
+                    window_now(move || {
+                        super::observed_check(&url, Some(hello.is_some()));
+                        if let Some(hello) = hello
+                            && let Some(origin) = url.strip_suffix(proto::HELLO)
+                        {
+                            crate::diagnostics::publish_hello(origin, &hello);
+                        }
+                    });
                 }
             }
             Err(call::Unsent::Refused) => {
@@ -1612,8 +1672,11 @@ fn dispatch(ask: Ask) {
                 stopped();
             }
             Err(call::Unsent::Failed(how)) => {
-                if waited() {
-                    tell_for(Happened::Failed { ask: id, failure: Failure { how, inside: None, permission: None } }, app_request);
+                if registered() {
+                    let current = tell_for(Happened::Failed { ask: id, failure: Failure { how, inside: None, permission: None } }, app_request);
+                    if current && url.ends_with(proto::HELLO) {
+                        window_now(move || super::observed_check(&url, None));
+                    }
                 } else {
                     stopped();
                 }
@@ -1853,7 +1916,7 @@ mod tests {
     fn a_step_that_changes_only_the_app_session_gives_a_list() {
         assert!(gives_a_list(true, false, true) && !gives_a_list(true, false, false));
         let mut machine = Machine { client: Client::default(), epoch: 0, started: true, app: None, asks: HashMap::new(),
-            started_at: None, made: 0, line: None, session: None };
+            started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None };
         let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Pc, device_name: crate::config::device_name("") };
         let mut signed = saved();
         signed.notice = None;
@@ -2271,37 +2334,6 @@ mod tests {
         });
         drained.recv_timeout(SETTLE_WAIT).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// W7c item 13: reachability is kept per backend. A down, then B found (its first look):
-    /// nothing; B down then up: B's own recovery alone is told; A found again: A's.
-    #[test]
-    fn reachability_is_kept_per_backend() {
-        let (a, b) = ("https://a.example.org/nexus/api/hello", "https://b.example.org/nexus/api/hello");
-        assert_eq!(reachability_changed(a, true), None);
-        assert_eq!(reachability_changed(a, false), Some(false));
-        assert_eq!(reachability_changed(b, true), None, "A's failure is not compared with B's success");
-        assert_eq!(reachability_changed(b, true), None);
-        assert_eq!(reachability_changed(b, false), Some(false));
-        assert_eq!(reachability_changed(b, true), Some(true));
-        assert_eq!(reachability_changed(a, true), Some(true));
-    }
-
-    /// W27 item 3: a look that does not find the server tells core nothing (the server not
-    /// answering one look is not this device's network going down, and core told so would
-    /// cut the line until a later look, up to an hour away); the server found again after
-    /// a look that did not find it is told as the network back, as before.
-    #[test]
-    fn a_look_that_finds_no_server_never_tells_core_the_network_is_down() {
-        let url = "https://w27.example.org/nexus/api/hello";
-        assert!(told_after_look(reachability_changed(url, true)).is_none(), "the first look");
-        assert!(told_after_look(reachability_changed(url, false)).is_none(), "found, then not found: nothing");
-        assert!(told_after_look(reachability_changed(url, false)).is_none());
-        assert!(matches!(told_after_look(reachability_changed(url, true)), Some(Happened::Network { up: true })), "found again");
-        assert!(told_after_look(reachability_changed(url, true)).is_none(), "found, found: nothing");
-        for changed in [None, Some(false), Some(true)] {
-            assert!(!matches!(told_after_look(changed), Some(Happened::Network { up: false })));
-        }
     }
 
     /// W7c item 11: what the journal and Diagnostics acknowledge waits for the real result of

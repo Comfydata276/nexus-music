@@ -161,6 +161,7 @@ pub struct Shell {
     proxy: Proxy,
     router: Router,
     routes: Vec<Route>,
+    response_backend: Option<HeaderValue>,
     /// Who may take a reserved slot (the backend's own; none in a shell without accounts).
     admit: Option<Arc<Admission>>,
     requests: Option<Arc<crate::requests::Requests>>,
@@ -182,7 +183,8 @@ impl Shell {
     pub fn new_with_public_origin(proxy: IpAddr, hello: &Hello, public_origin: Option<&str>) -> Arc<Self> {
         let stub = [proto::HELLO, crate::admin::PAGE, crate::admin::SIGN_IN, crate::admin::ROOT_REDIRECT];
         let routes = head::ROUTES.iter().copied().filter(|route| stub.contains(&route.path)).collect();
-        Self::with_routes(proxy, router_with_public_origin(hello, public_origin), routes)
+        let shell = Self::with_routes(proxy, router_with_public_origin(hello, public_origin), routes);
+        Arc::new(Shell { response_backend: Some(backend_header(hello)), ..Arc::into_inner(shell).expect("made just now") })
     }
 
     /// The backend's own: `hello`, the admin's document, and signing in and everything a
@@ -218,7 +220,7 @@ impl Shell {
         let router = crate::events::router(router, accounts, public_origin, data_budget, live.is_some());
         let router = requests.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
-        Arc::new(Shell { admit: Some(admit), requests: Some(requests), live, ..Arc::into_inner(shell).expect("made just now") })
+        Arc::new(Shell { response_backend: Some(backend_header(hello)), admit: Some(admit), requests: Some(requests), live, ..Arc::into_inner(shell).expect("made just now") })
     }
 
     /// With other routes (the tests add some): `routes` names each path `router` answers, and
@@ -229,7 +231,7 @@ impl Shell {
 
     /// As [`Shell::with_routes`], with the proxy at an address or by a name ([`Proxy`]).
     pub fn with_proxy(proxy: impl Into<Proxy>, router: Router, routes: Vec<Route>) -> Arc<Self> {
-        Arc::new(Shell { proxy: proxy.into(), router, routes, admit: None, requests: None, live: None, request_answers: Semaphore::new(REQUEST_ANSWERS), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
+        Arc::new(Shell { proxy: proxy.into(), router, routes, response_backend: None, admit: None, requests: None, live: None, request_answers: Semaphore::new(REQUEST_ANSWERS), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
     }
 
     #[cfg(test)]
@@ -531,8 +533,10 @@ async fn connection(
                 let service = {
                     let released = released.clone();
                     let admit = shell.admit.clone();
+                    let backend = shell.response_backend.clone();
                     hyper::service::service_fn(move |request| {
                         let (live, hash, released, admit) = (live.clone(), hash.clone(), released.clone(), admit.clone());
+                        let backend = backend.clone();
                         let (opening, host) = (account::RequestHead { speaks: opening.0.speaks, restore: opening.0.restore }, opening.1);
                         async move {
                             let mut response = match hash {
@@ -542,6 +546,7 @@ async fn connection(
                                 )),
                             };
                             finish(&mut response);
+                            stamp_backend(&mut response, backend.as_ref());
                             if matches!(shown, Shown::Caller(_)) || response.status() == StatusCode::SWITCHING_PROTOCOLS {
                                 stamp_time(&mut response, admit.as_deref());
                             }
@@ -563,6 +568,7 @@ async fn connection(
                     let shell = shell.clone();
                     async move {
                         let mut response = answer(request, length, admitted, check, shell.clone()).await?;
+                        stamp_backend(&mut response, shell.response_backend.as_ref());
                         if admin_path {
                             for (name, value) in crate::admin::PAGE_HEADERS {
                                 response.headers_mut().insert(name, HeaderValue::from_static(value));
@@ -652,6 +658,16 @@ fn finish(response: &mut Response<Body>) {
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     headers.remove(SET_COOKIE);
+}
+
+fn backend_header(hello: &Hello) -> HeaderValue {
+    HeaderValue::from_str(&hello.id.to_hex()).expect("backend IDs are lowercase hex")
+}
+
+fn stamp_backend(response: &mut Response<Body>, backend: Option<&HeaderValue>) {
+    if let Some(backend) = backend {
+        response.headers_mut().insert(proto::BACKEND_HEADER, backend.clone());
+    }
 }
 
 /// Stamp just before handing the reply head to Hyper to write.

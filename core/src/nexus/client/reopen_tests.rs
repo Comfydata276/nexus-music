@@ -70,7 +70,8 @@ fn shapes() -> Vec<(&'static str, Box<dyn Fn() -> (Client, AppScope, LinePermit,
             let permit = steer(&mut client, scope);
             ready(&mut client, permit, 1);
             client.happened_with_line(Happened::Network { up: false }, 100, &given());
-            let again = opening(&client.happened_with_line(Happened::Network { up: true }, 200, &given()));
+            let back = client.happened_with_line(Happened::Network { up: true }, 200, &given());
+            let again = opening(&super::confirm(&mut client, 200, back));
             (client, scope, again, 200)
         })),
         ("an account Ready before in this run, then Offline and back", Box::new(|| {
@@ -79,7 +80,8 @@ fn shapes() -> Vec<(&'static str, Box<dyn Fn() -> (Client, AppScope, LinePermit,
             let permit = steer(&mut client, scope);
             ready(&mut client, permit, 1);
             client.happened_with_line(Happened::Offline(true), 100, &given());
-            let again = opening(&client.happened_with_line(Happened::Offline(false), 200, &given()));
+            let back = client.happened_with_line(Happened::Offline(false), 200, &given());
+            let again = opening(&super::confirm(&mut client, 200, back));
             (client, scope, again, 200)
         })),
         ("a sign-out and a sign-in as another account", Box::new(|| {
@@ -166,9 +168,13 @@ enum Step {
     Reconnect,
     /// Time passes.
     Pass(u64),
+    /// C37: the server answers the check owed after a failure at once (false), or only when a
+    /// `Hello` step answers it (true).
+    Slow(bool),
 }
 
-const STEPS: [Step; 39] = [
+const STEPS: [Step; 41] = [
+    Step::Slow(true), Step::Slow(false),
     Step::Name(10), Step::Name(11), Step::Retire,
     Step::OpenFails(Fails::Refused), Step::OpenFails(Fails::Dropped), Step::OpenFails(Fails::Silent),
     Step::Refused(401), Step::Refused(403), Step::Refused(404), Step::Busy(5), Step::Busy(45), Step::SessionEnded,
@@ -194,6 +200,7 @@ struct Model {
     network: bool,
     wanted: bool,
     supported: bool,
+    stranger: bool,
     /// The damping's count as the model keeps it, and when the last young death was.
     young: u32,
     young_at: u64,
@@ -201,7 +208,7 @@ struct Model {
 
 impl Model {
     fn wants(&self) -> bool {
-        self.signed_in && !self.offline && self.network && self.wanted && self.supported
+        self.signed_in && !self.offline && self.network && self.wanted && self.supported && !self.stranger
     }
 }
 
@@ -229,15 +236,18 @@ struct World {
     quiet_on_life: bool,
     /// What a life move changed about the line, if anything.
     life: Option<String>,
+    /// C37: the owed check waits for a `Hello` step.
+    slow: bool,
+    random_stamps: bool,
 }
 
 impl World {
     fn new(seed: u64) -> Self {
-        let model = Model { signed_in: false, offline: false, network: true, wanted: true, supported: true, young: 0, young_at: 0 };
+        let model = Model { signed_in: false, offline: false, network: true, wanted: true, supported: true, stranger: false, young: 0, young_at: 0 };
         Self {
             client: Client::default(), scope: None, now: 1, model, opening: None, ready: None, old: None, hello: None,
             chance: Seeded(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), twice: None,
-            host: seed % 2 == 1, words: 0, sends: Vec::new(), written: 0, quiet_on_life: false, life: None,
+            host: seed % 2 == 1, words: 0, sends: Vec::new(), written: 0, quiet_on_life: false, life: None, slow: false, random_stamps: false,
         }
     }
 
@@ -254,6 +264,7 @@ impl World {
         let given = self.given();
         let update = self.client.line_happened(event, self.now, &given);
         self.take(&update);
+        self.answer_owed();
         update
     }
 
@@ -261,7 +272,72 @@ impl World {
         let given = self.given();
         let update = self.client.happened_with_line(event, self.now, &given);
         self.take(&update);
+        self.answer_owed();
         update
+    }
+
+    fn stamp(&mut self, ours: BackendId, ordinary: Option<BackendId>) -> Option<BackendId> {
+        if !self.random_stamps {
+            return ordinary;
+        }
+        match self.chance.below(3) {
+            0 => None,
+            1 => Some(ours),
+            _ => Some(BackendId::from_bytes([0x5a; 16])),
+        }
+    }
+
+    fn upgrade(&mut self, permit: LinePermit, can_be_foreign: bool) -> bool {
+        let Some(scope) = self.scope else { return false };
+        if self.client.waits_for_line(permit, self.now).is_none() {
+            return false;
+        }
+        let stamp = self.stamp(scope.backend, Some(scope.backend));
+        let stamp = stamp.filter(|id| can_be_foreign || *id == scope.backend);
+        match stamp {
+            Some(backend) => {
+                if backend != scope.backend {
+                    self.model.stranger = true;
+                }
+                self.line(LineEvent::IdentifiedUpgrade { line: permit.line, backend });
+                backend == scope.backend
+            }
+            None => {
+                self.line(LineEvent::Upgraded { line: permit.line });
+                true
+            }
+        }
+    }
+
+    /// C37: the check owed after a failure is answered at once by our server when it can be
+    /// reached (the line's opening, or a refusal's verdict, waits for it); unreachable, it waits.
+    fn answer_owed(&mut self) {
+        if self.slow || self.model.offline || !self.model.network {
+            return;
+        }
+        while let (Some(ask), Some(scope)) = (self.hello, self.scope) {
+            let owed = !self.client.active_confirmed() && self.client.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.id == ask && matches!(flight.what, Purpose::Verify { .. })));
+            if !owed {
+                return;
+            }
+            self.hello = None;
+            let has = if self.model.supported { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
+            let stamp = self.stamp(scope.backend, None);
+            let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), stamp.unwrap_or(scope.backend), SPEAKS, has).unwrap();
+            if self.client.waits_for(ask) {
+                self.model.stranger = stamp.is_some_and(|id| id != scope.backend);
+            }
+            let given = self.given();
+            let update = self.client.happened_with_line(Happened::Answered {
+                ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()).with_backend(stamp),
+            }, self.now, &given);
+            self.take(&update);
+            if self.model.signed_in && self.client.app_session().is_none() {
+                self.model.signed_in = false;
+                self.scope = None;
+                self.hello = None;
+            }
+        }
     }
 
     fn take(&mut self, update: &LineUpdate) {
@@ -311,7 +387,12 @@ impl World {
     fn reject(&mut self, status: u16, body: Vec<u8>) -> bool {
         let Some((permit, false)) = self.opening else { return false };
         assert!(self.client.waits_for_line(permit, self.now).is_some());
-        self.line(LineEvent::Rejected { line: permit.line, status, body: AnswerBody::new(body) });
+        let scope = self.scope.unwrap();
+        let stamp = self.stamp(scope.backend, None);
+        if stamp.is_some_and(|id| id != scope.backend) {
+            self.model.stranger = true;
+        }
+        self.line(LineEvent::Rejected { line: permit.line, status, body: AnswerBody::new(body).with_backend(stamp) });
         true
     }
 
@@ -347,10 +428,10 @@ impl World {
         match step {
             Step::Name(account) => {
                 self.client.stop_with_line();
-                self.scope = Some(start(&mut self.client, account, true));
-                // What the server said of the live line is kept for the run (a sign-in does not
-                // ask again; the apps check it on their own clocks).
-                self.model = Model { signed_in: true, offline: false, network: true, young: 0, ..self.model };
+                // The new sign-in confirms the server that the fixture last put at
+                // this origin. Changing accounts does not change that server's offer.
+                self.scope = Some(start(&mut self.client, account, self.model.supported));
+                self.model = Model { signed_in: true, offline: false, network: true, stranger: false, young: 0, ..self.model };
                 self.opening = None;
                 self.ready = None;
                 self.hello = None;
@@ -360,7 +441,7 @@ impl World {
                 self.client.stop_with_line();
                 self.scope = None;
                 self.hello = None;
-                self.model = Model { signed_in: false, network: true, young: 0, ..self.model };
+                self.model = Model { signed_in: false, network: true, stranger: false, young: 0, ..self.model };
                 self.opening = None;
                 self.ready = None;
             }
@@ -372,13 +453,13 @@ impl World {
                     }
                     Fails::Refused | Fails::Dropped => {
                         if !upgraded {
-                            upgrade(&mut self.client, permit, now);
+                            self.upgrade(permit, false);
                         }
                         self.line(LineEvent::Closed { line: permit.line });
                     }
                     Fails::Silent => {
                         if !upgraded {
-                            upgrade(&mut self.client, permit, now);
+                            self.upgrade(permit, false);
                             self.opening = Some((permit, true));
                         }
                         self.now = now + line::OPEN_WITHIN_MS;
@@ -401,7 +482,8 @@ impl World {
             }
             Step::SessionEnded => {
                 let body = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::NotSignedIn(NotSignedIn::SessionEnded))).unwrap();
-                if self.reject(401, body) {
+                // (Obeyed once the owed check names our backend: answered at once above.)
+                if self.reject(401, body) && self.client.app_session().is_none() {
                     self.model.signed_in = false;
                     self.scope = None;
                     self.hello = None;
@@ -422,25 +504,37 @@ impl World {
                 }
                 let (Some(ask), Some(scope)) = (self.hello.take(), self.scope) else { return most };
                 let has = if live { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
-                let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), scope.backend, SPEAKS, has).unwrap();
-                self.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) });
-                self.model.supported = live;
+                let stamp = self.stamp(scope.backend, None);
+                let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), stamp.unwrap_or(scope.backend), SPEAKS, has).unwrap();
+                if self.client.waits_for(ask) {
+                    self.model.stranger = stamp.is_some_and(|id| id != scope.backend);
+                    if !self.model.stranger {
+                        self.model.supported = live;
+                    }
+                }
+                self.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()).with_backend(stamp) });
+                // C37: a "session ended" that waited for this check is obeyed now.
+                if self.model.signed_in && self.client.app_session().is_none() {
+                    self.model.signed_in = false;
+                    self.scope = None;
+                    self.hello = None;
+                }
             }
             Step::OpenSucceeds => {
-                let Some((permit, upgraded)) = self.opening.take() else { return most };
-                if upgraded {
-                    let mut text = std::str::from_utf8(READY).unwrap().to_owned();
-                    if permit.line.line_generation != 1 {
-                        let place = line::PlaceId::from_bytes([3 + permit.line.line_generation.min(250) as u8; 16]);
-                        text = text.replace("01010101010101010101010101010101", &place.to_hex());
-                    }
-                    let update = super::text(&mut self.client, permit.line, now, text.as_bytes());
-                    self.take(&update);
-                } else {
-                    let update = ready(&mut self.client, permit, now);
-                    self.take(&update);
+                let Some((permit, upgraded)) = self.opening else { return most };
+                if !upgraded && !self.upgrade(permit, true) {
+                    return most;
                 }
-                self.ready = Some((permit.line, now));
+                self.opening = None;
+                let mut text = std::str::from_utf8(READY).unwrap().to_owned();
+                if permit.line.line_generation != 1 {
+                    let place = line::PlaceId::from_bytes([3 + permit.line.line_generation.min(250) as u8; 16]);
+                    text = text.replace("01010101010101010101010101010101", &place.to_hex());
+                }
+                let update = self.line(LineEvent::Text { line: permit.line, body: AnswerBody::new(text.into_bytes()) });
+                if update.effects.iter().any(|effect| matches!(effect, LineEffect::Ready { line, .. } if *line == permit.line)) {
+                    self.ready = Some((permit.line, now));
+                }
             }
             Step::Lost(age) => {
                 let Some((line, since)) = self.ready else { return most };
@@ -477,9 +571,14 @@ impl World {
                 if on {
                     self.hello = None;
                 }
+                let was_offline = self.client.app_session().is_some_and(|session| session.offline);
                 self.happened(Happened::Offline(on));
                 if self.scope.is_some() {
                     self.model.offline = on;
+                }
+                // C37 R4: Offline switched off resets the damping of young losses.
+                if !on && was_offline {
+                    self.model.young = 0;
                 }
             }
             Step::Network(up) => {
@@ -546,6 +645,12 @@ impl World {
                     }
                 }
             }
+            Step::Slow(slow) => {
+                self.slow = slow;
+                if !slow {
+                    self.answer_owed();
+                }
+            }
             Step::Reconnect => {
                 if let Some(scope) = self.scope {
                     self.line(LineEvent::Reconnect { scope });
@@ -581,13 +686,24 @@ fn check(world: &World, before: Option<u64>, step: Step, (most, young): (u64, Op
     if look.wanting != wants {
         return Err(format!("the client says wanted {}, the model {wants}: {:?} {look:?}", look.wanting, world.model));
     }
-    if wants && look.connection.is_none() && look.reopen_at.is_none_or(|due| due <= look.at_ms) {
+    // Held work and an opening waiting for confirmation have a current check or its paced wake.
+    if look.waiting_for_check && !look.all_checks_scheduled {
+        return Err(format!("something waits for a check, and none is out: {look:?}"));
+    }
+    // The app's next wake is never in the past: an app's clock that wakes for a due time and
+    // finds it still due would run again at once (C37's walk: it spun with the lock held).
+    if let Some(next) = world.client.next_line_ms().filter(|next| *next <= look.at_ms) {
+        return Err(format!("the next wake {next} is not after now {}: {look:?}", look.at_ms));
+    }
+    if wants && look.connection.is_none() && !look.checking && look.reopen_at.is_none_or(|due| due <= look.at_ms) {
         return Err(format!("wanted, and nothing open or scheduled: {look:?}"));
     }
     if !wants && (look.connection.is_some() || look.reopen_at.is_some()) {
         return Err(format!("not wanted, yet open or scheduled: {look:?}"));
     }
-    if let Some(due) = look.reopen_at.filter(|due| Some(*due) != before) {
+    // (While the owed check stands in for a due opening, that due time was kept: it waits for
+    // the check's answer, C37.)
+    if let Some(due) = look.reopen_at.filter(|due| Some(*due) != before && !look.checking) {
         let least = match step {
             Step::Busy(seconds) => seconds * 1_000,
             _ => line::REOPEN_FIRST_MS * 3 / 4,
@@ -628,6 +744,7 @@ fn run_as(seed: u64, length: usize, quiet_on_life: bool) -> Result<(), (Vec<Step
     let mut chance = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut world = World::new(seed);
     world.quiet_on_life = quiet_on_life;
+    world.random_stamps = true;
     let mut steps = Vec::new();
     for _ in 0..length {
         let step = STEPS[chance.below(STEPS.len())];

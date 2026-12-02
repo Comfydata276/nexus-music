@@ -117,6 +117,12 @@ pub(super) fn sign_in(state: SignInState, kind: DeviceKind, wait_s: u64) -> Stri
     }
 }
 
+/// C37: another backend answers at the signed-in address. Nothing is forgotten: the session
+/// and the music login are kept for the right server's return.
+pub(super) fn different_server() -> &'static str {
+    "A different server now answers at your Nexus server's address, so nothing is sent to it. Nothing is forgotten: if your own server comes back there, everything carries on by itself. If it has moved for good, sign in again. Your music plays as usual."
+}
+
 fn capital(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {

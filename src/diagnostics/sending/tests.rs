@@ -82,6 +82,18 @@ fn accept_hello(client: &mut Client, ask: &Ask, body: Vec<u8>, now: u64) {
     client.happened(Happened::InUse(true), &given(now));
 }
 
+fn upload_after_read(client: &mut Client, answer: Happened, now: &Given) -> Vec<Do> {
+    let mut actions = client.happened(answer, now);
+    if let Some(ask) = asking(&actions, proto::HELLO) {
+        let hello = Hello::for_accounts(version(), backend(), SPEAKS);
+        let more = client.happened(Happened::Answered {
+            ask: ask.id, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()),
+        }, now);
+        actions.extend(more);
+    }
+    actions
+}
+
 fn start(default: Option<bool>, kept: Kept, now: u64) -> Client {
     let (mut client, actions) = begin(kept, now);
     let ask = asking(&actions, proto::HELLO).expect("hello at start");
@@ -152,7 +164,7 @@ fn switch_off_and_offline_fence_both_a_late_read_and_a_queued_upload() -> io::Re
             let read = read_number(&actions).expect("a read was queued");
             let answer = read_for_machine(Some(&paths), read, true);
             if answer_before_switch {
-                let actions = client.happened(answer, &due);
+                let actions = upload_after_read(&mut client, answer, &due);
                 let ask = asking(&actions, diag::SEND_PATH).expect("an upload was queued");
                 client.happened(fence(), &due);
                 assert!(!client.waits_for(ask.id), "the transport must drop the queued upload");
@@ -335,7 +347,7 @@ fn e13a_receives_the_same_bytes_as_preview_and_export() -> io::Result<()> {
     keep_schedule(&paths, Some(schedule));
     let answer = queued_read(&paths, read);
     assert!(matches!(&answer, Happened::DiagnosticsRead { text: Some(text), .. } if text == &preview));
-    let actions = client.happened(answer, &due);
+    let actions = upload_after_read(&mut client, answer, &due);
     let ask = asking(&actions, diag::SEND_PATH).unwrap();
 
     // The E13a stand-in is the HTTP hop behind its HTTPS proxy. Forward only this

@@ -190,6 +190,7 @@ impl Rig {
         let mut wire = Wire::connect(self.at, buffer).await;
         let head = wire.request(&opening(&self.devices[index].bearer)).await;
         assert_eq!(head.status, 101);
+        assert_eq!(head.backend(), Some(self.accounts.backend));
         assert!(head.text.to_ascii_lowercase().contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="));
         assert!(!head.text.to_ascii_lowercase().contains("sec-websocket-extensions"));
         assert!(!head.text.to_ascii_lowercase().contains("sec-websocket-protocol"));
@@ -261,6 +262,18 @@ struct HttpHead {
     status: u16,
     text: String,
     length: usize,
+}
+
+impl HttpHead {
+    fn backend(&self) -> Option<nexus_core::nexus::proto::BackendId> {
+        let mut found = self.text.lines().filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-nexus-backend").then_some(value.trim())
+        });
+        let first = found.next()?;
+        assert!(found.next().is_none(), "one backend header");
+        Some(proto::BackendId::from_hex(first).expect("backend ID"))
+    }
 }
 
 struct Wire(BufReader<TcpStream>);
@@ -414,6 +427,87 @@ async fn malformed_slow_and_redirected_openings_are_refused_at_the_gate() {
     rig.open(0).await;
 }
 
+
+#[tokio::test]
+async fn nexus_replies_name_the_backend_and_keep_the_legacy_bodies() {
+    let rig = Rig::new("answer-backend", 2, &[1], false).await;
+    let id = rig.accounts.backend;
+    let mut hello = Wire::connect(rig.at, None).await;
+    let head = hello.request(&format!(
+        "GET {} HTTP/1.1\r\nHost: fixture.invalid\r\nX-Nexus-Scheme: https\r\nConnection: close\r\n\r\n",
+        proto::HELLO,
+    )).await;
+    assert_eq!(head.backend(), Some(id));
+    let body = hello.body(&head).await;
+    assert!(matches!(proto::classify(head.status, body.as_slice()), proto::Found::Backend(hello) if hello.id == id));
+
+    let list = account::encode(&ListDevices { head: request_head(), after: None }).unwrap();
+    let (head, body) = rig.post(account::LIST_DEVICES, Some(&rig.devices[0].bearer), list.bytes()).await;
+    assert_eq!(head.backend(), Some(id));
+    assert!(matches!(account::read_reply::<account::DevicePage>(head.status, &body), Ok(Reply::Done { .. })));
+
+    let stranger = Session::from_bytes([55; 32]);
+    let (head, body) = rig.post(account::LIST_DEVICES, Some(&stranger), list.bytes()).await;
+    assert_eq!(head.backend(), Some(id));
+    assert_eq!(account::read_reply::<account::DevicePage>(head.status, &body).unwrap(),
+        Reply::Refused(Refusal::NotSignedIn(NotSignedIn::SessionEnded)));
+    let (head, _) = rig.post(account::SIGN_IN, None, b"{}").await;
+    assert_eq!(head.backend(), Some(id));
+
+    rig.open(0).await;
+    let mut gate = Wire::connect(rig.at, None).await;
+    let rejected = gate.request("GET /nexus/api/hello HTTP/1.1\r\nHost: fixture.invalid\r\n\r\n").await;
+    assert_eq!(rejected.status, 400);
+    assert_eq!(rejected.backend(), None);
+
+    let front = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let at = front.local_addr().unwrap();
+    let proxy_error = tokio::spawn(async move {
+        let (peer, _) = front.accept().await.unwrap();
+        let mut from = BufReader::new(peer);
+        loop {
+            let mut line = String::new();
+            assert_ne!(from.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        from.get_mut().write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 18\r\nConnection: close\r\n\r\n<html>Proxy</html>").await.unwrap();
+    });
+    let mut front = Wire::connect(at, None).await;
+    let head = front.request("GET /nexus/api/hello HTTP/1.1\r\nHost: fixture.invalid\r\n\r\n").await;
+    assert_eq!(head.status, 502);
+    assert_eq!(head.backend(), None);
+    assert_eq!(front.body(&head).await, b"<html>Proxy</html>");
+    proxy_error.await.unwrap();
+}
+
+#[tokio::test]
+async fn every_registered_http_route_stamps_what_reaches_its_service() {
+    use nexus_core::nexus::line::{Kind, SharingPost};
+    let rig = Rig::new("response-stamp-routes", 2, &[1], false).await;
+    let id = rig.accounts.backend;
+    let account_routes = nexus_music_server::head::ROUTES.iter().map(|route| (route.method, route.path));
+    let sharing_routes = [
+        SharingPost::Read(Kind::Record), SharingPost::RecordWrite,
+        SharingPost::Read(Kind::Recent), SharingPost::Read(Kind::Queue), SharingPost::QueueSave,
+    ].into_iter().map(|post| ("POST", post.path()));
+    for (method, route) in account_routes.chain(sharing_routes) {
+        let body = if method == "POST" { "{}" } else { "" };
+        let mut wire = Wire::connect(rig.at, None).await;
+        let head = wire.request(&format!(
+            "{method} {route} HTTP/1.1\r\nHost: fixture.invalid\r\nX-Nexus-Scheme: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )).await;
+        assert_eq!(head.backend(), Some(id), "{method} {route} returned {}", head.status);
+        if method == "POST" {
+            assert!((400..500).contains(&head.status), "{route} accepted an incomplete unauthenticated request");
+        } else {
+            assert!((200..400).contains(&head.status), "{method} {route} returned {}", head.status);
+        }
+    }
+}
+
 #[tokio::test]
 async fn only_the_app_session_kind_and_current_restore_can_upgrade() {
     let rig = Rig::new("opening-auth", 1, &[2], false).await;
@@ -429,6 +523,7 @@ async fn only_the_app_session_kind_and_current_restore_can_upgrade() {
     ] {
         let mut socket = Wire::connect(rig.at, None).await;
         let answer = socket.request(&wire).await;
+        assert_eq!(answer.backend(), Some(rig.accounts.backend));
         let body = socket.body(&answer).await;
         let Reply::Refused(refusal) = account::read_reply::<SignedIn>(answer.status, &body).unwrap() else {
             panic!("typed refusal")
