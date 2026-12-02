@@ -1663,6 +1663,8 @@ impl Client {
             match self.line.connection.as_ref().map(|conn| &conn.state) {
                 Some(ConnState::Opening { .. }) => LineStatus::Opening,
                 Some(ConnState::Ready { .. }) => LineStatus::Ready,
+                // This opening is already requested but still needs its confirmation.
+                None if online && self.line.attempt => LineStatus::Opening,
                 // A refusal that will not change by itself is "unavailable" (C28; the same words).
                 None if self.line.reopen_at.is_some() && !self.line.refused => LineStatus::Reopening,
                 None => LineStatus::Unavailable,
@@ -1728,6 +1730,11 @@ impl Client {
         // so not held; said until the line opens again (C37 R5).
         if self.line.refused && !matches!(self.line.shown, Some(LineStatus::Ready)) {
             return ConnectShows::Reason(ConnectReason::Refused);
+        }
+        // An explicit loss of the network cancels the line and its retry. There is no
+        // Reopening status or young-loss timer to account for this outage.
+        if self.line_network_down {
+            return ConnectShows::Reason(ConnectReason::CantReach);
         }
         // A young loss (a local stall, a proxy dropping an idle line) keeps today's panel.
         if self.connect_held() {
