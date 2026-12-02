@@ -64,6 +64,8 @@ struct Model {
     /// The server's hello was heard, naming the session's backend, in this run.
     seen: bool,
     stranger: bool,
+    /// C37: a "session ended" waits for the owed check: obeyed if it names our backend.
+    ending: bool,
     /// The last answer was something that is not the Nexus server.
     strange: bool,
     in_use: bool,
@@ -71,7 +73,8 @@ struct Model {
 
 impl Model {
     fn wants(&self) -> bool {
-        self.running && self.signed_in && !self.offline && !self.network_down && !self.seen && !self.stranger
+        // A different server at the address is watched too (C37): ours coming back restores.
+        self.running && self.signed_in && !self.offline && !self.network_down && !self.seen
     }
 }
 
@@ -213,6 +216,7 @@ impl World {
                 self.calls.clear();
                 self.model.signed_in = false;
                 self.model.stranger = false;
+                self.model.ending = false;
             }
             Step::Check(answer) if !self.hellos.is_empty() => {
                 let ask = self.hellos.remove(0);
@@ -234,11 +238,24 @@ impl World {
                 // An answer after Offline, a sign-out or a new start is not taken.
                 if self.model.running && !self.model.offline {
                     match answer {
-                        Answer::Hello => self.model.seen = true,
-                        // What was heard at the address is now another backend.
+                        Answer::Hello => {
+                            self.model.seen = true;
+                            self.model.stranger = false;
+                            self.model.ending = false;
+                            // A "session ended" that waited for this check is obeyed now (C37).
+                            if std::mem::take(&mut self.model.ending) {
+                                self.hellos.clear();
+                                self.calls.clear();
+                                self.model.signed_in = false;
+                                self.model.seen = false;
+                            }
+                        }
+                        // What was heard at the address is now another backend; a "session
+                        // ended" said meanwhile was not from ours, and is not obeyed (C37).
                         Answer::Stranger => {
                             self.model.seen = false;
                             self.model.stranger |= self.model.signed_in;
+                            self.model.ending = false;
                         }
                         Answer::Page404 => self.model.strange = true,
                         _ => self.model.strange = false,
@@ -254,6 +271,9 @@ impl World {
                     self.hellos.clear();
                     self.calls.clear();
                     self.model.signed_in = false;
+                } else if signed_before {
+                    // C37: not stamped by our backend: obeyed once the owed check names it.
+                    self.model.ending = true;
                 }
             }
             Step::Offline(on) if self.model.running => {
@@ -319,7 +339,10 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
         return Err("the person waiting asked a check within 15 s of another".into());
     }
     // (Signed out, a sign-out's note is told on its own pacing, and a network event asks it.)
-    if world.asked_now > 0 && !may_ask && world.model.signed_in {
+    // (C37: a check owed after a failure is asked before anything carrying the session goes,
+    // whatever the series' time: that is its rule, not the series'.)
+    let owed = world.client.live.as_ref().is_some_and(|live| live.owed_check);
+    if world.asked_now > 0 && !may_ask && !owed && world.model.signed_in {
         return Err(format!("{} check(s) asked by {step:?}, neither fresh nor due", world.asked_now));
     }
     if world.hellos.len() > 1 {
@@ -350,7 +373,7 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
     // C34: "checking" is the one source for the screens: a check wanted and out, or due within
     // the quick spacing; and the app is woken when it turns true by time alone.
     if let Some(session) = world.client.app_session() {
-        let should = !session.verified && wants && (look.in_flight || look.due_ms.is_some_and(|due| due <= look.now_ms + RECHECK_QUICK_MS));
+        let should = !session.verified && wants && !world.model.stranger && (look.in_flight || look.due_ms.is_some_and(|due| due <= look.now_ms + RECHECK_QUICK_MS));
         if session.checking != should {
             return Err(format!("checking {} where the rule says {should}: {look:?}", session.checking));
         }

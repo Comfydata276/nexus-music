@@ -205,12 +205,14 @@ fn sharing_terminal_refusals_reach_the_account_machine_before_completion() {
             let out = rig.reply(ask, answer);
             let completion = index_of(&out, |item| matches!(item, Do::AppResult { request: 1, result: AppResult::Stopped }));
             match effect {
+                // C37: the call completes stopped at once; the sign-out follows once the fresh
+                // check names our backend (answered at once here), never before it.
                 "ended" => {
-                    assert!(index_of(&out, |item| matches!(item, Do::Forget(Forget::Saved))) < completion);
+                    assert!(completion < index_of(&out, |item| matches!(item, Do::Forget(Forget::Saved))));
                     assert!(rig.client.app_session().is_none());
                 }
                 "restored" => {
-                    assert!(index_of(&out, |item| matches!(item, Do::Journal(JournalDo::ResendAll { .. }))) < completion);
+                    assert!(completion < index_of(&out, |item| matches!(item, Do::Journal(JournalDo::ResendAll { .. }))));
                     assert!(rig.client.app_session().is_none());
                 }
                 "off" => {

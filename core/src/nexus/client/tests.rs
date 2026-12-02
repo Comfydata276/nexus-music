@@ -181,24 +181,49 @@ struct Rig {
     shown: Option<Shown>,
     /// The generation the player was last handed a login under.
     handed: u64,
+    /// C37: our server answers the check owed after a failure at once (these tests are about
+    /// other things, with the server ours and up); C37's own tests turn it off and answer,
+    /// fail or hold that check by hand.
+    confirm: bool,
 }
 
 impl Rig {
     fn new(kind: DeviceKind) -> Rig {
-        Rig { client: Client::default(), kind, now: START_MS, log: Vec::new(), shown: None, handed: 0 }
+        Rig { client: Client::default(), kind, now: START_MS, log: Vec::new(), shown: None, handed: 0, confirm: true }
     }
 
     fn given(&self) -> Given {
         Given { now_ms: self.now, local_offset_minutes: 600, random: Some(Random::new([0x42; 32])) }
     }
 
-    fn take(&mut self, out: Vec<Do>) -> Vec<Do> {
+    fn take(&mut self, mut out: Vec<Do>) -> Vec<Do> {
         for thing in &out {
             self.log.push(serde_json::to_string(thing).unwrap());
             match thing {
                 Do::Show(shown) => self.shown = Some(shown.clone()),
                 Do::Hand(Hand::Login { generation, .. }) => self.handed = *generation,
                 _ => {}
+            }
+        }
+        if self.confirm {
+            let owed = |client: &Client, id: u64| client.live.as_ref().is_some_and(|live| live.owed_check
+                && live.flight.iter().any(|flight| flight.id == id && matches!(flight.what, Purpose::Verify { .. })));
+            if let Some(ask) = out.iter().find_map(|thing| match thing { Do::Ask(ask) if owed(&self.client, ask.id) => Some(ask.id), _ => None }) {
+                out.retain(|thing| !matches!(thing, Do::Ask(asked) if asked.id == ask));
+                // Our backend, saying what it said before (accounts; linking and the stats if it
+                // offered them).
+                let ours = self.client.live.as_ref().and_then(|live| live.saved.as_ref()).and_then(|saved| BackendId::from_hex(&saved.backend_id)).unwrap_or_else(backend);
+                let mut has = vec!["accounts"];
+                if self.client.line_supported() {
+                    has.push(proto::HAS_LIVE);
+                }
+                if self.client.stats_overview_supported() {
+                    has.push(crate::nexus::events::stats::CAPABILITY);
+                }
+                let (status, body) = hello_from(ours, &has);
+                let given = self.given();
+                let more = self.client.happened(Happened::Answered { ask, status, body: AnswerBody::new(body) }, &given);
+                out.extend(self.take(more));
             }
         }
         out
@@ -1349,10 +1374,16 @@ fn a_refused_login_with_nothing_newer_stays_aside_until_the_network_comes_back()
 #[test]
 fn a_refused_login_with_the_backend_down_plays_what_is_here_and_retries_nothing() {
     let mut rig = Rig::new(DeviceKind::Phone);
+    rig.confirm = false;
     let out = rig.start_verified(kept_signed_in(4));
     let check = only_ask(&out).id;
     rig.fail(check, How::Connect);
-    let renew = only_ask(&rig.refuse(4)).id;
+    // C37: after that failure the renewal waits for a fresh check of the server (a hello, no
+    // secret); the server is down, so the check fails, and the renewal with it.
+    let refused = rig.refuse(4);
+    let renew = only_ask(&refused);
+    assert!(renew.url.ends_with(proto::HELLO) && renew.authorization.is_none());
+    let renew = renew.id;
     let out = rig.fail(renew, How::Connect);
     assert!(asks(&out).is_empty());
     assert!(forgets(&out).is_empty());
@@ -1364,6 +1395,9 @@ fn a_refused_login_with_the_backend_down_plays_what_is_here_and_retries_nothing(
         assert!(asks(&rig.happen(Happened::Tick)).is_empty());
     }
     let out = rig.happen(Happened::Network { up: true });
+    let check = ask_to(&out, proto::HELLO).id;
+    assert_eq!(asks_to(&out, account::MUSIC_LOGIN), 0, "the check first");
+    let out = rig.reply(check, hello());
     assert_eq!(asks_to(&out, account::MUSIC_LOGIN), 1);
 }
 
@@ -1652,7 +1686,11 @@ fn the_json_entry_point_makes_the_same_calls() {
     assert_eq!(check["method"], "POST");
     assert_eq!(check["generation"], out["generation"]);
     let id = check["id"].as_u64().unwrap();
+    // C37: an unstamped "session ended" is obeyed once a fresh check names our backend.
     let out = call(&mut client, &answer_json(id, session_ended()));
+    assert!(!out["do"].as_array().unwrap().iter().any(|thing| thing["forget"] == "saved"));
+    let check = first_ask(&out);
+    let out = call(&mut client, &answer_json(check, hello()));
     assert!(out["do"].as_array().unwrap().iter().any(|thing| thing["forget"] == "saved"));
     let out = call(&mut client, &serde_json::json!({"stop": {}}));
     assert_eq!(out["generation"], client.generation());
@@ -1910,16 +1948,24 @@ fn what_keep_writes_is_what_start_reads() {
 #[test]
 fn b1_a_busy_renewal_with_a_failed_check_asks_no_renewal_from_its_own_answer() {
     let mut rig = Rig::new(DeviceKind::Phone);
+    // (The server stays down here: the check owed after the failure is not answered, C37.)
+    rig.confirm = false;
     let out = rig.start_verified(kept_signed_in(4));
     let check = only_ask(&out).id;
     let renew = only_ask(&rig.refuse(4)).id;
     rig.fail(check, How::Connect);
+    let mut owed = None;
     for _ in 0..3 {
         let out = rig.reply(renew, refused_stamped(Refusal::Busy { retry_after_seconds: None }, receipt(5)));
         assert_eq!(asks_to(&out, account::MUSIC_LOGIN), 0, "{out:?}");
+        owed = owed.or(asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id));
     }
-    // It is asked at the next reachability event, once.
-    assert_eq!(asks_to(&rig.happen(Happened::Network { up: true }), account::MUSIC_LOGIN), 1);
+    // It is asked at the next reachability event, once: after the fresh check that is out
+    // (C37), not before.
+    let out = rig.happen(Happened::Network { up: true });
+    assert_eq!(asks_to(&out, account::MUSIC_LOGIN), 0);
+    let check = owed.or_else(|| asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id)).expect("the check");
+    assert_eq!(asks_to(&rig.reply(check, hello()), account::MUSIC_LOGIN), 1);
 }
 
 /// Signed in to A at the address; the person signs in again there and B answers.
@@ -3723,4 +3769,121 @@ fn an_unverified_session_offers_no_row_to_force_out() {
     assert!(rig.shown().devices.rows.is_empty());
     assert!(asks(&rig.happen_lined(Happened::Pressed(Press::ForceOut { device: 9 }))).is_empty());
     assert!(rig.shown().devices.words.is_empty() || rig.shown().devices.words == words::devices(words::Devices::CantReach));
+}
+
+
+// ---------------------------------------------------------------------------------------
+// C37: the session never goes to a server that has not just shown it is ours
+// ---------------------------------------------------------------------------------------
+
+/// Verified, then a call fails: anything carrying the session is held until a fresh hello (no
+/// secret) names our backend, and goes the moment it does; nothing new is shown for it.
+#[test]
+fn c37_after_a_failure_the_session_waits_for_a_fresh_check() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.confirm = false;
+    let out = rig.start_verified(kept_signed_in(4));
+    let list = only_ask(&out).id;
+    rig.fail(list, How::Connect);
+    let shown = rig.shown().clone();
+    // The person opens the devices list: the check goes in its place, carrying nothing.
+    let out = rig.press(Press::OpenDevices);
+    let only = only_ask(&out);
+    assert!(only.url.ends_with(proto::HELLO) && only.authorization.is_none(), "{only:?}");
+    let check = only.id;
+    assert_eq!(rig.shown().row, shown.row, "nothing new shown for the check");
+    // Ours: the held call goes now, with the session, under a fresh number.
+    let out = rig.reply(check, hello());
+    let sent = ask_to(&out, account::LIST_DEVICES);
+    assert!(sent.authorization.is_some() && sent.id > check);
+    // Once confirmed, nothing more is held.
+    assert!(asks(&rig.reply(sent.id, devices_body(4, vec![this_device()]))).iter().all(|ask| !ask.url.ends_with(proto::HELLO)));
+}
+
+/// The check fails (the server still down, or a proxy's page): what was held fails as an
+/// unanswered call does, and none of it was sent.
+#[test]
+fn c37_a_check_that_fails_fails_what_was_held_and_sends_none_of_it() {
+    for proxy in [false, true] {
+        let mut rig = Rig::new(DeviceKind::Pc);
+        rig.confirm = false;
+        let out = rig.start_verified(kept_signed_in(4));
+        let list = only_ask(&out).id;
+        rig.fail(list, How::Connect);
+        let pressed = rig.press(Press::OpenDevices);
+        assert!(asks(&pressed).iter().all(|ask| ask.authorization.is_none()), "the list is not sent before the check: {pressed:?}");
+        let check = only_ask(&pressed).id;
+        let out = if proxy { rig.reply(check, (502, b"<html>Bad Gateway</html>".to_vec())) } else { rig.fail(check, How::Connect) };
+        assert!(asks(&out).iter().all(|ask| ask.authorization.is_none()), "nothing sent: {out:?}");
+        assert_eq!(rig.shown().devices.state, ListState::Failed);
+        assert_eq!(rig.shown().devices.words, words::devices(words::Devices::CantReach));
+    }
+}
+
+/// Another backend answers at the address after a failure: nothing carrying the session goes to
+/// it, ever; its "session ended" is not obeyed; the session and the music login are kept, the
+/// different-server words are shown; and our server coming back restores everything with no
+/// sign-in.
+#[test]
+fn c37_a_different_server_after_a_failure_is_sent_nothing_and_our_return_restores_all() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.confirm = false;
+    let out = rig.start_verified(kept_signed_in(4));
+    let list = only_ask(&out).id;
+    let mut sent_after = Vec::new();
+    // A call answered by whatever now answers there: an unstamped "session ended".
+    let out = rig.reply(list, session_ended());
+    assert!(forgets(&out).is_empty(), "not obeyed yet: {out:?}");
+    let check = ask_to(&out, proto::HELLO).id;
+    // The check: another backend.
+    let out = rig.reply(check, hello_from(stranger(), &["accounts"]));
+    sent_after.extend(asks(&out).iter().map(|ask| (ask.url.clone(), ask.authorization.is_some())).collect::<Vec<_>>());
+    assert!(forgets(&out).is_empty(), "nothing forgotten");
+    assert_eq!(rig.shown().sign_in.state, SignInState::StartAgain);
+    assert!(rig.shown().sign_in.words.contains("A different server") && rig.shown().sign_in.words.contains("sign out and sign in again"), "{}", rig.shown().sign_in.words);
+    assert!(rig.shown().row.contains("a different server"), "{}", rig.shown().row);
+    assert!(rig.shown().plays, "the music plays on");
+    // Whatever the person does meanwhile, nothing carrying the session goes there.
+    for press in [Press::OpenDevices, Press::WaitingForServer] {
+        sent_after.extend(asks(&rig.press(press)).iter().map(|ask| (ask.url.clone(), ask.authorization.is_some())).collect::<Vec<_>>());
+    }
+    sent_after.extend(asks(&rig.happen(Happened::Network { up: true })).iter().map(|ask| (ask.url.clone(), ask.authorization.is_some())).collect::<Vec<_>>());
+    // The address is watched on the slow series (a hello, no secret) until ours is back.
+    let mut ours_back = None;
+    for _ in 0..40 {
+        let out = rig.happen_lined(Happened::Tick);
+        sent_after.extend(asks(&out).iter().map(|ask| (ask.url.clone(), ask.authorization.is_some())).collect::<Vec<_>>());
+        if let Some(ask) = asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)) {
+            ours_back = Some(ask.id);
+            break;
+        }
+        let due = rig.client.recheck_look().due_ms.expect("watched on the series");
+        assert!(due - rig.now <= super::recheck::RECHECK_STRANGE_MAX_MS);
+        rig.now = rig.now.max(due);
+    }
+    assert!(sent_after.iter().all(|(_, session)| !session), "no session to the other server: {sent_after:?}");
+    let out = rig.reply(ours_back.expect("a check"), hello());
+    assert!(forgets(&out).is_empty());
+    assert_eq!(rig.shown().screen, Screen::SignedIn, "restored without a sign-in");
+    assert_eq!(rig.shown().sign_in.state, SignInState::Idle);
+    assert!(rig.client.app_session().is_some_and(|session| session.verified));
+    // And the session goes again, to ours.
+    let out = rig.press(Press::OpenDevices);
+    assert!(ask_to(&out, account::LIST_DEVICES).authorization.is_some());
+}
+
+/// The same refusal, and the check names our backend: obeyed as before (signed out).
+#[test]
+fn c37_session_ended_is_obeyed_once_our_backend_is_confirmed() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.confirm = false;
+    let out = rig.start_verified(kept_signed_in(4));
+    let list = only_ask(&out).id;
+    let out = rig.reply(list, session_ended());
+    assert!(forgets(&out).is_empty());
+    assert_eq!(rig.shown().screen, Screen::SignedIn, "nothing changes before the check");
+    let check = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(check, hello());
+    assert_eq!(forgets(&out), vec![Forget::Saved]);
+    assert_eq!(rig.shown().sign_in.state, SignInState::ForcedOut);
 }

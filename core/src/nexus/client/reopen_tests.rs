@@ -254,6 +254,7 @@ impl World {
         let given = self.given();
         let update = self.client.line_happened(event, self.now, &given);
         self.take(&update);
+        self.answer_owed();
         update
     }
 
@@ -261,7 +262,29 @@ impl World {
         let given = self.given();
         let update = self.client.happened_with_line(event, self.now, &given);
         self.take(&update);
+        self.answer_owed();
         update
+    }
+
+    /// C37: the check owed after a failure is answered at once by our server when it can be
+    /// reached (the line's opening, or a refusal's verdict, waits for it); unreachable, it waits.
+    fn answer_owed(&mut self) {
+        if self.model.offline || !self.model.network {
+            return;
+        }
+        while let (Some(ask), Some(scope)) = (self.hello, self.scope) {
+            let owed = self.client.live.as_ref().is_some_and(|live| live.owed_check
+                && live.flight.iter().any(|flight| flight.id == ask && matches!(flight.what, Purpose::Verify { .. })));
+            if !owed {
+                return;
+            }
+            self.hello = None;
+            let has = if self.model.supported { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
+            let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), scope.backend, SPEAKS, has).unwrap();
+            let given = self.given();
+            let update = self.client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, self.now, &given);
+            self.take(&update);
+        }
     }
 
     fn take(&mut self, update: &LineUpdate) {
@@ -401,7 +424,8 @@ impl World {
             }
             Step::SessionEnded => {
                 let body = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::NotSignedIn(NotSignedIn::SessionEnded))).unwrap();
-                if self.reject(401, body) {
+                // (Obeyed once the owed check names our backend: answered at once above.)
+                if self.reject(401, body) && self.client.app_session().is_none() {
                     self.model.signed_in = false;
                     self.scope = None;
                     self.hello = None;
@@ -581,7 +605,9 @@ fn check(world: &World, before: Option<u64>, step: Step, (most, young): (u64, Op
     if look.wanting != wants {
         return Err(format!("the client says wanted {}, the model {wants}: {:?} {look:?}", look.wanting, world.model));
     }
-    if wants && look.connection.is_none() && look.reopen_at.is_none_or(|due| due <= look.at_ms) {
+    // (An opening that waits for the owed check of the server, out now, is scheduled: its
+    // answer opens the line, its failure backs off, C37.)
+    if wants && look.connection.is_none() && !look.checking && look.reopen_at.is_none_or(|due| due <= look.at_ms) {
         return Err(format!("wanted, and nothing open or scheduled: {look:?}"));
     }
     if !wants && (look.connection.is_some() || look.reopen_at.is_some()) {

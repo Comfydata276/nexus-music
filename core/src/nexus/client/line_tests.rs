@@ -72,8 +72,10 @@ fn drive(client: &mut Client, at_ms: u64, event: LineEvent) -> LineUpdate {
 /// tests (about the line's own schedule) our server answers it at once, as it did when the
 /// opening went at once; C37's own tests answer, fail or hold it by hand with `drive_raw`.
 fn answer_checks(client: &mut Client, at_ms: u64, update: &mut LineUpdate) {
+    let owed = |client: &Client, id: u64| client.live.as_ref().is_some_and(|live| live.owed_check
+        && live.flight.iter().any(|flight| flight.id == id && matches!(flight.what, Purpose::Verify { .. })));
     while let Some(ask) = update.things.iter().find_map(|thing| match thing {
-        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        Do::Ask(ask) if owed(client, ask.id) => Some(ask.id),
         _ => None,
     }) {
         update.things.retain(|thing| !matches!(thing, Do::Ask(asked) if asked.id == ask));
@@ -280,9 +282,10 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
     }
     let retry = opening(&drive(&mut client, next, LineEvent::Tick { scope }));
     assert!(matches!(client.waits_for_line(retry, next), Some(LineSend::Upgrade(_))));
-    let unavailable = drive(&mut client, next + 1, LineEvent::Rejected { line: retry.line, status: 404, body: AnswerBody::new(Vec::new()) });
+    // (Raw: the hello it asks is also the check owed after the losses above, C37.)
+    let unavailable = drive_raw(&mut client, next + 1, LineEvent::Rejected { line: retry.line, status: 404, body: AnswerBody::new(Vec::new()) });
     assert!(cancelled(&unavailable, retry.line));
-    assert!(matches!(unavailable.things.as_slice(), [Do::Ask(ask)] if ask.url.ends_with(proto::HELLO)));
+    assert!(matches!(unavailable.things.as_slice(), [Do::Ask(ask)] if ask.url.ends_with(proto::HELLO)), "{:?}", unavailable.things);
     // C27: asked for again on the back-off until the hello says the server no longer links.
     assert_eq!(unavailable.next_ms, Some(next + 1 + line::REOPEN_MAX_MS));
 }
@@ -897,3 +900,53 @@ mod connect_shows_tests;
 
 #[path = "recheck_tests.rs"]
 mod recheck_tests;
+
+/// C37: after the line is lost, its reopening first asks a hello (no secret) and opens only when
+/// that names our backend, in the same step as the answer; a check that fails counts as the
+/// opening's failure, on the same back-off; another backend: no opening at all.
+#[test]
+fn c37_a_lost_line_reopens_only_after_a_fresh_check() {
+    let hello_in = |update: &LineUpdate| update.things.iter().find_map(|thing| match thing {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some((ask.id, ask.authorization.is_none())),
+        _ => None,
+    });
+    let answer = |client: &mut Client, ask: u64, at: u64, backend: BackendId| {
+        let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]).unwrap();
+        client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, at, &given())
+    };
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    drive_raw(&mut client, 2, LineEvent::Closed { line: open.line });
+    let due = client.line_look().reopen_at.unwrap();
+    // Due: the check, not the opening.
+    let at_due = drive_raw(&mut client, due, LineEvent::Tick { scope });
+    assert!(!opens(&at_due));
+    let (check, plain) = hello_in(&at_due).expect("the check in the opening's place");
+    assert!(plain, "the check carries nothing");
+    assert!(client.line_look().checking);
+    // Its failure: the opening's failure, on the line's back-off (as a failed open would be).
+    client.happened_with_line(Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } }, due + 5, &given());
+    let next = client.line_look().reopen_at.expect("the back-off goes on");
+    assert!(next > due + 5 && next - (due + 5) <= 2 * line::REOPEN_FIRST_MS + 1_000, "{next} after {due}");
+    // Next time: ours answers, and the line opens in that same step.
+    let again = drive_raw(&mut client, next, LineEvent::Tick { scope });
+    let (check, _) = hello_in(&again).expect("asked again");
+    let confirmed = answer(&mut client, check, next + 3, scope.backend);
+    assert!(opens(&confirmed), "opened on the answer: {:?}", confirmed.effects);
+
+    // Another backend answers the check: no opening, now or later.
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    drive_raw(&mut client, 2, LineEvent::Closed { line: open.line });
+    let due = client.line_look().reopen_at.unwrap();
+    let (check, _) = hello_in(&drive_raw(&mut client, due, LineEvent::Tick { scope })).unwrap();
+    let other = answer(&mut client, check, due + 3, BackendId::from_bytes([0x5a; 16]));
+    assert!(!opens(&other));
+    for at in [due + 10_000, due + 120_000, due + 1_000_000] {
+        assert!(!opens(&drive_raw(&mut client, at, LineEvent::Tick { scope })), "no opening to another server");
+    }
+}

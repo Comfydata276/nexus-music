@@ -205,11 +205,18 @@ impl Client {
             }
             return;
         }
+        // Each goes out now with a fresh number, so asks are handed out in the order of their
+        // numbers, as always.
+        let mut next = self.next_ask;
         for flight in &mut live.flight {
-            if let Some(ask) = flight.held.take() {
+            if let Some(mut ask) = flight.held.take() {
+                next = next.wrapping_add(1);
+                flight.id = next;
+                ask.id = next;
                 out.push(Do::Ask(ask));
             }
         }
+        self.next_ask = next;
     }
 
     /// C37: the fresh check did not name our backend (it failed, or something else answered):
@@ -305,11 +312,6 @@ impl Client {
             let Some(live) = self.live.as_mut() else { return };
             if fresh || !live.recheck.begun() {
                 live.check_due = true;
-            }
-            // C37: on another network, or after Offline, the address may lead elsewhere: a
-            // fresh check first.
-            if why != Reached::Start {
-                live.owed_check = true;
             }
             if fresh {
                 // A fresh series for the session's re-check (C29).
@@ -798,10 +800,20 @@ impl Client {
         live.backend_blocked = false;
     }
 
-    pub(super) fn unreached(&mut self, given: &Given) {
-        if let Some(live) = self.live.as_mut() {
-            // C37: whatever answers there next may not be ours: a fresh check first.
+    /// C37: something failed: whatever answers at the address next may not be ours, so a
+    /// fresh check is owed before the session goes there again. Only once this run has seen
+    /// our backend there: before that, the session's first check is what is waited for.
+    pub(super) fn owe_check(&mut self) {
+        let verified = self.live.as_ref().and_then(|live| live.saved.as_ref())
+            .is_some_and(|saved| BackendId::from_hex(&saved.backend_id).is_some_and(|backend| self.seen(&saved.nexus) == Some(backend)));
+        if verified && let Some(live) = self.live.as_mut() {
             live.owed_check = true;
+        }
+    }
+
+    pub(super) fn unreached(&mut self, given: &Given) {
+        self.owe_check();
+        if let Some(live) = self.live.as_mut() {
             if !matches!(live.reach, Reach::Down { .. }) {
                 live.reach = Reach::Down { since_ms: given.now_ms };
             }
@@ -1109,7 +1121,6 @@ impl Client {
             live.stranger = true;
             // A refusal from it is not obeyed, and nothing held goes to it (C37).
             live.pending_end = None;
-            live.owed_check = true;
             live.flight.retain(|flight| flight.held.is_none());
             live.retain_flights(out, Purpose::parting);
             live.sending.reset();

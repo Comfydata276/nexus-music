@@ -535,6 +535,8 @@ pub(super) struct LineLook {
     pub connection: Option<(LineId, bool)>,
     pub reopen_at: Option<u64>,
     pub at_ms: u64,
+    /// C37: the opening is due and waits for the owed check of the server, which is out.
+    pub checking: bool,
 }
 
 #[derive(Default)]
@@ -1425,8 +1427,8 @@ impl Client {
     }
 
     fn drive_line(&mut self, given: &Given, effects: &mut Vec<LineEffect>, things: &mut Vec<Do>) {
-        if std::mem::take(&mut self.line.lost_since) && let Some(live) = self.live.as_mut() {
-            live.owed_check = true;
+        if std::mem::take(&mut self.line.lost_since) {
+            self.owe_check();
         }
         let Some(policy) = &self.line.policy else { return };
         let at = self.line.at_ms;
@@ -1658,6 +1660,7 @@ impl Client {
             connection: self.line.connection.as_ref().map(|conn| (conn.id, matches!(conn.state, ConnState::Ready { .. }))),
             reopen_at: self.line.reopen_at,
             at_ms: at,
+            checking: self.line.checking_first && self.recheck_in_flight(),
         }
     }
 
