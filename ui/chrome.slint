@@ -1360,6 +1360,14 @@ export component QueuePanel inherits Rectangle {
     }
 }
 
+// Where the keyboard is in Connect (one-host rows; W28: "Turn off offline mode"), when it is on something that can be removed while
+// it has it (Slint then leaves the window with no keyboard at all; app.slint takes it back).
+export global KeyHome {
+    in-out property <bool> in-connect;
+    in-out property <bool> on-strip;
+    in-out property <bool> on-offer;
+}
+
 // Connect when linking can't work just now (W28): this device, and why, in place of what
 // could not act. In Offline mode, the offline chip's own "Turn off offline mode".
 component UnlinkedView inherits VerticalLayout {
@@ -1391,6 +1399,8 @@ component UnlinkedView inherits VerticalLayout {
             keyboard: true;
             text: "Turn off offline mode";
             clicked => { Linked.offline-off(); }
+            keys-gained => { KeyHome.in-connect = true; }
+            keys-lost => { KeyHome.in-connect = false; }
         }
     }
 }
@@ -1563,14 +1573,6 @@ export component ConnectPanel inherits Rectangle {
             wrap: word-wrap;
         }
     }
-}
-
-// One-host mode: where the keyboard is, when it is on something that can be removed while
-// it has it (Slint then leaves the window with no keyboard at all; app.slint takes it back).
-export global KeyHome {
-    in-out property <bool> in-connect;
-    in-out property <bool> on-strip;
-    in-out property <bool> on-offer;
 }
 
 // One-host mode (design D2 3.2): a row of Connect's list.

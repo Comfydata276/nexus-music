@@ -342,7 +342,7 @@ export component MainWindow inherits Window {
     // the window would be left with none.
     property <bool> unlinked-offline: Linked.unlinked-offline;
     changed unlinked-offline => {
-        if !self.unlinked-offline && Linked.open {
+        if !self.unlinked-offline && Linked.open && KeyHome.in-connect {
             root.take-keys();
         }
     }

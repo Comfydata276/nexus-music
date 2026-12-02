@@ -23,7 +23,7 @@ use nexus_core::link::{
 };
 use nexus_core::nexus::{
     account::{DeviceId, DeviceKind},
-    client::{ConnectReason, DeviceRow, HostLineEffect, LineEffect, LineEvent, LineStatus},
+    client::{ConnectReason, ConnectShows, DeviceRow, HostLineEffect, LineEffect, LineEvent},
     line::{Act, Nonce, PlaceList},
 };
 use nexus_core::requests::{AlbumRef, Library, SongRef};
@@ -101,42 +101,11 @@ pub(crate) struct Link {
     note_timer: slint::Timer,
 }
 
-/// Why Connect can't link just now, said in its panel in place of what could not act (W28;
-/// core's reasons and words, shared with the phone). None when it can link, and when nobody
-/// is signed in to the Nexus server (no Connect at all then, as before).
-/// - `verified`, `checking`: the session's state as core publishes it (C34's `checking`: a
-///   check of the session is out or near).
-/// - `capability`: whether the verified session's server offers linking.
-/// - `line`: the line's status as core last said it.
-fn connect_reason(signed_in: bool, offline: bool, verified: bool, checking: bool, capability: Option<bool>,
-    line: Option<LineStatus>) -> Option<ConnectReason> {
-    if !signed_in {
-        return None;
-    }
-    if offline {
-        return Some(ConnectReason::Offline);
-    }
-    if !verified {
-        return Some(if checking { ConnectReason::Connecting } else { ConnectReason::CantReach });
-    }
-    if capability == Some(false) {
-        return Some(ConnectReason::NoLinking);
-    }
-    match line {
-        // Opening the line to the Nexus server.
-        Some(LineStatus::Opening) => Some(ConnectReason::Connecting),
-        // The line lost the server and is reopening by itself.
-        Some(LineStatus::Reopening) => Some(ConnectReason::CantReach),
-        // (Unavailable, a refusal that will not change by itself, keeps today's panel:
-        // "comes back by itself" would not be true of it. Settings says that one.)
-        _ => None,
-    }
-}
-
-/// Whether the session is verified, and whether core's check of it is out or near. Without
-/// C34's `checking` on this line, a session not yet verified counts as not reachable.
-fn session_checking(capability: Option<bool>) -> (bool, bool) {
-    (capability.is_some(), false)
+/// Offline mode switched on while steering another device (W28, M3): with the one-host switch
+/// off, the device is let go of, as "Stop steering" does, so that coming back online starts
+/// with nothing steered. One-host mode has no steering to drop (the host is the music's).
+fn offline_lets_go(shows: ConnectShows, one_host: bool, steering: bool) -> bool {
+    shows == ConnectShows::Reason(ConnectReason::Offline) && !one_host && steering
 }
 
 /// A notice in Connect, and what it was said about, to know when that has changed.
@@ -840,19 +809,37 @@ impl Controller {
         let available = capability == Some(true);
         global.set_available(available);
         global.set_on(available);
-        // Connect stays, and says why when it can't link (W28).
-        let (verified, checking) = session_checking(capability);
-        let why = connect_reason(account.is_some(), self.settings.borrow().offline, verified, checking, capability,
-            LINE_STATUS.get());
-        global.set_unlinked(why.map_or("", ConnectReason::words).into());
-        global.set_unlinked_offline(why == Some(ConnectReason::Offline));
+        // Connect stays, and says why when it can't link (W28): core's answer.
+        let shows = self.link_connect_reason();
+        let steering = self.link.device.as_ref().is_some_and(|device| device.borrow().selected_peer().is_some());
+        if offline_lets_go(shows, one_host(), steering) {
+            self.link_let_go();
+        }
         if !available {
-            // Connect stays open to say why; with nobody signed in there is no Connect.
-            if why.is_none() {
+            // Connect stays open to say why; with nobody signed in, or a different server at the
+            // address, there is no Connect.
+            if shows == ConnectShows::Hidden {
                 global.set_open(false);
             }
             self.link_let_go();
         }
+    }
+
+    /// Connect's reason alone, as core says it (W28): drawn on any change of what core knows,
+    /// a flip of its `checking` among them. Lets go of nothing and drops no notice.
+    pub(crate) fn link_connect_reason(&self) -> ConnectShows {
+        if !enabled() {
+            return ConnectShows::Hidden;
+        }
+        let shows = crate::nexus::connect_shows(self.settings.borrow().offline);
+        let reason = match shows {
+            ConnectShows::Reason(reason) => Some(reason),
+            _ => None,
+        };
+        let global = self.ui.global::<ui::Linked>();
+        global.set_unlinked(reason.map_or("", ConnectReason::words).into());
+        global.set_unlinked_offline(reason == Some(ConnectReason::Offline));
+        shows
     }
 
     pub(crate) fn link_devices(self: &Rc<Self>, devices: &[DeviceRow]) {
@@ -1660,30 +1647,17 @@ mod tests {
         assert_eq!(reading_ms(&"word ".repeat(100)), 20_000);
     }
 
-    /// W28: Connect stays wherever someone is signed in to the Nexus server, and says why it
-    /// can't link: Offline mode first (it offers to turn it off); a session not verified says
-    /// it is connecting while core's check is out or near, and can't reach once none is; a
-    /// server without linking; the line opening or reopening by itself.
+    /// W28, M3: Offline switched on while steering lets go of the device (steer mode only).
     #[test]
-    fn connect_says_why_it_cannot_link_whenever_someone_is_signed_in() {
-        use ConnectReason::*;
-        let reason = |offline, verified, checking, capability, line| connect_reason(true, offline, verified, checking, capability, line);
-        for offline in [false, true] {
-            for verified in [false, true] {
-                for capability in [None, Some(false), Some(true)] {
-                    assert_eq!(connect_reason(false, offline, verified, true, capability, None), None, "nobody signed in: no Connect");
-                    assert_eq!(reason(true, verified, false, capability, Some(LineStatus::Ready)), Some(Offline));
-                }
-            }
+    fn offline_switched_on_while_steering_lets_go_of_the_device() {
+        let offline = ConnectShows::Reason(ConnectReason::Offline);
+        assert!(offline_lets_go(offline, false, true));
+        assert!(!offline_lets_go(offline, false, false), "nothing steered");
+        assert!(!offline_lets_go(offline, true, true), "one-host: no steering to drop");
+        for other in [ConnectShows::Hidden, ConnectShows::Linking, ConnectShows::Reason(ConnectReason::CantReach),
+            ConnectShows::Reason(ConnectReason::Connecting), ConnectShows::Reason(ConnectReason::TooOld)] {
+            assert!(!offline_lets_go(other, false, true), "{other:?}");
         }
-        assert_eq!(reason(false, true, false, Some(true), Some(LineStatus::Ready)), None, "linking works: today's Connect");
-        assert_eq!(reason(false, false, true, None, None), Some(Connecting), "a start, before the server has answered once");
-        assert_eq!(reason(false, false, false, None, None), Some(CantReach), "no check near: the server can't be reached");
-        assert_eq!(reason(false, true, false, Some(false), Some(LineStatus::Unsupported)), Some(NoLinking));
-        assert_eq!(reason(false, true, false, Some(true), Some(LineStatus::Opening)), Some(Connecting));
-        assert_eq!(reason(false, true, false, Some(true), Some(LineStatus::Reopening)), Some(CantReach));
-        assert_eq!(reason(false, true, false, Some(true), Some(LineStatus::Unavailable)), None, "a refusal: Settings says it");
-        assert_eq!(reason(false, true, false, Some(true), None), None);
     }
 
     const PHONE: u64 = 7;
@@ -2426,8 +2400,6 @@ impl Controller {
     /// The line client's status, for Settings' line in one-host mode (`HostView.settings`).
     pub(crate) fn link_host_line_status(self: &Rc<Self>, status: nexus_core::nexus::client::LineStatus) {
         LINE_STATUS.set(Some(status));
-        // Connect's reason reads the line's status (W28): told after it is kept.
-        self.link_account();
         if !one_host() {
             return;
         }

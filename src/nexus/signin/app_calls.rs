@@ -68,29 +68,62 @@ pub(super) fn publish() {
         *prior = (state, supported);
         republish
     };
-    match republish {
-        Republish::Nothing => {}
-        // Only core's "checking" changed (C34, M5): only what shows it is drawn again, Stats'
-        // words and Requests' entry and words. Connect (`link_account`) and sharing
-        // (`shared_session_changed`) do not read it, and are not re-run on it: while unverified,
-        // `link_account` lets Connect's notice and steering go each time it runs.
-        Republish::Checking => {
-            crate::listening::session_changed();
-            crate::controller::post(|ctl| ctl.requests_source_changed(false));
+    let draws = republish.draws();
+    if draws == Draws::default() {
+        return;
+    }
+    crate::listening::session_changed();
+    crate::controller::post(move |ctl| {
+        if draws.link_account {
+            ctl.link_account();
+        } else if draws.connect_reason {
+            // Only Connect's words (W28): nothing let go, no notice dropped.
+            ctl.link_connect_reason();
         }
-        Republish::All { changed, checking } => {
-            crate::listening::session_changed();
-            crate::controller::post(move |ctl| {
-                ctl.link_account();
-                ctl.shared_session_changed();
-                if changed {
-                    crate::requests::refresh();
-                }
-                // The sidebar's Requests entry (kept while unverified) and the page's words.
-                if changed || checking {
-                    ctl.requests_source_changed(false);
-                }
-            });
+        if draws.sharing {
+            ctl.shared_session_changed();
+        }
+        if draws.requests_refresh {
+            crate::requests::refresh();
+        }
+        // The sidebar's Requests entry (kept while unverified) and the page's words.
+        if draws.requests_entry {
+            ctl.requests_source_changed(false);
+        }
+    });
+}
+
+/// What a change of the published session draws again (C34, M5; W28 for Connect's reason).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Draws {
+    /// Stats' words.
+    stats: bool,
+    /// Connect in full (`link_account`): its account, and what it lets go of.
+    link_account: bool,
+    /// Connect's reason alone: "Connecting…" or "can't reach" follows `checking` (W28).
+    connect_reason: bool,
+    sharing: bool,
+    requests_refresh: bool,
+    requests_entry: bool,
+}
+
+impl Republish {
+    fn draws(&self) -> Draws {
+        match *self {
+            Republish::Nothing => Draws::default(),
+            // Only core's "checking" changed (C34, M5): only what shows it is drawn again,
+            // Stats' words, Requests' entry and words, and Connect's reason (W28). Connect in
+            // full (`link_account`) and sharing are not re-run on it: while unverified,
+            // `link_account` lets Connect's notice and steering go each time it runs.
+            Republish::Checking => Draws { stats: true, connect_reason: true, requests_entry: true, ..Draws::default() },
+            Republish::All { changed, checking } => Draws {
+                stats: true,
+                link_account: true,
+                connect_reason: true,
+                sharing: true,
+                requests_refresh: changed,
+                requests_entry: changed || checking,
+            },
         }
     }
 }
@@ -203,6 +236,11 @@ mod republish_tests {
         assert_eq!(republish(quiet, near), Republish::Checking);
         assert_eq!(republish(near, quiet), Republish::Checking);
         assert_eq!(republish(near, near), Republish::Nothing);
+        // What the flip draws: Stats, Requests and Connect's reason, and nothing that lets go
+        // (W28).
+        assert_eq!(Republish::Checking.draws(),
+            Draws { stats: true, connect_reason: true, requests_entry: true, link_account: false, sharing: false, requests_refresh: false });
+        assert_eq!(Republish::Nothing.draws(), Draws::default());
         assert_eq!(republish(near, (Some(session(true, false)), false)), Republish::All { changed: true, checking: true }, "verified");
         assert_eq!(republish(near, (Some(session(false, true)), true)), Republish::All { changed: false, checking: false }, "line support turned");
         assert_eq!(republish((None, false), quiet), Republish::All { changed: true, checking: false }, "signed in");
