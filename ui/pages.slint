@@ -1831,10 +1831,12 @@ component NexusAccount inherits VerticalLayout {
             + (Settings.nexus-row != "" ? ". " + Settings.nexus-row : "")
             + (App.signed-in && Settings.nexus-music != "" ? "\n" + Settings.nexus-music : "");
         if !App.nexus-sign-in-wanted: TextButton {
+            keyboard: true;
             text: "Sign out";
             clicked => { App.sign-out(); }
         }
         if App.nexus-sign-in-wanted: TextButton {
+            keyboard: true;
             primary: true;
             text: "Sign in";
             clicked => { App.show-sign-in = true; }
@@ -1845,6 +1847,7 @@ component NexusAccount inherits VerticalLayout {
         title: "Your devices";
         detail: Settings.devices-note != "" ? Settings.devices-note : "The PCs and phones signed in to your account. Signing one out ends its sign-in at once.";
         TextButton {
+            keyboard: true;
             text: Settings.devices-busy ? "Looking…" : (Settings.devices.length > 0 ? "Refresh" : "Show");
             busy: Settings.devices-busy;
             enabled: !Settings.devices-busy;
@@ -1857,6 +1860,7 @@ component NexusAccount inherits VerticalLayout {
         title: device.name + (device.here ? " (this PC)" : "");
         detail: device.detail;
         if device.can-force-out: TextButton {
+            keyboard: true;
             text: "Sign out";
             enabled: !Settings.devices-busy;
             clicked => { Settings.force-out(device.id); }
@@ -2204,6 +2208,7 @@ component EqPanel inherits Rectangle {
     }
 
     TextButton {
+        keyboard: true;
         x: root.width - self.width - 20px;
         y: 23px;
         width: 88px;
@@ -2243,6 +2248,7 @@ export component SettingsPage inherits Rectangle {
         width: root.column;
         spacing: 6px;
         names: ["Appearance", "Playback", "Sound", "Storage", "Account", "About"];
+        keyboard: true;
         selected: Settings.tab;
         chosen(index) => {
             Settings.tab = index;
@@ -2270,6 +2276,7 @@ export component SettingsPage inherits Rectangle {
         }
 
         TextButton {
+            keyboard: true;
             text: "Back to About";
             horizontal-stretch: 0;
             clicked => {
@@ -2570,6 +2577,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Downloaded songs";
                             detail: Settings.downloads-summary + ". They play without the server, and from disk even when it's reachable.";
                             TextButton {
+                                keyboard: true;
                                 text: "Remove all";
                                 clicked => { Settings.remove-downloads(); }
                             }
@@ -2581,10 +2589,12 @@ export component SettingsPage inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 8px;
                                 if Settings.downloads-folder-custom: TextButton {
+                                    keyboard: true;
                                     text: "Use default";
                                     clicked => { Settings.reset-downloads-folder(); }
                                 }
                                 TextButton {
+                                    keyboard: true;
                                     text: "Change";
                                     clicked => { Settings.change-downloads-folder(); }
                                 }
@@ -2613,10 +2623,12 @@ export component SettingsPage inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 8px;
                                 if Settings.songs-folder-custom: TextButton {
+                                    keyboard: true;
                                     text: "Use default";
                                     clicked => { Settings.reset-songs-folder(); }
                                 }
                                 TextButton {
+                                    keyboard: true;
                                     text: "Change";
                                     clicked => { Settings.change-songs-folder(); }
                                 }
@@ -2643,6 +2655,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Cover art and pages";
                             detail: Settings.cache-size + " saved on this PC, so things you've seen before open instantly. Clearing it clears the kept songs too.";
                             TextButton {
+                                keyboard: true;
                                 text: "Clear cache";
                                 clicked => { Settings.clear-cache(); }
                             }
@@ -2669,6 +2682,7 @@ export component SettingsPage inherits Rectangle {
                         if App.nexus-signed-in: SettingRow {
                             title: "Listening history";
                             TextButton {
+                                keyboard: true;
                                 text: Listening.delete-label;
                                 enabled: Listening.can-delete;
                                 clicked => { Listening.show-delete(); }
@@ -2717,6 +2731,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Import playlists from Spotify";
                             detail: "Export them first: a CSV file each from a tool such as Exportify, or Playlist1.json from Spotify's data download. Songs are matched to your library by title and artist, and the ones that aren't found are listed. Importing again later adds what your library has gained.";
                             TextButton {
+                                keyboard: true;
                                 text: "Choose files";
                                 clicked => { Settings.import-spotify(); }
                             }
@@ -2729,10 +2744,12 @@ export component SettingsPage inherits Rectangle {
                             title: "Nexus Music " + App.app-version;
                             detail: Settings.update-status;
                             if Settings.update-version == "": TextButton {
+                                keyboard: true;
                                 text: "Check for updates";
                                 clicked => { Settings.check-updates-now(); }
                             }
                             if Settings.update-version != "": TextButton {
+                                keyboard: true;
                                 primary: true;
                                 enabled: !Settings.update-busy;
                                 text: Settings.update-download-failed ? "Open release page"
@@ -2766,6 +2783,7 @@ export component SettingsPage inherits Rectangle {
                             title: "What this server records";
                             detail: "See what the server keeps about listening, searches and app activity.";
                             TextButton {
+                                keyboard: true;
                                 text: "Read";
                                 enabled: Listening.recording-notice != "";
                                 clicked => { Listening.show-recording(); }
@@ -2778,6 +2796,7 @@ export component SettingsPage inherits Rectangle {
                             HorizontalLayout {
                                 spacing: 12px;
                                 TextButton {
+                                    keyboard: true;
                                     text: "What is sent";
                                     clicked => {
                                         Settings.diagnostics-preview = "";
@@ -2798,6 +2817,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Diagnostics";
                             detail: "Writes and opens a local copy of the diagnostics report.";
                             TextButton {
+                                keyboard: true;
                                 text: "Save diagnostics";
                                 clicked => { Settings.save-diagnostics(); }
                             }

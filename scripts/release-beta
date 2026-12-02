@@ -38,9 +38,9 @@ if [ -n "$one_host" ]; then
 fi
 notes="$(realpath "$notes")"
 
-# The one repository the app updates from (core's REPO): every check and the publish go
+# The one repository the app updates from (core's WINDOWS project): every check and the publish go
 # to it, whatever gh's own default or GH_REPO say.
-repo="$(sed -n 's/^pub const REPO: &str = "\([A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]*\)";$/\1/p' core/src/update.rs)"
+repo="$(sed -n '/^pub const WINDOWS: Project/,/^};/s/^ *repository: "\([A-Za-z0-9_.-]*\/[A-Za-z0-9_.-]*\)",$/\1/p' core/src/update.rs)"
 [ -n "$repo" ] || fail "Couldn't read the repository from core/src/update.rs. Nothing was published."
 origin="$(git config --get remote.origin.url || true)"
 case "$origin" in

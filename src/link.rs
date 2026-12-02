@@ -750,7 +750,9 @@ impl Controller {
         global.set_on(available);
         // Connect stays, and says why when it can't link (W28): core's answer.
         let shows = self.link_connect_reason();
-        let steering = self.link.device.as_ref().is_some_and(|device| device.borrow().selected_peer().is_some());
+        // The choice itself, line or not: Offline cuts the line before this runs, and the peer
+        // is gone from it then, while the choice is kept and comes back with the line (W29).
+        let steering = self.link.device.as_ref().is_some_and(|device| device.borrow().steering().is_some());
         if offline_lets_go(shows, one_host(), steering) {
             self.link_let_go();
         }

@@ -23,6 +23,9 @@ export component IconButton inherits Rectangle {
     in property <bool> active;
     in property <bool> enabled: true;
     in property <string> label;
+    // Reachable by Tab and worked by Space and Enter, with a ring while it has the keyboard
+    // (W29): opt-in, so that a place adds it without changing every page's Tab order.
+    in property <bool> keyboard;
     out property <bool> has-hover: touch.has-hover;
     callback clicked;
 
@@ -30,12 +33,25 @@ export component IconButton inherits Rectangle {
     height: 32px;
     border-radius: self.height / 2;
     background: touch.pressed ? Theme.press : touch.has-hover ? Theme.hover : transparent;
+    border-width: keys.has-focus ? 2px : 0px;
+    border-color: Theme.text;
     opacity: self.enabled ? 1 : 0.35;
     animate background { duration: 120ms; }
 
     accessible-role: button;
     accessible-label: self.label;
     accessible-action-default => { touch.clicked(); }
+
+    keys := FocusScope {
+        enabled: root.keyboard && root.enabled;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     touch := TouchArea {
         enabled: root.enabled;
@@ -118,7 +134,7 @@ export component TextButton inherits Rectangle {
     height: 40px;
     min-width: label.preferred-width + (self.compact ? 28px : 40px) + (self.busy ? 25px : 0px);
     border-radius: self.height / 2;
-    border-width: keys.has-focus ? 2px : self.primary || self.danger ? 0px : 1px;
+    border-width: keys.has-focus && !self.primary ? 2px : self.primary || self.danger ? 0px : 1px;
     border-color: keys.has-focus || touch.has-hover ? Theme.text : Theme.faint;
     background: self.danger ? (touch.has-hover ? Theme.danger.brighter(0.1) : Theme.danger)
         : self.primary ? (touch.has-hover ? Theme.accent-bright.brighter(0.12) : Theme.accent-bright)
@@ -150,6 +166,18 @@ export component TextButton inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+
+    // On a primary button (the accent, as light as the text in some themes) the ring is the
+    // page's own dark, 3 px inside its edge, so that it shows in every theme (W29).
+    if keys.has-focus && root.primary: Rectangle {
+        x: 3px;
+        y: 3px;
+        width: root.width - 6px;
+        height: root.height - 6px;
+        border-radius: self.height / 2;
+        border-width: 2px;
+        border-color: Theme.base;
     }
 
     if root.busy: Spinner {
@@ -653,6 +681,18 @@ export component Toggle inherits Rectangle {
     border-radius: 12px;
     background: self.on ? Theme.accent-bright : #ffffff2b;
     animate background { duration: 140ms; }
+    // Reachable by Tab, worked by Space and Enter, ringed while it has the keyboard (W29): the
+    // ring stands 3 px outside, so that it shows whatever the switch's own colour (a switch
+    // that is on is the accent, as light as the ring in some themes).
+    if keys.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: self.height / 2;
+        border-width: 2px;
+        border-color: Theme.text;
+    }
 
     accessible-role: switch;
     accessible-label: self.label;
@@ -667,6 +707,16 @@ export component Toggle inherits Rectangle {
         border-radius: 9px;
         background: root.on ? Theme.on-accent : Theme.text;
         animate x { duration: 140ms; easing: ease-out; }
+    }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.toggled(!root.on);
+                return accept;
+            }
+            return reject;
+        }
     }
 
     TouchArea {
@@ -772,17 +822,43 @@ export component Select inherits Rectangle {
 export component Chip inherits Rectangle {
     in property <string> text;
     in property <bool> selected;
+    // Reachable by Tab, worked by Space and Enter, ringed while it has the keyboard (W29).
+    in property <bool> keyboard;
     callback clicked;
+    callback keys-gained();
 
     height: 32px;
     width: label.preferred-width + 28px;
     border-radius: 16px;
     background: self.selected ? Theme.text : touch.has-hover ? Theme.press : Theme.hover;
+    // The ring, 3 px inside (a row of chips clips to its height): the page's own dark on the
+    // chosen chip, the text's light on the others, so that it shows in every theme (W29).
+    if keys.has-focus: Rectangle {
+        x: 3px;
+        y: 3px;
+        width: root.width - 6px;
+        height: root.height - 6px;
+        border-radius: self.height / 2;
+        border-width: 2px;
+        border-color: root.selected ? Theme.base : Theme.text;
+    }
     animate background { duration: 120ms; }
 
     accessible-role: button;
     accessible-label: self.text;
     accessible-action-default => { touch.clicked(); }
+
+    keys := FocusScope {
+        enabled: root.keyboard;
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+        focus-gained(reason) => { root.keys-gained(); }
+    }
 
     touch := TouchArea {
         mouse-cursor: pointer;
@@ -850,6 +926,8 @@ export component ChipRow inherits Rectangle {
     in property <length> spacing: 8px;
     // What the row sits on, for the chips to fade into.
     in property <color> backdrop: Theme.panel;
+    // Its chips are reachable by Tab (W29).
+    in property <bool> keyboard;
     callback chosen(index: int);
 
     // How far the line can move, and how far it has.
@@ -897,6 +975,9 @@ export component ChipRow inherits Rectangle {
                 for name[index] in root.names: Chip {
                     text: name;
                     selected: index == root.selected;
+                    keyboard: root.keyboard;
+                    // A chip the keyboard comes to is brought wholly into view.
+                    keys-gained => { root.reveal(self.x, self.width); }
                     clicked => {
                         root.reveal(self.x, self.width);
                         root.chosen(index);
