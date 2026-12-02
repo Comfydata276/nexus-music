@@ -63,7 +63,7 @@ pub const ANDROID: Project<'static> = Project {
 /// Windows' repository, origins and installer rule, as named before the projects.
 pub const REPO: &str = WINDOWS.repository;
 pub const DETAILS: Source<'static> = WINDOWS.details();
-pub const INSTALLER: Source<'static> = WINDOWS.download();
+pub const INSTALLER: Source<'static> = Source::Installer { repository: WINDOWS.site, assets: WINDOWS.assets };
 
 impl<'a> Project<'a> {
     /// Where release metadata may come from: the API's origin.
@@ -73,7 +73,7 @@ impl<'a> Project<'a> {
 
     /// Where a download may start (this repository's download links) and go on to.
     pub const fn download(&self) -> Source<'a> {
-        Source::Installer { site: self.site, repository: self.repository, assets: self.assets }
+        Source::Download { site: self.site, repository: self.repository, assets: self.assets }
     }
 
     /// Where a check starts: the latest release on the stable channel, the first page of all
@@ -110,8 +110,12 @@ impl<'a> Project<'a> {
 #[derive(Clone, Copy)]
 pub enum Source<'a> {
     Metadata { origin: &'a str },
-    /// `site`: the origin of the repository's download links; `repository`: `owner/name`.
-    Installer { site: &'a str, repository: &'a str, assets: &'a [&'a str] },
+    /// Windows' installer, as before the projects: `repository` is the origin of
+    /// `Comfydata276/nexus-music`'s download links ([`REPO`]).
+    Installer { repository: &'a str, assets: &'a [&'a str] },
+    /// A project's download (C35): `site` is the origin of its download links and
+    /// `repository` its `owner/name`.
+    Download { site: &'a str, repository: &'a str, assets: &'a [&'a str] },
 }
 
 impl Source<'_> {
@@ -123,7 +127,12 @@ impl Source<'_> {
             return None;
         }
         let url = Address::parse(address).ok()?;
-        if let Self::Installer { site, repository, .. } = self {
+        let start = match self {
+            Self::Installer { repository: site, .. } => Some((site, REPO)),
+            Self::Download { site, repository, .. } => Some((site, repository)),
+            Self::Metadata { .. } => None,
+        };
+        if let Some((site, repository)) = start {
             let path = format!("/{repository}/releases/download/");
             if !address.starts_with(&format!("{site}{path}")) || !url.path().starts_with(&path)
             {
@@ -145,7 +154,9 @@ impl Source<'_> {
         let origin = address.origin().to_string();
         let allowed = match self {
             Self::Metadata { origin: api } => origin == api,
-            Self::Installer { site, assets, .. } => origin == site || assets.contains(&origin.as_str()),
+            Self::Installer { repository: site, assets } | Self::Download { site, assets, .. } => {
+                origin == site || assets.contains(&origin.as_str())
+            }
         };
         allowed.then_some(address)
     }
@@ -874,8 +885,14 @@ mod project_tests {
         assert_eq!(WINDOWS.check_url(true), "https://api.github.com/repos/Comfydata276/nexus-music/releases?per_page=10");
         assert_eq!(REPO, "Comfydata276/nexus-music");
         assert!(matches!(DETAILS, Source::Metadata { origin: "https://api.github.com" }));
-        assert!(matches!(INSTALLER, Source::Installer { site: "https://github.com", repository: "Comfydata276/nexus-music",
+        assert!(matches!(INSTALLER, Source::Installer { repository: "https://github.com",
             assets: ["https://release-assets.githubusercontent.com", "https://objects.githubusercontent.com"] }));
+        // WINDOWS.download() starts and goes on exactly where INSTALLER does.
+        let windows = format!("https://github.com/{REPO}/releases/download/v0.41.6/NexusMusic-Setup-0.41.6.exe");
+        assert_eq!(WINDOWS.download().start(&windows).map(|a| a.wire()), INSTALLER.start(&windows).map(|a| a.wire()));
+        for elsewhere in ["https://github.com/someone/else/releases/download/v1/x.exe", "https://objects.githubusercontent.com/x"] {
+            assert!(WINDOWS.download().start(elsewhere).is_none() && INSTALLER.start(elsewhere).is_none());
+        }
         assert_eq!(WINDOWS.file_name((0, 41, 6)), "NexusMusic-Setup-0.41.6.exe");
         assert_eq!(WINDOWS.release_page("v0.41.6"), "https://github.com/Comfydata276/nexus-music/releases/tag/v0.41.6");
         assert_eq!(ANDROID.check_url(false), "https://api.github.com/repos/Comfydata276/nexus-music-android/releases/latest");
