@@ -96,143 +96,18 @@ pub(crate) struct Link {
     telling: RefCell<VecDeque<LivePeer>>,
     pub(crate) host: HostDrive,
     /// The notice at the foot of Connect about something that just happened (core's `Say`):
-    /// its life is the app's (W27). The timer ends its reading time.
+    /// its life is core's `Notes` (C36; W27's rules). The timer ends its reading time.
     note: RefCell<Notes>,
     note_timer: slint::Timer,
+    /// The last few refusals, as lines for Diagnostics' linking part (C36), newest last.
+    refusals: RefCell<VecDeque<String>>,
 }
 
-/// A notice in Connect, and what it was said about, to know when that has changed.
-#[derive(Debug, Clone, PartialEq)]
-struct LinkNote {
-    serial: u64,
-    said_ms: u64,
-    /// The device it names, and that device's line in the list when it was said, without
-    /// its age (`about_now`).
-    about: Option<(u64, String)>,
-    /// What this PC's player showed when it was said: the song and whether it played.
-    here: (String, bool),
-    /// Shown in an open Connect: its reading time has begun.
-    seen: bool,
-    /// "Moving what's playing to …": a move in progress, which lasts until the move ends.
-    moving: bool,
-}
+/// How many refusals Diagnostics keeps (C36).
+const REFUSALS_KEPT: usize = 5;
 
-/// How long a notice about something that just happened stays to be read: 3 s and 80 ms a
-/// character, at least 8 s and at most 20 s. Counted from when it is first shown.
-fn reading_ms(words: &str) -> u64 {
-    (3_000 + 80 * words.chars().count() as u64).clamp(8_000, 20_000)
-}
-
-/// Changes within this long of a notice are the ones it reports (a move that just
-/// happened), not news that makes it stale.
-const NOTE_SETTLES_MS: u64 = 2_000;
-
-/// The most a "Moving…" notice is kept with no outcome said: a move ends, one way or the
-/// other, within core's `MOVE_MS`, and its outcome is said then (which replaces it).
-const MOVING_AT_MOST_MS: u64 = nexus_core::link::moving::MOVE_MS + 5_000;
-
-/// A device's line without the age core adds once its news is 50 s old ("Playing X (as of
-/// 52 seconds ago)"), which changes every second while the device does not.
-fn about_now(about: &str) -> &str {
-    match about.rfind(" (as of ") {
-        Some(at) if about.ends_with(" seconds ago)") => &about[..at],
-        _ => about,
-    }
-}
-
-/// Whether `words` are core's "Moving what's playing to <device>…".
-fn is_moving(words: &str) -> bool {
-    let marked = words::moving("\u{0}");
-    let (before, after) = marked.split_once('\u{0}').unwrap_or((marked.as_str(), ""));
-    words.len() > before.len() + after.len() && words.starts_with(before) && words.ends_with(after)
-}
-
-/// What the window is to do about the notice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoteDo {
-    /// Nothing changes.
-    Keep,
-    /// Show these words (already given) and, if any, run the timer: `(serial, ms)`.
-    Timer(Option<(u64, u64)>),
-    /// Take it away.
-    Clear,
-}
-
-/// The notice at the foot of Connect and its life. The window's side only shows the words
-/// and runs the one timer this asks for; every decision is here, where it is tested.
-#[derive(Debug, Default)]
-struct Notes {
-    note: Option<LinkNote>,
-    serial: u64,
-}
-
-impl Notes {
-    /// Core said `words`. `rows`: the list now, `(device, name, about)`; `here`: this PC's
-    /// song and whether it plays; `open`: whether Connect is open to show it.
-    fn say<'a>(&mut self, words: &str, rows: impl IntoIterator<Item = (u64, &'a str, &'a str)>, here: (&str, bool),
-        open: bool, now_ms: u64) -> NoteDo {
-        self.serial += 1;
-        // The device it is about: the longest name in the list the words contain.
-        let about = rows.into_iter().filter(|(_, name, _)| !name.is_empty() && words.contains(name))
-            .max_by_key(|(_, name, _)| name.len())
-            .map(|(device, _, about)| (device, about_now(about).to_string()));
-        let moving = is_moving(words);
-        self.note = Some(LinkNote {
-            serial: self.serial, said_ms: now_ms, about, here: (here.0.to_string(), here.1), seen: open, moving,
-        });
-        let ms = if moving { Some(MOVING_AT_MOST_MS) } else { open.then(|| reading_ms(words)) };
-        NoteDo::Timer(ms.map(|ms| (self.serial, ms)))
-    }
-
-    /// Connect was opened. A notice already read is not news; one said while Connect was
-    /// closed is shown now, and its reading time begins.
-    fn opened(&mut self, words: &str) -> NoteDo {
-        let Some(note) = self.note.as_mut() else { return NoteDo::Keep };
-        if note.moving {
-            return NoteDo::Keep;
-        }
-        if note.seen {
-            self.note = None;
-            return NoteDo::Clear;
-        }
-        note.seen = true;
-        NoteDo::Timer(Some((note.serial, reading_ms(words))))
-    }
-
-    /// The timer of notice `serial` ran out.
-    fn ran_out(&mut self, serial: u64) -> NoteDo {
-        if self.note.as_ref().is_some_and(|note| note.serial == serial) {
-            self.note = None;
-            NoteDo::Clear
-        } else {
-            NoteDo::Keep
-        }
-    }
-
-    /// The list or the player changed: the notice goes if what it speaks of has changed (a
-    /// move in progress goes by its outcome instead).
-    fn check<'a>(&mut self, rows: impl IntoIterator<Item = (u64, &'a str)>, here: (&str, bool), now_ms: u64) -> NoteDo {
-        let Some(note) = &self.note else { return NoteDo::Keep };
-        if note.moving || now_ms.saturating_sub(note.said_ms) < NOTE_SETTLES_MS {
-            return NoteDo::Keep;
-        }
-        let there = note.about.as_ref().is_some_and(|(device, then)| {
-            rows.into_iter().find(|(id, _)| id == device).is_none_or(|(_, about)| about_now(about) != then)
-        });
-        let changed_here = note.here.0 != here.0 || (!note.here.1 && here.1);
-        if there || changed_here {
-            self.note = None;
-            NoteDo::Clear
-        } else {
-            NoteDo::Keep
-        }
-    }
-
-    /// Taken away by a press or a change of account.
-    fn clear(&mut self) -> NoteDo {
-        if self.note.take().is_some() { NoteDo::Clear } else { NoteDo::Keep }
-    }
-}
+// Connect's notice and its life are core's (`nexus_core::link::notice`, C36; W27's rules).
+use nexus_core::link::notice::{NoteDo, Notes, Said};
 
 impl Link {
     pub(crate) fn new() -> Self {
@@ -259,6 +134,7 @@ impl Link {
             host: HostDrive::default(),
             note: RefCell::default(),
             note_timer: slint::Timer::default(),
+            refusals: RefCell::default(),
         }
     }
 
@@ -435,7 +311,12 @@ impl Controller {
                 LiveEffect::PauseMarked(key) => self.link_turn(|device, turn| device.pause_marked(key, turn)),
                 LiveEffect::UndoMark(key) => self.undo_link_mark(key),
                 LiveEffect::Say(words) => {
-                    self.say_link_note(&words);
+                    // What core recorded with these words: its kind, its device, a refusal's
+                    // reason (C36). The words shown are the same.
+                    let said = self.link.device.as_ref().and_then(|device| device.try_borrow_mut().ok().map(|mut device| device.said(&words)))
+                        .unwrap_or_else(|| Said::plain(&words));
+                    self.note_refusal(&said);
+                    self.say_link_note(&said);
                     self.toast_note(words);
                 }
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
@@ -675,20 +556,34 @@ impl Controller {
     /// A notice at the foot of Connect about something that just happened: shown for its
     /// reading time once Connect shows it, and gone sooner when what it speaks of changes
     /// (`Notes`, where every decision is made and tested).
-    fn say_link_note(self: &Rc<Self>, words: &str) {
+    fn say_link_note(self: &Rc<Self>, said: &Said) {
         let linked = self.ui.global::<ui::Linked>();
-        linked.set_note(words.into());
+        linked.set_note(said.words.as_str().into());
         let now_ms = crate::nexus::link_now_ms();
         let rows = self.link.device.as_ref().map(|device| device.borrow().rows(now_ms, &authorized)).unwrap_or_default();
         let player = self.ui.global::<ui::Player>();
-        let todo = self.link.note.borrow_mut().say(
-            words,
+        let todo = self.link.note.borrow_mut().say_said(
+            said,
             rows.iter().map(|row| (row.peer.device.get(), row.name.as_str(), row.about.as_str())),
             (player.get_track_id().as_str(), player.get_playing()),
             linked.get_open(),
             now_ms,
         );
         self.apply_note(todo);
+    }
+
+    /// A refusal core said (C36): one line in the trace, and kept for Diagnostics' linking
+    /// part (on this PC only). Who decided it and its cause; the device by the name Connect
+    /// shows; nothing else.
+    fn note_refusal(&self, said: &Said) {
+        let Some(line) = said.refusal_line() else { return };
+        crate::nexus::trace(format_args!("linking: {line}"));
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let mut refusals = self.link.refusals.borrow_mut();
+        if refusals.len() == REFUSALS_KEPT {
+            refusals.pop_front();
+        }
+        refusals.push_back(format!("{at} {line}"));
     }
 
     /// Does what `Notes` decided.
@@ -1238,10 +1133,15 @@ impl Controller {
                 .and_then(|device| device.try_borrow().ok()?.host_rule().map(|rule| rule.judging()))
                 .and_then(core_word)
                 .unwrap_or_else(|| "not yet known".into());
-            format!("Linking: one host. Line: {line}. Server judges: {judging}.")
+            format!("Linking: one host. Line: {line}. Server judges: {judging}.{}", self.refusals_text())
         } else {
-            format!("Linking: steering (one-host not built in). Line: {line}. Server judges: not asked.")
+            format!("Linking: steering (one-host not built in). Line: {line}. Server judges: not asked.{}", self.refusals_text())
         }
+    }
+
+    /// The last refusals, one a line, for Diagnostics' linking part (C36).
+    fn refusals_text(&self) -> String {
+        self.link.refusals.borrow().iter().map(|line| format!("\nLast refusals: {line}")).collect::<Vec<_>>().join("")
     }
 }
 
@@ -1601,6 +1501,8 @@ fn undo_mark_file(path: &Path, stamp: &str, key: MarkKey, installed: &InstalledM
 #[cfg(test)]
 mod tests {
     use super::*;
+    // W27's cases, unedited, now run against core's `Notes` (C36): the old and new agree.
+    use nexus_core::link::notice::{MOVING_AT_MOST_MS, is_moving, reading_ms};
 
     #[test]
     fn a_notice_is_read_for_eight_seconds_and_longer_for_longer_words() {

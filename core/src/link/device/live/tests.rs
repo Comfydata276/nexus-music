@@ -1382,3 +1382,42 @@ fn c12_not_delivered_stops_the_queued_sequence_without_replay() {
     assert!(phone.poll(NOW + 1).is_empty());
     assert!(pc.player.applies.is_empty());
 }
+
+/// C36: a refused move records who refused and why, beside the words: the taker's own "busy"
+/// (and its device), and a taker that could not load ("cannot", or "no answer" when it never
+/// answered in time). A notice with nothing recorded comes back plain.
+#[test]
+fn a_refused_move_records_who_refused_and_why() {
+    use crate::link::notice::{NoticeKind, Reason, RefusedBy};
+    let (mut giver, mut taker) = pair();
+    let id = start_give(&mut giver, &mut taker);
+    let busy = taker.turn(NOW, |dev, turn| take_send(&mut dev.lookup_busy(id, turn)));
+    let effects = giver.receive(&taker.own, busy, NOW);
+    let words = effects.iter().find_map(|effect| match effect { LiveEffect::Say(words) => Some(words.clone()), _ => None }).unwrap();
+    let said = giver.device.said(&words);
+    assert_eq!(said.words, words);
+    assert_eq!(said.kind, NoticeKind::Happened);
+    assert_eq!(said.reason, Some(Reason::device(Why::Busy)));
+    assert_eq!(said.reason.map(|reason| reason.cause), Some("busy"));
+    assert_eq!(said.name, "Pocket");
+    assert!(said.about.is_some());
+    assert_eq!(said.refusal_line().unwrap(), "refused: \"Pocket\"; decided by the other device; cause busy");
+    // Taken once: asked again, it is plain.
+    assert_eq!(giver.device.said(&words).reason, None);
+    for taker_refuses in [true, false] {
+        let (mut giver, mut taker) = pair();
+        taker.player.can_load = !taker_refuses;
+        let give = start_give(&mut giver, &mut taker);
+        let mut effects = taker.finish(give, NOW);
+        if !taker_refuses {
+            effects = taker.poll(NOW + START_MS);
+        }
+        let reply = take_send(&mut effects);
+        let effects = giver.receive(&taker.own, reply, NOW + START_MS);
+        let words = effects.iter().find_map(|effect| match effect { LiveEffect::Say(words) => Some(words.clone()), _ => None }).unwrap();
+        let said = giver.device.said(&words);
+        let reason = said.reason.expect("a refusal's reason");
+        eprintln!("taker refuses {taker_refuses}: {words:?} -> {reason:?}");
+        assert!(matches!(reason.by, RefusedBy::Device | RefusedBy::Here), "{reason:?}");
+    }
+}
