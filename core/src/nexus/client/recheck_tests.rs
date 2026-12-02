@@ -147,6 +147,8 @@ impl World {
         let given = self.given();
         let update = self.client.happened_with_line(event, self.now, &given);
         self.wake = update.next_ms;
+        self.hellos.retain(|&ask| self.client.knows_ask(ask));
+        self.calls.retain(|&ask| self.client.knows_ask(ask));
         self.take(&update.things);
     }
 
@@ -154,11 +156,14 @@ impl World {
         let given = self.given();
         let update = self.client.line_happened(event, self.now, &given);
         self.wake = update.next_ms;
+        self.hellos.retain(|&ask| self.client.knows_ask(ask));
+        self.calls.retain(|&ask| self.client.knows_ask(ask));
         self.take(&update.things);
     }
 
     /// A start with the saved sign-in, then the line configured as the apps do.
     fn start(&mut self) {
+        self.client.advance_line_clock(self.now);
         let things = start_saved(&mut self.client, 10);
         self.take(&things);
         self.model = Model { running: true, signed_in: true, seen: self.model.seen, ..Model::default() };
@@ -221,6 +226,7 @@ impl World {
             Step::Check(answer) if !self.hellos.is_empty() => {
                 let ask = self.hellos.remove(0);
                 let ours = self.backend;
+                let current = self.client.waits_for(ask);
                 let event = match answer {
                     Answer::Fails => Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } },
                     Answer::Proxy502 => Happened::Answered { ask, status: 502, body: AnswerBody::new(b"<html>502 Bad Gateway</html>".to_vec()) },
@@ -236,7 +242,7 @@ impl World {
                 };
                 self.happened(event);
                 // An answer after Offline, a sign-out or a new start is not taken.
-                if self.model.running && !self.model.offline {
+                if current && self.model.running && !self.model.offline {
                     match answer {
                         Answer::Hello => {
                             self.model.seen = true;
@@ -256,15 +262,21 @@ impl World {
                             self.model.stranger |= self.model.signed_in;
                             self.model.ending = false;
                         }
-                        Answer::Page404 => self.model.strange = true,
-                        _ => self.model.strange = false,
+                        Answer::Page404 => {
+                            self.model.strange = true;
+                            self.model.ending = false;
+                        }
+                        _ => {
+                            self.model.strange = false;
+                            self.model.ending = false;
+                        }
                     }
                 }
             }
             Step::SessionEnded if !self.calls.is_empty() && self.model.seen => {
                 let ask = self.calls.remove(0);
                 let body = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::NotSignedIn(NotSignedIn::SessionEnded))).unwrap();
-                let signed_before = self.client.app_session().is_some();
+                let signed_before = self.model.signed_in && self.client.waits_for(ask);
                 self.happened(Happened::Answered { ask, status: 401, body: AnswerBody::new(body) });
                 if signed_before && self.client.app_session().is_none() {
                     self.hellos.clear();
@@ -281,10 +293,16 @@ impl World {
                     self.calls.clear();
                 }
                 self.happened(Happened::Offline(on));
+                if self.model.offline != on {
+                    self.model.ending = false;
+                }
                 self.model.offline = on;
             }
             Step::Network(up) if self.model.running => {
                 self.happened(Happened::Network { up });
+                if self.model.network_down == up {
+                    self.model.ending = false;
+                }
                 self.model.network_down = !up;
             }
             Step::InUse(on) if self.model.running => {
@@ -321,9 +339,9 @@ impl World {
 fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result<(), String> {
     let look = world.client.recheck_look();
     let wants = world.model.wants();
-    // C37 (the review's M5): nothing held waits with no check out to release or fail it.
+    // C37 (the review's M5): nothing held waits without an outstanding or future check.
     let line = world.client.line_look();
-    if line.waiting_for_check && !line.check_out {
+    if line.waiting_for_check && !line.all_checks_scheduled {
         return Err(format!("something waits for a check, and none is out after {step:?}: {line:?}"));
     }
     // C31: a check is asked only by a fresh series, a sign-in or sign-out, its due time, or
@@ -345,7 +363,7 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
     // (Signed out, a sign-out's note is told on its own pacing, and a network event asks it.)
     // (C37: a check owed after a failure is asked before anything carrying the session goes,
     // whatever the series' time: that is its rule, not the series'.)
-    let owed = world.client.live.as_ref().is_some_and(|live| live.owed_check);
+    let owed = !world.client.active_confirmed();
     if world.asked_now > 0 && !may_ask && !owed && world.model.signed_in {
         return Err(format!("{} check(s) asked by {step:?}, neither fresh nor due", world.asked_now));
     }
@@ -359,7 +377,7 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
     if asked > allowed {
         return Err(format!("{asked} checks in ten minutes, {allowed} allowed"));
     }
-    if prompt && wants && !look.in_flight {
+    if prompt && wants && !look.in_flight && look.due_ms.is_none_or(|due| due <= look.now_ms || due > look.now_ms + HELLO_WITHIN_MS + DISPATCH_ROOM_MS + HELLO_FLOOR_MS) {
         return Err(format!("a fresh series, and no check asked at once: {look:?}"));
     }
     if look.wanting != wants {
@@ -390,7 +408,7 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
     if !wants && look.due_ms.is_some() {
         return Err(format!("not wanted, yet a check is due: {look:?}"));
     }
-    if let Some(due) = look.due_ms.filter(|due| Some(*due) != before) {
+    if let Some(due) = world.client.live.as_ref().and_then(|live| live.recheck.due_ms).filter(|due| Some(*due) != before) {
         let most = if world.model.strange { RECHECK_STRANGE_MAX_MS } else { RECHECK_MAX_MS };
         if due < look.now_ms + RECHECK_FIRST_MS * 3 / 4 || due > look.now_ms + most {
             return Err(format!("a check due outside [{} ms, {most} ms]: {look:?}", RECHECK_FIRST_MS * 3 / 4));

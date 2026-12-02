@@ -124,15 +124,17 @@ fn missing_sharing_routes_check_hello_on_pc_with_steering_on_or_off() {
             Happened::Answered { ask, status, body: AnswerBody::new(Vec::new()) }, at, &given,
         );
         let read = SAMPLES[0].ask(&mut rig, scope, 11);
-        let write = SAMPLES[1].ask(&mut rig, scope, 12);
-        let first = absent(&mut rig, read, 404, 100);
+        let at = rig.client.line_clock() + HELLO_FLOOR_MS;
+        let first = absent(&mut rig, read, 404, at);
         let check = ask_to(&first.things, proto::HELLO);
         assert!(check.authorization.is_none());
         rig.reply(check.id, hello_from(scope.backend, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]));
-        let retry = absent(&mut rig, write, 405, 102);
+        let write = SAMPLES[1].ask(&mut rig, scope, 12);
+        let retry_at = rig.client.line_clock() + 1;
+        let retry = absent(&mut rig, write, 405, retry_at);
         assert_eq!(asks_to(&retry.things, proto::HELLO), 0);
 
-        let due = 100 + crate::nexus::line::RECONCILE_MS;
+        let due = at + crate::nexus::line::RECONCILE_MS;
         let early = rig.client.line_happened(LineEvent::Tick { scope }, due - 1, &given);
         assert_eq!(asks_to(&early.things, proto::HELLO), 0);
         let tick = rig.client.line_happened(LineEvent::Tick { scope }, due, &given);

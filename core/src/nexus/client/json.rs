@@ -143,6 +143,7 @@ enum Call<'a> {
         #[serde(borrow)]
         kept: KeptIn<'a>,
         given: GivenIn,
+        at_ms: Option<u64>,
     },
     Happened {
         event: EventIn,
@@ -158,7 +159,7 @@ enum Call<'a> {
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum WaitIn {
-    Ask { ask: u64 },
+    Ask { ask: u64, at_ms: Option<u64> },
     Line { permit: LinePermit, at_ms: u64 },
 }
 
@@ -179,8 +180,8 @@ enum LineIn {
     Refresh { scope: AppScopeIn },
     SharingWaiting { scope: AppScopeIn, waiting: bool },
     Tick { scope: AppScopeIn },
-    Upgraded { line: LineId },
-    Rejected { line: LineId, status: u16, body: BodyText },
+    Upgraded { line: LineId, backend: Option<String> },
+    Rejected { line: LineId, status: u16, body: BodyText, backend: Option<String> },
     Closed { line: LineId },
     Text { line: LineId, body: BodyText },
     Malformed { line: LineId },
@@ -219,7 +220,7 @@ impl HostLineIn {
 impl LineIn {
     fn checked(self) -> Option<LineEvent> {
         fn body(mut text: BodyText) -> AnswerBody {
-            AnswerBody(Zeroizing::new(std::mem::take(&mut *text.0).into_bytes()))
+            AnswerBody(Zeroizing::new(std::mem::take(&mut *text.0).into_bytes()), None)
         }
 
         Some(match self {
@@ -231,8 +232,13 @@ impl LineIn {
             Self::Refresh { scope } => LineEvent::Refresh { scope: scope.checked()? },
             Self::SharingWaiting { scope, waiting } => LineEvent::SharingWaiting { scope: scope.checked()?, waiting },
             Self::Tick { scope } => LineEvent::Tick { scope: scope.checked()? },
-            Self::Upgraded { line } => LineEvent::Upgraded { line },
-            Self::Rejected { line, status, body: text } => LineEvent::Rejected { line, status, body: body(text) },
+            Self::Upgraded { line, backend } => match backend {
+                Some(id) => LineEvent::IdentifiedUpgrade { line, backend: BackendId::from_hex(&id)? },
+                None => LineEvent::Upgraded { line },
+            },
+            Self::Rejected { line, status, body: text, backend } => LineEvent::Rejected {
+                line, status, body: body(text).with_backend(optional_backend(backend).ok()?),
+            },
             Self::Closed { line } => LineEvent::Closed { line },
             Self::Text { line, body: text } => LineEvent::Text { line, body: body(text) },
             Self::Malformed { line } => LineEvent::Malformed { line },
@@ -374,6 +380,9 @@ enum EventIn {
     Pressed(PressIn),
     AppPost { request: u64, scope: AppScopeIn, path: String, body: Typed },
     AppCancelled { request: u64 },
+    AskCancelled { ask: u64 },
+    TransportChanged {},
+    Wake {},
     Answered {
         ask: u64,
         status: u16,
@@ -381,6 +390,7 @@ enum EventIn {
         body: Option<BodyText>,
         #[serde(default)]
         body_bytes: Option<BodyBytes>,
+        backend: Option<String>,
     },
     Failed {
         ask: u64,
@@ -611,6 +621,10 @@ fn kept(kept: KeptIn<'_>) -> Kept {
     Kept { device_secret, saved, notice_seen, notes, offline: kept.offline, unreadable, diagnostics, diag_schedule }
 }
 
+fn optional_backend(id: Option<String>) -> Result<Option<BackendId>, ()> {
+    id.map(|encoded| BackendId::from_hex(&encoded).ok_or(())).transpose()
+}
+
 fn event(event: EventIn) -> Result<Happened, ()> {
     Ok(match event {
         EventIn::Pressed(press) => Happened::Pressed(match press {
@@ -628,7 +642,10 @@ fn event(event: EventIn) -> Result<Happened, ()> {
             request, scope: scope.checked().ok_or(())?, path, body,
         },
         EventIn::AppCancelled { request } => Happened::AppCancelled { request },
-        EventIn::Answered { ask, status, body, body_bytes } => {
+        EventIn::AskCancelled { ask } => Happened::AskCancelled { ask },
+        EventIn::TransportChanged {} => Happened::TransportChanged,
+        EventIn::Wake {} => Happened::Wake,
+        EventIn::Answered { ask, status, body, body_bytes, backend } => {
             let bytes = match (body, body_bytes) {
                 // Moved, not copied: the wiping buffer is handed on whole.
                 (Some(mut text), None) => Zeroizing::new(std::mem::take(&mut *text.0).into_bytes()),
@@ -636,7 +653,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
                 (None, None) => Zeroizing::new(Vec::new()),
                 (Some(_), Some(_)) => return Err(()),
             };
-            Happened::Answered { ask, status, body: AnswerBody(bytes) }
+            Happened::Answered { ask, status, body: AnswerBody(bytes, optional_backend(backend)?) }
         }
         EventIn::Failed { ask, failure } => Happened::Failed { ask, failure },
         EventIn::Network { up } => Happened::Network { up },
@@ -705,11 +722,11 @@ impl Client {
         let explicit_line = matches!(call, Call::Line { .. });
         let mut restored_notice = None;
         let update = match call {
-            Call::Start { app: app_in, kept: kept_in, given: given_in } => {
+            Call::Start { app: app_in, kept: kept_in, given: given_in, at_ms } => {
                 let (Ok(app), Ok(given)) = (app(app_in), given(given_in)) else { return error() };
                 let kept = kept(kept_in);
                 restored_notice = kept.saved.as_ref().and_then(Saved::recording_notice_acknowledged);
-                self.start_with_line(app, kept, &given)
+                self.start_with_line_at(app, kept, at_ms.unwrap_or_else(|| self.line_clock()), &given)
             }
             Call::Happened { event: event_in, given: given_in, at_ms } => {
                 let (Ok(event), Ok(given)) = (event(event_in), given(given_in)) else { return error() };
@@ -737,7 +754,7 @@ impl Client {
             Call::WaitsFor(check) => {
                 let mut line = None;
                 let (waits, line_send) = match check {
-                    WaitIn::Ask { ask } => (self.waits_for(ask), None),
+                    WaitIn::Ask { ask, at_ms } => (match at_ms { Some(at) => self.grant_ask(ask, at), None => self.waits_for(ask) }, None),
                     WaitIn::Line { permit, at_ms } => {
                         let send = self.waits_for_line(permit, at_ms);
                         let effects = self.take_line_deliveries();

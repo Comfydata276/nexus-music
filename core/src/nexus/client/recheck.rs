@@ -67,7 +67,9 @@ impl Client {
     pub(super) fn recheck_in_flight(&self) -> bool {
         let Some(live) = self.live.as_ref() else { return false };
         let Some(origin) = live.saved.as_ref().map(|saved| saved.nexus.as_str()) else { return false };
-        live.waiting(|what| matches!(what, Purpose::Verify { origin: asked } if asked == origin))
+        live.flight.iter().any(|flight| {
+            flight.epoch == self.epoch(origin) && matches!(&flight.what, Purpose::Verify { origin: asked } if asked == origin)
+        })
     }
 
     /// A fresh series, asked at once (the network back, Offline off, a start, in use again,
@@ -225,7 +227,14 @@ impl Client {
 
     /// When the next re-check is due, for the line's `next_ms`.
     pub(super) fn recheck_due(&self) -> Option<u64> {
-        self.live.as_ref()?.recheck.due_ms
+        let live = self.live.as_ref()?;
+        let scheduled = self.active_origin().and_then(|origin| {
+            let state = self.origins.get(origin)?;
+            self.wants_recheck().then(|| state.verify_due.map(|at| {
+                at.max(state.next_hello).max(state.hello.map_or(0, |(_, until)| until))
+            })).flatten()
+        });
+        [live.recheck.due_ms, scheduled].into_iter().flatten().min()
     }
 }
 

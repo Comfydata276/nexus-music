@@ -217,7 +217,11 @@ impl Rig {
                 });
                 let saved = live.saved.as_ref().filter(|saved| saved.nexus == *origin).and_then(|saved| BackendId::from_hex(&saved.backend_id));
                 let held_here = live.flight.iter().any(|flight| flight.held.as_ref().is_some_and(|(at, _)| at == origin));
-                held_tell.or(saved.filter(|_| live.owed_check || held_here))
+                let ending_note = client.origins.get(origin).and_then(|state| match &state.ending {
+                    Some(Ending::Note { backend, .. }) => Some(*backend),
+                    _ => None,
+                });
+                held_tell.or(ending_note).or(saved.filter(|id| (client.seen(origin) == Some(*id) && !client.active_confirmed()) || held_here))
             };
             if let Some((ask, ours)) = out.iter().find_map(|thing| match thing { Do::Ask(ask) => owed(&self.client, ask.id).map(|ours| (ask.id, ours)), _ => None }) {
                 out.retain(|thing| !matches!(thing, Do::Ask(asked) if asked.id == ask));
@@ -230,7 +234,12 @@ impl Rig {
                 if self.client.stats_overview_supported() {
                     has.push(crate::nexus::events::stats::CAPABILITY);
                 }
-                let (status, body) = hello_from(ours, &has);
+                let hello = Hello::new(Version::parse("0.2.0").unwrap(), ours, SPEAKS, &has).unwrap();
+                let hello = match self.client.active_origin().and_then(|at| self.client.default_at(at)).flatten() {
+                    Some(enabled) => hello.with_diagnostics_default(enabled),
+                    None => hello,
+                };
+                let (status, body) = (200, hello.to_json().into_bytes());
                 let given = self.given();
                 let more = self.client.happened(Happened::Answered { ask, status, body: AnswerBody::new(body) }, &given);
                 out.extend(self.take(more));
@@ -242,7 +251,10 @@ impl Rig {
     fn start(&mut self, kept: Kept) -> Vec<Do> {
         let given = self.given();
         let out = self.client.start(app(self.kind), kept, &given);
-        self.take(out)
+        let confirm = std::mem::replace(&mut self.confirm, false);
+        let out = self.take(out);
+        self.confirm = confirm;
+        out
     }
 
     /// Starts, and answers the `hello` asked before anything secret: gives back what that
@@ -254,9 +266,21 @@ impl Rig {
     }
 
     fn happen(&mut self, event: Happened) -> Vec<Do> {
+        if self.confirm {
+            self.client.advance_line_clock(self.client.line_clock() + HELLO_FLOOR_MS);
+        }
         let given = self.given();
         let out = self.client.happened(event, &given);
         self.take(out)
+    }
+
+    fn pace(&mut self, mut out: Vec<Do>) -> Vec<Do> {
+        if !asks(&out).iter().any(|ask| ask.url.ends_with(proto::HELLO)) {
+            let now = self.client.line_clock().saturating_add(HELLO_FLOOR_MS);
+            let update = self.client.happened_with_line(Happened::Wake, now, &self.given());
+            out.extend(self.take(update.things));
+        }
+        out
     }
 
     fn press(&mut self, press: Press) -> Vec<Do> {
@@ -290,7 +314,11 @@ impl Rig {
 
     /// A whole sign-in, answered: gives back the last answer's things to do.
     fn sign_in(&mut self, count: u64) -> Vec<Do> {
-        let out = self.sign_in_press();
+        let mut out = self.sign_in_press();
+        for _ in 0..2 {
+            if !asks(&out).is_empty() { break; }
+            out = self.pace(out);
+        }
         let hello_ask = only_ask(&out).id;
         let out = self.reply(hello_ask, hello());
         let sign_in = only_ask(&out).id;
@@ -744,9 +772,10 @@ fn two_sign_ins_pressed_quickly_are_one_try() {
     rig.start(Kept::default());
     let first = only_ask(&rig.sign_in_press()).id;
     // A second press while the first is at its hello replaces it: one sign-in still goes.
-    let second = only_ask(&rig.sign_in_press()).id;
-    assert!(!rig.client.waits_for(first));
-    assert_eq!(asks(&rig.reply(first, hello())).len(), 0);
+    assert!(asks(&rig.sign_in_press()).is_empty());
+    assert!(asks(&rig.reply(first, hello())).is_empty(), "the first hello no longer owns typed credentials");
+    let next = rig.pace(Vec::new());
+    let second = only_ask(&next).id;
     let out = rig.reply(second, hello());
     assert_eq!(asks_to(&out, account::SIGN_IN), 1);
     // A press while the sign-in itself is out asks nothing.
@@ -909,7 +938,7 @@ fn the_account_switched_while_an_ask_is_in_flight() {
 }
 
 #[test]
-fn what_was_queued_is_not_sent_after_offline_or_a_stop_but_a_sign_out() {
+fn what_was_queued_is_not_sent_after_offline_or_a_stop() {
     let mut rig = Rig::new(DeviceKind::Phone);
     rig.start(Kept::default());
     let hello_ask = only_ask(&rig.sign_in_press()).id;
@@ -925,9 +954,9 @@ fn what_was_queued_is_not_sent_after_offline_or_a_stop_but_a_sign_out() {
     let tell = ask_to(&out, account::SIGN_OUT).id;
     rig.happen(Happened::Offline(true));
     assert!(!rig.client.waits_for(check));
-    assert!(rig.client.waits_for(tell), "the deliberate sign-out still goes");
+    assert!(!rig.client.waits_for(tell), "Offline fences a queued telling too");
     rig.client.stop();
-    assert!(rig.client.waits_for(tell), "and across an account change");
+    assert!(!rig.client.waits_for(tell), "an account change fences a queued telling too");
     assert!(rig.reply(tell, done(SignedOut {}, receipt(1))).is_empty());
     assert!(!rig.client.waits_for(tell));
 }
@@ -1156,7 +1185,7 @@ fn signing_out_offline_leaves_a_note_told_when_it_can_be() {
     rig.start(kept);
     let out = rig.press(Press::SignOut);
     assert!(forgets(&out).contains(&Forget::Saved));
-    assert!(only_ask(&out).url.ends_with(proto::HELLO));
+    assert!(asks(&out).is_empty());
     let note = kept_note(&out).unwrap();
     let mut rig = Rig::new(DeviceKind::Phone);
     let out = rig.start(Kept { notes: vec![note.copy()], offline: true, ..Kept::default() });
@@ -1291,8 +1320,8 @@ fn a_report_from_the_account_before_does_not_touch_the_next() {
     let mut rig = running(4);
     let before = rig.handed;
     rig.client.stop();
-    // The backend seen at the address is known from before the switch: no new hello.
-    let out = rig.start(kept_signed_in(4));
+    // The sighting survives, but restart requires a new confirmation.
+    let out = rig.start_verified(kept_signed_in(4));
     let check = ask_to(&out, account::LIST_DEVICES).id;
     rig.reply(check, devices_body(4, vec![this_device()]));
     assert_ne!(rig.handed, before);
@@ -1391,6 +1420,7 @@ fn a_refused_login_with_the_backend_down_plays_what_is_here_and_retries_nothing(
     // C37: after that failure the renewal waits for a fresh check of the server (a hello, no
     // secret); the server is down, so the check fails, and the renewal with it.
     let refused = rig.refuse(4);
+    let refused = rig.pace(refused);
     let renew = only_ask(&refused);
     assert!(renew.url.ends_with(proto::HELLO) && renew.authorization.is_none());
     let renew = renew.id;
@@ -1547,10 +1577,12 @@ fn every_ask_is_one_request_with_its_own_number() {
 #[test]
 fn no_secret_is_shown_by_debug() {
     let mut rig = Rig::new(DeviceKind::Phone);
-    let start = rig.start(kept_signed_in(4));
+    let start = rig.start_verified(kept_signed_in(4));
     let mut debug = format!("{start:?}{:?}", kept_signed_in(4));
     debug.push_str(&format!("{:?}", sign_in(NEXUS, EMAIL)));
-    rig.press(Press::SignOut);
+    let out = rig.press(Press::SignOut);
+    let tell = ask_to(&out, account::SIGN_OUT).id;
+    rig.fail(tell, How::Connect);
     let out = rig.sign_in(4);
     debug.push_str(&format!("{out:?}{:?}{:?}", rig.client, Random::new([0x42; 32])));
     let (_, body) = signed_in_body(4);
@@ -1699,6 +1731,8 @@ fn the_json_entry_point_makes_the_same_calls() {
     // C37: an unstamped "session ended" is obeyed once a fresh check names our backend.
     let out = call(&mut client, &answer_json(id, session_ended()));
     assert!(!out["do"].as_array().unwrap().iter().any(|thing| thing["forget"] == "saved"));
+    let out = call(&mut client, &serde_json::json!({"happened": {"event": {"wake": {}},
+        "at_ms": 2000, "given": {"now_ms": START_MS + 2000}}}));
     let check = first_ask(&out);
     let out = call(&mut client, &answer_json(check, hello()));
     assert!(out["do"].as_array().unwrap().iter().any(|thing| thing["forget"] == "saved"));
@@ -1789,18 +1823,22 @@ fn json_sharing_waits_a_full_interval_before_a_scoped_hello() {
         "event": event, "at_ms": at_ms, "given": {"now_ms": START_MS + at_ms}
     }}));
     let client = &mut rig.client;
-    line(client, 1000, serde_json::json!({"configure": {
+    let at = client.line_clock() + HELLO_FLOOR_MS;
+    line(client, at, serde_json::json!({"configure": {
         "scope": scope, "steering": false, "sharing": false, "eligible_until_ms": u64::MAX
     }}));
     let waiting = |waiting| serde_json::json!({"sharing_waiting": {"scope": scope, "waiting": waiting}});
     let tick = serde_json::json!({"tick": {"scope": scope}});
-    let out = line(client, 1000, waiting(true));
-    let due = 1000 + line::RECONCILE_MS;
+    let out = line(client, at, waiting(true));
+    let due = at + line::RECONCILE_MS;
     assert_eq!(out["line"]["next_ms"], due);
     assert_eq!(line(client, due - 1, tick.clone())["do"], serde_json::json!([]));
     let out = line(client, due, tick.clone());
     let ask = first_ask(&out);
-    call(client, &answer_json(ask, hello()));
+    let mut answer = answer_json(ask, hello());
+    answer["happened"]["at_ms"] = (due + 1).into();
+    answer["happened"]["given"]["now_ms"] = (START_MS + due + 1).into();
+    let out = call(client, &answer);
     assert_eq!(out["line"]["next_ms"], due + line::RECONCILE_MS);
     assert_eq!(line(client, due + line::RECONCILE_MS - 1, tick)["do"], serde_json::json!([]));
     assert!(line(client, due + line::RECONCILE_MS - 1, waiting(false))["line"]["next_ms"].is_null());
@@ -1816,11 +1854,15 @@ fn json_hello_recheck_without_steering_is_scoped_and_rate_limited() {
     }}));
     let mut stale = scope;
     stale.life += 1;
-    assert_eq!(check(client, 10, stale)["do"], serde_json::json!([]));
-    let out = check(client, 10, scope);
-    call(client, &answer_json(first_ask(&out), hello()));
-    assert_eq!(check(client, 10 + line::RECONCILE_MS - 1, scope)["do"], serde_json::json!([]));
-    let out = check(client, 10 + line::RECONCILE_MS, scope);
+    let at = client.line_clock() + HELLO_FLOOR_MS;
+    assert_eq!(check(client, at, stale)["do"], serde_json::json!([]));
+    let out = check(client, at, scope);
+    let mut answer = answer_json(first_ask(&out), hello());
+    answer["happened"]["at_ms"] = (at + 1).into();
+    answer["happened"]["given"]["now_ms"] = (START_MS + at + 1).into();
+    call(client, &answer);
+    assert_eq!(check(client, at + line::RECONCILE_MS - 1, scope)["do"], serde_json::json!([]));
+    let out = check(client, at + line::RECONCILE_MS, scope);
     assert!(out["do"][0]["ask"]["url"].as_str().unwrap().ends_with(proto::HELLO));
 }
 
@@ -1947,9 +1989,7 @@ fn what_keep_writes_is_what_start_reads() {
     assert!(!out["do"].as_array().unwrap().iter().any(|thing| thing.get("forget").is_some()), "{out}");
     let verify = first_ask(&out);
     let out = call(&mut client, &answer_json(verify, hello()));
-    // C37 (M1): a fresh hello at the note's origin right before its telling.
-    let check = first_ask(&out);
-    let out = call(&mut client, &answer_json(check, hello()));
+    // One fresh hello at the note's origin releases it.
     let tell = out["do"].as_array().unwrap().iter().find_map(|thing| thing.get("ask")).unwrap();
     assert!(tell["url"].as_str().unwrap().ends_with(account::SIGN_OUT));
 }
@@ -1976,6 +2016,7 @@ fn b1_a_busy_renewal_with_a_failed_check_asks_no_renewal_from_its_own_answer() {
     // It is asked at the next reachability event, once: after the fresh check that is out
     // (C37), not before.
     let out = rig.happen(Happened::Network { up: true });
+    let out = rig.pace(out);
     assert_eq!(asks_to(&out, account::MUSIC_LOGIN), 0);
     let check = owed.or_else(|| asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id)).expect("the check");
     assert_eq!(asks_to(&rig.reply(check, hello()), account::MUSIC_LOGIN), 1);
@@ -2047,15 +2088,22 @@ fn b2_a_note_is_refused_once_its_address_names_another_backend() {
     let hello_ask = ask_to(&rig.sign_in_press(), proto::HELLO).id;
     rig.reply(hello_ask, hello_from(stranger(), &["accounts"]));
     assert!(!rig.client.waits_for(tell), "a queued note");
+    rig.confirm = false;
     rig.now += TELL_EVERY_MS;
-    assert_eq!(asks_to(&rig.happen(Happened::Tick), account::SIGN_OUT), 0, "a new one");
+    let out = rig.happen(Happened::Tick);
+    assert_eq!(asks_to(&out, account::SIGN_OUT), 0, "a new one");
+    if let Some(check) = asks(&out).into_iter().find(|ask| ask.url.ends_with(proto::HELLO)) {
+        let out = rig.reply(check.id, hello_from(stranger(), &["accounts"]));
+        assert_eq!(asks_to(&out, account::SIGN_OUT), 0);
+        assert!(forgets(&out).is_empty());
+    }
     // The same across stop: a parted telling is refused after a mismatching hello.
     let mut rig = Rig::new(DeviceKind::Pc);
     let out = rig.start(Kept { notes: vec![note()], ..Kept::default() });
     let verify = only_ask(&out).id;
     let tell = ask_to(&rig.reply(verify, hello()), account::SIGN_OUT).id;
     rig.client.stop();
-    assert!(rig.client.waits_for(tell));
+    assert!(!rig.client.waits_for(tell));
     rig.start(Kept::default());
     let hello_ask = ask_to(&rig.sign_in_press(), proto::HELLO).id;
     rig.reply(hello_ask, hello_from(stranger(), &["accounts"]));
@@ -2068,6 +2116,7 @@ fn b2_a_note_is_refused_once_its_address_names_another_backend() {
     let out = rig.press(Press::SignOut);
     assert!(kept_note(&out).is_some(), "the sign-out is still lasting on the device");
     assert_eq!(asks_to(&out, account::SIGN_OUT), 0, "but its note is not told where B answers");
+    rig.confirm = false;
     rig.now += TELL_EVERY_MS;
     assert_eq!(asks_to(&rig.happen(Happened::Tick), account::SIGN_OUT), 0);
 }
@@ -2488,8 +2537,12 @@ fn a_bare_tick_never_sends_events() {
         rig.now += TICK_MS;
         assert!(read_asked(&rig.happen(Happened::Tick)).is_none());
     }
-    // The hello read, the backend expected: now they go, from that answer.
-    let out = rig.reply(verify, hello());
+    // That first hello expired. Events go only after a fresh confirmation.
+    assert!(!rig.client.knows_ask(verify));
+    let out = rig.happen(Happened::Look { origin: NEXUS.to_owned() });
+    let out = rig.pace(out);
+    let check = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(check, hello());
     assert!(read_asked(&out).is_some(), "{out:?}");
 }
 
@@ -2824,7 +2877,10 @@ fn diagnostics_wait_for_the_hello_and_send_only_a_report() {
     rig.now += diag::FAULT_WAIT_MS;
     let out = rig.happen(Happened::Tick);
     assert!(diag_read_asked(&out).is_none() && !out.iter().any(|thing| matches!(thing, Do::Keep(Keep::DiagSchedule(_)))), "{out:?}");
-    rig.reply(verify, hello());
+    assert!(!rig.client.knows_ask(verify));
+    let out = rig.happen(Happened::Look { origin: NEXUS.to_owned() });
+    let out = rig.pace(out);
+    rig.reply(ask_to(&out, proto::HELLO).id, hello());
     let read = diag_read_asked(&rig.happen(Happened::Tick)).unwrap();
     // A text that is not a report, or none: that attempt is spent, nothing is asked.
     let out = rig.happen(Happened::DiagnosticsRead { read, text: Some("Song: Secret Title by Someone".to_owned()) });
@@ -3192,7 +3248,8 @@ fn r10_an_old_read_after_a_restart_does_not_answer_the_new_one() {
     let mut rig = running(4);
     let (old, _, _) = read_asked(&rig.waiting(1, 1, 1)).unwrap();
     rig.client.stop();
-    rig.start(kept_signed_in(4));
+    let ready = rig.start_verified(kept_signed_in(4));
+    rig.reply(ask_to(&ready, account::LIST_DEVICES).id, devices_body(4, vec![this_device()]));
     let (new, _, _) = read_asked(&rig.waiting(1, 1, 1)).unwrap();
     assert_ne!(old, new);
     assert!(asks(&rig.events_read(old, 1, vec![placed(1)])).is_empty());
@@ -3207,7 +3264,8 @@ fn r10_an_old_read_after_a_restart_does_not_answer_the_new_one() {
     };
     let old = due(&mut rig);
     rig.client.stop();
-    rig.start(kept_signed_in(4));
+    let ready = rig.start_verified(kept_signed_in(4));
+    rig.reply(ask_to(&ready, account::LIST_DEVICES).id, devices_body(4, vec![this_device()]));
     let new = due(&mut rig);
     assert_ne!(old, new);
     assert!(asks(&rig.happen(Happened::DiagnosticsRead { read: old, text: Some(report_text()) })).is_empty());
@@ -3801,6 +3859,7 @@ fn c37_after_a_failure_the_session_waits_for_a_fresh_check() {
     let shown = rig.shown().clone();
     // The person opens the devices list: the check goes in its place, carrying nothing.
     let out = rig.press(Press::OpenDevices);
+    let out = rig.pace(out);
     let only = only_ask(&out);
     assert!(only.url.ends_with(proto::HELLO) && only.authorization.is_none(), "{only:?}");
     let check = only.id;
@@ -3824,6 +3883,7 @@ fn c37_a_check_that_fails_fails_what_was_held_and_sends_none_of_it() {
         let list = only_ask(&out).id;
         rig.fail(list, How::Connect);
         let pressed = rig.press(Press::OpenDevices);
+        let pressed = rig.pace(pressed);
         assert!(asks(&pressed).iter().all(|ask| ask.authorization.is_none()), "the list is not sent before the check: {pressed:?}");
         let check = only_ask(&pressed).id;
         let out = if proxy { rig.reply(check, (502, b"<html>Bad Gateway</html>".to_vec())) } else { rig.fail(check, How::Connect) };
@@ -3846,6 +3906,7 @@ fn c37_a_different_server_after_a_failure_is_sent_nothing_and_our_return_restore
     let mut sent_after = Vec::new();
     // A call answered by whatever now answers there: an unstamped "session ended".
     let out = rig.reply(list, session_ended());
+    let out = rig.pace(out);
     assert!(forgets(&out).is_empty(), "not obeyed yet: {out:?}");
     let check = ask_to(&out, proto::HELLO).id;
     // The check: another backend.
@@ -3884,6 +3945,7 @@ fn c37_a_different_server_after_a_failure_is_sent_nothing_and_our_return_restore
     assert!(rig.client.app_session().is_some_and(|session| session.verified));
     // And the session goes again, to ours.
     let out = rig.press(Press::OpenDevices);
+    let out = rig.pace(out);
     assert!(ask_to(&out, account::LIST_DEVICES).authorization.is_some());
 }
 
@@ -3895,6 +3957,7 @@ fn c37_session_ended_is_obeyed_once_our_backend_is_confirmed() {
     let out = rig.start_verified(kept_signed_in(4));
     let list = only_ask(&out).id;
     let out = rig.reply(list, session_ended());
+    let out = rig.pace(out);
     assert!(forgets(&out).is_empty());
     assert_eq!(rig.shown().screen, Screen::SignedIn, "nothing changes before the check");
     let check = ask_to(&out, proto::HELLO).id;
@@ -3928,6 +3991,7 @@ fn m1_a_sign_out_after_a_failure_tells_nothing_to_another_server() {
     let list = only_ask(&out).id;
     rig.fail(list, How::Connect);
     let out = rig.press(Press::SignOut);
+    let out = rig.pace(out);
     assert_eq!(asks_to(&out, account::SIGN_OUT), 0, "held behind a hello: {out:?}");
     let check = ask_to(&out, proto::HELLO);
     assert!(check.authorization.is_none() && check.body.is_none());
@@ -3952,8 +4016,6 @@ fn m1_an_unstamped_end_after_a_failure_keeps_the_note() {
     let verify = ask_to(&out, proto::HELLO).id;
     let out = rig.reply(verify, hello());
     let list = ask_to(&out, account::LIST_DEVICES).id;
-    let check = ask_to(&out, proto::HELLO).id;
-    let out = rig.reply(check, hello());
     let tell = ask_to(&out, account::SIGN_OUT).id;
     rig.fail(list, How::Connect);
     let out = rig.reply(tell, session_ended());
@@ -3971,13 +4033,14 @@ fn m1_with_ours_confirmed_the_telling_goes_and_settles() {
     let out = rig.start(kept);
     let verify = ask_to(&out, proto::HELLO).id;
     let out = rig.reply(verify, hello());
-    let check = ask_to(&out, proto::HELLO).id;
-    let out = rig.reply(check, hello());
     let tell = ask_to(&out, account::SIGN_OUT);
     assert!(tell.body.is_some());
     let tell = tell.id;
     let out = rig.reply(tell, session_ended());
-    assert!(forgets_a_note(&out), "settled");
+    assert!(!forgets_a_note(&out));
+    let out = rig.pace(out);
+    let check = ask_to(&out, proto::HELLO).id;
+    assert!(forgets_a_note(&rig.reply(check, hello())), "settled");
 }
 
 /// M6: a held app call dropped (a different server found, or the session ended) is answered at
@@ -3993,6 +4056,7 @@ fn m6_a_held_app_call_dropped_is_answered_at_once() {
         let scope = rig.client.app_session().unwrap().scope;
         let stats = account::encode(&events::StatsRequest { head: scope.head(), after: None }).unwrap();
         let out = feature_post(&mut rig, 9, scope, events::STATS_PATH, &stats);
+        let out = rig.pace(out);
         assert_eq!(app_result(&out, 9), None, "held, not answered yet");
         let check = ask_to(&out, proto::HELLO).id;
         let out = if stranger_found {
@@ -4013,13 +4077,18 @@ fn m7_an_end_kept_through_a_failed_check_is_dropped() {
     let out = rig.start_verified(kept_signed_in(4));
     let list = only_ask(&out).id;
     let out = rig.reply(list, session_ended());
+    let out = rig.pace(out);
     let check = ask_to(&out, proto::HELLO).id;
     rig.fail(check, How::Connect);
     // Later, ours is confirmed (the person opens the list: a hello first).
     let out = rig.press(Press::OpenDevices);
+    let out = rig.pace(out);
     let check = ask_to(&out, proto::HELLO).id;
     let out = rig.reply(check, hello());
     assert!(forgets(&out).is_empty(), "not signed out on the dropped refusal: {out:?}");
     assert_eq!(rig.shown().screen, Screen::SignedIn);
     assert!(ask_to(&out, account::LIST_DEVICES).authorization.is_some(), "the list goes, and our server can say it again");
 }
+
+#[path = "epoch_search.rs"]
+mod epoch_search;

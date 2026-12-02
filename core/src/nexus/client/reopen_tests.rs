@@ -281,8 +281,7 @@ impl World {
             return;
         }
         while let (Some(ask), Some(scope)) = (self.hello, self.scope) {
-            let owed = self.client.live.as_ref().is_some_and(|live| live.owed_check
-                && live.flight.iter().any(|flight| flight.id == ask && matches!(flight.what, Purpose::Verify { .. })));
+            let owed = !self.client.active_confirmed() && self.client.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.id == ask && matches!(flight.what, Purpose::Verify { .. })));
             if !owed {
                 return;
             }
@@ -460,8 +459,11 @@ impl World {
                 let (Some(ask), Some(scope)) = (self.hello.take(), self.scope) else { return most };
                 let has = if live { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
                 let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), scope.backend, SPEAKS, has).unwrap();
+                let current = self.client.waits_for(ask);
                 self.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) });
-                self.model.supported = live;
+                if current {
+                    self.model.supported = live;
+                }
                 // C37: a "session ended" that waited for this check is obeyed now.
                 if self.model.signed_in && self.client.app_session().is_none() {
                     self.model.signed_in = false;
@@ -639,7 +641,7 @@ fn check(world: &World, before: Option<u64>, step: Step, (most, young): (u64, Op
     // answer opens the line, its failure backs off, C37.)
     // Nothing waits for a check with none out (the review's M5): something held, or an opening
     // set to wait for the check, always has a check (`Verify`) out to release or fail it.
-    if look.waiting_for_check && !look.check_out {
+    if look.waiting_for_check && !look.all_checks_scheduled {
         return Err(format!("something waits for a check, and none is out: {look:?}"));
     }
     // The app's next wake is never in the past: an app's clock that wakes for a due time and

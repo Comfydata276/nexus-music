@@ -48,15 +48,42 @@ fn start_saved_as(client: &mut Client, account: u64, kind: DeviceKind) -> Vec<Do
 }
 
 fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
-    let effects = start_saved(client, account);
+    start_as(client, account, supports_live, DeviceKind::Pc)
+}
+
+fn start_as(client: &mut Client, account: u64, supports_live: bool, kind: DeviceKind) -> AppScope {
+    let effects = start_saved_as(client, account, kind);
     if let Some(ask) = effects.iter().find_map(|effect| match effect {
         Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
         _ => None,
     }) {
         let has = if supports_live { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
         let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), client.app_session().unwrap().scope.backend, SPEAKS, has).unwrap();
-        client.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, &given());
+        let replied = client.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, &given());
+        // This fixture is about the line. Its ordinary startup reads finish at the
+        // same time so their request deadlines do not age into a simulated outage.
+        let scope = client.app_session().unwrap().scope;
+        let receipt = || Receipt {
+            stamp: account::Stamp { backend: scope.backend, account: scope.account, restore: scope.restore,
+                life: scope.life, change: 1, tag: account::StampTag::from_bytes([1; 32]) },
+            music_login_count: 0,
+        };
+        for effect in replied {
+            let Do::Ask(ask) = effect else { continue };
+            let (status, bytes) = if ask.url.ends_with(account::LIST_DEVICES) {
+                let reply = Reply::Done { result: DevicePage::new(Vec::new(), false).unwrap(), receipt: receipt() };
+                (reply.status(), serde_json::to_vec(&reply).unwrap())
+            } else if ask.url.ends_with(account::MUSIC_LOGIN) {
+                let reply = Reply::Done { result: MusicLoginResult::NoneSetYet, receipt: receipt() };
+                (reply.status(), serde_json::to_vec(&reply).unwrap())
+            } else {
+                continue;
+            };
+            client.happened(Happened::Answered { ask: ask.id, status, body: AnswerBody::new(bytes).with_backend(Some(scope.backend)) }, &given());
+        }
     }
+    let origin = client.active_origin().unwrap().to_owned();
+    client.origins.get_mut(&origin).unwrap().next_hello = 0;
     let session = client.app_session().unwrap();
     assert!(session.verified);
     session.scope
@@ -72,8 +99,7 @@ fn drive(client: &mut Client, at_ms: u64, event: LineEvent) -> LineUpdate {
 /// tests (about the line's own schedule) our server answers it at once, as it did when the
 /// opening went at once; C37's own tests answer, fail or hold it by hand with `drive_raw`.
 fn answer_checks(client: &mut Client, at_ms: u64, update: &mut LineUpdate) {
-    let owed = |client: &Client, id: u64| client.live.as_ref().is_some_and(|live| live.owed_check
-        && live.flight.iter().any(|flight| flight.id == id && matches!(flight.what, Purpose::Verify { .. })));
+    let owed = |client: &Client, id: u64| !client.active_confirmed() && client.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.id == id && matches!(flight.what, Purpose::Verify { .. })));
     while let Some(ask) = update.things.iter().find_map(|thing| match thing {
         Do::Ask(ask) if owed(client, ask.id) => Some(ask.id),
         _ => None,
@@ -125,7 +151,8 @@ fn text(client: &mut Client, line: LineId, at_ms: u64, bytes: &[u8]) -> LineUpda
 
 fn upgrade(client: &mut Client, permit: LinePermit, at_ms: u64) {
     assert!(matches!(client.waits_for_line(permit, at_ms), Some(LineSend::Upgrade(_))));
-    drive(client, at_ms, LineEvent::Upgraded { line: permit.line });
+    let backend = client.app_session().unwrap().scope.backend;
+    drive(client, at_ms, LineEvent::IdentifiedUpgrade { line: permit.line, backend });
 }
 
 fn ready(client: &mut Client, permit: LinePermit, at_ms: u64) -> LineUpdate {
@@ -292,9 +319,13 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
     // (Raw: the hello it asks is also the check owed after the losses above, C37.)
     let unavailable = drive_raw(&mut client, next + 1, LineEvent::Rejected { line: retry.line, status: 404, body: AnswerBody::new(Vec::new()) });
     assert!(cancelled(&unavailable, retry.line));
-    assert!(matches!(unavailable.things.as_slice(), [Do::Ask(ask)] if ask.url.ends_with(proto::HELLO)), "{:?}", unavailable.things);
-    // C27: asked for again on the back-off until the hello says the server no longer links.
-    assert_eq!(unavailable.next_ms, Some(next + 1 + line::REOPEN_MAX_MS));
+    assert!(unavailable.things.is_empty());
+    let check_due = unavailable.next_ms.expect("the paced hello");
+    assert!(check_due > next + 1);
+    let check = drive_raw(&mut client, check_due, LineEvent::Tick { scope });
+    assert!(matches!(check.things.as_slice(), [Do::Ask(ask)] if ask.url.ends_with(proto::HELLO) && ask.authorization.is_none()), "{:?}", check.things);
+    // C27: the retry remains due until the hello says the server no longer links.
+    assert!(client.line_look().reopen_at.is_some());
 }
 
 #[test]
@@ -392,7 +423,10 @@ fn unsupported_backends_issue_nothing_and_an_unestablished_line_is_asked_for_aga
     assert!(!opens(&drive(&mut client, line::REOPEN_FIRST_MS, LineEvent::Tick { scope })));
     let again = opening(&drive(&mut client, 1 + line::REOPEN_FIRST_MS, LineEvent::Tick { scope }));
     drive(&mut client, 1_002, LineEvent::Closed { line: again.line });
-    assert!(opens(&drive(&mut client, 1_003, LineEvent::Reconnect { scope })), "a Reconnect still opens at once");
+    let reconnect = drive(&mut client, 1_003, LineEvent::Reconnect { scope });
+    assert!(!opens(&reconnect));
+    let due = reconnect.next_ms.expect("Reopen needs a fresh hello");
+    assert!(opens(&drive(&mut client, due, LineEvent::Tick { scope })));
 }
 
 #[test]
@@ -506,7 +540,7 @@ fn upgrade_refusals_follow_the_account_machine_and_end_a_reopen_series() {
         let retry = opening(&drive(&mut client, 1_002, LineEvent::Tick { scope }));
         assert!(matches!(client.waits_for_line(retry, 1_002), Some(LineSend::Upgrade(_))));
         let status = refusal.status();
-        let body = AnswerBody::new(serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap());
+        let body = AnswerBody::new(serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap()).with_backend(Some(scope.backend));
         let update = drive(&mut client, 1_003, LineEvent::Rejected { line: retry.line, status, body });
         assert!(cancelled(&update, retry.line));
         assert_eq!(update.next_ms, None);
@@ -595,9 +629,10 @@ fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
     let refusals = [Refusal::Malformed, Refusal::NotDealtWith].map(|refusal| {
         (refusal.status(), serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap())
     });
+    let mut at = 1;
     for (status, body) in [proxy].into_iter().chain(refusals) {
-        assert!(matches!(client.waits_for_line(request, 1), Some(LineSend::Upgrade(_))));
-        let result = drive(&mut client, 2, LineEvent::Rejected { line: request.line, status, body: AnswerBody::new(body) });
+        assert!(matches!(client.waits_for_line(request, at), Some(LineSend::Upgrade(_))));
+        let result = drive(&mut client, at + 1, LineEvent::Rejected { line: request.line, status, body: AnswerBody::new(body) });
         assert!(cancelled(&result, request.line));
         assert!(result.things.is_empty());
         // C27: asked for again. C28: a refusal that will not change by itself is shown
@@ -607,7 +642,12 @@ fn a_refused_upgrade_leaves_ordinary_nexus_reachability_alone() {
         assert!(client.line_look().reopen_at.is_some());
         assert!(matches!(client.live.as_ref().unwrap().reach, Reach::Up));
         assert_eq!(client.shown.as_ref(), Some(&baseline));
-        request = opening(&drive(&mut client, 3, LineEvent::Reconnect { scope }));
+        at += HELLO_FLOOR_MS;
+        let reconnect = drive(&mut client, at, LineEvent::Reconnect { scope });
+        request = if opens(&reconnect) { opening(&reconnect) } else {
+            at = reconnect.next_ms.unwrap();
+            opening(&drive(&mut client, at, LineEvent::Tick { scope }))
+        };
     }
 }
 
@@ -630,7 +670,7 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
         client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, at, &given())
     };
 
-    let ask = hello_ask(drive(&mut client, 1, LineEvent::CheckHello { scope }));
+    let ask = hello_ask(drive_raw(&mut client, 1, LineEvent::CheckHello { scope }));
     assert!(drive(&mut client, 2, LineEvent::CheckHello { scope }).things.is_empty());
     let gained = answer(&mut client, ask, 3, true);
     let permit = opening(&gained);
@@ -642,7 +682,7 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
     assert!(refused.things.is_empty(), "an upgrade and sharing 404 share the budget");
     let next_check = 1 + line::RECONCILE_MS;
     assert!(drive(&mut client, next_check - 1, LineEvent::Tick { scope }).things.is_empty());
-    let due = drive(&mut client, next_check, LineEvent::Tick { scope });
+    let due = drive_raw(&mut client, next_check, LineEvent::Tick { scope });
     let lost = answer(&mut client, hello_ask(due), next_check + 2, false);
     assert!(lost.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unsupported, .. })));
     assert_eq!(lost.next_ms, None);
@@ -659,13 +699,13 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
     assert!(started.things.is_empty());
     assert_eq!(started.next_ms, Some(first_due));
     assert!(drive(&mut client, first_due - 1, LineEvent::Refresh { scope }).things.is_empty());
-    let first_check = drive(&mut client, first_due, LineEvent::Tick { scope });
+    let first_check = drive_raw(&mut client, first_due, LineEvent::Tick { scope });
     let second_due = first_due + line::RECONCILE_MS;
-    assert_eq!(first_check.next_ms, Some(second_due));
+    assert_eq!(first_check.next_ms, Some(first_due + HELLO_WITHIN_MS + DISPATCH_ROOM_MS));
     let still_missing = answer(&mut client, hello_ask(first_check), first_due + 1, false);
     assert_eq!(still_missing.next_ms, Some(second_due));
     assert!(drive(&mut client, second_due - 1, LineEvent::Tick { scope }).things.is_empty());
-    let ask = hello_ask(drive(&mut client, second_due, LineEvent::Tick { scope }));
+    let ask = hello_ask(drive_raw(&mut client, second_due, LineEvent::Tick { scope }));
     let regained = answer(&mut client, ask, second_due + 1, true);
     assert_ne!(opening(&regained).line, permit.line);
     assert_eq!(fetches(&regained).len(), 3);
@@ -676,22 +716,19 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
 fn only_an_idle_pc_with_steering_keeps_checking_for_linking_without_waiting_edits() {
     for (kind, steering, checks) in [(DeviceKind::Pc, true, true), (DeviceKind::Pc, false, false), (DeviceKind::Phone, true, false)] {
         let mut client = Client::default();
-        let start = start_saved_as(&mut client, 10, kind);
-        let scope = client.app_session().unwrap().scope;
-        let ask = start.iter().find_map(|step| match step { Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id), _ => None }).unwrap();
+        let scope = start_as(&mut client, 10, false, kind);
         let answer = |client: &mut Client, ask, at, has: &[&str]| {
             let hello = proto::Hello::new(Version::parse("0.1.0").unwrap(), scope.backend, SPEAKS, has).unwrap();
             client.happened_with_line(Happened::Answered {
                 ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()),
             }, at, &given())
         };
-        answer(&mut client, ask, 0, &[proto::HAS_ACCOUNTS]);
         let unavailable = drive(&mut client, 0, LineEvent::Configure {
             scope, steering, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: Default::default(),
         });
         assert_eq!(unavailable.next_ms, checks.then_some(line::RECONCILE_MS));
         assert!(drive(&mut client, line::RECONCILE_MS - 1, LineEvent::Tick { scope }).things.is_empty());
-        let first = drive(&mut client, line::RECONCILE_MS, LineEvent::Tick { scope });
+        let first = drive_raw(&mut client, line::RECONCILE_MS, LineEvent::Tick { scope });
         if !checks {
             assert!(first.things.is_empty());
             continue;
@@ -699,7 +736,7 @@ fn only_an_idle_pc_with_steering_keeps_checking_for_linking_without_waiting_edit
         let [Do::Ask(ask)] = first.things.as_slice() else { panic!("one scoped hello") };
         let still_off = answer(&mut client, ask.id, line::RECONCILE_MS + 1, &[proto::HAS_ACCOUNTS]);
         assert_eq!(still_off.next_ms, Some(2 * line::RECONCILE_MS));
-        let next = drive(&mut client, 2 * line::RECONCILE_MS, LineEvent::Tick { scope });
+        let next = drive_raw(&mut client, 2 * line::RECONCILE_MS, LineEvent::Tick { scope });
         let [Do::Ask(ask)] = next.things.as_slice() else { panic!("one scoped hello") };
         let regained = answer(&mut client, ask.id, 2 * line::RECONCILE_MS + 1, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]);
         assert!(opens(&regained));
@@ -735,26 +772,27 @@ fn ordinary_hello_offline_and_network_calls_drive_status_and_the_next_wake() {
     assert!(!client.line_is_live(first.line, 30));
 
     // C37 (M3): after Offline, the hello first (no secret), then the line on its answer.
-    let online = ordinary(&mut client, json!({"offline":false}), 40);
+    let online = ordinary(&mut client, json!({"offline":false}), 1_020);
     assert!(online["line"]["effects"].as_array().unwrap().iter().all(|effect| effect.get("open").is_none()));
     let check = online["line"]["things"].as_array().or(online["do"].as_array()).unwrap().iter()
         .find_map(|thing| thing.get("ask").filter(|ask| ask["url"].as_str().unwrap().ends_with(proto::HELLO))).expect("the hello")["id"].as_u64().unwrap();
     let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), scope.backend, SPEAKS, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]).unwrap();
-    let answered = client.happened_with_line(Happened::Answered { ask: check, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, 41, &given());
+    let answered = client.happened_with_line(Happened::Answered { ask: check, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, 1_021, &given());
     let second = opening(&answered);
     assert_ne!(first.line, second.line);
-    assert_eq!(answered.next_ms, Some(41 + line::OPEN_WITHIN_MS));
+    assert_eq!(answered.next_ms, Some(1_021 + line::OPEN_WITHIN_MS));
     assert_eq!(fetches(&answered).len(), 3);
 
-    let down = client.happened_with_line(Happened::Network { up: false }, 50, &given());
+    let down = client.happened_with_line(Happened::Network { up: false }, 1_030, &given());
     assert!(cancelled(&down, second.line));
-    assert_eq!(down.next_ms, None);
+    // Any previously sent HTTP request retains its finite collection deadline.
+    assert!(down.next_ms.is_none_or(|at| at > 1_030));
     // C37 (M3): the network back after a real loss: the hello first, the line on its answer.
-    let up = client.happened_with_line(Happened::Network { up: true }, 60, &given());
+    let up = client.happened_with_line(Happened::Network { up: true }, 2_021, &given());
     assert!(!opens(&up));
-    let up = confirm(&mut client, 60, up);
+    let up = confirm(&mut client, 2_021, up);
     assert_ne!(opening(&up).line, second.line);
-    assert_eq!(up.next_ms, Some(60 + line::OPEN_WITHIN_MS));
+    assert!(up.next_ms.is_some_and(|at| at <= 2_021 + line::OPEN_WITHIN_MS));
 }
 
 #[test]
@@ -1067,7 +1105,7 @@ fn m4_a_failure_during_the_connect_stops_the_upgrade() {
 fn m3_the_network_back_owes_a_check() {
     let mut client = Client::default();
     let _scope = start(&mut client, 10, true);
-    assert!(!client.live.as_ref().unwrap().owed_check, "confirmed at the start");
+    assert!(client.active_confirmed(), "confirmed at the start");
     // The list the start asked is answered, so it can be asked again.
     let out = a_call_out(&mut client);
     client.happened(Happened::Answered { ask: out, status: 503, body: AnswerBody::new(Vec::new()) }, &given());
@@ -1076,10 +1114,12 @@ fn m3_the_network_back_owes_a_check() {
     if let Some(check) = check {
         client.happened(Happened::Answered { ask: check, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, &given());
     }
-    client.live.as_mut().unwrap().owed_check = false;
+    let origin = client.active_origin().unwrap().to_owned();
+    let backend = client.app_session().unwrap().scope.backend;
+    client.observed_hello(&origin, backend);
     client.happened(Happened::Network { up: false }, &given());
     client.happened(Happened::Network { up: true }, &given());
-    assert!(client.live.as_ref().unwrap().owed_check, "a real loss of the network owes a check");
+    assert!(!client.active_confirmed(), "a real loss of the network owes a check");
     let out = client.happened(Happened::Pressed(Press::OpenDevices), &given());
     assert!(!out.iter().any(|thing| matches!(thing, Do::Ask(ask) if ask.url.ends_with(account::LIST_DEVICES))), "held: {out:?}");
 }
@@ -1109,7 +1149,9 @@ fn m3_after_a_sleep_the_first_press_waits_for_a_check() {
     for ask in out {
         client.happened_with_line(Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } }, 2, &given());
     }
-    client.live.as_mut().unwrap().owed_check = false;
+    let origin = client.active_origin().unwrap().to_owned();
+    let backend = client.app_session().unwrap().scope.backend;
+    client.observed_hello(&origin, backend);
     client.live.as_mut().unwrap().flight.clear();
     // Asleep for an hour: nothing at all happens. Then the person opens the devices list.
     let woke = 2 + 3_600_000;
