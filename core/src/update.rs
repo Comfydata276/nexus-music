@@ -315,6 +315,8 @@ pub struct RateLimitHeaders<'a> {
     pub retry_after: Option<&'a str>,
 }
 
+const MAX_RATE_LIMIT_SECONDS: i64 = 3600;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateLimit {
     until: i64,
@@ -358,7 +360,7 @@ pub fn rate_limit(status: u16, headers: RateLimitHeaders<'_>, now: i64) -> Optio
     let reset = exhausted.then(|| header_seconds(headers.reset)).flatten();
     let until = retry.max(reset).filter(|until| *until > now)
         .unwrap_or_else(|| now.saturating_add(60))
-        .min(now.saturating_add(3600));
+        .min(now.saturating_add(MAX_RATE_LIMIT_SECONDS));
     Some(RateLimit { until })
 }
 
@@ -369,26 +371,58 @@ pub enum CheckDecision {
     Show(RateLimit),
 }
 
+/// The effective hold after a real HTTP reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedRateLimit {
+    pub limit: RateLimit,
+    /// The reply established or extended the hold.
+    pub changed: bool,
+}
+
 /// In-memory hold shared by all update channels and triggers for this run of the app.
 #[derive(Debug, Default)]
 pub struct CheckBackoff {
     limit: Option<RateLimit>,
+    retry_automatic: bool,
 }
 
 impl CheckBackoff {
-    pub fn check(&self, now: i64, manual: bool) -> CheckDecision {
-        match self.limit.filter(|limit| now < limit.until()) {
+    fn active_limit(&self, now: i64) -> Option<RateLimit> {
+        // A clock set back beyond the bound expires the hold too.
+        self.limit.filter(|limit| limit.until() > now && limit.until() <= now.saturating_add(MAX_RATE_LIMIT_SECONDS))
+    }
+
+    pub fn check(&mut self, now: i64, manual: bool) -> CheckDecision {
+        self.limit = self.active_limit(now);
+        match self.limit {
             Some(limit) if manual => CheckDecision::Show(limit),
             Some(_) => CheckDecision::Skip,
             None => CheckDecision::Request,
         }
     }
 
-    /// An overlapping response can extend an earlier hold. Returns the limit now in force.
-    pub fn remember(&mut self, limit: RateLimit) -> RateLimit {
-        let limit = self.limit.filter(|previous| previous.until() > limit.until()).unwrap_or(limit);
+    /// Record a real limited reply. An overlapping response can extend the hold.
+    /// Only an automatic reply can create a retry, and it follows the effective deadline.
+    pub fn remember(&mut self, limit: RateLimit, now: i64, manual: bool) -> RecordedRateLimit {
+        let previous = self.active_limit(now);
+        let limit = previous.filter(|previous| previous.until() > limit.until()).unwrap_or(limit);
         self.limit = Some(limit);
-        limit
+        self.retry_automatic |= !manual;
+        RecordedRateLimit { limit, changed: previous != Some(limit) }
+    }
+
+    /// The pending automatic retry's Unix time. If the hold expired, it is due now.
+    pub fn automatic_retry_at(&self, now: i64) -> Option<i64> {
+        self.retry_automatic.then(|| self.active_limit(now).map_or(now, RateLimit::until))
+    }
+
+    /// Consume the due retry once, whether the timer fires or another automatic check starts.
+    pub fn take_automatic_retry(&mut self, now: i64) -> bool {
+        let due = self.automatic_retry_at(now) == Some(now);
+        if due {
+            self.retry_automatic = false;
+        }
+        due
     }
 }
 
@@ -449,9 +483,9 @@ mod rate_limit_tests {
         let mut backoff = CheckBackoff::default();
         let headers = RateLimitHeaders { retry_after: Some("119"), ..Default::default() };
         let limit = rate_limit(429, headers, NOW).unwrap();
-        backoff.remember(limit);
+        backoff.remember(limit, NOW, true);
         let earlier = rate_limit(429, headers, NOW - 1).unwrap();
-        assert_eq!(backoff.remember(earlier), limit);
+        assert_eq!(backoff.remember(earlier, NOW, true).limit, limit);
         let until = limit.until();
         assert_eq!(backoff.check(until - 1, false), CheckDecision::Skip);
         assert_eq!(backoff.check(until - 1, true), CheckDecision::Show(limit));
@@ -464,6 +498,46 @@ mod rate_limit_tests {
             assert_eq!(at, NOW + 120);
             "10:28 pm".to_string()
         }), "GitHub is limiting requests from your network just now. Try again after 10:28 pm.");
+    }
+
+    #[test]
+    fn only_a_limited_automatic_check_owes_one_retry_at_the_effective_deadline() {
+        let mut backoff = CheckBackoff::default();
+        let limited = |seconds| rate_limit(429, RateLimitHeaders { retry_after: Some(seconds), ..Default::default() }, NOW).unwrap();
+        let first = limited("120");
+        assert!(backoff.remember(first, NOW, true).changed);
+        assert_eq!(backoff.automatic_retry_at(NOW), None);
+        assert!(!backoff.remember(first, NOW, false).changed);
+        assert_eq!(backoff.automatic_retry_at(NOW), Some(first.until()));
+        assert!(!backoff.take_automatic_retry(first.until() - 1));
+
+        let later = limited("180");
+        assert!(backoff.remember(later, NOW, true).changed);
+        assert!(!backoff.remember(first, NOW, false).changed);
+        assert_eq!(backoff.automatic_retry_at(first.until()), Some(later.until()));
+        assert!(backoff.take_automatic_retry(later.until()));
+        assert!(!backoff.take_automatic_retry(later.until()));
+        assert_eq!(backoff.automatic_retry_at(later.until()), None);
+
+        let next = rate_limit(429, RateLimitHeaders { retry_after: Some("120"), ..Default::default() }, later.until()).unwrap();
+        assert!(backoff.remember(next, later.until(), false).changed);
+        assert_eq!(backoff.automatic_retry_at(later.until()), Some(next.until()));
+    }
+
+    #[test]
+    fn a_clock_rollback_past_the_bound_expires_the_hold() {
+        let mut backoff = CheckBackoff::default();
+        let limit = rate_limit(429, RateLimitHeaders { retry_after: Some("3600"), ..Default::default() }, NOW).unwrap();
+        backoff.remember(limit, NOW, false);
+        assert_eq!(backoff.check(NOW, true), CheckDecision::Show(limit));
+        let rolled_back = NOW - 86400;
+        assert_eq!(backoff.automatic_retry_at(rolled_back), Some(rolled_back));
+        assert_eq!(backoff.check(rolled_back, true), CheckDecision::Request);
+        assert_eq!(backoff.check(rolled_back, false), CheckDecision::Request);
+        assert_eq!(backoff.check(NOW, true), CheckDecision::Request);
+        assert!(backoff.take_automatic_retry(rolled_back));
+        let fresh = rate_limit(429, RateLimitHeaders { retry_after: Some("120"), ..Default::default() }, rolled_back).unwrap();
+        assert_eq!(backoff.remember(fresh, rolled_back, true), RecordedRateLimit { limit: fresh, changed: true });
     }
 }
 

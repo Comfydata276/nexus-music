@@ -203,16 +203,24 @@ fn release_checks_share_a_rate_limit_across_workers() {
         &format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"), ""));
     let checker = Checker::default();
     let check = || api.check(Duration::from_secs(4));
-    let Err(CheckError::RateLimited(limit)) = checker.check_with(check) else {
+    let CheckOutcome::Limited(recorded) = checker.check_with(true, check) else {
         panic!("expected a rate limit");
     };
+    let limit = recorded.limit;
+    assert!(recorded.changed);
+    assert_eq!(checker.automatic_retry_delay(), None);
     assert_eq!(limit.until(), reset);
     assert_eq!(checker.before(false), update::CheckDecision::Skip);
     assert_eq!(checker.before(true), update::CheckDecision::Show(limit));
     // An already queued worker also holds back, even if it would ask the other channel.
-    assert_eq!(checker.clone().check_with(|| api.check_beta()), Err(CheckError::RateLimited(limit)));
+    assert_eq!(checker.clone().check_with(false, || api.check_beta()), CheckOutcome::Held(limit));
+    assert_eq!(checker.automatic_retry_delay(), None);
     assert_eq!(api.count(), 1);
-    assert_eq!(Checker::default().check_with(check), Err(CheckError::RateLimited(limit)));
+    let restarted = Checker::default();
+    assert_eq!(restarted.check_with(false, check), CheckOutcome::Limited(recorded));
+    let retry = restarted.automatic_retry_delay().unwrap();
+    assert!(!retry.is_zero() && retry <= Duration::from_secs(600));
+    assert!(!restarted.take_automatic_retry());
     assert_eq!(api.count(), 2);
 }
 

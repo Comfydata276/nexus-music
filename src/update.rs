@@ -233,11 +233,26 @@ fn check_url(beta: bool) -> String {
 }
 
 pub fn local_rate_limit_message(limit: update::RateLimit) -> String {
-    limit.message(|unix_seconds| {
-        chrono::DateTime::from_timestamp(unix_seconds, 0)
-            .map(|at| at.with_timezone(&chrono::Local).format("%-I:%M %P").to_string())
-            .unwrap_or_default()
-    })
+    limit.message(|at| local_time(at, "%-I:%M %P"))
+}
+
+fn local_time(unix_seconds: i64, format: &str) -> String {
+    chrono::DateTime::from_timestamp(unix_seconds, 0)
+        .map(|at| at.with_timezone(&chrono::Local).format(format).to_string())
+        .unwrap_or_default()
+}
+
+pub fn trace_rate_limit(limit: update::RateLimit) {
+    if std::env::var_os("NEXUS_TRACE").is_some() {
+        eprintln!("[trace] GitHub limited update checks until {}", local_time(limit.until(), "%-I:%M:%S %P"));
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CheckOutcome {
+    Finished(Result<Option<Release>, CheckError>),
+    Held(update::RateLimit),
+    Limited(update::RecordedRateLimit),
 }
 
 /// One hold for the window and its background checks, across both update channels.
@@ -251,20 +266,31 @@ impl Checker {
         self.backoff.lock().unwrap().check(chrono::Utc::now().timestamp(), manual)
     }
 
-    pub fn check(&self, beta: bool) -> Result<Option<Release>, CheckError> {
-        self.check_with(|| check_at(&agent(), DETAILS, &check_url(beta), Duration::from_secs(20), beta))
+    pub fn automatic_retry_delay(&self) -> Option<Duration> {
+        let now = chrono::Utc::now().timestamp();
+        let at = self.backoff.lock().unwrap().automatic_retry_at(now)?;
+        Some(Duration::from_secs((at - now) as u64))
     }
 
-    fn check_with(&self, fetch: impl FnOnce() -> Result<Option<Release>, CheckError>) -> Result<Option<Release>, CheckError> {
+    pub fn take_automatic_retry(&self) -> bool {
+        self.backoff.lock().unwrap().take_automatic_retry(chrono::Utc::now().timestamp())
+    }
+
+    pub fn check(&self, beta: bool, manual: bool) -> CheckOutcome {
+        self.check_with(manual, || check_at(&agent(), DETAILS, &check_url(beta), Duration::from_secs(20), beta))
+    }
+
+    fn check_with(&self, manual: bool, fetch: impl FnOnce() -> Result<Option<Release>, CheckError>) -> CheckOutcome {
         // A response may have arrived while this check was waiting for a worker.
         if let update::CheckDecision::Show(limit) = self.before(true) {
-            return Err(CheckError::RateLimited(limit));
+            return CheckOutcome::Held(limit);
         }
         match fetch() {
             Err(CheckError::RateLimited(limit)) => {
-                Err(CheckError::RateLimited(self.backoff.lock().unwrap().remember(limit)))
+                let recorded = self.backoff.lock().unwrap().remember(limit, chrono::Utc::now().timestamp(), manual);
+                CheckOutcome::Limited(recorded)
             }
-            result => result,
+            result => CheckOutcome::Finished(result),
         }
     }
 }
