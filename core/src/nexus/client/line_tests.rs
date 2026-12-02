@@ -871,3 +871,36 @@ mod connect_shows_tests;
 
 #[path = "recheck_tests.rs"]
 mod recheck_tests;
+
+/// C37 R4: switching Offline off is the person's act: the line opens at once, and the damping
+/// of young losses from before is reset, so a line that then dies young is back in a second, not
+/// after the old count's 2 to 60 seconds.
+#[test]
+fn offline_off_opens_the_line_at_once_with_the_damping_reset() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let mut permit = opening(&configure(&mut client, scope, false, u64::MAX));
+    let mut at = 1;
+    // Three lines that came back whole (Ready over 5 s) and died within the minute: damped.
+    for _ in 0..3 {
+        ready(&mut client, permit, at);
+        at += line::REOPEN_SETTLED_MS + 1_000;
+        drive(&mut client, at, LineEvent::Closed { line: permit.line });
+        let due = client.line_look().reopen_at.unwrap();
+        at = due;
+        permit = opening(&drive(&mut client, at, LineEvent::Tick { scope }));
+    }
+    ready(&mut client, permit, at);
+    // Offline on, then off: the line at once.
+    at += 1_000;
+    client.happened_with_line(Happened::Offline(true), at, &given());
+    at += 2_000;
+    let back = client.happened_with_line(Happened::Offline(false), at, &given());
+    let again = opening(&back);
+    // It comes back whole and dies young: back in a second, as a first young loss is.
+    ready(&mut client, again, at);
+    at += line::REOPEN_SETTLED_MS + 1_000;
+    drive(&mut client, at, LineEvent::Closed { line: again.line });
+    let due = client.line_look().reopen_at.unwrap();
+    assert!(due - at <= line::REOPEN_FIRST_MS, "the damping from before Offline is gone: {} ms", due - at);
+}
