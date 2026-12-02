@@ -228,6 +228,9 @@ pub(crate) fn ingress(effect: LineEffect) {
     }
 }
 
+/// How often the player tick runs `link_tick`.
+const LINK_TICK_MS: u64 = 250;
+
 /// The looks core says are due now, asked.
 fn due_looks(device: &mut LiveDevice, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
     device.looks_due(turn.now_ms).into_iter()
@@ -275,10 +278,12 @@ impl Controller {
     /// (the steered device moved on past the view shown) goes out at once, rather than both on
     /// the player's next tick (W31). Other frames are painted on the tick, as before.
     fn link_receive(self: &Rc<Self>, marked: MarkedPeer) {
+        let wake = Cell::new(None);
         let Some(effects) = self.link_with(&Songs::default(), |device, turn| {
             let mut out = device.receive(marked, turn);
             if out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
                 out.extend(due_looks(device, turn));
+                wake.set(device.next_deadline_ms().map(|due| due.saturating_sub(turn.now_ms)));
             }
             out
         }) else { return };
@@ -286,6 +291,16 @@ impl Controller {
         self.link_effects(effects);
         if answered {
             self.show_link();
+        }
+        // A look core owes sooner than the next player tick (W31: the steered device was still
+        // loading when it answered) is sent on time, not up to a tick late.
+        if let Some(ms) = wake.get().filter(|ms| *ms < LINK_TICK_MS) {
+            let this = Rc::downgrade(self);
+            slint::Timer::single_shot(std::time::Duration::from_millis(ms.max(1)), move || {
+                if let Some(this) = this.upgrade() {
+                    this.link_turn(due_looks);
+                }
+            });
         }
     }
 

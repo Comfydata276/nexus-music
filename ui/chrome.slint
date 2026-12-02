@@ -1973,9 +1973,21 @@ export component PlayerBar inherits Rectangle {
                             if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
                                 && (event.text == Key.Return || event.text == " ") {
                                 expand.clicked();
+                                // A change of page gives the keyboard back to the window's
+                                // shortcuts (`main-focus`); pressed here, it comes back here.
+                                keep-keys.running = true;
                                 return accept;
                             }
                             return reject;
+                        }
+                    }
+
+                    keep-keys := Timer {
+                        interval: 1ms;
+                        running: false;
+                        triggered => {
+                            self.running = false;
+                            cover-keys.focus();
                         }
                     }
 
