@@ -259,6 +259,9 @@ impl Speaks {
 /// What this version of the library speaks: the numbers it was written to.
 pub const SPEAKS: Speaks = Speaks { low: 1, high: 1 };
 
+/// Public ID of the backend that produced this HTTP response.
+pub const BACKEND_HEADER: &str = "x-nexus-backend";
+
 /// The backend's answer to `hello`, every field checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
