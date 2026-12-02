@@ -483,6 +483,32 @@ async fn nexus_replies_name_the_backend_and_keep_the_legacy_bodies() {
 }
 
 #[tokio::test]
+async fn every_registered_http_route_stamps_what_reaches_its_service() {
+    use nexus_core::nexus::line::{Kind, SharingPost};
+    let rig = Rig::new("response-stamp-routes", 2, &[1], false).await;
+    let id = rig.accounts.backend;
+    let account_routes = nexus_music_server::head::ROUTES.iter().map(|route| (route.method, route.path));
+    let sharing_routes = [
+        SharingPost::Read(Kind::Record), SharingPost::RecordWrite,
+        SharingPost::Read(Kind::Recent), SharingPost::Read(Kind::Queue), SharingPost::QueueSave,
+    ].into_iter().map(|post| ("POST", post.path()));
+    for (method, route) in account_routes.chain(sharing_routes) {
+        let body = if method == "POST" { "{}" } else { "" };
+        let mut wire = Wire::connect(rig.at, None).await;
+        let head = wire.request(&format!(
+            "{method} {route} HTTP/1.1\r\nHost: fixture.invalid\r\nX-Nexus-Scheme: https\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )).await;
+        assert_eq!(head.backend(), Some(id), "{method} {route} returned {}", head.status);
+        if method == "POST" {
+            assert!((400..500).contains(&head.status), "{route} accepted an incomplete unauthenticated request");
+        } else {
+            assert!((200..400).contains(&head.status), "{method} {route} returned {}", head.status);
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_the_app_session_kind_and_current_restore_can_upgrade() {
     let rig = Rig::new("opening-auth", 1, &[2], false).await;
     let app = opening(&rig.devices[0].bearer);
