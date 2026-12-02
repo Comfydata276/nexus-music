@@ -642,10 +642,10 @@ fn nobody_can_wait_for_an_unwritten_claim_after_the_bounded_hold() {
     let (mut client, scope, line, act) = a_claim_owed_afresh_at(1_000);
     tick(&mut client, scope, 3_500);
     assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::Bounded), Some(1));
-    assert!(client.line_claim_for_stop(line, act, ClaimHold::UntilWritten) > Some(2));
+    assert!(client.line_claim_for_stop(line, act, ClaimHold::UntilWatchdog) > Some(2));
 
     report(&mut client, scope, 3_501, LineReport { sounding: false, ..play(1, 0) });
-    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::UntilWritten), Some(1));
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::UntilWatchdog), Some(1));
 }
 
 /// C32 (LATER 3 b): a word more than three seconds after the claim became owed, the writes
@@ -718,4 +718,18 @@ fn a_failed_write_after_a_newer_claim_keeps_the_earlier_anchor() {
     assert!(client.line_latest_claim(open.line, act) > Some(2), "held");
     drive(&mut client, 3_100, LineEvent::Tick { scope });
     assert_eq!(client.line_latest_claim(open.line, act), Some(1), "over two seconds after the 1 000 claim, the earlier anchor");
+}
+
+#[test]
+fn watchdog_delivers_expired_claim_before_cancelling_the_line() {
+    use crate::link::host::ClaimHold;
+    let (mut client, scope, line, act) = a_claim_owed_afresh_at(1_000);
+    tick(&mut client, scope, 5_999);
+    assert!(client.line_claim_for_stop(line, act, ClaimHold::UntilWatchdog) > Some(2));
+    let expired = tick(&mut client, scope, 6_000);
+    assert!(matches!(expired.effects.as_slice(), [
+        LineEffect::Host(HostLineEffect::ClaimExpired { line: expired, act: claim, written: 1 }),
+        LineEffect::Cancel { line: cancelled }, ..
+    ] if *expired == line && *cancelled == line && *claim == act), "{:?}", expired.effects);
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::UntilWatchdog), None);
 }

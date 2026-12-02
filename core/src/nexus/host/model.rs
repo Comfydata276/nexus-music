@@ -28,7 +28,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::*;
-use crate::link::host::{Asked, ClaimHold, Heard, Pressed, Route, Rule, State};
+use crate::link::host::{Asked, ClaimHold, Heard, Pressed, REPORT_WATCHDOG_MS, Route, Rule, State};
 use crate::nexus::account::{DeviceId, SessionId};
 use crate::nexus::client;
 use crate::nexus::line::{Act, Sound, Word};
@@ -195,8 +195,11 @@ fn session(i: usize) -> SessionId {
 /// is not the device's current one.
 fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act, hold: ClaimHold) -> Option<u64> {
     let current = device.line.as_ref().filter(|current| client_line(current.id) == line)?;
-    let held = hold == ClaimHold::UntilWritten
-        || current.hold_from.is_some_and(|from| now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
+    let limit = match hold {
+        ClaimHold::Bounded => crate::link::host::OWED_HOLD_MS,
+        ClaimHold::UntilWatchdog => REPORT_WATCHDOG_MS,
+    };
+    let held = current.hold_from.is_some_and(|from| now < from.saturating_add(limit as Time));
     if held && current.owed && current.newest.is_some() && device.policy.held_claim() == Some(act) {
         return Some(current.seq + 1);
     }
@@ -1295,7 +1298,7 @@ fn a_recovered_start_keeps_sounding_while_its_claim_is_unwritten() {
     world.settle(None).unwrap();
 
     for action in [Stall(0), CarOff(0), Advance(5_000), WriteReport(0), DeliverReport(0),
-        WriteWord(0), DeliverWord(0), Recover(0), Advance(13_000)]
+        WriteWord(0), DeliverWord(0), Recover(0), Advance(3_000)]
     {
         world.apply(action).unwrap();
     }
