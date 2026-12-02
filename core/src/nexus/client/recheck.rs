@@ -93,6 +93,14 @@ impl Client {
     /// After every step: keep the rule. Asks when due; schedules the next when nothing is in
     /// flight; forgets the series when the rule does not hold.
     pub(super) fn keep_rechecking(&mut self, given: &Given, now_ms: u64, out: &mut Vec<Do>) {
+        self.keep_rechecking_series(given, now_ms, out);
+        // A list waiting on the check says why it is not there once none is out or due soon,
+        // and is shown so in this same step.
+        self.settle_devices_wait();
+        self.show(given, out);
+    }
+
+    fn keep_rechecking_series(&mut self, given: &Given, now_ms: u64, out: &mut Vec<Do>) {
         if !self.wants_recheck() {
             if let Some(live) = self.live.as_mut() {
                 live.recheck = Recheck::default();
@@ -197,6 +205,20 @@ impl Client {
                 self.ask(Purpose::Verify { origin }, proto::HELLO, None, None, out);
             }
         }
+    }
+
+    /// The session's check is wanted and out, or due within [`RECHECK_QUICK_MS`] (C34).
+    pub(super) fn session_checking(&self) -> bool {
+        let now = self.line_clock();
+        self.wants_recheck()
+            && (self.recheck_in_flight() || self.recheck_due().is_some_and(|due| due <= now.saturating_add(RECHECK_QUICK_MS)))
+    }
+
+    /// When "checking" next turns true by time alone: the quick spacing before a check that
+    /// is due further off (C34), for the line's `next_ms`.
+    pub(super) fn recheck_checking_from(&self) -> Option<u64> {
+        let now = self.line_clock();
+        self.recheck_due().map(|due| due.saturating_sub(RECHECK_QUICK_MS)).filter(|at| *at > now)
     }
 
     /// When the next re-check is due, for the line's `next_ms`.

@@ -3547,6 +3547,22 @@ fn the_devices_list_opened_while_the_person_s_check_is_out_waits_for_it() {
             assert_eq!(rig.shown().devices.rows.len(), 2);
         } else {
             rig.happen_lined(Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } });
+            // C34: the next check is due within 15 s (the series' quick spacing): still waiting.
+            assert!(rig.client.app_session().unwrap().checking);
+            assert_eq!(rig.shown().devices.state, ListState::Working, "a check due within 15 s");
+            // Every check fails; once the series has left its quick phase and the next is more
+            // than 15 s off, the list says the server can't be reached.
+            let mut checks = 0;
+            while rig.client.app_session().unwrap().checking {
+                let due = rig.client.recheck_look().due_ms.expect("a check due");
+                rig.now = rig.now.max(due);
+                let out = rig.happen_lined(Happened::Tick);
+                if let Some(ask) = out.iter().find_map(|thing| match thing { Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id), _ => None }) {
+                    checks += 1;
+                    rig.happen_lined(Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } });
+                }
+                assert!(checks < 40, "never left the quick phase");
+            }
             assert_eq!(rig.shown().devices.state, ListState::Failed);
             assert_eq!(rig.shown().devices.words, words::devices(words::Devices::CantReach));
         }
@@ -3572,4 +3588,61 @@ fn the_person_waiting_asks_nothing_verified_offline_or_signed_out() {
     rig.start(Kept::default());
     rig.now += 60_000;
     assert!(asks(&rig.happen_lined(Happened::Pressed(Press::WaitingForServer))).is_empty(), "signed out");
+}
+
+/// C34 (the review's LATER 3, the lead's M3): the devices list opened while the session is not
+/// verified follows `checking` both ways in the series' long phase: "can't reach" while no
+/// check is near, "working" from 15 s before a check and while it is out, "can't reach" again
+/// when it fails, and the list itself once a check names the backend.
+#[test]
+fn the_devices_list_follows_checking_both_ways() {
+    let fail = |rig: &mut Rig, ask: u64| {
+        rig.happen_lined(Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } });
+    };
+    let hello_in = |out: &[Do]| out.iter().find_map(|thing| match thing { Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id), _ => None });
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(4));
+    let first = ask_to(&opening, proto::HELLO).id;
+    rig.now += 1_000;
+    fail(&mut rig, first);
+    // Into the long phase: every check fails until the next is more than 15 s off.
+    let mut guard = 0;
+    while rig.client.app_session().unwrap().checking {
+        rig.now = rig.now.max(rig.client.recheck_look().due_ms.unwrap());
+        let out = rig.happen_lined(Happened::Tick);
+        if let Some(ask) = hello_in(&out) {
+            fail(&mut rig, ask);
+        }
+        guard += 1;
+        assert!(guard < 40);
+    }
+    assert!(asks(&rig.happen_lined(Happened::Pressed(Press::OpenDevices))).is_empty());
+    assert_eq!(rig.shown().devices.state, ListState::Failed, "no check near: can't reach");
+    assert_eq!(rig.shown().devices.words, words::devices(words::Devices::CantReach));
+    // 15 s before the next check: working.
+    let due = rig.client.recheck_look().due_ms.unwrap();
+    rig.now = due - RECHECK_QUICK_MS;
+    rig.happen_lined(Happened::Tick);
+    assert!(rig.client.app_session().unwrap().checking);
+    assert_eq!(rig.shown().devices.state, ListState::Working, "a check near: working");
+    // The check is out, and fails: can't reach again.
+    rig.now = due;
+    let out = rig.happen_lined(Happened::Tick);
+    let check = hello_in(&out).expect("the check at its due time");
+    assert_eq!(rig.shown().devices.state, ListState::Working, "the check out: working");
+    fail(&mut rig, check);
+    assert!(!rig.client.app_session().unwrap().checking);
+    assert_eq!(rig.shown().devices.state, ListState::Failed, "the check failed, the next far off: can't reach");
+    // The next check names the backend: the list is asked and shown.
+    let due = rig.client.recheck_look().due_ms.unwrap();
+    rig.now = due;
+    let out = rig.happen_lined(Happened::Tick);
+    let check = hello_in(&out).expect("the next check");
+    let (status, body) = hello();
+    let out = rig.happen_lined(Happened::Answered { ask: check, status, body: AnswerBody::new(body) });
+    let list = ask_to(&out, account::LIST_DEVICES).id;
+    assert_eq!(rig.shown().devices.state, ListState::Working);
+    let (status, body) = devices_body(4, vec![this_device(), device(9, Some(90), false)]);
+    rig.happen_lined(Happened::Answered { ask: list, status, body: AnswerBody::new(body) });
+    assert_eq!(rig.shown().devices.state, ListState::Listed);
 }

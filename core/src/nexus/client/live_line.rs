@@ -325,9 +325,10 @@ struct HostSocket {
     seen_claims: HashMap<line::Act, u64>,
     next_report_at: u64,
     closing: Option<(LinePermit, u64)>,
-    /// The claim held and not yet written, and when it became owed on this socket: the owed
-    /// claim's hold is measured from then (C32; no word restarts it).
-    hold_from: Option<(u64, line::Act)>,
+    /// When the first claim of this socket's unwritten stretch became owed: the owed claim's
+    /// hold is measured from then (C32; no word restarts it, C34: nor a newer claim, a pause
+    /// or another activation while nothing has been written). Cleared by a write.
+    hold_from: Option<u64>,
 }
 
 impl HostSocket {
@@ -361,15 +362,12 @@ impl HostSocket {
         }
     }
 
-    /// After the report became owed (or not): the claim it holds, unwritten, is anchored when
-    /// it first becomes owed here; a report that claims nothing (or another activation) ends
-    /// the old anchor (C32).
+    /// After the report became owed: a claim it holds, unwritten, anchors the hold if nothing
+    /// unwritten has claimed since the last write (C34: the first claim of the stretch).
     fn note_claim(&mut self, at_ms: u64, claim: Option<line::Act>) {
         let unwritten = self.owed_since.is_some() || self.pending.is_some();
-        match claim.filter(|_| unwritten) {
-            Some(act) if self.hold_from.is_some_and(|(_, held)| held == act) => {}
-            Some(act) => self.hold_from = Some((at_ms, act)),
-            None => self.hold_from = None,
+        if claim.is_some() && unwritten && self.hold_from.is_none() {
+            self.hold_from = Some(at_ms);
         }
     }
 
@@ -405,11 +403,10 @@ impl HostSocket {
         {
             let since = self.owed_since.get_or_insert(report.owed_since);
             *since = (*since).min(report.owed_since);
-            // Its claim is owed again, held from when it was first owed.
-            if let Some(act) = report.claim
-                && self.hold_from.is_none()
-            {
-                self.hold_from = Some((report.owed_since, act));
+            // Its claim is owed again, held from when it was first owed: the earlier of that and
+            // a newer claim's anchor, so failed writes never push the hold's start forward (C34).
+            if report.claim.is_some() {
+                self.hold_from = Some(self.hold_from.map_or(report.owed_since, |from| from.min(report.owed_since)));
             }
             if self.closing.is_some_and(|(closing, _)| closing == permit) {
                 self.closing = None;
@@ -1048,7 +1045,7 @@ impl Client {
         // C31: a report that claims it, handed and not yet written, is the latest claim; it
         // is numbered past anything a word can have seen. For at most `OWED_HOLD_MS` from when
         // that claim became owed (C32).
-        if self.owed_hold(host).is_some_and(|(_, held)| held == act) && self.owed_claims(act) {
+        if self.owed_hold(host).is_some() && self.owed_claims(act) {
             return Some(host.seq.saturating_add(1));
         }
         host.latest_claim(act)
@@ -1060,13 +1057,12 @@ impl Client {
             .is_some_and(|report| report.held_claim() == Some(act))
     }
 
-    /// While the line holds a claim it has not written, less than `OWED_HOLD_MS` since it
-    /// became owed: when that hold ends, and the activation claimed (C32).
-    fn owed_hold(&self, host: &HostSocket) -> Option<(u64, line::Act)> {
-        let (from, act) = host.hold_from?;
-        let until = from.saturating_add(crate::link::host::OWED_HOLD_MS);
+    /// While the line holds a claim it has not written, less than `OWED_HOLD_MS` since the first
+    /// claim of the unwritten stretch became owed: when that hold ends (C32, C34).
+    fn owed_hold(&self, host: &HostSocket) -> Option<u64> {
+        let until = host.hold_from?.saturating_add(crate::link::host::OWED_HOLD_MS);
         (host.status == LineJudging::Judging && (host.owed_since.is_some() || host.pending.is_some()) && self.line.at_ms < until)
-            .then_some((until, act))
+            .then_some(until)
     }
 
     /// True only while this exact epoch can still deliver to the steering layer.
@@ -1565,7 +1561,7 @@ impl Client {
 
     pub(super) fn next_line_ms(&self) -> Option<u64> {
         // The session's re-check is woken by the same timer (C29).
-        let recheck = self.recheck_due();
+        let recheck = [self.recheck_due(), self.recheck_checking_from()].into_iter().flatten().min();
         let Some(policy) = self.line.policy.as_ref() else { return recheck };
         let at = self.line.at_ms;
         let deadline = policy.until.filter(|deadline| *deadline > at && *deadline != u64::MAX);
@@ -1581,7 +1577,7 @@ impl Client {
         let host = self.line.connection.as_ref().and_then(|conn| conn.host.as_ref());
         let host_due = host.and_then(|host| host.next_ms(at));
         // The owed claim's hold ends: the device's turn is then told the written claim.
-        let hold = host.and_then(|host| self.owed_hold(host)).map(|(until, _)| until);
+        let hold = host.and_then(|host| self.owed_hold(host));
         let leave = host.filter(|host| host.status == LineJudging::Judging && host.closing.is_none())
             .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
         [recheck, deadline, connection, self.line.reopen_at, self.line.reconcile_at,

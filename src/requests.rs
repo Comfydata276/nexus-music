@@ -34,6 +34,18 @@ struct Selection {
 
 static SELECTED: Mutex<(Option<Selection>, u64)> = Mutex::new((None, 0));
 
+/// The status probe out now: its session and when it began (C34, M2). A refresh does not start
+/// another, and so void it, while it is out; the status call's own time limit (35 s) ends it,
+/// and one out longer than [`PROBE_OUT_MAX`] is taken as lost.
+static PROBE_OUT: Mutex<Option<(Context, std::time::Instant)>> = Mutex::new(None);
+const PROBE_OUT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a refresh may start a status probe for `session` now: none out for it, or the one
+/// out has been out longer than [`PROBE_OUT_MAX`].
+fn may_probe(out: Option<(Context, std::time::Instant)>, session: Context, now: std::time::Instant) -> bool {
+    out.is_none_or(|(owner, began)| !owner.same_session(session) || now.duration_since(began) >= PROBE_OUT_MAX)
+}
+
 #[derive(Clone)]
 pub(crate) enum Connection {
     Server { context: Context, client: Arc<BackendLidarr<'static>>, number: u64, offers: Arc<Offers> },
@@ -229,9 +241,17 @@ pub(crate) fn account_status() -> &'static str {
 }
 
 pub(crate) fn status_text() -> &'static str {
-    match (calls::current(), account_status()) {
+    status_for(calls::current(), account_status())
+}
+
+/// The Requests page's words when it has no connection, from the session and the account's
+/// note.
+fn status_for(session: Option<Context>, note: &'static str) -> &'static str {
+    match (session, note) {
         (Some(session), _) if session.offline => wire::APP_OFFLINE,
         (_, note) if !note.is_empty() => note,
+        // Unverified: checking while core's check is out or near, else can't be reached (C34).
+        (Some(session), _) if !session.verified && !session.checking => wire::APP_UNAVAILABLE,
         (Some(_), _) => wire::APP_CHECKING,
         (None, _) => wire::APP_SIGN_IN,
     }
@@ -260,6 +280,15 @@ pub(crate) fn refresh() {
         return;
     };
     if !crate::controller::with(|controller| controller.requests_window_visible()).unwrap_or(false) { return; }
+    let now = std::time::Instant::now();
+    let Ok(mut out) = PROBE_OUT.lock() else { return };
+    let has_selection = SELECTED.lock().ok().is_some_and(|state| state.0.as_ref().is_some_and(|choice| choice.session.same_session(session)));
+    if has_selection && !may_probe(*out, session, now) {
+        // A probe of this session is still out: its answer (or its time limit) is awaited (M2).
+        return;
+    }
+    *out = Some((session, now));
+    drop(out);
     let probe = {
         let Ok(mut state) = SELECTED.lock() else { return };
         state.1 = state.1.wrapping_add(1);
@@ -271,6 +300,11 @@ pub(crate) fn refresh() {
     };
     std::thread::spawn(move || {
         let route = wire::app_route(&backend(session).status());
+        if let Ok(mut out) = PROBE_OUT.lock()
+            && out.is_some_and(|(owner, began)| owner.same_session(session) && began == now)
+        {
+            *out = None;
+        }
         if !calls::active(session) { return; }
         let Ok(mut state) = SELECTED.lock() else { return };
         if state.1 != probe { return; }
@@ -287,6 +321,22 @@ pub(crate) fn refresh() {
         drop(state);
         crate::controller::post(move |controller| controller.requests_source_changed(changed));
     });
+}
+
+/// A verified session's Requests status is not yet answered as available or switched off: no
+/// selection for it at all (a hidden window makes none until it is shown), one still being
+/// asked, or one whose last answer was "can't be reached". The page and its entry stay while it
+/// is, for an account that had Requests (C34, the review's MUST 1 and the lead's M2).
+pub(crate) fn probing() -> bool {
+    let session = calls::current();
+    let state = SELECTED.lock().ok();
+    still_asking(session, state.as_ref().and_then(|state| state.0.as_ref()))
+}
+
+fn still_asking(session: Option<Context>, selection: Option<&Selection>) -> bool {
+    let Some(session) = session.filter(|session| session.verified && !session.offline) else { return false };
+    selection.filter(|choice| choice.session.same_session(session))
+        .is_none_or(|choice| matches!(choice.route, None | Some(AppRoute::Unavailable)))
 }
 
 pub(crate) fn unreachable(context: Context) -> bool {
@@ -307,13 +357,90 @@ mod tests {
         assert_eq!(AppRoute::Server.checked(Some(AppRoute::Disabled)), AppRoute::Server);
     }
 
+    fn session(verified: bool) -> Context {
+        use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
+        Context {
+            generation: 3, backend: BackendId::from_bytes([1; 16]), account: AccountId::new(7).unwrap(),
+            session: SessionId::new(8).unwrap(), restore: 0, life: 8, offline: false, verified, checking: !verified,
+        }
+    }
+
+    fn selection(session: Context, route: Option<AppRoute>) -> Selection {
+        Selection { session, route, unreachable: route == Some(AppRoute::Unavailable), number: 1, offers: Arc::new(Offers::new()) }
+    }
+
+    /// C34 (the review's MUST 1, the lead's M1): a verified session's Requests status is not yet
+    /// answered while there is no selection for it at all (a hidden window makes none), one is
+    /// out, or its answer was "can't be reached"; it is answered by "available" or "switched
+    /// off". (Before: only a selection with no route counted, so a minimised window left the
+    /// page the moment the session verified.)
+    #[test]
+    fn a_verified_session_with_no_status_yet_is_still_asking() {
+        let now = session(true);
+        assert!(still_asking(Some(now), None), "no selection at all: the window was hidden");
+        assert!(still_asking(Some(now), Some(&selection(now, None))), "asked, no answer yet");
+        assert!(still_asking(Some(now), Some(&selection(now, Some(AppRoute::Unavailable)))), "can't be reached");
+        let other = Context { session: nexus_core::nexus::account::SessionId::new(9).unwrap(), ..now };
+        assert!(still_asking(Some(now), Some(&selection(other, Some(AppRoute::Server)))), "another session's answer");
+        assert!(!still_asking(Some(now), Some(&selection(now, Some(AppRoute::Server)))), "available: the connection decides");
+        assert!(!still_asking(Some(now), Some(&selection(now, Some(AppRoute::Disabled)))), "switched off");
+        assert!(!still_asking(Some(session(false)), None), "unverified: the other half of the rule");
+        assert!(!still_asking(Some(Context { offline: true, ..now }), None), "Offline");
+        assert!(!still_asking(None, None), "signed out");
+    }
+
+    /// C34 (M1), the minimised sequence as far as the app's own rules go: Requests open with the
+    /// server down (kept, unverified); the window minimised; the session verifies; `refresh`
+    /// returns for the hidden window before making a selection. The page is still kept, so the
+    /// person is on Requests when the window is restored and its status is asked.
+    #[test]
+    fn requests_is_kept_through_verification_while_the_window_is_hidden() {
+        let unverified = session(false);
+        let mine = crate::config::person_folder(&unverified.backend.to_hex(), 7);
+        assert!(crate::controller::requests_kept_for(Some(unverified), still_asking(Some(unverified), None), &mine), "open, unverified");
+        let verified = session(true);
+        assert!(crate::controller::requests_kept_for(Some(verified), still_asking(Some(verified), None), &mine),
+            "verified, hidden: no selection made, still kept");
+        let answered = selection(verified, Some(AppRoute::Server));
+        assert!(!crate::controller::requests_kept_for(Some(verified), still_asking(Some(verified), Some(&answered)), &mine),
+            "restored and answered: the connection takes over");
+    }
+
+    /// C34 (the lead's M2): a refresh does not start another status probe, and so void the one
+    /// out, while it is out; the status call's own limit ends it. One out over a minute is lost.
+    #[test]
+    fn a_refresh_does_not_void_a_status_probe_still_out() {
+        let now = std::time::Instant::now();
+        let mine = session(true);
+        assert!(may_probe(None, mine, now), "none out");
+        assert!(!may_probe(Some((mine, now - std::time::Duration::from_secs(30))), mine, now), "out 30 s: the 30 s refresh waits");
+        assert!(may_probe(Some((mine, now - std::time::Duration::from_secs(61))), mine, now), "out over a minute: lost");
+        let other = Context { session: nexus_core::nexus::account::SessionId::new(9).unwrap(), ..mine };
+        assert!(may_probe(Some((other, now)), mine, now), "another session's");
+    }
+
+    /// C34: while the session is unverified the page says it is checking exactly while core's
+    /// check is out or near, and that Requests can't be reached once none is.
+    #[test]
+    fn unverified_the_page_says_checking_only_while_core_checks() {
+        use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
+        let session = Context {
+            generation: 3, backend: BackendId::from_bytes([1; 16]), account: AccountId::new(1).unwrap(),
+            session: SessionId::new(8).unwrap(), restore: 0, life: 8, offline: false, verified: false, checking: true,
+        };
+        assert_eq!(status_for(Some(session), ""), wire::APP_CHECKING);
+        assert_eq!(status_for(Some(Context { checking: false, ..session }), ""), wire::APP_UNAVAILABLE);
+        assert_eq!(status_for(Some(Context { offline: true, ..session }), ""), wire::APP_OFFLINE);
+        assert_eq!(status_for(None, ""), wire::APP_SIGN_IN);
+    }
+
     #[test]
     fn signed_out_offline_and_a_replaced_session_cannot_reuse_a_route() {
         use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
         let session = Context {
             generation: 3, backend: BackendId::from_bytes([1; 16]), account: AccountId::new(1).unwrap(),
             session: SessionId::new(8).unwrap(),
-            restore: 0, life: 8, offline: false, verified: true,
+            restore: 0, life: 8, offline: false, verified: true, checking: false,
         };
         let choice = Selection { session, route: Some(AppRoute::Server), unreachable: false, number: 5, offers: Arc::new(Offers::new()) };
         assert!(usable(&choice, Some(session)));

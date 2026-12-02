@@ -62,27 +62,63 @@ pub(super) fn publish() {
     });
     let supported = state.is_some() && machine.client.line_supported();
     drop(machine);
-    let changed = {
+    let republish = {
         let mut prior = PUBLISHED.lock().unwrap_or_else(|poison| poison.into_inner());
-        if *prior == (state, supported) {
-            return;
-        }
-        let changed = match (prior.0, state) {
-            (Some(before), Some(now)) => !before.scope.same_session(now.scope)
-                || before.offline != now.offline || before.verified != now.verified,
-            _ => true,
-        };
+        let republish = republish(*prior, (state, supported));
         *prior = (state, supported);
-        changed
+        republish
     };
-    crate::listening::session_changed();
-    crate::controller::post(move |ctl| {
-        ctl.link_account();
-        ctl.shared_session_changed();
-        if changed {
-            crate::requests::refresh();
+    match republish {
+        Republish::Nothing => {}
+        // Only core's "checking" changed (C34, M5): only what shows it is drawn again, Stats'
+        // words and Requests' entry and words. Connect (`link_account`) and sharing
+        // (`shared_session_changed`) do not read it, and are not re-run on it: while unverified,
+        // `link_account` lets Connect's notice and steering go each time it runs.
+        Republish::Checking => {
+            crate::listening::session_changed();
+            crate::controller::post(|ctl| ctl.requests_source_changed(false));
         }
-    });
+        Republish::All { changed, checking } => {
+            crate::listening::session_changed();
+            crate::controller::post(move |ctl| {
+                ctl.link_account();
+                ctl.shared_session_changed();
+                if changed {
+                    crate::requests::refresh();
+                }
+                // The sidebar's Requests entry (kept while unverified) and the page's words.
+                if changed || checking {
+                    ctl.requests_source_changed(false);
+                }
+            });
+        }
+    }
+}
+
+/// What a change of the published session draws again (C34, M5).
+#[derive(Debug, PartialEq, Eq)]
+enum Republish {
+    Nothing,
+    /// Only `checking` changed: the screens that show it.
+    Checking,
+    /// Anything else: everything that follows the session; `changed`: another session, or
+    /// Offline or verification turned, so Requests asks its status again; `checking`: it
+    /// turned too.
+    All { changed: bool, checking: bool },
+}
+
+fn republish(prior: (Option<AppSession>, bool), now: (Option<AppSession>, bool)) -> Republish {
+    if prior == now {
+        return Republish::Nothing;
+    }
+    match (prior.0, now.0) {
+        (Some(before), Some(after)) if prior.1 == now.1 && AppSession { checking: after.checking, ..before } == after => Republish::Checking,
+        (Some(before), Some(after)) => Republish::All {
+            changed: !before.scope.same_session(after.scope) || before.offline != after.offline || before.verified != after.verified,
+            checking: before.checking != after.checking,
+        },
+        _ => Republish::All { changed: true, checking: false },
+    }
 }
 
 fn pending() -> MutexGuard<'static, HashMap<u64, Pending>> {
@@ -142,5 +178,35 @@ fn post(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBoo
             tell(Happened::AppCancelled { request });
             Err(if app_nexus_calls::active(context) { TransportError::Unreachable } else { TransportError::Stopped })
         }
+    }
+}
+
+#[cfg(test)]
+mod republish_tests {
+    use super::*;
+    use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
+
+    fn session(verified: bool, checking: bool) -> AppSession {
+        AppSession {
+            scope: AppScope { generation: 1, backend: BackendId::from_bytes([1; 16]), account: AccountId::new(7).unwrap(),
+                session: SessionId::new(3).unwrap(), restore: 0, life: 1 },
+            offline: false, verified, checking,
+        }
+    }
+
+    /// C34 (the lead's M5): a flip of `checking` alone draws again only what shows it (Stats and
+    /// Requests); Connect and sharing are re-run only on the changes they follow.
+    #[test]
+    fn a_flip_of_checking_alone_draws_only_what_shows_it() {
+        let quiet = (Some(session(false, false)), false);
+        let near = (Some(session(false, true)), false);
+        assert_eq!(republish(quiet, near), Republish::Checking);
+        assert_eq!(republish(near, quiet), Republish::Checking);
+        assert_eq!(republish(near, near), Republish::Nothing);
+        assert_eq!(republish(near, (Some(session(true, false)), false)), Republish::All { changed: true, checking: true }, "verified");
+        assert_eq!(republish(near, (Some(session(false, true)), true)), Republish::All { changed: false, checking: false }, "line support turned");
+        assert_eq!(republish((None, false), quiet), Republish::All { changed: true, checking: false }, "signed in");
+        let other = AppSession { scope: AppScope { session: SessionId::new(4).unwrap(), ..session(false, true).scope }, ..session(false, false) };
+        assert_eq!(republish(near, (Some(other), false)), Republish::All { changed: true, checking: true }, "another session");
     }
 }

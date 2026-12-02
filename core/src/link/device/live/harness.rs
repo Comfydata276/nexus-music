@@ -206,7 +206,7 @@ struct Sock {
     down: Option<Word>,
     /// The claim the line client holds unwritten, and when it became owed while judging
     /// (C32: the owed claim's hold is measured from then, as the line client's).
-    hold_from: Option<(u64, Act)>,
+    hold_from: Option<u64>,
     /// The line's writes are stuck while its words still arrive (C31 round 2).
     stuck: bool,
 }
@@ -215,10 +215,8 @@ impl Sock {
     /// As the line client's `note_claim` (C32): a claim held unwritten is anchored when it
     /// first becomes owed while judging; another claim, or none, ends the old anchor.
     fn note_claim(&mut self, now: u64, claim: Option<Act>) {
-        match claim {
-            Some(act) if self.hold_from.is_some_and(|(_, held)| held == act) => {}
-            Some(act) => self.hold_from = Some((now, act)),
-            None => self.hold_from = None,
+        if claim.is_some() && self.hold_from.is_none() {
+            self.hold_from = Some(now);
         }
     }
 }
@@ -240,9 +238,9 @@ struct Dev {
     pauses: VecDeque<MarkKey>,
     /// The last other host named by a word that had seen this device's claim.
     beaten_by: Option<usize>,
-    /// H7's own record of the rule's owed claim (C32): the activation, and when the harness
-    /// first saw it owed (not handed to the line yet).
-    rule_owed: Option<(u64, Act)>,
+    /// H7's own record of the rule's owed claims (C32, C34): when the harness first saw a claim
+    /// owed in the current owed stretch (not handed to the line yet).
+    rule_owed: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -686,7 +684,7 @@ impl World {
         let policy = self.devs[i].policy;
         let now = self.now;
         let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone(),
-            sock.owed && sock.judging && sock.hold_from.is_some_and(|(from, held)| policy.held_claim() == Some(held) && now < from + crate::link::host::OWED_HOLD_MS), sock.seq));
+            sock.owed && sock.judging && sock.hold_from.is_some_and(|from| policy.held_claim().is_some() && now < from + crate::link::host::OWED_HOLD_MS), sock.seq));
         move |line: LineId, act: Act| record.as_ref()
             .filter(|(id, ..)| *id == line)
             .and_then(|(_, claims, owed, seq)| {
@@ -846,11 +844,14 @@ impl World {
     fn note_rule_owed(&mut self) {
         let now = self.now;
         for dev in &mut self.devs {
-            let claim = dev.device.host_rule().filter(|rule| rule.owed()).and_then(|rule| rule.state().held_claim());
-            dev.rule_owed = match (claim, dev.rule_owed) {
-                (Some(act), Some((from, held))) if held == act => Some((from, act)),
-                (Some(act), _) => Some((now, act)),
-                (None, _) => None,
+            // The first claim seen owed in the rule's owed stretch (C34): kept through newer
+            // claims and pauses until the state is handed over.
+            let owed = dev.device.host_rule().is_some_and(|rule| rule.owed());
+            let claims = dev.device.host_rule().filter(|rule| rule.owed()).and_then(|rule| rule.state().held_claim()).is_some();
+            dev.rule_owed = match (owed, dev.rule_owed) {
+                (false, _) => None,
+                (true, Some(from)) => Some(from),
+                (true, None) => claims.then_some(now),
             };
         }
     }
@@ -1291,8 +1292,9 @@ impl World {
             return Ok(());
         }
         let playing = rule.act();
-        let in_rule = dev.rule_owed.filter(|(_, act)| Some(*act) == playing).map(|(from, _)| from);
-        let in_line = sock.hold_from.filter(|(_, act)| sock.owed && sock.judging && Some(*act) == playing).map(|(from, _)| from);
+        let rule_claims = rule.owed() && rule.state().held_claim().is_some() && rule.state().held_claim() == playing;
+        let in_rule = dev.rule_owed.filter(|_| rule_claims);
+        let in_line = sock.hold_from.filter(|_| sock.owed && sock.judging && dev.policy.held_claim().is_some() && dev.policy.held_claim() == playing);
         let owed_from = in_rule.into_iter().chain(in_line).max();
         if owed_from.is_some_and(|from| self.now < from + crate::link::host::OWED_HOLD_MS) {
             return Ok(());
@@ -1802,6 +1804,28 @@ fn a_word_long_after_the_claim_became_owed_stops_at_once() {
         world.apply(action).unwrap();
     }
     assert!(!player_of(&world, 1).1 || player_of(&world, 1).2, "stopped at the word's turn: {:?}", player_of(&world, 1));
+}
+
+/// C34 (the C32 review's finding 6): against one stopping word the hold ends two seconds after
+/// the FIRST claim owed in the unwritten stretch, whatever newer claims follow. Device 1's
+/// writes stick; its claim is owed at t0; a word naming device 0 arrives; device 1's stream
+/// stalls and recovers (a newer claim at t0 + 1.6 s). At its turn at t0 + 2.6 s it is stopped.
+/// (Anchored afresh at each new claim, C32's hold ran to t0 + 3.6 s; up to the five-second
+/// report watchdog for a claim that keeps changing.)
+#[test]
+fn a_newer_claim_while_writes_are_stuck_does_not_restart_the_hold() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [Press(1), Rest, StallWrites(1), Stall(1), Recover(1), Advance(500), Press(0), Sound(0), HandOver(0), WriteReport(0),
+        DeliverReport(0), WriteWord(1), DeliverWord(1), Turn(1)]
+    {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(player_of(&world, 1), (true, true, false), "held: its claim owed half a second");
+    for action in [Advance(900), Stall(1), Recover(1), Advance(1_000), Turn(1)] {
+        world.apply(action).unwrap();
+    }
+    assert!(!player_of(&world, 1).1 || player_of(&world, 1).2, "stopped 2.6 s after its first claim became owed: {:?}", player_of(&world, 1));
 }
 
 /// C30: H6 bites. With the app handing its line a quiet report on a life move (the phone's

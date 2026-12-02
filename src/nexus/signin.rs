@@ -97,10 +97,13 @@ struct Machine {
     /// How many steps have given a list: each list's number ([`Batch::made`]).
     made: u64,
     line: Option<live::Driver>,
+    /// The app session as the last list carried it: a step that changes only it (core's
+    /// "checking", turning by time on a line tick) still gives a list, so it is published (C34).
+    session: Option<core::AppSession>,
 }
 
 static MACHINE: LazyLock<Mutex<Machine>> =
-    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None }));
+    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, session: None }));
 
 static LINE_WAKE: Condvar = Condvar::new();
 
@@ -375,7 +378,10 @@ fn tell_for(event: Happened, app_request: Option<u64>) {
             let update = machine.client.happened_with_line(event, now, &given);
             machine.drive_line(update, now, &given)
         } else {
-            LineUpdate { things: machine.client.happened(event, &given), ..Default::default() }
+            // No line driver (a debug build with shared state off): the client still has the
+            // line's clock, so the session's re-check runs on it (C34, the C32 review's 5).
+            let things = machine.client.happened_with_line(event, live::now_ms(), &given).things;
+            LineUpdate { things, ..Default::default() }
         };
         Some((update, cause))
     });
@@ -396,10 +402,20 @@ fn step_with_line(reduce: impl FnOnce(&mut Machine) -> Option<(LineUpdate, Cause
     }
 }
 
+/// Whether a step gives the worker a list: something to do, a hello answered (it can change
+/// what is published), or the app session changed alone (C34: core's "checking" turning by
+/// time on a line tick; the list's end publishes it).
+fn gives_a_list(nothing_to_do: bool, answered_hello: bool, session_changed: bool) -> bool {
+    !nothing_to_do || answered_hello || session_changed
+}
+
 fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
     // Hello can change the published capability without producing an effect when Link is off.
     let answered_hello = matches!(&cause, Cause::Answer(url) if url.ends_with(proto::HELLO));
-    if update.things.is_empty() && update.effects.is_empty() && !answered_hello {
+    let session = machine.client.app_session();
+    let session_changed = session != machine.session;
+    machine.session = session;
+    if !gives_a_list(update.things.is_empty() && update.effects.is_empty(), answered_hello, session_changed) {
         return;
     }
     machine.made += 1;
@@ -773,27 +789,13 @@ fn submit_sign_in(weak: &slint::Weak<ui::MainWindow>, press: Press) {
     }
 }
 
-/// When the person last said they were waiting for the server (C32).
-static PERSON_WAITED: Mutex<Option<Instant>> = Mutex::new(None);
-
 /// The person is waiting for the server now (C32): told to core, which decides whether to ask.
 pub(super) fn person_waiting() {
     if NOT_KEPT.load(Ordering::SeqCst) {
         return;
     }
-    *PERSON_WAITED.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
     tell(Happened::Pressed(Press::WaitingForServer));
 }
-
-/// Within core's ten seconds for its check, and one more, of the person saying so: how long
-/// is left.
-pub(super) fn person_checking() -> Option<Duration> {
-    PERSON_WAITED.lock().unwrap_or_else(|poison| poison.into_inner())
-        .and_then(|at| PERSON_CHECKING.checked_sub(at.elapsed())).filter(|left| !left.is_zero())
-}
-
-/// How long a screen says it is checking after the person waited (C32).
-const PERSON_CHECKING: Duration = Duration::from_millis(core::HELLO_WITHIN_MS + 1_000);
 
 fn press_on(_weak: &slint::Weak<ui::MainWindow>, press: Press) {
     if NOT_KEPT.load(Ordering::SeqCst) {
@@ -1070,7 +1072,7 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
             let update = machine.client.start_with_line(app, kept, &given);
             machine.drive_line(update, live::now_ms(), &given)
         } else {
-            LineUpdate { things: machine.client.start(app, kept, &given), ..Default::default() }
+            LineUpdate { things: machine.client.start_with_line(app, kept, &given).things, ..Default::default() }
         };
         machine.made += 1;
         let batch = Batch { epoch: machine.epoch, dos: update.things, line: update.effects, cause: Cause::Start, made: machine.made };
@@ -1804,6 +1806,30 @@ fn show(shown: Shown) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C34, the walk's second fault: a line tick that changed only the app session (core's
+    /// "checking" turning by time) gave no list, so nothing was published and Stats kept
+    /// "Couldn't reach" into the 15 s before a check. `queue_batch` itself, with a real client
+    /// signed in: a step that changes the app session alone gives a list (counted by
+    /// `made`; with no worker in a test nothing is sent), and the session is noted, so the same
+    /// session again with nothing to do gives none.
+    #[test]
+    fn a_step_that_changes_only_the_app_session_gives_a_list() {
+        assert!(gives_a_list(true, false, true) && !gives_a_list(true, false, false));
+        let mut machine = Machine { client: Client::default(), epoch: 0, started: true, app: None, asks: HashMap::new(),
+            started_at: None, made: 0, line: None, session: None };
+        let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Pc, device_name: crate::config::device_name("") };
+        let mut signed = saved();
+        signed.notice = None;
+        machine.client.start(app, Kept { saved: Some(signed), ..Kept::default() }, &given());
+        let session = machine.client.app_session().expect("signed in");
+        machine.session = Some(core::AppSession { checking: !session.checking, ..session });
+        queue_batch(&mut machine, LineUpdate::default(), Cause::Other);
+        assert_eq!(machine.made, 1, "only the session changed: a list, so it is published");
+        assert_eq!(machine.session, Some(session), "noted");
+        queue_batch(&mut machine, LineUpdate::default(), Cause::Other);
+        assert_eq!(machine.made, 1, "nothing to do and the same session: no list");
+    }
 
     /// A profile of its own, and nothing kept under the names a test reads (on Windows the
     /// store is the user's own: the tests are run one at a time there).
