@@ -1044,7 +1044,8 @@ impl Controller {
     }
 
     /// Debug builds: `NEXUS_TEST_W20_CONTROL=<file>` holds lines the walks write in place of
-    /// clicks on screens this build may not have: `take`, `pick <name>`, `offer`.
+    /// clicks on screens this build may not have: `take`, `pick <name>`, `offer`, and for C34's
+    /// walk `minimise`, `hide` and `restore`.
     fn link_host_control(self: &Rc<Self>) {
         if !cfg!(debug_assertions) {
             return;
@@ -1058,6 +1059,19 @@ impl Controller {
                 ("take", _) => self.link_turn(|device, turn| nonce().map(|nonce| device.play_here(nonce, turn)).unwrap_or_default()),
                 ("offer", _) => self.link_host_take_offer(),
                 ("save", _) => self.save_shared_queue(),
+                // C34's walk: the window minimised, closed to the tray, or brought back.
+                ("minimise", _) => {
+                    self.ui.window().set_minimized(true);
+                    crate::nexus::trace(format_args!("one-host: control minimised, visible to Requests {}", self.requests_window_visible()));
+                }
+                ("hide", _) => {
+                    let _ = self.ui.hide();
+                    crate::nexus::trace(format_args!("one-host: control hidden, visible to Requests {}", self.requests_window_visible()));
+                }
+                ("restore", _) => {
+                    self.show_window();
+                    crate::nexus::trace(format_args!("one-host: control restored, visible to Requests {}", self.requests_window_visible()));
+                }
                 // The media key's Play (`media_play`, Windows only): routed, else played here.
                 ("media-play", _) => {
                     if !self.link_press(Press::Play(true)) {
