@@ -174,6 +174,9 @@ fn show_toast(window: &MainWindow, state: &str, wide: bool) -> bool {
         Some("note") => ("Playing on Pocket Phone.", "", true),
         Some("long") => ("That took too long to reach Pocket Phone, so nothing was moved. Still playing here.", "", true),
         Some("undo") => ("Removed from the playlist", "Undo", false),
+        // Two long plain ones (W28 review): a kept-songs folder, and an error's own text.
+        Some("folder") => ("Kept songs will go in D:\\Music\\Nexus Music\\Kept songs for the car and the long drive north from the next time the app starts.", "", false),
+        Some("error") => ("The server reported: the playlist could not be saved because another change to it arrived first; try again in a moment", "", false),
         _ => return false,
     };
     match parts.next() {
@@ -205,6 +208,7 @@ fn connect_unlinked(window: &MainWindow, state: &str) -> bool {
         "unlinked-connecting" => ConnectReason::Connecting,
         "unlinked-cantreach" => ConnectReason::CantReach,
         "unlinked-unsupported" => ConnectReason::NoLinking,
+        "unlinked-tooold" => ConnectReason::TooOld,
         _ => return false,
     };
     linked.set_available(false);
@@ -217,10 +221,7 @@ fn connect_unlinked(window: &MainWindow, state: &str) -> bool {
             app.set_offline(true);
             app.set_offline_label("Offline mode".into());
         }
-        ConnectReason::CantReach => {
-            app.set_offline(true);
-            app.set_offline_label("Can't reach server".into());
-        }
+        // Can't reach: the Nexus server away, the music server answering (no chip).
         _ => {}
     }
     linked.set_open(open);
