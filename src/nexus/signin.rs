@@ -402,13 +402,20 @@ fn step_with_line(reduce: impl FnOnce(&mut Machine) -> Option<(LineUpdate, Cause
     }
 }
 
+/// Whether a step gives the worker a list: something to do, a hello answered (it can change
+/// what is published), or the app session changed alone (C34: core's "checking" turning by
+/// time on a line tick; the list's end publishes it).
+fn gives_a_list(nothing_to_do: bool, answered_hello: bool, session_changed: bool) -> bool {
+    !nothing_to_do || answered_hello || session_changed
+}
+
 fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
     // Hello can change the published capability without producing an effect when Link is off.
     let answered_hello = matches!(&cause, Cause::Answer(url) if url.ends_with(proto::HELLO));
     let session = machine.client.app_session();
     let session_changed = session != machine.session;
     machine.session = session;
-    if update.things.is_empty() && update.effects.is_empty() && !answered_hello && !session_changed {
+    if !gives_a_list(update.things.is_empty() && update.effects.is_empty(), answered_hello, session_changed) {
         return;
     }
     machine.made += 1;
@@ -1799,6 +1806,17 @@ fn show(shown: Shown) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C34, the walk's second fault: a line tick that changed only the app session (core's
+    /// "checking" turning by time) gave no list, so nothing was published and Stats kept
+    /// "Couldn't reach" into the 15 s before a check. A change of the session alone gives one;
+    /// a step with nothing at all does not.
+    #[test]
+    fn a_step_that_changes_only_the_app_session_gives_a_list() {
+        assert!(gives_a_list(true, false, true), "the session alone changed");
+        assert!(!gives_a_list(true, false, false), "nothing at all");
+        assert!(gives_a_list(false, false, false) && gives_a_list(true, true, false));
+    }
 
     /// A profile of its own, and nothing kept under the names a test reads (on Windows the
     /// store is the user's own: the tests are run one at a time there).

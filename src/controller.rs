@@ -2540,8 +2540,7 @@ impl Controller {
     /// verified with its Requests status still being asked, if Requests was available the last
     /// time a session of it was verified (C34).
     pub(crate) fn requests_kept(&self) -> bool {
-        crate::app_nexus_calls::current().is_some_and(|now| !now.offline && (!now.verified || crate::requests::probing())
-            && self.settings.borrow().requests_account == config::person_folder(&now.backend.to_hex(), now.account.get()))
+        requests_kept_for(crate::app_nexus_calls::current(), crate::requests::probing(), &self.settings.borrow().requests_account)
     }
 
     /// Remembers whether this verified account has Requests, for its next unverified spell
@@ -4713,6 +4712,41 @@ mod tests {
             assert!(super::read_page(&path).is_none(), "{}", String::from_utf8_lossy(cut));
         }
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// The rule of [`Controller::requests_kept`]: this account remembered, not Offline, and the
+/// session unverified or its Requests status still being asked (C34).
+fn requests_kept_for(now: Option<crate::app_nexus_calls::Context>, probing: bool, remembered: &str) -> bool {
+    now.is_some_and(|now| !now.offline && (!now.verified || probing)
+        && remembered == config::person_folder(&now.backend.to_hex(), now.account.get()))
+}
+
+#[cfg(test)]
+mod requests_kept_tests {
+    use super::*;
+    use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
+
+    /// C34, the walk's first fault: the page was left the moment the session verified, before
+    /// the new session's Requests status had answered. Kept while unverified, and while
+    /// verified with the status still being asked; not for another account, nor Offline, nor
+    /// once the status has answered.
+    #[test]
+    fn the_requests_entry_is_kept_while_unverified_and_while_its_status_is_asked() {
+        let now = crate::app_nexus_calls::Context {
+            generation: 1, backend: BackendId::from_bytes([1; 16]), account: AccountId::new(7).unwrap(),
+            session: SessionId::new(3).unwrap(), restore: 0, life: 1, offline: false, verified: false, checking: true,
+        };
+        let mine = config::person_folder(&now.backend.to_hex(), 7);
+        assert!(requests_kept_for(Some(now), false, &mine), "unverified");
+        assert!(requests_kept_for(Some(crate::app_nexus_calls::Context { verified: true, checking: false, ..now }), true, &mine),
+            "verified, its status still being asked");
+        assert!(!requests_kept_for(Some(crate::app_nexus_calls::Context { verified: true, checking: false, ..now }), false, &mine),
+            "verified and answered: the connection decides");
+        assert!(!requests_kept_for(Some(crate::app_nexus_calls::Context { offline: true, ..now }), false, &mine), "Offline");
+        assert!(!requests_kept_for(Some(now), false, &config::person_folder(&now.backend.to_hex(), 8)), "another account");
+        assert!(!requests_kept_for(Some(now), false, ""), "never remembered");
+        assert!(!requests_kept_for(None, false, &mine), "signed out");
     }
 }
 
