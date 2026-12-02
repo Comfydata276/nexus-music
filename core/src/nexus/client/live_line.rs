@@ -115,7 +115,6 @@ pub enum LineJudging {
 pub enum HostLineEffect {
     Judging { line: LineId, status: LineJudging },
     Word { line: LineId, word: line::Word },
-    ClaimExpired { line: LineId, act: line::Act, written: u64 },
 }
 
 /// A report granted to the socket writer. Core records any claim at this grant.
@@ -973,15 +972,7 @@ impl Client {
         if let Some(line) = self.take_line_cancellation() {
             effects.retain(|effect| !matches!(effect,
                 LineEffect::Host(HostLineEffect::Word { line: stale, .. } | HostLineEffect::Judging { line: stale, .. }) if *stale == line));
-            let expiry = effects.iter().position(|effect| matches!(effect,
-                LineEffect::Host(HostLineEffect::ClaimExpired { line: expired, .. }) if *expired == line));
-            if let Some(index) = expiry {
-                let expired = effects.remove(index);
-                effects.insert(0, expired);
-                effects.insert(1, LineEffect::Cancel { line });
-            } else {
-                effects.insert(0, LineEffect::Cancel { line });
-            }
+            effects.insert(0, LineEffect::Cancel { line });
         }
     }
 
@@ -1158,8 +1149,7 @@ impl Client {
         let host = self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?;
         let pending = match hold {
             ClaimHold::Bounded => self.owed_hold(host).is_some(),
-            ClaimHold::UntilWatchdog => host.status == LineJudging::Judging && host.report_unwritten()
-                && host.report_due().is_some_and(|due| self.line.at_ms < due),
+            ClaimHold::UntilWritten => host.status == LineJudging::Judging && host.report_unwritten(),
         };
         if pending && self.owed_claims(act) {
             return Some(host.seq.saturating_add(1));
@@ -1341,23 +1331,12 @@ impl Client {
         } else if self.line.connection.as_ref().and_then(|conn| conn.host.as_ref())
             .is_some_and(|host| host.closing.is_none() && host.report_due().is_some_and(|due| at >= due))
         {
-            if let Some(effect) = self.expired_claim() {
-                self.line.deliveries.push(LineEffect::Host(effect));
-            }
             self.line.lost(given, Lost::Watchdog, 0);
         }
         self.line.discard_frames(|frame| at >= frame.expires);
         if let Some(host) = self.line.host_mut() && host.pending.is_some_and(|p| at >= p.expires) {
             host.pending = None;
         }
-    }
-
-    fn expired_claim(&self) -> Option<HostLineEffect> {
-        let connection = self.line.connection.as_ref()?;
-        let host = connection.host.as_ref().filter(|host| host.report_unwritten())?;
-        let act = self.line.policy.as_ref()?.report?.held_claim()?;
-        let written = host.latest_claim(act)?;
-        Some(HostLineEffect::ClaimExpired { line: connection.id, act, written })
     }
 
     fn active_identity(&self) -> Option<(String, BackendId)> {

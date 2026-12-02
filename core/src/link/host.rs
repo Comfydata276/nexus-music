@@ -99,9 +99,6 @@ pub enum Heard {
     /// A late first word on the same socket still turns judging on (the lead's ruling of
     /// 21:30); judging never turns off on the same socket.
     NotJudging(LineId),
-    /// A still-unwritten claim was lost to the report watchdog. The number is the previous
-    /// written claim of that activation, before the watchdog retired the line.
-    ClaimExpired { line: LineId, act: Act, written: u64 },
     /// A word from the server on that line.
     Word { line: LineId, word: Word },
     /// The line closed.
@@ -114,7 +111,6 @@ impl Heard {
     pub fn from_line(effect: HostLineEffect) -> Option<Heard> {
         match effect {
             HostLineEffect::Word { line, word } => Some(Heard::Word { line, word }),
-            HostLineEffect::ClaimExpired { line, act, written } => Some(Heard::ClaimExpired { line, act, written }),
             HostLineEffect::Judging { line, status: LineJudging::Unsupported } => Some(Heard::NotJudging(line)),
             HostLineEffect::Judging { .. } => None,
         }
@@ -126,8 +122,8 @@ impl Heard {
 pub enum ClaimHold {
     /// A word names a host. Bound the overlap to the first two seconds of owed work.
     Bounded,
-    /// A word names nobody. Preserve the claim until written or the report watchdog.
-    UntilWatchdog,
+    /// A word names nobody. Preserve the claim while it awaits a write on this line.
+    UntilWritten,
 }
 
 /// The line client's latest claim, read at the player's turn. A pending claim covered by
@@ -271,12 +267,6 @@ struct Playing {
     under_way: bool,
 }
 
-impl Playing {
-    fn stop(self) -> Stop {
-        Stop { act: self.act, holding: self.holding && !self.sounding, deliberate: self.deliberate }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Current {
     id: LineId,
@@ -290,7 +280,7 @@ struct Current {
 /// watchdog, and every fresh claim has all of it. A healthy line has written the claim and
 /// been answered well inside it; a line whose writes are stuck stops the device after it.
 pub const OWED_HOLD_MS: u64 = 2_000;
-/// The report watchdog is the outer limit on a claim's deferral under Nobody.
+/// A line with a report still owed at this age is retired.
 pub(crate) const REPORT_WATCHDOG_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,8 +322,6 @@ pub struct Rule {
     /// claim its activation, and it is committed when the player has stopped, whatever arrives
     /// meanwhile. (A cell: handing a stop over is a question asked of the rule.)
     stopping: std::cell::Cell<Option<Stop>>,
-    /// A watchdog expiry covered by the applied Nobody word. Kept through the line cancel.
-    expired_claim: Option<Act>,
     /// The last state handed to the line claimed its activation.
     claimed: bool,
     renew_at: Option<u64>,
@@ -354,7 +342,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), expired_claim: None, claimed: false, renew_at: None, clock: 0 }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0 }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -367,7 +355,6 @@ impl Rule {
         if self.me.is_some_and(|known| known != me) {
             self.line = None;
             self.dropped = None;
-            self.expired_claim = None;
         }
         self.me = Some(me);
     }
@@ -405,13 +392,6 @@ impl Rule {
                 current.newest = Some(word);
                 self.dropped = None;
             }
-            Heard::ClaimExpired { line, act, written } => {
-                let covered = self.current(line).and_then(|current| current.newest.as_ref())
-                    .is_some_and(|word| word.device.is_none() && word.seen >= written);
-                if covered && self.act() == Some(act) {
-                    self.expired_claim = Some(act);
-                }
-            }
             Heard::Closed(line) => {
                 if self.current(line).is_some()
                     && let Some(old) = self.line.take()
@@ -440,7 +420,6 @@ impl Rule {
         if let Some(stop) = self.stopping.get() {
             self.commit_stop(stop);
         }
-        self.expired_claim = None;
         self.play = Some(Playing { act, started_ms, deliberate, sounding: false, holding: paused, under_way: !paused });
         if paused || self.reported {
             self.owe();
@@ -477,7 +456,6 @@ impl Rule {
 
     /// The player has nothing (emptied, or given up as a taker that never sounded).
     pub fn ended(&mut self) {
-        self.expired_claim = None;
         if self.play.take().is_some() {
             self.owe();
         }
@@ -549,13 +527,13 @@ impl Rule {
         ].into_iter().flatten().min()
     }
 
-    /// When a locally owed claim's hold ends. C32 bounds overlap against a named host.
-    /// Under Nobody the report watchdog is the limit. No word restarts the hold's clock.
+    /// While a claim of the activation playing is owed here, less than [`OWED_HOLD_MS`] since
+    /// it became owed (C32: no word restarts it): when the hold ends. Only once a word has
+    /// come: before it, nothing can stop the device.
     fn hold_until(&self) -> Option<u64> {
         let play = self.play?;
-        let word = self.line.as_ref()?.newest.as_ref()?;
-        let limit = if word.device.is_none() { REPORT_WATCHDOG_MS } else { OWED_HOLD_MS };
-        let until = self.owed_at?.saturating_add(limit);
+        self.line.as_ref()?.newest.as_ref()?;
+        let until = self.owed_at?.saturating_add(OWED_HOLD_MS);
         (self.has_owed_claim(play.act) && self.clock < until).then_some(until)
     }
 
@@ -650,18 +628,22 @@ impl Rule {
     /// the recovered claim can wait for the write without silencing the only player.
     pub fn due(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
         let play = self.play?;
-        if self.expired_claim == Some(play.act) {
-            return Some(play.stop());
-        }
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
-        if self.hold_until().is_some() {
-            return None;
-        }
-        let hold = if word.device.is_none() { ClaimHold::UntilWatchdog } else { ClaimHold::Bounded };
+        let hold = if word.device.is_none() {
+            if self.has_owed_claim(play.act) {
+                return None;
+            }
+            ClaimHold::UntilWritten
+        } else {
+            if self.hold_until().is_some() {
+                return None;
+            }
+            ClaimHold::Bounded
+        };
         let claim = latest_claim(current.id, play.act, hold)?;
         let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
-        (word.seen >= claim && !named).then(|| play.stop())
+        (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
     }
 
     /// The stopping rule without the owed claim's hold: for the harness's H7 (C31 round 2).
@@ -672,7 +654,7 @@ impl Rule {
         let word = current.newest.as_ref()?;
         let claim = latest_claim(current.id, play.act, ClaimHold::Bounded)?;
         let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
-        (word.seen >= claim && !named).then(|| play.stop())
+        (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
     }
 
     /// The player's turn: checked again against the activation playing now. The stopped
@@ -681,7 +663,6 @@ impl Rule {
     /// "handed on" to disk.
     pub fn turn(&mut self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
         let stop = self.due(latest_claim)?;
-        self.expired_claim = None;
         self.play = None;
         if self.retired.len() == RETIRED_KEPT {
             self.retired.pop_front();
@@ -720,9 +701,6 @@ impl Rule {
 
     fn commit_stop(&mut self, stop: Stop) {
         self.stopping.set(None);
-        if self.expired_claim == Some(stop.act) {
-            self.expired_claim = None;
-        }
         if self.play.is_some_and(|play| play.act == stop.act) {
             self.play = None;
         }

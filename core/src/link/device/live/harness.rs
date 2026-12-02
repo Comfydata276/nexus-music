@@ -210,6 +210,7 @@ struct Sock {
     judging: bool,
     /// The line client holds a state not yet written.
     owed: bool,
+    owed_since: Option<u64>,
     seq: u64,
     claims: Vec<(Act, u64)>,
     up: VecDeque<Sound>,
@@ -525,6 +526,7 @@ impl World {
             if let Some(sock) = dev.sock.as_mut() {
                 sock.owed = true;
                 if sock.judging {
+                    sock.owed_since.get_or_insert(now);
                     sock.note_claim(now, state.held_claim());
                 }
             }
@@ -559,7 +561,7 @@ impl World {
         bytes[..8].copy_from_slice(&self.lines.to_le_bytes());
         bytes[15] = 0xA0 + i as u8;
         self.devs[i].sock = Some(Sock {
-            id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
+            id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, owed_since: None, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
             hold_from: None, stuck: false,
         });
         let device = self.devs[i].place.device;
@@ -699,11 +701,9 @@ impl World {
         move |line, act, hold| record.as_ref()
             .filter(|(id, ..)| *id == line)
             .and_then(|(_, claims, owed, from, seq)| {
-                let limit = match hold {
-                    ClaimHold::Bounded => crate::link::host::OWED_HOLD_MS,
-                    ClaimHold::UntilWatchdog => REPORT_WATCHDOG_MS,
-                };
-                if *owed && pending == Some(act) && from.is_some_and(|from| now < from + limit) {
+                let held = hold == ClaimHold::UntilWritten
+                    || from.is_some_and(|from| now < from + crate::link::host::OWED_HOLD_MS);
+                if *owed && pending == Some(act) && held {
                     return Some(seq + 1);
                 }
                 claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
@@ -865,16 +865,36 @@ impl World {
     /// a verdict or a reconnect can be applied before the completion, at the same time.
     fn advance_clock(&mut self, step: u64) -> Result<(), String> {
         let to = self.now + step;
-        while let Some((at, i)) = self.devs.iter().enumerate()
-            .filter_map(|(i, dev)| dev.player.stop_requested_at.map(|at| (at + PLAYER_STOP_MS, i)))
-            .filter(|(at, _)| *at < to)
-            .min()
-        {
-            self.now = at;
-            self.apply(Action::FinishStop(i))?;
+        loop {
+            let completions = self.devs.iter().enumerate()
+                .filter_map(|(i, dev)| dev.player.stop_requested_at.map(|at| (at + PLAYER_STOP_MS, false, i)))
+                .filter(|(at, _, _)| *at < to);
+            let closes = self.devs.iter().enumerate()
+                .filter_map(|(i, dev)| Self::nobody_watchdog_due(dev).map(|at| (at, true, i)))
+                .filter(|(at, _, _)| *at <= to);
+            let Some((at, close, i)) = completions.chain(closes).min() else { break };
+            self.now = self.now.max(at);
+            if close {
+                if trace() {
+                    eprintln!("  report watchdog closes {i} at {}", self.now);
+                }
+                self.close(i, Cause::Transport);
+            } else {
+                self.apply(Action::FinishStop(i))?;
+            }
         }
         self.now = to;
         Ok(())
+    }
+
+    /// Model the line client's unwritten-report watchdog where the Nobody hold uses it.
+    /// The timer belongs to the writer's current socket, starting at handover or its first word.
+    fn nobody_watchdog_due(dev: &Dev) -> Option<u64> {
+        let rule = dev.device.host_rule()?;
+        let sock = dev.sock.as_ref().filter(|sock| sock.judging && sock.owed && rule.line() == Some(sock.id))?;
+        let claim = dev.policy.held_claim()?;
+        (rule.authority() == Authority::Nobody && rule.act() == Some(claim))
+            .then_some(sock.owed_since?.saturating_add(REPORT_WATCHDOG_MS))
     }
 
     /// H7's record (C32): after every action, the claim each rule owes, unhanded, and when it
@@ -1127,6 +1147,7 @@ impl World {
                 let state = dev.policy;
                 let Some(sock) = dev.sock.as_mut().filter(|sock| sock.judging && sock.owed && !sock.stuck) else { return Ok(()) };
                 sock.owed = false;
+                sock.owed_since = None;
                 sock.hold_from = None;
                 sock.seq += 1;
                 sock.up.push_back(state.frame(sock.seq, now));
@@ -1147,6 +1168,7 @@ impl World {
                 let Some(sock) = self.devs[i].sock.as_mut().filter(|sock| sock.ready) else { return Ok(()) };
                 let Some(word) = sock.down.take() else { return Ok(()) };
                 if !sock.judging && sock.owed {
+                    sock.owed_since = Some(now);
                     sock.note_claim(now, held);
                 }
                 sock.judging = true;
@@ -1344,12 +1366,22 @@ impl World {
         let in_rule = dev.rule_owed.filter(|_| rule_claims);
         let in_line = sock.hold_from.filter(|_| sock.owed && sock.judging && dev.policy.held_claim().is_some() && dev.policy.held_claim() == playing);
         let owed_from = in_rule.into_iter().chain(in_line).max();
-        let limit = if rule.authority() == Authority::Nobody {
-            REPORT_WATCHDOG_MS
-        } else {
-            crate::link::host::OWED_HOLD_MS
-        };
-        if owed_from.is_some_and(|from| self.now < from + limit) {
+        if rule.authority() == Authority::Nobody && (rule_claims || in_line.is_some()) {
+            if in_line.is_some() {
+                let deadline = Self::nobody_watchdog_due(dev)
+                    .ok_or_else(|| format!("H7: device {i}'s unwritten Nobody claim has no watchdog"))?;
+                if self.now >= deadline {
+                    return Err(format!("H7: device {i}'s Nobody hold survived its line watchdog"));
+                }
+            }
+            let latest = self.latest_claims(i);
+            return if rule.due(&latest).is_none() {
+                Ok(())
+            } else {
+                Err(format!("H7: device {i}'s Nobody word stops a current unwritten claim"))
+            };
+        }
+        if owed_from.is_some_and(|from| self.now < from + crate::link::host::OWED_HOLD_MS) {
             return Ok(());
         }
         let written = sock.claims.clone();
@@ -1814,10 +1846,16 @@ fn a_recovered_claim_survives_a_stalled_write_under_nobody() {
     use Action::*;
     let mut world = World::new(2);
     for action in [CarOn(1), Press(1), Rest, Stall(1), CarOff(1), Advance(5_000), WriteReport(1),
-        Recover(1), DeliverReport(1), WriteWord(1), DeliverWord(1), Advance(13_000), Turn(1), Rest]
+        Recover(1), DeliverReport(1), WriteWord(1), DeliverWord(1)]
     {
         world.apply(action).unwrap();
     }
+    let requests = world.devs[1].player.stop_requests;
+    world.apply(Advance(13_000)).unwrap();
+    assert!(world.devs[1].sock.is_none(), "the watchdog retired the unwritten claim's line");
+    world.apply(Turn(1)).unwrap();
+    world.apply(Rest).unwrap();
+    assert_eq!(world.devs[1].player.stop_requests, requests);
     assert_eq!(player_of(&world, 1), (true, true, false));
     assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[1].place.device));
     assert_eq!(search(2, 15_013..15_014, 300), Ok(1));
@@ -2018,60 +2056,95 @@ fn a_rival_verdict_bounds_the_owed_recovery_in_both_orders() {
     }
 }
 
-/// Deliver the same events as the production client's report watchdog at its deadline.
-fn expire_stalled_recovery(world: &mut World, device: usize) {
-    let dev = &world.devs[device];
-    let sock = dev.sock.as_ref().unwrap();
-    assert!(sock.stuck && sock.judging && sock.owed);
-    assert_eq!(world.now, sock.hold_from.unwrap() + REPORT_WATCHDOG_MS);
-    let act = dev.policy.held_claim().unwrap();
-    let written = sock.claims.iter().find(|(claimed, _)| *claimed == act).unwrap().1;
-    let line = sock.id;
-    world.devs[device].device.host_heard(Heard::ClaimExpired { line, act, written }, world.now);
-    world.apply(Action::Turn(device)).unwrap();
-    world.close(device, Cause::Transport);
+#[test]
+fn watchdog_closes_nobody_hold_and_reopened_line_judges_the_recovery() {
+    use Action::*;
+    for recovery_first in [true, false] {
+        let mut world = World::new(2);
+        release_the_car(&mut world);
+        let retired_line = world.rule(1).unwrap().line().unwrap();
+        if recovery_first {
+            world.apply(Recover(1)).unwrap();
+        }
+        seat_the_rival(&mut world);
+        if !recovery_first {
+            world.apply(Recover(1)).unwrap();
+        }
+        world.apply(StallWrites(1)).unwrap();
+        let act = world.rule(1).unwrap().act().unwrap();
+        let requests = world.devs[1].player.stop_requests;
+        let deadline = World::nobody_watchdog_due(&world.devs[1]).unwrap();
+        let owed_since = world.devs[1].sock.as_ref().unwrap().owed_since.unwrap();
+        assert_eq!(deadline - owed_since, REPORT_WATCHDOG_MS);
+        world.apply(Advance(deadline - world.now - 1)).unwrap();
+        world.apply(Turn(1)).unwrap();
+        assert_eq!(world.rule(1).unwrap().authority(), Authority::Nobody);
+        assert_eq!(world.devs[1].player.stop_requests, requests);
+
+        world.apply(Advance(1)).unwrap();
+        assert!(world.devs[1].sock.is_none());
+        assert_eq!(world.rule(1).unwrap().authority(), Authority::Unknown);
+        assert!(world.latest_claims(1)(retired_line, act, ClaimHold::UntilWritten).is_none());
+        world.apply(Turn(1)).unwrap();
+        assert_eq!(world.who_sounds().0, [true, true]);
+        assert_eq!(world.devs[1].player.stop_requests, requests);
+
+        for action in [Advance(line::REOPEN_FIRST_MS), Open(1), DeliverReady(1), WriteWord(1),
+            DeliverWord(1), Turn(1)]
+        {
+            world.apply(action).unwrap();
+        }
+        let reopened = world.rule(1).unwrap().line().unwrap();
+        assert_ne!(reopened, retired_line);
+        assert_eq!(world.word_host(1), Some(0));
+        assert!(world.latest_claims(1)(retired_line, act, ClaimHold::UntilWritten).is_none());
+        assert_eq!(world.devs[1].player.stop_requests, requests, "first word has seen no claim on this line");
+
+        for action in [WriteReport(1), DeliverReport(1), WriteWord(1), DeliverWord(1), Turn(1)] {
+            world.apply(action).unwrap();
+        }
+        let requested = world.devs[1].player.stop_requested_at.unwrap();
+        assert_eq!(requested, world.now, "the rival verdict can now stop that claim");
+        assert_eq!(world.devs[1].player.stop_requests, requests + 1);
+        world.apply(Advance(PLAYER_STOP_MS)).unwrap();
+        world.apply(FinishStop(1)).unwrap();
+        world.apply(Turn(1)).unwrap();
+        assert_eq!(world.who_sounds().0, [true, false]);
+        assert!(world.rule(1).unwrap().retired(act));
+        assert_eq!(world.devs[1].player.stop_requests, requests + 1);
+        assert_eq!(world.now - requested, PLAYER_STOP_MS);
+        eprintln!("recovery first {recovery_first}: watchdog at {} ms, reopen after {} ms, completion in {} ms",
+            deadline - owed_since, line::REOPEN_FIRST_MS, world.now - requested);
+    }
 }
 
 #[test]
-fn watchdog_stop_survives_reopen_and_late_rival_verdict() {
+fn a_handed_rival_stop_survives_close_reopen_and_a_later_word() {
     use Action::*;
     let mut world = World::new(2);
     release_the_car(&mut world);
     world.apply(Recover(1)).unwrap();
-    world.apply(StallWrites(1)).unwrap();
-    let recover_at = world.now;
-    let old_act = world.rule(1).unwrap().act().unwrap();
-    let requests = world.devs[1].player.stop_requests;
+    let act = world.rule(1).unwrap().act().unwrap();
     seat_the_rival(&mut world);
-    let overlap_at = world.now;
-    assert_eq!(world.who_sounds().0, [true, true]);
-    assert_eq!(world.rule(1).unwrap().authority(), Authority::Nobody);
+    world.apply(DeliverWord(1)).unwrap();
+    world.apply(Advance(crate::link::host::OWED_HOLD_MS)).unwrap();
+    world.apply(Turn(1)).unwrap();
+    let requested = world.devs[1].player.stop_requested_at.unwrap();
+    let requests = world.devs[1].player.stop_requests;
 
-    world.apply(Advance(recover_at + REPORT_WATCHDOG_MS - world.now)).unwrap();
-    expire_stalled_recovery(&mut world, 1);
-    let requested_at = world.devs[1].player.stop_requested_at.expect("watchdog must hand the stop to the player");
-    assert!(requested_at - recover_at <= REPORT_WATCHDOG_MS);
-    assert_eq!(world.devs[1].player.stop_requests, requests + 1);
-    assert_eq!(world.rule(1).unwrap().stopping().unwrap().act, old_act);
-    assert!(world.devs[1].sock.is_none());
-
-    // The queued word was for the retired line. The first matching rival word on
-    // the new line arrives at the reopen. The async player has not yet finished.
-    for action in [Advance(PLAYER_STOP_MS), Open(1), DeliverReady(1), WriteWord(1), DeliverWord(1), Turn(1)] {
+    for action in [Close(1), Advance(PLAYER_STOP_MS), Open(1), DeliverReady(1), WriteWord(1),
+        DeliverWord(1), Turn(1)]
+    {
         world.apply(action).unwrap();
     }
     assert_eq!(world.word_host(1), Some(0));
-    assert_eq!(world.rule(1).unwrap().stopping().unwrap().act, old_act);
-    assert_eq!(world.devs[1].player.stop_requested_at, Some(requested_at));
-    assert_eq!(world.devs[1].player.stop_requests, requests + 1);
+    assert_eq!(world.rule(1).unwrap().stopping().unwrap().act, act);
+    assert_eq!(world.devs[1].player.stop_requested_at, Some(requested));
+    assert_eq!(world.devs[1].player.stop_requests, requests);
     world.apply(FinishStop(1)).unwrap();
     world.apply(Turn(1)).unwrap();
     assert_eq!(world.who_sounds().0, [true, false]);
-    assert!(world.rule(1).unwrap().retired(old_act));
-    assert_eq!(world.rule(1).unwrap().stopping(), None);
-    assert_eq!(world.devs[1].player.stop_requests, requests + 1);
-    assert!(world.now - requested_at <= PLAYER_STOP_MS);
-    assert!(world.now - overlap_at <= REPORT_WATCHDOG_MS + PLAYER_STOP_MS);
-    eprintln!("H7: requested at {} ms, completed {} ms after request, overlap {} ms, one request",
-        requested_at - recover_at, world.now - requested_at, world.now - overlap_at);
+    assert!(world.rule(1).unwrap().retired(act));
+    assert_eq!(world.devs[1].player.stop_requests, requests);
+    assert_eq!(world.now - requested, PLAYER_STOP_MS);
 }
