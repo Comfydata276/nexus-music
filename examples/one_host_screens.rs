@@ -190,29 +190,38 @@ fn show_toast(window: &MainWindow, state: &str, wide: bool) -> bool {
     true
 }
 
-/// Connect when linking can't work (W28): "unlinked-<offline|cantreach|unsupported>[-open]",
-/// the button alone or the panel open; the app's words (`src/link.rs`, `Unlinked`).
+/// Connect when it can't link (W28): "unlinked-<offline|connecting|cantreach|unsupported>[-open]",
+/// the button alone or the panel open, in core's words (`ConnectReason`).
 #[cfg(not(w21_base))]
 fn connect_unlinked(window: &MainWindow, state: &str) -> bool {
+    use nexus_core::nexus::client::ConnectReason;
     let linked = window.global::<Linked>();
     let (why, open) = match state.strip_suffix("-open") {
         Some(why) => (why, true),
         None => (state, false),
     };
-    let words = match why {
-        "unlinked-offline" => "Offline mode is on. Linking is paused.",
-        "unlinked-cantreach" => "Device linking is unavailable. Your shared settings and saved queue can still sync when your Nexus server is reachable.",
-        "unlinked-unsupported" => "This Nexus server does not offer device linking.",
+    let reason = match why {
+        "unlinked-offline" => ConnectReason::Offline,
+        "unlinked-connecting" => ConnectReason::Connecting,
+        "unlinked-cantreach" => ConnectReason::CantReach,
+        "unlinked-unsupported" => ConnectReason::NoLinking,
         _ => return false,
     };
     linked.set_available(false);
     linked.set_on(false);
-    linked.set_unlinked(words.into());
-    linked.set_unlinked_offline(why == "unlinked-offline");
-    if why != "unlinked-unsupported" {
-        let app = window.global::<App>();
-        app.set_offline(true);
-        app.set_offline_label(if why == "unlinked-offline" { "Offline mode" } else { "Can't reach server" }.into());
+    linked.set_unlinked(reason.words().into());
+    linked.set_unlinked_offline(reason == ConnectReason::Offline);
+    let app = window.global::<App>();
+    match reason {
+        ConnectReason::Offline => {
+            app.set_offline(true);
+            app.set_offline_label("Offline mode".into());
+        }
+        ConnectReason::CantReach => {
+            app.set_offline(true);
+            app.set_offline_label("Can't reach server".into());
+        }
+        _ => {}
     }
     linked.set_open(open);
     true
