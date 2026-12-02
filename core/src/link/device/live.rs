@@ -1791,15 +1791,16 @@ impl LiveDevice {
         }
     }
 
-    /// Whether the steered device is as its last answered command should leave it (W31):
-    /// true once it is, or once `EXPECT_MS` is up, when the expectation is let go.
+    /// Whether the steered device is as its last answered command should leave it (W31). The
+    /// expectation is kept for all of `EXPECT_MS`, not let go at the first look that finds it
+    /// so: a seek is answered while it still plays, and the buffering comes after.
     fn as_expected(peer: &mut Peer, now_ms: u64) -> bool {
         let Some((playing, until)) = peer.expect else { return true };
-        if now_ms >= until || peer.state.as_ref().is_some_and(|heard| heard.state.playing == playing) {
+        if now_ms >= until {
             peer.expect = None;
             return true;
         }
-        false
+        peer.state.as_ref().is_some_and(|heard| heard.state.playing == playing)
     }
 
     fn hear_state(&mut self, id: LivePeer, state: LiveState, since_ms: u64, heard_ms: u64, confirmed: Option<(Command, Against)>) {
@@ -2265,11 +2266,12 @@ impl LiveDevice {
 }
 
 /// The least time between the start of one look at the steered device and an owed full look
-/// (W31): a run of answers is never a run of looks.
-pub const LOOK_SOON_MS: u64 = 300;
+/// (W31): a run of answers is never a run of looks, and a device still loading after a
+/// command is looked at again no more often than this, for at most `EXPECT_MS`.
+pub const LOOK_SOON_MS: u64 = 150;
 /// How long after an answered command a look that finds the device not yet playing or paused
 /// as the command should leave it owes another (W31; at most `EXPECT_MS / LOOK_SOON_MS` looks).
-pub const EXPECT_MS: u64 = 3_000;
+pub const EXPECT_MS: u64 = 2_000;
 
 /// An owed full look (W31) is due once nothing waits for the device (no command out, no
 /// press waiting: a run of presses ends before its one look) and at least `LOOK_SOON_MS`
