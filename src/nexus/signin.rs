@@ -197,7 +197,6 @@ pub(super) fn line_upgraded(line: LineId, clock: Option<super::clock::Observatio
     let mut machine = machine();
     if machine.started && line_io_allowed() && machine.line.as_mut().is_some_and(|driver| driver.upgraded(line, clock)) {
         let now = live::now_ms();
-        sample_boundaries(&mut machine, now);
         let event = backend.map_or(LineEvent::Upgraded { line }, |backend| LineEvent::IdentifiedUpgrade { line, backend });
         line_step(&mut machine, event, now);
     }
@@ -243,6 +242,7 @@ pub(super) fn set_sharing(scope: core::AppScope, sharing: bool) {
 }
 
 fn line_step(machine: &mut Machine, event: LineEvent, at_ms: u64) {
+    sample_boundaries(machine, at_ms);
     let given = given();
     let update = machine.client.line_happened(event, at_ms, &given);
     let update = machine.drive_line(update, at_ms, &given);
