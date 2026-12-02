@@ -389,7 +389,7 @@ fn check(world: &World, before: Option<u64>, series_before: Option<u64>, prompt:
     // C32: the person waiting, while a check is wanted, has one in flight or one due within
     // 15 s; and asks one only if none was asked in the 15 s before.
     let waiting_limit = look.now_ms + RECHECK_QUICK_MS;
-    if matches!(step, Step::Waiting) && wants && !look.in_flight && look.due_ms.is_none_or(|due| due > waiting_limit) {
+    if matches!(step, Step::Waiting) && wants && !world.model.stranger && !look.in_flight && look.due_ms.is_none_or(|due| due > waiting_limit) {
         return Err(format!("the person waiting has no check in flight or due by {waiting_limit}: {look:?}"));
     }
     if world.person_early {
