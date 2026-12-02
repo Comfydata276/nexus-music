@@ -299,12 +299,10 @@ export component MainWindow inherits Window {
     property <bool> connect-open: Linked.has-connect && Linked.open;
     property <bool> panel-open: self.connect-open || (self.wide ? App.queue-open : App.queue-over);
     property <length> panel-width: clamp(self.width * 0.26, 280px, 360px);
-    // The main content area as it is at this moment: right of the sidebar, left of any open
-    // side panel (beside the page, or lying over it in a narrow window). Every toast is
-    // centred in it (W28). Signed out, the sign-in screen is the whole window.
-    property <length> page-left: App.signed-in ? Theme.gap * 2 + self.side-width : 0px;
-    property <length> page-right: !App.signed-in ? self.width
-        : self.width - Theme.gap - (self.panel-open ? self.panel-width + Theme.gap : 0px);
+    // How far right a toast may reach: the window's edge, or the usual gap short of an open
+    // side panel (beside the page, or lying over it in a narrow window) (W28).
+    property <length> toast-right: App.signed-in && self.panel-open
+        ? self.width - self.panel-width - Theme.gap * 2 : self.width;
     changed wide => {
         if self.wide {
             App.queue-over = false;
@@ -336,6 +334,14 @@ export component MainWindow inherits Window {
     property <[HostDevice]> connect-play-on: Linked.play-on;
     changed connect-play-on => {
         if KeyHome.in-connect {
+            root.take-keys();
+        }
+    }
+    // Signed in, past any notice: the sign-in screen or the notice, which had the keyboard, is
+    // gone, and the window takes it, so that Escape and the shortcuts work at once (W28).
+    property <bool> library-shown: App.signed-in && !App.show-sign-in && App.nexus-notice == "";
+    changed library-shown => {
+        if self.library-shown {
             root.take-keys();
         }
     }
@@ -702,10 +708,13 @@ export component MainWindow inherits Window {
             anchor-width: top.search-width;
         }
 
-        // One toast, one rule: centred in the main content area as it is now (W28).
+        // One toast, one rule (W28): centred on the window, the axis of the search box and the
+        // play button; only where an open side panel leaves no room for that, moved left just
+        // far enough to clear it, never over it. At most 560 px wide, 16 px clear of the
+        // window's edges, and no wider than the room left of an open panel: a long one wraps.
         ToastOverlay {
-            available-width: min(560px, root.page-right - root.page-left - 32px);
-            x: root.page-left + (root.page-right - root.page-left - self.width) / 2;
+            available-width: min(560px, root.width - 32px, root.toast-right - 16px);
+            x: min((root.width - self.width) / 2, root.toast-right - self.width);
             y: root.height - self.height - (App.signed-in ? 100px : 32px)
                 - (App.signed-in && Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "") ? 22px : 0px);
         }

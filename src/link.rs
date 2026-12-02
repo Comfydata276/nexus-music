@@ -23,7 +23,7 @@ use nexus_core::link::{
 };
 use nexus_core::nexus::{
     account::{DeviceId, DeviceKind},
-    client::{DeviceRow, HostLineEffect, LineEffect, LineEvent, LineStatus},
+    client::{ConnectReason, DeviceRow, HostLineEffect, LineEffect, LineEvent, LineStatus},
     line::{Act, Nonce, PlaceList},
 };
 use nexus_core::requests::{AlbumRef, Library, SongRef};
@@ -101,47 +101,42 @@ pub(crate) struct Link {
     note_timer: slint::Timer,
 }
 
-/// Why linking can't work just now, said in Connect in place of what could not act (W28).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unlinked {
-    /// Offline mode is on: Connect offers to turn it off.
-    Offline,
-    /// The session isn't verified (no network, the server out of reach at start), or the
-    /// music server can't be reached now (the offline chip says "Can't reach server").
-    CantReach,
-    /// The Nexus server answered, and does not offer linking.
-    Unsupported,
-}
-
-impl Unlinked {
-    fn words(self) -> &'static str {
-        match self {
-            Unlinked::Offline => OFFLINE_UNLINKED,
-            Unlinked::CantReach => LineStatus::Unavailable.words(),
-            Unlinked::Unsupported => LineStatus::Unsupported.words(),
-        }
-    }
-}
-
-/// Connect in Offline mode (W28; a sentence the phone can share).
-const OFFLINE_UNLINKED: &str = "Offline mode is on. Linking is paused.";
-
-/// Why linking can't work, for an account signed in to the Nexus server (`signed_in`); none
-/// signed in has no Connect at all, as before. `capability`: whether the verified session's
-/// server offers linking, unknown until it is verified.
-fn unlinked(signed_in: bool, offline: bool, unreachable: bool, capability: Option<bool>) -> Option<Unlinked> {
+/// Why Connect can't link just now, said in its panel in place of what could not act (W28;
+/// core's reasons and words, shared with the phone). None when it can link, and when nobody
+/// is signed in to the Nexus server (no Connect at all then, as before).
+/// - `verified`, `checking`: the session's state as core publishes it (C34's `checking`: a
+///   check of the session is out or near).
+/// - `capability`: whether the verified session's server offers linking.
+/// - `line`: the line's status as core last said it.
+fn connect_reason(signed_in: bool, offline: bool, verified: bool, checking: bool, capability: Option<bool>,
+    line: Option<LineStatus>) -> Option<ConnectReason> {
     if !signed_in {
         return None;
     }
     if offline {
-        return Some(Unlinked::Offline);
+        return Some(ConnectReason::Offline);
     }
-    match capability {
-        _ if unreachable => Some(Unlinked::CantReach),
-        None => Some(Unlinked::CantReach),
-        Some(false) => Some(Unlinked::Unsupported),
-        Some(true) => None,
+    if !verified {
+        return Some(if checking { ConnectReason::Connecting } else { ConnectReason::CantReach });
     }
+    if capability == Some(false) {
+        return Some(ConnectReason::NoLinking);
+    }
+    match line {
+        // Opening the line to the Nexus server.
+        Some(LineStatus::Opening) => Some(ConnectReason::Connecting),
+        // The line lost the server and is reopening by itself.
+        Some(LineStatus::Reopening) => Some(ConnectReason::CantReach),
+        // (Unavailable, a refusal that will not change by itself, keeps today's panel:
+        // "comes back by itself" would not be true of it. Settings says that one.)
+        _ => None,
+    }
+}
+
+/// Whether the session is verified, and whether core's check of it is out or near. Without
+/// C34's `checking` on this line, a session not yet verified counts as not reachable.
+fn session_checking(capability: Option<bool>) -> (bool, bool) {
+    (capability.is_some(), false)
 }
 
 /// A notice in Connect, and what it was said about, to know when that has changed.
@@ -845,10 +840,12 @@ impl Controller {
         let available = capability == Some(true);
         global.set_available(available);
         global.set_on(available);
-        // Connect stays, and says why when linking can't work (W28).
-        let why = unlinked(account.is_some(), self.settings.borrow().offline, self.unreachable.get(), capability);
-        global.set_unlinked(why.map_or("", Unlinked::words).into());
-        global.set_unlinked_offline(why == Some(Unlinked::Offline));
+        // Connect stays, and says why when it can't link (W28).
+        let (verified, checking) = session_checking(capability);
+        let why = connect_reason(account.is_some(), self.settings.borrow().offline, verified, checking, capability,
+            LINE_STATUS.get());
+        global.set_unlinked(why.map_or("", ConnectReason::words).into());
+        global.set_unlinked_offline(why == Some(ConnectReason::Offline));
         if !available {
             // Connect stays open to say why; with nobody signed in there is no Connect.
             if why.is_none() {
@@ -1649,28 +1646,30 @@ mod tests {
         assert_eq!(reading_ms(&"word ".repeat(100)), 20_000);
     }
 
-    /// W28: Connect stays wherever someone is signed in to the Nexus server, and says why
-    /// linking can't work: Offline mode first (it offers to turn it off), then the server out
-    /// of reach or the session not yet verified, then a server without linking.
+    /// W28: Connect stays wherever someone is signed in to the Nexus server, and says why it
+    /// can't link: Offline mode first (it offers to turn it off); a session not verified says
+    /// it is connecting while core's check is out or near, and can't reach once none is; a
+    /// server without linking; the line opening or reopening by itself.
     #[test]
-    fn connect_says_why_linking_cannot_work_whenever_someone_is_signed_in() {
-        use Unlinked::*;
+    fn connect_says_why_it_cannot_link_whenever_someone_is_signed_in() {
+        use ConnectReason::*;
+        let reason = |offline, verified, checking, capability, line| connect_reason(true, offline, verified, checking, capability, line);
         for offline in [false, true] {
-            for unreachable in [false, true] {
+            for verified in [false, true] {
                 for capability in [None, Some(false), Some(true)] {
-                    assert_eq!(unlinked(false, offline, unreachable, capability), None, "nobody signed in: no Connect, as before");
-                    assert_eq!(unlinked(true, true, unreachable, capability), Some(Offline));
+                    assert_eq!(connect_reason(false, offline, verified, true, capability, None), None, "nobody signed in: no Connect");
+                    assert_eq!(reason(true, verified, false, capability, Some(LineStatus::Ready)), Some(Offline));
                 }
             }
         }
-        assert_eq!(unlinked(true, false, false, Some(true)), None, "linking works: today's Connect");
-        assert_eq!(unlinked(true, false, false, None), Some(CantReach), "not verified: no network, or the server away at start");
-        assert_eq!(unlinked(true, false, true, Some(true)), Some(CantReach), "the server out of reach now");
-        assert_eq!(unlinked(true, false, true, Some(false)), Some(CantReach));
-        assert_eq!(unlinked(true, false, false, Some(false)), Some(Unsupported));
-        assert_eq!(Offline.words(), "Offline mode is on. Linking is paused.");
-        assert_eq!(CantReach.words(), LineStatus::Unavailable.words());
-        assert_eq!(Unsupported.words(), "This Nexus server does not offer device linking.");
+        assert_eq!(reason(false, true, false, Some(true), Some(LineStatus::Ready)), None, "linking works: today's Connect");
+        assert_eq!(reason(false, false, true, None, None), Some(Connecting), "a start, before the server has answered once");
+        assert_eq!(reason(false, false, false, None, None), Some(CantReach), "no check near: the server can't be reached");
+        assert_eq!(reason(false, true, false, Some(false), Some(LineStatus::Unsupported)), Some(NoLinking));
+        assert_eq!(reason(false, true, false, Some(true), Some(LineStatus::Opening)), Some(Connecting));
+        assert_eq!(reason(false, true, false, Some(true), Some(LineStatus::Reopening)), Some(CantReach));
+        assert_eq!(reason(false, true, false, Some(true), Some(LineStatus::Unavailable)), None, "a refusal: Settings says it");
+        assert_eq!(reason(false, true, false, Some(true), None), None);
     }
 
     const PHONE: u64 = 7;
@@ -2413,6 +2412,8 @@ impl Controller {
     /// The line client's status, for Settings' line in one-host mode (`HostView.settings`).
     pub(crate) fn link_host_line_status(self: &Rc<Self>, status: nexus_core::nexus::client::LineStatus) {
         LINE_STATUS.set(Some(status));
+        // Connect's reason reads the line's status (W28): told after it is kept.
+        self.link_account();
         if !one_host() {
             return;
         }
