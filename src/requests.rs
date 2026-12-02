@@ -297,6 +297,14 @@ pub(crate) fn refresh() {
     });
 }
 
+/// The session's Requests status is being asked (a selection with no answer yet): the page
+/// stays while it is (C34).
+pub(crate) fn probing() -> bool {
+    let session = calls::current();
+    SELECTED.lock().ok().is_some_and(|state| state.0.as_ref()
+        .is_some_and(|choice| choice.route.is_none() && usable(choice, session)))
+}
+
 pub(crate) fn unreachable(context: Context) -> bool {
     selected().is_some_and(|choice| choice.session.same_session(context) && choice.unreachable)
 }

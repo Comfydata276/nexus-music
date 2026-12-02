@@ -97,10 +97,13 @@ struct Machine {
     /// How many steps have given a list: each list's number ([`Batch::made`]).
     made: u64,
     line: Option<live::Driver>,
+    /// The app session as the last list carried it: a step that changes only it (core's
+    /// "checking", turning by time on a line tick) still gives a list, so it is published (C34).
+    session: Option<core::AppSession>,
 }
 
 static MACHINE: LazyLock<Mutex<Machine>> =
-    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None }));
+    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, session: None }));
 
 static LINE_WAKE: Condvar = Condvar::new();
 
@@ -402,7 +405,10 @@ fn step_with_line(reduce: impl FnOnce(&mut Machine) -> Option<(LineUpdate, Cause
 fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
     // Hello can change the published capability without producing an effect when Link is off.
     let answered_hello = matches!(&cause, Cause::Answer(url) if url.ends_with(proto::HELLO));
-    if update.things.is_empty() && update.effects.is_empty() && !answered_hello {
+    let session = machine.client.app_session();
+    let session_changed = session != machine.session;
+    machine.session = session;
+    if update.things.is_empty() && update.effects.is_empty() && !answered_hello && !session_changed {
         return;
     }
     machine.made += 1;

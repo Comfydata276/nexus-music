@@ -2536,10 +2536,11 @@ impl Controller {
         crate::nexus::person_waiting();
     }
 
-    /// The Requests entry stays in the sidebar while this account's session is unverified, if
-    /// Requests was available the last time a session of it was verified (C34).
+    /// The Requests entry stays in the sidebar while this account's session is unverified, or
+    /// verified with its Requests status still being asked, if Requests was available the last
+    /// time a session of it was verified (C34).
     pub(crate) fn requests_kept(&self) -> bool {
-        crate::app_nexus_calls::current().is_some_and(|now| !now.offline && !now.verified
+        crate::app_nexus_calls::current().is_some_and(|now| !now.offline && (!now.verified || crate::requests::probing())
             && self.settings.borrow().requests_account == config::person_folder(&now.backend.to_hex(), now.account.get()))
     }
 
