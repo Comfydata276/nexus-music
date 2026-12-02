@@ -153,6 +153,9 @@ struct Peer {
     last_sent: u64,
     last_read: u64,
     last_look: Option<(u64, Want)>,
+    /// The steered device answered a command and moved on past the full view shown: a full
+    /// look is owed, sent as soon as nothing waits for it (W31; `looks_due`).
+    look_owed: bool,
     outgoing: Option<Sent>,
     look: Option<Sent>,
     pressed: VecDeque<Pressed>,
@@ -1229,7 +1232,7 @@ impl LiveDevice {
             let waiting_for_state = target.outgoing.is_none() && target.pressed.front().is_some_and(|press|
                 target.state.as_ref().is_none_or(|heard| !heard.fresh(now_ms)
                     || press.action.needs_full() && heard.view.is_none()));
-            (target.look.is_none() && (waiting_for_state
+            (target.look.is_none() && (waiting_for_state || owed_look_due(target, want, now_ms)
                 || target.last_look.is_none_or(|(last, previous)| now_ms.saturating_sub(last) >= every
                     || want == Want::Full && previous != Want::Full)))
                 .then_some((peer, want))
@@ -1377,6 +1380,9 @@ impl LiveDevice {
         let id = AskId { peer: target, nonce, number };
         if let LiveAsk::Look(want) = ask {
             peer.last_look = Some((turn.now_ms, want));
+            if want == Want::Full {
+                peer.look_owed = false;
+            }
         }
         let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_), .. }) { MOVE_MS } else { WAIT_MS };
         let asked_against = match &ask {
@@ -1649,6 +1655,15 @@ impl LiveDevice {
                     }
             });
             self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, confirmed);
+            // The steered device moved on past the full view shown (a Next, a Play, a Pause):
+            // the view is stale until a full look, owed now rather than at the next periodic
+            // one, up to `LOOK_EVERY_MS` away (W31).
+            let steered = self.selected_peer() == Some(id.peer);
+            if let Some(peer) = self.peer_mut(id.peer)
+                && steered && outcome == Outcome::Done && peer.state.as_ref().is_some_and(|heard| heard.view.is_none())
+            {
+                peer.look_owed = true;
+            }
         } else if let Some(peer) = self.peer_mut(id.peer) {
             // A bare answer cannot be used as the basis of the next press.
             peer.state = None;
@@ -2197,6 +2212,8 @@ impl LiveDevice {
                 peer.outgoing.as_ref().map(|sent| sent.until_ms),
                 peer.look.as_ref().map(|sent| sent.until_ms),
                 peer.pressed.front().map(|press| press.until_ms),
+                // An owed full look held back by `LOOK_SOON_MS` (W31).
+                peer.look_owed.then(|| peer.last_look.map_or(0, |(last, _)| last.saturating_add(LOOK_SOON_MS))),
             ].into_iter().flatten())
             .chain(self.pending.as_ref().map(|work| work.until_ms))
             .chain(self.mark.as_ref().map(|mark| mark.until_ms))
@@ -2211,6 +2228,18 @@ impl LiveDevice {
     }
 }
 
+/// The least time between the start of one look at the steered device and an owed full look
+/// (W31): a run of answers is never a run of looks.
+pub const LOOK_SOON_MS: u64 = 300;
+
+/// An owed full look (W31) is due once nothing waits for the device (no command out, no
+/// press waiting: a run of presses ends before its one look) and at least `LOOK_SOON_MS`
+/// after the last look began.
+fn owed_look_due(target: &Peer, want: Want, now_ms: u64) -> bool {
+    want == Want::Full && target.look_owed && target.outgoing.is_none() && target.pressed.is_empty()
+        && target.last_look.is_none_or(|(last, _)| now_ms.saturating_sub(last) >= LOOK_SOON_MS)
+}
+
 impl Heard {
     fn fresh(&self, now_ms: u64) -> bool {
         now_ms.checked_sub(self.since_ms).is_some_and(|age| age < FRESH_MS)
@@ -2222,7 +2251,7 @@ impl Peer {
         Self {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
-            last_read: 0, last_look: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
+            last_read: 0, last_look: None, look_owed: false, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
             unresolved: Vec::new(),
         }
     }

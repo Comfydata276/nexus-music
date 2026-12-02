@@ -1440,3 +1440,80 @@ fn two_notices_with_the_same_words_keep_their_own_records() {
     assert_eq!((one.about, one.reason), (Some(first), Some(Reason::here("too-late"))));
     assert_eq!((two.about, two.reason), (Some(second), Some(Reason::device(Why::Busy))));
 }
+
+/// W31: the steered device answering a command that moves it past the full view shown (a
+/// Next, a Play or Pause) owes a full look at once, not at the next periodic one up to
+/// `LOOK_EVERY_MS` away; the look's answer brings the view up to date.
+#[test]
+fn an_answered_steered_command_owes_a_full_look_at_once() {
+    for press in [Press::Next, Press::Toggle, Press::Previous] {
+        let (mut node, mut other) = pair();
+        let target = peer(node.line, &other.own);
+        assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+        node.hear(&mut other, Want::Full);
+        let view = node.view(NOW).unwrap();
+        let mut asked = node.turn(NOW + 1_000, |device, turn| device.press(Some(&view), press, nonce(1), turn));
+        let effects = other.receive(&node.own, take_send(&mut asked), NOW + 1_000);
+        let answer = take_send(&mut other.finish(work(&effects), NOW + 1_000));
+        node.receive(&other.own, answer, NOW + 1_200);
+        assert!(node.view(NOW + 1_200).unwrap().stale, "{press:?}: moved past the view shown");
+        assert_eq!(node.device.looks_due(NOW + 1_200), vec![(target, Want::Full)], "{press:?}: owed at once");
+        node.hear_at(&mut other, Want::Full, NOW + 1_250);
+        assert!(!node.view(NOW + 1_250).unwrap().stale, "{press:?}: up to date");
+        assert!(node.device.looks_due(NOW + 1_300).is_empty(), "{press:?}: the owed look was the one sent");
+    }
+}
+
+/// W31: an owed look is no sooner than `LOOK_SOON_MS` after the last look began, and the
+/// device asks to be woken then.
+#[test]
+fn an_owed_look_waits_for_the_last_one_to_be_look_soon_ms_old() {
+    let (mut node, mut other) = pair();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let view = node.view(NOW).unwrap();
+    let mut asked = node.turn(NOW + 50, |device, turn| device.press(Some(&view), Press::Next, nonce(1), turn));
+    let effects = other.receive(&node.own, take_send(&mut asked), NOW + 50);
+    let answer = take_send(&mut other.finish(work(&effects), NOW + 50));
+    node.receive(&other.own, answer, NOW + 100);
+    assert!(node.device.looks_due(NOW + 100).is_empty(), "the last look began 100 ms ago");
+    assert!(node.device.next_deadline_ms().is_some_and(|wake| wake <= NOW + LOOK_SOON_MS), "woken for it");
+    assert_eq!(node.device.looks_due(NOW + LOOK_SOON_MS), vec![(target, Want::Full)]);
+}
+
+/// W31: a run of presses (a held key, Next pressed again and again) is never a run of full
+/// looks: nothing is owed while a press waits or a command is out; the run ends in one look.
+#[test]
+fn a_run_of_steered_presses_ends_in_one_full_look() {
+    let (mut node, mut other) = pair();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let view = node.view(NOW).unwrap();
+    let mut sends = Vec::new();
+    for n in 1..=4 {
+        sends.extend(node.turn(NOW + 1_000, |device, turn| device.press(Some(&view), Press::Next, nonce(n), turn)));
+    }
+    assert_eq!(sends.len(), 1, "one command out at a time");
+    let mut now = NOW + 1_000;
+    let mut looks_mid_run = Vec::new();
+    let mut answered = 0;
+    while !sends.is_empty() {
+        now += 100;
+        let ask = take_send(&mut sends);
+        let effects = other.receive(&node.own, ask, now);
+        let answer = take_send(&mut other.finish(work(&effects), now));
+        // The next waiting press goes out with the answer: keep only what is sent.
+        sends = node.receive(&other.own, answer, now).into_iter().filter(|effect| matches!(effect, LiveEffect::Send { .. })).collect();
+        answered += 1;
+        let due = node.device.looks_due(now);
+        if !sends.is_empty() && !due.is_empty() {
+            looks_mid_run.push((answered, due));
+        }
+    }
+    eprintln!("a run of four Next presses: {answered} answered; looks due mid-run: {looks_mid_run:?}");
+    assert!(looks_mid_run.iter().all(|(_, due)| due.iter().all(|(_, want)| *want != Want::Full)) || looks_mid_run.is_empty(),
+        "no owed full look while the run goes on");
+    assert_eq!(node.device.looks_due(now), vec![(target, Want::Full)], "the run ends in its one look");
+}
