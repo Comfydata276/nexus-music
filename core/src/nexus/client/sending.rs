@@ -269,11 +269,11 @@ impl Client {
     /// A batch's answer (13.3): each event answered by itself. Whatever is shared with every
     /// call (another backend, the session ended, the data put back, a moved life) is dealt
     /// with first; a life that moved applies none of the outcomes.
-    pub(super) fn answered_events(&mut self, account: JournalAccount, batch: events::Batch, status: u16, bytes: &[u8], given: &Given, out: &mut Vec<Do>) {
+    pub(super) fn answered_events(&mut self, account: JournalAccount, batch: events::Batch, status: u16, bytes: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
         let scope = (account, batch.life());
         let before = self.live.as_ref().map(|live| live.reach);
         let shared = outcome(account::read_reply::<events::BatchAnswer>(status, bytes));
-        let Some(shared) = self.common(shared, given, out) else {
+        let Some(shared) = self.common(shared, from, given, out) else {
             if let Some(live) = self.live.as_mut() {
                 live.sending.round = None;
             }
@@ -289,7 +289,7 @@ impl Client {
             Outcome::Refused(why, seen) => {
                 // A refusal of the whole call, stamped or not, is the backend answering: it
                 // holds as "busy" does, and is not "down".
-                if seen.is_none() {
+                if from.current && seen.is_none() {
                     if matches!(before, Some(Reach::Down { .. })) {
                         self.reached();
                     } else if let Some(live) = self.live.as_mut() {
@@ -362,7 +362,7 @@ impl Client {
     /// next thing that changes.
     pub(super) fn retire_life(&mut self, life: u64, out: &mut Vec<Do>) {
         let Some(live) = self.live.as_mut() else { return };
-        live.retain_flights(out, |what| match what {
+        live.retain_flights(out, |flight| match &flight.what {
             Purpose::Events { batch, .. } => batch.life() >= life,
             Purpose::App { endpoint, scope, .. } if endpoint.life_bound() => scope.life >= life,
             _ => true,
@@ -444,9 +444,9 @@ impl Client {
 
     /// Diagnostics' answer: what every call shares, and nothing more. Not sent is not tried
     /// again outside the schedule.
-    pub(super) fn answered_diagnostics(&mut self, status: u16, bytes: &[u8], given: &Given, out: &mut Vec<Do>) {
+    pub(super) fn answered_diagnostics(&mut self, status: u16, bytes: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
         let shared = outcome(account::read_reply::<diag::Uploaded>(status, bytes));
-        let _ = self.common(shared, given, out);
+        let _ = self.common(shared, from, given, out);
     }
 
     pub(super) fn diagnostics_fault(&mut self, at_ms: u64, out: &mut Vec<Do>) {

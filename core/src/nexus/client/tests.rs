@@ -3949,8 +3949,10 @@ fn c37_a_different_server_after_a_failure_is_sent_nothing_and_our_return_restore
     assert_eq!(rig.shown().screen, Screen::SignedIn, "restored without a sign-in");
     assert_eq!(rig.shown().sign_in.state, SignInState::Idle);
     assert!(rig.client.app_session().is_some_and(|session| session.verified));
-    // And the session goes again, to ours.
-    let out = rig.press(Press::OpenDevices);
+    // And the session goes again, to ours. The rejected devices caller can already
+    // have left a refresh owed when the original backend returns.
+    let mut out = out;
+    out.extend(rig.press(Press::OpenDevices));
     let out = rig.pace(out);
     assert!(ask_to(&out, account::LIST_DEVICES).authorization.is_some());
 }
@@ -4028,8 +4030,7 @@ fn m1_an_unstamped_end_after_a_failure_keeps_the_note() {
     assert!(!forgets_a_note(&out), "kept: not confirmed since the failure");
 }
 
-/// M1 (3): with ours answering the hello, the telling goes, and an unstamped "ended" from it
-/// settles the note.
+/// An unstamped note settlement waits for a second hello naming its backend.
 #[test]
 fn m1_with_ours_confirmed_the_telling_goes_and_settles() {
     let mut rig = Rig::new(DeviceKind::Pc);

@@ -52,6 +52,11 @@ fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
 }
 
 fn start_as(client: &mut Client, account: u64, supports_live: bool, kind: DeviceKind) -> AppScope {
+    // This fixture stands for a completed sign-in. Pace before asking its hello;
+    // the start_saved fixture exercises an actual unverified cold start.
+    for state in client.origins.values_mut() {
+        state.next_hello = 0;
+    }
     let effects = start_saved_as(client, account, kind);
     if let Some(ask) = effects.iter().find_map(|effect| match effect {
         Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
@@ -321,7 +326,7 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
     assert!(cancelled(&unavailable, retry.line));
     assert!(unavailable.things.is_empty());
     let check_due = unavailable.next_ms.expect("the paced hello");
-    assert!(check_due > next + 1);
+    assert_eq!(check_due, next + HELLO_FLOOR_MS);
     let check = drive_raw(&mut client, check_due, LineEvent::Tick { scope });
     assert!(matches!(check.things.as_slice(), [Do::Ask(ask)] if ask.url.ends_with(proto::HELLO) && ask.authorization.is_none()), "{:?}", check.things);
     // C27: the retry remains due until the hello says the server no longer links.
@@ -423,10 +428,11 @@ fn unsupported_backends_issue_nothing_and_an_unestablished_line_is_asked_for_aga
     assert!(!opens(&drive(&mut client, line::REOPEN_FIRST_MS, LineEvent::Tick { scope })));
     let again = opening(&drive(&mut client, 1 + line::REOPEN_FIRST_MS, LineEvent::Tick { scope }));
     drive(&mut client, 1_002, LineEvent::Closed { line: again.line });
-    let reconnect = drive(&mut client, 1_003, LineEvent::Reconnect { scope });
+    let at = 1_001 + HELLO_FLOOR_MS;
+    let reconnect = drive_raw(&mut client, at, LineEvent::Reconnect { scope });
     assert!(!opens(&reconnect));
-    let due = reconnect.next_ms.expect("Reopen needs a fresh hello");
-    assert!(opens(&drive(&mut client, due, LineEvent::Tick { scope })));
+    assert!(reconnect.things.iter().any(|effect| matches!(effect, Do::Ask(ask) if ask.url.ends_with(proto::HELLO))));
+    assert!(opens(&confirm(&mut client, at, reconnect)));
 }
 
 #[test]
@@ -1141,9 +1147,7 @@ fn a_call_out(client: &mut Client) -> u64 {
     out(client).expect("a call out")
 }
 
-/// C37 (the review's M3): a sleep across a redeploy. Windows tells core nothing of a sleep; the
-/// first thing core hears after it, even a press, finds the line's silence over and owes the
-/// check before that press's call goes.
+/// A long idle period owes a check before the first authenticated call.
 #[test]
 fn m3_after_a_sleep_the_first_press_waits_for_a_check() {
     let mut client = Client::default();

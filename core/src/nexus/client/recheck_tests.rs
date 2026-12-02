@@ -98,6 +98,7 @@ struct World {
     waits: Vec<u64>,
     /// The person's waiting asked a check within 15 s of another.
     person_early: bool,
+    random_stamps: bool,
 }
 
 /// A small fixed generator, so a seed always gives the same sequence.
@@ -117,7 +118,7 @@ impl World {
         Self {
             client: Client::default(), model: Model::default(), now: 1, hellos: Vec::new(), calls: Vec::new(),
             chance: Seeded(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), backend: None, wake: None,
-            asked: Vec::new(), fresh: Vec::new(), asked_now: 0, waits: Vec::new(), person_early: false,
+            asked: Vec::new(), fresh: Vec::new(), asked_now: 0, waits: Vec::new(), person_early: false, random_stamps: false,
         }
     }
 
@@ -228,23 +229,34 @@ impl World {
                 let ask = self.hellos.remove(0);
                 let ours = self.backend;
                 let current = self.client.waits_for(ask);
+                let foreign = BackendId::from_bytes([0x5a; 16]);
+                let stamp = if self.random_stamps && matches!(answer, Answer::Hello | Answer::Stranger) {
+                    match self.chance.below(3) { 0 => None, 1 => ours, _ => Some(foreign) }
+                } else {
+                    None
+                };
+                let heard = match (answer, stamp) {
+                    (_, Some(id)) if Some(id) != ours => Answer::Stranger,
+                    (Answer::Stranger, Some(_)) => Answer::Hello,
+                    (answer, _) => answer,
+                };
                 let event = match answer {
                     Answer::Fails => Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } },
-                    Answer::Proxy502 => Happened::Answered { ask, status: 502, body: AnswerBody::new(b"<html>502 Bad Gateway</html>".to_vec()) },
-                    Answer::Page404 => Happened::Answered { ask, status: 404, body: AnswerBody::new(b"<html>Not Found</html>".to_vec()) },
+                    Answer::Proxy502 => Happened::Answered { ask, status: 502, body: AnswerBody::new(b"<html>502 Bad Gateway</html>".to_vec()).with_backend(stamp) },
+                    Answer::Page404 => Happened::Answered { ask, status: 404, body: AnswerBody::new(b"<html>Not Found</html>".to_vec()).with_backend(stamp) },
                     Answer::Hello | Answer::Stranger => {
-                        let backend = match (answer, ours) {
+                        let backend = stamp.unwrap_or_else(|| match (answer, ours) {
                             (Answer::Hello, Some(ours)) => ours,
-                            _ => BackendId::from_bytes([0x5a; 16]),
-                        };
+                            _ => foreign,
+                        });
                         let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), backend, SPEAKS, &[proto::HAS_ACCOUNTS, proto::HAS_LIVE]).unwrap();
-                        Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }
+                        Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()).with_backend(stamp) }
                     }
                 };
                 self.happened(event);
                 // An answer after Offline, a sign-out or a new start is not taken.
                 if current && self.model.running && !self.model.offline {
-                    match answer {
+                    match if matches!(answer, Answer::Fails) { answer } else { heard } {
                         Answer::Hello => {
                             self.model.seen = true;
                             self.model.stranger = false;
@@ -277,15 +289,35 @@ impl World {
             Step::SessionEnded if !self.calls.is_empty() && self.model.seen => {
                 let ask = self.calls.remove(0);
                 let body = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::NotSignedIn(NotSignedIn::SessionEnded))).unwrap();
-                let signed_before = self.model.signed_in && self.client.waits_for(ask);
-                self.happened(Happened::Answered { ask, status: 401, body: AnswerBody::new(body) });
-                if signed_before && self.client.app_session().is_none() {
-                    self.hellos.clear();
-                    self.calls.clear();
-                    self.model.signed_in = false;
-                } else if signed_before {
-                    // C37: not stamped by our backend: obeyed once the owed check names it.
-                    self.model.ending = true;
+                if !self.client.grant_ask(ask, self.now) {
+                    self.happened(Happened::AskCancelled { ask });
+                    return;
+                }
+                let signed_before = self.model.signed_in;
+                let stamp = if self.random_stamps {
+                    match self.chance.below(3) {
+                        0 => None,
+                        1 => self.backend,
+                        _ => Some(BackendId::from_bytes([0x5a; 16])),
+                    }
+                } else {
+                    None
+                };
+                self.happened(Happened::Answered { ask, status: 401, body: AnswerBody::new(body).with_backend(stamp) });
+                if signed_before {
+                    match stamp {
+                        Some(id) if Some(id) == self.backend => {
+                            self.calls.clear();
+                            self.model.signed_in = false;
+                            self.model.ending = false;
+                        }
+                        Some(_) => {
+                            self.model.seen = false;
+                            self.model.stranger = true;
+                            self.model.ending = false;
+                        }
+                        None => self.model.ending = true,
+                    }
                 }
             }
             Step::Offline(on) if self.model.running => {
@@ -355,12 +387,7 @@ fn check(world: &World, before: Option<u64>, series_before: Option<u64>, prompt:
     }
     // C32: the person waiting, while a check is wanted, has one in flight or one due within
     // 15 s; and asks one only if none was asked in the 15 s before.
-    let occupied_until = world.client.active_origin().and_then(|origin| {
-        let state = world.client.origins.get(origin)?;
-        let (ask, until) = state.hello?;
-        (!world.client.waits_for(ask)).then_some(until)
-    });
-    let waiting_limit = (look.now_ms + RECHECK_QUICK_MS).max(occupied_until.unwrap_or(0));
+    let waiting_limit = look.now_ms + RECHECK_QUICK_MS;
     if matches!(step, Step::Waiting) && wants && !look.in_flight && look.due_ms.is_none_or(|due| due > waiting_limit) {
         return Err(format!("the person waiting has no check in flight or due by {waiting_limit}: {look:?}"));
     }
@@ -384,7 +411,7 @@ fn check(world: &World, before: Option<u64>, series_before: Option<u64>, prompt:
     if asked > allowed {
         return Err(format!("{asked} checks in ten minutes, {allowed} allowed"));
     }
-    if prompt && wants && !look.in_flight && look.due_ms.is_none_or(|due| due <= look.now_ms || due > look.now_ms + HELLO_WITHIN_MS + DISPATCH_ROOM_MS + HELLO_FLOOR_MS) {
+    if prompt && wants && !look.in_flight && look.due_ms.is_none_or(|due| due <= look.now_ms || due > look.now_ms + HELLO_FLOOR_MS) {
         return Err(format!("a fresh series, and no check asked at once: {look:?}"));
     }
     if look.wanting != wants {
@@ -446,6 +473,7 @@ fn budget(world: &World) -> (usize, usize) {
 fn run(seed: u64, length: usize) -> Result<(), (Vec<Step>, String)> {
     let mut chance = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut world = World::new(seed);
+    world.random_stamps = true;
     let mut steps = Vec::new();
     for _ in 0..length {
         let step = STEPS[chance.below(STEPS.len())];

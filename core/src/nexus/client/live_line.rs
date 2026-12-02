@@ -576,6 +576,7 @@ pub(super) struct LiveLine {
     attempt: bool,
     at_ms: u64,
     reopen_at: Option<u64>,
+    fast_check_retried: bool,
     // The next reopen's delay while lines keep failing; None starts a series at a second.
     retry_delay: Option<u64>,
     /// C37 R5: the last refusal that will not change by itself, for the app's record.
@@ -652,6 +653,7 @@ impl LiveLine {
         self.discard_frames(|_| true);
         self.attempt = false;
         self.reopen_at = None;
+        self.fast_check_retried = false;
         self.retry_delay = None;
         self.refused = false;
     }
@@ -985,6 +987,14 @@ impl Client {
         self.line_hello.retain(|(at, _)| at != origin);
         if supports {
             self.line_hello.push((origin.to_owned(), hello.id));
+        }
+        if self.active_identity().as_ref().is_some_and(|(at, expected)| at == origin && *expected == hello.id)
+            && self.confirmed(origin) == Some(hello.id)
+        {
+            let epoch = self.epoch(origin);
+            if let Some(conn) = self.line.connection.as_mut().filter(|conn| matches!(conn.state, ConnState::Ready { .. })) {
+                conn.epoch = epoch;
+            }
         }
     }
 
@@ -1323,13 +1333,13 @@ impl Client {
 
     fn accept_upgrade(&mut self, stamp: Option<BackendId>, given: &Given, things: &mut Vec<Do>) {
         let Some((origin, expected)) = self.active_identity() else { return };
+        if self.foreign_reply(&origin, Some(expected), stamp, things) {
+            self.line.cancel();
+            return;
+        }
         let epoch = self.epoch(&origin);
         if self.line.connection.as_ref().is_none_or(|conn| conn.epoch != epoch) {
             self.line.lost(given, Lost::Failed, 0);
-            return;
-        }
-        if self.foreign_reply(&origin, Some(expected), stamp, things) {
-            self.line.cancel();
             return;
         }
         self.heard_at(&origin);
@@ -1357,15 +1367,21 @@ impl Client {
 
     fn reject_line(&mut self, status: u16, body: AnswerBody, given: &Given, things: &mut Vec<Do>) {
         let Some((origin, expected)) = self.active_identity() else { return };
-        if self.line.connection.as_ref().is_none_or(|conn| conn.epoch != self.epoch(&origin)) {
-            self.line.lost(given, Lost::Failed, 0);
-            return;
-        }
         if self.foreign_reply(&origin, Some(expected), body.1, things) {
             self.line.cancel();
             return;
         }
         let answer = outcome(account::read_reply::<SignedOut>(status, &body.0));
+        if let Outcome::Refused(why @ (Why::SessionEnded | Why::DataPutBack), _) = answer {
+            self.line.cancel();
+            self.line.attempt = true;
+            self.terminal_reply(&origin, expected, body.1, Ending::Session(why), things);
+            return;
+        }
+        if self.line.connection.as_ref().is_none_or(|conn| conn.epoch != self.epoch(&origin)) {
+            self.line.lost(given, Lost::Failed, 0);
+            return;
+        }
         if matches!(status, 408 | 429 | 500..=599) {
             // The server's own wait, when it says one (C28).
             let wait = match answer {
@@ -1373,12 +1389,6 @@ impl Client {
                 _ => 0,
             };
             self.line.lost(given, Lost::Failed, wait);
-            return;
-        }
-        if let Outcome::Refused(why @ (Why::SessionEnded | Why::DataPutBack), _) = answer {
-            self.line.cancel();
-            self.line.attempt = true;
-            self.terminal_reply(&origin, expected, body.1, Ending::Session(why), things);
             return;
         }
         if matches!(answer, Outcome::Refused(Why::Incompatible { .. }, _)) {
@@ -1398,7 +1408,7 @@ impl Client {
     }
 
     fn apply_line_outcome(&mut self, answer: Outcome<SignedOut>, given: &Given, things: &mut Vec<Do>) {
-        self.common(answer, given, things);
+        self.common(answer, AnswerContext { current: true, stamp: None }, given, things);
         self.show(given, things);
     }
 
@@ -1586,6 +1596,7 @@ impl Client {
             if self.active_confirmed() {
                 self.issue_open(scope, effects);
             } else if let Some(origin) = self.active_origin().map(str::to_owned) {
+                self.shorten_reopen_check(&origin);
                 self.ask_check(&origin, things);
             }
         }
@@ -1766,7 +1777,37 @@ impl Client {
         }
     }
 
-    fn open_awaits_confirmation(&self) -> bool {
+    pub(super) fn fast_reopen_check(&self, origin: &str) -> bool {
+        self.active_origin() == Some(origin) && self.open_awaits_confirmation()
+            && self.line.reopen_at.is_some() && !self.line.fast_check_retried
+    }
+
+    pub(super) fn retry_fast_reopen_check(&mut self, origin: &str, out: &mut Vec<Do>) -> bool {
+        if !self.fast_reopen_check(origin) {
+            return false;
+        }
+        // A slow, healthy backend gets the normal timeout on the second try.
+        self.line.fast_check_retried = true;
+        self.ask_check(origin, out);
+        true
+    }
+
+    fn shorten_reopen_check(&mut self, origin: &str) {
+        if !self.fast_reopen_check(origin) {
+            return;
+        }
+        let Some((id, until)) = self.origin_state(origin).and_then(|state| state.hello) else { return };
+        let short = until.min(self.line.at_ms.saturating_add(confirmation::REOPEN_HELLO_MS));
+        if let Some(flight) = self.live.as_mut().and_then(|live| live.flight.iter_mut()
+            .find(|flight| flight.id == id && matches!(flight.what, Purpose::Verify { .. })))
+        {
+            flight.until = Some(short);
+            flight.fast_check = true;
+            self.origin_state_mut(origin).hello = Some((id, short));
+        }
+    }
+
+    pub(super) fn open_awaits_confirmation(&self) -> bool {
         self.line.connection.is_none() && !self.active_confirmed()
             && (self.line.attempt || self.line.reopen_at.is_some_and(|due| due <= self.line.at_ms))
     }

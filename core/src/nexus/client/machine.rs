@@ -22,9 +22,9 @@ impl Live {
     }
 
     /// Retire flights behind an account fence and resolve their sharing callers.
-    pub(super) fn retain_flights(&mut self, out: &mut Vec<Do>, keep: impl Fn(&Purpose) -> bool) {
+    pub(super) fn retain_flights(&mut self, out: &mut Vec<Do>, keep: impl Fn(&Flight) -> bool) {
         self.flight.retain(|flight| {
-            if keep(&flight.what) {
+            if keep(flight) {
                 return true;
             }
             if let Purpose::App { request, endpoint, .. } = flight.what {
@@ -132,7 +132,7 @@ impl Client {
             return false;
         }
         if is_hello && (!self.can_check(&at, now) || live.flight.len() >= FLIGHT_MAX) {
-            let state = self.origins.entry(at).or_default();
+            let state = self.origin_state_mut(&at);
             match what {
                 Purpose::Hello(pending) => state.sign_in = Some(pending),
                 _ => state.verify_due = Some(now),
@@ -171,7 +171,9 @@ impl Client {
             }
         }
         let Ok(address) = origin.call(path) else { return false };
+        let fast_check = matches!(what, Purpose::Verify { .. }) && self.fast_reopen_check(&at);
         let (method, within_ms, max_body) = match &what {
+            Purpose::Verify { .. } if fast_check => (Method::Get, confirmation::REOPEN_HELLO_MS, HELLO_MAX_BYTES),
             Purpose::Hello(_) | Purpose::Verify { .. } => (Method::Get, HELLO_WITHIN_MS, HELLO_MAX_BYTES),
             Purpose::SignIn { .. } => (Method::Post, SIGN_IN_WITHIN_MS, account::SIGN_IN_REPLY_MAX_BYTES),
             Purpose::Devices { .. } => (Method::Post, CALL_WITHIN_MS, account::LIST_REPLY_MAX_BYTES),
@@ -205,13 +207,14 @@ impl Client {
             if live.flight.len() >= FLIGHT_MAX - 1 {
                 return false;
             }
-            live.flight.push(Flight { origin: at.clone(), epoch, expected, until: None, id, what, max_body, held: Some((at.clone(), ask)) });
+            live.flight.push(Flight { origin: at.clone(), epoch, expected, granted: false, fast_check, until: None, id, what, max_body, held: Some((at.clone(), ask)) });
             self.ask_check(&at, out);
         } else {
-            let until = now.saturating_add(within_ms).saturating_add(DISPATCH_ROOM_MS);
-            live.flight.push(Flight { origin: at.clone(), epoch, expected, until: Some(until), id, what, max_body, held: None });
+            let room = if fast_check { 0 } else { DISPATCH_ROOM_MS };
+            let until = now.saturating_add(within_ms).saturating_add(room);
+            live.flight.push(Flight { origin: at.clone(), epoch, expected, granted: false, fast_check, until: Some(until), id, what, max_body, held: None });
             if is_hello {
-                let state = self.origins.entry(at).or_default();
+                let state = self.origin_state_mut(&at);
                 state.hello = Some((id, until));
                 state.next_hello = now.saturating_add(HELLO_FLOOR_MS);
                 state.verify_due = None;
@@ -222,9 +225,7 @@ impl Client {
     }
 
     pub(super) fn ask_check(&mut self, origin: &str, out: &mut Vec<Do>) {
-        if !self.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| {
-            flight.origin == origin && flight.epoch == self.epoch(origin) && matches!(flight.what, Purpose::Verify { .. })
-        })) {
+        if !self.origin_state(origin).is_some_and(|state| state.hello.is_some()) {
             self.check_later(origin, self.line_clock());
             self.ask(Purpose::Verify { origin: origin.to_owned() }, proto::HELLO, None, None, out);
         }
@@ -690,7 +691,7 @@ impl Client {
     fn ended(&mut self, state: SignInState, out: &mut Vec<Do>) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(live) = self.live.as_mut() {
-            live.retain_flights(out, Purpose::parting);
+            live.retain_flights(out, |flight| flight.what.parting());
             live.renewal = Renewal::default();
             live.devices = Devices::not_asked();
             live.password = PasswordShown::idle();
@@ -859,7 +860,9 @@ impl Client {
         let live = self.live.as_mut()?;
         let index = live.flight.iter().position(|flight| flight.id == ask && flight.held.is_none())?;
         let flight = live.flight.remove(index);
-        self.check_finished(&flight.origin, ask);
+        if matches!(flight.what, Purpose::Hello(_) | Purpose::Verify { .. }) {
+            self.check_finished(&flight.origin, ask, flight.fast_check);
+        }
         Some(flight)
     }
 
@@ -930,7 +933,7 @@ impl Client {
     /// ended", "the server's data was put back" and "too old" are dealt with before anything
     /// else is made of the answer; then the backend was reached and the receipt is taken.
     /// Gives back the outcome for the call's own part, or `None` if it was dealt with here.
-    pub(super) fn common<T>(&mut self, outcome: Outcome<T>, given: &Given, out: &mut Vec<Do>) -> Option<Outcome<T>> {
+    pub(super) fn common<T>(&mut self, outcome: Outcome<T>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) -> Option<Outcome<T>> {
         let (expected, account, nexus) = {
             let saved = self.live.as_ref()?.saved.as_ref()?;
             (BackendId::from_hex(&saved.backend_id), saved.account, saved.nexus.clone())
@@ -940,26 +943,27 @@ impl Client {
             _ => None,
         };
         if let Some(seen) = seen {
-            // The one value: the backend last seen at this address (as ruled).
-            self.saw(&nexus, seen.backend);
-            if Some(seen.backend) != expected {
-                // Another backend answers at this origin: it is not ours. Nothing more is
-                // sent to it, and nothing it said is acted on (7.1).
-                self.invalidate(&nexus);
-                self.became_stranger(out);
+            if self.foreign_reply(&nexus, expected, Some(seen.backend), out) {
                 return None;
             }
             if seen.account != account {
                 // Stamped for another account: none of it is this account's.
                 return None;
             }
+            if seen.restore > self.live.as_ref()?.saved.as_ref()?.restore {
+                self.terminal_reply(&nexus, seen.backend, from.stamp, Ending::Session(Why::DataPutBack), out);
+                return None;
+            }
+        }
+        if !from.current {
+            return Some(outcome);
         }
         match &outcome {
             Outcome::Refused(Why::SessionEnded | Why::DataPutBack, _) => return None,
             Outcome::Refused(Why::Incompatible { .. }, _) => {
                 if let Some(live) = self.live.as_mut() {
                     live.too_old = live.saved.as_ref().map(|saved| saved.nexus.clone());
-                    live.retain_flights(out, Purpose::parting);
+                    live.retain_flights(out, |flight| flight.what.parting());
                     live.sending.reset();
                     live.diagnostics.drop_read();
                 }
@@ -991,7 +995,6 @@ impl Client {
             return false;
         }
         if seen.restore > saved.restore {
-            self.start_again(out);
             return false;
         }
         let (life, change) = (saved.life.max(seen.life), saved.change.max(seen.change));
@@ -1068,43 +1071,34 @@ impl Client {
         if self.max_body_for(ask).is_none_or(|max_body| bytes.len() > max_body) {
             return;
         }
+        if self.reject_foreign_answer(ask, body.1, given, out) {
+            return;
+        }
         let Some(flight) = self.take_flight(ask) else { return };
-        let Flight { origin, epoch, expected, what, .. } = flight;
-        if epoch != self.epoch(&origin) {
-            if let Purpose::App { request, .. } = what {
-                out.push(Do::AppResult { request, result: AppResult::Unreachable });
-            }
-            self.stale_purpose(what);
+        let Flight { origin, epoch, expected, what, granted, .. } = flight;
+        let current = epoch == self.epoch(&origin);
+        if !current && (!granted || matches!(what, Purpose::Hello(_) | Purpose::Verify { .. })) {
+            self.reject_caller(what, AppResult::Unreachable, out);
             return;
         }
-        let expected_reply = expected.or_else(|| self.seen(&origin));
-        if !matches!(what, Purpose::Hello(_) | Purpose::Verify { .. })
-            && self.foreign_reply(&origin, expected_reply, body.1, out)
-        {
-            if let Purpose::App { request, .. } = what {
-                out.push(Do::AppResult { request, result: AppResult::Stopped });
-            }
-            return;
-        }
+        let from = AnswerContext { current, stamp: body.1 };
         if let Outcome::Refused(why @ (Why::SessionEnded | Why::DataPutBack), _) =
             outcome(account::read_reply::<SignedOut>(status, bytes))
             && let Some(backend) = expected
             && !matches!(what, Purpose::SignIn { .. })
         {
-            if let Purpose::App { request, .. } = what {
-                out.push(Do::AppResult { request, result: AppResult::Stopped });
-            }
-            let ending = match what {
-                Purpose::Tell { backend, session, .. } => Ending::Note { backend, session, why },
+            let ending = match &what {
+                Purpose::Tell { backend, session, .. } => Ending::Note { backend: *backend, session: *session, why },
                 _ => Ending::Session(why),
             };
+            self.reject_caller(what, AppResult::Stopped, out);
             self.terminal_reply(&origin, backend, body.1, ending, out);
             return;
         }
         if !matches!(what, Purpose::Hello(_) | Purpose::Verify { .. }) {
             if (300..400).contains(&status) || status >= 500 || serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err() {
                 self.invalidate(&origin);
-            } else if expected.is_some() {
+            } else if current && expected.is_some() {
                 self.heard_at(&origin);
             }
         }
@@ -1113,32 +1107,36 @@ impl Client {
             Purpose::Verify { origin } => self.answered_verify(origin, status, bytes, body.1, given, out),
             Purpose::SignIn { origin, backend_id, secret, notice_version } => {
                 let outcome = outcome(account::read_reply::<SignInAnswer>(status, bytes));
+                let at = origin.origin().to_string();
                 self.answered_sign_in(origin, backend_id, secret, notice_version, outcome, given, out);
+                if !current && self.active_origin() == Some(at.as_str()) {
+                    self.ask_check(&at, out);
+                }
             }
             Purpose::Devices { page, opened } => {
                 let outcome = outcome(account::read_reply::<DevicePage>(status, bytes));
-                self.answered_devices(page, opened, outcome, given, out);
+                self.answered_devices(page, opened, outcome, from, given, out);
             }
             Purpose::Music { count, refused } => {
                 let outcome = outcome(account::read_reply::<MusicLoginResult>(status, bytes));
-                self.answered_music(count, refused, outcome, given, out);
+                self.answered_music(count, refused, outcome, from, given, out);
             }
             Purpose::ForceOut { device, session } => {
                 let outcome = outcome(account::read_reply::<ForcedOut>(status, bytes));
-                self.answered_force_out(device, session, outcome, given, out);
+                self.answered_force_out(device, session, outcome, from, given, out);
             }
             Purpose::ChangePassword => {
                 let outcome = outcome(account::read_reply::<PasswordChanged>(status, bytes));
-                self.answered_change(outcome, given, out);
+                self.answered_change(outcome, from, given, out);
             }
             Purpose::Tell { backend, session, origin } => {
                 let outcome = outcome(account::read_reply::<SignedOut>(status, bytes));
                 self.answered_tell(backend, session, origin, outcome, body.1, out);
             }
-            Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, given, out),
-            Purpose::Diagnostics => self.answered_diagnostics(status, bytes, given, out),
+            Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, from, given, out),
+            Purpose::Diagnostics => self.answered_diagnostics(status, bytes, from, given, out),
             Purpose::App { request, endpoint, scope, write } => {
-                let result = self.answer_for_app(endpoint, scope, write, status, bytes, given, out);
+                let result = self.answer_for_app(endpoint, scope, write, status, bytes, from, given, out);
                 if endpoint.sharing() && matches!(status, 404 | 405) && self.line_supported() {
                     self.check_line_hello(scope, out);
                 }
@@ -1165,11 +1163,57 @@ impl Client {
         }
     }
 
+    pub(super) fn reject_foreign_answer(&mut self, ask: u64, stamp: Option<BackendId>, given: &Given, out: &mut Vec<Do>) -> bool {
+        let Some(stamp) = stamp else { return false };
+        let Some(flight) = self.live.as_ref().and_then(|live| live.flight.iter()
+            .find(|flight| flight.id == ask && flight.held.is_none())) else { return false };
+        let expected = match &flight.what {
+            Purpose::Hello(_) => self.confirmed(&flight.origin),
+            Purpose::Verify { origin } => self.live.as_ref().and_then(|live| live.saved.as_ref())
+                .filter(|saved| saved.nexus == *origin).and_then(|saved| BackendId::from_hex(&saved.backend_id))
+                .or_else(|| self.seen(origin)),
+            _ => flight.expected,
+        };
+        if expected.is_none_or(|expected| expected == stamp) {
+            return false;
+        }
+        let Some(flight) = self.take_flight(ask) else { return false };
+        self.foreign_reply(&flight.origin, expected, Some(stamp), out);
+        if matches!(flight.what, Purpose::Verify { .. }) {
+            self.check_not_confirmed(&flight.origin, given, out);
+            if self.active_origin() == Some(flight.origin.as_str()) {
+                self.line_check_failed(given);
+            }
+        }
+        if let Purpose::Hello(pending) = flight.what {
+            // An explicit sign-in can choose the new server, once the new epoch's
+            // own hello confirms it. The preceding response only moved the boundary.
+            self.origin_state_mut(&flight.origin).sign_in = Some(pending);
+        } else if matches!(flight.what, Purpose::SignIn { .. }) {
+            self.set_form(SignInState::StartAgain, 0);
+            if let Some(live) = self.live.as_mut() {
+                live.form.words = words::different_server().to_owned();
+            }
+        } else {
+            self.reject_caller(flight.what, AppResult::Stopped, out);
+        }
+        true
+    }
+
+    fn reject_caller(&mut self, what: Purpose, result: AppResult, out: &mut Vec<Do>) {
+        if let Purpose::App { request, .. } = what {
+            out.push(Do::AppResult { request, result });
+        }
+        self.stale_purpose(what);
+    }
+
     pub(super) fn foreign_reply(&mut self, origin: &str, expected: Option<BackendId>, stamped: Option<BackendId>, out: &mut Vec<Do>) -> bool {
         let Some(named) = stamped.filter(|&id| expected.is_some_and(|expected| expected != id)) else { return false };
         self.invalidate(origin);
         self.saw(origin, named);
-        if self.active_origin() == Some(origin) && self.live.as_ref().is_some_and(Live::signed_in) {
+        if self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved| {
+            saved.nexus == origin && saved.session.is_some() && BackendId::from_hex(&saved.backend_id) != Some(named)
+        }) {
             self.became_stranger(out);
             self.recheck_failed(true);
         }
@@ -1177,15 +1221,12 @@ impl Client {
     }
 
     pub(super) fn terminal_reply(&mut self, origin: &str, expected: BackendId, stamped: Option<BackendId>, ending: Ending, out: &mut Vec<Do>) {
-        if self.confirmed(origin) != Some(expected) {
-            return;
-        }
         match stamped {
             Some(named) if named == expected => self.obey_ending(ending, out),
             Some(named) => { self.foreign_reply(origin, Some(expected), Some(named), out); }
             None => {
                 self.invalidate(origin);
-                self.origins.get_mut(origin).unwrap().ending = Some(ending);
+                self.origin_state_mut(origin).ending = Some(ending);
                 self.ask_check(origin, out);
             }
         }
@@ -1270,7 +1311,7 @@ impl Client {
             self.set_form(SignInState::Idle, 0);
         }
         if self.confirmed(&origin) == Some(hello.id) {
-            let ending = self.origins.get_mut(&origin).and_then(|state| state.ending.take());
+            let ending = self.origin_state_mut(&origin).ending.take();
             match ending {
                 Some(Ending::Session(why)) if ours == Some(true) => self.obey_ending(Ending::Session(why), out),
                 Some(Ending::Note { backend, session, why }) if backend == hello.id => {
@@ -1321,7 +1362,15 @@ impl Client {
             // A refusal from it is not obeyed, and nothing held goes to it (C37).
             let moved = live.saved.as_ref().map(|saved| saved.nexus.clone());
             live.drop_held(moved.as_deref(), out);
-            live.retain_flights(out, Purpose::parting);
+            // Already written calls can still carry back their own result.
+            live.retain_flights(out, |flight| flight.granted || flight.what.parting());
+            if !live.waiting(|what| matches!(what, Purpose::ChangePassword))
+                && live.password.state == PasswordState::Working
+            {
+                live.password.state = PasswordState::CantReach;
+                live.password.words = words::password(PasswordState::CantReach, 0, live.offline);
+            }
+
             live.sending.reset();
             live.diagnostics.drop_read();
             if live.renewal.refused.is_some() {
@@ -1357,7 +1406,7 @@ impl Client {
         }
         self.observed_hello(&at, hello.id);
         if self.confirmed(&at) != Some(hello.id) {
-            self.origins.get_mut(&at).unwrap().sign_in = Some(pending);
+            self.origin_state_mut(&at).sign_in = Some(pending);
             return;
         }
         self.heard_line_hello(&at, &hello);
@@ -1413,7 +1462,7 @@ impl Client {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let Some(live) = self.live.as_mut() else { return };
-        live.retain_flights(out, Purpose::parting);
+        live.retain_flights(out, |flight| flight.what.parting());
         live.renewal = Renewal::default();
         live.devices = Devices::not_asked();
         live.password = PasswordShown::idle();
@@ -1488,8 +1537,8 @@ impl Client {
         self.set_form(SignInState::Idle, 0);
     }
 
-    fn answered_devices(&mut self, page: usize, opened: bool, outcome: Outcome<DevicePage>, given: &Given, out: &mut Vec<Do>) {
-        let Some(outcome) = self.common(outcome, given, out) else { return };
+    fn answered_devices(&mut self, page: usize, opened: bool, outcome: Outcome<DevicePage>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
+        let Some(outcome) = self.common(outcome, from, given, out) else { return };
         let Some(live) = self.live.as_mut() else { return };
         match outcome {
             Outcome::Done(list, _) => {
@@ -1538,8 +1587,8 @@ impl Client {
 
     /// A renewal's answer: its outcome is put in place first; what is still due is decided
     /// after ([`Client::settle`]).
-    fn answered_music(&mut self, count: u64, refused: bool, outcome: Outcome<MusicLoginResult>, given: &Given, out: &mut Vec<Do>) {
-        let Some(outcome) = self.common(outcome, given, out) else { return };
+    fn answered_music(&mut self, count: u64, refused: bool, outcome: Outcome<MusicLoginResult>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
+        let Some(outcome) = self.common(outcome, from, given, out) else { return };
         let generation = self.live.as_ref().map_or(0, |live| live.account_generation);
         let Some(live) = self.live.as_mut() else { return };
         let answered = |renewal: &mut Renewal| {
@@ -1593,8 +1642,8 @@ impl Client {
         }
     }
 
-    fn answered_force_out(&mut self, device: u64, session: u64, outcome: Outcome<ForcedOut>, given: &Given, out: &mut Vec<Do>) {
-        let Some(outcome) = self.common(outcome, given, out) else { return };
+    fn answered_force_out(&mut self, device: u64, session: u64, outcome: Outcome<ForcedOut>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
+        let Some(outcome) = self.common(outcome, from, given, out) else { return };
         let Some(live) = self.live.as_mut() else { return };
         // Only a row still naming the session that was forced out: one listed since with a
         // newer session is another sign-in, and is left as it is.
@@ -1619,8 +1668,8 @@ impl Client {
         }
     }
 
-    fn answered_change(&mut self, outcome: Outcome<PasswordChanged>, given: &Given, out: &mut Vec<Do>) {
-        let Some(outcome) = self.common(outcome, given, out) else { return };
+    fn answered_change(&mut self, outcome: Outcome<PasswordChanged>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
+        let Some(outcome) = self.common(outcome, from, given, out) else { return };
         match outcome {
             Outcome::Done(PasswordChanged {}, _) => self.set_password(PasswordState::Changed, 0),
             Outcome::Refused(Why::WrongLogin | Why::Denied, _) => self.set_password(PasswordState::WrongCurrent, 0),
@@ -1646,6 +1695,9 @@ impl Client {
         }
         self.invalidate(&flight.origin);
         let check = matches!(flight.what, Purpose::Verify { .. });
+        if flight.fast_check && failure.how == How::Timeout && self.retry_fast_reopen_check(&flight.origin, out) {
+            return;
+        }
         self.failed_purpose(flight.what, failure, given);
         if check {
             self.check_not_confirmed(&flight.origin, given, out);
@@ -1742,10 +1794,13 @@ impl Client {
             state.verify_due = None;
         }
         let Some(live) = self.live.as_mut() else { return };
-        // Nothing may be written while Offline. Existing checks can still retire their
-        // physical transport slot on answer or timeout.
+        // Nothing new may be written while Offline. A granted call may still report its result.
         let abandoned: Vec<Flight> = std::mem::take(&mut live.flight);
         for flight in abandoned {
+            if flight.granted {
+                live.flight.push(flight);
+                continue;
+            }
             match flight.what {
                 Purpose::Hello(_) | Purpose::SignIn { .. } => form = true,
                 Purpose::Devices { opened, .. } => {

@@ -17,15 +17,15 @@ impl Sample {
             let path_changed = std::mem::replace(&mut self.network, current) != current;
             // Both counters use units of 100 ns. Only the unbiased counter stops in sleep.
             // Ignore a sample interrupted between calls and sub-millisecond sampling noise.
-            let (before, awake, after) = unsafe {
-                (QueryInterruptTimePrecise(), QueryUnbiasedInterruptTimePrecise(), QueryInterruptTimePrecise())
+            let sample = || {
+                let (before, awake, after) = unsafe {
+                    (QueryInterruptTimePrecise(), QueryUnbiasedInterruptTimePrecise(), QueryInterruptTimePrecise())
+                };
+                (after.saturating_sub(before) <= 10_000).then(|| before.saturating_sub(awake))
             };
-            let resumed = if after.saturating_sub(before) <= 10_000 {
-                let bias = before.saturating_sub(awake);
+            let resumed = sample().or_else(sample).is_some_and(|bias| {
                 self.sleep_bias.replace(bias).is_some_and(|last| bias > last.saturating_add(20_000))
-            } else {
-                false
-            };
+            });
             path_changed || resumed
         }
         #[cfg(not(windows))]

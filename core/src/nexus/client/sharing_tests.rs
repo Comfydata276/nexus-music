@@ -445,3 +445,19 @@ fn sharing_reads_keep_the_small_typed_refusal_limit() {
         assert!(rig.client.app_session().unwrap().verified);
     }
 }
+
+#[test]
+fn each_sharing_path_finishes_a_foreign_reply_without_publishing_it() {
+    for (i, sample) in SAMPLES.iter().enumerate() {
+        let (mut rig, scope) = capable();
+        let request = i as u64 + 1;
+        let id = sample.ask(&mut rig, scope, request);
+        assert!(rig.client.grant_ask(id, rig.client.line_clock()));
+        let (status, body) = session_ended();
+        let out = rig.happen(Happened::Answered { ask: id, status, body: AnswerBody::new(body).with_backend(Some(stranger())) });
+        assert_eq!(app_result(&out, request), Some(AppResult::Stopped));
+        assert!(forgets(&out).is_empty());
+        assert!(!rig.client.knows_ask(id));
+        assert!(rig.client.app_session().is_some());
+    }
+}

@@ -388,6 +388,7 @@ enum EventIn {
     AppCancelled { request: u64 },
     AskCancelled { ask: u64 },
     TransportChanged {},
+    ResponseHead { ask: u64, backend: String },
     Wake {},
     Answered {
         ask: u64,
@@ -650,6 +651,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
         EventIn::AppCancelled { request } => Happened::AppCancelled { request },
         EventIn::AskCancelled { ask } => Happened::AskCancelled { ask },
         EventIn::TransportChanged {} => Happened::TransportChanged,
+        EventIn::ResponseHead { ask, backend } => Happened::ResponseHead { ask, backend: BackendId::from_hex(&backend).ok_or(())? },
         EventIn::Wake {} => Happened::Wake,
         EventIn::Answered { ask, status, body, body_bytes, backend } => {
             let bytes = match (body, body_bytes) {
@@ -760,7 +762,7 @@ impl Client {
             Call::WaitsFor(check) => {
                 let mut line = None;
                 let (waits, line_send) = match check {
-                    WaitIn::Ask { ask, at_ms } => (match at_ms { Some(at) => self.grant_ask(ask, at), None => self.waits_for(ask) }, None),
+                    WaitIn::Ask { ask, at_ms } => (match at_ms { Some(at) => self.grant_ask(ask, at), None => self.grant_ask(ask, self.line_clock()) }, None),
                     WaitIn::Line { permit, at_ms } => {
                         let send = self.waits_for_line(permit, at_ms);
                         let effects = self.take_line_deliveries();

@@ -1610,12 +1610,14 @@ fn dispatch(ask: Ask) {
         };
         note(format_args!("dispatch ask{id}"));
         let sent = super::clock::Point::now();
-        let answer = call::send(&request, deadline, &grant);
+        let active = || !QUITTING.load(Ordering::SeqCst) && machine().client.knows_ask(id);
+        let identified = |backend| tell(Happened::ResponseHead { ask: id, backend });
+        let answer = call::send(&request, deadline, &grant, &active, &identified);
         let received = super::clock::Point::now();
         drop(ask);
         match answer {
             Ok(call::Reply { status, body, server_ms, backend }) => {
-                if !registered() {
+                if !active() {
                     note(format_args!("ask {id} answer dropped"));
                     stopped();
                     return;

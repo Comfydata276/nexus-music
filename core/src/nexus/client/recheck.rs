@@ -229,7 +229,7 @@ impl Client {
     pub(super) fn recheck_due(&self) -> Option<u64> {
         let live = self.live.as_ref()?;
         let scheduled = self.active_origin().and_then(|origin| {
-            let state = self.origins.get(origin)?;
+            let state = self.origin_state(origin)?;
             self.wants_recheck().then(|| state.verify_due.map(|at| {
                 at.max(state.next_hello).max(state.hello.map_or(0, |(_, until)| until))
             })).flatten()

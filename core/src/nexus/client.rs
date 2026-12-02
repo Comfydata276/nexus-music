@@ -523,6 +523,8 @@ pub enum Happened {
     AskCancelled { ask: u64 },
     /// A suspend ended, or the active network path changed.
     TransportChanged,
+    /// The response named its backend before its body was read.
+    ResponseHead { ask: u64, backend: BackendId },
     /// The driver reached the machine's next wake.
     Wake,
     /// Refresh the reachability view through the same paced origin check.
@@ -578,6 +580,7 @@ impl fmt::Debug for Happened {
             Happened::Answered { ask, status, body } => f.debug_struct("Answered").field("ask", ask).field("status", status).field("body", body).finish(),
             Happened::AskCancelled { ask } => f.debug_tuple("AskCancelled").field(ask).finish(),
             Happened::TransportChanged => f.write_str("TransportChanged"),
+            Happened::ResponseHead { ask, backend } => f.debug_struct("ResponseHead").field("ask", ask).field("backend", backend).finish(),
             Happened::Wake => f.write_str("Wake"),
             Happened::Look { origin } => f.debug_tuple("Look").field(origin).finish(),
             Happened::Failed { ask, failure } => f.debug_struct("Failed").field("ask", ask).field("failure", failure).finish(),
@@ -1175,10 +1178,18 @@ struct Live {
 
 }
 
+#[derive(Clone, Copy)]
+struct AnswerContext {
+    current: bool,
+    stamp: Option<BackendId>,
+}
+
 struct Flight {
     origin: String,
     epoch: u64,
     expected: Option<BackendId>,
+    granted: bool,
+    fast_check: bool,
     until: Option<u64>,
     id: u64,
     what: Purpose,
@@ -1509,11 +1520,11 @@ impl Client {
     }
 
     fn seen(&self, origin: &str) -> Option<BackendId> {
-        self.origins.get(&canonical(origin))?.seen
+        self.origin_state(origin)?.seen
     }
 
     fn saw(&mut self, origin: &str, id: BackendId) {
-        self.origins.entry(canonical(origin)).or_default().seen = Some(id);
+        self.origin_state_mut(origin).seen = Some(id);
     }
 
     /// **Start**, after the app is already usable: hand over what was kept. A kept music
@@ -1686,6 +1697,7 @@ impl Client {
                 }
             }
             Happened::Pressed(press) => self.pressed(press, given, &mut out),
+            Happened::ResponseHead { ask, backend } => { self.reject_foreign_answer(ask, Some(backend), given, &mut out); }
             Happened::Answered { ask, status, body } => self.answered(ask, status, &body, given, &mut out),
             Happened::Failed { ask, failure } => self.failed(ask, failure, given, &mut out),
             Happened::AskCancelled { ask } => self.cancel_ask(ask, given, &mut out),

@@ -4,6 +4,7 @@ use super::*;
 
 pub const HELLO_FLOOR_MS: u64 = 1_000;
 const QUIET_MS: u64 = 5 * 60_000;
+pub(super) const REOPEN_HELLO_MS: u64 = 3_000;
 // The transport's budget starts when it takes the effect. Bound effects that never get
 // there too, allowing for startup delay and collecting the child's output on desktop.
 pub(super) const DISPATCH_ROOM_MS: u64 = 7_000;
@@ -23,16 +24,8 @@ pub(super) struct OriginState {
 }
 
 impl OriginState {
-    fn invalidate(&mut self) {
-        self.epoch = self.epoch.checked_add(1).expect("origin epoch exhausted");
-        self.confirmed = None;
-        self.ending = None;
-    }
-
-    fn expire_quiet(&mut self, now: u64) {
-        if self.confirmed.is_some() && now.saturating_sub(self.heard) > QUIET_MS {
-            self.invalidate();
-        }
+    fn quiet(&self, now: u64) -> bool {
+        self.confirmed.is_some() && now.saturating_sub(self.heard) > QUIET_MS
     }
 }
 
@@ -44,61 +37,79 @@ pub(super) enum Ending {
 }
 
 impl Client {
+    pub(super) fn origin_state(&self, origin: &str) -> Option<&OriginState> {
+        self.origins.get(&canonical(origin))
+    }
+
+    pub(super) fn origin_state_mut(&mut self, origin: &str) -> &mut OriginState {
+        self.origins.entry(canonical(origin)).or_default()
+    }
+
     pub(super) fn epoch(&self, origin: &str) -> u64 {
-        self.origins.get(origin).map_or(0, |state| state.epoch)
+        self.origin_state(origin).map_or(0, |state| state.epoch)
     }
 
     pub(super) fn confirmed(&self, origin: &str) -> Option<BackendId> {
-        self.origins.get(origin)?.confirmed
+        self.origin_state(origin)?.confirmed
     }
 
     pub(super) fn invalidate(&mut self, origin: &str) {
-        self.origins.entry(origin.to_owned()).or_default().invalidate();
+        let state = self.origin_state_mut(origin);
+        state.epoch = state.epoch.checked_add(1).expect("origin epoch exhausted");
+        state.confirmed = None;
+        state.ending = None;
+        if let Some((id, _)) = state.hello.take()
+            && let Some(live) = self.live.as_mut()
+            && let Some(index) = live.flight.iter().position(|flight| flight.id == id)
+            && let Purpose::Hello(pending) = live.flight.remove(index).what
+        {
+            self.origin_state_mut(origin).sign_in = Some(pending);
+        }
     }
 
     pub(super) fn invalidate_origins(&mut self) {
-        for state in self.origins.values_mut() {
-            state.invalidate();
+        let origins: Vec<_> = self.origins.keys().cloned().collect();
+        for origin in origins {
+            self.invalidate(&origin);
         }
     }
 
     pub(super) fn observed_hello(&mut self, origin: &str, backend: BackendId) {
         let now = self.line_clock();
-        let state = self.origins.entry(origin.to_owned()).or_default();
-        if state.confirmed.is_some_and(|seen| seen != backend) {
-            state.invalidate();
+        if self.confirmed(origin).is_some_and(|seen| seen != backend) {
+            self.invalidate(origin);
         } else {
+            let state = self.origin_state_mut(origin);
             state.confirmed = Some(backend);
             state.heard = now;
         }
-        state.seen = Some(backend);
+        self.origin_state_mut(origin).seen = Some(backend);
     }
 
     pub(super) fn heard_at(&mut self, origin: &str) {
         let now = self.line_clock();
-        if let Some(state) = self.origins.get_mut(origin) {
-            state.heard = now;
-        }
+        self.origin_state_mut(origin).heard = now;
     }
 
     pub(super) fn can_check(&self, origin: &str, now: u64) -> bool {
-        self.origins.get(origin).is_none_or(|state| {
+        self.origin_state(origin).is_none_or(|state| {
             state.hello.is_none_or(|(_, until)| until <= now) && state.next_hello <= now
         })
     }
 
-    pub(super) fn check_finished(&mut self, origin: &str, ask: u64) {
+    pub(super) fn check_finished(&mut self, origin: &str, ask: u64, fast: bool) {
         let after = self.line_clock().saturating_add(HELLO_FLOOR_MS);
-        if let Some(state) = self.origins.get_mut(origin)
-            && state.hello.is_some_and(|(id, _)| id == ask)
-        {
+        let state = self.origin_state_mut(origin);
+        if state.hello.is_some_and(|(id, _)| id == ask) {
             state.hello = None;
-            state.next_hello = state.next_hello.max(after);
+            if !fast {
+                state.next_hello = state.next_hello.max(after);
+            }
         }
     }
 
     pub(super) fn check_later(&mut self, origin: &str, due: u64) {
-        let state = self.origins.entry(origin.to_owned()).or_default();
+        let state = self.origin_state_mut(origin);
         state.verify_due = Some(state.verify_due.map_or(due, |before| before.min(due)));
     }
 
@@ -114,10 +125,10 @@ impl Client {
         for origin in due {
             let Some(live) = self.live.as_ref() else { return };
             if live.flight.len() >= FLIGHT_MAX {
-                self.origins.get_mut(&origin).unwrap().next_hello = now.saturating_add(HELLO_FLOOR_MS);
+                self.origin_state_mut(&origin).next_hello = now.saturating_add(HELLO_FLOOR_MS);
                 continue;
             }
-            let state = self.origins.get_mut(&origin).unwrap();
+            let state = self.origin_state_mut(&origin);
             let purpose = if state.ending.is_some() {
                 Purpose::Verify { origin: origin.clone() }
             } else {
@@ -130,10 +141,18 @@ impl Client {
 
     #[cfg(test)]
     pub(super) fn check_scheduled(&self, origin: &str) -> bool {
-        self.origins.get(origin).is_some_and(|state| {
-            state.hello.is_some_and(|(_, until)| until > self.line_clock())
-                || state.verify_due.is_some()
-        }) || (self.active_origin() == Some(origin) && self.recheck_due().is_some())
+        let now = self.line_clock();
+        let wake = self.next_line_ms();
+        self.origin_state(origin).is_some_and(|state| {
+            state.hello.is_some_and(|(id, until)| until > now && self.live.as_ref().is_some_and(|live| {
+                live.flight.iter().any(|flight| flight.id == id && flight.epoch == state.epoch)
+            })) || state.verify_due.is_some_and(|due| {
+                let due = due.max(state.next_hello);
+                due > now && wake.is_some_and(|wake| wake <= due)
+            })
+        }) || (self.active_origin() == Some(origin) && self.recheck_due().is_some_and(|due| {
+            due > now && wake.is_some_and(|wake| wake <= due)
+        }))
     }
 
     pub(super) fn confirmation_wake(&self) -> Option<u64> {
@@ -151,8 +170,10 @@ impl Client {
 
     pub(super) fn expire_quiet_origins(&mut self) {
         let now = self.line_clock();
-        for state in self.origins.values_mut() {
-            state.expire_quiet(now);
+        let quiet: Vec<_> = self.origins.iter().filter(|(_, state)| state.quiet(now))
+            .map(|(origin, _)| origin.clone()).collect();
+        for origin in quiet {
+            self.invalidate(&origin);
         }
     }
 
@@ -176,6 +197,12 @@ impl Client {
         if let Some(origin) = self.expired_line_origin() {
             self.invalidate(&origin);
         }
-        self.waits_for(ask)
+        if !self.waits_for(ask) {
+            return false;
+        }
+        if let Some(flight) = self.live.as_mut().and_then(|live| live.flight.iter_mut().find(|flight| flight.id == ask)) {
+            flight.granted = true;
+        }
+        true
     }
 }

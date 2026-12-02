@@ -27,6 +27,8 @@
 //! parent checks the current origin epoch under the account lock. It answers `G` and
 //! keeps the lock until the child's first TLS write attempt reports back, or aborts that
 //! child at the first-write deadline. EOF or `N` in place of `G` sends nothing.
+//! The grant covers the first transmit. The rest of the request, including its body,
+//! goes over the same TLS connection.
 //!
 //! **One deadline, the ask's own**, given to its process too (MUST 8): every phase in it is
 //! held to what is left of it (the connection to at most eight seconds of it), and the
@@ -36,7 +38,7 @@
 //! password or a session) is in memory wiped when it is let go of (`Zeroizing`), and in the
 //! ask's process, which ends with it.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,13 +127,16 @@ pub fn allowed(get: bool, url: &str, authorization: Option<&str>) -> bool {
     known && proto::plain(path).is_ok() && session_ok
 }
 
-/// Sends one request and waits for it, at most `deadline` from now; `grant` is asked
-/// immediately before its first byte goes (on this thread). On a thread of the caller's,
-/// never the window's.
 const FIRST_WRITE: Duration = Duration::from_millis(50);
 const FIRST_WRITE_ACK: Duration = Duration::from_millis(100);
 
-pub fn send(request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn FnMut()) -> bool) -> Answer {
+/// The grant covers the first TLS transmit. Any remaining request bytes, including the
+/// body, follow on the same connection. The supervisor reports the response identity
+/// before reading the body and stops a request the account machine has retired.
+pub fn send(
+    request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn FnMut()) -> bool,
+    active: &dyn Fn() -> bool, identified: &dyn Fn(proto::BackendId),
+) -> Answer {
     let began = Instant::now();
     let failed = |how| Err(Unsent::Failed(how));
     if !allowed(request.get, request.url, request.authorization) || request.max_body > account::BODY_MAX_BYTES {
@@ -185,6 +190,7 @@ pub fn send(request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn F
     });
     let (asked, asking) = std::sync::mpsc::channel::<()>();
     let (attempted, attempt) = std::sync::mpsc::channel::<()>();
+    let (headed, head) = std::sync::mpsc::channel();
     let (sent, answer) = std::sync::mpsc::channel::<Option<Zeroizing<Vec<u8>>>>();
     let reader = std::thread::Builder::new().name("nexus-ask-out".into()).spawn(move || {
         let mut ask = [0u8; 2];
@@ -199,6 +205,13 @@ pub fn send(request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn F
             return;
         }
         let _ = attempted.send(());
+        let mut stdout = std::io::BufReader::new(stdout);
+        let mut identity = Vec::new();
+        let stamp = (&mut stdout).take(33).read_until(b'\n', &mut identity)
+            .ok().and_then(|_| identity.strip_suffix(b"\n")).and_then(parse_backend);
+        if let Some(Some(id)) = stamp {
+            let _ = headed.send(id);
+        }
         let mut bytes = Zeroizing::new(Vec::new());
         let read = (&mut stdout).take(REQUEST_MAX as u64 + 1).read_to_end(&mut bytes);
         let _ = sent.send((read.is_ok() && bytes.len() <= REQUEST_MAX).then_some(bytes));
@@ -210,6 +223,10 @@ pub fn send(request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn F
     let mut decided = Some(decided);
     let mut granted = None;
     let status = loop {
+        if !active() {
+            kill(number);
+            return Err(Unsent::Refused);
+        }
         if asking.try_recv().is_ok()
             && let Some(decided) = decided.take()
         {
@@ -225,7 +242,8 @@ pub fn send(request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn F
                     complete = attempt.recv_timeout(left).is_ok();
                 }
                 if !complete {
-                    abort_first_write(number);
+                    // Terminate and wait with a bound before the grant lock is released.
+                    kill(number);
                 }
             });
             granted = Some(go);
@@ -233,7 +251,6 @@ pub fn send(request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn F
                 let _ = decided.send(false);
                 note(format_args!("ask {number} not granted"));
             } else if !complete {
-                kill(number);
                 return failed(How::Timeout);
             }
         }
@@ -255,7 +272,13 @@ pub fn send(request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn F
             }
         }
         drop(running);
-        std::thread::sleep(Duration::from_millis(10));
+        // Waiting on the header wakes the supervisor immediately when it arrives.
+        let poll = Duration::from_millis(10);
+        match head.recv_timeout(poll) {
+            Ok(id) => identified(id),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(poll),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
     };
     note(format_args!("ask {number} ended {:?}", status.code()));
     if granted == Some(false) {
@@ -282,20 +305,16 @@ pub fn send(request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn F
             return failed(How::Cut);
         }
     };
+    // The helper can exit between polls. The reader sends the head before it sends
+    // the completed reply, so this drain also precedes the answer in that case.
+    if let Ok(id) = head.try_recv() {
+        identified(id);
+    }
     let read = read_reply(&bytes, request.max_body);
     if read.is_none() {
         note(format_args!("ask {number} answer of {} bytes not an answer", bytes.len()));
     }
     read.ok_or(Unsent::Failed(How::Cut))
-}
-
-// Cancel the process before releasing the account lock. Polling to reap it
-// happens outside that lock.
-fn abort_first_write(number: u64) {
-    let mut running = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, child)) = running.iter_mut().find(|(id, _)| *id == number) {
-        let _ = child.kill();
-    }
 }
 
 fn kill(number: u64) {
@@ -573,6 +592,13 @@ fn fetch(get: bool, url: &str, authorization: Option<&str>, body: &[u8], max_bod
     };
     let status = response.status().as_u16();
     let backend = response_backend(response.headers()).map_err(|()| FAILED_CUT)?;
+    {
+        let mut out = std::io::stdout().lock();
+        let identity = backend.map(|id| id.to_hex()).unwrap_or_default();
+        if writeln!(out, "{identity}").is_err() || out.flush().is_err() {
+            return Err(FAILED_CUT);
+        }
+    }
     // `hello`'s answer is the backend's only with 200: any other's body is never read. A
     // call's refusals come with statuses of their own and a small body (design 7.1), read
     // whole as any answer is. A redirect's body is never read: it is not followed, and it
