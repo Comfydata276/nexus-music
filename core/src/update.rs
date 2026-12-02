@@ -196,14 +196,19 @@ pub fn is_installer(name: &str) -> bool {
     WINDOWS.looks_like_file(name)
 }
 
+/// The largest version code Android accepts.
+pub const ANDROID_MAX_VERSION_CODE: u32 = 2_100_000_000;
+
 /// The phone's version code for a version: major x 1,000,000 + minor x 1,000 + patch. None
-/// when the minor or patch is 1,000 or more (it would collide) or it does not fit. The
-/// phone's build computes the same number, and checks a downloaded APK's code is this one.
+/// when the minor or patch is 1,000 or more (it would collide), or the code is above Android's
+/// limit (`ANDROID_MAX_VERSION_CODE`: such a release could never be installed, and offering it
+/// would hide the real ones). The phone's build computes the same number, and checks a
+/// downloaded APK's code is this one. Windows never asks for one.
 pub fn version_code((major, minor, patch): Version) -> Option<u32> {
     if minor >= 1_000 || patch >= 1_000 {
         return None;
     }
-    major.checked_mul(1_000_000)?.checked_add(minor * 1_000 + patch)
+    major.checked_mul(1_000_000)?.checked_add(minor * 1_000 + patch).filter(|code| *code <= ANDROID_MAX_VERSION_CODE)
 }
 
 /// One asset of a release as GitHub lists it.
@@ -305,6 +310,240 @@ pub fn choose(project: &Project<'_>, listed: &[Listed<'_>], installed: &str, bet
         }
     }
     best
+}
+
+/// The three rate-limit headers read from a release metadata response.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RateLimitHeaders<'a> {
+    pub remaining: Option<&'a str>,
+    pub reset: Option<&'a str>,
+    pub retry_after: Option<&'a str>,
+}
+
+const MAX_RATE_LIMIT_SECONDS: i64 = 3600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimit {
+    until: i64,
+}
+
+impl RateLimit {
+    /// The first instant a check may be sent again, in Unix seconds.
+    pub fn until(self) -> i64 {
+        self.until
+    }
+
+    /// Formats the deadline in the device's local time. Round up to a whole minute
+    /// so the time shown cannot ask the listener to try too soon.
+    pub fn message(self, local_time: impl FnOnce(i64) -> String) -> String {
+        let minute = self.until.saturating_add((60 - self.until.rem_euclid(60)) % 60);
+        format!(
+            "GitHub is limiting requests from your network just now. Try again after {}.",
+            local_time(minute),
+        )
+    }
+}
+
+fn header_seconds(value: Option<&str>) -> Option<i64> {
+    let value = value?.trim();
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// Interpret a release metadata response at `now` (Unix seconds). A 403 or 429
+/// needs an exhausted quota or a Retry-After header. Use the longer hint when
+/// both apply, capped at one hour. Reset is relevant only for an exhausted quota.
+/// When neither hint gives a future time, wait one minute before asking again.
+pub fn rate_limit(status: u16, headers: RateLimitHeaders<'_>, now: i64) -> Option<RateLimit> {
+    let exhausted = header_seconds(headers.remaining) == Some(0);
+    if !matches!(status, 403 | 429) || (!exhausted && headers.retry_after.is_none()) {
+        return None;
+    }
+    let retry = header_seconds(headers.retry_after).map(|seconds| now.saturating_add(seconds));
+    let reset = exhausted.then(|| header_seconds(headers.reset)).flatten();
+    let until = retry.max(reset).filter(|until| *until > now)
+        .unwrap_or_else(|| now.saturating_add(60))
+        .min(now.saturating_add(MAX_RATE_LIMIT_SECONDS));
+    Some(RateLimit { until })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckDecision {
+    Request,
+    Skip,
+    Show(RateLimit),
+}
+
+/// The effective hold after a real HTTP reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedRateLimit {
+    pub limit: RateLimit,
+    /// The reply established or extended the hold.
+    pub changed: bool,
+}
+
+/// In-memory hold shared by all update channels and triggers for this run of the app.
+#[derive(Debug, Default)]
+pub struct CheckBackoff {
+    limit: Option<RateLimit>,
+    retry_automatic: bool,
+}
+
+impl CheckBackoff {
+    fn active_limit(&self, now: i64) -> Option<RateLimit> {
+        // A clock set back beyond the bound expires the hold too.
+        self.limit.filter(|limit| limit.until() > now && limit.until() <= now.saturating_add(MAX_RATE_LIMIT_SECONDS))
+    }
+
+    pub fn check(&mut self, now: i64, manual: bool) -> CheckDecision {
+        self.limit = self.active_limit(now);
+        match self.limit {
+            Some(limit) if manual => CheckDecision::Show(limit),
+            Some(_) => CheckDecision::Skip,
+            None => CheckDecision::Request,
+        }
+    }
+
+    /// Record a real limited reply. An overlapping response can extend the hold.
+    /// Only an automatic reply can create a retry, and it follows the effective deadline.
+    pub fn remember(&mut self, limit: RateLimit, now: i64, manual: bool) -> RecordedRateLimit {
+        let previous = self.active_limit(now);
+        let limit = previous.filter(|previous| previous.until() > limit.until()).unwrap_or(limit);
+        self.limit = Some(limit);
+        self.retry_automatic |= !manual;
+        RecordedRateLimit { limit, changed: previous != Some(limit) }
+    }
+
+    /// The pending automatic retry's Unix time. If the hold expired, it is due now.
+    pub fn automatic_retry_at(&self, now: i64) -> Option<i64> {
+        self.retry_automatic.then(|| self.active_limit(now).map_or(now, RateLimit::until))
+    }
+
+    /// Consume the due retry once, whether the timer fires or another automatic check starts.
+    pub fn take_automatic_retry(&mut self, now: i64) -> bool {
+        let due = self.automatic_retry_at(now) == Some(now);
+        if due {
+            self.retry_automatic = false;
+        }
+        due
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn exhausted_quota_uses_the_reset_time() {
+        let headers = RateLimitHeaders { remaining: Some("0"), reset: Some("1800000120"), retry_after: None };
+        assert_eq!(rate_limit(403, headers, NOW).unwrap().until(), NOW + 120);
+        assert_eq!(rate_limit(200, headers, NOW), None);
+    }
+
+    #[test]
+    fn retry_after_can_signal_a_limit_with_quota_remaining() {
+        let headers = RateLimitHeaders { remaining: Some("3"), reset: Some("1800000900"), retry_after: Some("30") };
+        for status in [403, 429] {
+            assert_eq!(rate_limit(status, headers, NOW).unwrap().until(), NOW + 30);
+        }
+        let exhausted = RateLimitHeaders { remaining: Some("0"), ..headers };
+        assert_eq!(rate_limit(429, exhausted, NOW).unwrap().until(), NOW + 900);
+    }
+
+    #[test]
+    fn a_status_without_a_rate_limit_signal_is_unchanged() {
+        for remaining in [None, Some("5"), Some("unknown")] {
+            let headers = RateLimitHeaders { remaining, reset: Some("1800000060"), retry_after: None };
+            assert_eq!(rate_limit(403, headers, NOW), None);
+            assert_eq!(rate_limit(429, headers, NOW), None);
+        }
+    }
+
+    #[test]
+    fn a_past_reset_uses_the_fallback_and_distant_hints_are_capped() {
+        let headers = RateLimitHeaders { remaining: Some("0"), reset: Some("1799999999"), retry_after: None };
+        assert_eq!(rate_limit(403, headers, NOW).unwrap().until(), NOW + 60);
+        let headers = RateLimitHeaders { reset: Some("1800086400"), ..headers };
+        assert_eq!(rate_limit(403, headers, NOW).unwrap().until(), NOW + 3600);
+        let headers = RateLimitHeaders { retry_after: Some("9223372036854775807"), ..Default::default() };
+        assert_eq!(rate_limit(429, headers, NOW).unwrap().until(), NOW + 3600);
+    }
+
+    #[test]
+    fn confirmed_limits_with_unusable_timing_wait_one_minute() {
+        for hint in [None, Some("bad"), Some("-62"), Some(""), Some("999999999999999999999")] {
+            let headers = RateLimitHeaders { remaining: Some("0"), reset: hint, retry_after: hint };
+            assert_eq!(rate_limit(403, headers, NOW).unwrap().until(), NOW + 60);
+        }
+        let headers = RateLimitHeaders { retry_after: Some("bad"), ..Default::default() };
+        assert_eq!(rate_limit(429, headers, NOW).unwrap().until(), NOW + 60);
+    }
+
+    #[test]
+    fn both_triggers_wait_until_the_deadline_and_a_restart_forgets() {
+        let mut backoff = CheckBackoff::default();
+        let headers = RateLimitHeaders { retry_after: Some("119"), ..Default::default() };
+        let limit = rate_limit(429, headers, NOW).unwrap();
+        backoff.remember(limit, NOW, true);
+        let earlier = rate_limit(429, headers, NOW - 1).unwrap();
+        assert_eq!(backoff.remember(earlier, NOW, true).limit, limit);
+        let until = limit.until();
+        assert_eq!(backoff.check(until - 1, false), CheckDecision::Skip);
+        assert_eq!(backoff.check(until - 1, true), CheckDecision::Show(limit));
+        for manual in [false, true] {
+            assert_eq!(backoff.check(until, manual), CheckDecision::Request);
+            assert_eq!(backoff.check(until + 1, manual), CheckDecision::Request);
+            assert_eq!(CheckBackoff::default().check(until - 1, manual), CheckDecision::Request);
+        }
+        assert_eq!(limit.message(|at| {
+            assert_eq!(at, NOW + 120);
+            "10:28 pm".to_string()
+        }), "GitHub is limiting requests from your network just now. Try again after 10:28 pm.");
+    }
+
+    #[test]
+    fn only_a_limited_automatic_check_owes_one_retry_at_the_effective_deadline() {
+        let mut backoff = CheckBackoff::default();
+        let limited = |seconds| rate_limit(429, RateLimitHeaders { retry_after: Some(seconds), ..Default::default() }, NOW).unwrap();
+        let first = limited("120");
+        assert!(backoff.remember(first, NOW, true).changed);
+        assert_eq!(backoff.automatic_retry_at(NOW), None);
+        assert!(!backoff.remember(first, NOW, false).changed);
+        assert_eq!(backoff.automatic_retry_at(NOW), Some(first.until()));
+        assert!(!backoff.take_automatic_retry(first.until() - 1));
+
+        let later = limited("180");
+        assert!(backoff.remember(later, NOW, true).changed);
+        assert!(!backoff.remember(first, NOW, false).changed);
+        assert_eq!(backoff.automatic_retry_at(first.until()), Some(later.until()));
+        assert!(backoff.take_automatic_retry(later.until()));
+        assert!(!backoff.take_automatic_retry(later.until()));
+        assert_eq!(backoff.automatic_retry_at(later.until()), None);
+
+        let next = rate_limit(429, RateLimitHeaders { retry_after: Some("120"), ..Default::default() }, later.until()).unwrap();
+        assert!(backoff.remember(next, later.until(), false).changed);
+        assert_eq!(backoff.automatic_retry_at(later.until()), Some(next.until()));
+    }
+
+    #[test]
+    fn a_clock_rollback_past_the_bound_expires_the_hold() {
+        let mut backoff = CheckBackoff::default();
+        let limit = rate_limit(429, RateLimitHeaders { retry_after: Some("3600"), ..Default::default() }, NOW).unwrap();
+        backoff.remember(limit, NOW, false);
+        assert_eq!(backoff.check(NOW, true), CheckDecision::Show(limit));
+        let rolled_back = NOW - 86400;
+        assert_eq!(backoff.automatic_retry_at(rolled_back), Some(rolled_back));
+        assert_eq!(backoff.check(rolled_back, true), CheckDecision::Request);
+        assert_eq!(backoff.check(rolled_back, false), CheckDecision::Request);
+        assert_eq!(backoff.check(NOW, true), CheckDecision::Request);
+        assert!(backoff.take_automatic_retry(rolled_back));
+        let fresh = rate_limit(429, RateLimitHeaders { retry_after: Some("120"), ..Default::default() }, rolled_back).unwrap();
+        assert_eq!(backoff.remember(fresh, rolled_back, true), RecordedRateLimit { limit: fresh, changed: true });
+    }
 }
 
 /// An offer on screen: its version, whether it is a beta, and a number of its own, so a
@@ -866,8 +1105,12 @@ mod project_tests {
     fn version_codes_and_a_tag_without_one_is_passed_over() {
         assert_eq!(version_code((0, 9, 2)), Some(9_002));
         assert_eq!(version_code((1, 2, 3)), Some(1_002_003));
-        assert_eq!(version_code((4294, 967, 295)), Some(u32::MAX));
-        assert_eq!(version_code((4294, 967, 296)), None, "one more does not fit");
+        // Android's largest version code is 2,100,000,000: a tag above it (v2200.0.0) would be
+        // offered and refused for ever, hiding real releases (the updater's review).
+        assert_eq!(version_code((2100, 0, 0)), Some(ANDROID_MAX_VERSION_CODE));
+        assert_eq!(version_code((2100, 0, 1)), None, "above Android's limit");
+        assert_eq!(version_code((2200, 0, 0)), None);
+        assert_eq!(version_code((4294, 967, 295)), None);
         assert_eq!(version_code((0, 1000, 0)), None);
         assert_eq!(version_code((0, 1, 1000)), None);
         assert_eq!(version_code((4295, 0, 0)), None, "does not fit");

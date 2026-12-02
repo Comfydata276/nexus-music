@@ -904,3 +904,46 @@ fn offline_off_opens_the_line_at_once_with_the_damping_reset() {
     let due = client.line_look().reopen_at.unwrap();
     assert!(due - at <= line::REOPEN_FIRST_MS, "the damping from before Offline is gone: {} ms", due - at);
 }
+
+/// C37 R5: a refusal that will not change by itself (C28) shows its reason in Connect at once
+/// (an answer, not a loss: no hold), until the line opens again; the app's record gets its status
+/// and whether it was the Nexus server's own refusal or something in front of it.
+#[test]
+fn c37_a_refused_line_says_so_in_connect_and_is_recorded() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, scope, false, u64::MAX));
+    // A front's 403 page (Cloudflare, a proxy): not the server's own answer.
+    assert!(client.waits_for_line(first, 5).is_some());
+    drive(&mut client, 5, LineEvent::Rejected { line: first.line, status: 403, body: AnswerBody::new(b"<html>403 Forbidden</html>".to_vec()) });
+    assert_eq!(client.connect_shows(false), ConnectShows::Reason(ConnectReason::Refused), "at once, not held");
+    assert_eq!(ConnectReason::Refused.words(), "The linking connection was refused by your server or something in front of it. Nexus Music keeps trying, less often each time, up to every 15 minutes.");
+    let refusal = client.line_refusal().unwrap();
+    assert_eq!((refusal.status, refusal.from_server), (403, false));
+    // It keeps trying: a reopen is scheduled; the retry is refused by the server itself.
+    let due = client.line_look().reopen_at.expect("it keeps trying");
+    let retry = opening(&drive(&mut client, due, LineEvent::Tick { scope }));
+    assert_eq!(client.connect_shows(false), ConnectShows::Reason(ConnectReason::Refused), "said while the retry opens");
+    assert!(client.waits_for_line(retry, due + 1).is_some());
+    let ours = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::NotAllowed(account::NotAllowed::Denied))).unwrap();
+    drive(&mut client, due + 1, LineEvent::Rejected { line: retry.line, status: 403, body: AnswerBody::new(ours) });
+    let refusal2 = client.line_refusal().unwrap();
+    assert_eq!((refusal2.status, refusal2.from_server, refusal2.serial), (403, true, refusal.serial + 1));
+    // It opens again: the reason goes.
+    let due = client.line_look().reopen_at.expect("still trying");
+    let third = opening(&drive(&mut client, due, LineEvent::Tick { scope }));
+    ready(&mut client, third, due + 1);
+    assert_eq!(client.connect_shows(false), ConnectShows::Linking);
+    // A 503 is not this kind: it is a loss, retried within a minute, and never this reason.
+    drive(&mut client, due + 2, LineEvent::Closed { line: third.line });
+    let next = client.line_look().reopen_at.unwrap();
+    let fourth = opening(&drive(&mut client, next, LineEvent::Tick { scope }));
+    assert!(client.waits_for_line(fourth, next + 1).is_some());
+    drive(&mut client, next + 1, LineEvent::Rejected { line: fourth.line, status: 503, body: AnswerBody::new(Vec::new()) });
+    assert_ne!(client.connect_shows(false), ConnectShows::Reason(ConnectReason::Refused));
+    assert_eq!(client.line_refusal().unwrap().serial, refusal2.serial, "not recorded as a refusal");
+    // It belongs to the session it was made under, and goes with it (the re-check's note).
+    assert!(client.line_refusal().unwrap().scope.same_session(scope));
+    client.happened(Happened::Pressed(Press::SignOut), &given());
+    assert!(client.line_refusal().is_none(), "not given once signed out, nor to the next account");
+}
