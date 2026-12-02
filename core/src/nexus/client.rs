@@ -1210,6 +1210,9 @@ impl Purpose {
             }
             (Purpose::Verify { origin }, Purpose::Verify { origin: other }) => origin == other,
             (Purpose::App { request, .. }, Purpose::App { request: other, .. }) => request == other,
+            // One force out at a time for each row, not one for all rows: a second row's is
+            // asked, not called unreachable (C36).
+            (Purpose::ForceOut { device, .. }, Purpose::ForceOut { device: other, .. }) => device == other,
             (left, right) => std::mem::discriminant(left) == std::mem::discriminant(right),
         }
     }

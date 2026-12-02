@@ -348,7 +348,13 @@ pub struct LiveDevice {
     /// Steer (today, speaking 2) or one host (speaking 3): [`LiveDevice::one_host`].
     mode: Mode,
     host: Option<one_host::HostSide>,
+    /// What was said, with its kind, its device and its reason, newest last (C36): the app asks
+    /// for it with [`LiveDevice::said`]. A few are kept.
+    said: std::cell::RefCell<VecDeque<crate::link::notice::Said>>,
 }
+
+/// How many recorded notices are kept for the app to ask for (C36).
+const SAID_KEPT: usize = 8;
 
 impl LiveDevice {
     pub fn new(here: Here) -> Self {
@@ -356,8 +362,42 @@ impl LiveDevice {
             here, rule: Rule::default(), session: None, newest_line: None,
             selection: None, pending: None, adoption: None, pull: None,
             loaded_pull: None, mark: None, last_mark: 0,
-            mode: Mode::Steer, host: None,
+            mode: Mode::Steer, host: None, said: Default::default(),
         }
+    }
+
+    /// C36: what core recorded when it said `words` (`LiveEffect::Say`): its kind, the device it
+    /// is about, and a refusal's reason. Taken once; a notice with nothing recorded comes back
+    /// as [`Said::plain`](crate::link::notice::Said::plain).
+    /// The app takes each `Say` in order, so the oldest record with these words is its own
+    /// (two notices with the same words in one batch keep their own records).
+    pub fn said(&mut self, words: &str) -> crate::link::notice::Said {
+        let mut said = self.said.borrow_mut();
+        match said.iter().position(|said| said.words == words) {
+            Some(at) => said.remove(at).expect("found"),
+            None => crate::link::notice::Said::plain(words),
+        }
+    }
+
+    /// Says `words` about the device `about` (named `name`), recording why (C36).
+    pub(super) fn say_about(&self, words: String, about: DeviceId, name: &str, reason: Option<crate::link::notice::Reason>,
+        out: &mut Vec<LiveEffect>) {
+        out.push(self.say_move(words, Some(about), name, reason));
+    }
+
+    /// The `Say` for `words`, recorded with its device, name and reason (C36): every way a move
+    /// can end, in either direction, goes through here.
+    pub(super) fn say_move(&self, words: String, about: Option<DeviceId>, name: &str, reason: Option<crate::link::notice::Reason>) -> LiveEffect {
+        let mut said = crate::link::notice::Said::plain(&words);
+        said.about = about;
+        said.name = name.to_owned();
+        said.reason = reason;
+        let mut kept = self.said.borrow_mut();
+        if kept.len() == SAID_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(said);
+        LiveEffect::Say(words)
     }
 
     /// How this device speaks: steer mode is [`SPEAKS`], one-host mode 3.
@@ -462,7 +502,7 @@ impl LiveDevice {
         out
     }
 
-    fn retire_peer(&self, mut peer: Peer, out: &mut Vec<LiveEffect>) {
+    fn retire_peer(&mut self, mut peer: Peer, out: &mut Vec<LiveEffect>) {
         Self::drop_waiting(&mut peer, out);
         for (nonce, reply, tapped) in peer.unresolved.drain(..) {
             self.resolved_press(nonce, peer.device, reply, true, tapped);
@@ -505,13 +545,13 @@ impl LiveDevice {
         if self.pull.as_ref().is_some_and(|pull| self.peer(pull.id.peer).is_none())
             && let Some(pull) = self.pull.take()
         {
-            out.push(LiveEffect::Say(words::queue_never_came(&pull.name)));
+            out.push(self.say_move(words::queue_never_came(&pull.name), Some(pull.id.peer.device), &pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
         }
         if self.loaded_pull.as_ref().is_some_and(|pull| self.peer(pull.pull.id.peer).is_none())
             && let Some(pull) = self.loaded_pull.take()
         {
             self.rule.done(pull.waiting);
-            out.push(LiveEffect::Say(words::pull_line_lost(&pull.pull.name)));
+            out.push(self.say_move(words::pull_line_lost(&pull.pull.name), Some(pull.pull.id.peer.device), &pull.pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
         }
         if self.mark.as_ref().is_some_and(|mark| self.peer(mark.handoff.id().peer).is_none())
             && let Some(mark) = self.mark.take()
@@ -1411,7 +1451,7 @@ impl LiveDevice {
             self.let_go();
         } else {
             let note = if continuing { words::queue_never_came(&name) } else { words::steering_presses_dropped(&name, 1) };
-            out.push(LiveEffect::Say(note));
+            out.push(self.say_move(note, Some(target.device), &name, Some(crate::link::notice::Reason::here("not-sent"))));
         }
     }
 
@@ -1428,13 +1468,13 @@ impl LiveDevice {
         }
         if let Some(heard) = &peer.state {
             if heard.state.speaks != self.speaks() {
-                return Some(vec![LiveEffect::Say(words::update_to_move(&peer.name, heard.state.speaks, self.here))]);
+                return Some(vec![self.say_move(words::update_to_move(&peer.name, heard.state.speaks, self.here), Some(source), &peer.name, Some(crate::link::notice::Reason::here("needs-update")))]);
             }
             if heard.fresh(turn.now_ms) && !heard.state.playing {
                 return None;
             }
         }
-        let Some(nonce) = nonce else { return Some(vec![LiveEffect::Say(words::no_random(self.here))]) };
+        let Some(nonce) = nonce else { return Some(vec![self.say_move(words::no_random(self.here), Some(source), "", Some(crate::link::notice::Reason::here("no-random")))]) };
         self.catch_up(turn);
         let player = self.player_version(turn.player.facts().queue_number);
         let mut out = Vec::new();
@@ -1486,7 +1526,7 @@ impl LiveDevice {
         out
     }
 
-    fn unsent(&self, sent: Sent, not_delivered: bool, out: &mut Vec<LiveEffect>) {
+    fn unsent(&mut self, sent: Sent, not_delivered: bool, out: &mut Vec<LiveEffect>) {
         if !sent.purpose.reads() {
             self.resolved_press(sent.id.nonce, sent.id.peer.device, if not_delivered { Reply::NotDelivered } else { Reply::NoAnswer },
                 sent.starts, sent.tapped.clone());
@@ -1499,17 +1539,23 @@ impl LiveDevice {
             Outcome::Unknown
         };
         let note = match sent.purpose {
-            Purpose::Give { name, sent, left, .. } => Some(words::gave(
+            Purpose::Give { name, sent, left, .. } => Some((words::gave(
                 if not_delivered { Gave::NotReached } else { Gave::Unknown }, &name, left, sent, self.here,
-            )),
-            Purpose::Pull { name, .. } => Some(words::queue_never_came(&name)),
-            Purpose::StopGiver { name, .. } => Some(words::took(outcome, &name)),
+            ), name)),
+            Purpose::Pull { name, .. } => Some((words::queue_never_came(&name), name)),
+            Purpose::StopGiver { name, .. } => Some((words::took(outcome, &name), name)),
             Purpose::Pause(name) | Purpose::Command(name) | Purpose::Add { name, .. }
-            | Purpose::PlayThere { name, .. } => Some(words::outcome(outcome, &name)),
+            | Purpose::PlayThere { name, .. } => Some((words::outcome(outcome, &name), name)),
             _ => None,
         };
-        if let Some(note) = note {
-            out.push(LiveEffect::Say(note));
+        // (Not delivered: the server said so. No answer: a time limit here ran out, C36.)
+        let reason = if not_delivered {
+            crate::link::notice::Reason::server("not-delivered")
+        } else {
+            crate::link::notice::Reason::here("no-answer")
+        };
+        if let Some((note, name)) = note {
+            self.say_about(note, sent.id.peer.device, &name, Some(reason), out);
         }
     }
 
@@ -1543,7 +1589,10 @@ impl LiveDevice {
                     Gave::StartedLate
                 };
                 out.push(LiveEffect::Answered { id, answer });
-                out.push(LiveEffect::Say(words::gave(gave, name, *left, *songs, self.here)));
+                let reason = crate::link::notice::Reason::here(if gave == Gave::StartedLate { "started-late" } else { "this-changed" });
+                let words = words::gave(gave, name, *left, *songs, self.here);
+                let name = name.clone();
+                self.say_about(words, id.peer.device, &name, Some(reason), &mut out);
             } else {
                 if let Some(peer) = self.peer_mut(id.peer) && (!look || peer.outgoing.is_none()) {
                     Self::drop_waiting_for(peer, &mut out, Reply::NoAnswer);
@@ -1641,19 +1690,29 @@ impl LiveDevice {
                     let handoff = Handoff::Give { id, giving, name, sent: songs, left };
                     self.begin_mark(handoff, player, sent.until_ms, turn, &mut out);
                 } else {
-                    out.push(LiveEffect::Say(words::gave(gave, &name, left, songs, self.here)));
+                    // (C36) Who decided it: an "already so" answer proves no move (decided
+                    // here); a refusal is the other device's own; the rest are times here.
+                    let reason = match (answer, gave) {
+                        (Some(LiveAnswer::AlreadySo), _) => crate::link::notice::Reason::here("already-so"),
+                        (_, Gave::Stayed(why)) => crate::link::notice::Reason::device(why),
+                        (_, Gave::StartedLate) => crate::link::notice::Reason::here("started-late"),
+                        (_, Gave::StartedAndThisChanged) => crate::link::notice::Reason::here("this-changed"),
+                        (_, Gave::NotReached) => crate::link::notice::Reason::server("not-delivered"),
+                        _ => crate::link::notice::Reason::here("no-answer"),
+                    };
+                    let words = words::gave(gave, &name, left, songs, self.here);
+                    self.say_about(words, id.peer.device, &name, Some(reason), &mut out);
                 }
             }
-            Purpose::Pause(name) => out.push(LiveEffect::Say(if outcome == Outcome::Done {
-                words::paused(&name)
-            } else {
-                words::outcome(outcome, &name)
-            })),
+            Purpose::Pause(name) => {
+                let words = if outcome == Outcome::Done { words::paused(&name) } else { words::outcome(outcome, &name) };
+                self.say_about(words, id.peer.device, &name, refused_by(outcome), &mut out);
+            }
             Purpose::StopGiver { name, continuing } => {
                 if outcome == Outcome::Done && let Some(id) = continuing {
                     out.push(LiveEffect::Continued(id));
                 }
-                out.push(LiveEffect::Say(words::took(outcome, &name)));
+                self.say_about(words::took(outcome, &name), id.peer.device, &name, refused_by(outcome), &mut out);
             }
             Purpose::Add { name, requested, sent } if matches!(answer, Some(LiveAnswer::Added(_))) => {
                 if let Some(LiveAnswer::Added(count)) = answer {
@@ -1664,7 +1723,7 @@ impl LiveDevice {
                 out.push(LiveEffect::Say(words::sent_part_of_list(sent, sent + left, &name)));
             }
             Purpose::Command(name) | Purpose::Add { name, .. } | Purpose::PlayThere { name, .. } if outcome != Outcome::Done => {
-                out.push(LiveEffect::Say(words::outcome(outcome, &name)));
+                self.say_about(words::outcome(outcome, &name), id.peer.device, &name, refused_by(outcome), &mut out);
             }
             _ => {}
         }
@@ -1758,15 +1817,15 @@ impl LiveDevice {
         self.catch_up(turn);
         // (In one-host mode the selection is the host being followed, not a choice here.)
         if player != self.player_version(turn.player.facts().queue_number) || (self.selection.is_some() && !self.one_host_mode()) {
-            out.push(LiveEffect::Say(words::chosen_here_meanwhile(&name)));
+            out.push(self.say_move(words::chosen_here_meanwhile(&name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::here("this-changed"))));
             return;
         }
         let Some(mut state) = state else {
-            out.push(LiveEffect::Say(words::queue_never_came(&name)));
+            out.push(self.say_move(words::queue_never_came(&name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::device_state("no-state"))));
             return;
         };
         if state.speaks != self.speaks() {
-            out.push(LiveEffect::Say(words::update_to_move(&name, state.speaks, self.here)));
+            out.push(self.say_move(words::update_to_move(&name, state.speaks, self.here), Some(id.peer.device), &name, Some(crate::link::notice::Reason::here("needs-update"))));
             return;
         }
         if continuing && !state.playing {
@@ -1775,11 +1834,12 @@ impl LiveDevice {
         }
         // One-host mode takes a paused host's music too, and holds it (4.7).
         if state.busy || (!state.playing && !self.one_host_mode()) {
-            out.push(LiveEffect::Say(words::cannot_get_playing_queue(&name)));
+            let cause = if state.busy { "busy" } else { "not-playing" };
+            out.push(self.say_move(words::cannot_get_playing_queue(&name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::device_state(cause))));
             return;
         }
         let Some(handed) = state.queue.take().filter(|handed| !handed.songs.is_empty()) else {
-            out.push(LiveEffect::Say(words::cannot_get_playing_queue(&name)));
+            out.push(self.say_move(words::cannot_get_playing_queue(&name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::device_state("empty"))));
             return;
         };
         let source = state.against;
@@ -1798,21 +1858,23 @@ impl LiveDevice {
         let Some(pull) = self.pull.take_if(|pull| pull.id == id) else { return out };
         self.catch_up(turn);
         let before = turn.player.facts().queue_number;
+        let device = Some(id.peer.device);
         if !self.authorized(id.peer, turn) || turn.now_ms.saturating_sub(pull.pressed_ms) >= MOVE_MS {
-            out.push(LiveEffect::Say(words::queue_never_came(&pull.name)));
+            let reason = if self.authorized(id.peer, turn) { crate::link::notice::Reason::here("too-late") } else { crate::link::notice::Reason::server("device-gone") };
+            out.push(self.say_move(words::queue_never_came(&pull.name), device, &pull.name, Some(reason)));
             return out;
         }
         if self.player_version(before) != pull.player || (self.selection.is_some() && !self.one_host_mode()) {
-            out.push(LiveEffect::Say(words::chosen_here_meanwhile(&pull.name)));
+            out.push(self.say_move(words::chosen_here_meanwhile(&pull.name), device, &pull.name, Some(crate::link::notice::Reason::here("this-changed"))));
             return out;
         }
         let (songs, begin) = known(library, &pull.handed.songs, 0, pull.handed.queued);
         if songs.is_empty() {
-            out.push(LiveEffect::Say(words::none_of_those_songs(&pull.name, self.here)));
+            out.push(self.say_move(words::none_of_those_songs(&pull.name, self.here), device, &pull.name, Some(crate::link::notice::Reason::here("not-in-library"))));
             return out;
         }
         if !self.authorized(id.peer, turn) {
-            out.push(LiveEffect::Say(words::queue_never_came(&pull.name)));
+            out.push(self.say_move(words::queue_never_came(&pull.name), device, &pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
             return out;
         }
         let adopt = Adopt {
@@ -1823,7 +1885,7 @@ impl LiveDevice {
         turn.player.carry_out(&command, &Ready::Queue(songs, begin), Who::Here);
         let queue = turn.player.facts().queue_number;
         if queue == before {
-            out.push(LiveEffect::Say(words::could_not_load_here(&pull.name, self.here)));
+            out.push(self.say_move(words::could_not_load_here(&pull.name, self.here), device, &pull.name, Some(crate::link::notice::Reason::here("could-not-load"))));
             return out;
         }
         if self.one_host_mode() {
@@ -1888,8 +1950,12 @@ impl LiveDevice {
         if mark.written {
             out.push(LiveEffect::UndoMark(mark.key));
         }
+        let device = mark.handoff.id().peer.device;
         match mark.handoff {
-            Handoff::Give { name, .. } => out.push(LiveEffect::Say(words::started_and_kept_playing(&name, self.here))),
+            Handoff::Give { name, .. } => {
+                out.push(self.say_move(words::started_and_kept_playing(&name, self.here), Some(device), &name,
+                    Some(crate::link::notice::Reason::here(crate::link::notice::why_word(why)))));
+            }
             Handoff::Pull(work) => {
                 self.rule.refuse(work.reservation);
                 if turn.is_some_and(|turn| self.still_pending(work.id, turn)) {
@@ -1963,7 +2029,7 @@ impl LiveDevice {
                 } else {
                     words::started_and_kept_playing(&name, self.here)
                 };
-                out.push(LiveEffect::Say(words));
+                self.say_about(words, id.peer.device, &name, Some(crate::link::notice::Reason::here("kept-playing")), &mut out);
             } else {
                 self.abort_mark(mark, Why::Cannot, Some(turn), &mut out);
             }
@@ -1972,7 +2038,7 @@ impl LiveDevice {
         match mark.handoff {
             Handoff::Give { name, sent, left, .. } => {
                 self.steer(id.peer, turn);
-                out.push(LiveEffect::Say(words::gave(Gave::Moved, &name, left, sent, self.here)));
+                out.push(self.say_move(words::gave(Gave::Moved, &name, left, sent, self.here), Some(id.peer.device), &name, None));
             }
             Handoff::Pull(_) if self.still_pending(id, turn) => self.reply_with_state(id, result_of(carried), turn, &mut out),
             Handoff::Pull(_) => {}
@@ -2012,7 +2078,7 @@ impl LiveDevice {
             self.abort_mark(mark, why, Some(turn), &mut out);
         }
         if let Some(pull) = self.pull.take_if(|pull| now.saturating_sub(pull.pressed_ms) >= MOVE_MS) {
-            out.push(LiveEffect::Say(words::queue_never_came(&pull.name)));
+            out.push(self.say_move(words::queue_never_came(&pull.name), Some(pull.id.peer.device), &pull.name, Some(crate::link::notice::Reason::here("too-late"))));
         }
 
         if self.adoption.is_some() || self.loaded_pull.is_some() {
@@ -2089,7 +2155,7 @@ impl LiveDevice {
             } else {
                 words::pull_line_lost(&loaded.pull.name)
             };
-            out.push(LiveEffect::Say(note));
+            out.push(self.say_move(note, Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::server("line-lost"))));
             return;
         }
         match result {
@@ -2100,16 +2166,16 @@ impl LiveDevice {
                 if let Some((_, effect)) = nonce.and_then(|nonce| self.stage(id.peer, ask, nonce, Purpose::StopGiver { name: name.clone(), continuing }, turn)) {
                     out.push(effect);
                 } else {
-                    out.push(LiveEffect::Say(words::took(Outcome::Unknown, &name)));
+                    out.push(self.say_move(words::took(Outcome::Unknown, &name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::here("not-sent"))));
                 }
             }
-            Took::ThisChanged => out.push(LiveEffect::Say(words::chosen_here_meanwhile(&loaded.pull.name))),
+            Took::ThisChanged => out.push(self.say_move(words::chosen_here_meanwhile(&loaded.pull.name), Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::here("this-changed")))),
             Took::NotStarted if facts.sounding_queue == Some(loaded.queue) => {
-                out.push(LiveEffect::Say(words::took_late(&loaded.pull.name)));
+                out.push(self.say_move(words::took_late(&loaded.pull.name), Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::here("started-late"))));
             }
             Took::NotStarted => {
                 self.pause_unsounded(id.peer, loaded.queue, turn);
-                out.push(LiveEffect::Say(words::did_not_start_here(&loaded.pull.name, self.here)));
+                out.push(self.say_move(words::did_not_start_here(&loaded.pull.name, self.here), Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::here("did-not-start"))));
             }
         }
     }
@@ -2235,3 +2301,13 @@ mod tests;
 mod host_tests;
 #[cfg(test)]
 mod harness;
+
+/// A refusal's reason, from what the other device answered (C36): its own stated cause.
+fn refused_by(outcome: Outcome) -> Option<crate::link::notice::Reason> {
+    match outcome {
+        Outcome::Refused(why) => Some(crate::link::notice::Reason::device(why)),
+        Outcome::NotReached => Some(crate::link::notice::Reason::server("not-delivered")),
+        Outcome::Unknown => Some(crate::link::notice::Reason::here("no-answer")),
+        Outcome::Done => None,
+    }
+}

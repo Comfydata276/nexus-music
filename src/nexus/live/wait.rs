@@ -35,7 +35,12 @@ impl Wait<'_> {
             if wake {
                 // Each byte represents a change of state. The mailbox holds the actual work.
                 // One bounded read suffices. Any remaining bytes leave the wake readable.
-                (&self.wake).read(&mut [0; 64])?;
+                // Nothing read: the other end has closed. No wake can come again, and a closed
+                // socket stays readable, so the wait ends here rather than spinning to its
+                // deadline (C36).
+                if (&self.wake).read(&mut [0; 64])? == 0 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
             }
             return Ok(if network { Ready::Socket } else if wake { Ready::Wake } else { Ready::Deadline });
         }

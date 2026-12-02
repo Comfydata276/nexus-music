@@ -3688,3 +3688,39 @@ fn the_devices_list_follows_checking_both_ways() {
     rig.happen_lined(Happened::Answered { ask: list, status, body: AnswerBody::new(body) });
     assert_eq!(rig.shown().devices.state, ListState::Listed);
 }
+
+/// C36 (item 5): force out never says the server can't be reached when nothing failed. A
+/// second row forced out while the first's is out is asked too (one at a time per device, not
+/// one for all rows); the same row pressed again asks nothing more.
+#[test]
+fn a_second_force_out_while_one_is_out_is_asked_not_called_unreachable() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let out = rig.start_verified(kept_signed_in(4));
+    let check = only_ask(&out).id;
+    rig.reply(check, devices_body(4, vec![this_device(), device(9, Some(90), false), device(10, Some(100), false)]));
+    let first = only_ask(&rig.press(Press::ForceOut { device: 9 })).id;
+    assert!(asks(&rig.press(Press::ForceOut { device: 9 })).is_empty(), "the same row: nothing more");
+    let second = rig.press(Press::ForceOut { device: 10 });
+    let second = ask_to(&second, account::FORCE_OUT).id;
+    assert!(rig.shown().devices.words.is_empty(), "{}", rig.shown().devices.words);
+    assert!(rig.shown().devices.rows.iter().filter(|row| row.id == 9 || row.id == 10).all(|row| row.working));
+    rig.reply(first, done(ForcedOut { music_cut_off: true }, receipt(4)));
+    rig.reply(second, done(ForcedOut { music_cut_off: true }, receipt(4)));
+    assert!(rig.shown().devices.rows.iter().filter(|row| row.id == 9 || row.id == 10).all(|row| !row.can_force_out && !row.working));
+}
+
+/// C36 (item 5): while the session is not verified there is no row to force out: a list is
+/// asked only of a verified session, and once verified this run a session stays so. So force
+/// out cannot be pressed while a check is near; the list's own wait (C34) is the one there is.
+#[test]
+fn an_unverified_session_offers_no_row_to_force_out() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(4));
+    let hello_ask = ask_to(&opening, proto::HELLO).id;
+    rig.now += 1_000;
+    rig.happen_lined(Happened::Failed { ask: hello_ask, failure: Failure { how: How::Connect, inside: None, permission: None } });
+    rig.happen_lined(Happened::Pressed(Press::OpenDevices));
+    assert!(rig.shown().devices.rows.is_empty());
+    assert!(asks(&rig.happen_lined(Happened::Pressed(Press::ForceOut { device: 9 }))).is_empty());
+    assert!(rig.shown().devices.words.is_empty() || rig.shown().devices.words == words::devices(words::Devices::CantReach));
+}

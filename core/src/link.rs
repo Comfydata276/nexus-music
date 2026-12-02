@@ -25,6 +25,7 @@ pub mod look;
 pub mod message;
 pub mod moving;
 pub mod news;
+pub mod notice;
 pub mod relay;
 pub mod rule;
 pub mod secret;

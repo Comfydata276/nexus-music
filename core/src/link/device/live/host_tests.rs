@@ -1497,6 +1497,96 @@ fn a_play_to_a_host_that_never_answered_its_look_gets_words_and_the_offer() {
     assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Den isn't answering.", "Play on this phone"));
 }
 
+/// C36 (item 3): "isn't answering" ends after its fifteen seconds like the other trouble
+/// words, though its press is still out (a tapped song waits thirty): it is not said again for
+/// the same press. A later answer still replaces it.
+#[test]
+fn isn_t_answering_is_said_once_for_its_press() {
+    let words = |b: &Node| b.device.host_view(NOW, &|_, _| true).unwrap().trouble;
+    // A Play waiting behind a look that was never answered (it waits up to MOVE_MS).
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    b.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(233), turn));
+    let said = NOW + crate::link::host::NO_ANSWER_MS;
+    b.turn(said, |device, turn| device.poll(None, turn));
+    assert_eq!(words(&b), "Den isn't answering.");
+    b.turn(said + 1, |device, turn| device.poll(None, turn));
+    let gone = said + 1 + super::one_host::TROUBLE_MS;
+    assert!(gone < NOW + crate::link::moving::MOVE_MS, "the press is still out when the words end");
+    b.turn(gone, |device, turn| device.poll(None, turn));
+    assert_eq!(words(&b), "", "ended, and not said again for the same press");
+    b.turn(gone + 1, |device, turn| device.poll(None, turn));
+    assert_eq!(words(&b), "");
+    assert_eq!(b.device.host_view(NOW, &|_, _| true).unwrap().offer, "", "the offer with them");
+    // A sent Play that is never answered (it waits WAIT_MS): the same.
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 234);
+    let mut pressed = b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(235), turn));
+    take_send(&mut pressed);
+    b.turn(said, |device, turn| device.poll(None, turn));
+    assert_eq!(words(&b), "Den isn't answering.");
+    b.turn(said + 1, |device, turn| device.poll(None, turn));
+    for at in [gone, gone + 1, gone + 1_000] {
+        b.turn(at, |device, turn| device.poll(None, turn));
+        assert_eq!(words(&b), "", "at {at}");
+    }
+}
+
+/// C36 review MUST 2: with two starts out (Play pressed again because nothing happened),
+/// "isn't answering" is said once, for the newest, and ends after its fifteen seconds; it is not
+/// said again while either press is still out. Step for step as the review gave it.
+#[test]
+fn isn_t_answering_with_two_presses_out_is_said_once() {
+    let words = |b: &Node| b.device.host_view(NOW, &|_, _| true).unwrap().trouble;
+    let mut a = host_node();
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let a_act = a.host_here();
+    b.word(Some((pc().device, a_act)), 0);
+    look(&mut b, &mut a, 236);
+    // t=0: P1 is sent. t=3 s: P2 waits behind it and is the newest.
+    let mut first = b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(237), turn));
+    take_send(&mut first);
+    let second = b.turn(NOW + 3_000, |device, turn| device.press(None, Press::Play(true), nonce(238), turn));
+    assert!(sends(&second).is_empty(), "P2 waits behind P1");
+    let mut shown_from = None;
+    let mut at = NOW + 3_000;
+    while at <= NOW + 40_000 {
+        b.turn(at, |device, turn| device.poll(None, turn));
+        let now = words(&b);
+        match shown_from {
+            None if !now.is_empty() => {
+                assert_eq!(now, "Den isn't answering.");
+                assert!(at >= NOW + 8_000, "said for P2, the newest, at {at}");
+                shown_from = Some(at);
+            }
+            Some(from) if at >= from + 250 + super::one_host::TROUBLE_MS => assert_eq!(now, "", "said again at {at}"),
+            _ => {}
+        }
+        at += 250;
+    }
+    assert!(shown_from.is_some(), "said once");
+}
+
+/// C36 review MUST 2: a start resolved with no answer while a take is under way says nothing
+/// then (LATER 7), and is not counted as told: it may still be told once the take is over.
+#[test]
+fn a_press_not_told_during_a_take_is_not_counted_as_told() {
+    let words = |b: &Node| b.device.host_view(NOW, &|_, _| true).unwrap().trouble;
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    b.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    // A take waits for the host's state; a Play waits behind it.
+    b.turn(NOW, |device, turn| device.play_here(nonce(239), turn));
+    assert!(b.device.take_under_way());
+    b.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(240), turn));
+    b.turn(NOW + crate::link::host::NO_ANSWER_MS, |device, turn| device.poll(None, turn));
+    assert!(b.device.take_under_way());
+    assert_eq!(words(&b), "", "nothing said during the take");
+    assert!(b.device.no_answer_due(nonce(240)), "not counted as told");
+}
+
 /// C25 (X6 fault 6): Settings' line for a server with linking switched off, and for one that
 /// cannot judge, both carried by the view the apps read.
 #[test]

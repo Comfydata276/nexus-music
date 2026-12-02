@@ -1382,3 +1382,61 @@ fn c12_not_delivered_stops_the_queued_sequence_without_replay() {
     assert!(phone.poll(NOW + 1).is_empty());
     assert!(pc.player.applies.is_empty());
 }
+
+/// C36: a refused move records who refused and why, beside the words: the taker's own "busy"
+/// (and its device), and a taker that could not load ("cannot", or "no answer" when it never
+/// answered in time). A notice with nothing recorded comes back plain.
+#[test]
+fn a_refused_move_records_who_refused_and_why() {
+    use crate::link::notice::{NoticeKind, Reason, RefusedBy};
+    let (mut giver, mut taker) = pair();
+    let id = start_give(&mut giver, &mut taker);
+    let busy = taker.turn(NOW, |dev, turn| take_send(&mut dev.lookup_busy(id, turn)));
+    let effects = giver.receive(&taker.own, busy, NOW);
+    let words = effects.iter().find_map(|effect| match effect { LiveEffect::Say(words) => Some(words.clone()), _ => None }).unwrap();
+    let said = giver.device.said(&words);
+    assert_eq!(said.words, words);
+    assert_eq!(said.kind, NoticeKind::Happened);
+    assert_eq!(said.reason, Some(Reason::device(Why::Busy)));
+    assert_eq!(said.reason.map(|reason| reason.cause), Some("busy"));
+    assert_eq!(said.name, "Pocket");
+    assert!(said.about.is_some());
+    assert_eq!(said.refusal_line().unwrap(), "refused: \"Pocket\"; decided by the other device; cause busy");
+    // Taken once: asked again, it is plain.
+    assert_eq!(giver.device.said(&words).reason, None);
+    for taker_refuses in [true, false] {
+        let (mut giver, mut taker) = pair();
+        taker.player.can_load = !taker_refuses;
+        let give = start_give(&mut giver, &mut taker);
+        let mut effects = taker.finish(give, NOW);
+        if !taker_refuses {
+            effects = taker.poll(NOW + START_MS);
+        }
+        let reply = take_send(&mut effects);
+        let effects = giver.receive(&taker.own, reply, NOW + START_MS);
+        let words = effects.iter().find_map(|effect| match effect { LiveEffect::Say(words) => Some(words.clone()), _ => None }).unwrap();
+        let said = giver.device.said(&words);
+        // Either way the taker answers `cannot` (one that loaded and never sounded says so
+        // too): the other device decided, and the record says exactly that.
+        assert_eq!(said.reason, Some(Reason::device(Why::Cannot)), "taker refuses {taker_refuses}: {words:?}");
+        assert_eq!(said.reason.unwrap().by, RefusedBy::Device);
+    }
+}
+
+/// C36 review LATER 7: two notices with the same words in one batch (two devices both named
+/// "Pixel 8") keep their own records, taken in the order said.
+#[test]
+fn two_notices_with_the_same_words_keep_their_own_records() {
+    use crate::link::notice::Reason;
+    let (giver, _) = pair();
+    let words = "Pixel 8 couldn't play that. Still playing here.".to_owned();
+    let first = DeviceId::new(41).unwrap();
+    let second = DeviceId::new(42).unwrap();
+    let mut device = giver.device;
+    device.say_move(words.clone(), Some(first), "Pixel 8", Some(Reason::here("too-late")));
+    device.say_move(words.clone(), Some(second), "Pixel 8", Some(Reason::device(Why::Busy)));
+    let one = device.said(&words);
+    let two = device.said(&words);
+    assert_eq!((one.about, one.reason), (Some(first), Some(Reason::here("too-late"))));
+    assert_eq!((two.about, two.reason), (Some(second), Some(Reason::device(Why::Busy))));
+}
