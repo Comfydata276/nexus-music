@@ -183,6 +183,12 @@ pub enum LineStatus {
 }
 
 impl LineStatus {
+    /// The words for this status, as Settings shows them: also for an app's Connect when
+    /// linking can't work (W28), so that every screen says it the same way.
+    pub fn words(self) -> &'static str {
+        words::line(self)
+    }
+
     pub fn needs_attention(self) -> bool {
         matches!(self, Self::Offline | Self::Away | Self::Opening | Self::Unavailable | Self::Reopening)
     }
