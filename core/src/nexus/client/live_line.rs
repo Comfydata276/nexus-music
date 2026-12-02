@@ -2,6 +2,7 @@
 //! milliseconds use the driver's clock for this boot that counts through sleep.
 
 use super::*;
+use crate::link::host::ClaimHold;
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
@@ -404,10 +405,13 @@ impl HostSocket {
     /// After the report became owed: a claim it holds, unwritten, anchors the hold if nothing
     /// unwritten has claimed since the last write (C34: the first claim of the stretch).
     fn note_claim(&mut self, at_ms: u64, claim: Option<line::Act>) {
-        let unwritten = self.owed_since.is_some() || self.pending.is_some();
-        if claim.is_some() && unwritten && self.hold_from.is_none() {
+        if claim.is_some() && self.report_unwritten() && self.hold_from.is_none() {
             self.hold_from = Some(at_ms);
         }
+    }
+
+    fn report_unwritten(&self) -> bool {
+        self.owed_since.is_some() || self.pending.is_some()
     }
 
     fn report_due(&self) -> Option<u64> {
@@ -1138,11 +1142,17 @@ impl Client {
     /// Read the latest claim under the account driver lock, including grants
     /// after the word being checked. A replaced socket has no claims.
     pub fn line_latest_claim(&self, line: LineId, act: line::Act) -> Option<u64> {
+        self.line_claim_for_stop(line, act, ClaimHold::Bounded)
+    }
+
+    /// Read against the word being applied by the player, which can lag the line's newest word.
+    pub fn line_claim_for_stop(&self, line: LineId, act: line::Act, hold: ClaimHold) -> Option<u64> {
         let host = self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?;
-        // C31: a report that claims it, handed and not yet written, is the latest claim; it
-        // is numbered past anything a word can have seen. For at most `OWED_HOLD_MS` from when
-        // that claim became owed (C32).
-        if self.owed_hold(host).is_some() && self.owed_claims(act) {
+        let pending = match hold {
+            ClaimHold::Bounded => self.owed_hold(host).is_some(),
+            ClaimHold::UntilWritten => host.status == LineJudging::Judging && host.report_unwritten(),
+        };
+        if pending && self.owed_claims(act) {
             return Some(host.seq.saturating_add(1));
         }
         host.latest_claim(act)
@@ -1158,7 +1168,7 @@ impl Client {
     /// claim of the unwritten stretch became owed: when that hold ends (C32, C34).
     fn owed_hold(&self, host: &HostSocket) -> Option<u64> {
         let until = host.hold_from?.saturating_add(crate::link::host::OWED_HOLD_MS);
-        (host.status == LineJudging::Judging && (host.owed_since.is_some() || host.pending.is_some()) && self.line.at_ms < until)
+        (host.status == LineJudging::Judging && host.report_unwritten() && self.line.at_ms < until)
             .then_some(until)
     }
 

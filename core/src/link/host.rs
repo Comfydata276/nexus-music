@@ -117,11 +117,18 @@ impl Heard {
     }
 }
 
-/// The line client's record of claims (the lead's ruling of 21:30, C21's final shape): the
-/// number of the latest report written on that socket that claimed the activation, as
-/// sounding or holding, read at the player's turn (`Client::line_latest_claim`). The link
-/// keeps no record of its own.
-pub type LatestClaim<'a> = &'a dyn Fn(LineId, Act) -> Option<u64>;
+/// How long a claim awaiting its write defers a stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimHold {
+    /// A word names a host. Bound the overlap to the first two seconds of owed work.
+    Bounded,
+    /// A word names nobody. Preserve the claim until the line can write it.
+    UntilWritten,
+}
+
+/// The line client's latest claim, read at the player's turn. A pending claim covered by
+/// the hold is returned as a report number the word could not have seen.
+pub type LatestClaim<'a> = &'a dyn Fn(LineId, Act, ClaimHold) -> Option<u64>;
 
 /// What the line is handed: this device's state, every time it changes (4.2). The line client
 /// numbers it, stamps its age at the write, paces the writes, replaces an older unsent state
@@ -524,11 +531,12 @@ impl Rule {
     fn hold_until(&self) -> Option<u64> {
         let play = self.play?;
         self.line.as_ref()?.newest.as_ref()?;
-        let state = self.state();
         let until = self.owed_at?.saturating_add(OWED_HOLD_MS);
-        // (A leaving report closes the line once written: it holds off nothing.)
-        (self.owed && self.owed_claim == Some(play.act) && state.act == Some(play.act) && state.claims() && !state.leaving
-            && self.clock < until).then_some(until)
+        (self.has_owed_claim(play.act) && self.clock < until).then_some(until)
+    }
+
+    fn has_owed_claim(&self, act: Act) -> bool {
+        self.owed && self.owed_claim == Some(act) && self.state().held_claim() == Some(act)
     }
 
     /// How this device stands now.
@@ -613,17 +621,25 @@ impl Rule {
     /// The stopping rule (the lead's ruling 1): the activation now playing is to stop when
     /// the newest word on the current line does not name this device the host under it, and
     /// that word's `seen` is at or past the latest report on this line that claimed it, read
-    /// from the line client's record as it stands now. A report that claims it and is owed,
-    /// here or in the line client, is the latest claim, and no word can have seen it: no stop
-    /// is due until one has (C31; a player that recovers from a stall goes on playing).
+    /// from the line client's record as it stands now. An unwritten claim defers a stop.
+    /// When a word names a host, the deferral is bounded to limit overlap. Under Nobody,
+    /// the recovered claim can wait for the write without silencing the only player.
     pub fn due(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
-        if self.hold_until().is_some() {
-            return None;
-        }
-        let claim = latest_claim(current.id, play.act)?;
+        let hold = if word.device.is_none() {
+            if self.has_owed_claim(play.act) {
+                return None;
+            }
+            ClaimHold::UntilWritten
+        } else {
+            if self.hold_until().is_some() {
+                return None;
+            }
+            ClaimHold::Bounded
+        };
+        let claim = latest_claim(current.id, play.act, hold)?;
         let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
         (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
     }
@@ -634,7 +650,7 @@ impl Rule {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
-        let claim = latest_claim(current.id, play.act)?;
+        let claim = latest_claim(current.id, play.act, ClaimHold::Bounded)?;
         let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
         (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
     }

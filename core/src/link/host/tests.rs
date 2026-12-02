@@ -38,7 +38,7 @@ fn record(on: LineId, a: Act, seq: u64) {
     });
 }
 
-fn latest(on: LineId, a: Act) -> Option<u64> {
+fn latest(on: LineId, a: Act, _: ClaimHold) -> Option<u64> {
     CLAIMS.with(|claims| claims.borrow().iter().find(|(l, known, _)| *l == on && *known == a).map(|(_, _, seq)| *seq))
 }
 
@@ -585,7 +585,7 @@ fn a_new_press_is_handed_over_when_the_last_state_named_an_activation() {
 /// are local. When the word names another device and stops this one, it follows.
 #[test]
 fn a_device_sounding_its_own_start_shows_itself() {
-    let latest_on = |on: LineId| move |l: LineId, a: Act| (l == on).then(|| latest(l, a)).flatten();
+    let latest_on = |on: LineId| move |l: LineId, a: Act, hold| (l == on).then(|| latest(l, a, hold)).flatten();
     // The host away: a song tapped here starts here, and this device is shown at once.
     let mut rule = judged();
     hear(&mut rule, line(1), Word { away: true, ..word(2, Some((PC, 6)), 0) }, 0);
@@ -650,4 +650,24 @@ fn a_device_sounding_its_own_start_shows_itself() {
     rule.activate(act(9), 100, true, false);
     rule.sounding(true);
     assert_eq!(rule.shown(), Shown::Nobody, "in the car");
+}
+
+#[test]
+fn a_recovery_owed_in_the_rule_waits_under_nobody_but_yields_to_a_rival() {
+    let mut rule = judged();
+    rule.activate(act(7), 100, false, false);
+    rule.sounding(true);
+    rule.report(100).unwrap();
+    record(line(1), act(7), 2);
+    hear(&mut rule, line(1), word(2, Some((ME, 7)), 2), 101);
+
+    rule.sounding(false);
+    rule.report(200).unwrap();
+    hear(&mut rule, line(1), word(3, None, 3), 201);
+    rule.sounding(true);
+    rule.tick(3_000);
+    assert_eq!(rule.due(&latest), None);
+
+    hear(&mut rule, line(1), word(4, Some((PC, 8)), 3), 3_000);
+    assert_eq!(rule.due(&latest).map(|stop| stop.act), Some(act(7)));
 }

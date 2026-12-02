@@ -195,8 +195,12 @@ pub(crate) fn link_host_report(report: nexus_core::nexus::client::LineReport) {
     signin::host_report(report);
 }
 
-pub(crate) fn link_latest_claim(line: nexus_core::nexus::client::LineId, act: nexus_core::nexus::line::Act) -> Option<u64> {
-    signin::link_latest_claim(line, act)
+pub(crate) fn link_claim_for_stop(
+    line: nexus_core::nexus::client::LineId,
+    act: nexus_core::nexus::line::Act,
+    hold: nexus_core::link::host::ClaimHold,
+) -> Option<u64> {
+    signin::link_claim_for_stop(line, act, hold)
 }
 
 pub(crate) fn link_line_open() -> bool {

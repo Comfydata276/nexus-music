@@ -5,7 +5,7 @@
 //!   handed to it (a newer one replaces one not yet written), writes nothing on a socket before
 //!   that socket's first word and the held state first thing after it, numbers reports per
 //!   socket, and records at each write the latest report that claimed each activation, which
-//!   the player's turn reads as `Client::line_latest_claim` would. (The real client needs its
+//!   the player's turn reads as `Client::line_claim_for_stop` would. (The real client needs its
 //!   sign-in and permit machinery to run; this keeps only what one-host mode uses of it.)
 //! - a stand-in player that buffers, sounds, stalls and recovers, can refuse a stop once, and
 //!   can fail to sound;
@@ -19,6 +19,7 @@
 //! failing run prints its seed and its action list, shortened as far as it still fails.
 
 use super::*;
+use crate::link::host::{Authority, ClaimHold};
 use crate::{
     link::{host::{Heard, Pressed, Route, State}, message::Entry, view::Press as Key},
     nexus::{
@@ -678,17 +679,18 @@ impl World {
         }
     }
 
-    /// The claim record of device `i`'s current socket, as `line_latest_claim` reads it.
-    fn latest_claims(&self, i: usize) -> impl Fn(LineId, Act) -> Option<u64> + use<> {
-        // C31: a report that claims it, handed and not yet written, is the latest claim.
-        let policy = self.devs[i].policy;
+    /// The claim record of device `i`'s current socket, as `line_claim_for_stop` reads it.
+    fn latest_claims(&self, i: usize) -> impl Fn(LineId, Act, ClaimHold) -> Option<u64> + use<> {
+        let pending = self.devs[i].policy.held_claim();
         let now = self.now;
-        let record = self.devs[i].sock.as_ref().map(|sock| (sock.id, sock.claims.clone(),
-            sock.owed && sock.judging && sock.hold_from.is_some_and(|from| policy.held_claim().is_some() && now < from + crate::link::host::OWED_HOLD_MS), sock.seq));
-        move |line: LineId, act: Act| record.as_ref()
+        let record = self.devs[i].sock.as_ref().map(|sock| {
+            let held = sock.hold_from.is_some_and(|from| now < from + crate::link::host::OWED_HOLD_MS);
+            (sock.id, sock.claims.clone(), sock.owed && sock.judging, held, sock.seq)
+        });
+        move |line, act, hold| record.as_ref()
             .filter(|(id, ..)| *id == line)
-            .and_then(|(_, claims, owed, seq)| {
-                if *owed && policy.act == Some(act) && policy.claims() {
+            .and_then(|(_, claims, owed, held, seq)| {
+                if *owed && pending == Some(act) && (*held || hold == ClaimHold::UntilWritten) {
                     return Some(seq + 1);
                 }
                 claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
@@ -1283,8 +1285,9 @@ impl World {
 
     /// H7 (C31 round 2; C32's anchor), after a turn: once `OWED_HOLD_MS` has passed since the
     /// device's claim became owed (in its rule, not yet handed; or in its line client, handed
-    /// and not yet written), whatever words have come since, the device is stopped or stopping
-    /// if the word would stop it; unless its player declined.
+    /// and not yet written), the device is stopped or stopping if the word would stop it,
+    /// unless its player declined. Under Nobody the current unwritten claim can wait for its
+    /// write (S29).
     fn bounded_hold(&self, i: usize, refusing: bool) -> Result<(), String> {
         let dev = &self.devs[i];
         let (Some(sock), Some(rule)) = (dev.sock.as_ref(), dev.device.host_rule()) else { return Ok(()) };
@@ -1298,12 +1301,14 @@ impl World {
         let in_rule = dev.rule_owed.filter(|_| rule_claims);
         let in_line = sock.hold_from.filter(|_| sock.owed && sock.judging && dev.policy.held_claim().is_some() && dev.policy.held_claim() == playing);
         let owed_from = in_rule.into_iter().chain(in_line).max();
-        if owed_from.is_some_and(|from| self.now < from + crate::link::host::OWED_HOLD_MS) {
+        if owed_from.is_some_and(|from| {
+            rule.authority() == Authority::Nobody || self.now < from + crate::link::host::OWED_HOLD_MS
+        }) {
             return Ok(());
         }
         let written = sock.claims.clone();
         let line = sock.id;
-        let latest = move |at: LineId, act: Act| (at == line).then(|| written.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten();
+        let latest = move |at: LineId, act: Act, _| (at == line).then(|| written.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten();
         if rule.due_unheld(&latest).is_some() {
             return Err(match owed_from {
                 Some(from) => format!("H7: device {i} plays {} ms after its claim became owed, and a word stops it", self.now - from),
@@ -1755,6 +1760,21 @@ fn a_host_that_recovers_from_a_stall_it_was_never_replaced_during_goes_on_playin
     eprintln!("after the recovery: seat {seat:?}, sounding {sounding:?}");
     assert_eq!(sounding, vec![1]);
     assert_eq!(seat, Some(world.devs[1].place.device));
+}
+
+/// S29, H2: car release with a recovered claim still unwritten (seed 15,013).
+#[test]
+fn a_recovered_claim_survives_a_stalled_write_under_nobody() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [CarOn(1), Press(1), Rest, Stall(1), CarOff(1), Advance(5_000), WriteReport(1),
+        Recover(1), DeliverReport(1), WriteWord(1), DeliverWord(1), Advance(13_000), Turn(1), Rest]
+    {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(player_of(&world, 1), (true, true, false));
+    assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[1].place.device));
+    assert_eq!(search(2, 15_013..15_014, 300), Ok(1));
 }
 
 /// The device's state after a sequence: (intends, sounding, stopping).

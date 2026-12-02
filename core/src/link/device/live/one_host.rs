@@ -7,12 +7,12 @@
 //! are today's machinery pointed at the host. What the apps read is [`HostView`].
 
 use super::*;
-use crate::link::host::{Asked, Authority, Heard, Judging, LatestClaim, Mode, NO_ANSWER_MS, Notice, Pressed, Reply, Route, Rule as HostRule, Shown, State, Stop};
+use crate::link::host::{Asked, Authority, ClaimHold, Heard, Judging, LatestClaim, Mode, NO_ANSWER_MS, Notice, Pressed, Reply, Route, Rule as HostRule, Shown, State, Stop};
 
-/// The line client's claim record for the stopping rule: C21's `line_latest_claim`, read at
+/// The line client's claim record for the stopping rule, read at
 /// the player's turn under the same account lock as the line.
-pub fn nexus_latest_claim(client: &crate::nexus::client::Client) -> impl Fn(LineId, Act) -> Option<u64> + '_ {
-    move |line, act| client.line_latest_claim(line, act)
+pub fn nexus_latest_claim(client: &crate::nexus::client::Client) -> impl Fn(LineId, Act, ClaimHold) -> Option<u64> + '_ {
+    move |line, act, hold| client.line_claim_for_stop(line, act, hold)
 }
 
 /// The one-host side of a live device.

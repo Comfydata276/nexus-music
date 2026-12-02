@@ -2631,7 +2631,7 @@ impl Controller {
     /// written to disk afterwards, and the audio never waits for it.
     fn host_stop(self: &Rc<Self>, device: &mut LiveDevice, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         let host = &self.link.host;
-        let latest_claim = |line, act| crate::nexus::link_latest_claim(line, act);
+        let latest_claim = crate::nexus::link_claim_for_stop;
         let Some(due) = device.host_stop_due(&latest_claim) else {
             // A stop the player had not carried out is no longer due (a newer start replaced
             // it): its fence goes; a committed one stays until a newer press.

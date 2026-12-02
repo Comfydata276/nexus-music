@@ -636,6 +636,18 @@ fn the_line_s_hold_is_from_the_owed_claim_and_a_second_word_does_not_restart_it(
     assert_eq!(client.line_latest_claim(line, act), Some(1), "the hold is over: the written claim, which the words have seen");
 }
 
+#[test]
+fn nobody_can_wait_for_an_unwritten_claim_after_the_bounded_hold() {
+    use crate::link::host::ClaimHold;
+    let (mut client, scope, line, act) = a_claim_owed_afresh_at(1_000);
+    tick(&mut client, scope, 3_500);
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::Bounded), Some(1));
+    assert!(client.line_claim_for_stop(line, act, ClaimHold::UntilWritten) > Some(2));
+
+    report(&mut client, scope, 3_501, LineReport { sounding: false, ..play(1, 0) });
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::UntilWritten), Some(1));
+}
+
 /// C32 (LATER 3 b): a word more than three seconds after the claim became owed, the writes
 /// stuck, finds the hold over: the device is stopped before the report watchdog closes the line.
 #[test]
