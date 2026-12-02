@@ -1174,6 +1174,9 @@ struct Live {
     /// C37: an unstamped refusal that would sign this device out or forget what it holds,
     /// waiting for that fresh check: obeyed if the check names our backend, never otherwise.
     pending_end: Option<Why>,
+    /// C37 (the review's M1): origins where something failed since a hello there last named a
+    /// backend. A sign-out's unstamped "ended" settles its note only at an origin not in here.
+    unconfirmed: Vec<String>,
 }
 
 struct Flight {
@@ -1181,9 +1184,10 @@ struct Flight {
     what: Purpose,
     /// The most its answer may be: a larger one is taken as cut.
     max_body: usize,
-    /// Held, not yet handed to the app: it carries the session and a fresh check of the
-    /// server is owed first (C37). Sent when the check names the backend; failed with it.
-    held: Option<Ask>,
+    /// Held, not yet handed to the app, at this origin: it carries the session (or a sign-out's
+    /// secret) and a fresh check of that origin is owed first (C37). Sent when a check of that
+    /// origin names its backend; failed with it.
+    held: Option<(String, Ask)>,
 }
 
 enum Purpose {
@@ -1620,6 +1624,7 @@ impl Client {
             person_quick_ms: None,
             owed_check: false,
             pending_end: None,
+            unconfirmed: Vec::new(),
             verify_asked_ms: None,
         };
         if live.form.state != SignInState::Idle {
@@ -1646,7 +1651,8 @@ impl Client {
         self.stop_line();
         if let Some(live) = self.live.take() {
             self.generation = self.generation.wrapping_add(1);
-            for flight in live.flight {
+            // (A held telling was never handed out: it has no answer to wait for.)
+            for flight in live.flight.into_iter().filter(|flight| flight.held.is_none()) {
                 if let Purpose::Tell { backend, origin, session } = flight.what {
                     self.parting.push(Parting { ask: flight.id, origin, backend, session });
                 }
@@ -1698,6 +1704,11 @@ impl Client {
                 self.line_network_down = !up;
                 if up {
                     self.network_came_back = was_down;
+                    // C37 (the review's M3): after a real loss of the network (a sleep, another
+                    // network) the address may lead elsewhere: a fresh check first.
+                    if was_down {
+                        self.owe_check();
+                    }
                     self.after_reach(given, &mut out, Reached::Network);
                 }
             }
@@ -1726,6 +1737,8 @@ impl Client {
                 self.in_use(on)
             }
         }
+        // Nothing held waits with no check out to release or fail it (C37, the review's M5).
+        self.ask_for_held(&mut out);
         self.fence_line();
         self.show(given, &mut out);
         out

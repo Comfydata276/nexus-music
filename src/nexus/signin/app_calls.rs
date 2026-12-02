@@ -201,6 +201,10 @@ fn post(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBoo
     tell(Happened::AppPost { request, scope: context.scope(), path: path.into(), body: Typed::new(text) });
     // Includes the effect queue, W7's initial delay, the child process deadline and the
     // writer's confirmation of a life move. This worker never retries an expired ask.
+    // Since C37 a call made after a failure first waits for core's check of the server: at
+    // most `HELLO_WITHIN_MS` (10 s) for that hello, then the call's own limit (Requests' 35 s),
+    // 45 s of the 57; the margin left for the rest is 12 s, less than before. A held call that
+    // is dropped (another server found, the session ended) is answered at once by core.
     match result.recv_timeout(Duration::from_secs(57)) {
         Ok(answer) => answer.map(|CheckedAnswer { status, mut body, clock }| TimedReply {
             reply: TransportReply { status, body: std::mem::take(&mut *body) },

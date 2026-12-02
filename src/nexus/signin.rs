@@ -139,7 +139,9 @@ fn line_clock() {
                 // Then the step is driven again 250 ms later, and every 250 ms while the wake
                 // stays due: a fault of this kind shows as a slow line, one trace line per
                 // occurrence and a count in Diagnostics, never as a busy loop.
-                if machine.line.as_ref().and_then(live::Driver::wake).is_some_and(|(_, again)| again <= live::now_ms()) {
+                // (Against the time just driven, not a fresh reading: a wake a millisecond or two
+                // ahead that passed while the step ran is driven at once, not 250 ms later.)
+                if machine.line.as_ref().and_then(live::Driver::wake).is_some_and(|(_, again)| again <= now) {
                     if !std::mem::replace(&mut held_back, true) {
                         LINE_CLOCK_HELD_BACK.fetch_add(1, Ordering::Relaxed);
                         super::trace(format_args!("linking: the line's wake was still due after a step (a fault in core's next time); driven every 250 ms until it moves"));

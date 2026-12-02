@@ -552,6 +552,10 @@ pub(super) struct LineLook {
     pub at_ms: u64,
     /// C37: the opening is due and waits for the owed check of the server, which is out.
     pub checking: bool,
+    /// C37 (the review's M5): something is held, or the opening was set to wait for a check;
+    /// and whether any check (`Verify`) is out.
+    pub waiting_for_check: bool,
+    pub check_out: bool,
 }
 
 #[derive(Default)]
@@ -650,6 +654,7 @@ impl LiveLine {
         self.reopen_at = None;
         self.retry_delay = None;
         self.refused = false;
+        self.checking_first = false;
     }
 
     fn discard_frames(&mut self, discard: impl Fn(&PendingFrame) -> bool) {
@@ -909,6 +914,15 @@ impl Client {
         // An ordinary sharing POST's answer can ask for a scoped hello.
         self.advance_line_clock(at_ms);
         self.note_line_wall(given.now_ms);
+        // C37 (the review's M3): the line's deadlines first. After a sleep (Windows tells core
+        // nothing of one) the first thing heard, even a press, finds the line's silence over:
+        // the line is lost and the check owed before that event's call can go.
+        if self.line.policy.is_some() {
+            self.check_line_deadlines(given);
+            if std::mem::take(&mut self.line.lost_since) {
+                self.owe_check();
+            }
+        }
         let mut things = self.happened(event, given);
         // C29: the session's re-check, on the line's clock.
         let now = self.line.at_ms;
@@ -1051,7 +1065,12 @@ impl Client {
         }
         match &mut conn.state {
             ConnState::Opening { deadline, permit: allowed, .. } => {
-                if !allowed_at_write || *allowed != Some(permit) || at_ms >= *deadline {
+                // Checked again as it is written (the review's M4): a call that failed while the
+                // connection was being made owes a check, and the upgrade with the session does
+                // not go; the opening then fails and comes back, the hello first.
+                if !allowed_at_write || *allowed != Some(permit) || at_ms >= *deadline
+                    || self.live.as_ref().is_some_and(|live| live.owed_check)
+                {
                     return None;
                 }
                 let deadline_ms = *deadline;
@@ -1484,7 +1503,9 @@ impl Client {
             // C37: after a failure the server shows it is ours (a hello, no secret) before
             // the line carries the session there again; the opening follows its answer.
             if self.live.as_ref().is_some_and(|live| live.owed_check) {
-                if !self.line.checking_first {
+                // (Checking only while its check is out: a check that left without an answer
+                // is asked again, never waited on for ever; the review's M5.)
+                if !(self.line.checking_first && self.recheck_in_flight()) {
                     if self.ask_owed_check(things) {
                         self.line.checking_first = true;
                     } else {
@@ -1708,6 +1729,9 @@ impl Client {
             reopen_at: self.line.reopen_at,
             at_ms: at,
             checking: self.line.checking_first && self.recheck_in_flight(),
+            waiting_for_check: self.line.checking_first
+                || self.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.held.is_some())),
+            check_out: self.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| matches!(flight.what, Purpose::Verify { .. }))),
         }
     }
 
@@ -1741,7 +1765,7 @@ impl Client {
         let held_until = self.line.lost_at.map(|lost| lost.saturating_add(CONNECT_HOLD_MS)).filter(|until| *until > at);
         // While the check stands in for a due opening, its answer or failure is what moves the
         // line on: the opening's passed due time is not a wake (C37; it spun the app's clock).
-        let reopen = self.line.reopen_at.filter(|_| !self.line.checking_first);
+        let reopen = self.line.reopen_at.filter(|_| !(self.line.checking_first && self.recheck_in_flight()));
         [recheck, deadline, connection, reopen, self.line.reconcile_at, held_until,
             self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave, hold]
             .into_iter().flatten().min()

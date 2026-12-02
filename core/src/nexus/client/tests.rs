@@ -206,13 +206,23 @@ impl Rig {
             }
         }
         if self.confirm {
-            let owed = |client: &Client, id: u64| client.live.as_ref().is_some_and(|live| live.owed_check
-                && live.flight.iter().any(|flight| flight.id == id && matches!(flight.what, Purpose::Verify { .. })));
-            if let Some(ask) = out.iter().find_map(|thing| match thing { Do::Ask(ask) if owed(&self.client, ask.id) => Some(ask.id), _ => None }) {
+            // The check owed after a failure, or one asked for something held at its origin (a
+            // sign-out's telling, M1): answered by that origin's own backend.
+            let owed = |client: &Client, id: u64| -> Option<BackendId> {
+                let live = client.live.as_ref()?;
+                let Purpose::Verify { origin } = &live.flight.iter().find(|flight| flight.id == id)?.what else { return None };
+                let held_tell = live.flight.iter().find_map(|flight| match (&flight.held, &flight.what) {
+                    (Some((at, _)), Purpose::Tell { backend, .. }) if at == origin => Some(*backend),
+                    _ => None,
+                });
+                let saved = live.saved.as_ref().filter(|saved| saved.nexus == *origin).and_then(|saved| BackendId::from_hex(&saved.backend_id));
+                let held_here = live.flight.iter().any(|flight| flight.held.as_ref().is_some_and(|(at, _)| at == origin));
+                held_tell.or(saved.filter(|_| live.owed_check || held_here))
+            };
+            if let Some((ask, ours)) = out.iter().find_map(|thing| match thing { Do::Ask(ask) => owed(&self.client, ask.id).map(|ours| (ask.id, ours)), _ => None }) {
                 out.retain(|thing| !matches!(thing, Do::Ask(asked) if asked.id == ask));
-                // Our backend, saying what it said before (accounts; linking and the stats if it
-                // offered them).
-                let ours = self.client.live.as_ref().and_then(|live| live.saved.as_ref()).and_then(|saved| BackendId::from_hex(&saved.backend_id)).unwrap_or_else(backend);
+                // That backend, saying what it said before (accounts; linking and the stats if
+                // it offered them).
                 let mut has = vec!["accounts"];
                 if self.client.line_supported() {
                     has.push(proto::HAS_LIVE);
@@ -1937,6 +1947,9 @@ fn what_keep_writes_is_what_start_reads() {
     assert!(!out["do"].as_array().unwrap().iter().any(|thing| thing.get("forget").is_some()), "{out}");
     let verify = first_ask(&out);
     let out = call(&mut client, &answer_json(verify, hello()));
+    // C37 (M1): a fresh hello at the note's origin right before its telling.
+    let check = first_ask(&out);
+    let out = call(&mut client, &answer_json(check, hello()));
     let tell = out["do"].as_array().unwrap().iter().find_map(|thing| thing.get("ask")).unwrap();
     assert!(tell["url"].as_str().unwrap().ends_with(account::SIGN_OUT));
 }
@@ -3888,4 +3901,125 @@ fn c37_session_ended_is_obeyed_once_our_backend_is_confirmed() {
     let out = rig.reply(check, hello());
     assert_eq!(forgets(&out), vec![Forget::Saved]);
     assert_eq!(rig.shown().sign_in.state, SignInState::ForcedOut);
+}
+
+// ---------------------------------------------------------------------------------------
+// C37's review: the musts
+// ---------------------------------------------------------------------------------------
+
+fn old_note(session: u64) -> Note {
+    Note {
+        request: 5, revoke: SignOutNote { session: SessionId::new(session).unwrap(), secret: SignOutSecret::from_bytes(SIGN_OUT_SECRET) },
+        nexus: NEXUS.to_owned(), backend_id: backend().to_hex(), restore: 1, made_ms: START_MS,
+    }
+}
+
+fn forgets_a_note(out: &[Do]) -> bool {
+    forgets(out).iter().any(|forget| matches!(forget, Forget::Note { .. }))
+}
+
+/// M1 (1): a call fails, the person signs out, and another backend answers the hello asked
+/// before the telling: no sign-out with its secret is sent, and the note is kept.
+#[test]
+fn m1_a_sign_out_after_a_failure_tells_nothing_to_another_server() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.confirm = false;
+    let out = rig.start_verified(kept_signed_in(4));
+    let list = only_ask(&out).id;
+    rig.fail(list, How::Connect);
+    let out = rig.press(Press::SignOut);
+    assert_eq!(asks_to(&out, account::SIGN_OUT), 0, "held behind a hello: {out:?}");
+    let check = ask_to(&out, proto::HELLO);
+    assert!(check.authorization.is_none() && check.body.is_none());
+    let check = check.id;
+    let out = rig.reply(check, hello_from(stranger(), &["accounts"]));
+    assert_eq!(asks_to(&out, account::SIGN_OUT), 0, "nothing to the other server: {out:?}");
+    assert!(!forgets_a_note(&out), "the note is kept");
+    // Told again later: still a hello first, never the secret.
+    let out = rig.happen(Happened::Network { up: true });
+    assert_eq!(asks_to(&out, account::SIGN_OUT), 0);
+}
+
+/// M1 (2): a telling that went after a hello named our backend, then something failed at that
+/// origin before its answer: an unstamped "ended" from it does not settle the note.
+#[test]
+fn m1_an_unstamped_end_after_a_failure_keeps_the_note() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.confirm = false;
+    let mut kept = kept_signed_in(4);
+    kept.notes = vec![old_note(77)];
+    let out = rig.start(kept);
+    let verify = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(verify, hello());
+    let list = ask_to(&out, account::LIST_DEVICES).id;
+    let check = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(check, hello());
+    let tell = ask_to(&out, account::SIGN_OUT).id;
+    rig.fail(list, How::Connect);
+    let out = rig.reply(tell, session_ended());
+    assert!(!forgets_a_note(&out), "kept: not confirmed since the failure");
+}
+
+/// M1 (3): with ours answering the hello, the telling goes, and an unstamped "ended" from it
+/// settles the note.
+#[test]
+fn m1_with_ours_confirmed_the_telling_goes_and_settles() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.confirm = false;
+    let mut kept = kept_signed_in(4);
+    kept.notes = vec![old_note(77)];
+    let out = rig.start(kept);
+    let verify = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(verify, hello());
+    let check = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(check, hello());
+    let tell = ask_to(&out, account::SIGN_OUT);
+    assert!(tell.body.is_some());
+    let tell = tell.id;
+    let out = rig.reply(tell, session_ended());
+    assert!(forgets_a_note(&out), "settled");
+}
+
+/// M6: a held app call dropped (a different server found, or the session ended) is answered at
+/// once, not left to the app's own time limit.
+#[test]
+fn m6_a_held_app_call_dropped_is_answered_at_once() {
+    for stranger_found in [true, false] {
+        let mut rig = Rig::new(DeviceKind::Pc);
+        rig.confirm = false;
+        let out = rig.start_verified(kept_signed_in(4));
+        let list = only_ask(&out).id;
+        rig.fail(list, How::Connect);
+        let scope = rig.client.app_session().unwrap().scope;
+        let stats = account::encode(&events::StatsRequest { head: scope.head(), after: None }).unwrap();
+        let out = feature_post(&mut rig, 9, scope, events::STATS_PATH, &stats);
+        assert_eq!(app_result(&out, 9), None, "held, not answered yet");
+        let check = ask_to(&out, proto::HELLO).id;
+        let out = if stranger_found {
+            rig.reply(check, hello_from(stranger(), &["accounts"]))
+        } else {
+            rig.press(Press::SignOut)
+        };
+        assert_eq!(app_result(&out, 9), Some(AppResult::Unreachable), "answered at once (stranger {stranger_found})");
+    }
+}
+
+/// M7: a "session ended" kept for a check that fails is dropped: a later confirmation does not
+/// sign out on it.
+#[test]
+fn m7_an_end_kept_through_a_failed_check_is_dropped() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.confirm = false;
+    let out = rig.start_verified(kept_signed_in(4));
+    let list = only_ask(&out).id;
+    let out = rig.reply(list, session_ended());
+    let check = ask_to(&out, proto::HELLO).id;
+    rig.fail(check, How::Connect);
+    // Later, ours is confirmed (the person opens the list: a hello first).
+    let out = rig.press(Press::OpenDevices);
+    let check = ask_to(&out, proto::HELLO).id;
+    let out = rig.reply(check, hello());
+    assert!(forgets(&out).is_empty(), "not signed out on the dropped refusal: {out:?}");
+    assert_eq!(rig.shown().screen, Screen::SignedIn);
+    assert!(ask_to(&out, account::LIST_DEVICES).authorization.is_some(), "the list goes, and our server can say it again");
 }

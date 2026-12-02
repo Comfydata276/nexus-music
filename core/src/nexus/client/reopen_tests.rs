@@ -70,7 +70,8 @@ fn shapes() -> Vec<(&'static str, Box<dyn Fn() -> (Client, AppScope, LinePermit,
             let permit = steer(&mut client, scope);
             ready(&mut client, permit, 1);
             client.happened_with_line(Happened::Network { up: false }, 100, &given());
-            let again = opening(&client.happened_with_line(Happened::Network { up: true }, 200, &given()));
+            let back = client.happened_with_line(Happened::Network { up: true }, 200, &given());
+            let again = opening(&super::confirm(&mut client, 200, back));
             (client, scope, again, 200)
         })),
         ("an account Ready before in this run, then Offline and back", Box::new(|| {
@@ -79,7 +80,8 @@ fn shapes() -> Vec<(&'static str, Box<dyn Fn() -> (Client, AppScope, LinePermit,
             let permit = steer(&mut client, scope);
             ready(&mut client, permit, 1);
             client.happened_with_line(Happened::Offline(true), 100, &given());
-            let again = opening(&client.happened_with_line(Happened::Offline(false), 200, &given()));
+            let back = client.happened_with_line(Happened::Offline(false), 200, &given());
+            let again = opening(&super::confirm(&mut client, 200, back));
             (client, scope, again, 200)
         })),
         ("a sign-out and a sign-in as another account", Box::new(|| {
@@ -635,6 +637,11 @@ fn check(world: &World, before: Option<u64>, step: Step, (most, young): (u64, Op
     }
     // (An opening that waits for the owed check of the server, out now, is scheduled: its
     // answer opens the line, its failure backs off, C37.)
+    // Nothing waits for a check with none out (the review's M5): something held, or an opening
+    // set to wait for the check, always has a check (`Verify`) out to release or fail it.
+    if look.waiting_for_check && !look.check_out {
+        return Err(format!("something waits for a check, and none is out: {look:?}"));
+    }
     // The app's next wake is never in the past: an app's clock that wakes for a due time and
     // finds it still due would run again at once (C37's walk: it spun with the lock held).
     if let Some(next) = world.client.next_line_ms().filter(|next| *next <= look.at_ms) {

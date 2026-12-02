@@ -241,13 +241,12 @@ impl World {
                         Answer::Hello => {
                             self.model.seen = true;
                             self.model.stranger = false;
-                            self.model.ending = false;
                             // A "session ended" that waited for this check is obeyed now (C37).
+                            // (The hello that confirmed it named our backend: still seen this run.)
                             if std::mem::take(&mut self.model.ending) {
                                 self.hellos.clear();
                                 self.calls.clear();
                                 self.model.signed_in = false;
-                                self.model.seen = false;
                             }
                         }
                         // What was heard at the address is now another backend; a "session
@@ -322,6 +321,11 @@ impl World {
 fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result<(), String> {
     let look = world.client.recheck_look();
     let wants = world.model.wants();
+    // C37 (the review's M5): nothing held waits with no check out to release or fail it.
+    let line = world.client.line_look();
+    if line.waiting_for_check && !line.check_out {
+        return Err(format!("something waits for a check, and none is out after {step:?}: {line:?}"));
+    }
     // C31: a check is asked only by a fresh series, a sign-in or sign-out, its due time, or
     // the person waiting; a repeated "network up" cannot ask one.
     let may_ask = prompt || matches!(step, Step::Start | Step::SignIn | Step::SignOut | Step::SessionEnded | Step::Pass(_) | Step::Tick(_) | Step::OpenDevices | Step::Waiting);
