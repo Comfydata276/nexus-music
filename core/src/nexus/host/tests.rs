@@ -1135,6 +1135,8 @@ fn w32_a_paused_host_starting_again_stays_the_host_until_it_sounds() {
     rig.at(s(22));
     // The follower's Play, carried out on the host: a new activation, not yet sounding.
     rig.report('A', quiet(2).age(5));
+    assert_eq!(rig.host().map(|(device, _)| device), Some('A'),
+        "rule 3 names nobody the host while the paused host's own Play starts");
     rig.at(s(22) + 110);
     assert_eq!(rig.report('A', sounding(2).age(115)), d(3, Hosts));
     let named: Vec<_> = rig.words_to('B')[before..].iter().map(|word| word.device).collect();
