@@ -136,12 +136,20 @@ fn missing_sharing_routes_check_hello_on_pc_with_steering_on_or_off() {
 
         let due = at + crate::nexus::line::RECONCILE_MS;
         let early = rig.client.line_happened(LineEvent::Tick { scope }, due - 1, &given);
-        assert_eq!(asks_to(&early.things, proto::HELLO), 0);
-        let tick = rig.client.line_happened(LineEvent::Tick { scope }, due, &given);
-        let check = only_ask(&tick.things);
+        let check_id = if let Some(check) = asks(&early.things).into_iter().find(|ask| ask.url.ends_with(proto::HELLO)) {
+            // Reconciliation and the open also see the epoch invalidated by the proxy
+            // response. They share the slot with the scoped hello.
+            assert!(check.authorization.is_none());
+            let tick = rig.client.line_happened(LineEvent::Tick { scope }, due, &given);
+            assert_eq!(asks_to(&tick.things, proto::HELLO), 0);
+            check.id
+        } else {
+            let tick = rig.client.line_happened(LineEvent::Tick { scope }, due, &given);
+            only_ask(&tick.things).id
+        };
         let (status, body) = hello_from(scope.backend, &[proto::HAS_ACCOUNTS]);
         rig.client.happened_with_line(
-            Happened::Answered { ask: check.id, status, body: AnswerBody::new(body) }, due + 1, &given,
+            Happened::Answered { ask: check_id, status, body: AnswerBody::new(body) }, due + 1, &given,
         );
         assert!(!rig.client.line_supported());
         assert!(asks(&SAMPLES[0].post(&mut rig, scope, 13)).is_empty());

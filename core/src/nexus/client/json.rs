@@ -14,13 +14,15 @@
 //!           "given":{"now_ms":…,"local_offset_minutes":600,"random":"<64 hex>"|null}}}
 //! {"happened":{"event":EVENT,"given":{…}}}
 //! {"stop":{}}
-//! {"waits_for":{"ask":7}}          gives {"generation":N,"do":[],"waits":true|false}
+//! {"waits_for":{"ask":7,"at_ms":TIME}} gives {"generation":N,"do":[],"waits":true|false}
+//! Pass TIME at the first write and serialize the write with account steps. The
+//! legacy check without TIME uses the last sample. Start also accepts "at_ms".
 //! {"line":{"event":LINE_EVENT,"at_ms":TIME,"given":{…}}}
 //! {"waits_for":{"permit":PERMIT,"at_ms":TIME}} consumes a line permit and returns
 //! "waits" plus "line_send" if allowed. TIME is monotonic milliseconds.
-//! Line events give "line":{"effects":[…],"next_ms":TIME|null} beside the usual "do".
-//! With a configured line, process those effects and replace the wake after every
-//! ordinary reply that includes "line". Pass "at_ms" beside "event" and "given"
+//! Account and line steps give "line":{"effects":[…],"next_ms":TIME|null} beside
+//! the usual "do". Replace the wake after every step, including with linking off.
+//! A missing line field means no wake is due. Deliver {"wake":{}} when one arrives. Pass "at_ms" beside "event" and "given"
 //! in ordinary "happened" calls. The legacy form uses the last line clock sample.
 //! One-host mode uses `{"host":{"configure":{…}}}` as LINE_EVENT, with `report` in
 //! place of `steering`. Use `{"host":{"report":{"scope":SCOPE,"report":…}}}`
@@ -37,7 +39,11 @@
 //!        {"answered":{"ask":7,"status":200,"body":"<the body as text>"}}   (or "body_bytes":[…]
 //!                                                                         when it is not UTF-8)
 //!        {"failed":{"ask":7,"failure":{"how":"connect","inside":true,"permission":false}}}
-//!        {"network":{"up":true}}  {"offline":true}  {"tick":{}}
+//!        {"ask_cancelled":{"ask":7}} when an emitted ask was dropped unsent
+//!        {"network":{"up":true}}  {"transport_changed":{}} (e.g. resume)
+//!        {"offline":true}  {"tick":{}}  {"wake":{}}
+//! Pass an optional "backend" (32 lowercase hex digits from X-Nexus-Backend)
+//! in answered, upgraded and rejected. A missing header uses the old-server path.
 //!        {"music_refused":{"count":3,"generation":5}}
 //!        {"music_looked":{"look":{"inside":true,"permission":false},"count":3,"generation":5}}
 //!        {"events_waiting":{"account":ACCOUNT,"life":1,"pending":12,"from_sequence":40}}

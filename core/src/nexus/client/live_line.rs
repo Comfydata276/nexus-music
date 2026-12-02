@@ -1280,6 +1280,19 @@ impl Client {
         update
     }
 
+    // The transport can reach its grant before the clock's next turn. Fence its
+    // origin even then. The next account step also retires the expired connection.
+    pub(super) fn expired_line_origin(&self) -> Option<String> {
+        let conn = self.line.connection.as_ref()?;
+        let at = self.line.at_ms;
+        let expired = match conn.state {
+            ConnState::Opening { deadline, .. } => at >= deadline,
+            ConnState::Ready { heard, .. } => at >= heard.saturating_add(line::SILENCE_MS),
+        };
+        let origin = self.active_origin()?;
+        (expired && conn.epoch == self.epoch(origin)).then(|| origin.to_owned())
+    }
+
     fn check_line_deadlines(&mut self, given: &Given) {
         let at = self.line.at_ms;
         if self.line.policy.as_ref().is_some_and(|p| !p.eligible(at)) {

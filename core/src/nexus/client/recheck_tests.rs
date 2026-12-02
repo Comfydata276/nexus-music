@@ -216,10 +216,11 @@ impl World {
             }
             Step::SignOut if self.model.running => {
                 self.happened(Happened::Pressed(Press::SignOut));
-                // The account's asks are fenced: their answers are not taken.
-                self.hellos.clear();
+                // The session's calls are fenced. Keep the independent check of the
+                // note's origin in the transport, including an obsolete one settling.
                 self.calls.clear();
                 self.model.signed_in = false;
+                self.model.offline = false;
                 self.model.stranger = false;
                 self.model.ending = false;
             }
@@ -354,8 +355,14 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
     }
     // C32: the person waiting, while a check is wanted, has one in flight or one due within
     // 15 s; and asks one only if none was asked in the 15 s before.
-    if matches!(step, Step::Waiting) && wants && !look.in_flight && look.due_ms.is_none_or(|due| due > look.now_ms + RECHECK_QUICK_MS) {
-        return Err(format!("the person waiting, and no check in flight or due within 15 s: {look:?}"));
+    let occupied_until = world.client.active_origin().and_then(|origin| {
+        let state = world.client.origins.get(origin)?;
+        let (ask, until) = state.hello?;
+        (!world.client.waits_for(ask)).then_some(until)
+    });
+    let waiting_limit = (look.now_ms + RECHECK_QUICK_MS).max(occupied_until.unwrap_or(0));
+    if matches!(step, Step::Waiting) && wants && !look.in_flight && look.due_ms.is_none_or(|due| due > waiting_limit) {
+        return Err(format!("the person waiting has no check in flight or due by {waiting_limit}: {look:?}"));
     }
     if world.person_early {
         return Err("the person waiting asked a check within 15 s of another".into());

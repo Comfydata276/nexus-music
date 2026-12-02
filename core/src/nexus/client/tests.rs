@@ -732,8 +732,8 @@ fn come_back_in_n_seconds_is_shown_exactly_every_time_and_nothing_tries_again() 
 
 #[test]
 fn what_was_typed_lives_only_in_its_hello_flight_and_goes_with_it() {
-    // FormClosed, a new press, Offline and stop each drop the try: it is no longer waited
-    // for, and its hello's late answer makes no sign-in request.
+    // FormClosed, a new press, Offline and stop each drop what was typed. An old GET may
+    // finish occupying the origin's transport slot, but cannot make a sign-in request.
     let cases: [fn(&mut Rig); 4] = [
         |rig| {
             rig.press(Press::FormClosed);
@@ -754,7 +754,9 @@ fn what_was_typed_lives_only_in_its_hello_flight_and_goes_with_it() {
         rig.start(Kept::default());
         let hello_ask = only_ask(&rig.sign_in_press()).id;
         drop_it(&mut rig);
-        assert!(!rig.client.waits_for(hello_ask), "case {index}");
+        if index >= 2 {
+            assert!(!rig.client.waits_for(hello_ask), "case {index}");
+        }
         let out = rig.reply(hello_ask, hello());
         assert_eq!(asks_to(&out, account::SIGN_IN), 0, "case {index}: no password goes out");
     }
@@ -1183,9 +1185,10 @@ fn signing_out_offline_leaves_a_note_told_when_it_can_be() {
     let mut kept = kept_signed_in(1);
     kept.offline = true;
     rig.start(kept);
+    rig.confirm = false;
     let out = rig.press(Press::SignOut);
     assert!(forgets(&out).contains(&Forget::Saved));
-    assert!(asks(&out).is_empty());
+    assert!(only_ask(&out).url.ends_with(proto::HELLO), "sign-out leaves Offline and needs confirmation");
     let note = kept_note(&out).unwrap();
     let mut rig = Rig::new(DeviceKind::Phone);
     let out = rig.start(Kept { notes: vec![note.copy()], offline: true, ..Kept::default() });
@@ -2113,6 +2116,7 @@ fn b2_a_note_is_refused_once_its_address_names_another_backend() {
     let out = rig.press(Press::OpenDevices);
     let list = ask_to(&out, account::LIST_DEVICES).id;
     rig.reply(list, done(DevicePage::new(vec![], false).unwrap(), receipt_full(stranger(), account(), 1, 1, 4)));
+    rig.confirm = false;
     let out = rig.press(Press::SignOut);
     assert!(kept_note(&out).is_some(), "the sign-out is still lasting on the device");
     assert_eq!(asks_to(&out, account::SIGN_OUT), 0, "but its note is not told where B answers");

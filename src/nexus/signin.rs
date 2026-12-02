@@ -396,10 +396,11 @@ pub fn tell(event: Happened) {
     tell_for(event, None);
 }
 
-fn tell_for(event: Happened, app_request: Option<u64>) {
+fn tell_for(event: Happened, app_request: Option<u64>) -> bool {
     if QUITTING.load(Ordering::SeqCst) {
-        return;
+        return false;
     }
+    let mut current = false;
     if let Happened::Offline(on) = event {
         OFFLINE.store(on, Ordering::SeqCst);
     }
@@ -430,10 +431,15 @@ fn tell_for(event: Happened, app_request: Option<u64>) {
         let given = given();
         let now = live::now_ms();
         sample_boundaries(machine, now);
+        current = match &event {
+            Happened::Answered { ask, .. } | Happened::Failed { ask, .. } => machine.client.waits_for(*ask),
+            _ => true,
+        };
         let update = machine.client.happened_with_line(event, now, &given);
         let update = machine.drive_line(update, now, &given);
         Some((update, cause))
     });
+    current
 }
 
 /// One step of the machine, and **its list given to the worker under the same lock** (the
@@ -1619,8 +1625,8 @@ fn dispatch(ask: Ask) {
                     app_calls::stage(request, status, &body, clock);
                 }
                 let hello = request_hello(&url, status, &body);
-                tell_for(Happened::Answered { ask: id, status, body: AnswerBody::new(body.to_vec()).with_backend(backend) }, app_request);
-                if url.ends_with(proto::HELLO) {
+                let current = tell_for(Happened::Answered { ask: id, status, body: AnswerBody::new(body.to_vec()).with_backend(backend) }, app_request);
+                if current && url.ends_with(proto::HELLO) {
                     super::hold_result_for_tests(hello.is_some());
                     window_now(move || {
                         super::observed_check(&url, Some(hello.is_some()));
@@ -1639,8 +1645,8 @@ fn dispatch(ask: Ask) {
             }
             Err(call::Unsent::Failed(how)) => {
                 if registered() {
-                    tell_for(Happened::Failed { ask: id, failure: Failure { how, inside: None, permission: None } }, app_request);
-                    if url.ends_with(proto::HELLO) {
+                    let current = tell_for(Happened::Failed { ask: id, failure: Failure { how, inside: None, permission: None } }, app_request);
+                    if current && url.ends_with(proto::HELLO) {
                         window_now(move || super::observed_check(&url, None));
                     }
                 } else {

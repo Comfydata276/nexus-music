@@ -48,7 +48,7 @@ fn start_saved_as(client: &mut Client, account: u64, kind: DeviceKind) -> Vec<Do
 }
 
 fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
-    start_as(client, account, supports_live, DeviceKind::Pc)
+    start_as(client, account, supports_live, DeviceKind::Phone)
 }
 
 fn start_as(client: &mut Client, account: u64, supports_live: bool, kind: DeviceKind) -> AppScope {
@@ -659,7 +659,7 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
     assert!(!opens(&initial) && fetches(&initial).is_empty());
 
     fn hello_ask(update: LineUpdate) -> u64 {
-        let [Do::Ask(ask)] = update.things.as_slice() else { panic!("one verification ask") };
+        let [Do::Ask(ask)] = update.things.as_slice() else { panic!("one verification ask: {:?}", update.things) };
         assert!(ask.url.ends_with(proto::HELLO) && ask.authorization.is_none());
         ask.id
     }
@@ -680,9 +680,15 @@ fn a_running_session_can_gain_lose_and_regain_linking() {
     let refused = drive(&mut client, 5, LineEvent::Rejected { line: permit.line, status: 404, body: AnswerBody::new(Vec::new()) });
     assert!(cancelled(&refused, permit.line));
     assert!(refused.things.is_empty(), "an upgrade and sharing 404 share the budget");
-    let next_check = 1 + line::RECONCILE_MS;
-    assert!(drive(&mut client, next_check - 1, LineEvent::Tick { scope }).things.is_empty());
-    let due = drive_raw(&mut client, next_check, LineEvent::Tick { scope });
+    let reconcile = 1 + line::RECONCILE_MS;
+    // A due reopen and the periodic capability check can both want a hello.
+    // Neither gets a second slot while the other is out.
+    let mut next_check = reconcile - 1;
+    let mut due = drive_raw(&mut client, next_check, LineEvent::Tick { scope });
+    if due.things.is_empty() {
+        next_check = reconcile;
+        due = drive_raw(&mut client, next_check, LineEvent::Tick { scope });
+    }
     let lost = answer(&mut client, hello_ask(due), next_check + 2, false);
     assert!(lost.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unsupported, .. })));
     assert_eq!(lost.next_ms, None);

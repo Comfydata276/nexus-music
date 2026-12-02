@@ -382,9 +382,9 @@ impl World {
         match step {
             Step::Name(account) => {
                 self.client.stop_with_line();
-                self.scope = Some(start(&mut self.client, account, true));
-                // What the server said of the live line is kept for the run (a sign-in does not
-                // ask again; the apps check it on their own clocks).
+                // The new sign-in confirms the server that the fixture last put at
+                // this origin. Changing accounts does not change that server's offer.
+                self.scope = Some(start(&mut self.client, account, self.model.supported));
                 self.model = Model { signed_in: true, offline: false, network: true, young: 0, ..self.model };
                 self.opening = None;
                 self.ready = None;

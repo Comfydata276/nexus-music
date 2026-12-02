@@ -209,3 +209,23 @@ fn a_quiet_unlinked_origin_cannot_grant_a_queued_credential() {
     assert!(rig.client.grant_ask(new, rig.now));
     assert!(!rig.client.grant_ask(list, rig.now));
 }
+
+#[test]
+fn the_first_http_write_observes_an_opening_deadline_before_the_timer_turn() {
+    let mut rig = rig();
+    let start = rig.start(kept_signed_in(4));
+    let hello = hello_at(&start, NEXUS).unwrap();
+    let out = reply(&mut rig, hello, hello_from(backend(), &["accounts", proto::HAS_LIVE]), Some(backend()));
+    let list = ask_to(&out, account::LIST_DEVICES).id;
+    let scope = rig.client.app_session().unwrap().scope;
+    let given = rig.given();
+    let update = rig.client.line_happened(LineEvent::Configure {
+        scope, steering: true, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+    }, rig.now, &given);
+    let deadline = update.effects.iter().find_map(|effect| match effect {
+        LineEffect::Open { deadline_ms, .. } => Some(*deadline_ms),
+        _ => None,
+    }).unwrap();
+    assert!(rig.client.grant_ask(list, deadline - 1));
+    assert!(!rig.client.grant_ask(list, deadline));
+}

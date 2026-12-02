@@ -173,6 +173,9 @@ impl Client {
     pub fn grant_ask(&mut self, ask: u64, at_ms: u64) -> bool {
         self.advance_line_clock(at_ms);
         self.expire_quiet_origins();
+        if let Some(origin) = self.expired_line_origin() {
+            self.invalidate(&origin);
+        }
         self.waits_for(ask)
     }
 }
