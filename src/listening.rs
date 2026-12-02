@@ -114,7 +114,7 @@ pub(crate) fn install(window: &ui::MainWindow) {
         let Some(context) = online() else { return };
         ctl.confirm_action(
             "Delete your listening history?",
-            "This deletes listening history and app activity, including search words, for your account across all your devices. Your library and downloads stay, and backups can retain this history for seven nights.",
+            &crate::confirmation::Message::DeleteHistory.text(),
             "Delete history",
             move |ctl| {
                 if online() != Some(context) {
@@ -141,7 +141,7 @@ pub(crate) fn install(window: &ui::MainWindow) {
     }));
 }
 
-fn dismiss(window: &ui::MainWindow) {
+pub(crate) fn dismiss(window: &ui::MainWindow) {
     DELETE_OWNER.with_borrow_mut(|owner| *owner = None);
     let pane = window.global::<ui::Listening>();
     pane.set_page("".into());

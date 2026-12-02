@@ -690,14 +690,9 @@ pub fn install(ui: &ui::MainWindow) {
         let session = crate::app_nexus_calls::current();
         crate::controller::with(|ctl| {
             let pending = ctl.downloads.borrow().pending_count();
-            let downloads = match pending {
-                0 => "pending downloads are".to_string(),
-                1 => "1 pending download is".to_string(),
-                _ => format!("{pending} pending downloads are"),
-            };
             ctl.confirm_action(
                 "Sign out of this PC?",
-                &format!("Your saved queue and local recent history are cleared, playback stops, and {downloads} cancelled. Completed downloads stay on this PC, and pending play uploads can resume when you sign back in."),
+                &crate::confirmation::Message::SignOut { pending }.text(),
                 "Sign out",
                 move |ctl| {
                     if !same_confirmation_session(session) { return; }
@@ -735,7 +730,7 @@ pub fn install(ui: &ui::MainWindow) {
             let Some(row) = rows.iter().find(|row| row.id == id && row.can_force_out) else { return };
             ctl.confirm_action(
                 &format!("Sign out “{}”?", row.name),
-                "This ends that device’s session immediately. This PC stays signed in, and the other device can sign in again.",
+                &crate::confirmation::Message::ForceOut.text(),
                 "Sign out",
                 move |ctl| {
                     let rows = ctl.ui.global::<ui::Settings>().get_devices();

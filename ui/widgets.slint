@@ -269,6 +269,8 @@ export component LinkText inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> keyboard;
     callback clicked;
+    callback keyboard-clicked();
+    keyboard-clicked => { root.clicked(); }
 
     height: label.preferred-height;
     preferred-width: label.preferred-width;
@@ -300,7 +302,7 @@ export component LinkText inherits Rectangle {
         enabled: root.enabled && root.keyboard;
         key-pressed(event) => {
             if event.text == " " || event.text == Key.Return {
-                root.clicked();
+                root.keyboard-clicked();
                 return accept;
             }
             return reject;

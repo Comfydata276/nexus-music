@@ -2503,6 +2503,8 @@ impl Controller {
     }
 
     pub fn leave(self: &Rc<Self>, message: &str) {
+        self.dismiss_prompt();
+        crate::listening::dismiss(&self.ui);
         self.link_let_go();
         // Stopping empties the queue, and an empty queue isn't kept. Being turned away by the
         // server is no reason to lose it, so the saved copy stays for the next sign-in.
@@ -2613,6 +2615,8 @@ impl Controller {
         if self.client().is_some() {
             self.leave(message);
         } else {
+            self.dismiss_prompt();
+            crate::listening::dismiss(&self.ui);
             self.ui.global::<ui::App>().set_login_error(message.into());
         }
         self.end_shared_profile();
@@ -4613,11 +4617,9 @@ impl Controller {
     fn confirm_clear_cache(&self) {
         let page = self.ui.global::<ui::Settings>();
         let (art, songs) = (page.get_cache_size(), page.get_kept_songs());
-        let art = if art.is_empty() { String::new() } else { format!(" ({})", art.replacen("Under ", "under ", 1)) };
-        let songs = if songs.is_empty() { String::new() } else { format!(" ({songs})") };
         self.confirm_action(
             "Clear the cache?",
-            &format!("This clears cached cover art and pages{art} and kept songs{songs}. Downloaded songs stay on this PC and the cache fills again as you use the app."),
+            &crate::confirmation::Message::ClearCache { art: &art, songs: &songs }.text(),
             "Clear cache",
             |ctl| ctl.clear_cache(),
         );
@@ -4649,11 +4651,10 @@ impl Controller {
         } else {
             0
         };
-        if kept > limit {
-            let (kept, limit) = (storage_size(kept), storage_size(limit));
+        if crate::confirmation::cache_limit_needs_question(previous, megabytes, kept) {
             self.confirm_action(
                 "Reduce space for kept songs?",
-                &format!("This reduces the kept songs cache from {kept} to {limit}, removing streaming copies. Downloaded songs stay on this PC."),
+                &crate::confirmation::Message::CacheLimit { kept, limit }.text(),
                 "Reduce space",
                 move |ctl| ctl.apply_cache_limit(megabytes, true),
             );
@@ -4835,7 +4836,7 @@ impl Controller {
         if self.settings.borrow().eq_saved.iter().any(|(other, _)| *other == name) {
             self.confirm_action(
                 "Replace this preset?",
-                &format!("This replaces “{name}” with your current equaliser settings. The previous curve will be lost."),
+                &crate::confirmation::Message::ReplacePreset(&name).text(),
                 "Replace preset",
                 {
                     let name = name.clone();
@@ -4860,10 +4861,14 @@ impl Controller {
         let Some((name, _)) = self.settings.borrow().eq_saved.get(index).cloned() else { return };
         self.confirm_action(
             "Delete this preset?",
-            &format!("This deletes the saved preset “{name}”. Your current equaliser settings stay."),
+            &crate::confirmation::Message::DeletePreset(&name).text(),
             "Delete preset",
-            move |ctl| ctl.change_setting(true, |s| s.eq_saved.retain(|(saved, _)| *saved != name)),
+            move |ctl| ctl.delete_saved_preset(&name),
         );
+    }
+
+    fn delete_saved_preset(&self, name: &str) {
+        self.change_setting(true, |s| s.eq_saved.retain(|(saved, _)| saved != name));
     }
 }
 

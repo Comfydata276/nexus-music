@@ -476,6 +476,17 @@ impl Controller {
         }
     }
 
+    pub(crate) fn link_queue_view(&self) -> Option<(LivePeer, bool)> {
+        let device = self.link.device.as_ref()?.borrow();
+        let now = crate::nexus::link_now_ms();
+        let view = if one_host() {
+            device.host_view(now, &authorized)?.host_player
+        } else {
+            device.view(now, &authorized)
+        }?;
+        Some((view.peer, view.stale))
+    }
+
     fn link_route_press(self: &Rc<Self>) -> bool {
         // A local choice after a drop ends the remembered selection. If C12
         // is ahead of the window, leave retirement of pending asks to ingress.
@@ -1494,7 +1505,7 @@ impl LivePlayer for Player<'_> {
             (Command::Move { to, queued, .. }, Ready::Entry(from)) => {
                 ctl.move_upcoming_here(*from, (*to as usize).min(last), *queued);
             }
-            (Command::Clear { queued }, _) => ctl.clear_upcoming_here(*queued, false),
+            (Command::Clear { queued }, _) => ctl.clear_upcoming_here(*queued, false, false),
             (Command::Shuffle { on }, _) => ctl.link_shuffle(*on),
             (Command::Repeat { mode }, _) => ctl.link_repeat(*mode),
             (Command::Add { next, .. }, Ready::Songs(ids)) => {

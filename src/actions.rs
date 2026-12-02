@@ -809,7 +809,7 @@ impl Controller {
                     let (connection, number, album, title, artist) = (*connection, *number, album.clone(), title.clone(), artist.clone());
                     self.confirm_action(
                         "Take this request off the list?",
-                        &format!("This cancels the request for “{title}”. Music already in your library stays, and you can request the album again."),
+                        &crate::confirmation::Message::CancelRequest(&title).text(),
                         "Take off the list",
                         move |ctl| ctl.cancel_request(connection, number, album, title, artist),
                     );
@@ -916,7 +916,7 @@ impl Controller {
             }
             ("delete", Target::Playlist { id, name }) => {
                 let id = id.clone();
-                let message = format!("This deletes “{name}” and its song list from your music server. The songs stay in your library.");
+                let message = crate::confirmation::Message::DeletePlaylist(&name).text();
                 self.confirm_action("Delete this playlist?", &message, "Delete playlist", move |ctl| ctl.delete_playlist(id));
             }
             (other, _) => {
@@ -1074,18 +1074,20 @@ impl Controller {
                 self.close_menu();
                 self.confirm_action(
                     "Delete this mix?",
-                    &format!("This deletes “{}” and its saved rules. Your library and playlists stay.", rules.name),
+                    &crate::confirmation::Message::DeleteMix(&rules.name).text(),
                     "Delete mix",
-                    move |ctl| {
-                        ctl.settings.borrow_mut().rule_mixes.retain(|rules| rules.id != rule);
-                        ctl.rule_mixes_changed(rule);
-                        ctl.toast(format!("Deleted “{}”", rules.name));
-                        ctl.navigate(Route::Home);
-                    },
+                    move |ctl| ctl.delete_mix(rule, &rules.name),
                 );
             }
             _ => self.close_menu(),
         }
+    }
+
+    fn delete_mix(self: &Rc<Self>, id: u64, name: &str) {
+        self.settings.borrow_mut().rule_mixes.retain(|rules| rules.id != id);
+        self.rule_mixes_changed(id);
+        self.toast(format!("Deleted “{name}”"));
+        self.navigate(Route::Home);
     }
 
     /// Something typed for a rule. An empty answer clears the rule (but not the name).
@@ -1271,6 +1273,11 @@ impl Controller {
     /// Closing the popup returns the keyboard to the item that opened it.
     fn close_prompt(&self) {
         self.ui.global::<ui::Prompt>().set_open(false);
+    }
+
+    pub(crate) fn dismiss_prompt(&self) {
+        self.prompt.borrow_mut().take();
+        self.close_prompt();
     }
 
     fn prompt_confirmed(self: &Rc<Self>, text: &str) {
@@ -1530,7 +1537,7 @@ impl Controller {
                 let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
                 self.confirm_action(
                     "Replace this CSV file?",
-                    &format!("This replaces “{file}” with the playlist export. The playlist on your server stays."),
+                    &crate::confirmation::Message::ReplaceCsv(&file).text(),
                     "Replace file",
                     move |ctl| ctl.export_playlist_to(id, name, path, true),
                 );
@@ -1778,8 +1785,7 @@ impl Controller {
         });
         prompt.on_dismissed(|| {
             with(|ctl| {
-                ctl.prompt.borrow_mut().take();
-                ctl.close_prompt();
+                ctl.dismiss_prompt();
             });
         });
     }

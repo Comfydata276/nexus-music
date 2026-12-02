@@ -27,16 +27,12 @@ export component ListeningOverlay inherits Rectangle {
     callback focus-password();
     focus-password => { password-input.focus(); }
 
-    TouchArea {
-        clicked => {
-            if Listening.page == "delete" && !Listening.busy { Listening.dismiss(); }
-        }
-    }
+    // Only the sheet's own actions may dismiss a typed password.
+    TouchArea { }
 
     FocusScope {
         key-pressed(event) => {
-            if event.text == Key.Escape && !Listening.busy {
-                Listening.dismiss();
+            if event.text == Key.Escape && Listening.page == "delete" {
                 return accept;
             }
             return reject;

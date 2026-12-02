@@ -1141,22 +1141,12 @@ impl Controller {
 
     pub fn confirm_remove_all_downloads(&self) {
         let downloads = self.downloads.borrow();
-        let pending = downloads.pending_count();
-        if downloads.downloaded_count() == 0 && pending == 0 && downloads.collections.is_empty() {
-            return self.toast("Nothing downloaded");
-        }
-        let taking = if downloads.downloaded_count() == 0 && pending == 0 {
-            "This stops keeping playlists downloaded.".to_string()
-        } else if downloads.downloaded_count() == 0 {
-            format!("This cancels {} and stops keeping playlists downloaded.", crate::controller::count(pending as u32, "pending download"))
-        } else if pending == 0 {
-            format!("This removes {} from this PC and stops keeping playlists downloaded.", downloads.summary())
-        } else {
-            format!("This removes {} from this PC, cancels {} and stops keeping playlists downloaded.", downloads.summary(), crate::controller::count(pending as u32, "pending download"))
-        };
+        let Some(message) = crate::confirmation::download_removal_text(
+            true, downloads.downloaded_count(), downloads.total_bytes(), downloads.pending_count(), !downloads.collections.is_empty(),
+        ) else { return self.toast("Nothing downloaded"); };
         self.confirm_action(
             "Remove all downloads?",
-            &format!("{taking} Your library stays on the server and you can download the songs again."),
+            &message,
             "Remove all",
             |ctl| ctl.remove_all_downloads(),
         );
@@ -1184,13 +1174,14 @@ impl Controller {
                 bytes += entry.bytes;
             }
         }
-        let size = crate::controller::storage_size(bytes);
-        let songs = crate::controller::count(count, "song");
+        let pending = downloads.jobs.iter().map(|job| &job.song).chain(downloads.held.iter())
+            .filter(|song| ids.binary_search(&song.id).is_ok()).count();
         let keeps_playlist = collection.as_ref().is_some_and(|id| downloads.collections.contains(id));
-        let playlist = if keeps_playlist { " and stops keeping this playlist downloaded" } else { "" };
+        let Some(message) = crate::confirmation::download_removal_text(false, count, bytes, pending, keeps_playlist)
+            else { return self.toast("Nothing downloaded"); };
         self.confirm_action(
             "Remove these downloads?",
-            &format!("This removes {songs}, {size}, from this PC{playlist}. The songs stay in your library and you can download them again."),
+            &message,
             "Remove downloads",
             move |ctl| {
                 if let Some(id) = &collection {
@@ -1205,11 +1196,7 @@ impl Controller {
     fn cancel_page_downloads(self: &Rc<Self>, mut ids: Vec<String>, collection: Option<String>) {
         ids.sort_unstable();
         ids.dedup();
-        let keep = if collection.as_ref().is_some_and(|id| self.downloads.borrow().collections.contains(id)) {
-            ", discards their progress and stops keeping this playlist downloaded"
-        } else {
-            " and discards their progress"
-        };
+        let keep_playlist = collection.as_ref().is_some_and(|id| self.downloads.borrow().collections.contains(id));
         let cancel = move |ctl: &Rc<Self>, ids: &[String]| {
             if let Some(id) = &collection {
                 ctl.keep_downloaded(id, false);
@@ -1222,7 +1209,7 @@ impl Controller {
         } else {
             self.confirm_action(
                 "Cancel these downloads?",
-                &format!("This stops {} pending downloads{keep}. Completed downloads stay on this PC and you can start the downloads again.", ids.len()),
+                &crate::confirmation::Message::StopDownloads { pending: ids.len(), keep_playlist }.text(),
                 "Stop downloads",
                 move |ctl| cancel(ctl, &ids),
             );

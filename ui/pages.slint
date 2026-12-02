@@ -1918,17 +1918,12 @@ component NexusAccount inherits VerticalLayout {
             in-out property <string> again;
             property <PasswordMatch> match: App.confirm-password(self.new, self.again);
             property <bool> can-save: !Settings.password-busy && self.match.matches;
-            property <bool> saving: Settings.password-busy;
-            changed saving => {
-                if self.saving {
-                    self.current = "";
-                    self.new = "";
-                    self.again = "";
-                }
-            }
             function save() {
                 if !self.can-save { return; }
                 Settings.change-password(self.current, self.new, self.again);
+                self.current = "";
+                self.new = "";
+                self.again = "";
             }
             spacing: 6px;
             max-width: 420px;

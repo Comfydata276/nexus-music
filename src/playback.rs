@@ -157,6 +157,10 @@ impl Playback {
         self.order.get(self.cursor).and_then(|&i| self.queue.get(i))
     }
 
+    fn undo_too_late(&self, previous_cursor: usize, decoding: u64) -> bool {
+        self.cursor != previous_cursor || (self.next_token != 0 && decoding == self.next_token)
+    }
+
     /// Where the current track sits in the list of the page it was played from.
     pub fn current_origin(&self) -> Option<usize> {
         self.order.get(self.cursor).and_then(|&i| self.origins.get(i).copied().flatten())
@@ -1168,10 +1172,10 @@ impl Controller {
         self.next_changed();
     }
 
-    fn clear_upcoming(self: &Rc<Self>, queued: bool) {
+    fn clear_upcoming(self: &Rc<Self>, queued: bool, keyboard: bool) {
         if !self.routes_clear_to_host() && !self.link_steering() {
             if !self.link_press(LinkPress::Clear(queued)) {
-                self.clear_upcoming_here(queued, true);
+                self.clear_upcoming_here(queued, true, keyboard);
             }
             return;
         }
@@ -1184,19 +1188,26 @@ impl Controller {
         if count == 0 {
             return;
         }
+        let Some((peer, _)) = self.link_queue_view() else { return };
+        let linked = self.ui.global::<ui::Linked>();
+        let device = if linked.get_one_host() { linked.get_host_name() } else { linked.get_chosen_device() };
         let revision = player.get_queue_revision();
         let current = player.get_track().id;
-        let (title, part, button) = if queued { ("Clear the queue?", "the queue", "Clear queue") }
-            else { ("Clear what’s next?", "what’s next", "Clear") };
-        let count = crate::controller::count(count as u32, "song");
+        let (title, button) = if queued { ("Clear the queue?", "Clear queue") }
+            else { ("Clear what’s next?", "Clear") };
         self.confirm_action(
             title,
-            &format!("This removes {count} from {part}. The song playing now stays."),
+            &crate::confirmation::Message::ClearLinkedQueue { queued, songs: count }.text(),
             button,
             move |ctl| {
+                let Some((answering, false)) = ctl.link_queue_view() else {
+                    let device = if device.is_empty() { "The linked player" } else { device.as_str() };
+                    return ctl.toast(format!("{device} isn't answering."));
+                };
                 let player = ctl.ui.global::<ui::Player>();
-                let same_view = ctl.routes_clear_to_host() && player.get_queue_revision() == revision
-                    && player.get_track().id == current && player.get_queued().max(0) as usize == hand
+                let same_view = answering == peer && ctl.routes_clear_to_host()
+                    && player.get_queue_revision() == revision && player.get_track().id == current
+                    && player.get_queued().max(0) as usize == hand
                     && player.get_queue().iter().map(|song| song.id).eq(songs);
                 if !same_view || !ctl.link_press(LinkPress::Clear(queued)) {
                     ctl.toast("The queue changed. Check it and try again.");
@@ -1205,7 +1216,7 @@ impl Controller {
         );
     }
 
-    pub(crate) fn clear_upcoming_here(self: &Rc<Self>, queued: bool, offer_undo: bool) {
+    pub(crate) fn clear_upcoming_here(self: &Rc<Self>, queued: bool, offer_undo: bool, keyboard: bool) {
         {
             let pb = self.playback.borrow();
             let hand = pb.queued_ahead();
@@ -1223,10 +1234,11 @@ impl Controller {
         };
         self.next_changed();
         if let Some(before) = before {
-            // Clearing can remove the focused link. Return the keyboard to the window
-            // so its Undo shortcut still works.
-            let app = self.ui.global::<ui::App>();
-            app.set_main_focus(app.get_main_focus().wrapping_add(1));
+            if keyboard {
+                // Clearing can remove the focused link. The window handles Ctrl+Z.
+                let app = self.ui.global::<ui::App>();
+                app.set_main_focus(app.get_main_focus().wrapping_add(1));
+            }
             self.offer_queue_undo(before);
         }
     }
@@ -1236,8 +1248,8 @@ impl Controller {
             let pb = self.playback.borrow();
             // The engine may have reached the next song before its event reached this thread.
             // Once that happens, replaying the old queue could interrupt the live transition.
-            if pb.cursor != before.cursor || (pb.next_token != 0 && self.engine.decoding_token() == pb.next_token) {
-                return;
+            if pb.undo_too_late(before.cursor, self.engine.decoding_token()) {
+                return self.toast("Too late to undo: the next song has started.");
             }
         }
         self.came_in(Who::Here, What::Playing);
@@ -2748,8 +2760,8 @@ impl Controller {
                 }
             });
         });
-        player.on_clear_queue(|queued| {
-            with(|ctl| ctl.clear_upcoming(queued));
+        player.on_clear_queue(|queued, keyboard| {
+            with(|ctl| ctl.clear_upcoming(queued, keyboard));
         });
         player.on_continue_here(|| {
             with(|ctl| ctl.continue_here());
@@ -3148,6 +3160,17 @@ mod tests {
         assert_eq!(coming(&pb), "b | c");
         // What was played before is still there to go back to.
         assert_eq!(pb.queue[pb.order[0]].id, "a");
+    }
+
+    #[test]
+    fn queue_undo_detects_the_next_song_before_the_window_hears_about_it() {
+        let mut pb = queue_of(&["current", "next"]);
+        assert!(!pb.undo_too_late(0, 0));
+        pb.next_token = 8;
+        assert!(!pb.undo_too_late(0, 7));
+        assert!(pb.undo_too_late(0, 8));
+        pb.cursor = 1;
+        assert!(pb.undo_too_late(0, 7));
     }
 
     #[test]
