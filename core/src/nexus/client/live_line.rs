@@ -877,6 +877,9 @@ impl Client {
     pub fn happened_with_line(&mut self, event: Happened, at_ms: u64, given: &Given) -> LineUpdate {
         let configured = self.line.policy.is_some();
         let was_usable = configured && self.line_online() && self.line_supported();
+        // Offline switched off is the person's act: the line is asked at once, its damping of
+        // young losses from before reset (C37 R4; the 0.41.10 notes' "at once").
+        let offline_off = matches!(event, Happened::Offline(false)) && self.live.as_ref().is_some_and(|live| live.offline);
         // An ordinary sharing POST's answer can ask for a scoped hello.
         self.advance_line_clock(at_ms);
         self.note_line_wall(given.now_ms);
@@ -890,6 +893,10 @@ impl Client {
         self.check_line_deadlines(given);
         if !was_usable && self.line_online() && self.line_supported() {
             self.line.attempt = true;
+        }
+        if offline_off {
+            self.line.young = 0;
+            self.line.attempt |= self.line.connection.is_none();
         }
         let mut effects = Vec::new();
         self.drive_line(given, &mut effects, &mut things);
