@@ -687,6 +687,11 @@ impl Controller {
         if self.link.line_refusal_seen.replace(refusal.serial) == refusal.serial {
             return;
         }
+        // Only into the record of the account it was made under (never the next one's).
+        let own = refusals_path(&self.paths.settings, &refusal.scope.backend.to_hex(), refusal.scope.account.get());
+        if self.link.refusals_file.borrow().as_ref() != Some(&own) {
+            return;
+        }
         let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
         self.keep_refusal(line_refusal_line(&at, refusal));
     }
@@ -1668,10 +1673,15 @@ mod tests {
     /// C37 R5: the line's refusal in the record: the status and what answered, nothing else.
     #[test]
     fn a_line_refusal_is_one_line_with_its_status_and_who_answered() {
-        use nexus_core::nexus::client::LineRefusal;
-        let ours = line_refusal_line("2026-12-02 19:00:00", LineRefusal { serial: 1, status: 403, from_server: true });
+        use nexus_core::nexus::client::{AppScope, LineRefusal};
+        use crate::app_nexus_calls::{AccountId, BackendId, SessionId};
+        let scope = AppScope {
+            generation: 1, backend: BackendId::from_bytes([7; 16]), account: AccountId::new(4).unwrap(),
+            session: SessionId::new(9).unwrap(), restore: 1, life: 1,
+        };
+        let ours = line_refusal_line("2026-12-02 19:00:00", LineRefusal { serial: 1, status: 403, from_server: true, scope });
         assert_eq!(ours, "2026-12-02 19:00:00 linking connection refused: status 403; the Nexus server's own refusal (unstamped)");
-        let front = line_refusal_line("2026-12-02 19:00:01", LineRefusal { serial: 2, status: 403, from_server: false });
+        let front = line_refusal_line("2026-12-02 19:00:01", LineRefusal { serial: 2, status: 403, from_server: false, scope });
         assert!(front.ends_with("status 403; not the Nexus server's own answer (a proxy's or a front's page)"));
         assert!(!front.contains('\n') && !front.contains("http"));
     }

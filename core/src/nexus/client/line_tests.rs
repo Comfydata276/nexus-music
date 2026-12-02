@@ -942,4 +942,8 @@ fn c37_a_refused_line_says_so_in_connect_and_is_recorded() {
     drive(&mut client, next + 1, LineEvent::Rejected { line: fourth.line, status: 503, body: AnswerBody::new(Vec::new()) });
     assert_ne!(client.connect_shows(false), ConnectShows::Reason(ConnectReason::Refused));
     assert_eq!(client.line_refusal().unwrap().serial, refusal2.serial, "not recorded as a refusal");
+    // It belongs to the session it was made under, and goes with it (the re-check's note).
+    assert!(client.line_refusal().unwrap().scope.same_session(scope));
+    client.happened(Happened::Pressed(Press::SignOut), &given());
+    assert!(client.line_refusal().is_none(), "not given once signed out, nor to the next account");
 }

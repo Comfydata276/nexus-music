@@ -239,12 +239,14 @@ pub enum ConnectReason {
 /// C37 R5: the line's last refusal of the kind that will not change by itself, for the app's
 /// record: its status, and whether the body was the Nexus server's own refusal (its form,
 /// unstamped: the server stamps none today) or something else (a proxy's or a front's page).
-/// No address and no body. `serial` rises with each one.
+/// No address and no body. `serial` rises with each one. `scope`: the account and session the
+/// line was for when it was refused, so the record goes to that account and no other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct LineRefusal {
     pub serial: u64,
     pub status: u16,
     pub from_server: bool,
+    pub scope: AppScope,
 }
 
 impl ConnectReason {
@@ -616,6 +618,8 @@ impl LiveLine {
     fn forget(&mut self) {
         self.cancel();
         self.young = 0;
+        // A refusal belongs to the account and session it was made under (R5).
+        self.last_refusal = None;
         self.policy = None;
         self.terminal_closed = false;
         self.reads = Default::default();
@@ -1282,7 +1286,9 @@ impl Client {
         // Any other refusal is asked again (C27), on its own long back-off (C28); a 404 or 405
         // also asks whether the server still links devices, and a no there ends the series.
         let serial = self.line.last_refusal.map_or(1, |last| last.serial.wrapping_add(1));
-        self.line.last_refusal = Some(LineRefusal { serial, status, from_server: matches!(answer, Outcome::Refused(..)) });
+        if let Some(scope) = self.line.policy.as_ref().map(|policy| policy.scope) {
+            self.line.last_refusal = Some(LineRefusal { serial, status, from_server: matches!(answer, Outcome::Refused(..)), scope });
+        }
         self.line.lost(given, Lost::Refused, 0);
         if matches!(status, 404 | 405) && let Some(scope) = self.line.policy.as_ref().map(|policy| policy.scope) {
             self.check_line_hello(scope, things);
@@ -1543,9 +1549,16 @@ impl Client {
     /// What an app's Connect shows (W28): core's answer from the session and the line, the
     /// same on the PC and the phone. `offline_here`: Offline mode as the app has it this
     /// moment (core is told of it too, a step later).
-    /// C37 R5: the line's last refusal that will not change by itself, for the app's record.
+    /// The session ended (signed out, or out by the server): its line's refusal goes with it.
+    pub(super) fn forget_line_refusal(&mut self) {
+        self.line.last_refusal = None;
+    }
+
+    /// C37 R5: the line's last refusal that will not change by itself, for the app's record:
+    /// only one made under the session signed in now (another account's is never given).
     pub fn line_refusal(&self) -> Option<LineRefusal> {
-        self.line.last_refusal
+        let now = self.app_session()?.scope;
+        self.line.last_refusal.filter(|refusal| refusal.scope.same_session(now))
     }
 
     pub fn connect_shows(&self, offline_here: bool) -> ConnectShows {
