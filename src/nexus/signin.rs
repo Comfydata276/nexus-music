@@ -692,7 +692,7 @@ pub fn install(ui: &ui::MainWindow) {
             };
             ctl.confirm_action(
                 "Sign out of this PC?",
-                &format!("Playback stops, the saved queue and local recent history are cleared, and {downloads} cancelled. Completed downloads stay on this PC, and pending play uploads can resume when you sign back in."),
+                &format!("Your saved queue and local recent history are cleared, playback stops, and {downloads} cancelled. Completed downloads stay on this PC, and pending play uploads can resume when you sign back in."),
                 "Sign out",
                 move |ctl| {
                     if !same_confirmation_session(session) { return; }
@@ -744,22 +744,8 @@ pub fn install(ui: &ui::MainWindow) {
     });
     let weak = ui.as_weak();
     settings.on_change_password(move |current, new, again| {
-        let session = crate::app_nexus_calls::current();
-        let press = Press::ChangePassword { current: Typed::new(&current), new: Typed::new(&new), again: Typed::new(&again) };
-        let window = weak.clone();
-        crate::controller::with(|ctl| {
-            ctl.confirm_action(
-                "Change your password?",
-                "Your old password stops working and other devices are signed out. This PC stays signed in, and you can use the new password on your other devices.",
-                "Change password",
-                move |_| {
-                    if same_confirmation_session(session) {
-                        person_waiting();
-                        press_on(&window, press);
-                    }
-                },
-            );
-        });
+        person_waiting();
+        press_on(&weak, Press::ChangePassword { current: Typed::new(&current), new: Typed::new(&new), again: Typed::new(&again) });
     });
     // What the last sign-in left, on the sign-in screen at once (nothing is asked for it).
     let (address, email, offline, legacy) = crate::controller::with(|ctl| {

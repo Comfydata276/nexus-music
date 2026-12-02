@@ -38,19 +38,22 @@ pub fn post(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
     });
 }
 
-/// A change to a playlist that can be taken back: the playlist, and its songs before.
+/// A change to a playlist or to this player's queue that can be taken back.
 pub enum Undo {
     /// Songs were taken out; `places` is where they were, lowest first.
     Removed { playlist: String, before: Vec<Song>, places: Vec<usize>, dates: Vec<crate::added::UndoDate> },
     /// The song at `from` was moved to `to`.
     Moved { playlist: String, before: Vec<Song>, from: usize, to: usize },
+    /// The exact queue before clearing part of it. Only offered while its toast stands.
+    QueueCleared(nexus_core::queue::Lineup),
 }
 
 impl Undo {
-    /// The playlist the change was made to.
-    pub fn playlist(&self) -> &str {
+    /// The playlist the change was made to, if any.
+    pub fn playlist(&self) -> Option<&str> {
         match self {
-            Undo::Removed { playlist, .. } | Undo::Moved { playlist, .. } => playlist,
+            Undo::Removed { playlist, .. } | Undo::Moved { playlist, .. } => Some(playlist),
+            Undo::QueueCleared(_) => None,
         }
     }
 }
@@ -709,21 +712,6 @@ impl Controller {
         }
     }
 
-    /// Takes a copy of this session for export. The diagnostics worker builds the clean
-    /// report, writes it and opens the file.
-    pub fn save_diagnostics(&self) {
-        if self.paths.diagnostics.exists() {
-            self.confirm_action(
-                "Replace saved diagnostics?",
-                "This replaces the previous diagnostics file with a report from this session. The app’s diagnostics records stay.",
-                "Replace report",
-                |ctl| crate::diagnostics::save(ctl),
-            );
-        } else {
-            crate::diagnostics::save(self);
-        }
-    }
-
     pub fn client(&self) -> Option<Client> {
         self.client.borrow().clone()
     }
@@ -761,7 +749,23 @@ impl Controller {
         self.show_toast(text.into(), "Undo", Duration::from_secs(8), false);
     }
 
+    pub(crate) fn offer_queue_undo(&self, before: nexus_core::queue::Lineup) {
+        self.toast_with_undo("Queue cleared");
+        *self.undo.borrow_mut() = Some((Instant::now(), Undo::QueueCleared(before)));
+    }
+
+    pub(crate) fn discard_queue_undo(&self) {
+        let mut undo = self.undo.borrow_mut();
+        if matches!(undo.as_ref(), Some((_, Undo::QueueCleared(_)))) {
+            *undo = None;
+            let toast = self.ui.global::<ui::Toast>();
+            toast.set_visible(false);
+            toast.set_action("".into());
+        }
+    }
+
     fn show_toast(&self, text: SharedString, action: &str, shown_for: Duration, wrap: bool) {
+        self.discard_queue_undo();
         diagnostics::observe(diagnostics::Line::Note(diagnostics::Note::AppMessage));
         let toast = self.ui.global::<ui::Toast>();
         toast.set_wrap_note(wrap);
@@ -770,6 +774,7 @@ impl Controller {
         toast.set_visible(true);
         let weak = self.ui.as_weak();
         self.toast_timer.start(slint::TimerMode::SingleShot, shown_for, move || {
+            with(|ctl| ctl.discard_queue_undo());
             if let Some(ui) = weak.upgrade() {
                 ui.global::<ui::Toast>().set_visible(false);
             }
@@ -819,7 +824,7 @@ impl Controller {
                     // what the server has, and there's nothing to undo.
                     Ok(Outcome::HidesSongs) => {
                         let mut undo = ctl.undo.borrow_mut();
-                        if undo.as_ref().is_some_and(|(_, undo)| undo.playlist() == id) {
+                        if undo.as_ref().is_some_and(|(_, undo)| undo.playlist() == Some(id.as_str())) {
                             *undo = None;
                         }
                         drop(undo);
@@ -841,14 +846,23 @@ impl Controller {
         });
     }
 
-    /// Takes back the last change to a playlist, if it was made in the last minute.
+    /// Takes back a clear while its toast is visible, or a playlist edit from the last minute.
     pub fn undo_last(self: &Rc<Self>) {
         let Some((at, undo)) = self.undo.borrow_mut().take() else { return };
         if at.elapsed() > Duration::from_secs(60) {
             return;
         }
-        self.ui.global::<ui::Toast>().set_visible(false);
+        let toast = self.ui.global::<ui::Toast>();
+        let was_visible = toast.get_visible();
+        toast.set_visible(false);
         let (playlist, restored, edit, dates) = match undo {
+            Undo::QueueCleared(before) => {
+                toast.set_action("".into());
+                if was_visible {
+                    self.undo_queue_clear(before);
+                }
+                return;
+            }
             Undo::Removed { playlist, before, places, dates } => {
                 let ids: Vec<String> = before.iter().map(|song| song.id.clone()).collect();
                 let edit = crate::playlists::restoring(&ids, &places);
@@ -4569,7 +4583,7 @@ impl Controller {
             });
         });
         settings.on_save_diagnostics(|| {
-            with(|ctl| ctl.save_diagnostics());
+            with(|ctl| crate::diagnostics::save(ctl));
         });
         settings.on_remove_downloads(|| {
             with(|ctl| ctl.confirm_remove_all_downloads());
@@ -4599,10 +4613,11 @@ impl Controller {
     fn confirm_clear_cache(&self) {
         let page = self.ui.global::<ui::Settings>();
         let (art, songs) = (page.get_cache_size(), page.get_kept_songs());
-        let size = if art.is_empty() || songs.is_empty() { String::new() } else { format!(" ({art} and {songs})") };
+        let art = if art.is_empty() { String::new() } else { format!(" ({})", art.replacen("Under ", "under ", 1)) };
+        let songs = if songs.is_empty() { String::new() } else { format!(" ({songs})") };
         self.confirm_action(
             "Clear the cache?",
-            &format!("This clears cached cover art, pages and kept songs{size}. Downloaded songs stay on this PC and the cache fills again as you use the app."),
+            &format!("This clears cached cover art and pages{art} and kept songs{songs}. Downloaded songs stay on this PC and the cache fills again as you use the app."),
             "Clear cache",
             |ctl| ctl.clear_cache(),
         );
@@ -4627,26 +4642,32 @@ impl Controller {
         let limit = u64::from(megabytes) * 1024 * 1024;
         // The size shown by Settings comes from a background scan. Consult the
         // current directory before approving a change that could remove copies.
-        let kept = if megabytes < previous { self.song_cache.size() } else { 0 };
+        let kept = if megabytes == 0 {
+            self.song_cache.size()
+        } else if megabytes < previous {
+            self.song_cache.completed_size()
+        } else {
+            0
+        };
         if kept > limit {
             let (kept, limit) = (storage_size(kept), storage_size(limit));
             self.confirm_action(
                 "Reduce space for kept songs?",
                 &format!("This reduces the kept songs cache from {kept} to {limit}, removing streaming copies. Downloaded songs stay on this PC."),
                 "Reduce space",
-                move |ctl| ctl.apply_cache_limit(megabytes),
+                move |ctl| ctl.apply_cache_limit(megabytes, true),
             );
         } else {
-            self.apply_cache_limit(megabytes);
+            self.apply_cache_limit(megabytes, false);
         }
     }
 
-    fn apply_cache_limit(&self, megabytes: u32) {
+    fn apply_cache_limit(&self, megabytes: u32, remove_now: bool) {
         self.change_setting(true, |s| s.cache_limit_mb = megabytes);
         if megabytes == 0 {
             self.fetch_ahead.want(Vec::new());
             self.song_cache.clear();
-        } else {
+        } else if remove_now {
             let cache = self.song_cache.clone();
             self.api_pool.spawn(move || cache.trim(u64::from(megabytes) * 1024 * 1024, &HashSet::new()));
         }

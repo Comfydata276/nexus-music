@@ -1895,7 +1895,7 @@ component NexusAccount inherits VerticalLayout {
         }
         property <bool> showing: self.open && (!Settings.password-changed || self.again);
         title: "Change password";
-        detail: "Your other devices are signed out when you change it.";
+        detail: password-row.showing ? "" : "Your other devices are signed out when you change it.";
         TextButton {
             text: password-row.showing ? "Cancel" : "Change";
             keyboard: true;
@@ -1973,14 +1973,22 @@ component NexusAccount inherits VerticalLayout {
             HorizontalLayout {
                 alignment: start;
                 padding-top: 6px;
+                spacing: 12px;
                 TextButton {
                     primary: true;
                     keyboard: true;
                     height: 36px;
-                    text: Settings.password-busy ? "Saving…" : "Save password";
+                    text: Settings.password-busy ? "Saving…" : "Change password";
                     busy: Settings.password-busy;
                     enabled: password-form.can-save;
                     clicked => { password-form.save(); }
+                }
+                Text {
+                    text: "Other devices will be signed out.";
+                    color: Theme.muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    wrap: word-wrap;
                 }
             }
         }

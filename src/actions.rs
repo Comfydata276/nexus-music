@@ -1520,8 +1520,12 @@ impl Controller {
         };
         #[cfg(not(windows))]
         let chosen: Option<std::path::PathBuf> = None;
+        let native_picker = chosen.is_some();
         let path = chosen.unwrap_or_else(|| self.paths.exports.join(&file));
         match path.try_exists() {
+            // The system's save dialog already asks before replacing a file. Only the
+            // default export path needs a question from the app.
+            Ok(true) if native_picker => self.export_playlist_to(id, name, path, true),
             Ok(true) => {
                 let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
                 self.confirm_action(

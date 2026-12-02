@@ -270,6 +270,22 @@ impl Playback {
         }
     }
 
+    fn lineup(&self) -> Lineup {
+        Lineup {
+            songs: self.queue.clone(),
+            origins: self.origins.clone(),
+            order: self.order.clone(),
+            cursor: self.cursor,
+        }
+    }
+
+    /// Restores just the queue structure. The current track and its transport are live.
+    fn restore_lineup(&mut self, before: Lineup) {
+        self.queue = before.songs;
+        self.origins = before.origins;
+        self.order = before.order;
+    }
+
     /// Empties part of what's to come: with `queued`, the songs queued by hand; otherwise
     /// the rest of the list behind them.
     fn clear_ahead(&mut self, queued: bool) {
@@ -700,6 +716,7 @@ impl Controller {
 
     /// Call after anything that changes what should play next.
     fn next_changed(self: &Rc<Self>) {
+        self.discard_queue_undo();
         let (armed, next_token, position) = {
             let pb = self.playback.borrow();
             (pb.next_token != 0, pb.next_token, pb.position)
@@ -1151,9 +1168,15 @@ impl Controller {
         self.next_changed();
     }
 
-    /// Empties part of what's to come: with `queued`, the songs queued by hand; otherwise
-    /// the rest of the list behind them.
-    fn confirm_clear_upcoming(&self, queued: bool) {
+    fn clear_upcoming(self: &Rc<Self>, queued: bool) {
+        if !self.routes_clear_to_host() && !self.link_steering() {
+            if !self.link_press(LinkPress::Clear(queued)) {
+                self.clear_upcoming_here(queued, true);
+            }
+            return;
+        }
+        // A linked player owns its queue. The wire can clear it, but cannot restore the
+        // exact occurrences on the host without replacing playback, so ask before sending.
         let player = self.ui.global::<ui::Player>();
         let songs: Vec<_> = player.get_queue().iter().map(|song| song.id).collect();
         let hand = player.get_queued().max(0) as usize;
@@ -1172,30 +1195,49 @@ impl Controller {
             button,
             move |ctl| {
                 let player = ctl.ui.global::<ui::Player>();
-                if player.get_queue_revision() == revision && player.get_track().id == current
-                    && player.get_queued().max(0) as usize == hand
-                    && player.get_queue().iter().map(|song| song.id).eq(songs)
-                {
-                    ctl.clear_upcoming(queued);
-                } else {
+                let same_view = ctl.routes_clear_to_host() && player.get_queue_revision() == revision
+                    && player.get_track().id == current && player.get_queued().max(0) as usize == hand
+                    && player.get_queue().iter().map(|song| song.id).eq(songs);
+                if !same_view || !ctl.link_press(LinkPress::Clear(queued)) {
                     ctl.toast("The queue changed. Check it and try again.");
                 }
             },
         );
     }
 
-    pub fn clear_upcoming(self: &Rc<Self>, queued: bool) {
-        if !self.link_press(LinkPress::Clear(queued)) {
-            self.clear_upcoming_here(queued);
+    pub(crate) fn clear_upcoming_here(self: &Rc<Self>, queued: bool, offer_undo: bool) {
+        {
+            let pb = self.playback.borrow();
+            let hand = pb.queued_ahead();
+            let has_songs = if queued { hand > 0 } else { pb.order.len() > pb.cursor + 1 + hand };
+            if !has_songs || pb.current().is_none() {
+                return;
+            }
+        }
+        self.came_in(Who::Here, What::Playing);
+        let before = {
+            let mut pb = self.playback.borrow_mut();
+            let before = offer_undo.then(|| pb.lineup());
+            pb.clear_ahead(queued);
+            before
+        };
+        self.next_changed();
+        if let Some(before) = before {
+            self.offer_queue_undo(before);
         }
     }
 
-    pub fn clear_upcoming_here(self: &Rc<Self>, queued: bool) {
-        if self.playback.borrow().current().is_none() {
-            return;
+    pub(crate) fn undo_queue_clear(self: &Rc<Self>, before: Lineup) {
+        {
+            let pb = self.playback.borrow();
+            // The engine may have reached the next song before its event reached this thread.
+            // Once that happens, replaying the old queue could interrupt the live transition.
+            if pb.cursor != before.cursor || (pb.next_token != 0 && self.engine.decoding_token() == pb.next_token) {
+                return;
+            }
         }
         self.came_in(Who::Here, What::Playing);
-        self.playback.borrow_mut().clear_ahead(queued);
+        self.playback.borrow_mut().restore_lineup(before);
         self.next_changed();
     }
 
@@ -1766,6 +1808,7 @@ impl Controller {
             }
         };
         if found {
+            self.discard_queue_undo();
             let context = self.playback.borrow().context.clone();
             self.ui.global::<ui::Player>().set_context(context.as_str().into());
             self.sync_queue();
@@ -1946,6 +1989,7 @@ impl Controller {
 
     /// The current track changed (or there no longer is one).
     pub fn track_changed(self: &Rc<Self>) {
+        self.discard_queue_undo();
         {
             // The song that's playing has had its turn: it's no longer waiting in the queue.
             let mut pb = self.playback.borrow_mut();
@@ -2458,6 +2502,7 @@ impl Controller {
     /// **A whole queue is in the player in place of what was there** (or the player has
     /// been emptied): it has a new number. The one place the number moves.
     fn whole_queue(&self) {
+        self.discard_queue_undo();
         self.link_clear_mark();
         self.queue_number.set(self.queue_number.get() + 1);
     }
@@ -2700,7 +2745,7 @@ impl Controller {
             });
         });
         player.on_clear_queue(|queued| {
-            with(|ctl| ctl.confirm_clear_upcoming(queued));
+            with(|ctl| ctl.clear_upcoming(queued));
         });
         player.on_continue_here(|| {
             with(|ctl| ctl.continue_here());
@@ -3099,6 +3144,31 @@ mod tests {
         assert_eq!(coming(&pb), "b | c");
         // What was played before is still there to go back to.
         assert_eq!(pb.queue[pb.order[0]].id, "a");
+    }
+
+    #[test]
+    fn undoing_either_clear_restores_exact_occurrences_without_rewinding() {
+        for queued in [true, false] {
+            let mut pb = queue_of(&["repeat", "playing", "repeat", "last"]);
+            pb.order = vec![0, 1, 3, 2];
+            pb.cursor = 1;
+            pb.origins = vec![Some(0), Some(1), Some(2), Some(3)];
+            pb.queue_up(vec![named("repeat"), named("manual")], false);
+            pb.position = 12.0;
+            pb.current_token = 42;
+            let before = pb.lineup();
+            let expected = before.clone();
+            pb.clear_ahead(queued);
+            assert_ne!(pb.order.len(), expected.order.len());
+            pb.position = 15.0;
+            pb.restore_lineup(before);
+            assert_eq!(pb.queue, expected.songs);
+            assert_eq!(pb.origins, expected.origins);
+            assert_eq!(pb.order, expected.order);
+            assert_eq!(pb.cursor, expected.cursor);
+            assert_eq!(pb.position, 15.0);
+            assert_eq!(pb.current_token, 42);
+        }
     }
 
     #[test]

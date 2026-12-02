@@ -50,7 +50,7 @@ pub fn pick_save(ui: &crate::ui::MainWindow, name: &str) -> Option<Option<PathBu
     unsafe {
         let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
         let options = dialog.GetOptions().ok()?;
-        dialog.SetOptions((options | FOS_FORCEFILESYSTEM) & !FOS_OVERWRITEPROMPT).ok()?;
+        dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT).ok()?;
         let kinds = [COMDLG_FILTERSPEC { pszName: w!("Spreadsheet (*.csv)"), pszSpec: w!("*.csv") }];
         let _ = dialog.SetFileTypes(&kinds);
         let _ = dialog.SetDefaultExtension(w!("csv"));

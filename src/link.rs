@@ -454,6 +454,14 @@ impl Controller {
             .is_some_and(|peer| authorized(peer, crate::nexus::link_now_ms()))
     }
 
+    pub(crate) fn routes_clear_to_host(&self) -> bool {
+        if one_host() {
+            self.link_host_goes(Pressed::Transport) == Goes::Host
+        } else {
+            self.link_controls_remote()
+        }
+    }
+
     fn link_route_press(self: &Rc<Self>) -> bool {
         // A local choice after a drop ends the remembered selection. If C12
         // is ahead of the window, leave retirement of pending asks to ingress.
@@ -938,6 +946,9 @@ impl Controller {
             global.set_devices(ModelRc::new(VecModel::from(list)));
         }
         let before = self.link.steering.replace(steering);
+        if before != steering {
+            self.discard_queue_undo();
+        }
         if one_host() {
             global.set_chosen_device("".into());
             global.set_steering("".into());
@@ -1447,7 +1458,7 @@ impl LivePlayer for Player<'_> {
             (Command::Move { to, queued, .. }, Ready::Entry(from)) => {
                 ctl.move_upcoming_here(*from, (*to as usize).min(last), *queued);
             }
-            (Command::Clear { queued }, _) => ctl.clear_upcoming_here(*queued),
+            (Command::Clear { queued }, _) => ctl.clear_upcoming_here(*queued, false),
             (Command::Shuffle { on }, _) => ctl.link_shuffle(*on),
             (Command::Repeat { mode }, _) => ctl.link_repeat(*mode),
             (Command::Add { next, .. }, Ready::Songs(ids)) => {
