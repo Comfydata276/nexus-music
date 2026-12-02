@@ -212,7 +212,7 @@ pub(crate) fn ingress(effect: LineEffect) {
         LineEffect::Dispatch { line, peer } => {
             let marked = MarkedPeer::at_ingress(line, peer);
             post(move |ctl| {
-                ctl.link_apply(|device, turn| device.receive(marked, turn));
+                ctl.link_receive(marked);
                 ctl.link_host_step();
             });
         }
@@ -226,6 +226,13 @@ pub(crate) fn ingress(effect: LineEffect) {
         }
         _ => {}
     }
+}
+
+/// The looks core says are due now, asked.
+fn due_looks(device: &mut LiveDevice, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+    device.looks_due(turn.now_ms).into_iter()
+        .filter_map(|(peer, want)| nonce().and_then(|nonce| device.ask(peer, LiveAsk::Look(want), nonce, turn)))
+        .collect()
 }
 
 fn authorized(peer: LivePeer, now_ms: u64) -> bool {
@@ -264,6 +271,24 @@ impl Controller {
         Some(event(&mut device, &mut turn))
     }
 
+    /// A frame from another device. An answer is shown at once, and a full look it leaves owed
+    /// (the steered device moved on past the view shown) goes out at once, rather than both on
+    /// the player's next tick (W31). Other frames are painted on the tick, as before.
+    fn link_receive(self: &Rc<Self>, marked: MarkedPeer) {
+        let Some(effects) = self.link_with(&Songs::default(), |device, turn| {
+            let mut out = device.receive(marked, turn);
+            if out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
+                out.extend(due_looks(device, turn));
+            }
+            out
+        }) else { return };
+        let answered = effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }));
+        self.link_effects(effects);
+        if answered {
+            self.show_link();
+        }
+    }
+
     // Inbound state and acknowledgements are painted together on the player
     // tick. Explicit controls and roster changes get an immediate paint.
     fn link_apply(self: &Rc<Self>, event: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> Vec<LiveEffect>) {
@@ -284,15 +309,11 @@ impl Controller {
         self.link_account();
         self.link_turn(|device, turn| {
             let mut effects = device.poll(nonce(), turn);
-            let looks = device.looks_due(turn.now_ms);
+            let looks = due_looks(device, turn);
             if looks.is_empty() && effects.is_empty() {
                 return self.link_news(device, turn);
             }
-            for (peer, want) in looks {
-                if let Some(effect) = nonce().and_then(|nonce| device.ask(peer, LiveAsk::Look(want), nonce, turn)) {
-                    effects.push(effect);
-                }
-            }
+            effects.extend(looks);
             effects
         });
         if one_host() {
