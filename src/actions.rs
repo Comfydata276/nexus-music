@@ -54,6 +54,7 @@ pub struct MenuState {
 }
 
 pub enum PromptAction {
+    Confirm(Confirmation<Rc<Controller>>),
     /// Some of these songs are already in the playlist: add them all, or only the new ones.
     AddDuplicates { playlist_id: String, all: Vec<Song>, fresh: Vec<Song> },
     CreatePlaylist(Vec<Song>),
@@ -74,7 +75,44 @@ pub enum PromptAction {
     AddArtist { connection: crate::requests::Connection, artist: String, name: String },
     RequestMissing(crate::requests::Connection),
     RenamePlaylist(String),
-    DeletePlaylist(String),
+}
+
+/// The effect stays here until the user explicitly chooses the destructive button.
+pub struct Confirmation<T> {
+    turn: u64,
+    action: Box<dyn FnOnce(&T)>,
+}
+
+impl<T> Confirmation<T> {
+    fn new(turn: u64, action: impl FnOnce(&T) + 'static) -> Self {
+        Self { turn, action: Box::new(action) }
+    }
+
+    fn apply(self, turn: u64, target: &T) {
+        if self.turn == turn {
+            (self.action)(target);
+        }
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::Confirmation;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_confirmation_is_inert_until_accepted_and_cannot_follow_another_account() {
+        let changed = Cell::new(0);
+        let pending = || Confirmation::new(7, |changed: &Cell<i32>| changed.set(changed.get() + 1));
+        let displayed = pending();
+        assert_eq!(changed.get(), 0);
+        drop(displayed);
+        assert_eq!(changed.get(), 0);
+        pending().apply(8, &changed);
+        assert_eq!(changed.get(), 0);
+        pending().apply(7, &changed);
+        assert_eq!(changed.get(), 1);
+    }
 }
 
 impl Controller {
@@ -696,7 +734,7 @@ impl Controller {
         }
         if let Some(index) = id.strip_prefix("eq-delete:").and_then(|i| i.parse().ok()) {
             self.close_menu();
-            return self.delete_saved_preset(index);
+            return self.confirm_delete_preset(index);
         }
         if id == "eq-save" {
             self.close_menu();
@@ -768,7 +806,13 @@ impl Controller {
             Target::Artist { name, .. } | Target::Playlist { name, .. } => name.clone(),
             Target::Request { connection, id: number, album, title, artist } => {
                 if id == "cancel-request" {
-                    self.cancel_request(*connection, *number, album.clone(), title.clone(), artist.clone());
+                    let (connection, number, album, title, artist) = (*connection, *number, album.clone(), title.clone(), artist.clone());
+                    self.confirm_action(
+                        "Take this request off the list?",
+                        &crate::confirmation::Message::CancelRequest(&title).text(),
+                        "Take off the list",
+                        move |ctl| ctl.cancel_request(connection, number, album, title, artist),
+                    );
                 }
                 return;
             }
@@ -864,17 +908,16 @@ impl Controller {
             }
             ("remove-download", Target::Songs { songs, .. }) => {
                 let ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
-                self.remove_downloads(&ids);
-                self.toast("Downloads removed");
+                self.confirm_remove_downloads(ids, None);
             }
             ("rename", Target::Playlist { id, name }) => {
                 *self.prompt.borrow_mut() = Some(PromptAction::RenamePlaylist(id.clone()));
                 self.open_prompt("Rename playlist", "", "Save", Some(name), false);
             }
             ("delete", Target::Playlist { id, name }) => {
-                *self.prompt.borrow_mut() = Some(PromptAction::DeletePlaylist(id.clone()));
-                let message = format!("“{name}” will be deleted from your Navidrome server. This can't be undone.");
-                self.open_prompt("Delete this playlist?", &message, "Delete playlist", None, true);
+                let id = id.clone();
+                let message = crate::confirmation::Message::DeletePlaylist(&name).text();
+                self.confirm_action("Delete this playlist?", &message, "Delete playlist", move |ctl| ctl.delete_playlist(id));
             }
             (other, _) => {
                 if let Some(playlist_id) = other.strip_prefix("pl:") {
@@ -897,6 +940,14 @@ impl Controller {
         prompt.set_text(text.unwrap_or_default().into());
         prompt.set_danger(danger);
         prompt.set_open(true);
+        prompt.set_revision(prompt.get_revision().wrapping_add(1));
+    }
+
+    pub fn confirm_action(
+        &self, title: &str, message: &str, button: &str, action: impl FnOnce(&Rc<Self>) + 'static,
+    ) {
+        *self.prompt.borrow_mut() = Some(PromptAction::Confirm(Confirmation::new(self.turn.get(), action)));
+        self.open_prompt(title, message, button, None, true);
     }
 
     /// The menu on the + beside "Playlists".
@@ -1021,15 +1072,22 @@ impl Controller {
             "rule:rename" => ask("name", "Rename the mix", "", rules.name.clone()),
             "rule:delete" => {
                 self.close_menu();
-                {
-                    self.settings.borrow_mut().rule_mixes.retain(|rules| rules.id != rule);
-                }
-                self.rule_mixes_changed(rule);
-                self.toast(format!("Deleted “{}”", rules.name));
-                self.navigate(Route::Home);
+                self.confirm_action(
+                    "Delete this mix?",
+                    &crate::confirmation::Message::DeleteMix(&rules.name).text(),
+                    "Delete mix",
+                    move |ctl| ctl.delete_mix(rule, &rules.name),
+                );
             }
             _ => self.close_menu(),
         }
+    }
+
+    fn delete_mix(self: &Rc<Self>, id: u64, name: &str) {
+        self.settings.borrow_mut().rule_mixes.retain(|rules| rules.id != id);
+        self.rule_mixes_changed(id);
+        self.toast(format!("Deleted “{name}”"));
+        self.navigate(Route::Home);
     }
 
     /// Something typed for a rule. An empty answer clears the rule (but not the name).
@@ -1212,11 +1270,14 @@ impl Controller {
         self.open_prompt("Name your playlist", "", "Create playlist", Some(""), false);
     }
 
-    /// Puts the question away and gives the keyboard back to the app's shortcuts.
+    /// Closing the popup returns the keyboard to the item that opened it.
     fn close_prompt(&self) {
         self.ui.global::<ui::Prompt>().set_open(false);
-        let app = self.ui.global::<ui::App>();
-        app.set_main_focus(app.get_main_focus().wrapping_add(1));
+    }
+
+    pub(crate) fn dismiss_prompt(&self) {
+        self.prompt.borrow_mut().take();
+        self.close_prompt();
     }
 
     fn prompt_confirmed(self: &Rc<Self>, text: &str) {
@@ -1224,6 +1285,7 @@ impl Controller {
         let Some(action) = self.prompt.borrow_mut().take() else { return };
         let name = text.trim().to_string();
         match action {
+            PromptAction::Confirm(action) => action.apply(self.turn.get(), self),
             PromptAction::AddDuplicates { playlist_id, fresh, .. } => {
                 if !fresh.is_empty() {
                     self.add_songs_to_playlist(playlist_id, fresh);
@@ -1300,34 +1362,35 @@ impl Controller {
                     },
                 );
             }
-            PromptAction::DeletePlaylist(id) => {
-                let key = format!("playlist:{id}");
-                let page = Route::Playlist(id.clone());
-                self.request(
-                    move |client| client.delete_playlist(&id),
-                    move |ctl, result| match result {
-                        Ok(()) => {
-                            ctl.invalidate(&key);
-                            // (Back to the usual choices, on every device.)
-                            ctl.choose(nexus_core::step::Change::Usual { key: key.clone() });
-                            if let Route::Playlist(id) = &page {
-                                let id = id.clone();
-                                ctl.change_added(move |added| {
-                                    added.forget(&id);
-                                    false
-                                });
-                            }
-                            ctl.toast("Playlist deleted");
-                            ctl.reload_playlists();
-                            if ctl.current_route() == Some(page) {
-                                ctl.navigate(Route::Home);
-                            }
-                        }
-                        Err(e) => ctl.toast(e.to_string()),
-                    },
-                );
-            }
         }
+    }
+
+    fn delete_playlist(self: &Rc<Self>, id: String) {
+        let key = format!("playlist:{id}");
+        let page = Route::Playlist(id.clone());
+        self.request(
+            move |client| client.delete_playlist(&id),
+            move |ctl, result| match result {
+                Ok(()) => {
+                    ctl.invalidate(&key);
+                    // (Back to the usual choices, on every device.)
+                    ctl.choose(nexus_core::step::Change::Usual { key: key.clone() });
+                    if let Route::Playlist(id) = &page {
+                        let id = id.clone();
+                        ctl.change_added(move |added| {
+                            added.forget(&id);
+                            false
+                        });
+                    }
+                    ctl.toast("Playlist deleted");
+                    ctl.reload_playlists();
+                    if ctl.current_route() == Some(page) {
+                        ctl.navigate(Route::Home);
+                    }
+                }
+                Err(e) => ctl.toast(e.to_string()),
+            },
+        );
     }
 
     // ---- playlists -----------------------------------------------------------------------------
@@ -1430,9 +1493,10 @@ impl Controller {
         // playlist may have changed on the server since this page loaded.
         let ids: Vec<String> = before.iter().map(|song| song.id.clone()).collect();
         let edit = crate::playlists::Edit::Remove(rows.iter().filter_map(|&row| crate::playlists::spot(&ids, row)).collect());
+        let dates = self.added.borrow().undo_dates(&playlist_id, &before, &rows);
         *self.undo.borrow_mut() = Some((
             std::time::Instant::now(),
-            crate::controller::Undo::Removed { playlist: playlist_id.clone(), before, places: rows.clone() },
+            crate::controller::Undo::Removed { playlist: playlist_id.clone(), before, places: rows.clone(), dates },
         ));
         let key = format!("playlist:{playlist_id}");
         // If the queue is playing from this playlist, the songs leave it too.
@@ -1463,7 +1527,27 @@ impl Controller {
         };
         #[cfg(not(windows))]
         let chosen: Option<std::path::PathBuf> = None;
+        let native_picker = chosen.is_some();
         let path = chosen.unwrap_or_else(|| self.paths.exports.join(&file));
+        match path.try_exists() {
+            // The system's save dialog already asks before replacing a file. Only the
+            // default export path needs a question from the app.
+            Ok(true) if native_picker => self.export_playlist_to(id, name, path, true),
+            Ok(true) => {
+                let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                self.confirm_action(
+                    "Replace this CSV file?",
+                    &crate::confirmation::Message::ReplaceCsv(&file).text(),
+                    "Replace file",
+                    move |ctl| ctl.export_playlist_to(id, name, path, true),
+                );
+            }
+            Ok(false) => self.export_playlist_to(id, name, path, false),
+            Err(error) => self.toast(format!("Couldn't check {}. {error}", path.display())),
+        }
+    }
+
+    fn export_playlist_to(self: &Rc<Self>, id: String, name: String, path: std::path::PathBuf, replace: bool) {
         self.request(
             move |client| client.playlist(&id).map(|playlist| (id, playlist)),
             move |ctl, result| {
@@ -1477,7 +1561,14 @@ impl Controller {
                     let _ = std::fs::create_dir_all(folder);
                 }
                 // With a mark at the start that tells a spreadsheet the text is UTF-8.
-                match std::fs::write(&path, format!("\u{feff}{text}")) {
+                use std::io::Write;
+                let bytes = format!("\u{feff}{text}");
+                let written = if replace {
+                    crate::config::write_surely(&path, bytes.as_bytes())
+                } else {
+                    std::fs::File::create_new(&path).and_then(|mut file| file.write_all(bytes.as_bytes()))
+                };
+                match written {
                     Ok(()) => ctl.toast(format!("Exported “{name}” to {}", path.display())),
                     Err(e) => ctl.toast(format!("Couldn't write {}. {e}", path.display())),
                 }
@@ -1694,8 +1785,7 @@ impl Controller {
         });
         prompt.on_dismissed(|| {
             with(|ctl| {
-                ctl.prompt.borrow_mut().take();
-                ctl.close_prompt();
+                ctl.dismiss_prompt();
             });
         });
     }

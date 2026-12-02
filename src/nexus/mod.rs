@@ -157,7 +157,6 @@ pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, Opt
     signin::link_account()
 }
 
-/// What Connect shows, as core says (W28): hidden, today's panel, or why it can't link.
 /// How many times the line's clock held back on a wake left due (C37); zero normally.
 pub(crate) fn line_clock_held_back() -> u64 {
     signin::LINE_CLOCK_HELD_BACK.load(std::sync::atomic::Ordering::Relaxed)
@@ -167,6 +166,7 @@ pub(crate) fn line_refusal() -> Option<nexus_core::nexus::client::LineRefusal> {
     signin::line_refusal()
 }
 
+/// What Connect shows, as core says (W28): hidden, today's panel, or why it can't link.
 pub(crate) fn connect_shows(offline_here: bool) -> nexus_core::nexus::client::ConnectShows {
     signin::connect_shows(offline_here)
 }

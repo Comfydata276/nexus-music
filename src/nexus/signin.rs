@@ -50,7 +50,7 @@ use nexus_core::nexus::client::{
 };
 use nexus_core::nexus::proto::{self, Version};
 use nexus_core::origin::{Address, HandoverSource};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use zeroize::Zeroizing;
 
 use super::{call, live, note, vault};
@@ -735,29 +735,32 @@ pub fn install(ui: &ui::MainWindow) {
     });
     let weak = ui.as_weak();
     app_global.on_sign_out(move || {
-        let weak = weak.clone();
-        let sign_out = move || {
-            let left_offline = crate::controller::with(|ctl| ctl.leave_offline_for_sign_out()).unwrap_or(false);
-            if left_offline {
-                offline_is(false);
-            }
-            press_on(&weak, Press::SignOut);
-            if left_offline {
-                crate::diagnostics::offline_changed(false);
-            }
-        };
-        // One-host mode: the line says `leaving` first, so followers are not held (MUST 6);
-        // the sign-out follows once it is said, without holding the window.
-        let sign_out = std::rc::Rc::new(std::cell::Cell::new(Some(sign_out)));
-        let later = sign_out.clone();
-        let started = crate::controller::with(|ctl| ctl.link_host_leave_then(move |_| {
-            if let Some(sign_out) = later.take() {
-                sign_out();
-            }
-        }));
-        if started.is_none() && let Some(sign_out) = sign_out.take() {
-            sign_out();
-        }
+        let window = weak.clone();
+        let session = crate::app_nexus_calls::current();
+        crate::controller::with(|ctl| {
+            let pending = ctl.downloads.borrow().pending_count();
+            ctl.confirm_action(
+                "Sign out of this PC?",
+                &crate::confirmation::Message::SignOut { pending }.text(),
+                "Sign out",
+                move |ctl| {
+                    if !same_confirmation_session(session) { return; }
+                    // Tell linked followers the host is leaving before ending its session.
+                    // The window stays available to display the sign-in form after the leave.
+                    ctl.link_host_leave_then(false, move |ctl| {
+                        if !same_confirmation_session(session) { return; }
+                        let left_offline = ctl.leave_offline_for_sign_out();
+                        if left_offline {
+                            offline_is(false);
+                        }
+                        press_on(&window, Press::SignOut);
+                        if left_offline {
+                            crate::diagnostics::offline_changed(false);
+                        }
+                    });
+                },
+            );
+        });
     });
     let settings = ui.global::<ui::Settings>();
     let weak = ui.as_weak();
@@ -769,10 +772,25 @@ pub fn install(ui: &ui::MainWindow) {
     });
     let weak = ui.as_weak();
     settings.on_force_out(move |id| {
-        if let Ok(device) = id.parse() {
-            person_waiting();
-            press_on(&weak, Press::ForceOut { device });
-        }
+        let Ok(device) = id.parse() else { return };
+        let session = crate::app_nexus_calls::current();
+        let window = weak.clone();
+        crate::controller::with(|ctl| {
+            let rows = ctl.ui.global::<ui::Settings>().get_devices();
+            let Some(row) = rows.iter().find(|row| row.id == id && row.can_force_out) else { return };
+            ctl.confirm_action(
+                &format!("Sign out “{}”?", row.name),
+                &crate::confirmation::Message::ForceOut.text(),
+                "Sign out",
+                move |ctl| {
+                    let rows = ctl.ui.global::<ui::Settings>().get_devices();
+                    if same_confirmation_session(session) && rows.iter().any(|row| row.id == id && row.can_force_out) {
+                        person_waiting();
+                        press_on(&window, Press::ForceOut { device });
+                    }
+                },
+            );
+        });
     });
     let weak = ui.as_weak();
     settings.on_change_password(move |current, new, again| {
@@ -821,6 +839,14 @@ pub fn stop() {
     stop_machine(&mut machine);
     machine.started = false;
     machine.epoch += 1;
+}
+
+fn same_confirmation_session(before: Option<crate::app_nexus_calls::Context>) -> bool {
+    match (before, crate::app_nexus_calls::current()) {
+        (Some(before), Some(now)) => now.same_session(before),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 fn stop_machine(machine: &mut Machine) {

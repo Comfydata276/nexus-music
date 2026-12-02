@@ -690,6 +690,7 @@ impl Client {
     /// sign-out is the device's, not the account's, and is kept.
     fn ended(&mut self, state: SignInState, out: &mut Vec<Do>) {
         self.generation = self.generation.wrapping_add(1);
+        self.forget_line_refusal();
         if let Some(live) = self.live.as_mut() {
             live.retain_flights(out, |flight| flight.what.parting());
             live.renewal = Renewal::default();

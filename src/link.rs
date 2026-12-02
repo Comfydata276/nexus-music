@@ -105,14 +105,14 @@ pub(crate) struct Link {
     /// The file the refusals above belong to: the signed-in account's. None signed out.
     refusals_file: RefCell<Option<std::path::PathBuf>>,
     /// C37 R5: the serial of the line refusal last recorded.
-    line_refusal_seen: Cell<u64>,
+    line_refusal_seen: Cell<Option<nexus_core::nexus::client::LineRefusal>>,
 }
 
 /// C37 R5: a refusal of the line's opening, as a line of the refusals record: when, the
 /// status, and what answered. No address and no body.
 fn line_refusal_line(at: &str, refusal: nexus_core::nexus::client::LineRefusal) -> String {
     let who = if refusal.from_server {
-        "the Nexus server's own refusal (unstamped)"
+        "the Nexus server's own refusal"
     } else {
         "not the Nexus server's own answer (a proxy's or a front's page)"
     };
@@ -176,7 +176,7 @@ impl Link {
             note_timer: slint::Timer::default(),
             refusals: RefCell::default(),
             refusals_file: RefCell::default(),
-            line_refusal_seen: Cell::new(0),
+            line_refusal_seen: Cell::new(None),
         }
     }
 
@@ -468,6 +468,25 @@ impl Controller {
             .is_some_and(|peer| authorized(peer, crate::nexus::link_now_ms()))
     }
 
+    pub(crate) fn routes_clear_to_host(&self) -> bool {
+        if one_host() {
+            self.link_host_goes(Pressed::Transport) == Goes::Host
+        } else {
+            self.link_controls_remote()
+        }
+    }
+
+    pub(crate) fn link_queue_view(&self) -> Option<(LivePeer, bool)> {
+        let device = self.link.device.as_ref()?.borrow();
+        let now = crate::nexus::link_now_ms();
+        let view = if one_host() {
+            device.host_view(now, &authorized)?.host_player
+        } else {
+            device.view(now, &authorized)
+        }?;
+        Some((view.peer, view.stale))
+    }
+
     fn link_route_press(self: &Rc<Self>) -> bool {
         // A local choice after a drop ends the remembered selection. If C12
         // is ahead of the window, leave retirement of pending asks to ingress.
@@ -684,7 +703,14 @@ impl Controller {
     /// into the same record, seen on the link tick (the time is when it was seen, within a tick).
     fn note_line_refusal(&self) {
         let Some(refusal) = crate::nexus::line_refusal() else { return };
-        if self.link.line_refusal_seen.replace(refusal.serial) == refusal.serial {
+        // Only into the record of the account it was made under (never the next one's).
+        let own = refusals_path(&self.paths.settings, &refusal.scope.backend.to_hex(), refusal.scope.account.get());
+        if self.link.refusals_file.borrow().as_ref() != Some(&own) {
+            return;
+        }
+        if self.link.line_refusal_seen.replace(Some(refusal)).is_some_and(|seen| {
+            seen.serial == refusal.serial && seen.scope.same_session(refusal.scope)
+        }) {
             return;
         }
         let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -969,6 +995,9 @@ impl Controller {
             global.set_devices(ModelRc::new(VecModel::from(list)));
         }
         let before = self.link.steering.replace(steering);
+        if before != steering {
+            self.discard_queue_undo();
+        }
         if one_host() {
             global.set_chosen_device("".into());
             global.set_steering("".into());
@@ -1480,7 +1509,7 @@ impl LivePlayer for Player<'_> {
             (Command::Move { to, queued, .. }, Ready::Entry(from)) => {
                 ctl.move_upcoming_here(*from, (*to as usize).min(last), *queued);
             }
-            (Command::Clear { queued }, _) => ctl.clear_upcoming_here(*queued),
+            (Command::Clear { queued }, _) => ctl.clear_upcoming_here(*queued, false, false),
             (Command::Shuffle { on }, _) => ctl.link_shuffle(*on),
             (Command::Repeat { mode }, _) => ctl.link_repeat(*mode),
             (Command::Add { next, .. }, Ready::Songs(ids)) => {
@@ -1670,10 +1699,15 @@ mod tests {
     /// C37 R5: the line's refusal in the record: the status and what answered, nothing else.
     #[test]
     fn a_line_refusal_is_one_line_with_its_status_and_who_answered() {
-        use nexus_core::nexus::client::LineRefusal;
-        let ours = line_refusal_line("2026-12-02 19:00:00", LineRefusal { serial: 1, status: 403, from_server: true });
-        assert_eq!(ours, "2026-12-02 19:00:00 linking connection refused: status 403; the Nexus server's own refusal (unstamped)");
-        let front = line_refusal_line("2026-12-02 19:00:01", LineRefusal { serial: 2, status: 403, from_server: false });
+        use nexus_core::nexus::client::{AppScope, LineRefusal};
+        use crate::app_nexus_calls::{AccountId, BackendId, SessionId};
+        let scope = AppScope {
+            generation: 1, backend: BackendId::from_bytes([7; 16]), account: AccountId::new(4).unwrap(),
+            session: SessionId::new(9).unwrap(), restore: 1, life: 1,
+        };
+        let ours = line_refusal_line("2026-12-02 19:00:00", LineRefusal { serial: 1, status: 403, from_server: true, scope });
+        assert_eq!(ours, "2026-12-02 19:00:00 linking connection refused: status 403; the Nexus server's own refusal");
+        let front = line_refusal_line("2026-12-02 19:00:01", LineRefusal { serial: 2, status: 403, from_server: false, scope });
         assert!(front.ends_with("status 403; not the Nexus server's own answer (a proxy's or a front's page)"));
         assert!(!front.contains('\n') && !front.contains("http"));
     }
@@ -2415,7 +2449,7 @@ impl Controller {
     /// Quit or sign-out without holding the window: `leaving` goes to the line, the windows
     /// are hidden for a quit, and `then` runs once the line has closed, or after [`LEAVE_MS`].
     /// Off, or with no live line: `then` at once. Asked again while one is under way: nothing.
-    pub(crate) fn link_host_leave_then(self: &Rc<Self>, then: impl FnOnce(&Rc<Controller>) + 'static) {
+    pub(crate) fn link_host_leave_then(self: &Rc<Self>, hide_windows: bool, then: impl FnOnce(&Rc<Controller>) + 'static) {
         if !one_host() {
             return then(self);
         }
@@ -2425,9 +2459,11 @@ impl Controller {
         if !self.link_host_leave_start() {
             return then(self);
         }
-        let _ = self.ui.hide();
-        if let Some(mini) = self.mini.borrow().as_ref() {
-            let _ = mini.hide();
+        if hide_windows {
+            let _ = self.ui.hide();
+            if let Some(mini) = self.mini.borrow().as_ref() {
+                let _ = mini.hide();
+            }
         }
         let until = crate::nexus::link_now_ms().saturating_add(LEAVE_MS);
         self.link.host.leaving.set(true);
@@ -2522,7 +2558,9 @@ impl Controller {
                 (out, device.host_report(turn.now_ms))
             });
             if let Some((effects, report)) = effects {
-                if let Some(report) = report {
+                // The explicit leave already went to its session in link_host_leave_start.
+                // The player can still report leaving until it receives the next Ready.
+                if let Some(report) = report.filter(|report| !report.leaving) {
                     crate::nexus::trace(format_args!("one-host: report {report:?}"));
                     crate::nexus::link_host_report(report);
                 }
