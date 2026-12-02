@@ -581,10 +581,13 @@ fn fetch(get: bool, url: &str, authorization: Option<&str>, body: &[u8], max_bod
         return Ok(Reply { status, body: Zeroizing::new(Vec::new()), server_ms: None, backend });
     }
     let server_ms = authorization.and_then(|_| server_time(response.headers()));
-    let bytes = response.body_mut().with_config().limit(max_body as u64).read_to_vec().map_err(|error| match failed(&error) {
-        FAILED_TIMEOUT => FAILED_TIMEOUT,
-        _ => FAILED_CUT,
-    })?;
+    let bytes = match response.body_mut().with_config().limit(max_body as u64).read_to_vec() {
+        Ok(bytes) => bytes,
+        // Core can still act on a foreign identity. An empty body cannot represent
+        // a terminal refusal, so a cut response never supplies a verdict.
+        Err(_) if backend.is_some() => return Ok(Reply { status, body: Zeroizing::new(Vec::new()), server_ms: None, backend }),
+        Err(error) => return Err(if failed(&error) == FAILED_TIMEOUT { FAILED_TIMEOUT } else { FAILED_CUT }),
+    };
     Ok(Reply { status, body: Zeroizing::new(bytes), server_ms, backend })
 }
 
