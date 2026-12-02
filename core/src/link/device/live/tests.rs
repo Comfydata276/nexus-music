@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "discovery_search.rs"]
+mod discovery_search;
 use crate::{
     link::{
         message::Entry,
@@ -1658,7 +1661,11 @@ fn an_owed_look_behind_a_command_out_is_no_deadline() {
     assert!(asked.iter().any(|effect| matches!(effect, LiveEffect::Send { .. })), "the second Next is out");
     assert_eq!(node.device.next_deadline_ms(), Some(NOW + LOOK_EVERY_MS), "the independent routine Full");
     assert!(node.device.looks_due(answered + 10 + LOOK_SOON_MS).is_empty(), "no look while it is out");
-    let _ = target;
+    let routine = NOW + LOOK_EVERY_MS;
+    assert_eq!(node.device.looks_due(routine), vec![(target, Want::Full)]);
+    assert!(node.turn(routine, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(3), turn)).is_some());
+    assert!(node.device.peer(target).unwrap().outgoing.is_some());
 }
 
 /// W31 review LATER 5: an owed look that is never answered holds the look slot for `WAIT_MS`,
@@ -1750,71 +1757,6 @@ impl LookTraffic {
     }
 }
 
-// Exercise the adversarial schedules inside each search as well as its seeded traffic.
-fn assert_look_liveness() {
-    let (mut controller, mut player) = pair();
-    let target = peer(controller.line, &player.own);
-    let source = peer(player.line, &controller.own);
-    assert!(controller.turn(NOW, |device, turn| device.steer(target, turn)));
-    player.device.rule.wait(NOW, 100);
-    controller.hear(&mut player, Want::Full);
-    assert!(controller.device.peer(target).unwrap().state.as_ref().unwrap().state.busy);
-    let shown = controller.view(NOW + 1).unwrap();
-    assert!(controller.turn(NOW + 1, |device, turn|
-        device.press(Some(&shown), Press::Play(false), nonce(20), turn)).is_empty());
-    player.player.sound();
-    let notice = player.turn(NOW + 2, |device, turn| device.publish(source, nonce(21), Want::Brief, turn)).unwrap();
-    controller.receive(&player.own, notice, NOW + 2);
-
-    // With the target answering immediately, the next routine Full must send the held
-    // Pause. Allow the 5 s interval, W31's 150 ms spacing and one millisecond for a reply.
-    let limit = NOW + LOOK_EVERY_MS + LOOK_SOON_MS;
-    let queued_resolved = if controller.device.looks_due(limit).contains(&(target, Want::Full)) {
-        let look = controller.turn(limit, |device, turn|
-            device.ask(target, LiveAsk::Look(Want::Full), nonce(22), turn)).unwrap();
-        let full = take_send(&mut player.receive(&controller.own, look, limit));
-        controller.receive(&player.own, full, limit + 1).iter().any(|effect|
-            matches!(effect, LiveEffect::Send { peer, .. } if peer.nonce == nonce(20)))
-    } else {
-        false
-    };
-
-    let (mut controller, mut player) = pair();
-    let target = peer(controller.line, &player.own);
-    assert!(controller.turn(NOW, |device, turn| device.steer(target, turn)));
-    controller.hear(&mut player, Want::Full);
-    let gap_limit = NOW + LOOK_EVERY_MS + LOOK_SOON_MS;
-    let idle_full = controller.device.looks_due(gap_limit).contains(&(target, Want::Full))
-        && controller.turn(gap_limit, |device, turn|
-            device.ask(target, LiveAsk::Look(Want::Full), nonce(23), turn)).is_some();
-
-    let (mut controller, mut player) = pair();
-    let target = peer(controller.line, &player.own);
-    let source = peer(player.line, &controller.own);
-    assert!(controller.turn(NOW, |device, turn| device.steer(target, turn)));
-    controller.hear(&mut player, Want::Full);
-    let at = NOW + LOOK_SOON_MS;
-    let ambient = controller.turn(at, |device, turn|
-        device.ask(target, LiveAsk::Look(Want::Full), nonce(24), turn)).unwrap();
-    let stale = take_send(&mut player.receive(&controller.own, ambient, at));
-    let shown = controller.view(at).unwrap();
-    let seek = take_send(&mut controller.turn(at + 1, |device, turn|
-        device.press(Some(&shown), Press::Seek(35.0), nonce(25), turn)));
-    let work = work(&player.receive(&controller.own, seek, at + 1));
-    let receipt = take_send(&mut player.finish(work, at + 2));
-    controller.receive(&player.own, receipt, at + 2);
-    let freed = controller.device.peer(target).unwrap().look.is_none();
-    // The target moves again, and the next press needs a replacement Full.
-    player.device.rule.moved();
-    let notice = player.turn(at + 3, |device, turn| device.publish(source, nonce(26), Want::Brief, turn)).unwrap();
-    controller.receive(&player.own, notice, at + 3);
-    controller.turn(at + 4, |device, turn| device.press(None, Press::Next, nonce(27), turn));
-    let replacement_due = controller.device.looks_due(at + 4).contains(&(target, Want::Full));
-    let ignored = controller.receive(&player.own, stale, at + 5).is_empty();
-    assert!(idle_full && queued_resolved && freed && replacement_due && ignored,
-        "look liveness: (a) idle Full by 5150 ms={idle_full}; (b) busy-notice Pause by 5151 ms={queued_resolved}; (c) obsolete Seek look freed={freed}, replacement due={replacement_due}, late answer ignored={ignored}");
-}
-
 /// W31 review MUST 1: steer mode at random, with a stand-in device: choose it, press, answer
 /// at once, late, while loading or never, let go, Play here, the device gone and back, time
 /// passing. After every step core's next deadline is absent or ahead (the check in `turn`),
@@ -1822,9 +1764,10 @@ fn assert_look_liveness() {
 /// loads, and the 5 s look. Small on purpose: it is not a model of steering.
 #[test]
 fn steer_mode_at_random_keeps_its_deadline_and_the_look_bound() {
+    let mut discovery = discovery_search::Findings::default();
     let mut recovery_outcomes = [0; 2];
     for seed in 0..300u64 {
-        assert_look_liveness();
+        let mut responsive = discovery_search::DiscoverySearch::new(seed);
         let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut roll = |n: u64| {
             rng ^= rng << 13;
@@ -1848,7 +1791,9 @@ fn steer_mode_at_random_keeps_its_deadline_and_the_look_bound() {
             Nonce::from_bytes(bytes)
         };
         let start = now;
-        for _ in 0..200 {
+        for step in 0..200 {
+            let entropy = seed.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ (step as u64).wrapping_mul(0x9E37_79B9);
+            responsive.step(step, entropy, &mut discovery);
             let mut out = Vec::new();
             match roll(12) {
                 0 => {
@@ -1937,6 +1882,7 @@ fn steer_mode_at_random_keeps_its_deadline_and_the_look_bound() {
         let resent = steer_changed_recovery(seed + 1);
         recovery_outcomes[usize::from(resent)] += 1;
     }
+    discovery.check("steer search");
     assert!(recovery_outcomes.into_iter().all(|count| count > 0));
     eprintln!("C39 steer: 300 × 200 steps, 300 recoveries (no resend, resend): {recovery_outcomes:?}");
 }
@@ -1970,11 +1916,15 @@ fn c39_a_same_version_playing_notice_updates_the_view_and_obeys_look_spacing() {
     assert_eq!(controller.device.looks_due(NOW + LOOK_SOON_MS), vec![(target, Want::Full)]);
 
     controller.device.let_go();
+    player.device.rule.moved();
     let notice = player.turn(NOW + 200, |device, turn| device.publish(controller_peer, nonce(44), Want::Brief, turn)).unwrap();
     controller.receive(&player.own, notice, NOW + 201);
-    assert!(controller.device.looks_due(NOW + 201).is_empty(), "no early Brief when unselected");
-    assert_eq!(controller.device.next_deadline_ms(), Some(NOW + LOOK_IDLE_MS));
-    assert_eq!(controller.device.looks_due(NOW + LOOK_IDLE_MS), vec![(target, Want::Brief)]);
+    assert_eq!(controller.device.looks_due(NOW + 201), vec![(target, Want::Brief)]);
+    let brief = controller.turn(NOW + 201, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Brief), nonce(45), turn)).unwrap();
+    let reply = take_send(&mut player.receive(&controller.own, brief, NOW + 202));
+    controller.receive(&player.own, reply, NOW + 203);
+    assert_eq!(controller.device.next_deadline_ms(), Some(NOW + 201 + LOOK_IDLE_MS));
 }
 
 #[test]
@@ -2002,15 +1952,16 @@ fn c39_a_changed_pause_retries_once_after_seeing_the_same_queue_still_playing() 
     let refused = take_send(&mut player.receive(&controller.own, pause, sent_at + 5));
     let effects = controller.receive(&player.own, refused, sent_at + 6);
     assert!(!effects.iter().any(|effect| matches!(effect, LiveEffect::Send { .. })));
-    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "a second refusal is shown");
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::ScopedRefusal(_))), "a second refusal is shown");
     controller.hear_at(&mut player, Want::Full, sent_at + 2 + LOOK_SOON_MS);
     assert!(player.player.applies.is_empty());
 }
 
 #[test]
 fn c39_steer_notices_and_looks_keep_the_latest_playing() {
+    let mut discovery = discovery_search::Findings::default();
     for seed in 1..=300u64 {
-        assert_look_liveness();
+        let mut responsive = discovery_search::DiscoverySearch::new(seed);
         let (mut controller, mut player) = pair();
         let target = peer(controller.line, &player.own);
         let source = peer(player.line, &controller.own);
@@ -2026,6 +1977,7 @@ fn c39_steer_notices_and_looks_keep_the_latest_playing() {
             rng ^= rng << 13;
             rng ^= rng >> 7;
             rng ^= rng << 17;
+            responsive.step(usize::from(n), rng, &mut discovery);
             match rng % 4 {
                 0 | 1 => {
                     match (rng >> 16) % 5 {
@@ -2065,6 +2017,7 @@ fn c39_steer_notices_and_looks_keep_the_latest_playing() {
         let latest = controller.device.peer(target).unwrap().last_state().unwrap();
         assert_eq!((latest.against, latest.playing), (player.against(), player.player.facts.playing));
     }
+    discovery.check("notice search");
     eprintln!("C39 notices: 300 × 80 steps, checking emitted discoveries");
 }
 
@@ -2166,7 +2119,7 @@ fn steer_changed_recovery(seed: u64) -> bool {
             assert!(matches!(&reply[..], [LiveEffect::Send { peer, .. }] if LiveAnswer::read(&peer.payload) == Some(LiveAnswer::Refused(Why::Changed))));
         }
     } else {
-        assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "seed {seed}");
+        assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::ScopedRefusal(_))), "seed {seed}");
     }
     expect_retry
 }
@@ -2198,7 +2151,7 @@ fn c39_changed_recovery_retires_an_older_look_and_expires_without_a_new_answer()
     assert_eq!(controller.device.next_deadline_ms(), Some(pressed + 2_000));
     assert!(controller.poll(pressed + 1_999).is_empty());
     let timed_out = controller.poll(pressed + 2_000);
-    assert!(matches!(&timed_out[..], [LiveEffect::Say(_)]));
+    assert!(matches!(&timed_out[..], [LiveEffect::ScopedRefusal(_)]));
     assert_eq!(controller.device.next_deadline_ms(), Some(fresh_at + WAIT_MS));
 }
 
@@ -2227,7 +2180,7 @@ fn c39_next_refusal_refreshes_duplicate_entries_and_edits_without_resending() {
         let declined = take_send(&mut player.receive(&controller.own, next, pressed + 1));
         let effects = controller.receive(&player.own, declined, pressed + 2);
         assert!(matches!(&effects[..], [LiveEffect::Answered { answer: Some(LiveAnswer::Refused(Why::Changed)), .. },
-            LiveEffect::Say(words)] if words.ends_with("Nothing was done.")));
+            LiveEffect::ScopedRefusal(refusal)] if refusal.said.words.ends_with("Nothing was done.")));
         assert_eq!(controller.device.looks_due(pressed + 2), vec![(id, Want::Full)]);
         controller.hear_at(&mut player, Want::Full, pressed + 2);
         let fresh = controller.view(pressed + 2).unwrap();
@@ -2269,8 +2222,8 @@ fn c39_unresolved_toggle_supersedes_the_refused_pause_before_the_look_answers() 
         let shown = controller.view(at + 1);
         let effects = controller.turn(at + 1, |device, turn|
             device.press_on_player(shown.as_ref(), Press::Toggle, nonce(3), turn));
-        assert!(matches!(&effects[..], [LiveEffect::Say(refusal), LiveEffect::Say(changed)]
-            if refusal.ends_with("Nothing was done.") && changed == words::STEERING_VIEW_CHANGED));
+        assert!(matches!(&effects[..], [LiveEffect::ScopedRefusal(refusal), LiveEffect::Say(changed)]
+            if refusal.said.words.ends_with("Nothing was done.") && changed == words::STEERING_VIEW_CHANGED));
         let full = take_send(&mut player.receive(&controller.own, asked, at + 2));
         assert!(matches!(&controller.receive(&player.own, full, at + 3)[..], [LiveEffect::Answered { .. }]));
         assert!(controller.view(at + 3).unwrap().confirmed_playing);
@@ -2283,8 +2236,8 @@ fn c39_an_unplayable_song_pick_supersedes_a_refused_pause() {
     let (mut controller, mut player) = pair();
     let (_, at) = refused_pause(&mut controller, &mut player);
     let effects = controller.turn(at, |device, turn| device.play(&[], 0, "", nonce(3), turn)).unwrap();
-    assert!(matches!(&effects[..], [LiveEffect::Say(refusal), LiveEffect::Say(_)]
-        if refusal.ends_with("Nothing was done.")));
+    assert!(matches!(&effects[..], [LiveEffect::ScopedRefusal(refusal), LiveEffect::Say(_)]
+        if refusal.said.words.ends_with("Nothing was done.")));
     controller.hear_at(&mut player, Want::Full, at + 1);
     assert!(player.player.applies.is_empty());
 }
@@ -2296,22 +2249,29 @@ fn c39_peer_or_selection_retirement_reports_the_original_refusal_once() {
         let (_, at) = refused_pause(&mut controller, &mut player);
         let line = controller.line;
         let own = controller.own.clone();
-        let effects = match reason {
-            "line" => controller.device.close(line, at + 1),
-            "roster" => controller.device.places(line, ready(&own, vec![]).places, at + 1),
+        match reason {
+            "line" => {
+                let retired = controller.device.close(line, at + 1);
+                assert!(retired.iter().all(|effect| !matches!(effect, LiveEffect::Say(_) | LiveEffect::ScopedRefusal(_))));
+                assert!(controller.poll(at + 2).is_empty());
+                controller.line = NEW_LINE;
+                controller.device.ready(NEW_LINE, ready(&own, vec![player.own.clone()]), at + 3);
+            }
+            "roster" => {
+                assert!(controller.device.places(line, ready(&own, vec![]).places, at + 1).is_empty());
+            }
             _ => {
                 let replacement = place(3, "Room");
                 controller.device.places(line, ready(&own, vec![player.own.clone(), replacement.clone()]).places, at + 1);
                 assert!(controller.turn(at + 1, |device, turn| device.steer(peer(line, &replacement), turn)));
-                controller.poll(at + 1)
             }
-        };
-        assert_eq!(effects.iter().filter(|effect| match effect {
-            LiveEffect::Say(words) => words.ends_with("Nothing was done."),
-            LiveEffect::ScopedRefusal(refusal) => refusal.said.words.ends_with("Nothing was done."),
-            _ => false,
-        }).count(), 1, "{reason}");
-        assert!(controller.poll(at + 2).is_empty());
+        }
+        let effects = controller.poll(at + 4);
+        assert!(matches!(&effects[..], [LiveEffect::ScopedRefusal(refusal)]
+            if refusal.account_generation == line.account_generation
+                && refusal.said.about == Some(player.own.device)
+                && refusal.said.words.ends_with("Nothing was done.")), "{reason}: {effects:?}");
+        assert!(controller.poll(at + 5).is_empty());
     }
 }
 
@@ -2354,7 +2314,9 @@ fn c39_selection_refusal_keeps_fifo_device_metadata_for_identical_words() {
 
     // An independent same-text notice remains in the old Say journal, separate from these.
     let unrelated = place(4, first.own.name.as_str());
-    controller.device.changed_press_refusal(unrelated.device, unrelated.name.as_str());
+    let unrelated_refusal = changed_refusal(line, unrelated.device, unrelated.name.as_str());
+    controller.device.say_move(unrelated_refusal.said.words, Some(unrelated.device),
+        unrelated.name.as_str(), unrelated_refusal.said.reason);
     let effects = controller.poll(at + 6);
     let [LiveEffect::ScopedRefusal(first), LiveEffect::ScopedRefusal(second)] = &effects[..] else {
         panic!("both queued refusals should be delivered: {effects:?}");
@@ -2380,5 +2342,129 @@ fn c39_selection_refusal_is_dropped_on_account_change_before_poll() {
     controller.device.ready(b, ready(&controller.own, vec![player.own.clone()]), at + 2);
     controller.line = b;
     assert!(controller.poll(at + 3).is_empty());
-    assert!(controller.device.selection_refusals.is_empty());
+    assert!(controller.device.retired_refusals.is_empty());
+}
+
+#[test]
+fn c39_notice_reads_share_the_line_floor() {
+    let own = place(1, "Desk");
+    let a = place(2, "Pocket");
+    let b = place(3, "Room");
+    let mut controller = Node::new(&own, vec![a.clone(), b.clone()]);
+    let mut a = Node::new(&a, vec![own.clone()]);
+    let mut b = Node::new(&b, vec![own.clone()]);
+    let source = peer(LINE, &own);
+    controller.hear(&mut a, Want::Brief);
+    controller.hear(&mut b, Want::Brief);
+
+    for (n, player) in [&mut a, &mut b].into_iter().enumerate() {
+        player.device.rule.moved();
+        let notice = player.turn(NOW + 1, |device, turn|
+            device.publish(source, nonce(50 + n as u8), Want::Brief, turn)).unwrap();
+        controller.receive(&player.own, notice, NOW + 1);
+    }
+    let first = NOW + LOOK_SOON_MS;
+    let a = peer(LINE, &a.own);
+    let b = peer(LINE, &b.own);
+    assert!(controller.device.looks_due(first - 1).is_empty());
+    assert_eq!(controller.device.looks_due(first), vec![(a, Want::Brief)]);
+    assert!(controller.turn(first, |device, turn|
+        device.ask(a, LiveAsk::Look(Want::Brief), nonce(61), turn)).is_some());
+    assert!(controller.device.looks_due(first).is_empty());
+    assert_eq!(controller.device.next_deadline_ms(), Some(first + LOOK_SOON_MS));
+    assert_eq!(controller.device.looks_due(first + LOOK_SOON_MS), vec![(b, Want::Brief)]);
+}
+
+#[test]
+fn c39_idle_steer_deadlines_keep_the_lines_sixty_second_look_count() {
+    let (mut clocked, mut player) = pair();
+    let target = peer(clocked.line, &player.own);
+    assert!(clocked.turn(NOW, |device, turn| device.steer(target, turn)));
+    let mut sent = 0;
+    let end = NOW + 60_000;
+    while let Some(at) = clocked.device.next_deadline_ms().filter(|at| *at <= end) {
+        assert_eq!(clocked.device.looks_due(at), vec![(target, Want::Full)]);
+        clocked.hear_at(&mut player, Want::Full, at);
+        sent += 1;
+    }
+    // The line's tick asks initially and every five seconds thereafter.
+    assert_eq!(sent, 1 + (end - NOW) / LOOK_EVERY_MS);
+}
+
+#[test]
+fn c39_retired_refusal_store_keeps_distinct_newest_outcomes() {
+    let mut refusals = VecDeque::new();
+    for n in 0..=REFUSALS_KEPT {
+        let place = place(2 + n as u8, "Pocket");
+        keep_changed_refusal(&mut refusals, LINE, &Peer::new(&place));
+    }
+    let newest_again = place(3, "Pocket");
+    keep_changed_refusal(&mut refusals, LINE, &Peer::new(&newest_again));
+    assert_eq!(refusals.len(), REFUSALS_KEPT);
+    assert_eq!(refusals.front().unwrap().said.about, Some(place(4, "Pocket").device));
+    assert_eq!(refusals.back().unwrap().said.about, Some(newest_again.device));
+    assert_eq!(refusals.iter().filter(|refusal| refusal.said.about == Some(newest_again.device)).count(), 1);
+}
+
+#[test]
+fn c39_replacement_ready_does_not_publish_another_accounts_retired_press() {
+    let (mut controller, mut player) = pair();
+    let (_, at) = refused_pause(&mut controller, &mut player);
+    let b = LineId { account_generation: LINE.account_generation + 1, line_generation: 1 };
+    let effects = controller.device.ready(b, ready(&controller.own, vec![player.own.clone()]), at + 1);
+    assert!(effects.iter().all(|effect| !matches!(effect, LiveEffect::Say(_) | LiveEffect::ScopedRefusal(_))));
+    controller.line = b;
+    assert!(controller.poll(at + 2).is_empty());
+    assert!(controller.device.retired_refusals.is_empty());
+}
+
+#[test]
+fn c39_notice_looks_keep_w31_late_loading_spacing() {
+    let (mut controller, mut player) = pair();
+    let target = peer(controller.line, &player.own);
+    let source = peer(player.line, &controller.own);
+    assert!(controller.turn(NOW, |device, turn| device.steer(target, turn)));
+    let last = NOW + EXPECT_MS + 10;
+    controller.hear_at(&mut player, Want::Full, last);
+    controller.device.peer_mut(target).unwrap().expect = Some(Expect { playing: true, since_ms: NOW });
+    player.player.sound();
+    let notice = player.turn(last + 1, |device, turn|
+        device.publish(source, nonce(70), Want::Brief, turn)).unwrap();
+    controller.receive(&player.own, notice, last + 1);
+    assert!(controller.device.looks_due(last + LOOK_AGAIN_MS - 1).is_empty());
+    assert_eq!(controller.device.next_deadline_ms(), Some(last + LOOK_AGAIN_MS));
+    assert_eq!(controller.device.looks_due(last + LOOK_AGAIN_MS), vec![(target, Want::Full)]);
+}
+
+#[test]
+fn c39_seek_ack_releases_obsolete_read_before_its_reply() {
+    let (mut controller, mut player) = pair();
+    let target = peer(controller.line, &player.own);
+    let source = peer(player.line, &controller.own);
+    assert!(controller.turn(NOW, |device, turn| device.steer(target, turn)));
+    controller.hear(&mut player, Want::Full);
+    let ambient = controller.turn(NOW + 1, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(80), turn)).unwrap();
+    let old = take_send(&mut player.receive(&controller.own, ambient, NOW + 2));
+    let shown = controller.view(NOW + 3).unwrap();
+    let seek = take_send(&mut controller.turn(NOW + 3, |device, turn|
+        device.press(Some(&shown), Press::Seek(35.0), nonce(81), turn)));
+    let work = work(&player.receive(&controller.own, seek, NOW + 4));
+    let reply = take_send(&mut player.finish(work, NOW + 5));
+    controller.receive(&player.own, reply, NOW + 6);
+    assert!(controller.device.peer(target).unwrap().look.is_none());
+
+    player.device.rule.moved();
+    let notice = player.turn(NOW + 7, |device, turn|
+        device.publish(source, nonce(82), Want::Brief, turn)).unwrap();
+    controller.receive(&player.own, notice, NOW + 7);
+    assert!(controller.turn(NOW + 8, |device, turn|
+        device.press(None, Press::Next, nonce(83), turn)).is_empty());
+    assert_eq!(controller.device.looks_due(NOW + 8), vec![(target, Want::Full)]);
+    let full = controller.turn(NOW + 8, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(84), turn)).unwrap();
+    assert!(controller.receive(&player.own, old, NOW + 9).is_empty());
+    let reply = take_send(&mut player.receive(&controller.own, full, NOW + 10));
+    let next = take_send(&mut controller.receive(&player.own, reply, NOW + 11));
+    assert_eq!(sent(next).1.nonce, nonce(83));
 }
