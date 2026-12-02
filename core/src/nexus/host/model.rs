@@ -28,7 +28,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::*;
-use crate::link::host::{Asked, Heard, Pressed, Route, Rule, State};
+use crate::link::host::{Asked, ClaimHold, Heard, Pressed, Route, Rule, State};
 use crate::nexus::account::{DeviceId, SessionId};
 use crate::nexus::client;
 use crate::nexus::line::{Act, Sound, Word};
@@ -92,7 +92,7 @@ struct Line {
     /// owes one, sent first thing once it judges (4.10).
     owed: bool,
     /// The line client's claim record for this socket, made at each write: for each
-    /// activation, the latest report that claimed it (C21's `line_latest_claim`, read by the
+    /// activation, the latest report that claimed it (`line_claim_for_stop`, read by the
     /// rule at the player's turn).
     claims: Vec<(Act, u64)>,
     /// Reports written and not yet delivered; each age was worked out at its write.
@@ -191,14 +191,13 @@ fn session(i: usize) -> SessionId {
     SessionId::new(i as u64 + 100).unwrap()
 }
 
-/// The line client's record, as `Client::line_latest_claim` reads it: none for a line that
+/// The line client's record, as `Client::line_claim_for_stop` reads it: none for a line that
 /// is not the device's current one.
-fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act) -> Option<u64> {
+fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act, hold: ClaimHold) -> Option<u64> {
     let current = device.line.as_ref().filter(|current| client_line(current.id) == line)?;
-    // C31: a report that claims it and is owed, not yet written, is the latest claim, for at
-    // most `OWED_HOLD_MS` from when that claim became owed (C32).
-    let held = current.hold_from.is_some_and(|from| now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
-    if held && current.owed && device.policy.held_claim() == Some(act) {
+    let held = hold == ClaimHold::UntilWritten
+        || current.hold_from.is_some_and(|from| now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
+    if held && current.owed && current.newest.is_some() && device.policy.held_claim() == Some(act) {
         return Some(current.seq + 1);
     }
     current.claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
@@ -414,7 +413,7 @@ impl World {
     fn would_stop(&self, i: usize) -> bool {
         let device = &self.devices[i];
         let now = self.now;
-        device.line.is_some() && device.rule.due(&|line, act| latest_claim(device, now, line, act)).is_some()
+        device.line.is_some() && device.rule.due(&|line, act, hold| latest_claim(device, now, line, act, hold)).is_some()
     }
 
     /// 4.4, on the player's turn: checked against the current line, the activation playing
@@ -426,7 +425,7 @@ impl World {
         }
         let record = device.clone();
         let now = self.now;
-        let latest = move |line: client::LineId, act: Act| latest_claim(&record, now, line, act);
+        let latest = move |line: client::LineId, act: Act, hold| latest_claim(&record, now, line, act, hold);
         if self.devices[i].rule.turn(&latest).is_none() {
             return;
         }
@@ -1235,7 +1234,7 @@ fn two_devices_every_order_deeper() {
 
 
 /// M3: a claim written after a word arrived and before the player's turn. The turn reads the
-/// line's record as it stands then (C21's `line_latest_claim`), so the stop waits for the
+/// line's record as it stands then (`line_claim_for_stop`), so the stop waits for the
 /// answer to the later claim (the lead's ruling 1). Handed up only with words, the record
 /// failed here: nothing sounded (H2).
 #[test]
@@ -1276,4 +1275,28 @@ fn a_claim_written_between_a_word_and_the_turn_puts_the_stop_off() {
     let result = world.check_at_rest();
     eprintln!("at rest: {result:?}");
     assert_eq!(result, Ok(()));
+}
+
+/// S29, H2: a phone recovers after its quiet car-release report. Its line can hear
+/// Nobody while the recovered claim is still waiting to be written.
+#[test]
+fn a_recovered_start_keeps_sounding_while_its_claim_is_unwritten() {
+    use Action::*;
+    let mut world = World::new("PA", Ages::Known);
+    world.apply(CarOn(0)).unwrap();
+    world.apply(Press(0)).unwrap();
+    world.settle(None).unwrap();
+
+    for action in [Stall(0), CarOff(0), Advance(5_000), WriteReport(0), DeliverReport(0),
+        WriteWord(0), DeliverWord(0), Recover(0), Advance(13_000)]
+    {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.word_host(0), Some(None));
+    let line = world.devices[0].line.as_ref().unwrap();
+    assert!(line.owed && line.outbox.is_empty(), "the recovered claim is unwritten");
+    assert!(world.devices[0].sounding);
+    world.apply(PlayerTurn(0)).unwrap();
+    assert!(world.devices[0].sounding, "Nobody cannot stop the recovered start while it owes a claim");
+    world.check_at_rest().unwrap();
 }

@@ -207,7 +207,7 @@ impl Node {
     /// The player's turn, with the line's record as `line_latest_claim` reads it.
     fn host_turn(&mut self) -> Option<crate::link::host::Stop> {
         let claims = self.claims.clone();
-        let latest = move |line: LineId, act: Act| (line == LINE).then(|| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten();
+        let latest = move |line: LineId, act: Act, _| (line == LINE).then(|| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)).flatten();
         self.turn(NOW, |device, turn| device.host_turn(turn, &latest)).map(|(stop, _)| stop)
     }
 
@@ -668,7 +668,7 @@ fn a_stale_take_says_the_music_moved_elsewhere() {
     let seq = phone_node.report().unwrap();
     phone_node.word(Some((tablet().device, Act::new(99).unwrap())), seq);
     let claims = phone_node.claims.clone();
-    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     let (stop, said) = phone_node.turn(NOW, |device, turn| device.host_turn(turn, &latest)).unwrap();
     assert_eq!((stop.act, stop.deliberate), (act, true));
     assert!(matches!(&said[..], [LiveEffect::Say(words)] if words == "The music moved somewhere else meanwhile."));
@@ -789,7 +789,7 @@ fn a_stop_is_committed_only_when_the_player_has_stopped() {
     // (Round 3: the claim resumes, and the stop is tried again after a short wait.)
     assert!(node.device.host_report(NOW).is_none_or(|state| state.act == Some(act) && state.claims()), "still claimed");
     let claims = node.claims.clone();
-    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     let again = node.turn(NOW + super::one_host::STOP_RETRY_MS, |device, turn| device.host_turn(turn, &latest)).map(|(stop, _)| stop.act);
     assert_eq!(again, Some(act), "tried again on a later turn");
     assert!(!node.player.facts.playing && node.device.host_retired(act));
@@ -1076,7 +1076,7 @@ fn the_stop_waits_for_the_app_s_word_that_the_player_stopped() {
     let act = node.host_here();
     node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
     let claims = node.claims.clone();
-    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     assert_eq!(node.device.host_stop_due(&latest).map(|stop| stop.act), Some(act));
     assert!(node.device.host_stopped(act, false, &latest).is_none(), "not stopped: nothing committed");
     assert!(!node.device.host_retired(act));
@@ -1086,7 +1086,7 @@ fn the_stop_waits_for_the_app_s_word_that_the_player_stopped() {
     let seq = node.report().expect("the resumed claim");
     node.word(Some((tablet().device, Act::new(99).unwrap())), seq);
     let claims = node.claims.clone();
-    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     assert_eq!(node.device.host_stopped(act, true, &latest).map(|(stop, _)| stop.act), Some(act));
     assert!(node.device.host_retired(act));
 }
@@ -1183,7 +1183,7 @@ fn a_stop_handed_to_the_player_commits_whatever_arrives_meanwhile() {
     let z1 = node.host_here();
     node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
     let claims = node.claims.clone();
-    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     let stop = node.device.host_stop_due(&latest).expect("due");
     assert_eq!(stop.act, z1);
     assert_eq!(node.device.host_stop_due(&latest).map(|stop| stop.act), Some(z1), "asked again: the same stop");
@@ -1229,7 +1229,7 @@ fn music_started_during_a_stop_is_a_new_activation_after_it() {
     let z1 = node.host_here();
     node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
     let claims = node.claims.clone();
-    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     node.device.host_stop_due(&latest).expect("due");
     let z2 = node.device.activated(false, false, NOW + 20).unwrap();
     assert!(node.device.host_retired(z1), "the stop committed first");
@@ -1253,7 +1253,7 @@ fn a_declined_stop_is_tried_again_after_a_wait() {
     assert_eq!(node.host_turn(), None, "not before the wait");
     assert_eq!(node.player.applies.len(), applied);
     let claims = node.claims.clone();
-    let latest = move |_: LineId, a: Act| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     let stopped = node.turn(NOW + super::one_host::STOP_RETRY_MS, |device, turn| device.host_turn(turn, &latest)).map(|(stop, _)| stop.act);
     assert_eq!(stopped, Some(z1));
 }

@@ -303,10 +303,13 @@ pub(super) fn line_live() -> bool {
         .is_some_and(|line| machine.client.line_is_live(line, live::now_ms()))
 }
 
-/// The stopping rule's record (C21's `line_latest_claim`), read under the account lock at
-/// the player's turn.
-pub(super) fn link_latest_claim(line: LineId, act: nexus_core::nexus::line::Act) -> Option<u64> {
-    machine().client.line_latest_claim(line, act)
+/// The stopping rule's record, read under the account lock at the player's turn.
+pub(super) fn link_claim_for_stop(
+    line: LineId,
+    act: nexus_core::nexus::line::Act,
+    hold: nexus_core::link::host::ClaimHold,
+) -> Option<u64> {
+    machine().client.line_claim_for_stop(line, act, hold)
 }
 
 pub(super) fn line_grant(permit: LinePermit) -> Option<LineSend> {
