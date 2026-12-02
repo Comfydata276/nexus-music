@@ -183,12 +183,6 @@ pub enum LineStatus {
 }
 
 impl LineStatus {
-    /// The words for this status, as Settings shows them: also for an app's Connect when
-    /// linking can't work (W28), so that every screen says it the same way.
-    pub fn words(self) -> &'static str {
-        words::line(self)
-    }
-
     pub fn needs_attention(self) -> bool {
         matches!(self, Self::Offline | Self::Away | Self::Opening | Self::Unavailable | Self::Reopening)
     }
@@ -200,6 +194,28 @@ impl LineStatus {
             Self::Offline => "Sharing is paused while Offline is on.",
             _ => "Sharing is waiting for your Nexus server. Your changes are kept on this PC.",
         }
+    }
+}
+
+/// Why an app's Connect can't link just now (W28): said in its panel in place of what could
+/// not act, the same on the PC and the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectReason {
+    /// Offline mode is on: the panel offers to turn it off.
+    Offline,
+    /// The session is not verified, and core's check of it is out or near.
+    Connecting,
+    /// The Nexus server can't be reached, and comes back by itself (core's checks, the
+    /// line's own reopening).
+    CantReach,
+    /// The Nexus server answered, and does not offer linking.
+    NoLinking,
+}
+
+impl ConnectReason {
+    pub fn words(self) -> &'static str {
+        words::connect(self)
     }
 }
 
