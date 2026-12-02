@@ -261,7 +261,7 @@ fn epoch_fences_signed_in_and_note_writes_independently() {
                 }
             }
             if global {
-                rig.happen_lined(match (selector >> 3) & 3 {
+                let boundary = match (selector >> 3) & 3 {
                     0 => Happened::TransportChanged,
                     1 => Happened::Offline(true),
                     2 => Happened::Network { up: false },
@@ -269,7 +269,8 @@ fn epoch_fences_signed_in_and_note_writes_independently() {
                         rig.happen_lined(Happened::Offline(true));
                         Happened::Offline(false)
                     }
-                });
+                };
+                rig.happen_lined(boundary);
             } else {
                 let verifying = check(&mut rig);
                 rig.happen_lined(Happened::Failed {
