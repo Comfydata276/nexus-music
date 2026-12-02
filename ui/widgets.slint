@@ -3,7 +3,62 @@
 import { Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { App, PasswordMatch, Covers, Card, CardKind, Track, Player, View, Drag } from "types.slint";
+import { App, PasswordMatch, Covers, Card, CardKind, Track, Player, View, Drag, Menu } from "types.slint";
+
+// The keyboard for a choice of one from several (W30): Tab reaches the group once; Left or Up
+// and Right or Down move the choice one way or the other and apply it as a click does; Home
+// and End go to the ends. Lies over the group; a key with Ctrl, Alt or the Windows key held is
+// left to the window's shortcuts.
+export component ChoiceKeys inherits FocusScope {
+    in property <int> count;
+    in property <int> selected;
+    callback chosen(index: int);
+
+    key-pressed(event) => {
+        if root.count <= 0 || event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+            return reject;
+        }
+        if event.text == Key.RightArrow || event.text == Key.DownArrow {
+            if root.selected < root.count - 1 {
+                root.chosen(max(0, root.selected + 1));
+            }
+            return accept;
+        }
+        if event.text == Key.LeftArrow || event.text == Key.UpArrow {
+            if root.selected > 0 {
+                root.chosen(root.selected - 1);
+            } else if root.selected < 0 {
+                root.chosen(0);
+            }
+            return accept;
+        }
+        if event.text == Key.Home {
+            if root.selected != 0 {
+                root.chosen(0);
+            }
+            return accept;
+        }
+        if event.text == Key.End {
+            if root.selected != root.count - 1 {
+                root.chosen(root.count - 1);
+            }
+            return accept;
+        }
+        return reject;
+    }
+}
+
+// The ring a control shows while it has the keyboard, standing 3 px outside it (W29, W30), so
+// that it shows whatever the control's own colours.
+export component FocusRing inherits Rectangle {
+    in property <length> radius;
+    // (Placed where it is used: `width: parent.width + 6px; height: parent.height + 6px;`.)
+    x: -3px;
+    y: -3px;
+    border-radius: root.radius + 3px;
+    border-width: 2px;
+    border-color: Theme.text;
+}
 
 export component Icon inherits Image {
     in property <length> size: 18px;
@@ -461,6 +516,13 @@ export component Slider inherits Rectangle {
     callback moved(value: float);
     callback released(value: float);
     callback scrolled(delta: float);
+    // Reachable by Tab, moved by the arrow keys (W30): Left/Down and Right/Up a step, Page Down
+    // and Page Up a larger one, Home and End to the ends. Each key moves it as a drag does
+    // (`moved`); `released` follows once, when the keys have been still for half a second, so
+    // that what it saves is written once, not at every key.
+    in property <bool> keyboard;
+    in property <float> step: 0.05;
+    in property <float> page-step: 0.2;
 
     property <float> shown: self.dragging ? self.drag-value : clamp(self.value, 0, 1);
     height: 16px;
@@ -471,6 +533,63 @@ export component Slider inherits Rectangle {
     accessible-value: Math.round(self.shown * 100);
     accessible-value-minimum: 0;
     accessible-value-maximum: 100;
+
+    function key-to(to: float) {
+        root.moved(clamp(to, 0, 1));
+        settle.running = false;
+        settle.running = true;
+    }
+
+    settle := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.released(clamp(root.value, 0, 1));
+        }
+    }
+
+    keys := FocusScope {
+        enabled: root.keyboard && root.enabled;
+        key-pressed(event) => {
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+                return reject;
+            }
+            if event.text == Key.RightArrow || event.text == Key.UpArrow {
+                root.key-to(root.value + root.step);
+                return accept;
+            }
+            if event.text == Key.LeftArrow || event.text == Key.DownArrow {
+                root.key-to(root.value - root.step);
+                return accept;
+            }
+            if event.text == Key.PageUp {
+                root.key-to(root.value + root.page-step);
+                return accept;
+            }
+            if event.text == Key.PageDown {
+                root.key-to(root.value - root.page-step);
+                return accept;
+            }
+            if event.text == Key.Home {
+                root.key-to(0);
+                return accept;
+            }
+            if event.text == Key.End {
+                root.key-to(1);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if keys.has-focus: FocusRing {
+
+        width: parent.width + 6px;
+
+        height: parent.height + 6px;
+        radius: 8px;
+    }
 
     touch := TouchArea {
         enabled: root.enabled;
@@ -510,7 +629,7 @@ export component Slider inherits Rectangle {
         }
     }
 
-    if touch.has-hover || root.dragging: Rectangle {
+    if touch.has-hover || root.dragging || keys.has-focus: Rectangle {
         x: clamp(root.width * root.shown - 6px, 0px, root.width - 12px);
         y: (parent.height - self.height) / 2;
         width: 12px;
@@ -733,6 +852,8 @@ export component Segmented inherits Rectangle {
     // What's being chosen, for screen readers.
     in property <string> label;
     callback chosen(index: int);
+    // Reachable by Tab as one control, the choice moved by the arrow keys (W30).
+    in property <bool> keyboard;
 
     height: 36px;
     width: track.preferred-width;
@@ -740,6 +861,21 @@ export component Segmented inherits Rectangle {
     background: Theme.raised;
     border-width: 1px;
     border-color: Theme.line;
+
+    keys := ChoiceKeys {
+        enabled: root.keyboard;
+        count: root.options.length;
+        selected: root.selected;
+        chosen(index) => { root.chosen(index); }
+    }
+
+    if keys.has-focus: FocusRing {
+
+        width: parent.width + 6px;
+
+        height: parent.height + 6px;
+        radius: root.border-radius;
+    }
 
     track := HorizontalLayout {
         padding: 3px;
@@ -779,6 +915,10 @@ export component Segmented inherits Rectangle {
 export component Select inherits Rectangle {
     in property <string> text;
     in property <string> label;
+    // Reachable by Tab (W30): Enter, Space or Alt+Down open the list with the keyboard on its
+    // first entry; while it is open the window's own keys move in it, Enter chooses and Escape
+    // closes it, and the keyboard stays here throughout.
+    in property <bool> keyboard;
     callback clicked;
 
     height: 36px;
@@ -792,6 +932,32 @@ export component Select inherits Rectangle {
     accessible-role: button;
     accessible-label: root.label != "" ? root.label + ": " + root.text : root.text;
     accessible-action-default => { root.clicked(); }
+
+    keys := FocusScope {
+        enabled: root.keyboard;
+        key-pressed(event) => {
+            if Menu.open {
+                return reject;
+            }
+            if (!event.modifiers.control && !event.modifiers.meta && !event.modifiers.alt && (event.text == Key.Return || event.text == " "))
+                || (event.modifiers.alt && event.text == Key.DownArrow) {
+                root.clicked();
+                if Menu.open {
+                    Menu.move(1);
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if keys.has-focus: FocusRing {
+
+        width: parent.width + 6px;
+
+        height: parent.height + 6px;
+        radius: root.border-radius;
+    }
 
     touch := TouchArea {
         mouse-cursor: pointer;
