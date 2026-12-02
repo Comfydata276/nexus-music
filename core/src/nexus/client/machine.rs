@@ -1216,12 +1216,17 @@ impl Client {
     /// sign in again. Nothing that is a backend: as if unreachable, and asked again when it
     /// may be.
     fn answered_verify(&mut self, origin: String, status: u16, body: &[u8], stamp: Option<BackendId>, given: &Given, out: &mut Vec<Do>) {
-        let active = self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved| saved.nexus == origin);
-        let Found::Backend(hello) = proto::classify(status, body) else {
-            if self.foreign_reply(&origin, self.seen(&origin), stamp, out) {
-                self.check_not_confirmed(&origin, given, out);
-                return;
+        let active = self.live.as_ref().and_then(|live| live.saved.as_ref()).filter(|saved| saved.nexus == origin);
+        let expected = active.and_then(|saved| BackendId::from_hex(&saved.backend_id)).or_else(|| self.seen(&origin));
+        let active = active.is_some();
+        if self.foreign_reply(&origin, expected, stamp, out) {
+            self.check_not_confirmed(&origin, given, out);
+            if active {
+                self.line_check_failed(given);
             }
+            return;
+        }
+        let Found::Backend(hello) = proto::classify(status, body) else {
             self.invalidate(&origin);
             if active {
                 self.unreached(given);
