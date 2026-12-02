@@ -1360,6 +1360,41 @@ export component QueuePanel inherits Rectangle {
     }
 }
 
+// Connect when linking can't work just now (W28): this device, and why, in place of what
+// could not act. In Offline mode, the offline chip's own "Turn off offline mode".
+component UnlinkedView inherits VerticalLayout {
+    in property <string> here;
+    spacing: 6px;
+    alignment: start;
+    vertical-stretch: 0;
+
+    Text {
+        height: 30px;
+        text: root.here;
+        color: Theme.text;
+        font-size: 15px;
+        font-weight: 600;
+        vertical-alignment: center;
+    }
+    Text {
+        text: Linked.unlinked;
+        color: Theme.muted;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+    if Linked.unlinked-offline: HorizontalLayout {
+        alignment: start;
+        padding-top: 6px;
+        TextButton {
+            height: 34px;
+            compact: true;
+            keyboard: true;
+            text: "Turn off offline mode";
+            clicked => { Linked.offline-off(); }
+        }
+    }
+}
+
 export component ConnectPanel inherits Rectangle {
     in property <bool> over;
     background: Theme.panel;
@@ -1402,7 +1437,11 @@ export component ConnectPanel inherits Rectangle {
             overflow: elide;
         }
 
-        ScrollView {
+        if Linked.unlinked != "": UnlinkedView {
+            here: "This PC";
+        }
+
+        if Linked.unlinked == "": ScrollView {
             VerticalLayout {
                 width: parent.width;
                 spacing: 6px;
@@ -1515,7 +1554,9 @@ export component ConnectPanel inherits Rectangle {
             }
         }
 
-        if Linked.note != "": Text {
+        if Linked.unlinked != "": Rectangle { vertical-stretch: 1; }
+
+        if Linked.note != "" && Linked.unlinked == "": Text {
             text: Linked.note;
             color: Theme.text;
             font-size: 13px;
@@ -1679,7 +1720,11 @@ export component HostConnectPanel inherits Rectangle {
             overflow: elide;
         }
 
-        ScrollView {
+        if Linked.unlinked != "": UnlinkedView {
+            here: "This computer";
+        }
+
+        if Linked.unlinked == "": ScrollView {
             VerticalLayout {
                 width: parent.width;
                 spacing: 4px;
@@ -1769,7 +1814,9 @@ export component HostConnectPanel inherits Rectangle {
             }
         }
 
-        if Linked.note != "": Text {
+        if Linked.unlinked != "": Rectangle { vertical-stretch: 1; }
+
+        if Linked.note != "" && Linked.unlinked == "": Text {
             text: Linked.note;
             color: Theme.text;
             font-size: 13px;
@@ -2254,7 +2301,7 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            if Linked.on || Linked.one-host: VerticalLayout {
+            if Linked.has-connect: VerticalLayout {
                 alignment: center;
                 IconButton {
                     icon: Icons.monitor-speaker;
@@ -2282,7 +2329,7 @@ export component PlayerBar inherits Rectangle {
             if Linked.can-set-volume: VerticalLayout {
                 alignment: center;
                 Slider {
-                    width: clamp(root.side - (Linked.on || Linked.one-host ? 252px : 218px), 60px, 110px);
+                    width: clamp(root.side - (Linked.has-connect ? 252px : 218px), 60px, 110px);
                     value: Player.muted ? 0 : Player.volume;
                     enabled: !transport.held;
                     label: "Volume";

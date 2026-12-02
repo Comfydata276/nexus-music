@@ -23,7 +23,7 @@ use nexus_core::link::{
 };
 use nexus_core::nexus::{
     account::{DeviceId, DeviceKind},
-    client::{DeviceRow, HostLineEffect, LineEffect, LineEvent},
+    client::{DeviceRow, HostLineEffect, LineEffect, LineEvent, LineStatus},
     line::{Act, Nonce, PlaceList},
 };
 use nexus_core::requests::{AlbumRef, Library, SongRef};
@@ -99,6 +99,49 @@ pub(crate) struct Link {
     /// its life is the app's (W27). The timer ends its reading time.
     note: RefCell<Notes>,
     note_timer: slint::Timer,
+}
+
+/// Why linking can't work just now, said in Connect in place of what could not act (W28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unlinked {
+    /// Offline mode is on: Connect offers to turn it off.
+    Offline,
+    /// The session isn't verified (no network, the server out of reach at start), or the
+    /// music server can't be reached now (the offline chip says "Can't reach server").
+    CantReach,
+    /// The Nexus server answered, and does not offer linking.
+    Unsupported,
+}
+
+impl Unlinked {
+    fn words(self) -> &'static str {
+        match self {
+            Unlinked::Offline => OFFLINE_UNLINKED,
+            Unlinked::CantReach => LineStatus::Unavailable.words(),
+            Unlinked::Unsupported => LineStatus::Unsupported.words(),
+        }
+    }
+}
+
+/// Connect in Offline mode (W28; a sentence the phone can share).
+const OFFLINE_UNLINKED: &str = "Offline mode is on. Linking is paused.";
+
+/// Why linking can't work, for an account signed in to the Nexus server (`signed_in`); none
+/// signed in has no Connect at all, as before. `capability`: whether the verified session's
+/// server offers linking, unknown until it is verified.
+fn unlinked(signed_in: bool, offline: bool, unreachable: bool, capability: Option<bool>) -> Option<Unlinked> {
+    if !signed_in {
+        return None;
+    }
+    if offline {
+        return Some(Unlinked::Offline);
+    }
+    match capability {
+        _ if unreachable => Some(Unlinked::CantReach),
+        None => Some(Unlinked::CantReach),
+        Some(false) => Some(Unlinked::Unsupported),
+        Some(true) => None,
+    }
 }
 
 /// A notice in Connect, and what it was said about, to know when that has changed.
@@ -802,8 +845,15 @@ impl Controller {
         let available = capability == Some(true);
         global.set_available(available);
         global.set_on(available);
+        // Connect stays, and says why when linking can't work (W28).
+        let why = unlinked(account.is_some(), self.settings.borrow().offline, self.unreachable.get(), capability);
+        global.set_unlinked(why.map_or("", Unlinked::words).into());
+        global.set_unlinked_offline(why == Some(Unlinked::Offline));
         if !available {
-            global.set_open(false);
+            // Connect stays open to say why; with nobody signed in there is no Connect.
+            if why.is_none() {
+                global.set_open(false);
+            }
             self.link_let_go();
         }
     }
@@ -830,6 +880,9 @@ impl Controller {
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });
         linked.on_stop_steering(|| { crate::controller::with(Controller::link_let_go); });
+        // Connect in Offline mode: the offline chip's "Turn off offline mode", the same path as
+        // the Settings switch.
+        linked.on_offline_off(|| { crate::controller::with(|ctl| ctl.switch_offline(false)); });
         linked.on_play_here(|| {
             crate::controller::with(|ctl| ctl.clear_link_note());
             crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
@@ -1594,6 +1647,30 @@ mod tests {
         let long = "That hadn't reached Pocket Phone when checked. Still playing here; Pocket Phone may yet start.";
         assert_eq!(reading_ms(long), 3_000 + 80 * long.chars().count() as u64);
         assert_eq!(reading_ms(&"word ".repeat(100)), 20_000);
+    }
+
+    /// W28: Connect stays wherever someone is signed in to the Nexus server, and says why
+    /// linking can't work: Offline mode first (it offers to turn it off), then the server out
+    /// of reach or the session not yet verified, then a server without linking.
+    #[test]
+    fn connect_says_why_linking_cannot_work_whenever_someone_is_signed_in() {
+        use Unlinked::*;
+        for offline in [false, true] {
+            for unreachable in [false, true] {
+                for capability in [None, Some(false), Some(true)] {
+                    assert_eq!(unlinked(false, offline, unreachable, capability), None, "nobody signed in: no Connect, as before");
+                    assert_eq!(unlinked(true, true, unreachable, capability), Some(Offline));
+                }
+            }
+        }
+        assert_eq!(unlinked(true, false, false, Some(true)), None, "linking works: today's Connect");
+        assert_eq!(unlinked(true, false, false, None), Some(CantReach), "not verified: no network, or the server away at start");
+        assert_eq!(unlinked(true, false, true, Some(true)), Some(CantReach), "the server out of reach now");
+        assert_eq!(unlinked(true, false, true, Some(false)), Some(CantReach));
+        assert_eq!(unlinked(true, false, false, Some(false)), Some(Unsupported));
+        assert_eq!(Offline.words(), "Offline mode is on. Linking is paused.");
+        assert_eq!(CantReach.words(), LineStatus::Unavailable.words());
+        assert_eq!(Unsupported.words(), "This Nexus server does not offer device linking.");
     }
 
     const PHONE: u64 = 7;
