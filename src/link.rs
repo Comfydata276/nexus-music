@@ -283,7 +283,7 @@ impl Controller {
             let mut out = device.receive(marked, turn);
             if out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
                 out.extend(due_looks(device, turn));
-                wake.set(device.next_deadline_ms().map(|due| due.saturating_sub(turn.now_ms)));
+                wake.set(device.next_deadline_ms().filter(|due| *due > turn.now_ms).map(|due| due - turn.now_ms));
             }
             out
         }) else { return };
@@ -293,7 +293,11 @@ impl Controller {
             self.show_link();
         }
         // A look core owes sooner than the next player tick (W31: the steered device was still
-        // loading when it answered) is sent on time, not up to a tick late.
+        // loading when it answered) is sent on time, not up to a tick late. This one-shot must
+        // only ever be armed (or, if anyone adds it, re-armed) for a deadline in the future that
+        // the look can meet: core gives no owed time while the look cannot go (W31 review,
+        // MUST 1 and LATER 6), and a past deadline kept as the next wake would spin or hide
+        // every later one.
         if let Some(ms) = wake.get().filter(|ms| *ms < LINK_TICK_MS) {
             let this = Rc::downgrade(self);
             slint::Timer::single_shot(std::time::Duration::from_millis(ms.max(1)), move || {

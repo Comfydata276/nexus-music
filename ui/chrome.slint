@@ -1972,10 +1972,14 @@ export component PlayerBar inherits Rectangle {
                         key-pressed(event) => {
                             if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta
                                 && (event.text == Key.Return || event.text == " ") {
-                                expand.clicked();
-                                // A change of page gives the keyboard back to the window's
-                                // shortcuts (`main-focus`); pressed here, it comes back here.
-                                keep-keys.running = true;
+                                // A held key opens or closes it once, not at the key-repeat
+                                // rate; its repeats are taken here, so Space does not play/pause.
+                                if !event.repeat {
+                                    expand.clicked();
+                                    // A change of page gives the keyboard back to the window's
+                                    // shortcuts (`main-focus`); pressed here, it comes back here.
+                                    keep-keys.running = true;
+                                }
                                 return accept;
                             }
                             return reject;
