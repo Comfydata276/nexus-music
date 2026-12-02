@@ -1,18 +1,117 @@
-//! The origins the desktop updater may contact. The URL we check is the one the app sends.
+//! The updater's decisions, for both apps (C35): which origins it may contact, which release
+//! to offer and which file to install. What differs between the apps is a [`Project`]: its
+//! repository, its origins and the one name its release's file may have. The URL checked is
+//! the one the app sends.
 use crate::origin::Address;
 
-pub const REPO: &str = "Comfydata276/nexus-music";
-pub const DETAILS: Source<'static> = Source::Metadata { origin: "https://api.github.com" };
+/// The one name a release's file may have: `{prefix}{major}.{minor}.{patch}{suffix}`. A file
+/// "looks like one" (the doubled-file rule) when its name, in any case, ends with `suffix` and
+/// contains `marker`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssetName<'a> {
+    pub prefix: &'a str,
+    pub suffix: &'a str,
+    pub marker: &'a str,
+}
+
+/// One app's releases: its GitHub repository (`owner/name`), the origin of its release pages
+/// and download links (`site`), the API's origin, the asset stores a download may be sent on
+/// to, the name of its file, and whether its Stable channel holds a release to the same rules
+/// as Beta (`strict_stable`: a canonical tag, its own page, exactly one sound file; a release
+/// without one is never offered), and whether a release needs a [`version_code`].
+///
+/// The fields are public so that an app can point a debug build at a stand-in for GitHub. Core
+/// cannot tell a debug build from a release: **an app's binding builds a `Project` other than
+/// [`WINDOWS`] or [`ANDROID`] only in its debug builds**, and must show that it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Project<'a> {
+    pub repository: &'a str,
+    pub site: &'a str,
+    pub api: &'a str,
+    pub assets: &'a [&'a str],
+    pub asset: AssetName<'a>,
+    pub strict_stable: bool,
+    /// Releases need a [`version_code`] (the phone's installs are ordered by it).
+    pub version_codes: bool,
+}
+
 // GitHub's release-asset origin observed for 0.40.13 and its previous asset origin.
-pub const INSTALLER: Source<'static> = Source::Installer {
-    repository: "https://github.com",
-    assets: &["https://release-assets.githubusercontent.com", "https://objects.githubusercontent.com"],
+const GITHUB_ASSETS: &[&str] = &["https://release-assets.githubusercontent.com", "https://objects.githubusercontent.com"];
+
+/// The Windows app: its rules as before the projects, byte for byte.
+pub const WINDOWS: Project<'static> = Project {
+    repository: "Comfydata276/nexus-music",
+    site: "https://github.com",
+    api: "https://api.github.com",
+    assets: GITHUB_ASSETS,
+    asset: AssetName { prefix: "NexusMusic-Setup-", suffix: ".exe", marker: "setup" },
+    strict_stable: false,
+    version_codes: false,
 };
+
+/// The phone: its own repository, the same GitHub origins, an APK, and Stable as strict as Beta.
+pub const ANDROID: Project<'static> = Project {
+    repository: "Comfydata276/nexus-music-android",
+    site: "https://github.com",
+    api: "https://api.github.com",
+    assets: GITHUB_ASSETS,
+    asset: AssetName { prefix: "NexusMusic-Android-", suffix: ".apk", marker: "" },
+    strict_stable: true,
+    version_codes: true,
+};
+
+/// Windows' repository, origins and installer rule, as named before the projects.
+pub const REPO: &str = WINDOWS.repository;
+pub const DETAILS: Source<'static> = WINDOWS.details();
+pub const INSTALLER: Source<'static> = WINDOWS.download();
+
+impl<'a> Project<'a> {
+    /// Where release metadata may come from: the API's origin.
+    pub const fn details(&self) -> Source<'a> {
+        Source::Metadata { origin: self.api }
+    }
+
+    /// Where a download may start (this repository's download links) and go on to.
+    pub const fn download(&self) -> Source<'a> {
+        Source::Installer { site: self.site, repository: self.repository, assets: self.assets }
+    }
+
+    /// Where a check starts: the latest release on the stable channel, the first page of all
+    /// releases on the beta channel.
+    pub fn check_url(&self, beta: bool) -> String {
+        if beta {
+            format!("{}/repos/{}/releases?per_page={LIST_PAGE}", self.api, self.repository)
+        } else {
+            format!("{}/repos/{}/releases/latest", self.api, self.repository)
+        }
+    }
+
+    /// Whether a file of a release looks like this app's (the doubled-file rule).
+    pub fn looks_like_file(&self, name: &str) -> bool {
+        let name = name.to_lowercase();
+        name.ends_with(&self.asset.suffix.to_lowercase()) && name.contains(&self.asset.marker.to_lowercase())
+    }
+
+    /// The one name a release's file may have.
+    pub fn file_name(&self, (major, minor, patch): Version) -> String {
+        format!("{}{major}.{minor}.{patch}{}", self.asset.prefix, self.asset.suffix)
+    }
+
+    /// A release's own page.
+    pub fn release_page(&self, tag: &str) -> String {
+        format!("{}/{}/releases/tag/{tag}", self.site, self.repository)
+    }
+
+    fn download_url(&self, (major, minor, patch): Version, name: &str) -> String {
+        format!("{}/{}/releases/download/v{major}.{minor}.{patch}/{name}", self.site, self.repository)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Source<'a> {
     Metadata { origin: &'a str },
-    Installer { repository: &'a str, assets: &'a [&'a str] },
+    /// `site`: the origin of the repository's download links; `repository`: `owner/name`.
+    Installer { site: &'a str, repository: &'a str, assets: &'a [&'a str] },
 }
 
 impl Source<'_> {
@@ -24,9 +123,9 @@ impl Source<'_> {
             return None;
         }
         let url = Address::parse(address).ok()?;
-        if let Self::Installer { repository, .. } = self {
-            let path = format!("/{REPO}/releases/download/");
-            if !address.starts_with(&format!("{repository}{path}")) || !url.path().starts_with(&path)
+        if let Self::Installer { site, repository, .. } = self {
+            let path = format!("/{repository}/releases/download/");
+            if !address.starts_with(&format!("{site}{path}")) || !url.path().starts_with(&path)
             {
                 return None;
             }
@@ -46,7 +145,7 @@ impl Source<'_> {
         let origin = address.origin().to_string();
         let allowed = match self {
             Self::Metadata { origin: api } => origin == api,
-            Self::Installer { repository, assets } => origin == repository || assets.contains(&origin.as_str()),
+            Self::Installer { site, assets, .. } => origin == site || assets.contains(&origin.as_str()),
         };
         allowed.then_some(address)
     }
@@ -81,10 +180,19 @@ pub fn canonical(tag: &str) -> Option<Version> {
     parts.next().is_none().then_some(found)
 }
 
-/// The asset an installed copy can update itself with.
+/// The asset an installed copy of the Windows app can update itself with.
 pub fn is_installer(name: &str) -> bool {
-    let name = name.to_lowercase();
-    name.contains("setup") && name.ends_with(".exe")
+    WINDOWS.looks_like_file(name)
+}
+
+/// The phone's version code for a version: major x 1,000,000 + minor x 1,000 + patch. None
+/// when the minor or patch is 1,000 or more (it would collide) or it does not fit. The
+/// phone's build computes the same number, and checks a downloaded APK's code is this one.
+pub fn version_code((major, minor, patch): Version) -> Option<u32> {
+    if minor >= 1_000 || patch >= 1_000 {
+        return None;
+    }
+    major.checked_mul(1_000_000)?.checked_add(minor * 1_000 + patch)
 }
 
 /// One asset of a release as GitHub lists it.
@@ -119,59 +227,63 @@ pub struct Chosen {
     pub installer: Option<usize>,
 }
 
-/// The installer a release offers on the stable channel, as before the channels: the first
-/// asset that looks like one. Its checksum is required later, by the download.
-fn first_installer(entry: &Listed<'_>) -> Option<usize> {
-    entry.assets.iter().position(|asset| is_installer(asset.name))
+/// The installer a release offers on Windows' stable channel, as before the channels: the
+/// first asset that looks like one. Its checksum is required later, by the download.
+fn first_installer(project: &Project<'_>, entry: &Listed<'_>) -> Option<usize> {
+    entry.assets.iter().position(|asset| project.looks_like_file(asset.name))
 }
 
-/// On the beta channel a release counts only with exactly one installer, and that one
-/// named for its version, with a size, a SHA-256 and this repository's download address.
-pub fn beta_installer(entry: &Listed<'_>, version: Version) -> Option<usize> {
-    let mut installers = entry.assets.iter().enumerate().filter(|(_, asset)| is_installer(asset.name));
+/// On the beta channel (and, with `strict_stable`, on Stable) a release counts only with
+/// exactly one file that looks like the project's, and that one named for its version, with a
+/// size, a SHA-256 and this repository's download address.
+pub fn beta_installer(project: &Project<'_>, entry: &Listed<'_>, version: Version) -> Option<usize> {
+    let mut installers = entry.assets.iter().enumerate().filter(|(_, asset)| project.looks_like_file(asset.name));
     let (index, asset) = installers.next()?;
     if installers.next().is_some() {
         return None;
     }
-    let (major, minor, patch) = version;
-    let name = format!("NexusMusic-Setup-{major}.{minor}.{patch}.exe");
-    let url = format!("https://github.com/{REPO}/releases/download/v{major}.{minor}.{patch}/{name}");
+    let name = project.file_name(version);
+    let url = project.download_url(version, &name);
     let digest = asset.digest.and_then(|digest| digest.strip_prefix("sha256:"));
     let hex = digest.is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
     (asset.name == name && asset.url == url && asset.size > 0 && hex).then_some(index)
 }
 
-/// The highest version above `installed` among `listed`. Drafts and unreadable tags never
-/// count. With `beta` off (the stable channel's one latest release) the rules are those from
-/// before the channels: a release is offered even without an installer (its page opens).
-/// With `beta` on (the first page of all releases) releases and betas (GitHub's
-/// pre-releases) both count, but only with a canonical tag, their own page, and a valid
-/// installer (`beta_installer`).
+/// The highest version above `installed` among `listed`, for `project`. Drafts and
+/// unreadable tags never count.
+/// - With `beta` off (the stable channel's one latest release) and a project without
+///   `strict_stable` (Windows), the rules are those from before the channels: a release is
+///   offered even without an installer (its page opens).
+/// - With `beta` on (the first page of all releases), or `strict_stable` (the phone), a
+///   candidate needs a canonical tag, its own page, and exactly one sound file
+///   (`beta_installer`); betas (GitHub's pre-releases) count only with `beta` on.
+/// - A project with `version_codes` (the phone) also passes over a version that has none.
+///
 /// On a tie the release wins, then the earlier entry.
-pub fn choose(listed: &[Listed<'_>], installed: &str, beta: bool) -> Option<Chosen> {
+pub fn choose(project: &Project<'_>, listed: &[Listed<'_>], installed: &str, beta: bool) -> Option<Chosen> {
     let installed = version(installed)?;
+    let strict = beta || project.strict_stable;
     let mut best: Option<Chosen> = None;
     for (index, entry) in listed.iter().enumerate() {
         if entry.draft || (entry.prerelease && !beta) {
             continue;
         }
-        let found = if beta {
-            let own_page = format!("https://github.com/{REPO}/releases/tag/{}", entry.tag);
-            canonical(entry.tag).filter(|_| entry.page == own_page)
+        let found = if strict {
+            canonical(entry.tag).filter(|_| entry.page == project.release_page(entry.tag))
         } else {
             version(entry.tag)
         };
         let Some(found) = found else { continue };
-        if found <= installed {
+        if found <= installed || (project.version_codes && version_code(found).is_none()) {
             continue;
         }
-        let installer = if beta {
-            match beta_installer(entry, found) {
+        let installer = if strict {
+            match beta_installer(project, entry, found) {
                 Some(installer) => Some(installer),
                 None => continue,
             }
         } else {
-            first_installer(entry)
+            first_installer(project, entry)
         };
         let better = match best {
             None => true,
@@ -403,22 +515,22 @@ mod tests {
     }
 
     fn picked(list: &[Listed<'_>], installed: &str, beta: bool) -> Option<(usize, Version, bool)> {
-        choose(list, installed, beta).map(|c| (c.index, c.version, c.beta))
+        choose(&WINDOWS, list, installed, beta).map(|c| (c.index, c.version, c.beta))
     }
 
     #[test]
     fn only_releases_offer_the_highest_above_the_installed_one() {
         let list = [good("v0.41.5", false), good("v0.41.4", false)];
         for on in [false, true] {
-            assert_eq!(choose(&list, "0.41.4", on), Some(Chosen { index: 0, version: (0, 41, 5), beta: false, installer: Some(1) }));
-            assert_eq!(choose(&list, "0.41.5", on), None);
+            assert_eq!(choose(&WINDOWS, &list, "0.41.4", on), Some(Chosen { index: 0, version: (0, 41, 5), beta: false, installer: Some(1) }));
+            assert_eq!(choose(&WINDOWS, &list, "0.41.5", on), None);
             // Never down: an installed beta above every release is left alone.
-            assert_eq!(choose(&list, "0.41.6", on), None);
+            assert_eq!(choose(&WINDOWS, &list, "0.41.6", on), None);
         }
         // On stable, as before: a release without an installer is still offered (its page opens).
-        assert_eq!(choose(&[bare("v0.41.6", false)], "0.41.5", false).map(|c| (c.index, c.installer)), Some((0, None)));
+        assert_eq!(choose(&WINDOWS, &[bare("v0.41.6", false)], "0.41.5", false).map(|c| (c.index, c.installer)), Some((0, None)));
         // On beta every candidate needs its installer.
-        assert_eq!(choose(&[bare("v0.41.6", false)], "0.41.5", true), None);
+        assert_eq!(choose(&WINDOWS, &[bare("v0.41.6", false)], "0.41.5", true), None);
     }
 
     #[test]
@@ -450,7 +562,7 @@ mod tests {
         beta_draft.draft = true;
         let list = [beta_draft, draft, good("v0.41.5", false)];
         for on in [false, true] {
-            assert_eq!(choose(&list, "0.41.4", on).map(|c| c.version), Some((0, 41, 5)));
+            assert_eq!(choose(&WINDOWS, &list, "0.41.4", on).map(|c| c.version), Some((0, 41, 5)));
         }
     }
 
@@ -467,7 +579,7 @@ mod tests {
     #[test]
     fn only_one_sound_installer_named_for_its_version_makes_a_candidate() {
         let sound = good("v0.41.6", true);
-        assert_eq!(choose(&[sound.clone()], "0.41.5", true).map(|c| c.installer), Some(Some(1)));
+        assert_eq!(choose(&WINDOWS, &[sound.clone()], "0.41.5", true).map(|c| c.installer), Some(Some(1)));
         let spoilt: Vec<(&str, Box<dyn Fn(&mut Listed<'static>)>)> = vec![
             ("another version's name", Box::new(|l| l.assets[1].name = "NexusMusic-Setup-0.41.6.exe")),
             ("a name merely containing setup", Box::new(|l| l.assets[1].name = "setup.exe")),
@@ -531,19 +643,19 @@ mod tests {
             good("v0.42.0.1", false), good("", false), good("v-1.0.0", false),
             good("v99999999999.0.0", false), good("v0.41.6", true),
         ];
-        assert_eq!(choose(&list, "0.41.5", true).map(|c| c.index), Some(7));
-        assert_eq!(choose(&list, "0.41.5", false), None);
+        assert_eq!(choose(&WINDOWS, &list, "0.41.5", true).map(|c| c.index), Some(7));
+        assert_eq!(choose(&WINDOWS, &list, "0.41.5", false), None);
         // An installed version that cannot be read offers nothing.
-        assert_eq!(choose(&list, "dev", true), None);
+        assert_eq!(choose(&WINDOWS, &list, "dev", true), None);
     }
 
     #[test]
     fn versions_compare_as_numbers() {
         let list = [good("v0.41.9", true), good("v0.41.10", true), good("v0.9.99", false)];
-        assert_eq!(choose(&list, "0.41.8", true).map(|c| c.version), Some((0, 41, 10)));
-        assert_eq!(choose(&list, "0.41.9", true).map(|c| c.index), Some(1));
-        assert_eq!(choose(&[good("v1.0.0", false)], "0.99.99", false).map(|c| c.version), Some((1, 0, 0)));
-        assert_eq!(choose(&[good("v0.41.9", false)], "0.41.10", true), None);
+        assert_eq!(choose(&WINDOWS, &list, "0.41.8", true).map(|c| c.version), Some((0, 41, 10)));
+        assert_eq!(choose(&WINDOWS, &list, "0.41.9", true).map(|c| c.index), Some(1));
+        assert_eq!(choose(&WINDOWS, &[good("v1.0.0", false)], "0.99.99", false).map(|c| c.version), Some((1, 0, 0)));
+        assert_eq!(choose(&WINDOWS, &[good("v0.41.9", false)], "0.41.10", true), None);
     }
 
     #[test]
@@ -552,8 +664,8 @@ mod tests {
         // which are the highest, and the release beyond it is lower anyway.
         let list: Vec<Listed> = (0..LIST_PAGE).map(|n| good(leak(format!("v0.42.{}", 20 - n)), true)).collect();
         assert_eq!(picked(&list, "0.41.5", true), Some((0, (0, 42, 20), true)));
-        assert_eq!(choose(&list, "0.41.5", false), None);
-        assert_eq!(choose(&[], "0.41.5", true), None);
+        assert_eq!(choose(&WINDOWS, &list, "0.41.5", false), None);
+        assert_eq!(choose(&WINDOWS, &[], "0.41.5", true), None);
     }
 
     #[test]
@@ -620,4 +732,154 @@ mod tests {
         }
     }
 
+}
+
+/// C35: the phone's project ([`ANDROID`]), and Windows' addresses unchanged.
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+
+    fn leak(text: String) -> &'static str {
+        Box::leak(text.into_boxed_str())
+    }
+
+    /// A phone release as its release script publishes it: one APK named for its version.
+    fn apk(tag: &'static str, prerelease: bool) -> Listed<'static> {
+        let version = canonical(tag).expect("a canonical tag");
+        let name = leak(ANDROID.file_name(version));
+        let file = Asset {
+            name,
+            url: leak(format!("https://github.com/{}/releases/download/{tag}/{name}", ANDROID.repository)),
+            size: 9,
+            digest: Some(leak(format!("sha256:{}", "ab".repeat(32)))),
+        };
+        Listed { tag, prerelease, draft: false, assets: vec![file], page: leak(ANDROID.release_page(tag)) }
+    }
+
+    fn picked(list: &[Listed<'_>], installed: &str, beta: bool) -> Option<(usize, Version, bool)> {
+        choose(&ANDROID, list, installed, beta).map(|chosen| (chosen.index, chosen.version, chosen.beta))
+    }
+
+    #[test]
+    fn an_apk_named_for_its_version_is_chosen_on_both_channels() {
+        let list = [apk("v0.9.2", false)];
+        for beta in [false, true] {
+            assert_eq!(choose(&ANDROID, &list, "0.9.1", beta), Some(Chosen { index: 0, version: (0, 9, 2), beta: false, installer: Some(0) }));
+            assert_eq!(choose(&ANDROID, &list, "0.9.2", beta), None);
+        }
+        // A beta only on Beta.
+        let list = [apk("v0.9.3", true), apk("v0.9.2", false)];
+        assert_eq!(picked(&list, "0.9.1", true), Some((0, (0, 9, 3), true)));
+        assert_eq!(picked(&list, "0.9.1", false), Some((1, (0, 9, 2), false)));
+    }
+
+    #[test]
+    fn a_setup_exe_or_a_second_apk_makes_no_candidate() {
+        let spoilt: Vec<(&str, Box<dyn Fn(&mut Listed<'static>)>)> = vec![
+            ("Windows' installer instead", Box::new(|l| {
+                l.assets[0].name = "NexusMusic-Setup-0.9.2.exe";
+                l.assets[0].url = leak(format!("https://github.com/{}/releases/download/v0.9.2/NexusMusic-Setup-0.9.2.exe", ANDROID.repository));
+            })),
+            ("a second APK", Box::new(|l| { let twin = Asset { name: "other.apk", ..l.assets[0] }; l.assets.push(twin) })),
+            ("a second APK in capitals", Box::new(|l| { let twin = Asset { name: "OTHER.APK", ..l.assets[0] }; l.assets.push(twin) })),
+            ("the same APK twice", Box::new(|l| { let twin = l.assets[0]; l.assets.push(twin) })),
+            ("another version's name", Box::new(|l| l.assets[0].name = "NexusMusic-Android-0.9.1.apk")),
+            ("no digest", Box::new(|l| l.assets[0].digest = None)),
+            ("size zero", Box::new(|l| l.assets[0].size = 0)),
+            ("no file at all", Box::new(|l| l.assets.clear())),
+        ];
+        for (what, spoil) in spoilt {
+            let mut release = apk("v0.9.2", false);
+            spoil(&mut release);
+            for beta in [false, true] {
+                assert_eq!(picked(&[release.clone()], "0.9.1", beta), None, "{what} (beta {beta})");
+            }
+        }
+        // A Setup.exe beside the APK does not count against it (it does not look like an APK).
+        let mut both = apk("v0.9.2", false);
+        both.assets.insert(0, Asset { name: "NexusMusic-Setup-0.9.2.exe", ..both.assets[0] });
+        assert_eq!(choose(&ANDROID, &[both], "0.9.1", false).map(|chosen| chosen.installer), Some(Some(1)));
+    }
+
+    /// The old pre-release on the phone's repository is never offered to an installed 0.9.0,
+    /// on either channel; and a pre-release is never offered on Stable whatever its number.
+    #[test]
+    fn the_old_pre_release_is_never_offered() {
+        let list = [apk("v0.4.0", true)];
+        for beta in [false, true] {
+            assert_eq!(picked(&list, "0.9.0", beta), None, "beta {beta}");
+        }
+        assert_eq!(picked(&[apk("v1.0.0", true)], "0.9.0", false), None);
+    }
+
+    /// Stable is strict for the phone: a release without a sound APK is never offered (there is
+    /// no page to open instead), nor one whose tag only reads as a version or whose page is
+    /// another's. Windows' Stable keeps its rules from before the channels.
+    #[test]
+    fn stable_never_offers_a_release_without_a_sound_apk() {
+        let mut bare = apk("v0.9.2", false);
+        bare.assets.clear();
+        assert_eq!(picked(&[bare.clone()], "0.9.1", false), None);
+        let mut padded = apk("v0.9.2", false);
+        padded.tag = "v0.9.02";
+        padded.page = leak(ANDROID.release_page("v0.9.02"));
+        assert_eq!(picked(&[padded], "0.9.1", false), None);
+        let mut elsewhere = apk("v0.9.2", false);
+        elsewhere.page = leak(WINDOWS.release_page("v0.9.2"));
+        assert_eq!(picked(&[elsewhere], "0.9.1", false), None);
+        // The same bare release on Windows' Stable is offered, its page to open.
+        let windows_bare = Listed { tag: "v0.9.2", page: "", ..Listed::default() };
+        assert_eq!(choose(&WINDOWS, &[windows_bare], "0.9.1", false).map(|chosen| chosen.installer), Some(None));
+    }
+
+    /// Each project downloads only from its own repository's links.
+    #[test]
+    fn neither_project_accepts_the_other_s_download_address() {
+        let windows = format!("https://github.com/{}/releases/download/v0.41.6/NexusMusic-Setup-0.41.6.exe", WINDOWS.repository);
+        let android = format!("https://github.com/{}/releases/download/v0.9.2/NexusMusic-Android-0.9.2.apk", ANDROID.repository);
+        assert!(WINDOWS.download().start(&windows).is_some());
+        assert!(ANDROID.download().start(&android).is_some());
+        assert!(ANDROID.download().start(&windows).is_none(), "the phone never starts at Windows' repository");
+        assert!(WINDOWS.download().start(&android).is_none(), "Windows never starts at the phone's repository");
+        // Nor in a release's listing: an APK whose link is under Windows' repository.
+        let mut misplaced = apk("v0.9.2", false);
+        misplaced.assets[0].url = leak(format!("https://github.com/{}/releases/download/v0.9.2/NexusMusic-Android-0.9.2.apk", WINDOWS.repository));
+        assert_eq!(picked(&[misplaced], "0.9.1", true), None);
+        // Both then go on only to GitHub's asset stores.
+        let first = ANDROID.download().start(&android).unwrap();
+        assert!(ANDROID.download().redirect(&first, "https://objects.githubusercontent.com/x", 0).is_some());
+        assert!(ANDROID.download().redirect(&first, "https://example.org/x", 0).is_none());
+    }
+
+    #[test]
+    fn version_codes_and_a_tag_without_one_is_passed_over() {
+        assert_eq!(version_code((0, 9, 2)), Some(9_002));
+        assert_eq!(version_code((1, 2, 3)), Some(1_002_003));
+        assert_eq!(version_code((4294, 967, 295)), Some(u32::MAX));
+        assert_eq!(version_code((4294, 967, 296)), None, "one more does not fit");
+        assert_eq!(version_code((0, 1000, 0)), None);
+        assert_eq!(version_code((0, 1, 1000)), None);
+        assert_eq!(version_code((4295, 0, 0)), None, "does not fit");
+        // The phone passes over a version with no code; Windows does not ask for one.
+        let list = [apk("v0.1000.0", false), apk("v0.9.2", false)];
+        assert_eq!(picked(&list, "0.9.1", true), Some((1, (0, 9, 2), false)));
+        let windows = Listed { tag: "v0.1000.0", ..Listed::default() };
+        assert_eq!(choose(&WINDOWS, &[windows], "0.9.1", false).map(|chosen| chosen.version), Some((0, 1000, 0)));
+    }
+
+    /// What Windows asks and accepts is what it asked before the projects, to the byte.
+    #[test]
+    fn windows_asks_and_accepts_what_it_did_before() {
+        assert_eq!(WINDOWS.check_url(false), "https://api.github.com/repos/Comfydata276/nexus-music/releases/latest");
+        assert_eq!(WINDOWS.check_url(true), "https://api.github.com/repos/Comfydata276/nexus-music/releases?per_page=10");
+        assert_eq!(REPO, "Comfydata276/nexus-music");
+        assert!(matches!(DETAILS, Source::Metadata { origin: "https://api.github.com" }));
+        assert!(matches!(INSTALLER, Source::Installer { site: "https://github.com", repository: "Comfydata276/nexus-music",
+            assets: ["https://release-assets.githubusercontent.com", "https://objects.githubusercontent.com"] }));
+        assert_eq!(WINDOWS.file_name((0, 41, 6)), "NexusMusic-Setup-0.41.6.exe");
+        assert_eq!(WINDOWS.release_page("v0.41.6"), "https://github.com/Comfydata276/nexus-music/releases/tag/v0.41.6");
+        assert_eq!(ANDROID.check_url(false), "https://api.github.com/repos/Comfydata276/nexus-music-android/releases/latest");
+        assert_eq!(ANDROID.check_url(true), "https://api.github.com/repos/Comfydata276/nexus-music-android/releases?per_page=10");
+        assert!(ANDROID.details().start(&ANDROID.check_url(true)).is_some());
+    }
 }

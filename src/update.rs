@@ -226,11 +226,7 @@ fn get(
 /// Where a check starts: the latest release on the stable channel (as before the channels),
 /// the first page of all releases on the beta channel.
 fn check_url(beta: bool) -> String {
-    if beta {
-        format!("https://api.github.com/repos/{REPO}/releases?per_page={}", update::LIST_PAGE)
-    } else {
-        format!("https://api.github.com/repos/{REPO}/releases/latest")
-    }
+    update::WINDOWS.check_url(beta)
 }
 
 /// The newest published release, if it is newer than this copy. `beta` is the channel.
@@ -255,7 +251,7 @@ fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Durati
         }
         // GitHub's latest release is never a draft or a pre-release.
         let api = api.map_err(|_| CheckError::InvalidRelease)?;
-        let chosen = update::choose(&[listed(&api, false, false, "")], installed, false);
+        let chosen = update::choose(&update::WINDOWS, &[listed(&api, false, false, "")], installed, false);
         return Ok(chosen.map(|chosen| release_from(api, chosen)));
     }
     let list: Result<Vec<ListEntry>, _> = serde_json::from_reader(reader);
@@ -268,7 +264,7 @@ fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Durati
         .filter_map(|entry| match entry { ListEntry::Release(release) => Some(release), ListEntry::Other(_) => None })
         .collect();
     let view: Vec<_> = list.iter().map(|entry| listed(&entry.release, entry.prerelease, entry.draft, &entry.html_url)).collect();
-    let Some(chosen) = update::choose(&view, installed, true) else { return Ok(None) };
+    let Some(chosen) = update::choose(&update::WINDOWS, &view, installed, true) else { return Ok(None) };
     Ok(Some(release_from(list.swap_remove(chosen.index).release, chosen)))
 }
 
@@ -394,7 +390,7 @@ mod tests {
                  "digest":"sha256:ABCDEF"}]}"#,
         )
         .unwrap();
-        let chosen = update::choose(&[listed(&api, false, false, "")], "0.3.0", false).unwrap();
+        let chosen = update::choose(&update::WINDOWS, &[listed(&api, false, false, "")], "0.3.0", false).unwrap();
         let release = release_from(api, chosen);
         assert!(!release.beta);
         assert_eq!(release.version, "0.4.0");
