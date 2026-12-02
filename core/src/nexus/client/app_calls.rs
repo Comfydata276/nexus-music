@@ -40,6 +40,10 @@ pub struct AppSession {
     pub offline: bool,
     /// This run identified the expected backend and no call ruled it incompatible.
     pub verified: bool,
+    /// Not verified, and core's check of the session is out or due within its quick spacing
+    /// (15 s): a screen waiting for the session says it is checking; once false, that the
+    /// server can't be reached (C34: the one source for Stats, Requests and the devices list).
+    pub checking: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -221,6 +225,7 @@ impl Client {
             },
             offline: live.offline,
             verified,
+            checking: !verified && self.session_checking(),
         })
     }
 

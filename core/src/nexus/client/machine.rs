@@ -588,9 +588,9 @@ impl Client {
                 live.devices.words.clear();
                 live.devices.reading.clear();
             }
-        } else if self.recheck_in_flight() {
-            // The session's check is out (the person waiting asked it): the list waits for its
-            // answer, and is asked when it names the backend (C32).
+        } else if self.session_checking() {
+            // The session's check is out or due within 15 s (the person waiting brought it
+            // near): the list waits for it, and is asked when it names the backend (C32, C34).
             if let Some(live) = self.live.as_mut() {
                 live.devices.state = ListState::Working;
                 live.devices.words.clear();
@@ -603,9 +603,9 @@ impl Client {
     }
 
     /// After every step: a list shown as being fetched with nothing out for it (no list asked,
-    /// no session's check it waits on) says why it is not there (C32).
+    /// no session's check out or due within 15 s) says why it is not there (C32, C34).
     pub(super) fn settle_devices_wait(&mut self) {
-        let waits = self.recheck_in_flight();
+        let waits = self.session_checking();
         let Some(live) = self.live.as_mut() else { return };
         if live.devices.state != ListState::Working || waits || live.waiting(|what| matches!(what, Purpose::Devices { .. })) {
             return;

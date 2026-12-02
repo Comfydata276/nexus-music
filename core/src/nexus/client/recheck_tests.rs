@@ -347,6 +347,19 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
     {
         return Err(format!("a check due at {due} and the app's next wake {:?}", world.wake));
     }
+    // C34: "checking" is the one source for the screens: a check wanted and out, or due within
+    // the quick spacing; and the app is woken when it turns true by time alone.
+    if let Some(session) = world.client.app_session() {
+        let should = !session.verified && wants && (look.in_flight || look.due_ms.is_some_and(|due| due <= look.now_ms + RECHECK_QUICK_MS));
+        if session.checking != should {
+            return Err(format!("checking {} where the rule says {should}: {look:?}", session.checking));
+        }
+    }
+    if let Some(due) = look.due_ms.filter(|due| *due > look.now_ms + RECHECK_QUICK_MS)
+        && world.wake.is_none_or(|wake| wake > due - RECHECK_QUICK_MS)
+    {
+        return Err(format!("\"checking\" turns true at {} and the app's next wake {:?}", due - RECHECK_QUICK_MS, world.wake));
+    }
     if !wants && look.due_ms.is_some() {
         return Err(format!("not wanted, yet a check is due: {look:?}"));
     }
@@ -584,4 +597,30 @@ fn the_person_waiting_adds_at_most_one_check_per_15_s() {
         eprintln!("waiting every {} s: {asked} checks in ten minutes, {allowed} allowed", every / 1_000);
         assert!(asked <= allowed, "waiting every {every} ms: {asked} checks, {allowed} allowed");
     }
+}
+
+/// C34 (the C32 review's finding 5): an app with no line configured (Windows' debug build with
+/// shared state off) drives the client with the line's clock all the same; after the person
+/// waits, a later tick asks the session's check again. (Driven without the clock, the press's
+/// due time was set on a clock that never moved, and nothing asked again.)
+#[test]
+fn with_no_line_configured_the_check_comes_again_after_the_person_waits() {
+    let mut client = Client::default();
+    let things = start_saved(&mut client, 10);
+    let hello = things.iter().find_map(|thing| match thing {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        _ => None,
+    }).expect("the start's check");
+    let t0 = 5_000_000;
+    let failed = Happened::Failed { ask: hello, failure: Failure { how: How::Connect, inside: None, permission: None } };
+    client.happened_with_line(failed, t0, &given());
+    let pressed = client.happened_with_line(Happened::Pressed(Press::WaitingForServer), t0 + 20_000, &given());
+    let asked = |update: &LineUpdate| update.things.iter().find_map(|thing| match thing {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        _ => None,
+    });
+    let check = asked(&pressed).expect("the person waiting asks");
+    client.happened_with_line(Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } }, t0 + 20_100, &given());
+    let ticked = client.happened_with_line(Happened::Tick, t0 + 20_000 + TICK_MS, &given());
+    assert!(asked(&ticked).is_some(), "asked again on the tick");
 }

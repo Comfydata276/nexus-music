@@ -101,18 +101,16 @@ struct Line {
     slot: Option<Word>,
     wire: Option<Word>,
     newest: Option<Word>,
-    /// The claim held unwritten, and when it became owed once the socket judged (C32: the owed
-    /// claim's hold is measured from then, as the line client's).
-    hold_from: Option<(Time, Act)>,
+    /// When the first claim of the unwritten stretch became owed once the socket judged (C32,
+    /// C34: the owed claim's hold is measured from then, as the line client's).
+    hold_from: Option<Time>,
 }
 
 impl Line {
-    /// As the line client's `note_claim` (C32).
+    /// As the line client's `note_claim` (C32, C34): the first claim of the unwritten stretch.
     fn note_claim(&mut self, now: Time, claim: Option<Act>) {
-        match claim {
-            Some(act) if self.hold_from.is_some_and(|(_, held)| held == act) => {}
-            Some(act) => self.hold_from = Some((now, act)),
-            None => self.hold_from = None,
+        if claim.is_some() && self.hold_from.is_none() {
+            self.hold_from = Some(now);
         }
     }
 }
@@ -199,8 +197,7 @@ fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act) -> O
     let current = device.line.as_ref().filter(|current| client_line(current.id) == line)?;
     // C31: a report that claims it and is owed, not yet written, is the latest claim, for at
     // most `OWED_HOLD_MS` from when that claim became owed (C32).
-    let held = current.hold_from.is_some_and(|(from, held)| held == act
-        && now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
+    let held = current.hold_from.is_some_and(|from| now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
     if held && current.owed && device.policy.held_claim() == Some(act) {
         return Some(current.seq + 1);
     }

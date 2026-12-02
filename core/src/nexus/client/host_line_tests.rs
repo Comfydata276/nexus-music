@@ -668,3 +668,17 @@ fn a_claim_owed_after_the_word_has_its_own_two_seconds() {
     tick(&mut client, scope, 4_500);
     assert_eq!(client.line_latest_claim(line, act), Some(1), "over two seconds after it became owed");
 }
+
+/// C34 (the C32 review's finding 6): the hold is two seconds from the first claim of the
+/// unwritten stretch; a pause and a newer claim while the writes are stuck do not restart it.
+#[test]
+fn a_newer_claim_while_unwritten_keeps_the_first_claim_s_hold() {
+    let (mut client, scope, line, act) = a_claim_owed_afresh_at(1_000);
+    word(&mut client, line, 1_500, 4, 2);
+    assert!(client.line_latest_claim(line, act) > Some(2), "held");
+    report(&mut client, scope, 2_000, LineReport { sounding: false, ..play(1, 0) });
+    report(&mut client, scope, 2_500, play(1, 0));
+    assert!(client.line_latest_claim(line, act) > Some(2), "still held at 2 500");
+    tick(&mut client, scope, 3_000);
+    assert_eq!(client.line_latest_claim(line, act), Some(1), "over two seconds after the first claim, not after the newer one");
+}

@@ -1707,7 +1707,6 @@ impl Client {
                 self.in_use(on)
             }
         }
-        self.settle_devices_wait();
         self.fence_line();
         self.show(given, &mut out);
         out

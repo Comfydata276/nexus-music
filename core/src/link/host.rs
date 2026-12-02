@@ -299,10 +299,11 @@ pub struct Rule {
     car: Car,
     retired: VecDeque<Act>,
     owed: bool,
-    /// The claim owed (the activation the owed state claims), and the rule's clock when it
-    /// became owed: the owed claim's hold is measured from then (C32).
+    /// The claim owed (the activation the owed state claims), and the rule's clock when the
+    /// first claim of this owed stretch became owed: the hold is measured from then (C32; C34:
+    /// a newer claim, a pause or another activation before the state is handed over keeps it).
     owed_claim: Option<Act>,
-    owed_at: u64,
+    owed_at: Option<u64>,
     /// The last state handed to the line named an activation.
     reported: bool,
     /// The app is closing the line on purpose (quit, sign-out): every state handed over says
@@ -332,7 +333,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: 0, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0 }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0 }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -488,13 +489,16 @@ impl Rule {
         }
     }
 
-    /// The state has changed since it was last handed to the line. A claim that was not owed
-    /// before (nothing owed, or a state that did not claim this activation) becomes owed now,
-    /// by the rule's clock (C32).
+    /// The state has changed since it was last handed to the line. The first claim of an owed
+    /// stretch (nothing owed before it, or nothing owed that claimed) anchors the hold, by the
+    /// rule's clock (C32); later claims before the hand-over keep that anchor (C34).
     fn owe(&mut self) {
         let claim = self.state().held_claim();
-        if claim.is_some() && (!self.owed || self.owed_claim != claim) {
-            self.owed_at = self.clock;
+        if !self.owed {
+            self.owed_at = None;
+        }
+        if claim.is_some() && self.owed_at.is_none() {
+            self.owed_at = Some(self.clock);
         }
         self.owed = true;
         self.owed_claim = claim;
@@ -521,7 +525,7 @@ impl Rule {
         let play = self.play?;
         self.line.as_ref()?.newest.as_ref()?;
         let state = self.state();
-        let until = self.owed_at.saturating_add(OWED_HOLD_MS);
+        let until = self.owed_at?.saturating_add(OWED_HOLD_MS);
         // (A leaving report closes the line once written: it holds off nothing.)
         (self.owed && self.owed_claim == Some(play.act) && state.act == Some(play.act) && state.claims() && !state.leaving
             && self.clock < until).then_some(until)

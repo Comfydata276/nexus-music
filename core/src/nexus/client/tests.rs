@@ -3547,6 +3547,22 @@ fn the_devices_list_opened_while_the_person_s_check_is_out_waits_for_it() {
             assert_eq!(rig.shown().devices.rows.len(), 2);
         } else {
             rig.happen_lined(Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } });
+            // C34: the next check is due within 15 s (the series' quick spacing): still waiting.
+            assert!(rig.client.app_session().unwrap().checking);
+            assert_eq!(rig.shown().devices.state, ListState::Working, "a check due within 15 s");
+            // Every check fails; once the series has left its quick phase and the next is more
+            // than 15 s off, the list says the server can't be reached.
+            let mut checks = 0;
+            while rig.client.app_session().unwrap().checking {
+                let due = rig.client.recheck_look().due_ms.expect("a check due");
+                rig.now = rig.now.max(due);
+                let out = rig.happen_lined(Happened::Tick);
+                if let Some(ask) = out.iter().find_map(|thing| match thing { Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id), _ => None }) {
+                    checks += 1;
+                    rig.happen_lined(Happened::Failed { ask, failure: Failure { how: How::Connect, inside: None, permission: None } });
+                }
+                assert!(checks < 40, "never left the quick phase");
+            }
             assert_eq!(rig.shown().devices.state, ListState::Failed);
             assert_eq!(rig.shown().devices.words, words::devices(words::Devices::CantReach));
         }
