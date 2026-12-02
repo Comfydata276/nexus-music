@@ -188,9 +188,13 @@ impl Node {
     }
 
     fn word_away(&mut self, host: Option<(DeviceId, Act)>, seen: u64, away: bool) {
+        self.word_at(host, seen, away, NOW);
+    }
+
+    fn word_at(&mut self, host: Option<(DeviceId, Act)>, seen: u64, away: bool, at: u64) {
         self.word += 1;
         let word = line::Word { n: self.word, device: host.map(|(d, _)| d), act: host.map(|(_, a)| a), away, car: false, seen };
-        self.device.host_heard(Heard::Word { line: LINE, word }, NOW);
+        self.turn(at, |device, _| device.host_heard(Heard::Word { line: LINE, word }, at));
     }
 
     /// The device hands its state over and the line writes it at once; returns its number.
@@ -230,10 +234,14 @@ impl Node {
     }
 
     fn receive(&mut self, from: &line::Place, effect: LiveEffect) -> Vec<LiveEffect> {
+        self.receive_at(from, effect, NOW)
+    }
+
+    fn receive_at(&mut self, from: &line::Place, effect: LiveEffect, at: u64) -> Vec<LiveEffect> {
         let LiveEffect::Send { peer: message, .. } = effect else { panic!("expected a send, got {effect:?}") };
         assert_eq!(message.to, self.own.place);
         let marked = MarkedPeer::at_ingress(LINE, message.forward(from));
-        self.turn(NOW, |device, turn| device.receive(marked, turn))
+        self.turn(at, |device, turn| device.receive(marked, turn))
     }
 
     /// A command from `from`, said as a device speaking `speaks` says it.
@@ -1650,31 +1658,88 @@ fn a_start_made_in_a_held_view_shows_this_device() {
     assert_eq!(phone_node.device.selected_peer().map(|peer| peer.device), Some(pc().device));
 }
 
-/// W32: a host shown again after a moment with nobody the host (a paused host's Play, judged
-/// before it sounds) is looked at at once. Until a full look its view is gone, and a follower's
-/// bar shows no song and its transport cannot be pressed; the 5 s look was up to 5 s away.
+fn follower_with_host() -> (Node, Node, LivePeer, Option<(DeviceId, Act)>) {
+    let mut host = host_node();
+    let mut follower = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let named = Some((host.me(), host.host_here()));
+    let peer = LivePeer { line: LINE, place: pc().place, device: pc().device };
+    follower.word(named, 0);
+    (host, follower, peer, named)
+}
+
 #[test]
-fn a_host_shown_again_after_nobody_is_looked_at_at_once() {
-    let mut pc_node = host_node();
-    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
-    let pc_act = pc_node.host_here();
-    let pc_peer = LivePeer { line: LINE, place: pc().place, device: pc().device };
-    phone_node.word(Some((pc().device, pc_act)), 0);
-    let look = phone_node.turn(NOW, |device, turn| device.ask(pc_peer, LiveAsk::Look(Want::Full), nonce(70), turn)).unwrap();
-    let mut reply = pc_node.receive(&phone(), look);
-    phone_node.receive(&pc(), reply.remove(0));
-    assert!(phone_node.device.host_view(NOW, &|_, _| true).unwrap().host_player.is_some(), "the host's view");
-    assert!(phone_node.device.looks_due(NOW + 100).is_empty(), "looked at just now");
-    // The host's new activation is judged before it sounds: nobody, for a moment; then the host again.
-    phone_node.word(None, 0);
-    assert_eq!(phone_node.device.selected_peer(), None);
-    phone_node.word(Some((pc().device, Act::new(8).unwrap())), 0);
-    assert_eq!(phone_node.device.selected_peer(), Some(pc_peer));
-    // (In the app the host's view is gone by now: the Play's answer, a new generation, came
-    // while nothing was shown and left no view to keep. Here the host is looked at at once.)
-    assert_eq!(phone_node.device.looks_due(NOW + 100), vec![(pc_peer, Want::Full)], "looked at at once, not at the 5 s look");
-    let look = phone_node.turn(NOW + 100, |device, turn| device.ask(pc_peer, LiveAsk::Look(Want::Full), nonce(71), turn)).unwrap();
-    let mut reply = pc_node.receive(&phone(), look);
-    phone_node.receive(&pc(), reply.remove(0));
-    assert!(phone_node.device.host_view(NOW + 100, &|_, _| true).unwrap().host_player.is_some(), "the view is back");
+fn flaps_coalesce_into_one_full_refresh_at_the_spacing_deadline() {
+    let (mut host, mut follower, peer, named) = follower_with_host();
+    let look = follower.turn(NOW, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(70), turn)).unwrap();
+    let reply = host.receive(&phone(), look).remove(0);
+    follower.receive(&pc(), reply);
+
+    for (at, word) in [(10, None), (20, named), (40, None), (50, named)] {
+        follower.word_at(word, 0, false, NOW + at);
+        assert!(follower.device.looks_due(NOW + at).is_empty());
+        assert_eq!(follower.device.next_deadline_ms(), word.map(|_| NOW + LOOK_SOON_MS));
+    }
+    let due = NOW + LOOK_SOON_MS;
+    assert!(follower.device.looks_due(due - 1).is_empty());
+    assert_eq!(follower.device.looks_due(due), vec![(peer, Want::Full)]);
+    let refresh = follower.turn(due, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(71), turn)).unwrap();
+    let reply = host.receive_at(&phone(), refresh, due).remove(0);
+    follower.receive_at(&pc(), reply, due);
+    assert!(follower.device.looks_due(NOW + 999).is_empty(), "two reselections add just one Full");
+    assert!(follower.device.host_view(due, &|_, _| true).unwrap().host_player.is_some());
+}
+
+#[test]
+fn a_reselected_host_waits_for_its_command_even_if_discovery_would_send_a_full() {
+    let (mut host, mut follower, peer, named) = follower_with_host();
+    // The previous look was Brief, which would make discovery's Full due immediately.
+    let look = follower.turn(NOW, |device, turn| device.ask(peer, LiveAsk::Look(Want::Brief), nonce(72), turn)).unwrap();
+    let reply = host.receive(&phone(), look).remove(0);
+    follower.receive(&pc(), reply);
+    let command = follower.turn(NOW + 10, |device, turn| device.press(None, Press::Play(false), nonce(73), turn)).remove(0);
+    let received = host.receive_at(&phone(), command, NOW + 10);
+    let (id, command) = work(&received);
+    assert_eq!(command, Command::Pause);
+    let reply = host.turn(NOW + 10, |device, turn| device.finish(id, &LibraryHere, &[], turn)).remove(0);
+
+    follower.word_at(None, 0, false, NOW + 20);
+    follower.word_at(named, 0, false, NOW + 30);
+    let after_spacing = NOW + LOOK_SOON_MS + 1;
+    assert!(follower.device.looks_due(after_spacing).is_empty());
+    assert!(follower.device.next_deadline_ms().is_some_and(|at| at > after_spacing));
+    follower.receive_at(&pc(), reply, after_spacing);
+    assert_eq!(follower.device.looks_due(after_spacing), vec![(peer, Want::Full)]);
+}
+
+#[test]
+fn a_full_already_in_flight_can_refresh_the_reselected_host() {
+    let (mut host, mut follower, peer, named) = follower_with_host();
+    let look = follower.turn(NOW, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(74), turn)).unwrap();
+    let reply = host.receive(&phone(), look).remove(0);
+    follower.word_at(None, 0, false, NOW + 20);
+    follower.word_at(named, 0, false, NOW + 30);
+    assert!(follower.device.looks_due(NOW + LOOK_SOON_MS).is_empty(), "the slot is occupied");
+    follower.receive_at(&pc(), reply, NOW + LOOK_SOON_MS);
+    assert!(follower.device.host_view(NOW + LOOK_SOON_MS, &|_, _| true).unwrap().host_player.is_some());
+    assert!(follower.device.looks_due(NOW + LOOK_SOON_MS).is_empty(), "the reply satisfied the reselection");
+    assert_eq!(follower.device.next_deadline_ms(), None);
+}
+
+#[test]
+fn a_press_waiting_for_a_full_still_gets_its_evidence_before_refresh_spacing() {
+    let (mut host, mut follower, peer, named) = follower_with_host();
+    let look = follower.turn(NOW, |device, turn| device.ask(peer, LiveAsk::Look(Want::Brief), nonce(75), turn)).unwrap();
+    let reply = host.receive(&phone(), look).remove(0);
+    follower.receive(&pc(), reply);
+    follower.word_at(None, 0, false, NOW + 20);
+    follower.word_at(named, 0, false, NOW + 30);
+    assert!(follower.device.looks_due(NOW + 30).is_empty());
+    let effects = follower.turn(NOW + 40, |device, turn| device.press_on_player(None, Press::Next, nonce(76), turn));
+    assert!(effects.is_empty(), "Next waits for a Full");
+    assert_eq!(follower.device.looks_due(NOW + 40), vec![(peer, Want::Full)]);
+    let look = follower.turn(NOW + 40, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(77), turn)).unwrap();
+    let reply = host.receive_at(&phone(), look, NOW + 50).remove(0);
+    let effects = follower.receive_at(&pc(), reply, NOW + 50);
+    assert_eq!(sends(&effects).len(), 1, "the queued Next goes with the Full's evidence");
+    assert!(follower.device.looks_due(NOW + LOOK_SOON_MS).is_empty(), "no duplicate refresh");
 }
