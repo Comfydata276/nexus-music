@@ -30,8 +30,8 @@ impl Live {
             if let Purpose::App { request, endpoint, .. } = flight.what {
                 if endpoint.sharing() {
                     out.push(Do::AppResult { request, result: AppResult::Stopped });
-                } else if flight.held.is_some() {
-                    // Never sent: answered now, not left to the app's own time limit (M6).
+                } else {
+                    // Resolve even an effect the driver has not taken yet.
                     out.push(Do::AppResult { request, result: AppResult::Unreachable });
                 }
             }
