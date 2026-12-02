@@ -229,3 +229,72 @@ fn the_first_http_write_observes_an_opening_deadline_before_the_timer_turn() {
     assert!(rig.client.grant_ask(list, deadline - 1));
     assert!(!rig.client.grant_ask(list, deadline));
 }
+
+#[test]
+fn epoch_fences_signed_in_and_note_writes_independently() {
+    let mut traversed = 0;
+    for stamped in [false, true] {
+        for selector in 0..64 {
+            let mut rig = rig();
+            let mut kept = kept_signed_in(4);
+            let mut note = old_note(78);
+            note.nexus = OTHER.to_owned();
+            note.backend_id = stranger().to_hex();
+            kept.notes.push(note);
+            let start = rig.start(kept);
+            let checks = [hello_at(&start, NEXUS).unwrap(), hello_at(&start, OTHER).unwrap()];
+            let ids = [backend(), stranger()];
+            let mut queued = [0; 2];
+            for index in if selector & 1 == 0 { [0, 1] } else { [1, 0] } {
+                let backend = ids[index];
+                let out = reply(&mut rig, checks[index], hello_from(backend, &["accounts"]), stamped.then_some(backend));
+                queued[index] = ask_to(&out, if index == 0 { account::LIST_DEVICES } else { account::SIGN_OUT }).id;
+            }
+
+            // Independently track which origin the injected boundary invalidates.
+            // The other origin still has authority unless the actual device changes.
+            let global = selector & 2 != 0;
+            let written_before = selector & 4 != 0;
+            if written_before {
+                for id in queued {
+                    assert!(rig.client.grant_ask(id, rig.now));
+                }
+            }
+            if global {
+                rig.happen_lined(match (selector >> 3) & 3 {
+                    0 => Happened::TransportChanged,
+                    1 => Happened::Offline(true),
+                    2 => Happened::Network { up: false },
+                    _ => {
+                        rig.happen_lined(Happened::Offline(true));
+                        Happened::Offline(false)
+                    }
+                });
+            } else {
+                let verifying = check(&mut rig);
+                rig.happen_lined(Happened::Failed {
+                    ask: verifying, failure: Failure { how: How::Connect, inside: None, permission: None },
+                });
+            }
+            assert!(!rig.client.grant_ask(queued[0], rig.now), "P1: the active origin changed");
+            assert_eq!(rig.client.grant_ask(queued[1], rig.now), !global, "P1: note origin independence");
+
+            // An answer to an earlier write is never a verdict. At the independent
+            // origin a current, stamped settlement is permitted.
+            for index in if selector & 32 == 0 { [0, 1] } else { [1, 0] } {
+                let backend = ids[index];
+                let out = if written_before || (index == 1 && !global) {
+                    reply(&mut rig, queued[index], session_ended(), stamped.then_some(backend))
+                } else {
+                    rig.happen_lined(Happened::AskCancelled { ask: queued[index] })
+                };
+                let expected_forget = index == 1 && !global && stamped;
+                assert_eq!(forgets(&out).len(), usize::from(expected_forget), "P2: epoch verdict {selector}");
+                assert!(!rig.client.knows_ask(queued[index]), "P6: old call retired");
+            }
+            pass(&mut rig, HELLO_WITHIN_MS + DISPATCH_ROOM_MS + 1);
+            traversed += 1;
+        }
+    }
+    eprintln!("two-origin stamped/unstamped write and reply replays: {traversed}");
+}
