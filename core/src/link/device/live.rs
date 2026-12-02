@@ -1451,7 +1451,7 @@ impl LiveDevice {
             self.let_go();
         } else {
             let note = if continuing { words::queue_never_came(&name) } else { words::steering_presses_dropped(&name, 1) };
-            out.push(LiveEffect::Say(note));
+            out.push(self.say_move(note, Some(target.device), &name, Some(crate::link::notice::Reason::here("not-sent"))));
         }
     }
 
