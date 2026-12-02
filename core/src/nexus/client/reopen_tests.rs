@@ -518,9 +518,14 @@ impl World {
                 if on {
                     self.hello = None;
                 }
+                let was_offline = self.client.app_session().is_some_and(|session| session.offline);
                 self.happened(Happened::Offline(on));
                 if self.scope.is_some() {
                     self.model.offline = on;
+                }
+                // C37 R4: Offline switched off resets the damping of young losses.
+                if !on && was_offline {
+                    self.model.young = 0;
                 }
             }
             Step::Network(up) => {

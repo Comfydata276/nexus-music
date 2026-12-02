@@ -992,6 +992,8 @@ fn c37_a_refused_line_says_so_in_connect_and_is_recorded() {
     drive(&mut client, next + 1, LineEvent::Rejected { line: fourth.line, status: 503, body: AnswerBody::new(Vec::new()) });
     assert_ne!(client.connect_shows(false), ConnectShows::Reason(ConnectReason::Refused));
     assert_eq!(client.line_refusal().unwrap().serial, refusal2.serial, "not recorded as a refusal");
+}
+
 /// C37 R4: switching Offline off is the person's act: the line opens at once, and the damping
 /// of young losses from before is reset, so a line that then dies young is back in a second, not
 /// after the old count's 2 to 60 seconds.

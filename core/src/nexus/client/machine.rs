@@ -1132,6 +1132,8 @@ impl Client {
         self.set_form(SignInState::StartAgain, 0);
         if let Some(live) = self.live.as_mut() {
             live.form.words = words::different_server().to_owned();
+            // Nothing can be asked of the old rows (C37's walk: they kept their Sign out buttons).
+            live.devices = Devices::not_asked();
         }
     }
 

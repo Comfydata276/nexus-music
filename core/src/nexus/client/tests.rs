@@ -3840,8 +3840,10 @@ fn c37_a_different_server_after_a_failure_is_sent_nothing_and_our_return_restore
     sent_after.extend(asks(&out).iter().map(|ask| (ask.url.clone(), ask.authorization.is_some())).collect::<Vec<_>>());
     assert!(forgets(&out).is_empty(), "nothing forgotten");
     assert_eq!(rig.shown().sign_in.state, SignInState::StartAgain);
-    assert!(rig.shown().sign_in.words.contains("A different server") && rig.shown().sign_in.words.contains("sign out and sign in again"), "{}", rig.shown().sign_in.words);
+    assert!(rig.shown().sign_in.words.contains("A different server") && rig.shown().sign_in.words.contains("sign in again")
+        && rig.shown().sign_in.words.contains("Nothing is forgotten"), "{}", rig.shown().sign_in.words);
     assert!(rig.shown().row.contains("a different server"), "{}", rig.shown().row);
+    assert!(rig.shown().devices.rows.is_empty(), "nothing can be asked of the old rows");
     assert!(rig.shown().plays, "the music plays on");
     // Whatever the person does meanwhile, nothing carrying the session goes there.
     for press in [Press::OpenDevices, Press::WaitingForServer] {
