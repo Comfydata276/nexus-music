@@ -1517,3 +1517,67 @@ fn a_run_of_steered_presses_ends_in_one_full_look() {
         "no owed full look while the run goes on");
     assert_eq!(node.device.looks_due(now), vec![(target, Want::Full)], "the run ends in its one look");
 }
+
+/// W31: the owed look's answer can find the steered device not yet as the command leaves it
+/// (Next answered while the next song loads; a seek while it buffers): then it is looked at
+/// again, `LOOK_SOON_MS` apart, until it is so, and no longer than `EXPECT_MS`.
+#[test]
+fn a_device_still_loading_after_a_command_is_looked_at_again_until_it_plays() {
+    for (press, seek) in [(Press::Next, false), (Press::Next, true)] {
+        let (mut node, mut other) = pair();
+        other.player.sound();
+        let target = peer(node.line, &other.own);
+        assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+        node.hear(&mut other, Want::Full);
+        let view = node.view(NOW).unwrap();
+        assert!(view.player.playing);
+        let press = if seek { Press::Seek(40.0) } else { press };
+        let mut asked = node.turn(NOW + 1_000, |device, turn| device.press(Some(&view), press, nonce(1), turn));
+        // The device takes the command and is loading (or buffering): it means to play, nothing sounds.
+        other.player.facts.sounding_queue = None;
+        let effects = other.receive(&node.own, take_send(&mut asked), NOW + 1_000);
+        let answer = take_send(&mut other.finish(work(&effects), NOW + 1_000));
+        node.receive(&other.own, answer, NOW + 1_000);
+        let mut now = NOW + 1_000;
+        let mut looks = 0;
+        for _ in 0..3 {
+            now += LOOK_SOON_MS;
+            assert_eq!(node.device.looks_due(now), vec![(target, Want::Full)], "seek {seek}: looked at again at +{}", now - NOW - 1_000);
+            node.hear_at(&mut other, Want::Full, now);
+            looks += 1;
+            assert!(!node.view(now).unwrap().player.playing, "seek {seek}: shown as it is, loading");
+        }
+        other.player.sound();
+        now += LOOK_SOON_MS;
+        assert_eq!(node.device.looks_due(now), vec![(target, Want::Full)]);
+        node.hear_at(&mut other, Want::Full, now);
+        looks += 1;
+        let shown = node.view(now).unwrap();
+        assert!(shown.player.playing && !shown.stale, "seek {seek}: up to date once it plays");
+        assert!(node.device.looks_due(now + LOOK_SOON_MS).is_empty(), "seek {seek}: no more looks owed after {looks}");
+    }
+    // A device that never starts is looked at no longer than `EXPECT_MS` after the answer.
+    let (mut node, mut other) = pair();
+    other.player.sound();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let view = node.view(NOW).unwrap();
+    let mut asked = node.turn(NOW + 1_000, |device, turn| device.press(Some(&view), Press::Next, nonce(1), turn));
+    other.player.facts.sounding_queue = None;
+    let effects = other.receive(&node.own, take_send(&mut asked), NOW + 1_000);
+    let answer = take_send(&mut other.finish(work(&effects), NOW + 1_000));
+    node.receive(&other.own, answer, NOW + 1_000);
+    let mut now = NOW + 1_000;
+    let mut looks = 0;
+    while now < NOW + 1_000 + LOOK_EVERY_MS - LOOK_SOON_MS {
+        now += LOOK_SOON_MS;
+        if node.device.looks_due(now).is_empty() {
+            continue;
+        }
+        node.hear_at(&mut other, Want::Full, now);
+        looks += 1;
+    }
+    assert!(looks <= (EXPECT_MS / LOOK_SOON_MS) as usize + 1, "{looks} looks: bounded by EXPECT_MS");
+    assert!(looks >= 2);
+}

@@ -156,6 +156,11 @@ struct Peer {
     /// The steered device answered a command and moved on past the full view shown: a full
     /// look is owed, sent as soon as nothing waits for it (W31; `looks_due`).
     look_owed: bool,
+    /// After an answered command: whether the steered device should end up playing (Play, or
+    /// Next, Previous, a seek or a Jump while it played) or paused (Pause), and until when. A
+    /// look that finds it otherwise (still loading, buffering) owes another, `LOOK_SOON_MS`
+    /// apart, until it is so or the time is up (W31; `EXPECT_MS`).
+    expect: Option<(bool, u64)>,
     outgoing: Option<Sent>,
     look: Option<Sent>,
     pressed: VecDeque<Pressed>,
@@ -183,6 +188,8 @@ struct Sent {
     until_ms: u64,
     purpose: Purpose,
     projection: Option<(Command, Against)>,
+    /// Whether the command should leave the device playing (W31; `Peer::expect`).
+    expects: Option<bool>,
     /// One-host mode: a press that starts music (Play, a tapped song or list, `start`, a
     /// Jump), which is resolved once with words and the offer when it does not get through
     /// (4.6), and what was tapped.
@@ -1389,6 +1396,15 @@ impl LiveDevice {
             LiveAsk::Do { against, .. } => Some(*against),
             LiveAsk::Look(_) => None,
         };
+        let expects = match &ask {
+            LiveAsk::Do { command: Command::Play, .. } => Some(true),
+            LiveAsk::Do { command: Command::Pause, .. } => Some(false),
+            // These keep the play state: what a run of them began with, or what was last heard.
+            LiveAsk::Do { command: Command::Next | Command::Previous | Command::Seek { .. } | Command::Jump { .. }, .. } =>
+                peer.expect.filter(|(_, until)| turn.now_ms < *until).map(|(playing, _)| playing)
+                    .or_else(|| peer.state.as_ref().map(|heard| heard.state.playing)),
+            _ => None,
+        };
         let (starts, tapped) = match &ask {
             LiveAsk::Do { command, .. } => (starts(command), match command {
                 Command::PlayThis(adopt) => Some(adopt.clone()),
@@ -1401,7 +1417,7 @@ impl LiveDevice {
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, starts, tapped, against: asked_against, pressed_ms: turn.now_ms });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, expects, starts, tapped, against: asked_against, pressed_ms: turn.now_ms });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -1613,6 +1629,10 @@ impl LiveDevice {
                 (Want::Brief, None, None) | (Want::Full, Some(_), None)))
             {
                 self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, None);
+                let steered = self.selected_peer() == Some(id.peer);
+                if let Some(peer) = self.peer_mut(id.peer) && steered && *want == Want::Full && !Self::as_expected(peer, turn.now_ms) {
+                    peer.look_owed = true;
+                }
                 self.send_waiting(id.peer, turn, &mut out);
             } else if let Some(peer) = self.peer_mut(id.peer) && peer.outgoing.is_none() {
                 Self::drop_waiting_for(peer, &mut out, Reply::Refused);
@@ -1658,11 +1678,16 @@ impl LiveDevice {
             // The steered device moved on past the full view shown (a Next, a Play, a Pause):
             // the view is stale until a full look, owed now rather than at the next periodic
             // one, up to `LOOK_EVERY_MS` away (W31).
+            // So too when the answer finds it not yet as the command should leave it (Next
+            // answered while the next song loads): looked again until it is (`Peer::expect`).
             let steered = self.selected_peer() == Some(id.peer);
             if let Some(peer) = self.peer_mut(id.peer)
-                && steered && outcome == Outcome::Done && peer.state.as_ref().is_some_and(|heard| heard.view.is_none())
+                && steered && outcome == Outcome::Done
             {
-                peer.look_owed = true;
+                peer.expect = sent.expects.map(|playing| (playing, turn.now_ms.saturating_add(EXPECT_MS)));
+                if peer.state.as_ref().is_some_and(|heard| heard.view.is_none()) || !Self::as_expected(peer, turn.now_ms) {
+                    peer.look_owed = true;
+                }
             }
         } else if let Some(peer) = self.peer_mut(id.peer) {
             // A bare answer cannot be used as the basis of the next press.
@@ -1764,6 +1789,17 @@ impl LiveDevice {
         {
             selection.last_view = None;
         }
+    }
+
+    /// Whether the steered device is as its last answered command should leave it (W31):
+    /// true once it is, or once `EXPECT_MS` is up, when the expectation is let go.
+    fn as_expected(peer: &mut Peer, now_ms: u64) -> bool {
+        let Some((playing, until)) = peer.expect else { return true };
+        if now_ms >= until || peer.state.as_ref().is_some_and(|heard| heard.state.playing == playing) {
+            peer.expect = None;
+            return true;
+        }
+        false
     }
 
     fn hear_state(&mut self, id: LivePeer, state: LiveState, since_ms: u64, heard_ms: u64, confirmed: Option<(Command, Against)>) {
@@ -2231,6 +2267,9 @@ impl LiveDevice {
 /// The least time between the start of one look at the steered device and an owed full look
 /// (W31): a run of answers is never a run of looks.
 pub const LOOK_SOON_MS: u64 = 300;
+/// How long after an answered command a look that finds the device not yet playing or paused
+/// as the command should leave it owes another (W31; at most `EXPECT_MS / LOOK_SOON_MS` looks).
+pub const EXPECT_MS: u64 = 3_000;
 
 /// An owed full look (W31) is due once nothing waits for the device (no command out, no
 /// press waiting: a run of presses ends before its one look) and at least `LOOK_SOON_MS`
@@ -2251,7 +2290,7 @@ impl Peer {
         Self {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
-            last_read: 0, last_look: None, look_owed: false, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
+            last_read: 0, last_look: None, look_owed: false, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), notice: None, state: None, confirming: None,
             unresolved: Vec::new(),
         }
     }
