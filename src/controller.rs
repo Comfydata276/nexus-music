@@ -13,7 +13,7 @@ use crate::diagnostics::{self, FaultPlace, FaultShape};
 use crate::audio::engine::Engine;
 use crate::audio::dsp::{EQ_BANDS, EQ_RANGE};
 use crate::config::{self, EQ_PRESETS, Paths, QUALITIES, Settings, VOLUME_LEVELS};
-use nexus_core::update::{Answered, Downloaded};
+use nexus_core::update::{Answered, CheckDecision, Downloaded};
 use crate::covers::Covers;
 use crate::pages::{self, CardData, Kind, PageData};
 use crate::playback::Playback;
@@ -473,6 +473,7 @@ pub struct Controller {
     /// The newer release found by the last check, if any.
     update: RefCell<Option<crate::update::Release>>,
     offers: RefCell<nexus_core::update::Offers>,
+    update_checker: crate::update::Checker,
     #[cfg(windows)]
     tray: RefCell<Option<ui::Tray>>,
     /// The small player's window, once it's been opened, and whether it's showing.
@@ -640,6 +641,7 @@ impl Controller {
             devices: RefCell::default(),
             update: RefCell::new(None),
             offers: RefCell::new(Default::default()),
+            update_checker: Default::default(),
             #[cfg(windows)]
             tray: RefCell::new(None),
             mini: RefCell::new(None),
@@ -1238,7 +1240,7 @@ impl Controller {
     // ---- updates -------------------------------------------------------------------------------
 
     /// Asks GitHub whether a newer version exists. `manual` is a check the user asked for:
-    /// it always runs, and reports problems instead of staying quiet.
+    /// it also runs in Offline mode, and reports problems instead of staying quiet.
     pub fn check_for_updates(self: &Rc<Self>, manual: bool) {
         // Offline mode means not going online for anything, unless asked to directly.
         if !manual && (!self.settings.borrow().check_updates || self.settings.borrow().offline) {
@@ -1248,15 +1250,30 @@ impl Controller {
             return;
         }
         let page = self.ui.global::<ui::Settings>();
+        match self.update_checker.before(manual) {
+            CheckDecision::Request => {}
+            CheckDecision::Skip => return,
+            CheckDecision::Show(limit) => {
+                page.set_update_status(crate::update::local_rate_limit_message(limit).into());
+                return;
+            }
+        }
         if manual {
             page.set_update_status("Checking…".into());
         }
         let beta = self.settings.borrow().beta_channel();
         let ticket = self.offers.borrow().ticket();
+        let checker = self.update_checker.clone();
         self.api_pool.spawn(move || {
-            let result = crate::update::check(beta);
+            let result = checker.check(beta);
             post(move |ctl| {
                 let page = ctl.ui.global::<ui::Settings>();
+                if let Err(crate::update::CheckError::RateLimited(limit)) = &result {
+                    if manual && ctl.offers.borrow().ticket() == ticket {
+                        page.set_update_status(crate::update::local_rate_limit_message(*limit).into());
+                    }
+                    return;
+                }
                 if let Err(reason) = &result {
                     diagnostics::fault(FaultPlace::Updates, reason.fault_shape());
                 }

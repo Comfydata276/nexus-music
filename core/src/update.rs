@@ -307,6 +307,166 @@ pub fn choose(project: &Project<'_>, listed: &[Listed<'_>], installed: &str, bet
     best
 }
 
+/// The three rate-limit headers read from a release metadata response.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RateLimitHeaders<'a> {
+    pub remaining: Option<&'a str>,
+    pub reset: Option<&'a str>,
+    pub retry_after: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimit {
+    until: i64,
+}
+
+impl RateLimit {
+    /// The first instant a check may be sent again, in Unix seconds.
+    pub fn until(self) -> i64 {
+        self.until
+    }
+
+    /// Formats the deadline in the device's local time. Round up to a whole minute
+    /// so the time shown cannot ask the listener to try too soon.
+    pub fn message(self, local_time: impl FnOnce(i64) -> String) -> String {
+        let minute = self.until.saturating_add((60 - self.until.rem_euclid(60)) % 60);
+        format!(
+            "GitHub is limiting requests from your network just now. Try again after {}.",
+            local_time(minute),
+        )
+    }
+}
+
+fn header_seconds(value: Option<&str>) -> Option<i64> {
+    let value = value?.trim();
+    if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// Interpret a release metadata response at `now` (Unix seconds). A 403 or 429
+/// needs an exhausted quota or a Retry-After header. Use the longer hint when
+/// both apply, capped at one hour. Reset is relevant only for an exhausted quota.
+/// When neither hint gives a future time, wait one minute before asking again.
+pub fn rate_limit(status: u16, headers: RateLimitHeaders<'_>, now: i64) -> Option<RateLimit> {
+    let exhausted = header_seconds(headers.remaining) == Some(0);
+    if !matches!(status, 403 | 429) || (!exhausted && headers.retry_after.is_none()) {
+        return None;
+    }
+    let retry = header_seconds(headers.retry_after).map(|seconds| now.saturating_add(seconds));
+    let reset = exhausted.then(|| header_seconds(headers.reset)).flatten();
+    let until = retry.max(reset).filter(|until| *until > now)
+        .unwrap_or_else(|| now.saturating_add(60))
+        .min(now.saturating_add(3600));
+    Some(RateLimit { until })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckDecision {
+    Request,
+    Skip,
+    Show(RateLimit),
+}
+
+/// In-memory hold shared by all update channels and triggers for this run of the app.
+#[derive(Debug, Default)]
+pub struct CheckBackoff {
+    limit: Option<RateLimit>,
+}
+
+impl CheckBackoff {
+    pub fn check(&self, now: i64, manual: bool) -> CheckDecision {
+        match self.limit.filter(|limit| now < limit.until()) {
+            Some(limit) if manual => CheckDecision::Show(limit),
+            Some(_) => CheckDecision::Skip,
+            None => CheckDecision::Request,
+        }
+    }
+
+    /// An overlapping response can extend an earlier hold. Returns the limit now in force.
+    pub fn remember(&mut self, limit: RateLimit) -> RateLimit {
+        let limit = self.limit.filter(|previous| previous.until() > limit.until()).unwrap_or(limit);
+        self.limit = Some(limit);
+        limit
+    }
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn exhausted_quota_uses_the_reset_time() {
+        let headers = RateLimitHeaders { remaining: Some("0"), reset: Some("1800000120"), retry_after: None };
+        assert_eq!(rate_limit(403, headers, NOW).unwrap().until(), NOW + 120);
+        assert_eq!(rate_limit(200, headers, NOW), None);
+    }
+
+    #[test]
+    fn retry_after_can_signal_a_limit_with_quota_remaining() {
+        let headers = RateLimitHeaders { remaining: Some("3"), reset: Some("1800000900"), retry_after: Some("30") };
+        for status in [403, 429] {
+            assert_eq!(rate_limit(status, headers, NOW).unwrap().until(), NOW + 30);
+        }
+        let exhausted = RateLimitHeaders { remaining: Some("0"), ..headers };
+        assert_eq!(rate_limit(429, exhausted, NOW).unwrap().until(), NOW + 900);
+    }
+
+    #[test]
+    fn a_status_without_a_rate_limit_signal_is_unchanged() {
+        for remaining in [None, Some("5"), Some("unknown")] {
+            let headers = RateLimitHeaders { remaining, reset: Some("1800000060"), retry_after: None };
+            assert_eq!(rate_limit(403, headers, NOW), None);
+            assert_eq!(rate_limit(429, headers, NOW), None);
+        }
+    }
+
+    #[test]
+    fn a_past_reset_uses_the_fallback_and_distant_hints_are_capped() {
+        let headers = RateLimitHeaders { remaining: Some("0"), reset: Some("1799999999"), retry_after: None };
+        assert_eq!(rate_limit(403, headers, NOW).unwrap().until(), NOW + 60);
+        let headers = RateLimitHeaders { reset: Some("1800086400"), ..headers };
+        assert_eq!(rate_limit(403, headers, NOW).unwrap().until(), NOW + 3600);
+        let headers = RateLimitHeaders { retry_after: Some("9223372036854775807"), ..Default::default() };
+        assert_eq!(rate_limit(429, headers, NOW).unwrap().until(), NOW + 3600);
+    }
+
+    #[test]
+    fn confirmed_limits_with_unusable_timing_wait_one_minute() {
+        for hint in [None, Some("bad"), Some("-62"), Some(""), Some("999999999999999999999")] {
+            let headers = RateLimitHeaders { remaining: Some("0"), reset: hint, retry_after: hint };
+            assert_eq!(rate_limit(403, headers, NOW).unwrap().until(), NOW + 60);
+        }
+        let headers = RateLimitHeaders { retry_after: Some("bad"), ..Default::default() };
+        assert_eq!(rate_limit(429, headers, NOW).unwrap().until(), NOW + 60);
+    }
+
+    #[test]
+    fn both_triggers_wait_until_the_deadline_and_a_restart_forgets() {
+        let mut backoff = CheckBackoff::default();
+        let headers = RateLimitHeaders { retry_after: Some("119"), ..Default::default() };
+        let limit = rate_limit(429, headers, NOW).unwrap();
+        backoff.remember(limit);
+        let earlier = rate_limit(429, headers, NOW - 1).unwrap();
+        assert_eq!(backoff.remember(earlier), limit);
+        let until = limit.until();
+        assert_eq!(backoff.check(until - 1, false), CheckDecision::Skip);
+        assert_eq!(backoff.check(until - 1, true), CheckDecision::Show(limit));
+        for manual in [false, true] {
+            assert_eq!(backoff.check(until, manual), CheckDecision::Request);
+            assert_eq!(backoff.check(until + 1, manual), CheckDecision::Request);
+            assert_eq!(CheckBackoff::default().check(until - 1, manual), CheckDecision::Request);
+        }
+        assert_eq!(limit.message(|at| {
+            assert_eq!(at, NOW + 120);
+            "10:28 pm".to_string()
+        }), "GitHub is limiting requests from your network just now. Try again after 10:28 pm.");
+    }
+}
+
 /// An offer on screen: its version, whether it is a beta, and a number of its own, so a
 /// download for an offer that was withdrawn and made again is still a stale one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

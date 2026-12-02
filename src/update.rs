@@ -4,6 +4,7 @@ use crate::diagnostics::FaultShape;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nexus_core::update::{self, DETAILS, INSTALLER, REPO, Source};
@@ -120,13 +121,14 @@ pub enum CheckError {
     TimedOut,
     Request,
     Status(u16),
+    RateLimited(update::RateLimit),
     InvalidRelease,
 }
 
 impl CheckError {
     pub fn fault_shape(&self) -> FaultShape {
         match self {
-            Self::Refused | Self::Status(_) => FaultShape::Refused,
+            Self::Refused | Self::Status(_) | Self::RateLimited(_) => FaultShape::Refused,
             Self::TimedOut => FaultShape::Timeout,
             Self::Request => FaultShape::Connection,
             Self::InvalidRelease => FaultShape::UnexpectedAnswer,
@@ -159,6 +161,7 @@ impl std::fmt::Display for CheckError {
             Self::TimedOut => f.write_str("The request to GitHub timed out."),
             Self::Request => f.write_str("The request to GitHub failed."),
             Self::Status(status) => write!(f, "GitHub answered with status {status}."),
+            Self::RateLimited(limit) => f.write_str(&local_rate_limit_message(*limit)),
             Self::InvalidRelease => f.write_str("The release details couldn't be read."),
         }
     }
@@ -229,9 +232,41 @@ fn check_url(beta: bool) -> String {
     update::WINDOWS.check_url(beta)
 }
 
-/// The newest published release, if it is newer than this copy. `beta` is the channel.
-pub fn check(beta: bool) -> Result<Option<Release>, CheckError> {
-    check_at(&agent(), DETAILS, &check_url(beta), Duration::from_secs(20), beta)
+pub fn local_rate_limit_message(limit: update::RateLimit) -> String {
+    limit.message(|unix_seconds| {
+        chrono::DateTime::from_timestamp(unix_seconds, 0)
+            .map(|at| at.with_timezone(&chrono::Local).format("%-I:%M %P").to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// One hold for the window and its background checks, across both update channels.
+#[derive(Clone, Default)]
+pub struct Checker {
+    backoff: Arc<Mutex<update::CheckBackoff>>,
+}
+
+impl Checker {
+    pub fn before(&self, manual: bool) -> update::CheckDecision {
+        self.backoff.lock().unwrap().check(chrono::Utc::now().timestamp(), manual)
+    }
+
+    pub fn check(&self, beta: bool) -> Result<Option<Release>, CheckError> {
+        self.check_with(|| check_at(&agent(), DETAILS, &check_url(beta), Duration::from_secs(20), beta))
+    }
+
+    fn check_with(&self, fetch: impl FnOnce() -> Result<Option<Release>, CheckError>) -> Result<Option<Release>, CheckError> {
+        // A response may have arrived while this check was waiting for a worker.
+        if let update::CheckDecision::Show(limit) = self.before(true) {
+            return Err(CheckError::RateLimited(limit));
+        }
+        match fetch() {
+            Err(CheckError::RateLimited(limit)) => {
+                Err(CheckError::RateLimited(self.backoff.lock().unwrap().remember(limit)))
+            }
+            result => result,
+        }
+    }
 }
 
 fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Duration, beta: bool) -> Result<Option<Release>, CheckError> {
@@ -240,7 +275,18 @@ fn check_at(agent: &ureq::Agent, source: Source<'_>, start: &str, budget: Durati
     match response.status().as_u16() {
         404 => return Ok(None), // Nothing has been published yet.
         200 => {}
-        status => return Err(CheckError::Status(status)),
+        status => {
+            let header = |name| response.headers().get(name).map(|value| value.to_str().unwrap_or_default());
+            let headers = update::RateLimitHeaders {
+                remaining: header("x-ratelimit-remaining"),
+                reset: header("x-ratelimit-reset"),
+                retry_after: header("retry-after"),
+            };
+            return Err(match update::rate_limit(status, headers, chrono::Utc::now().timestamp()) {
+                Some(limit) => CheckError::RateLimited(limit),
+                None => CheckError::Status(status),
+            });
+        }
     }
     let reader = response.into_body().into_reader();
     let installed = env!("CARGO_PKG_VERSION");

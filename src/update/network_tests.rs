@@ -196,6 +196,43 @@ fn the_stable_channel_reads_one_release_as_before_whatever_its_flags_say() {
 }
 
 #[test]
+fn release_checks_share_a_rate_limit_across_workers() {
+    let before = chrono::Utc::now().timestamp();
+    let reset = before + 600;
+    let api = Server::new(move |_| answer("403 Forbidden",
+        &format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"), ""));
+    let checker = Checker::default();
+    let check = || api.check(Duration::from_secs(4));
+    let Err(CheckError::RateLimited(limit)) = checker.check_with(check) else {
+        panic!("expected a rate limit");
+    };
+    assert_eq!(limit.until(), reset);
+    assert_eq!(checker.before(false), update::CheckDecision::Skip);
+    assert_eq!(checker.before(true), update::CheckDecision::Show(limit));
+    // An already queued worker also holds back, even if it would ask the other channel.
+    assert_eq!(checker.clone().check_with(|| api.check_beta()), Err(CheckError::RateLimited(limit)));
+    assert_eq!(api.count(), 1);
+    assert_eq!(Checker::default().check_with(check), Err(CheckError::RateLimited(limit)));
+    assert_eq!(api.count(), 2);
+}
+
+#[test]
+fn retry_after_reaches_core_and_an_ordinary_forbidden_keeps_its_words() {
+    let api = Server::new(|i| match i {
+        0 => answer("429 Too Many Requests", "Retry-After: 120\r\n", ""),
+        _ => answer("403 Forbidden", "", ""),
+    });
+    let before = chrono::Utc::now().timestamp();
+    let Err(CheckError::RateLimited(limit)) = api.check(Duration::from_secs(4)) else {
+        panic!("expected a rate limit");
+    };
+    assert!((before + 120..=chrono::Utc::now().timestamp() + 120).contains(&limit.until()));
+    let error = api.check(Duration::from_secs(4)).unwrap_err();
+    assert_eq!(error, CheckError::Status(403));
+    assert_eq!(error.to_string(), "GitHub answered with status 403.");
+}
+
+#[test]
 fn api_same_origin_redirect_returns_the_release() {
     let api = Server::new(|i| match i {
         0 => redirect("/published"),
