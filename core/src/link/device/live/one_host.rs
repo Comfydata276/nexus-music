@@ -47,6 +47,9 @@ pub(super) struct HostSide {
     pub(super) stop_retry_at: std::cell::Cell<Option<u64>>,
     /// The line client's status, as the app last handed it (C25: "linking switched off").
     pub(super) line_status: Option<crate::nexus::client::LineStatus>,
+    /// The press last told "isn't answering": said once, so its words end after
+    /// `TROUBLE_MS` though the press is still out (C36). A late answer still replaces them.
+    pub(super) no_answer_said: std::cell::Cell<Option<Nonce>>,
 }
 
 /// A stop the player declined is tried again this long after.
@@ -157,7 +160,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default(), line_status: None });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default(), line_status: None, no_answer_said: Default::default() });
         device
     }
 
@@ -614,6 +617,14 @@ impl LiveDevice {
     /// trouble removes the words only if they were this press's.
     pub(super) fn resolved_press(&self, press: Nonce, host: DeviceId, reply: Reply, starts: bool, tapped: Option<Adopt>) {
         let Some(side) = self.host.as_ref() else { return };
+        // "Isn't answering" is said once for a press: at five seconds, or when the press's own
+        // time limit ends, whichever comes first (C36). Its words then end after TROUBLE_MS.
+        if reply == Reply::NoAnswer {
+            if side.no_answer_said.get() == Some(press) {
+                return;
+            }
+            side.no_answer_said.set(Some(press));
+        }
         if reply != Reply::Done && side.moving_to.get().is_some_and(|(_, moving, _)| moving == press) {
             side.moving_to.set(None);
         }
@@ -720,17 +731,23 @@ impl LiveDevice {
         }
     }
 
+    /// "Isn't answering" is still to be said for this press: its words are not showing and
+    /// it has not been said for it (once a press, C36).
+    fn no_answer_due(&self, press: Nonce) -> bool {
+        let Some(side) = self.host.as_ref() else { return false };
+        side.no_answer_said.get() != Some(press) && side.trouble.borrow().as_ref().is_none_or(|shown| shown.press != press)
+    }
+
     /// The five seconds of "isn't answering" (4.6): when the next one is due.
     pub(super) fn host_answer_deadline(&self) -> Option<u64> {
         let session = self.session.as_ref().filter(|_| self.one_host_mode())?;
-        let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
         let sent = session.peers.values()
             .filter_map(|peer| peer.outgoing.as_ref())
-            .filter(|sent| sent.starts && showing != Some(sent.id.nonce))
+            .filter(|sent| sent.starts && self.no_answer_due(sent.id.nonce))
             .map(|sent| sent.pressed_ms.saturating_add(NO_ANSWER_MS));
         let waiting = session.peers.values()
             .flat_map(|peer| peer.pressed.iter())
-            .filter(|press| press.action.starts() && showing != Some(press.nonce))
+            .filter(|press| press.action.starts() && self.no_answer_due(press.nonce))
             .map(|press| press.pressed_ms.saturating_add(NO_ANSWER_MS));
         let words = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().and_then(|shown| shown.since_ms))
             .map(|since| since.saturating_add(TROUBLE_MS));
@@ -752,15 +769,13 @@ impl LiveDevice {
         let Some(session) = self.session.as_ref().filter(|_| self.one_host_mode()) else { return };
         for peer in session.peers.values() {
             // Five seconds from the press (LATER 6), sent or still waiting behind a busy host.
-            if let Some(sent) = peer.outgoing.as_ref().filter(|sent| sent.starts && now_ms >= sent.pressed_ms.saturating_add(NO_ANSWER_MS)) {
-                let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
-                if showing != Some(sent.id.nonce) {
-                    self.resolved_press(sent.id.nonce, sent.id.peer.device, Reply::NoAnswer, true, sent.tapped.clone());
-                }
+            if let Some(sent) = peer.outgoing.as_ref().filter(|sent| sent.starts && now_ms >= sent.pressed_ms.saturating_add(NO_ANSWER_MS))
+                && self.no_answer_due(sent.id.nonce)
+            {
+                self.resolved_press(sent.id.nonce, sent.id.peer.device, Reply::NoAnswer, true, sent.tapped.clone());
             }
             for press in peer.pressed.iter().filter(|press| press.action.starts() && now_ms >= press.pressed_ms.saturating_add(NO_ANSWER_MS)) {
-                let showing = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().map(|shown| shown.press));
-                if showing != Some(press.nonce) {
+                if self.no_answer_due(press.nonce) {
                     self.resolved_press(press.nonce, peer.device, Reply::NoAnswer, true, press.action.tapped());
                 }
             }
