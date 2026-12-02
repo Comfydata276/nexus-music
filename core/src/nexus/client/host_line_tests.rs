@@ -707,3 +707,28 @@ fn a_failed_write_after_a_newer_claim_keeps_the_earlier_anchor() {
     drive(&mut client, 3_100, LineEvent::Tick { scope });
     assert_eq!(client.line_latest_claim(open.line, act), Some(1), "over two seconds after the 1 000 claim, the earlier anchor");
 }
+
+#[test]
+fn c39_host_connect_keeps_its_prior_presentation_during_route_change_and_network_down() {
+    let (mut client, scope, first) = start_host(u64::MAX, LineReport::default());
+    ready(&mut client, first, 1);
+    assert_eq!(client.connect_shows(false), ConnectShows::Linking);
+
+    let at = 5_000;
+    let route = client.happened_with_line(Happened::TransportChanged, at, &given());
+    assert!(cancelled(&route, first.line));
+    assert!(route.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unavailable, .. })));
+    assert!(!opens(&route));
+    assert_eq!(client.connect_shows(false), ConnectShows::Linking);
+    let tick = drive_raw(&mut client, at + 3_001, LineEvent::Tick { scope });
+    assert!(!opens(&tick));
+    assert!(!tick.effects.iter().any(|effect| matches!(effect, LineEffect::Show { .. })));
+    assert_eq!(client.connect_shows(false), ConnectShows::Linking);
+
+    let second = opening(&confirm(&mut client, at + 3_002, route));
+    ready(&mut client, second, at + 3_003);
+    let down = client.happened_with_line(Happened::Network { up: false }, at + 3_004, &given());
+    assert!(cancelled(&down, second.line));
+    assert!(down.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unavailable, .. })));
+    assert_eq!(client.connect_shows(false), ConnectShows::Linking);
+}
