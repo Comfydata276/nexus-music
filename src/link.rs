@@ -1262,7 +1262,7 @@ impl Controller {
             return String::new();
         }
         let lines: String = refusals.iter().map(|line| format!("\n  {line}")).collect();
-        format!("\nLast refusals of moves (newest last):{lines}")
+        format!("\nLast refusals (moves, and the linking connection), newest last:{lines}")
     }
 }
 
