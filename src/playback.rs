@@ -1223,6 +1223,10 @@ impl Controller {
         };
         self.next_changed();
         if let Some(before) = before {
+            // Clearing can remove the focused link. Return the keyboard to the window
+            // so its Undo shortcut still works.
+            let app = self.ui.global::<ui::App>();
+            app.set_main_focus(app.get_main_focus().wrapping_add(1));
             self.offer_queue_undo(before);
         }
     }
