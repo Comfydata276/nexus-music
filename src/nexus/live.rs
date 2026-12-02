@@ -954,6 +954,22 @@ mod tests {
         assert_eq!(wait.ready(&client, Interest::Read, Some(now_ms() + 25)).unwrap(), Ready::Deadline);
     }
 
+    /// C36 (item 6): the wake socket's other end closing ends the wait at once: a closed socket
+    /// stays readable, so taking its end as a wake would turn every wait into a spin until its
+    /// deadline. No sleep: the close itself makes the poll return.
+    #[test]
+    fn a_wake_socket_whose_other_end_closed_ends_the_wait() {
+        let (client, _peer) = pair();
+        let cancel = Cancel::new(|| true);
+        let wait = Wait { cancel: &cancel, wake: cancel.wake_pair().unwrap() };
+        drop(cancel.wake.lock().unwrap().take());
+        let began = Instant::now();
+        let ended = wait.ready(&client, Interest::Read, Some(now_ms() + 60_000));
+        assert_eq!(ended.map_err(|error| error.kind()), Err(io::ErrorKind::BrokenPipe));
+        assert_eq!(wait.socket(&client, Interest::Read, now_ms() + 60_000).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    }
+
     #[test]
     fn shutdown_interrupts_a_waiting_reader_and_closes_the_peer() {
         let (client, mut peer) = pair();
