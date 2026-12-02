@@ -1255,6 +1255,7 @@ impl LiveDevice {
     pub fn looks_due(&self, now_ms: u64) -> Vec<(LivePeer, Want)> {
         let Some(session) = &self.session else { return Vec::new() };
         let selected = self.selected_peer();
+        let one_host = self.one_host_mode();
         session.peers.iter().filter_map(|(place, target)| {
             let peer = LivePeer { line: session.line, place: *place, device: target.device };
             let (want, every) = if Some(peer) == selected {
@@ -1265,7 +1266,7 @@ impl LiveDevice {
             let waiting_for_state = target.outgoing.is_none() && target.pressed.front().is_some_and(|press|
                 target.state.as_ref().is_none_or(|heard| !heard.fresh(now_ms)
                     || press.action.needs_full() && heard.view.is_none()));
-            let discovery_due = target.look_owed.is_none() && (target.discovery_prompted
+            let discovery_due = (!one_host || target.look_owed.is_none()) && (target.discovery_prompted
                 || target.last_look.is_none_or(|(last, previous)| now_ms.saturating_sub(last) >= every
                     || want == Want::Full && previous != Want::Full));
             (target.look.is_none() && (waiting_for_state || owed_look_due(target, want, now_ms) || discovery_due))
@@ -1684,9 +1685,10 @@ impl LiveDevice {
             None => return out,
         };
         self.resolved_press(id.nonce, id.peer.device, if outcome == Outcome::Done { Reply::Done } else { Reply::Refused }, sent.starts, sent.tapped.clone());
+        let one_host = self.one_host_mode();
         // One-host mode: a change this device's own command made is no reason to refuse the
         // presses that waited behind it; they move on to the state it left.
-        if self.one_host_mode()
+        if one_host
             && outcome == Outcome::Done
             && let (Some(before), Some(after)) = (sent.against, state.as_ref().map(|state| state.against))
             && let Some(peer) = self.peer_mut(id.peer)
@@ -1732,9 +1734,8 @@ impl LiveDevice {
             // A bare answer cannot be used as the basis of the next press.
             peer.state = None;
             peer.confirming = None;
-            peer.discovery_prompted = true;
+            peer.prompt_discovery(one_host);
         }
-        let one_host = self.one_host_mode();
         if let Some(peer) = self.peer_mut(id.peer) {
             if outcome != Outcome::Done && one_host {
                 // One-host mode: a start waiting behind this refused command is its own press,
@@ -1750,7 +1751,7 @@ impl LiveDevice {
                 // An ambient look may have been sampled before this command.
                 // Request newer evidence before sending the next press.
                 peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
-                peer.discovery_prompted = true;
+                peer.prompt_discovery(one_host);
             }
         }
         match sent.purpose {
@@ -1814,6 +1815,7 @@ impl LiveDevice {
     // look and retire older evidence. Only a correlated reply can renew it.
     fn notice_state(&mut self, id: LivePeer, against: Against) {
         let selected = self.selected_peer() == Some(id);
+        let one_host = self.one_host_mode();
         let Some(peer) = self.peer_mut(id) else { return };
         let last = peer.notice.into_iter().chain(peer.state.as_ref().map(|heard| heard.state.against))
             .map(state_order).max();
@@ -1821,7 +1823,7 @@ impl LiveDevice {
             return;
         }
         peer.notice = Some(against);
-        peer.discovery_prompted = true;
+        peer.prompt_discovery(one_host);
         peer.state = None;
         if selected && let Some(selection) = self.selection.as_mut()
             && selection.last_view.as_ref().is_some_and(|view| view.against.queue_number != against.queue_number)
@@ -1862,6 +1864,7 @@ impl LiveDevice {
             .and_then(|selection| selection.last_view.clone());
         let selecting = self.selected_peer() == Some(id);
         let speaks = self.speaks();
+        let one_host = self.one_host_mode();
         let Some(peer) = self.peer_mut(id) else { return false };
         if peer.notice.is_some_and(|notice| state_order(state.against) < state_order(notice))
             || peer.state.as_ref().is_some_and(|old|
@@ -1900,7 +1903,7 @@ impl LiveDevice {
                     }
                     view.player.at_once(&command, heard_ms);
                     peer.confirming = Some(state.against);
-                    peer.discovery_prompted = true;
+                    peer.prompt_discovery(one_host);
                     peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
                 }
                 view
@@ -2364,7 +2367,7 @@ fn owed_look_at(target: &Peer) -> Option<u64> {
     let owed = match target.look_owed? {
         // Selection needs no delay of its own. Deadline 0 is reserved.
         LookOwed::Selection => 1,
-        LookOwed::Command(at) => at.max(1),
+        LookOwed::Command(at) => at,
     };
     if target.look.is_some() || target.outgoing.is_some() || !target.pressed.is_empty() {
         return None;
@@ -2389,6 +2392,14 @@ impl Heard {
 }
 
 impl Peer {
+    fn prompt_discovery(&mut self, one_host: bool) {
+        if one_host {
+            self.discovery_prompted = true;
+        } else {
+            self.last_look = None;
+        }
+    }
+
     fn owe_after_command(&mut self, now_ms: u64) {
         if !matches!(self.look_owed, Some(LookOwed::Command(_))) {
             self.look_owed = Some(LookOwed::Command(now_ms));

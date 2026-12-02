@@ -483,7 +483,14 @@ impl World {
             && before.is_some_and(|seat| seat.device != device_id(i) && seat.away_until.is_none())
             && start.is_some_and(|start| before.unwrap().start.is_none_or(|host| start > host + NEAR_MS))
             && (!lease_fresh || sound.deliberate || sound.car);
+        let coalesced_car_release = before.is_some_and(|seat| {
+            seat.device == device_id(i) && seat.car && !sound.car && !sound.sounding
+                && !sound.holding && sound.act.is_some_and(|act| act != seat.act)
+        });
         let told = self.judge(Happened::Reported { line: id, sound: sound.clone() });
+        if coalesced_car_release && self.kept.seat().is_some() {
+            return Err(format!("car release: the coalesced report {sound:?} kept the seat {before:?}"));
+        }
         // Where the expected activation lost, and to whom, as the verdict made it.
         let expected_claim = self.expected.is_some_and(|(d, act)| d == i && act.is_some() && act == sound.act);
         let refused = told.decision.is_some_and(|d| d.outcome == Outcome::Stop) && expected_claim;
@@ -1355,4 +1362,10 @@ fn a_quiet_replacement_survives_an_older_nobody_word_with_its_claim_owed() {
     let seated = world.kept.seat().unwrap();
     assert_eq!((seated.device, seated.act), (replacement.device, replacement.act));
     assert!(seated.sounding);
+}
+
+/// Exercise the phone whose writer can coalesce reports before they reach the open line.
+#[test]
+fn car_release_with_coalesced_reports_at_random() {
+    random("PA", Ages::Known, 0..10_000, 60);
 }

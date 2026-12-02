@@ -659,6 +659,17 @@ fn the_car_s_release() {
     assert_eq!(rig.seat().lease_until, None);
 }
 
+#[test]
+fn a_quiet_new_activation_does_not_swallow_the_car_release() {
+    let mut rig = Rig::car_host("PB", 'P', 0);
+    let line = rig.line('P');
+    rig.at(s(6));
+    assert_eq!(rig.report('P', quiet(2).at(s(1))), d(3, Nobody));
+    assert_eq!(rig.line('P'), line);
+    assert_eq!(rig.host(), None);
+    rig.told('B', None, 0);
+}
+
 /// The judge's half; the server's is in `server/tests/live/host.rs`.
 #[test]
 fn report_numbers_must_rise() {

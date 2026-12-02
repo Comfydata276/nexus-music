@@ -1487,6 +1487,30 @@ fn an_owed_look_waits_for_the_last_one_to_be_look_soon_ms_old() {
     assert_eq!(node.device.looks_due(NOW + LOOK_SOON_MS), vec![(target, Want::Full)]);
 }
 
+#[test]
+fn steer_notice_prompts_discovery_while_the_command_look_is_spaced() {
+    let (mut node, mut other) = pair();
+    let target = peer(node.line, &other.own);
+    assert!(node.turn(NOW, |device, turn| device.steer(target, turn)));
+    node.hear(&mut other, Want::Full);
+    let view = node.view(NOW).unwrap();
+    let mut asked = node.turn(NOW + 50, |device, turn| device.press(Some(&view), Press::Next, nonce(1), turn));
+    let effects = other.receive(&node.own, take_send(&mut asked), NOW + 50);
+    let answer = take_send(&mut other.finish(work(&effects), NOW + 50));
+    node.receive(&other.own, answer, NOW + 100);
+    assert!(node.device.peer(target).unwrap().look_owed.is_some());
+    assert!(node.device.looks_due(NOW + 100).is_empty());
+
+    let mut notice = other.against();
+    notice.at.generation += 1;
+    let looks = node.turn(NOW + 110, |device, _| {
+        device.notice_state(target, notice);
+        device.looks_due(NOW + 110)
+    });
+    eprintln!("Steer Full due 110 ms after the previous Full: {looks:?}");
+    assert_eq!(looks, vec![(target, Want::Full)]);
+}
+
 /// W31: no full look goes while a command is out to the device or a press waits for it. So
 /// presses closer together than the answer time (a held key) end in one look; presses spaced
 /// wider than that get at most one look each (`presses_spaced_wider_than_the_answer_get_at_most_one_look_each`).

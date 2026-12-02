@@ -342,13 +342,14 @@ impl Kept {
                 self.vacate(tell);
                 return decided(1, Outcome::Nobody);
             }
+            // The car's release can share a report with a new activation.
+            let same_activation = sound.act == Some(seat.act);
+            if seat.car && !sound.car && !sound.sounding {
+                self.vacate(tell);
+                return decided(if same_activation { 2 } else { 3 }, Outcome::Nobody);
+            }
             // 2. The seat's activation: its facts are brought up to date, and nothing else.
-            if sound.act == Some(seat.act) {
-                if seat.car && !sound.car && !sound.sounding {
-                    // The car's release: not in the car and not sounding.
-                    self.vacate(tell);
-                    return decided(2, Outcome::Nobody);
-                }
+            if same_activation {
                 let had_lease = seat.lease_until.is_some();
                 if seat.away_until.take().is_some() {
                     tell.all = true;
