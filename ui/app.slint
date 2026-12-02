@@ -294,6 +294,16 @@ export component MainWindow inherits Window {
     // The queue panel is on screen and showing what's coming up, so the keyboard can go to it.
     // Wide enough for the queue to sit beside the page and leave the page room.
     property <bool> wide: self.width >= 1100px;
+    // The page's place in the window (signed in), shared by the panels and the toast (W28).
+    property <length> side-width: clamp(self.width * 0.22, 220px, 300px);
+    property <bool> connect-open: Linked.has-connect && Linked.open;
+    property <bool> panel-open: self.connect-open || (self.wide ? App.queue-open : App.queue-over);
+    property <length> panel-width: clamp(self.width * 0.26, 280px, 360px);
+    // With a side panel open (beside the page, or lying over it in a narrow window), the
+    // toast lives between the sidebar and the panel, the usual gap clear of each (W28).
+    property <bool> toast-beside-panel: App.signed-in && self.panel-open;
+    property <length> toast-left: Theme.gap * 2 + self.side-width;
+    property <length> toast-right: self.width - self.panel-width - Theme.gap * 2;
     changed wide => {
         if self.wide {
             App.queue-over = false;
@@ -325,6 +335,14 @@ export component MainWindow inherits Window {
     property <[HostDevice]> connect-play-on: Linked.play-on;
     changed connect-play-on => {
         if KeyHome.in-connect {
+            root.take-keys();
+        }
+    }
+    // Connect's "Turn off offline mode" goes once it has acted (W28): if it had the keyboard,
+    // the window would be left with none.
+    property <bool> unlinked-offline: Linked.unlinked-offline;
+    changed unlinked-offline => {
+        if !self.unlinked-offline && Linked.open && KeyHome.in-connect {
             root.take-keys();
         }
     }
@@ -363,7 +381,7 @@ export component MainWindow inherits Window {
                 }
                 return accept;
             }
-            if (Linked.on || Linked.one-host) && event.modifiers.control && event.modifiers.shift && (event.text == "D" || event.text == "d") {
+            if Linked.has-connect && event.modifiers.control && event.modifiers.shift && (event.text == "D" || event.text == "d") {
                 Linked.open = !Linked.open;
                 if Linked.open {
                     Linked.opened();
@@ -560,12 +578,12 @@ export component MainWindow inherits Window {
             property <length> strip: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "") ? 22px : 0px;
             // The top bar's height: panels start below it.
             property <length> top: 60px;
-            property <length> side: clamp(root.width * 0.22, 220px, 300px);
+            property <length> side: root.side-width;
             // The panel at the side holds the queue. In a window too narrow to leave the page room beside it, the panel lies over
             // the page's right-hand side instead of squeezing it, and only when asked for.
-            property <bool> connect-shown: (Linked.on || Linked.one-host) && Linked.open;
+            property <bool> connect-shown: root.connect-open;
             property <bool> queue-shown: !self.connect-shown && (root.wide ? App.queue-open : App.queue-over);
-            property <length> queue: self.queue-shown || self.connect-shown ? clamp(root.width * 0.26, 280px, 360px) : 0px;
+            property <length> queue: root.panel-open ? root.panel-width : 0px;
             property <bool> queue-beside: (self.queue-shown || self.connect-shown) && root.wide;
             property <length> body: root.height - self.bar - self.strip - self.top;
 
@@ -683,11 +701,16 @@ export component MainWindow inherits Window {
             anchor-width: top.search-width;
         }
 
+        // One toast, one rule (W28): centred on the window, the axis of the search box and the
+        // play button, at most 560 px wide and 16 px clear of its edges. With a side panel
+        // open it stays between the sidebar and the panel, no wider than that room (a note
+        // wraps, a plain toast is cut short), as near the window's centre as it fits there.
         ToastOverlay {
-            property <length> open-space: Toast.wrap-note && (Linked.on || Linked.one-host) && Linked.open
-                ? root.width - clamp(root.width * 0.26, 280px, 360px) - Theme.gap : root.width;
-            available-width: min(560px, self.open-space - 32px);
-            x: (self.open-space - self.width) / 2;
+            available-width: root.toast-beside-panel ? min(560px, root.toast-right - root.toast-left)
+                : min(560px, root.width - 32px);
+            x: root.toast-beside-panel
+                ? max(root.toast-left, min((root.width - self.width) / 2, root.toast-right - self.width))
+                : (root.width - self.width) / 2;
             y: root.height - self.height - (App.signed-in ? 100px : 32px)
                 - (App.signed-in && Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "") ? 22px : 0px);
         }

@@ -204,6 +204,11 @@ pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, Opt
     signin::link_account()
 }
 
+/// What Connect shows, as core says (W28): hidden, today's panel, or why it can't link.
+pub(crate) fn connect_shows(offline_here: bool) -> nexus_core::nexus::client::ConnectShows {
+    signin::connect_shows(offline_here)
+}
+
 /// Connect opened: the person is waiting for the server (C32), and the list of devices.
 pub(crate) fn request_link_devices() {
     signin::person_waiting();

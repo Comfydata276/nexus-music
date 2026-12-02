@@ -76,6 +76,11 @@ fn reset(window: &MainWindow, mini: &MiniPlayer) {
     app.set_offline(false);
     app.set_offline_label("Offline mode".into());
     window.global::<Menu>().set_open(false);
+    let toast = window.global::<Toast>();
+    toast.set_visible(false);
+    toast.set_text("".into());
+    toast.set_action("".into());
+    toast.set_wrap_note(false);
     let view = window.global::<View>();
     view.set_loading(false);
     view.set_error("".into());
@@ -138,6 +143,8 @@ fn reset(window: &MainWindow, mini: &MiniPlayer) {
         linked.set_trouble("".into());
         linked.set_offer("".into());
         linked.set_settings_line("".into());
+        linked.set_unlinked("".into());
+        linked.set_unlinked_offline(false);
         mini.set_device_line("".into());
         mini.set_dimmed(false);
     }
@@ -156,6 +163,69 @@ fn about(window: &MainWindow) {
     settings.set_update_status("You have the newest version.".into());
     settings.set_update_channel(0);
     settings.set_update_channel_detail("Stable: the versions everyone gets.".into());
+}
+
+/// A toast (W28), as the app raises one: "toast-<plain|note|long|undo>[-connect|-queue]",
+/// over the page alone, with Connect open, or with the queue open.
+fn show_toast(window: &MainWindow, state: &str, wide: bool) -> bool {
+    let mut parts = state["toast-".len()..].split('-');
+    let (text, action, note) = match parts.next() {
+        Some("plain") => ("Offline mode: only downloaded songs will play", "", false),
+        Some("note") => ("Playing on Pocket Phone.", "", true),
+        Some("long") => ("That took too long to reach Pocket Phone, so nothing was moved. Still playing here.", "", true),
+        Some("undo") => ("Removed from the playlist", "Undo", false),
+        // Two long plain ones (W28 review): a kept-songs folder, and an error's own text.
+        Some("folder") => ("Kept songs will go in D:\\Music\\Nexus Music\\Kept songs for the car and the long drive north from the next time the app starts.", "", false),
+        Some("error") => ("The server reported: the playlist could not be saved because another change to it arrived first; try again in a moment", "", false),
+        _ => return false,
+    };
+    match parts.next() {
+        None => {}
+        Some("connect") => window.global::<Linked>().set_open(true),
+        Some("queue") => open_queue(window, wide),
+        Some(_) => return false,
+    }
+    let toast = window.global::<Toast>();
+    toast.set_text(text.into());
+    toast.set_action(action.into());
+    toast.set_wrap_note(note);
+    toast.set_visible(true);
+    true
+}
+
+/// Connect when it can't link (W28): "unlinked-<offline|connecting|cantreach|unsupported>[-open]",
+/// the button alone or the panel open, in core's words (`ConnectReason`).
+#[cfg(not(w21_base))]
+fn connect_unlinked(window: &MainWindow, state: &str) -> bool {
+    use nexus_core::nexus::client::ConnectReason;
+    let linked = window.global::<Linked>();
+    let (why, open) = match state.strip_suffix("-open") {
+        Some(why) => (why, true),
+        None => (state, false),
+    };
+    let reason = match why {
+        "unlinked-offline" => ConnectReason::Offline,
+        "unlinked-connecting" => ConnectReason::Connecting,
+        "unlinked-cantreach" => ConnectReason::CantReach,
+        "unlinked-unsupported" => ConnectReason::NoLinking,
+        "unlinked-tooold" => ConnectReason::TooOld,
+        _ => return false,
+    };
+    linked.set_available(false);
+    linked.set_on(false);
+    linked.set_unlinked(reason.words().into());
+    linked.set_unlinked_offline(reason == ConnectReason::Offline);
+    let app = window.global::<App>();
+    match reason {
+        ConnectReason::Offline => {
+            app.set_offline(true);
+            app.set_offline_label("Offline mode".into());
+        }
+        // Can't reach: the Nexus server away, the music server answering (no chip).
+        _ => {}
+    }
+    linked.set_open(open);
+    true
 }
 
 /// Puts the window in `state`. Returns false for a name it does not know.
@@ -194,6 +264,9 @@ fn apply(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> boo
             linked.set_chosen_device("STUDY-LAPTOP".into());
         }
         "off-mini" => mini.show().map(|_| ()).unwrap_or(()),
+        #[cfg(not(w21_base))]
+        unlinked if unlinked.starts_with("unlinked-") => return connect_unlinked(window, unlinked),
+        toast if toast.starts_with("toast-") => return show_toast(window, toast, wide),
         // The offline chip (W27): Offline mode switched on, and the server out of reach. The
         // capture script clicks the chip for the "-menu" states.
         "off-offline" | "off-offline-menu" => window.global::<App>().set_offline(true),
@@ -357,6 +430,7 @@ fn one_host(window: &MainWindow, mini: &MiniPlayer, state: &str, wide: bool) -> 
         "on-mini" => { host_elsewhere(); mini.show().ok(); }
         "on-mini-held" => { host_elsewhere(); mini.set_dimmed(true); mini.show().ok(); }
         "on-mini-here" => { host_here(); mini.show().ok(); }
+        unlinked if unlinked.starts_with("on-unlinked-") => return connect_unlinked(window, &unlinked["on-".len()..]),
         _ => return false,
     }
     let _ = settings;

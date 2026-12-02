@@ -197,6 +197,47 @@ impl LineStatus {
     }
 }
 
+/// How long a loss of the line is not told in Connect (W28): a local stall or a proxy dropping
+/// an idle line is back within it.
+pub const CONNECT_HOLD_MS: u64 = 3_000;
+
+/// What an app's Connect shows (W28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectShows {
+    /// No Connect: nobody signed in to the Nexus server, or a different server answers at its
+    /// address (the person is signed out of it).
+    Hidden,
+    /// Today's panel: linking works, or a loss is young, or a refusal (Settings says that one).
+    Linking,
+    /// Why it can't link, in place of what could not act.
+    Reason(ConnectReason),
+}
+
+/// Why an app's Connect can't link just now (W28): said in its panel in place of what could
+/// not act, the same on the PC and the phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectReason {
+    /// Offline mode is on: the panel offers to turn it off.
+    Offline,
+    /// The session is not verified, and core's check of it is out or near.
+    Connecting,
+    /// The Nexus server can't be reached, and comes back by itself (core's checks, the
+    /// line's own reopening).
+    CantReach,
+    /// The Nexus server answered, and does not offer linking.
+    NoLinking,
+    /// The Nexus server refused this copy as too old: nothing comes back until it is updated.
+    TooOld,
+}
+
+impl ConnectReason {
+    pub fn words(self) -> &'static str {
+        words::connect(self)
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LineEffect {
@@ -530,6 +571,11 @@ pub(super) struct LiveLine {
     cancelled: Option<LineId>,
     terminal_closed: bool,
     shown: Option<LineStatus>,
+    // When the line was last lost after it had been ready, while it has not been ready since:
+    // a loss younger than `CONNECT_HOLD_MS` is not told in Connect (W28).
+    lost_at: Option<u64>,
+    // Whether that hold was in force when the status was last told.
+    held_told: Option<bool>,
 }
 
 /// Why a line ended or an open failed, for the back-off.
@@ -1468,11 +1514,64 @@ impl Client {
                 None => LineStatus::Unavailable,
             }
         };
-        if self.line.shown != Some(status) {
+        // A loss is held only while the line is reopening or opening again after it; Offline,
+        // away, a refusal or no linking are said for what they are.
+        match status {
+            LineStatus::Reopening | LineStatus::Opening if self.line.shown == Some(LineStatus::Ready) => self.line.lost_at = Some(at),
+            LineStatus::Reopening | LineStatus::Opening => {}
+            _ => self.line.lost_at = None,
+        }
+        // Told again when Connect's hold of a young loss ends, so that an app asks
+        // `connect_shows` then (W28).
+        let held = self.connect_held();
+        if self.line.shown != Some(status) || self.line.held_told != Some(held) {
             self.line.shown = Some(status);
+            self.line.held_told = Some(held);
             effects.push(LineEffect::Show { status, words: words::line(status) });
         }
     }
+
+    /// A loss of the line younger than `CONNECT_HOLD_MS` (W28).
+    fn connect_held(&self) -> bool {
+        self.line.lost_at.is_some_and(|lost| self.line.at_ms < lost.saturating_add(CONNECT_HOLD_MS))
+    }
+
+    /// What an app's Connect shows (W28): core's answer from the session and the line, the
+    /// same on the PC and the phone. `offline_here`: Offline mode as the app has it this
+    /// moment (core is told of it too, a step later).
+    pub fn connect_shows(&self, offline_here: bool) -> ConnectShows {
+        let Some(live) = self.live.as_ref().filter(|live| live.signed_in()) else { return ConnectShows::Hidden };
+        let Some(session) = self.app_session() else { return ConnectShows::Hidden };
+        // A different server answers at the address: the person is signed out of it.
+        if live.stranger {
+            return ConnectShows::Hidden;
+        }
+        if offline_here || session.offline {
+            return ConnectShows::Reason(ConnectReason::Offline);
+        }
+        if live.too_old.is_some() {
+            return ConnectShows::Reason(ConnectReason::TooOld);
+        }
+        if !session.verified {
+            return ConnectShows::Reason(if self.session_checking() { ConnectReason::Connecting } else { ConnectReason::CantReach });
+        }
+        if !self.line_supported() {
+            return ConnectShows::Reason(ConnectReason::NoLinking);
+        }
+        // A young loss (a local stall, a proxy dropping an idle line) keeps today's panel.
+        if self.connect_held() {
+            return ConnectShows::Linking;
+        }
+        match self.line.shown {
+            // The first open, or reopening after a loss: not a refusal's retry, which keeps
+            // today's panel as the refusal does.
+            Some(LineStatus::Opening) if !self.line.refused => ConnectShows::Reason(ConnectReason::Connecting),
+            Some(LineStatus::Reopening) => ConnectShows::Reason(ConnectReason::CantReach),
+            _ => ConnectShows::Linking,
+        }
+    }
+
+
 
     fn drive_host(&mut self, given: &Given, effects: &mut Vec<LineEffect>) {
         let at = self.line.at_ms;
@@ -1588,7 +1687,9 @@ impl Client {
         let hold = host.and_then(|host| self.owed_hold(host));
         let leave = host.filter(|host| host.status == LineJudging::Judging && host.closing.is_none())
             .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
-        [recheck, deadline, connection, self.line.reopen_at, self.line.reconcile_at,
+        // Connect's hold of a young loss ends (W28).
+        let held_until = self.line.lost_at.map(|lost| lost.saturating_add(CONNECT_HOLD_MS)).filter(|until| *until > at);
+        [recheck, deadline, connection, self.line.reopen_at, self.line.reconcile_at, held_until,
             self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave, hold]
             .into_iter().flatten().min()
     }

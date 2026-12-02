@@ -257,8 +257,9 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
     let second = opening(&drive(&mut client, 1_003, LineEvent::Tick { scope }));
     assert_ne!(first.line, second.line);
     upgrade(&mut client, second, 1_003);
-    let failed = drive(&mut client, 1_004, LineEvent::Closed { line: second.line });
-    assert_eq!(failed.next_ms, Some(3_004));
+    drive(&mut client, 1_004, LineEvent::Closed { line: second.line });
+    // (The line's next wake may be Connect's hold ending first, W28: the reopen's own due.)
+    assert_eq!(client.line_look().reopen_at, Some(3_004));
     let third = opening(&drive(&mut client, 3_004, LineEvent::Tick { scope }));
     assert!(matches!(client.waits_for_line(third, 3_004), Some(LineSend::Upgrade(_))));
     let busy = serde_json::to_vec(&Reply::<SignedOut>::Refused(Refusal::Busy { retry_after_seconds: account::Wait::new(9) })).unwrap();
@@ -466,8 +467,8 @@ fn retry_is_jittered_capped_and_cancelled_at_grace() {
     let mut time = 2;
     let mut current = open.line;
     for nominal in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
-        let lost = client.line_happened(LineEvent::Closed { line: current }, time, &with_random);
-        let due = lost.next_ms.unwrap();
+        client.line_happened(LineEvent::Closed { line: current }, time, &with_random);
+        let due = client.line_look().reopen_at.unwrap();
         assert!((nominal * 3 / 4..nominal).contains(&(due - time)));
         assert!(!opens(&drive(&mut client, due - 1, LineEvent::Tick { scope })));
         let retry = opening(&drive(&mut client, due, LineEvent::Tick { scope }));
@@ -781,8 +782,8 @@ fn short_ready_lines_keep_backing_off_and_a_minute_ready_resets_it() {
         ready(&mut client, permit, now);
         let drop = drive(&mut client, now + 20, LineEvent::Closed { line: permit.line });
         assert!(cancelled(&drop, permit.line));
-        assert_eq!(drop.next_ms, Some(now + 20 + delay));
-        now = drop.next_ms.unwrap();
+        assert_eq!(client.line_look().reopen_at, Some(now + 20 + delay));
+        now = client.line_look().reopen_at.unwrap();
         permit = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
     }
 
@@ -805,9 +806,9 @@ fn a_line_that_came_back_and_held_resets_the_back_off() {
     // A long outage: the line drops at once, again and again, and the delay grows.
     for delay in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000] {
         ready(&mut client, permit, now);
-        let drop = drive(&mut client, now + 20, LineEvent::Closed { line: permit.line });
-        assert_eq!(drop.next_ms, Some(now + 20 + delay));
-        now = drop.next_ms.unwrap();
+        drive(&mut client, now + 20, LineEvent::Closed { line: permit.line });
+        assert_eq!(client.line_look().reopen_at, Some(now + 20 + delay));
+        now = client.line_look().reopen_at.unwrap();
         permit = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
     }
     // It comes back and holds twenty seconds, then a short cut.
@@ -890,6 +891,9 @@ mod host_line_tests;
 
 #[path = "reopen_tests.rs"]
 mod reopen_tests;
+
+#[path = "connect_shows_tests.rs"]
+mod connect_shows_tests;
 
 #[path = "recheck_tests.rs"]
 mod recheck_tests;
