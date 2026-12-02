@@ -47,10 +47,14 @@ pub(super) struct HostSide {
     pub(super) stop_retry_at: std::cell::Cell<Option<u64>>,
     /// The line client's status, as the app last handed it (C25: "linking switched off").
     pub(super) line_status: Option<crate::nexus::client::LineStatus>,
-    /// The press last told "isn't answering": said once, so its words end after
-    /// `TROUBLE_MS` though the press is still out (C36). A late answer still replaces them.
-    pub(super) no_answer_said: std::cell::Cell<Option<Nonce>>,
+    /// The presses told "isn't answering" (their words were set): said once, so the words end
+    /// after `TROUBLE_MS` though the press is still out (C36, review MUST 2). A late answer still
+    /// replaces them. The last few; nonces are never reused.
+    pub(super) no_answer_said: std::cell::RefCell<VecDeque<Nonce>>,
 }
+
+/// How many presses told "isn't answering" are remembered (C36): far more than can be out.
+const NO_ANSWER_KEPT: usize = 8;
 
 /// A stop the player declined is tried again this long after.
 pub const STOP_RETRY_MS: u64 = 1_000;
@@ -336,7 +340,7 @@ impl LiveDevice {
         }
         let stop = self.host_rule_mut()?.stop_finished(act)?;
         self.sync_selection();
-        let said = stop.deliberate.then(|| LiveEffect::Say(words::MOVED_ELSEWHERE.into()));
+        let said = stop.deliberate.then(|| self.say_move(words::MOVED_ELSEWHERE.into(), None, "", Some(crate::link::notice::Reason::here("moved-elsewhere"))));
         Some((stop, said.into_iter().collect()))
     }
 
@@ -383,7 +387,7 @@ impl LiveDevice {
         }
         self.sync_selection();
         let name = from.and_then(|device| self.host.as_ref().and_then(|side| side.names.get(&device).cloned())).unwrap_or_default();
-        out.push(LiveEffect::Say(words::did_not_start_here(&name, self.here)));
+        out.push(self.say_move(words::did_not_start_here(&name, self.here), from, &name, Some(crate::link::notice::Reason::here("did-not-start"))));
     }
 
     /// When the move under way here must have sounded.
@@ -619,11 +623,8 @@ impl LiveDevice {
         let Some(side) = self.host.as_ref() else { return };
         // "Isn't answering" is said once for a press: at five seconds, or when the press's own
         // time limit ends, whichever comes first (C36). Its words then end after TROUBLE_MS.
-        if reply == Reply::NoAnswer {
-            if side.no_answer_said.get() == Some(press) {
-                return;
-            }
-            side.no_answer_said.set(Some(press));
+        if reply == Reply::NoAnswer && side.no_answer_said.borrow().contains(&press) {
+            return;
         }
         if reply != Reply::Done && side.moving_to.get().is_some_and(|(_, moving, _)| moving == press) {
             side.moving_to.set(None);
@@ -653,7 +654,17 @@ impl LiveDevice {
             return;
         }
         match side.rule.as_ref().and_then(|rule| rule.resolve(host, reply, starts)) {
-            Some(notice) => *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped, since_ms: None }),
+            Some(notice) => {
+                // Told: only where the words are actually set (review MUST 2).
+                if reply == Reply::NoAnswer {
+                    let mut said = side.no_answer_said.borrow_mut();
+                    if said.len() == NO_ANSWER_KEPT {
+                        said.pop_front();
+                    }
+                    said.push_back(press);
+                }
+                *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped, since_ms: None });
+            }
             None => {
                 let mut trouble = side.trouble.borrow_mut();
                 if trouble.as_ref().is_some_and(|shown| shown.press == press) {
@@ -733,9 +744,12 @@ impl LiveDevice {
 
     /// "Isn't answering" is still to be said for this press: its words are not showing and
     /// it has not been said for it (once a press, C36).
-    fn no_answer_due(&self, press: Nonce) -> bool {
+    pub(super) fn no_answer_due(&self, press: Nonce) -> bool {
         let Some(side) = self.host.as_ref() else { return false };
-        side.no_answer_said.get() != Some(press) && side.trouble.borrow().as_ref().is_none_or(|shown| shown.press != press)
+        // Only the newest start's words are ever shown; an older press is never due.
+        side.newest_press.get() == Some(press)
+            && !side.no_answer_said.borrow().contains(&press)
+            && side.trouble.borrow().as_ref().is_none_or(|shown| shown.press != press)
     }
 
     /// The five seconds of "isn't answering" (4.6): when the next one is due.
@@ -751,7 +765,10 @@ impl LiveDevice {
             .map(|press| press.pressed_ms.saturating_add(NO_ANSWER_MS));
         let words = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().and_then(|shown| shown.since_ms))
             .map(|since| since.saturating_add(TROUBLE_MS));
-        sent.chain(waiting).chain(words).min()
+        // While a take is under way nothing would be said (LATER 7): no deadline, rather than
+        // one left in the past; the take's own deadlines wake the device.
+        let quiet = self.take_under_way();
+        sent.chain(waiting).filter(|_| !quiet).chain(words).min()
     }
 
     /// One-host mode, on the poll: a press that starts music, sent to the host and not
@@ -851,7 +868,7 @@ impl LiveDevice {
         let handed = turn.player.handed();
         let name = self.peer(target).map(|peer| peer.name.clone()).unwrap_or_default();
         let Some((adopt, _)) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context) else {
-            return vec![LiveEffect::Say(words::cannot_play_there(&name))];
+            return vec![self.say_move(words::cannot_play_there(&name), Some(target.device), &name, Some(crate::link::notice::Reason::here("not-sendable")))];
         };
         let command = if facts.playing { Command::Adopt(adopt) } else { Command::AdoptPaused(adopt) };
         self.send_move(target, command, nonce, turn)
@@ -860,12 +877,12 @@ impl LiveDevice {
     fn send_move(&mut self, target: LivePeer, command: Command, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else { return Vec::new() };
         if !self.authorized(target, turn) {
-            return vec![LiveEffect::Say(words::gone(&name, self.here))];
+            return vec![self.say_move(words::gone(&name, self.here), Some(target.device), &name, Some(crate::link::notice::Reason::server("device-gone")))];
         }
         if let Some(theirs) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.speaks)
             && theirs != self.speaks()
         {
-            return vec![LiveEffect::Say(words::update_to_control(&name, theirs, self.here, true))];
+            return vec![self.say_move(words::update_to_control(&name, theirs, self.here, true), Some(target.device), &name, Some(crate::link::notice::Reason::here("needs-update")))];
         }
         let Some(against) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.against) else {
             return vec![LiveEffect::Say(words::LOOKING_FOR_IT.into())];

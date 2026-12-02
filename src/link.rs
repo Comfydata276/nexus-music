@@ -99,12 +99,32 @@ pub(crate) struct Link {
     /// its life is core's `Notes` (C36; W27's rules). The timer ends its reading time.
     note: RefCell<Notes>,
     note_timer: slint::Timer,
-    /// The last few refusals, as lines for Diagnostics' linking part (C36), newest last.
+    /// The signed-in account's last refusals, as lines for Diagnostics' linking part (C36),
+    /// newest last; read from and written to that account's own file (`refusals_path`).
     refusals: RefCell<VecDeque<String>>,
+    /// The file the refusals above belong to: the signed-in account's. None signed out.
+    refusals_file: RefCell<Option<std::path::PathBuf>>,
 }
 
-/// How many refusals Diagnostics keeps (C36).
-const REFUSALS_KEPT: usize = 5;
+/// How many refusals are kept for each account (C36 review M3).
+const REFUSALS_KEPT: usize = 20;
+
+/// The account's refusals file (C36 review M3): beside the settings, named for the account as
+/// its other files are, so another account's are never read.
+fn refusals_path(settings: &Path, backend: &str, account: u64) -> std::path::PathBuf {
+    settings.with_file_name(format!("link-refusals-{}.txt", config::person_folder(backend, account)))
+}
+
+/// The last `REFUSALS_KEPT` lines of a refusals file; one line each, as written.
+fn read_refusals(bytes: &[u8]) -> VecDeque<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(REFUSALS_KEPT)..].iter().map(|line| (*line).to_owned()).collect()
+}
+
+fn write_refusals(lines: &VecDeque<String>) -> Vec<u8> {
+    lines.iter().flat_map(|line| [line.as_str(), "\n"]).collect::<String>().into_bytes()
+}
 
 // Connect's notice and its life are core's (`nexus_core::link::notice`, C36; W27's rules).
 use nexus_core::link::notice::{NoteDo, Notes, Said};
@@ -135,6 +155,7 @@ impl Link {
             note: RefCell::default(),
             note_timer: slint::Timer::default(),
             refusals: RefCell::default(),
+            refusals_file: RefCell::default(),
         }
     }
 
@@ -575,6 +596,8 @@ impl Controller {
     /// A refusal core said (C36): one line in the trace, and kept for Diagnostics' linking
     /// part (on this PC only). Who decided it and its cause; the device by the name Connect
     /// shows; nothing else.
+    /// The trace line is written only in walking (debug) builds; the record the owner can send
+    /// is the account's refusals file, shown in Diagnostics (review M3).
     fn note_refusal(&self, said: &Said) {
         let Some(line) = said.refusal_line() else { return };
         crate::nexus::trace(format_args!("linking: {line}"));
@@ -584,6 +607,23 @@ impl Controller {
             refusals.pop_front();
         }
         refusals.push_back(format!("{at} {line}"));
+        // Whole or not at all, off the window's thread.
+        if let Some(path) = self.link.refusals_file.borrow().clone() {
+            let bytes = write_refusals(&refusals);
+            self.saver.write(path, move || Some(bytes));
+        }
+    }
+
+    /// The signed-in account's refusals file, read when it is not the one held (a sign-in, a
+    /// change of account, a sign-out): its own refusals are shown, another's never.
+    fn load_refusals(&self, scope: Option<nexus_core::nexus::client::AppScope>) {
+        let file = scope.map(|scope| refusals_path(&self.paths.settings, &scope.backend.to_hex(), scope.account.get()));
+        if *self.link.refusals_file.borrow() == file {
+            return;
+        }
+        let lines = file.as_ref().and_then(|path| std::fs::read(path).ok()).map(|bytes| read_refusals(&bytes)).unwrap_or_default();
+        *self.link.refusals.borrow_mut() = lines;
+        *self.link.refusals_file.borrow_mut() = file;
     }
 
     /// Does what `Notes` decided.
@@ -692,6 +732,10 @@ impl Controller {
             self.clear_link_note();
             self.link_let_go();
         }
+        // Another account's refusals go with it (review M1): this account's are read. Followed
+        // by the account itself, not the generation: the generation moves before the session is
+        // published (the C36 walk). The scope core gives here is the account itself.
+        self.load_refusals(account.map(|(scope, _)| scope));
         let global = self.ui.global::<ui::Linked>();
         let capability = account.and_then(|(_, capability)| capability);
         let available = capability == Some(true);
@@ -1125,7 +1169,9 @@ fn core_word(value: impl serde::Serialize) -> Option<String> {
 
 impl Controller {
     /// What Diagnostics says of linking (W25): how this build links, the line's state as
-    /// core last gave it, and whether the server judges. No account, device or secret.
+    /// core last gave it, and whether the server judges; then the signed-in account's last
+    /// refusals (C36), each with its time, who decided, a fixed cause word, and the other
+    /// device's name as the notice showed it (escaped). No account, address or secret.
     pub(crate) fn link_diagnostics(&self) -> String {
         let line = LINE_STATUS.get().and_then(core_word).unwrap_or_else(|| "off".into());
         if one_host() {
@@ -1141,7 +1187,12 @@ impl Controller {
 
     /// The last refusals, one a line, for Diagnostics' linking part (C36).
     fn refusals_text(&self) -> String {
-        self.link.refusals.borrow().iter().map(|line| format!("\nLast refusals: {line}")).collect::<Vec<_>>().join("")
+        let refusals = self.link.refusals.borrow();
+        if refusals.is_empty() {
+            return String::new();
+        }
+        let lines: String = refusals.iter().map(|line| format!("\n  {line}")).collect();
+        format!("\nLast refusals of moves (newest last):{lines}")
     }
 }
 
@@ -1503,6 +1554,23 @@ mod tests {
     use super::*;
     // W27's cases, unedited, now run against core's `Notes` (C36): the old and new agree.
     use nexus_core::link::notice::{MOVING_AT_MOST_MS, is_moving, reading_ms};
+
+    /// C36 review M3: each account has its own refusals file; it keeps the last twenty, one
+    /// line each, and reads back what it wrote.
+    #[test]
+    fn refusals_are_kept_per_account_the_last_twenty() {
+        let settings = Path::new("/profile/settings.json");
+        let mine = refusals_path(settings, "00ff", 7);
+        assert_ne!(mine, refusals_path(settings, "00ff", 8), "another account");
+        assert_ne!(mine, refusals_path(settings, "0aff", 7), "another server");
+        assert_eq!(mine.parent(), settings.parent());
+        let lines: VecDeque<String> = (0..25).map(|n| format!("2026-12-02 17:{n:02}:00 refused: \"Pocket\"; decided by the other device; cause busy")).collect();
+        let back = read_refusals(&write_refusals(&lines));
+        assert_eq!(back.len(), REFUSALS_KEPT);
+        assert_eq!(back.front().unwrap(), &lines[5]);
+        assert_eq!(back.back().unwrap(), &lines[24]);
+        assert!(read_refusals(b"").is_empty());
+    }
 
     #[test]
     fn a_notice_is_read_for_eight_seconds_and_longer_for_longer_words() {

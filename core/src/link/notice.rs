@@ -48,6 +48,7 @@ pub struct Reason {
     /// at; `already-so`: it answered that it was already so, which does not prove a move;
     /// `started-late`: it started after this device could stop by itself; `this-changed`:
     /// something else was chosen here meanwhile; `kept-playing`: this device did not stop).
+    /// The full list, with every sentence a move can end in, is in C36's report.
     pub cause: &'static str,
 }
 
@@ -55,6 +56,12 @@ impl Reason {
     /// The other device's stated cause.
     pub fn device(why: Why) -> Self {
         Reason { by: RefusedBy::Device, cause: why_word(why) }
+    }
+
+    /// The other device's own state, as it sent it (busy, not playing, an empty queue, no state
+    /// at all): its fact, read here.
+    pub fn device_state(cause: &'static str) -> Self {
+        Reason { by: RefusedBy::Device, cause }
     }
 
     pub fn server(cause: &'static str) -> Self {
@@ -115,7 +122,9 @@ impl Said {
             RefusedBy::Server => "the server",
             RefusedBy::Here => "this device",
         };
-        let name = if self.name.is_empty() { "a device".to_owned() } else { format!("\"{}\"", self.name) };
+        // Escaped: a name set on another device (a quote, a newline) cannot add or bend a line
+        // of a saved file (C36 review M3).
+        let name = if self.name.is_empty() { "a device".to_owned() } else { format!("{:?}", self.name) };
         Some(format!("refused: {name}; decided by {by}; cause {}", reason.cause))
     }
 }
@@ -266,6 +275,17 @@ impl Notes {
 /// answers, so the old and the new behaviour agree.
 #[cfg(test)]
 mod tests {
+    /// C36 review M3: a device's name with a quote or a newline stays inside one line.
+    #[test]
+    fn a_refusal_line_is_one_line_whatever_the_name() {
+        let mut said = Said::plain("x");
+        said.reason = Some(Reason::here("too-late"));
+        said.name = "Sam's \"Pixel\"\nrefused: \"Fake\"".to_owned();
+        let line = said.refusal_line().unwrap();
+        assert!(!line.contains('\n'), "{line}");
+        assert_eq!(line, r#"refused: "Sam's \"Pixel\"\nrefused: \"Fake\""; decided by this device; cause too-late"#);
+    }
+
     use super::*;
     use crate::link::words;
 

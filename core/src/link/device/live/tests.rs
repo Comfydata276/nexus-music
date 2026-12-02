@@ -1416,8 +1416,27 @@ fn a_refused_move_records_who_refused_and_why() {
         let effects = giver.receive(&taker.own, reply, NOW + START_MS);
         let words = effects.iter().find_map(|effect| match effect { LiveEffect::Say(words) => Some(words.clone()), _ => None }).unwrap();
         let said = giver.device.said(&words);
-        let reason = said.reason.expect("a refusal's reason");
-        eprintln!("taker refuses {taker_refuses}: {words:?} -> {reason:?}");
-        assert!(matches!(reason.by, RefusedBy::Device | RefusedBy::Here), "{reason:?}");
+        // Either way the taker answers `cannot` (one that loaded and never sounded says so
+        // too): the other device decided, and the record says exactly that.
+        assert_eq!(said.reason, Some(Reason::device(Why::Cannot)), "taker refuses {taker_refuses}: {words:?}");
+        assert_eq!(said.reason.unwrap().by, RefusedBy::Device);
     }
+}
+
+/// C36 review LATER 7: two notices with the same words in one batch (two devices both named
+/// "Pixel 8") keep their own records, taken in the order said.
+#[test]
+fn two_notices_with_the_same_words_keep_their_own_records() {
+    use crate::link::notice::Reason;
+    let (giver, _) = pair();
+    let words = "Pixel 8 couldn't play that. Still playing here.".to_owned();
+    let first = DeviceId::new(41).unwrap();
+    let second = DeviceId::new(42).unwrap();
+    let mut device = giver.device;
+    device.say_move(words.clone(), Some(first), "Pixel 8", Some(Reason::here("too-late")));
+    device.say_move(words.clone(), Some(second), "Pixel 8", Some(Reason::device(Why::Busy)));
+    let one = device.said(&words);
+    let two = device.said(&words);
+    assert_eq!((one.about, one.reason), (Some(first), Some(Reason::here("too-late"))));
+    assert_eq!((two.about, two.reason), (Some(second), Some(Reason::device(Why::Busy))));
 }
