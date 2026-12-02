@@ -1,2 +1,5 @@
 /target
 /dist
+# Compiled Python from the test rigs: they embed the path of the machine that made them.
+__pycache__/
+*.pyc
