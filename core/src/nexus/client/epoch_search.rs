@@ -238,6 +238,7 @@ struct Wire {
 struct Origin {
     epoch: u64,
     confirmed: Option<BackendId>,
+    heard_at: u64,
     pending_ending: Option<Call>,
     hellos: std::collections::VecDeque<u64>,
 }
@@ -273,7 +274,7 @@ struct Search {
     next_request: u64,
     history: Vec<String>,
     errors: Vec<(&'static str, String)>,
-    covered: [usize; 8],
+    covered: [usize; 9],
 }
 
 impl Search {
@@ -282,7 +283,7 @@ impl Search {
             rig: rig(), rng: RandomSteps(seed.wrapping_mul(0x9e3779b97f4a7c15)),
             origins: Default::default(), wire: Vec::new(), line: None, legacy_line: false,
             online: true, offline: false, next_request: 0,
-            history: Vec::new(), errors: Vec::new(), covered: [0; 8],
+            history: Vec::new(), errors: Vec::new(), covered: [0; 9],
         }
     }
 
@@ -446,11 +447,14 @@ impl Search {
         let pending = model.pending_ending;
         if live && ask.call == Call::Hello && current {
             model.confirmed = Some(stamp.unwrap_or(ours));
+            model.heard_at = self.rig.now;
         } else if live && (stamp == Some(other) || (stamp.is_none() && (ending || ask.call == Call::Note))) {
             model.boundary();
             if stamp.is_none() {
                 model.pending_ending = Some(ask.call);
             }
+        } else if live && current && ask.target.is_some() {
+            model.heard_at = self.rig.now;
         }
         let out = self.event(Happened::Answered { ask: ask.id, status, body: AnswerBody::new(body).with_backend(stamp) });
         self.check(!self.rig.client.knows_ask(ask.id), "P6 answered ask retired");
@@ -546,6 +550,7 @@ impl Search {
                     self.check(authorized, "P1 upgrade needs current origin confirmation");
                     if action == 27 {
                         self.legacy_line = true;
+                        self.origins[origin].heard_at = self.rig.now;
                         self.covered[5] += 1;
                         self.line(LineEvent::Upgraded { line: permit.line });
                     } else {
@@ -583,9 +588,26 @@ impl Search {
             }
             _ => {
                 // Some replies are never delivered. Step to and across a live deadline too.
-                let jump = match self.rng.pick(5) { 0 => 18_000, 1 => 1_007, _ => 137 };
+                let jump = match self.rng.pick(5) {
+                    0 => 18_000,
+                    1 => 1_007,
+                    4 if action == 35 => 5 * 60_000 + 1,
+                    _ => 137,
+                };
                 self.rig.now += jump;
+                let expired = self.origins.each_mut().map(|origin| {
+                    let quiet = origin.confirmed.is_some() && self.rig.now - origin.heard_at > 5 * 60_000;
+                    if quiet {
+                        origin.boundary();
+                        self.covered[8] += 1;
+                    }
+                    quiet
+                });
                 self.event(Happened::Wake);
+                for (origin, expired) in ORIGINS.into_iter().zip(expired) {
+                    self.check(!expired || self.rig.client.confirmed(origin).is_none(),
+                        "P1 quiet origin loses confirmation after five minutes");
+                }
             }
         }
     }
@@ -594,7 +616,7 @@ impl Search {
 #[test]
 fn origin_confirmation_search() {
     let mut errors = std::collections::BTreeMap::new();
-    let mut covered = [0; 8];
+    let mut covered = [0; 9];
     for seed in 1..=1_200 {
         let mut search = Search::new(seed);
         search.start(seed as usize % 3);
@@ -611,7 +633,7 @@ fn origin_confirmation_search() {
         }
         for (sum, count) in covered.iter_mut().zip(search.covered) { *sum += count; }
     }
-    eprintln!("epoch search: 1,200 × 80; foreign password/sign-in, old password, legacy verdict, resume, legacy/foreign upgrade, legacy End: {covered:?}");
+    eprintln!("epoch search: 1,200 × 80; foreign password/sign-in, old password, legacy verdict, resume, legacy/foreign upgrade, legacy End, quiet expiries: {covered:?}");
     assert!(covered.into_iter().all(|count| count > 0), "missing search coverage: {covered:?}");
     for (property, (seed, trace)) in &errors {
         eprintln!("{property}, seed {seed}: {trace}");
