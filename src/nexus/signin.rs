@@ -119,8 +119,14 @@ impl Machine {
     }
 }
 
+/// How many times the line's clock found its wake still due after a step and held back (a
+/// fault in core's next time, C37): shown in Diagnostics' linking part when not zero.
+pub(super) static LINE_CLOCK_HELD_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn line_clock() {
     let mut machine = machine();
+    // Within one occurrence of a wake left due: said once, until the wake moves on.
+    let mut held_back = false;
     while !NOT_KEPT.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst) {
         let wake = machine.line.as_ref().and_then(live::Driver::wake);
         if let Some((scope, at)) = wake {
@@ -130,8 +136,17 @@ fn line_clock() {
                 // A wake that a step leaves due again (a fault in core's next time: C37's walk
                 // froze the app on one) is not driven again at once with the machine held: the
                 // lock is let go for a moment, so the asks and the window go on meanwhile.
+                // Then the step is driven again 250 ms later, and every 250 ms while the wake
+                // stays due: a fault of this kind shows as a slow line, one trace line per
+                // occurrence and a count in Diagnostics, never as a busy loop.
                 if machine.line.as_ref().and_then(live::Driver::wake).is_some_and(|(_, again)| again <= live::now_ms()) {
+                    if !std::mem::replace(&mut held_back, true) {
+                        LINE_CLOCK_HELD_BACK.fetch_add(1, Ordering::Relaxed);
+                        super::trace(format_args!("linking: the line's wake was still due after a step (a fault in core's next time); driven every 250 ms until it moves"));
+                    }
                     machine = LINE_WAKE.wait_timeout(machine, Duration::from_millis(250)).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+                } else {
+                    held_back = false;
                 }
                 continue;
             }

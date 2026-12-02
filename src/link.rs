@@ -1257,12 +1257,14 @@ impl Controller {
 
     /// The last refusals, one a line, for Diagnostics' linking part (C36).
     fn refusals_text(&self) -> String {
+        let held = crate::nexus::line_clock_held_back();
+        let held = if held == 0 { String::new() } else { format!("\nLine clock held back on a wake left due: {held} times (a fault: please send Diagnostics)") };
         let refusals = self.link.refusals.borrow();
         if refusals.is_empty() {
-            return String::new();
+            return held;
         }
         let lines: String = refusals.iter().map(|line| format!("\n  {line}")).collect();
-        format!("\nLast refusals (moves, and the linking connection), newest last:{lines}")
+        format!("{held}\nLast refusals (moves, and the linking connection), newest last:{lines}")
     }
 }
 
