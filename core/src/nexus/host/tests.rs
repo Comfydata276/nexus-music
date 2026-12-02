@@ -804,27 +804,20 @@ fn line_3_a_different_activation_of_the_host() {
 }
 
 #[test]
-fn a_late_report_of_the_hosts_older_activation_does_not_replace_it() {
+fn the_hosts_report_number_orders_activations_even_when_the_times_tie() {
     let mut rig = Rig::hosted("AB", 'A', s(10));
     let delayed = rig.sound('A', &sounding(1).at(s(10)));
-    assert_eq!(rig.report('A', quiet(2).at(s(20))), d(3, Hosts));
+    assert_eq!(rig.report('A', quiet(2).at(s(10))), d(3, Hosts));
     let seat = rig.seat();
     let words = rig.words_to('B').len();
-    assert_eq!(rig.send('A', delayed), d(0, Nothing), "the line's sequence fence");
-    assert_eq!(rig.report('A', sounding(1).at(s(10))), d(3, Nothing), "older start with a higher sequence");
-    assert_eq!(rig.report('A', holding(3).at(s(20))), d(3, Nothing), "equal start time");
-    assert_eq!(rig.report('A', sounding(3)), d(3, Nothing), "unknown start time");
+    assert_eq!(rig.send('A', delayed), d(0, Nothing));
     assert_eq!(rig.seat(), seat);
     assert_eq!(rig.words_to('B').len(), words);
     assert_eq!(rig.word('A').act, Some(act('A', 2)));
-}
 
-#[test]
-fn a_known_new_start_replaces_the_hosts_activation_with_unknown_age() {
-    let mut rig = Rig::new("AB");
-    assert_eq!(rig.report('A', sounding(1)), d(5, Hosts));
-    assert_eq!(rig.report('A', quiet(2).at(s(20))), d(3, Hosts));
-    assert_eq!(rig.host(), Some(('A', 2)));
+    assert_eq!(rig.report('A', sounding(3)), d(3, Hosts));
+    assert_eq!(rig.seat().start, None);
+    assert_eq!(rig.word('B').act, Some(act('A', 3)));
 }
 
 #[test]

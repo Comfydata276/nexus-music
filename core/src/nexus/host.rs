@@ -368,14 +368,13 @@ impl Kept {
                 }
                 return decided(2, Outcome::Nothing);
             }
-            // 3. The host's newer activation takes its place as reported. If it is
-            // quiet, its quiet time starts now, just as for a paused take.
+            // 3. Reports on the host's line have already passed the sequence fence.
+            // Its next activation takes the seat as reported, even when quiet.
             return match sound.act {
-                Some(act) if later(start, seat.start) => {
+                Some(act) => {
                     self.take(device, line, session, sound, act, start, now, tell);
                     decided(3, Outcome::Host)
                 }
-                Some(_) => decided(3, Outcome::Nothing),
                 None => {
                     self.vacate(tell);
                     decided(3, Outcome::Nobody)
