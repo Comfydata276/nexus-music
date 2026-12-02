@@ -23,7 +23,7 @@ use nexus_core::link::{
 };
 use nexus_core::nexus::{
     account::{DeviceId, DeviceKind},
-    client::{DeviceRow, HostLineEffect, LineEffect, LineEvent},
+    client::{ConnectReason, ConnectShows, DeviceRow, HostLineEffect, LineEffect, LineEvent},
     line::{Act, Nonce, PlaceList},
 };
 use nexus_core::requests::{AlbumRef, Library, SongRef};
@@ -104,6 +104,13 @@ pub(crate) struct Link {
     refusals: RefCell<VecDeque<String>>,
     /// The file the refusals above belong to: the signed-in account's. None signed out.
     refusals_file: RefCell<Option<std::path::PathBuf>>,
+}
+
+/// Offline mode switched on while steering another device (W28, M3): with the one-host switch
+/// off, the device is let go of, as "Stop steering" does, so that coming back online starts
+/// with nothing steered. One-host mode has no steering to drop (the host is the music's).
+fn offline_lets_go(shows: ConnectShows, one_host: bool, steering: bool) -> bool {
+    shows == ConnectShows::Reason(ConnectReason::Offline) && !one_host && steering
 }
 
 /// How many refusals are kept for each account (C36 review M3).
@@ -741,10 +748,37 @@ impl Controller {
         let available = capability == Some(true);
         global.set_available(available);
         global.set_on(available);
-        if !available {
-            global.set_open(false);
+        // Connect stays, and says why when it can't link (W28): core's answer.
+        let shows = self.link_connect_reason();
+        let steering = self.link.device.as_ref().is_some_and(|device| device.borrow().selected_peer().is_some());
+        if offline_lets_go(shows, one_host(), steering) {
             self.link_let_go();
         }
+        if !available {
+            // Connect stays open to say why; with nobody signed in, or a different server at the
+            // address, there is no Connect.
+            if shows == ConnectShows::Hidden {
+                global.set_open(false);
+            }
+            self.link_let_go();
+        }
+    }
+
+    /// Connect's reason alone, as core says it (W28): drawn on any change of what core knows,
+    /// a flip of its `checking` among them. Lets go of nothing and drops no notice.
+    pub(crate) fn link_connect_reason(&self) -> ConnectShows {
+        if !enabled() {
+            return ConnectShows::Hidden;
+        }
+        let shows = crate::nexus::connect_shows(self.settings.borrow().offline);
+        let reason = match shows {
+            ConnectShows::Reason(reason) => Some(reason),
+            _ => None,
+        };
+        let global = self.ui.global::<ui::Linked>();
+        global.set_unlinked(reason.map_or("", ConnectReason::words).into());
+        global.set_unlinked_offline(reason == Some(ConnectReason::Offline));
+        shows
     }
 
     pub(crate) fn link_devices(self: &Rc<Self>, devices: &[DeviceRow]) {
@@ -769,6 +803,9 @@ impl Controller {
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });
         linked.on_stop_steering(|| { crate::controller::with(Controller::link_let_go); });
+        // Connect in Offline mode: the offline chip's "Turn off offline mode", the same path as
+        // the Settings switch.
+        linked.on_offline_off(|| { crate::controller::with(|ctl| ctl.switch_offline(false)); });
         linked.on_play_here(|| {
             crate::controller::with(|ctl| ctl.clear_link_note());
             crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
@@ -1578,6 +1615,19 @@ mod tests {
         let long = "That hadn't reached Pocket Phone when checked. Still playing here; Pocket Phone may yet start.";
         assert_eq!(reading_ms(long), 3_000 + 80 * long.chars().count() as u64);
         assert_eq!(reading_ms(&"word ".repeat(100)), 20_000);
+    }
+
+    /// W28, M3: Offline switched on while steering lets go of the device (steer mode only).
+    #[test]
+    fn offline_switched_on_while_steering_lets_go_of_the_device() {
+        let offline = ConnectShows::Reason(ConnectReason::Offline);
+        assert!(offline_lets_go(offline, false, true));
+        assert!(!offline_lets_go(offline, false, false), "nothing steered");
+        assert!(!offline_lets_go(offline, true, true), "one-host: no steering to drop");
+        for other in [ConnectShows::Hidden, ConnectShows::Linking, ConnectShows::Reason(ConnectReason::CantReach),
+            ConnectShows::Reason(ConnectReason::Connecting), ConnectShows::Reason(ConnectReason::TooOld)] {
+            assert!(!offline_lets_go(other, false, true), "{other:?}");
+        }
     }
 
     const PHONE: u64 = 7;

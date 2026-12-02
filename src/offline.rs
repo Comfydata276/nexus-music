@@ -205,6 +205,9 @@ impl Controller {
         // comes to say something else.
         self.close_stale_offline_menu();
         self.ui.global::<ui::Settings>().set_offline(manual);
+        // Connect says why linking can't work while offline or out of reach (W28). Posted: this
+        // is also reached from inside the Nexus component's own work.
+        crate::controller::post(|ctl| ctl.link_account());
         // Songs that can't be played right now are shown dimmed.
         self.rebuild_tracks();
         self.sync_queue();

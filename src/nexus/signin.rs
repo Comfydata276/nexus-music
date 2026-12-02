@@ -224,6 +224,11 @@ pub(super) fn link_account() -> Option<(core::AppScope, Option<bool>)> {
     Some((session.scope, session.verified.then(|| machine.client.line_supported())))
 }
 
+/// What Connect shows, as core says (W28).
+pub(super) fn connect_shows(offline_here: bool) -> core::ConnectShows {
+    machine().client.connect_shows(offline_here)
+}
+
 pub(super) fn link_has_peer(peer: nexus_core::link::device::LivePeer, now_ms: u64) -> bool {
     if !line_io_allowed() {
         return false;

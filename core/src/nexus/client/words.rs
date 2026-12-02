@@ -270,6 +270,18 @@ pub(super) fn devices(devices: Devices) -> String {
     }
 }
 
+/// What an app's Connect says when it can't link (W28).
+pub(super) fn connect(reason: super::ConnectReason) -> &'static str {
+    use super::ConnectReason::*;
+    match reason {
+        Offline => "Offline mode is on. Linking is paused.",
+        Connecting => "Connecting to your Nexus server…",
+        CantReach => "Can't reach your Nexus server. Linking comes back by itself when it can.",
+        NoLinking => line(super::LineStatus::Unsupported),
+        TooOld => "This copy of Nexus Music is too old for your Nexus server. Update it.",
+    }
+}
+
 pub(super) fn line(status: super::LineStatus) -> &'static str {
     use super::LineStatus::*;
     match status {
@@ -280,5 +292,20 @@ pub(super) fn line(status: super::LineStatus) -> &'static str {
         Opening => "Connecting to your devices…",
         Ready => "Connected to your devices.",
         Unavailable | Reopening => "Device linking is unavailable. Your shared settings and saved queue can still sync when your Nexus server is reachable.",
+    }
+}
+
+#[cfg(test)]
+mod connect_tests {
+    use super::super::ConnectReason;
+
+    /// W28: one sentence for each reason Connect can't link, read by the PC and the phone.
+    #[test]
+    fn each_reason_connect_cannot_link_has_its_sentence() {
+        assert_eq!(ConnectReason::Offline.words(), "Offline mode is on. Linking is paused.");
+        assert_eq!(ConnectReason::Connecting.words(), "Connecting to your Nexus server…");
+        assert_eq!(ConnectReason::CantReach.words(), "Can't reach your Nexus server. Linking comes back by itself when it can.");
+        assert_eq!(ConnectReason::NoLinking.words(), "This Nexus server does not offer device linking.");
+        assert_eq!(ConnectReason::TooOld.words(), "This copy of Nexus Music is too old for your Nexus server. Update it.");
     }
 }

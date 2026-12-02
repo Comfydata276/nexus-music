@@ -712,7 +712,8 @@ fn a_line_that_keeps_dying_young_backs_off_and_one_that_lives_resets_it() {
     for _ in 0..8 {
         ready(&mut client, permit, now);
         let cut = now + 10_000;
-        let due = drive(&mut client, cut, LineEvent::Closed { line: permit.line }).next_ms.unwrap();
+        drive(&mut client, cut, LineEvent::Closed { line: permit.line });
+        let due = client.line_look().reopen_at.unwrap();
         gaps.push(due - cut);
         now = due;
         permit = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
@@ -724,22 +725,25 @@ fn a_line_that_keeps_dying_young_backs_off_and_one_that_lives_resets_it() {
     ready(&mut client, permit, now);
     text(&mut client, permit.line, now + line::HEARTBEAT_MS, HEARTBEAT);
     let cut = now + line::REOPEN_STABLE_MS;
-    let due = drive(&mut client, cut, LineEvent::Closed { line: permit.line }).next_ms.unwrap();
+    drive(&mut client, cut, LineEvent::Closed { line: permit.line });
+    let due = client.line_look().reopen_at.unwrap();
     assert_eq!(due - cut, line::REOPEN_FIRST_MS);
     permit = opening(&drive(&mut client, due, LineEvent::Tick { scope }));
     ready(&mut client, permit, due);
     let cut = due + 10_000;
-    let due = drive(&mut client, cut, LineEvent::Closed { line: permit.line }).next_ms.unwrap();
+    drive(&mut client, cut, LineEvent::Closed { line: permit.line });
+    let due = client.line_look().reopen_at.unwrap();
     assert_eq!(due - cut, line::REOPEN_FIRST_MS, "the first young death after one that lived");
     permit = opening(&drive(&mut client, due, LineEvent::Tick { scope }));
     ready(&mut client, permit, due);
     let cut = due + 10_000;
-    let due = drive(&mut client, cut, LineEvent::Closed { line: permit.line }).next_ms.unwrap();
+    drive(&mut client, cut, LineEvent::Closed { line: permit.line });
+    let due = client.line_look().reopen_at.unwrap();
     assert_eq!(due - cut, 2_000, "the second");
     // The reopen fails before Ready (the server is restarting): the series goes on from there.
     permit = opening(&drive(&mut client, due, LineEvent::Tick { scope }));
-    let (failed, update) = fail(&mut client, scope, permit, due, Fails::Dropped);
-    assert_eq!(update.next_ms.unwrap() - failed, 4_000);
+    let (failed, _) = fail(&mut client, scope, permit, due, Fails::Dropped);
+    assert_eq!(client.line_look().reopen_at.unwrap() - failed, 4_000);
 }
 
 /// C28, review 2: a refusal that will not change by itself (a proxy's 403 or a 401 the client

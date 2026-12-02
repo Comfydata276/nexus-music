@@ -110,6 +110,10 @@ export component TextButton inherits Rectangle {
     in property <bool> busy;
     in property <bool> keyboard;
     callback clicked;
+    // The keyboard came to the button, or left it (for a window that must take it back if the
+    // button goes while it has it).
+    callback keys-gained();
+    callback keys-lost();
 
     height: 40px;
     min-width: label.preferred-width + (self.compact ? 28px : 40px) + (self.busy ? 25px : 0px);
@@ -138,6 +142,8 @@ export component TextButton inherits Rectangle {
             }
             return reject;
         }
+        focus-gained(reason) => { root.keys-gained(); }
+        focus-lost(reason) => { root.keys-lost(); }
     }
 
     touch := TouchArea {

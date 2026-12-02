@@ -300,7 +300,8 @@ export component ToastOverlay inherits Rectangle {
     // Room for the action ("Undo") beside the words, when there is one.
     property <length> action-width: Toast.action == "" ? 0px : action.preferred-width + 28px;
     in property <length> available-width: 560px;
-    height: Toast.wrap-note ? max(44px, label.preferred-height + 20px) : 44px;
+    // Words that do not fit wrap, to three lines at most, then "…" (W28): every toast alike.
+    height: max(44px, min(label.preferred-height, three-lines.preferred-height) + 20px);
     width: min(label.preferred-width + 40px + self.action-width, self.available-width);
     border-radius: 22px;
     background: Theme.text;
@@ -313,15 +314,27 @@ export component ToastOverlay inherits Rectangle {
 
     label := Text {
         x: 20px;
+        y: 10px;
         width: parent.width - 40px - root.action-width;
+        // The toast's height less its padding: three lines at most, then "…".
+        height: parent.height - 20px;
         text: Toast.text;
         color: Theme.base;
         font-size: 14px;
         font-weight: 600;
         horizontal-alignment: center;
-        vertical-alignment: center;
-        wrap: Toast.wrap-note ? word-wrap : no-wrap;
-        overflow: Toast.wrap-note ? clip : elide;
+        // More than three lines: the first three, then "…".
+        vertical-alignment: self.preferred-height > three-lines.preferred-height ? top : center;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+
+    // The height of three lines of the toast's words.
+    three-lines := Text {
+        visible: false;
+        text: "x\nx\nx";
+        font-size: 14px;
+        font-weight: 600;
     }
 
     Rectangle {
