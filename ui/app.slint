@@ -337,14 +337,6 @@ export component MainWindow inherits Window {
             root.take-keys();
         }
     }
-    // Signed in, past any notice: the sign-in screen or the notice, which had the keyboard, is
-    // gone, and the window takes it, so that Escape and the shortcuts work at once (W28).
-    property <bool> library-shown: App.signed-in && !App.show-sign-in && App.nexus-notice == "";
-    changed library-shown => {
-        if self.library-shown {
-            root.take-keys();
-        }
-    }
     // Connect's "Turn off offline mode" goes once it has acted (W28): if it had the keyboard,
     // the window would be left with none.
     property <bool> unlinked-offline: Linked.unlinked-offline;
