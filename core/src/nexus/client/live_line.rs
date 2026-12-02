@@ -1492,10 +1492,12 @@ impl Client {
                 None => LineStatus::Unavailable,
             }
         };
+        // A loss is held only while the line is reopening or opening again after it; Offline,
+        // away, a refusal or no linking are said for what they are.
         match status {
-            LineStatus::Ready => self.line.lost_at = None,
-            _ if self.line.shown == Some(LineStatus::Ready) => self.line.lost_at = Some(at),
-            _ => {}
+            LineStatus::Reopening | LineStatus::Opening if self.line.shown == Some(LineStatus::Ready) => self.line.lost_at = Some(at),
+            LineStatus::Reopening | LineStatus::Opening => {}
+            _ => self.line.lost_at = None,
         }
         // Told again when Connect's hold of a young loss ends, so that an app asks
         // `connect_shows` then (W28).
