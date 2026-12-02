@@ -196,14 +196,19 @@ pub fn is_installer(name: &str) -> bool {
     WINDOWS.looks_like_file(name)
 }
 
+/// The largest version code Android accepts.
+pub const ANDROID_MAX_VERSION_CODE: u32 = 2_100_000_000;
+
 /// The phone's version code for a version: major x 1,000,000 + minor x 1,000 + patch. None
-/// when the minor or patch is 1,000 or more (it would collide) or it does not fit. The
-/// phone's build computes the same number, and checks a downloaded APK's code is this one.
+/// when the minor or patch is 1,000 or more (it would collide), or the code is above Android's
+/// limit (`ANDROID_MAX_VERSION_CODE`: such a release could never be installed, and offering it
+/// would hide the real ones). The phone's build computes the same number, and checks a
+/// downloaded APK's code is this one. Windows never asks for one.
 pub fn version_code((major, minor, patch): Version) -> Option<u32> {
     if minor >= 1_000 || patch >= 1_000 {
         return None;
     }
-    major.checked_mul(1_000_000)?.checked_add(minor * 1_000 + patch)
+    major.checked_mul(1_000_000)?.checked_add(minor * 1_000 + patch).filter(|code| *code <= ANDROID_MAX_VERSION_CODE)
 }
 
 /// One asset of a release as GitHub lists it.
@@ -1100,8 +1105,12 @@ mod project_tests {
     fn version_codes_and_a_tag_without_one_is_passed_over() {
         assert_eq!(version_code((0, 9, 2)), Some(9_002));
         assert_eq!(version_code((1, 2, 3)), Some(1_002_003));
-        assert_eq!(version_code((4294, 967, 295)), Some(u32::MAX));
-        assert_eq!(version_code((4294, 967, 296)), None, "one more does not fit");
+        // Android's largest version code is 2,100,000,000: a tag above it (v2200.0.0) would be
+        // offered and refused for ever, hiding real releases (the updater's review).
+        assert_eq!(version_code((2100, 0, 0)), Some(ANDROID_MAX_VERSION_CODE));
+        assert_eq!(version_code((2100, 0, 1)), None, "above Android's limit");
+        assert_eq!(version_code((2200, 0, 0)), None);
+        assert_eq!(version_code((4294, 967, 295)), None);
         assert_eq!(version_code((0, 1000, 0)), None);
         assert_eq!(version_code((0, 1, 1000)), None);
         assert_eq!(version_code((4295, 0, 0)), None, "does not fit");

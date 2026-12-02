@@ -205,6 +205,10 @@ pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, Opt
 }
 
 /// What Connect shows, as core says (W28): hidden, today's panel, or why it can't link.
+pub(crate) fn line_refusal() -> Option<nexus_core::nexus::client::LineRefusal> {
+    signin::line_refusal()
+}
+
 pub(crate) fn connect_shows(offline_here: bool) -> nexus_core::nexus::client::ConnectShows {
     signin::connect_shows(offline_here)
 }
