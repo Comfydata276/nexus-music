@@ -137,7 +137,8 @@ impl World {
                     self.hellos.push(ask.id);
                     self.asked.push(self.now);
                     self.asked_now += 1;
-                } else {
+                } else if ask.authorization.is_some() {
+                    // A note uses its own credential and cannot end the active session.
                     self.calls.push(ask.id);
                 }
             }

@@ -57,7 +57,10 @@ fn start_as(client: &mut Client, account: u64, supports_live: bool, kind: Device
     for state in client.origins.values_mut() {
         state.next_hello = 0;
     }
-    let effects = start_saved_as(client, account, kind);
+    let mut effects = start_saved_as(client, account, kind);
+    if !client.app_session().unwrap().verified && !effects.iter().any(|thing| matches!(thing, Do::Ask(ask) if ask.url.ends_with(proto::HELLO))) {
+        effects.extend(client.happened_with_line(Happened::Wake, client.line_clock(), &given()).things);
+    }
     if let Some(ask) = effects.iter().find_map(|effect| match effect {
         Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
         _ => None,
@@ -798,13 +801,13 @@ fn ordinary_hello_offline_and_network_calls_drive_status_and_the_next_wake() {
     let down = client.happened_with_line(Happened::Network { up: false }, 1_030, &given());
     assert!(cancelled(&down, second.line));
     // Any previously sent HTTP request retains its finite collection deadline.
-    assert!(down.next_ms.is_none_or(|at| at > 1_030));
+    assert_eq!(down.next_ms, Some(1_021 + CALL_WITHIN_MS + DISPATCH_ROOM_MS));
     // C37 (M3): the network back after a real loss: the hello first, the line on its answer.
     let up = client.happened_with_line(Happened::Network { up: true }, 2_021, &given());
     assert!(!opens(&up));
     let up = confirm(&mut client, 2_021, up);
     assert_ne!(opening(&up).line, second.line);
-    assert!(up.next_ms.is_some_and(|at| at <= 2_021 + line::OPEN_WITHIN_MS));
+    assert_eq!(up.next_ms, Some(2_021 + line::OPEN_WITHIN_MS));
 }
 
 #[test]
@@ -1000,7 +1003,7 @@ fn c37_a_lost_line_reopens_only_after_a_fresh_check() {
     // Its failure: the opening's failure, on the line's back-off (as a failed open would be).
     client.happened_with_line(Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } }, due + 5, &given());
     let next = client.line_look().reopen_at.expect("the back-off goes on");
-    assert!(next > due + 5 && next - (due + 5) <= 2 * line::REOPEN_FIRST_MS + 1_000, "{next} after {due}");
+    assert_eq!(next, due + 5 + 2 * line::REOPEN_FIRST_MS);
     // Next time: ours answers, and the line opens in that same step.
     let again = drive_raw(&mut client, next, LineEvent::Tick { scope });
     let (check, _) = hello_in(&again).expect("asked again");
