@@ -527,14 +527,12 @@ fn the_away_host_returns_as_it_reports() {
 
 #[test]
 fn an_away_host_that_returns_with_nothing_is_nobody() {
-    for back in [nothing(), quiet(2)] {
-        let mut rig = Rig::hosted("AB", 'A', s(5));
-        rig.close('A', Cause::Transport, 0);
-        rig.open('A');
-        assert_eq!(rig.report('A', back), d(3, Nobody));
-        assert_eq!(rig.host(), None, "at once, not after fifteen minutes");
-        rig.told('B', None, 0);
-    }
+    let mut rig = Rig::hosted("AB", 'A', s(5));
+    rig.close('A', Cause::Transport, 0);
+    rig.open('A');
+    assert_eq!(rig.report('A', nothing()), d(3, Nobody));
+    assert_eq!(rig.host(), None, "at once, not after fifteen minutes");
+    rig.told('B', None, 0);
 }
 
 #[test]
@@ -783,7 +781,9 @@ fn line_3_a_different_activation_of_the_host() {
     rig.at(s(20));
     assert_eq!(rig.report('A', holding(3).at(s(18))), d(3, Hosts));
     assert_eq!((rig.seat().sounding, rig.seat().quiet_since), (false, Some(s(20))));
-    assert_eq!(rig.report('A', quiet(4)), d(3, Nobody));
+    assert_eq!(rig.report('A', quiet(4)), d(3, Nothing));
+    assert_eq!(rig.host(), Some(('A', 3)));
+    assert_eq!(rig.report('A', nothing()), d(3, Nobody));
 }
 
 #[test]
@@ -1116,16 +1116,9 @@ fn a_paused_take_does_not_renew_itself_past_its_fifteen_minutes() {
     assert_eq!(rig.report('P', sounding(1)), d(5, Hosts));
 }
 
-/// W32 (found by the Windows engineer; for the core engineer, the rule is not changed here).
-/// A paused host told to play again by a follower makes a new activation (4.1: `play` from
-/// paused) and reports it at once, before it sounds (`HostRule::activate`: "the new one is
-/// reported at once"). Rule 3 then makes nobody the host until its sounding report: every
-/// follower drops the host shown, its view and its transport for that moment (about 0.1 s on
-/// the two-copy rig, `ce9eb7f` and `51974d2`), and a press in it plays on the follower itself.
-/// The owner's text (1, "When nobody is the host") has nobody only after fifteen minutes or
-/// ten seconds unreachable. Run with `--ignored`: it fails until the rule is changed.
+/// A follower's Play makes a new activation on the paused host. The host reports the
+/// activation before it sounds, and the follower keeps its selection through that report.
 #[test]
-#[ignore = "W32: fails today; rule 3 makes nobody the host while a paused host's own Play starts"]
 fn w32_a_paused_host_starting_again_stays_the_host_until_it_sounds() {
     let mut rig = Rig::hosted("AB", 'A', s(10));
     rig.at(s(20));
@@ -1134,11 +1127,129 @@ fn w32_a_paused_host_starting_again_stays_the_host_until_it_sounds() {
     let before = rig.words_to('B').len();
     rig.at(s(22));
     // The follower's Play, carried out on the host: a new activation, not yet sounding.
-    rig.report('A', quiet(2).age(5));
-    assert_eq!(rig.host().map(|(device, _)| device), Some('A'),
-        "rule 3 names nobody the host while the paused host's own Play starts");
+    let paused = rig.seat();
+    assert_eq!(rig.report('A', quiet(2).age(5)), d(3, Nothing));
+    assert_eq!(rig.seat(), paused, "the pending start changes no fact of an already quiet seat");
+    assert_eq!(rig.words_to('B').len(), before, "no word goes to the follower");
+    assert_eq!(rig.word('A').act, Some(act('A', 1)), "the reporter gets the current word");
     rig.at(s(22) + 110);
     assert_eq!(rig.report('A', sounding(2).age(115)), d(3, Hosts));
     let named: Vec<_> = rig.words_to('B')[before..].iter().map(|word| word.device).collect();
     assert!(named.iter().all(|host| *host == Some(dev('A'))), "B is never told nobody is the host: {named:?}");
+}
+
+#[test]
+fn a_host_that_never_sounds_expires_fifteen_minutes_from_first_quiet() {
+    for had_paused in [true, false] {
+        let mut rig = Rig::hosted("AB", 'A', s(10));
+        let quiet_at = s(20);
+        rig.at(quiet_at);
+        if had_paused {
+            assert_eq!(rig.report('A', quiet(1)), d(2, Nothing));
+            rig.at(s(22));
+        }
+        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
+        let expiry = quiet_at + QUIET_MS;
+        assert_eq!(rig.kept().due(), Some(expiry));
+
+        rig.at(expiry - 1);
+        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
+        assert_eq!(rig.report('A', quiet(3)), d(3, Nothing));
+        assert_eq!(rig.kept().due(), Some(expiry), "neither a repeat nor a new attempt renews it");
+        assert_eq!(rig.host(), Some(('A', 1)));
+        rig.at(expiry);
+        assert_eq!(rig.host(), None);
+        rig.told('B', None, 0);
+        assert_eq!(rig.report('A', quiet(3)), d(4, Nothing));
+    }
+}
+
+#[test]
+fn two_starts_in_the_same_second_are_judged_while_the_hosts_start_is_pending() {
+    for challenger_first in [true, false] {
+        let mut rig = Rig::hosted("AB", 'A', s(10));
+        rig.at(s(20));
+        assert_eq!(rig.report('A', quiet(1)), d(2, Nothing));
+        rig.at(s(22));
+        assert_eq!(rig.report('A', quiet(2).at(s(22))), d(3, Nothing));
+        assert_eq!(rig.report('B', quiet(1).at(s(22) + 100)), d(4, Nothing));
+        assert_eq!(rig.host(), Some(('A', 1)));
+
+        rig.at(s(22) + 200);
+        if challenger_first {
+            assert_eq!(rig.report('B', sounding(1).at(s(22) + 100)), d(8, Hosts));
+            assert_eq!(rig.report('A', sounding(2).at(s(22))), d(8, Stop));
+        } else {
+            assert_eq!(rig.report('A', sounding(2).at(s(22))), d(3, Hosts));
+            assert_eq!(rig.report('B', sounding(1).at(s(22) + 100)), d(8, Hosts));
+        }
+        assert_eq!(rig.host(), Some(('B', 1)));
+        rig.told('A', Some('B'), 0);
+    }
+}
+
+#[test]
+fn a_host_that_pauses_its_pending_start_keeps_the_original_quiet_deadline() {
+    let mut rig = Rig::hosted("AB", 'A', s(10));
+    rig.at(s(20));
+    assert_eq!(rig.report('A', quiet(1)), d(2, Nothing));
+    let paused = rig.seat();
+    let words = rig.words_to('B').len();
+    rig.at(s(22));
+    assert_eq!(rig.report('A', quiet(2).at(s(22))), d(3, Nothing));
+    rig.at(s(22) + 50);
+    assert_eq!(rig.report('A', quiet(2).at(s(22))), d(3, Nothing));
+    assert_eq!(rig.seat(), paused);
+    assert_eq!(rig.words_to('B').len(), words);
+    assert_eq!(rig.kept().due(), Some(s(20) + QUIET_MS));
+
+    // A later Play still takes the seat on its first sounding report.
+    assert_eq!(rig.report('A', quiet(3).at(s(23))), d(3, Nothing));
+    assert_eq!(rig.report('A', sounding(3).at(s(23))), d(3, Hosts));
+    assert_eq!(rig.host(), Some(('A', 3)));
+    assert_eq!(rig.kept().due(), None);
+}
+
+#[test]
+fn a_host_can_sign_out_while_its_start_is_pending() {
+    for away in [false, true] {
+        let mut rig = Rig::hosted("AB", 'A', s(10));
+        rig.at(s(20));
+        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
+        if away {
+            rig.close('A', Cause::Transport, 0);
+        }
+        rig.step(Happened::Ended { session: Some(session('A')) });
+        assert_eq!(rig.host(), None);
+        rig.told('B', None, 0);
+    }
+}
+
+#[test]
+fn a_host_line_that_drops_during_a_pending_start_gets_its_ten_seconds() {
+    for comes_back_sounding in [false, true] {
+        let mut rig = Rig::hosted("AB", 'A', s(10));
+        rig.at(s(20));
+        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
+        rig.close('A', Cause::Transport, 0);
+        assert!(rig.word('B').away);
+        rig.told('B', Some('A'), 0);
+        assert_eq!(rig.kept().due(), Some(s(20) + AWAY_MS));
+
+        rig.at(s(20) + AWAY_MS - 1);
+        assert_eq!(rig.host(), Some(('A', 1)));
+        rig.open('A');
+        assert_eq!(rig.report('A', quiet(2)), d(3, Nothing));
+        assert!(rig.word('B').away, "the pending report leaves the away seat as it is");
+        if comes_back_sounding {
+            assert_eq!(rig.report('A', sounding(2)), d(3, Hosts));
+            rig.at(s(20) + AWAY_MS);
+            assert_eq!(rig.host(), Some(('A', 2)));
+            assert!(!rig.word('B').away);
+        } else {
+            rig.at(s(20) + AWAY_MS);
+            assert_eq!(rig.host(), None);
+            rig.told('B', None, 0);
+        }
+    }
 }
