@@ -219,12 +219,6 @@ pub(crate) fn person_waiting() {
     signin::person_waiting();
 }
 
-/// The person said they were waiting for the server a moment ago, long enough for core's
-/// check to be answered (its ten seconds, and one more): a screen waiting for the session
-/// shows that it is checking, not that the server can't be reached (C32): how long is left.
-pub(crate) fn person_checking() -> Option<std::time::Duration> {
-    signin::person_checking()
-}
 
 pub(crate) fn link_line_is_live(line: nexus_core::nexus::client::LineId) -> bool {
     signin::link_line_is_live(line)

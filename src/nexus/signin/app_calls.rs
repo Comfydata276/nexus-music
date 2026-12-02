@@ -62,7 +62,7 @@ pub(super) fn publish() {
     });
     let supported = state.is_some() && machine.client.line_supported();
     drop(machine);
-    let changed = {
+    let (changed, checking) = {
         let mut prior = PUBLISHED.lock().unwrap_or_else(|poison| poison.into_inner());
         if *prior == (state, supported) {
             return;
@@ -72,8 +72,10 @@ pub(super) fn publish() {
                 || before.offline != now.offline || before.verified != now.verified,
             _ => true,
         };
+        // Whether core's check is out or near changed: the screens' words follow it (C34).
+        let checking = matches!((prior.0, state), (Some(before), Some(now)) if before.checking != now.checking);
         *prior = (state, supported);
-        changed
+        (changed, checking)
     };
     crate::listening::session_changed();
     crate::controller::post(move |ctl| {
@@ -81,6 +83,10 @@ pub(super) fn publish() {
         ctl.shared_session_changed();
         if changed {
             crate::requests::refresh();
+        }
+        // The sidebar's Requests entry (kept while unverified) and the page's words (C34).
+        if changed || checking {
+            ctl.requests_source_changed(false);
         }
     });
 }

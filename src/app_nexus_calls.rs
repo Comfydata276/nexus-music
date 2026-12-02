@@ -23,6 +23,9 @@ pub(crate) struct Context {
     pub life: u64,
     pub offline: bool,
     pub verified: bool,
+    /// Not verified, and core's check of the session is out or due within 15 s: a screen
+    /// waiting for the session says it is checking (C34).
+    pub checking: bool,
 }
 
 impl Context {
@@ -41,9 +44,9 @@ impl Context {
 }
 
 impl From<AppSession> for Context {
-    fn from(AppSession { scope, offline, verified }: AppSession) -> Self {
+    fn from(AppSession { scope, offline, verified, checking }: AppSession) -> Self {
         Self { generation: scope.generation, backend: scope.backend, account: scope.account, session: scope.session,
-            restore: scope.restore, life: scope.life, offline, verified }
+            restore: scope.restore, life: scope.life, offline, verified, checking }
     }
 }
 

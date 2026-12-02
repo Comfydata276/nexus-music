@@ -229,9 +229,17 @@ pub(crate) fn account_status() -> &'static str {
 }
 
 pub(crate) fn status_text() -> &'static str {
-    match (calls::current(), account_status()) {
+    status_for(calls::current(), account_status())
+}
+
+/// The Requests page's words when it has no connection, from the session and the account's
+/// note.
+fn status_for(session: Option<Context>, note: &'static str) -> &'static str {
+    match (session, note) {
         (Some(session), _) if session.offline => wire::APP_OFFLINE,
         (_, note) if !note.is_empty() => note,
+        // Unverified: checking while core's check is out or near, else can't be reached (C34).
+        (Some(session), _) if !session.verified && !session.checking => wire::APP_UNAVAILABLE,
         (Some(_), _) => wire::APP_CHECKING,
         (None, _) => wire::APP_SIGN_IN,
     }
@@ -307,13 +315,28 @@ mod tests {
         assert_eq!(AppRoute::Server.checked(Some(AppRoute::Disabled)), AppRoute::Server);
     }
 
+    /// C34: while the session is unverified the page says it is checking exactly while core's
+    /// check is out or near, and that Requests can't be reached once none is.
+    #[test]
+    fn unverified_the_page_says_checking_only_while_core_checks() {
+        use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
+        let session = Context {
+            generation: 3, backend: BackendId::from_bytes([1; 16]), account: AccountId::new(1).unwrap(),
+            session: SessionId::new(8).unwrap(), restore: 0, life: 8, offline: false, verified: false, checking: true,
+        };
+        assert_eq!(status_for(Some(session), ""), wire::APP_CHECKING);
+        assert_eq!(status_for(Some(Context { checking: false, ..session }), ""), wire::APP_UNAVAILABLE);
+        assert_eq!(status_for(Some(Context { offline: true, ..session }), ""), wire::APP_OFFLINE);
+        assert_eq!(status_for(None, ""), wire::APP_SIGN_IN);
+    }
+
     #[test]
     fn signed_out_offline_and_a_replaced_session_cannot_reuse_a_route() {
         use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
         let session = Context {
             generation: 3, backend: BackendId::from_bytes([1; 16]), account: AccountId::new(1).unwrap(),
             session: SessionId::new(8).unwrap(),
-            restore: 0, life: 8, offline: false, verified: true,
+            restore: 0, life: 8, offline: false, verified: true, checking: false,
         };
         let choice = Selection { session, route: Some(AppRoute::Server), unreachable: false, number: 5, offers: Arc::new(Offers::new()) };
         assert!(usable(&choice, Some(session)));

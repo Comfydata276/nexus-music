@@ -1675,8 +1675,10 @@ impl Controller {
 
     pub(crate) fn requests_source_changed(self: &Rc<Self>, changed: bool) {
         let connection = crate::requests::current();
+        self.remember_requests(connection.is_some(), crate::requests::account_status() == crate::requests::wire::APP_DISABLED);
+        let kept = self.requests_kept();
         let app = self.ui.global::<ui::App>();
-        app.set_requests(connection.is_some());
+        app.set_requests(connection.is_some() || kept);
         self.ui.global::<ui::Settings>().set_requests_account_note(crate::requests::account_status().into());
         if changed {
             for key in ["home", "artist:", "search:", "outside-", "requests"] {
@@ -1685,7 +1687,7 @@ impl Controller {
         }
         if let Some(connection) = connection {
             crate::requests::batch::run(connection, self.requests_folder(), None);
-        } else if self.current_route() == Some(Route::Requests) {
+        } else if self.current_route() == Some(Route::Requests) && !kept {
             return self.leave_requests();
         }
         self.server_batch_changed();
@@ -2526,18 +2528,37 @@ impl Controller {
         self.navigate_with(route, None);
     }
 
-    /// A page the person opened or refreshed that shows what the Nexus server holds: the
-    /// person is waiting for the server (C32). Stats, Requests, a search (its part from outside
-    /// the library) and the pages of music outside it.
-    pub(crate) fn person_waits_for(&self, route: Option<&Route>) {
-        if route.is_some_and(shows_the_server) {
-            crate::nexus::person_waiting();
+    /// A page the person opened, moved to or refreshed, whichever it is: a person using the
+    /// app wants it connected, so an unverified session is checked (C34; core asks nothing
+    /// when verified, and at most once in 15 s). Only presses call this: never a redraw or a
+    /// timer.
+    pub(crate) fn person_waits(&self) {
+        crate::nexus::person_waiting();
+    }
+
+    /// The Requests entry stays in the sidebar while this account's session is unverified, if
+    /// Requests was available the last time a session of it was verified (C34).
+    pub(crate) fn requests_kept(&self) -> bool {
+        crate::app_nexus_calls::current().is_some_and(|now| !now.offline && !now.verified
+            && self.settings.borrow().requests_account == config::person_folder(&now.backend.to_hex(), now.account.get()))
+    }
+
+    /// Remembers whether this verified account has Requests, for its next unverified spell
+    /// (C34): available, it is kept; switched off for it, it is forgotten.
+    fn remember_requests(&self, available: bool, switched_off: bool) {
+        let Some(now) = crate::app_nexus_calls::current().filter(|now| now.verified && !now.offline) else { return };
+        let folder = config::person_folder(&now.backend.to_hex(), now.account.get());
+        let kept = self.settings.borrow().requests_account.clone();
+        let next = if available { folder.clone() } else if switched_off && kept == folder { String::new() } else { kept.clone() };
+        if next != kept {
+            self.settings.borrow_mut().requests_account = next;
+            self.save_settings_in_passing();
         }
     }
 
     /// Navigates, drawing `hint` straight away if the page itself isn't cached yet.
     pub fn navigate_with(self: &Rc<Self>, route: Route, hint: Option<PageData>) {
-        self.person_waits_for(Some(&route));
+        self.person_waits();
         {
             let mut nav = self.nav.borrow_mut();
             let scroll = self.ui.global::<ui::View>().get_scroll_y();
@@ -2579,7 +2600,7 @@ impl Controller {
             let entry = &nav.history[nav.index];
             (entry.route.clone(), entry.scroll)
         };
-        self.person_waits_for(Some(&route));
+        self.person_waits();
         self.show(route, scroll, false, None);
     }
 
@@ -2719,7 +2740,7 @@ impl Controller {
     }
 
     pub(crate) fn show(self: &Rc<Self>, route: Route, scroll: f32, force: bool, hint: Option<PageData>) {
-        if route == Route::Requests && crate::requests::current().is_none() {
+        if route == Route::Requests && crate::requests::current().is_none() && !self.requests_kept() {
             return self.leave_requests();
         }
         if !matches!(route, Route::Stats(_)) {
@@ -4036,7 +4057,7 @@ impl Controller {
         });
         app.on_refresh(|| {
             with(|ctl| {
-                ctl.person_waits_for(ctl.current_route().as_ref());
+                ctl.person_waits();
                 ctl.refresh();
             });
         });
@@ -4399,7 +4420,7 @@ impl Controller {
         });
         view.on_offers_refresh(|| {
             with(|ctl| {
-                ctl.person_waits_for(ctl.current_route().as_ref());
+                ctl.person_waits();
                 ctl.refresh();
             });
         });
@@ -4693,26 +4714,8 @@ mod tests {
     }
 }
 
-/// A page that shows what the Nexus server holds (C32): opening or refreshing it is the person
-/// waiting for the server.
-fn shows_the_server(route: &Route) -> bool {
-    matches!(route, Route::Stats(_) | Route::Requests | Route::Search(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_))
-}
-
 #[cfg(test)]
 mod person_waiting_tests {
-    use super::*;
-
-    #[test]
-    fn the_pages_that_show_the_server_are_the_ones_the_person_waits_on() {
-        for route in [Route::Stats(0), Route::Requests, Route::Search("pine".into())] {
-            assert!(shows_the_server(&route), "{route:?}");
-        }
-        for route in [Route::Home, Route::Settings, Route::NowPlaying, Route::Lyrics] {
-            assert!(!shows_the_server(&route), "{route:?}");
-        }
-    }
-
     /// The source of the functions named, each from its `fn` line to the next line that
     /// closes a function at its indent.
     fn body(source: &str, name: &str) -> String {
@@ -4724,8 +4727,9 @@ mod person_waiting_tests {
         source[start..end].to_owned()
     }
 
-    /// C32: the person waiting is said only at presses (a page opened, moved to in history or
-    /// refreshed; Connect opened; the devices list, forcing out, the password; Try again),
+    /// C32, C34: the person waiting is said only at presses (any page opened, moved to in
+    /// history or refreshed; Connect opened; the devices list, forcing out, the password; Try
+    /// again),
     /// never by a timer or an answer: the Requests and Stats refresh timers, the session's
     /// change and the pages filled in after it say nothing of the person.
     #[test]
@@ -4737,10 +4741,10 @@ mod person_waiting_tests {
         let nexus = include_str!("nexus/mod.rs");
         let actions = include_str!("actions.rs");
         for name in ["navigate_with", "step"] {
-            assert!(body(controller, name).contains("self.person_waits_for("), "{name}");
+            assert!(body(controller, name).contains("self.person_waits();"), "{name}");
         }
         let app = controller.split_once("mod person_waiting_tests").unwrap().0;
-        assert_eq!(app.matches("ctl.person_waits_for(ctl.current_route().as_ref());").count(), 2, "the two refresh presses");
+        assert_eq!(app.matches("ctl.person_waits();").count(), 2, "the two refresh presses");
         assert!(body(nexus, "request_link_devices").contains("signin::person_waiting();"), "Connect opened");
         for press in ["on_load_devices", "on_force_out", "on_change_password"] {
             let at = signin.find(&format!("settings.{press}(")).unwrap();
@@ -4748,8 +4752,8 @@ mod person_waiting_tests {
             assert!(signin[at..next].contains("person_waiting();"), "{press}");
         }
         assert!(body(actions, "retry_connection").contains("crate::nexus::person_waiting();"), "Try again");
-        for (source, name) in [(controller, "tick_requests"), (controller, "refresh"), (controller, "show"), (listening, "refresh_visible"),
-            (listening, "session_changed"), (listening, "show"), (requests, "refresh")]
+        for (source, name) in [(controller, "tick_requests"), (controller, "refresh"), (controller, "show"), (controller, "requests_source_changed"),
+            (controller, "reload_requests"), (listening, "refresh_visible"), (listening, "session_changed"), (listening, "show"), (requests, "refresh")]
         {
             let text = body(source, name);
             assert!(!text.contains("person_wait"), "{name} says the person is waiting");

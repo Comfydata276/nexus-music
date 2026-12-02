@@ -375,7 +375,10 @@ fn tell_for(event: Happened, app_request: Option<u64>) {
             let update = machine.client.happened_with_line(event, now, &given);
             machine.drive_line(update, now, &given)
         } else {
-            LineUpdate { things: machine.client.happened(event, &given), ..Default::default() }
+            // No line driver (a debug build with shared state off): the client still has the
+            // line's clock, so the session's re-check runs on it (C34, the C32 review's 5).
+            let things = machine.client.happened_with_line(event, live::now_ms(), &given).things;
+            LineUpdate { things, ..Default::default() }
         };
         Some((update, cause))
     });
@@ -773,27 +776,13 @@ fn submit_sign_in(weak: &slint::Weak<ui::MainWindow>, press: Press) {
     }
 }
 
-/// When the person last said they were waiting for the server (C32).
-static PERSON_WAITED: Mutex<Option<Instant>> = Mutex::new(None);
-
 /// The person is waiting for the server now (C32): told to core, which decides whether to ask.
 pub(super) fn person_waiting() {
     if NOT_KEPT.load(Ordering::SeqCst) {
         return;
     }
-    *PERSON_WAITED.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
     tell(Happened::Pressed(Press::WaitingForServer));
 }
-
-/// Within core's ten seconds for its check, and one more, of the person saying so: how long
-/// is left.
-pub(super) fn person_checking() -> Option<Duration> {
-    PERSON_WAITED.lock().unwrap_or_else(|poison| poison.into_inner())
-        .and_then(|at| PERSON_CHECKING.checked_sub(at.elapsed())).filter(|left| !left.is_zero())
-}
-
-/// How long a screen says it is checking after the person waited (C32).
-const PERSON_CHECKING: Duration = Duration::from_millis(core::HELLO_WITHIN_MS + 1_000);
 
 fn press_on(_weak: &slint::Weak<ui::MainWindow>, press: Press) {
     if NOT_KEPT.load(Ordering::SeqCst) {
@@ -1070,7 +1059,7 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
             let update = machine.client.start_with_line(app, kept, &given);
             machine.drive_line(update, live::now_ms(), &given)
         } else {
-            LineUpdate { things: machine.client.start(app, kept, &given), ..Default::default() }
+            LineUpdate { things: machine.client.start_with_line(app, kept, &given).things, ..Default::default() }
         };
         machine.made += 1;
         let batch = Batch { epoch: machine.epoch, dos: update.things, line: update.effects, cause: Cause::Start, made: machine.made };
