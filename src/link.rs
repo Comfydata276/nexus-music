@@ -99,6 +99,8 @@ pub(crate) struct Link {
     /// its life is core's `Notes` (C36; W27's rules). The timer ends its reading time.
     note: RefCell<Notes>,
     note_timer: slint::Timer,
+    look_timer: slint::Timer,
+    look_wake: Cell<Option<u64>>,
     /// The signed-in account's last refusals, as lines for Diagnostics' linking part (C36),
     /// newest last; read from and written to that account's own file (`refusals_path`).
     refusals: RefCell<VecDeque<String>>,
@@ -174,6 +176,8 @@ impl Link {
             host: HostDrive::default(),
             note: RefCell::default(),
             note_timer: slint::Timer::default(),
+            look_timer: slint::Timer::default(),
+            look_wake: Cell::new(None),
             refusals: RefCell::default(),
             refusals_file: RefCell::default(),
             line_refusal_seen: Cell::new(None),
@@ -252,6 +256,15 @@ fn due_looks(device: &mut LiveDevice, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect
         .collect()
 }
 
+fn drive_steer_looks(device: &mut LiveDevice, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+    // An ingress event and the timer can meet at a deadline. Poll before replacing
+    // that timer so an expired read cannot keep its slot until the next player tick.
+    if device.next_deadline_ms().is_some_and(|at| at <= turn.now_ms) {
+        out.extend(device.poll(nonce(), turn));
+    }
+    out.extend(due_looks(device, turn));
+}
+
 fn authorized(peer: LivePeer, now_ms: u64) -> bool {
     crate::nexus::link_has_peer(peer, now_ms)
 }
@@ -293,17 +306,27 @@ impl Controller {
     /// the player's next tick (W31). Other frames are painted on the tick, as before.
     fn link_receive(self: &Rc<Self>, marked: MarkedPeer) {
         let wake = Cell::new(None);
+        let steer = !one_host();
+        let notice = steer && marked.carries_state_notice();
         let Some(effects) = self.link_with(&Songs::default(), |device, turn| {
             let mut out = device.receive(marked, turn);
-            if out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
-                out.extend(due_looks(device, turn));
-                wake.set(device.next_deadline_ms().filter(|due| *due > turn.now_ms).map(|due| due - turn.now_ms));
+            if notice || out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
+                if steer {
+                    drive_steer_looks(device, turn, &mut out);
+                } else {
+                    out.extend(due_looks(device, turn));
+                }
+                wake.set(device.next_deadline_ms().filter(|due| *due > turn.now_ms)
+                    .map(|due| if steer { due } else { due - turn.now_ms }));
             }
             out
         }) else { return };
+        if steer && (notice || effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }))) {
+            self.link_arm_look_wake(wake.get());
+        }
         let answered = effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }));
         self.link_effects(effects);
-        if answered {
+        if answered || notice {
             self.show_link();
         }
         // A look core owes sooner than the next player tick (W31: the steered device was still
@@ -312,7 +335,7 @@ impl Controller {
         // the look can meet: core gives no owed time while the look cannot go (W31 review,
         // MUST 1 and LATER 6), and a past deadline kept as the next wake would spin or hide
         // every later one.
-        if let Some(ms) = wake.get().filter(|ms| *ms < LINK_TICK_MS) {
+        if !steer && let Some(ms) = wake.get().filter(|ms| *ms < LINK_TICK_MS) {
             let this = Rc::downgrade(self);
             slint::Timer::single_shot(std::time::Duration::from_millis(ms.max(1)), move || {
                 if let Some(this) = this.upgrade() {
@@ -322,10 +345,38 @@ impl Controller {
         }
     }
 
-    // Inbound state and acknowledgements are painted together on the player
-    // tick. Explicit controls and roster changes get an immediate paint.
+    fn link_arm_look_wake(self: &Rc<Self>, at: Option<u64>) {
+        if self.link.look_wake.replace(at) == at {
+            return;
+        }
+        self.link.look_timer.stop();
+        if let Some(at) = at {
+            let delay = at.saturating_sub(crate::nexus::link_now_ms()).max(1);
+            let weak = Rc::downgrade(self);
+            self.link.look_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(delay), move || {
+                if let Some(this) = weak.upgrade() {
+                    this.link.look_wake.set(None);
+                    this.link_account();
+                    this.link_turn(|_, _| Vec::new());
+                }
+            });
+        }
+    }
+
     fn link_apply(self: &Rc<Self>, event: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> Vec<LiveEffect>) {
-        if let Some(effects) = self.link_with(&Songs::default(), event) {
+        let steer = !one_host();
+        let mut wake = None;
+        if let Some(effects) = self.link_with(&Songs::default(), |device, turn| {
+            let mut effects = event(device, turn);
+            if steer {
+                drive_steer_looks(device, turn, &mut effects);
+                wake = device.next_deadline_ms().filter(|at| *at > turn.now_ms);
+            }
+            effects
+        }) {
+            if steer {
+                self.link_arm_look_wake(wake);
+            }
             self.link_effects(effects);
         }
     }
@@ -400,6 +451,18 @@ impl Controller {
                     self.note_refusal(&said);
                     self.say_link_note(&said);
                     self.toast_note(words);
+                }
+                LiveEffect::ScopedRefusal(refusal) => {
+                    if let Some((scope, _)) = crate::nexus::link_account()
+                        && scope.generation == refusal.account_generation
+                    {
+                        let path = refusals_path(&self.paths.settings, &scope.backend.to_hex(), scope.account.get());
+                        if self.link.refusals_file.borrow().as_ref() == Some(&path) {
+                            self.note_refusal(&refusal.said);
+                        }
+                        self.say_link_note(&refusal.said);
+                        self.toast_note(refusal.said.words);
+                    }
                 }
                 LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
             }
@@ -812,7 +875,12 @@ impl Controller {
 
     pub(crate) fn link_let_go(self: &Rc<Self>) {
         self.clear_link_note();
-        if let Some(device) = &self.link.device {
+        if !one_host() {
+            self.link_turn(|device, _| {
+                device.let_go();
+                Vec::new()
+            });
+        } else if let Some(device) = &self.link.device {
             device.borrow_mut().let_go();
             self.show_link();
         }

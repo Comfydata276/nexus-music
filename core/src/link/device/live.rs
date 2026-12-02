@@ -114,6 +114,21 @@ pub enum LiveEffect {
     NotDelivered(AskId),
     Unknown(AskId),
     Say(String),
+    /// A delayed selection refusal carries its own record. JSON clients still get Say words.
+    #[serde(rename = "say")]
+    ScopedRefusal(ScopedRefusal),
+}
+
+#[derive(Debug)]
+pub struct ScopedRefusal {
+    pub account_generation: u64,
+    pub said: crate::link::notice::Said,
+}
+
+impl serde::Serialize for ScopedRefusal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.said.words)
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -154,7 +169,8 @@ struct Peer {
     last_read: u64,
     last_look: Option<(u64, Want)>,
     // A refresh can clear the routine schedule, but cannot erase the time a look went out.
-    last_discovery_ms: Option<u64>,
+    last_look_sent_ms: Option<u64>,
+    notice_look_owed: Option<u64>,
     /// Since when a full look is owed to the steered device (W31): it answered a command and
     /// moved on past the full view shown, or is not yet as the command left it. Sent as soon
     /// as nothing waits for the device (`owed_look_due`); let go when the device stops being
@@ -228,8 +244,7 @@ struct Sent {
     /// from here (LATER 6).
     pressed_ms: u64,
     retry: Option<RetryIntent>,
-    // A refusal can invalidate the sample without freeing the in-flight read slot.
-    discard_state: bool,
+    next: bool,
 }
 
 #[derive(Debug)]
@@ -453,8 +468,9 @@ pub struct LiveDevice {
     /// What was said, with its kind, its device and its reason, newest last (C36): the app asks
     /// for it with [`LiveDevice::said`]. A few are kept.
     said: std::cell::RefCell<VecDeque<crate::link::notice::Said>>,
-    // Selection-only entry points have no effects return. Deliver the refusal on the next poll.
-    selection_refusal: Option<LiveEffect>,
+    // Selection retirement is delivered at the next poll, under its original account.
+    selection_refusals: VecDeque<ScopedRefusal>,
+    look_clock_ms: u64,
 }
 
 /// How many recorded notices are kept for the app to ask for (C36).
@@ -466,7 +482,7 @@ impl LiveDevice {
             here, rule: Rule::default(), session: None, newest_line: None,
             selection: None, pending: None, adoption: None, pull: None,
             loaded_pull: None, mark: None, last_mark: 0,
-            mode: Mode::Steer, host: None, said: Default::default(), selection_refusal: None,
+            mode: Mode::Steer, host: None, said: Default::default(), selection_refusals: VecDeque::new(), look_clock_ms: 0,
         }
     }
 
@@ -553,6 +569,7 @@ impl LiveDevice {
     }
 
     pub fn close(&mut self, line: LineId, now_ms: u64) -> Vec<LiveEffect> {
+        self.look_clock_ms = self.look_clock_ms.max(now_ms);
         // A close can overtake Ready on the player's queue.
         if self.newest_line.is_none_or(|seen| line_order(line) > line_order(seen)) {
             self.newest_line = Some(line);
@@ -578,6 +595,7 @@ impl LiveDevice {
     }
 
     pub fn places(&mut self, line: LineId, places: PlaceList, now_ms: u64) -> Vec<LiveEffect> {
+        self.look_clock_ms = self.look_clock_ms.max(now_ms);
         let Some(session) = self.session.as_mut().filter(|session| session.line == line) else {
             return Vec::new();
         };
@@ -819,6 +837,7 @@ impl LiveDevice {
     }
 
     pub fn steer(&mut self, peer: LivePeer, turn: &LiveTurn<'_>) -> bool {
+        self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         // One-host mode: no tap sets what is shown (4.4).
         if self.one_host_mode() || !self.authorized(peer, turn) {
             return false;
@@ -901,6 +920,7 @@ impl LiveDevice {
     }
 
     pub fn receive(&mut self, marked: MarkedPeer, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         let MarkedPeer { line, frame, decoded } = marked;
         let peer = LivePeer { line, place: frame.from, device: frame.device };
         if !self.authorized(peer, turn) {
@@ -1261,6 +1281,7 @@ impl LiveDevice {
 
     fn enqueue_with_retry(&mut self, target: LivePeer, action: PressAction, original: Option<Against>, nonce: Nonce, retry: Option<RetryIntent>,
         turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
+        self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         let mut out: Vec<_> = self.supersede_retry(target).into_iter().collect();
         let starting = action.starts();
         if !self.authorized(target, turn) {
@@ -1363,27 +1384,33 @@ impl LiveDevice {
     /// and issues it through ask. Check after every event, including an
     /// answer that has released the command slot without fresh state.
     pub fn looks_due(&self, now_ms: u64) -> Vec<(LivePeer, Want)> {
-        let Some(session) = &self.session else { return Vec::new() };
+        self.look_schedule(now_ms).filter_map(|(peer, want, at)| (at <= now_ms).then_some((peer, want))).collect()
+    }
+
+    fn look_schedule(&self, now_ms: u64) -> impl Iterator<Item = (LivePeer, Want, u64)> + '_ {
         let selected = self.selected_peer();
-        let steer = !self.one_host_mode();
-        session.peers.iter().filter_map(|(place, target)| {
-            let peer = LivePeer { line: session.line, place: *place, device: target.device };
-            let (want, every) = if Some(peer) == selected {
-                (Want::Full, LOOK_EVERY_MS)
-            } else {
-                (Want::Brief, LOOK_IDLE_MS)
-            };
-            let waiting_for_state = target.outgoing.is_none() && target.pressed.front().is_some_and(|press|
-                target.state.as_ref().is_none_or(|heard| !heard.fresh(now_ms)
-                    || press.action.needs_full() && heard.view.is_none()));
-            let routine = target.last_look.is_none_or(|(last, previous)| now_ms.saturating_sub(last) >= every
-                || want == Want::Full && previous != Want::Full);
-            let owes_full = want == Want::Full && target.look_owed.is_some();
-            (target.look.is_none()
-                && (!steer || now_ms >= discovery_at(target))
-                && (waiting_for_state || owed_look_due(target, want, now_ms) || (routine && (!steer || !owes_full))))
-                .then_some((peer, want))
-        }).collect()
+        self.session.iter().flat_map(move |session| {
+            session.peers.iter().filter_map(move |(place, target)| {
+                if target.look.is_some() {
+                    return None;
+                }
+                let peer = LivePeer { line: session.line, place: *place, device: target.device };
+                let (want, every) = if Some(peer) == selected {
+                    (Want::Full, LOOK_EVERY_MS)
+                } else {
+                    (Want::Brief, LOOK_IDLE_MS)
+                };
+                let routine = target.last_look.filter(|(_, previous)| want != Want::Full || *previous == Want::Full)
+                    .map_or(now_ms, |(last, _)| last.saturating_add(every));
+                let waiting = target.pressed.front().filter(|_| target.outgoing.is_none()).map(|press|
+                    target.state.as_ref().filter(|heard| heard.since_ms <= now_ms
+                        && (!press.action.needs_full() || heard.view.is_some()))
+                        .map_or(now_ms, |heard| heard.since_ms.saturating_add(FRESH_MS)));
+                let owed = (want == Want::Full).then(|| owed_look_at(target)).flatten();
+                let at = waiting.into_iter().chain(owed).fold(routine, u64::min);
+                Some((peer, want, at))
+            })
+        })
     }
 
     /// A Connect row selection either steers the existing player or starts
@@ -1427,14 +1454,7 @@ impl LiveDevice {
             {
                 self.rule.moved();
             }
-            let mut out: Vec<_> = self.selection_refusal.take().into_iter().collect();
-            if let Some(peer) = self.peer_mut(target) {
-                peer.look_owed.get_or_insert(turn.now_ms);
-            }
-            if self.looks_due(turn.now_ms).contains(&(target, Want::Full)) {
-                out.extend(self.ask(target, LiveAsk::Look(Want::Full), nonce, turn));
-            }
-            out
+            self.ask(target, LiveAsk::Look(Want::Full), nonce, turn).into_iter().collect()
         } else {
             Vec::new()
         }
@@ -1519,16 +1539,13 @@ impl LiveDevice {
     }
 
     fn stage(&mut self, target: LivePeer, ask: LiveAsk, nonce: Nonce, purpose: Purpose, turn: &LiveTurn<'_>) -> Option<(AskId, LiveEffect)> {
+        self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         if !self.authorized(target, turn) {
             return None;
         }
         let speaks = self.speaks();
         let steer = !self.one_host_mode();
         let peer = self.peer_mut(target)?;
-        let discovery = matches!(ask, LiveAsk::Look(Want::Brief | Want::Full));
-        if steer && discovery && turn.now_ms < discovery_at(peer) {
-            return None;
-        }
         let (slot, last) = if purpose.reads() {
             (&mut peer.look, &mut peer.last_read)
         } else {
@@ -1542,11 +1559,12 @@ impl LiveDevice {
         let id = AskId { peer: target, nonce, number };
         if let LiveAsk::Look(want) = ask {
             peer.last_look = Some((turn.now_ms, want));
-            if steer && discovery {
-                peer.last_discovery_ms = Some(turn.now_ms);
+            if steer && want != Want::Queue {
+                peer.last_look_sent_ms = Some(turn.now_ms);
             }
             if want == Want::Full {
                 peer.look_owed = None;
+                peer.notice_look_owed = None;
             }
         }
         let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_), .. }) { MOVE_MS } else { WAIT_MS };
@@ -1570,12 +1588,13 @@ impl LiveDevice {
             }),
             LiveAsk::Look(_) => (false, None),
         };
+        let next = matches!(ask, LiveAsk::Do { command: Command::Next, .. });
         let projection = match ask {
             LiveAsk::Do { command, against } if RemoteView::projects(&command) => Some((command, against)),
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, expects, starts, tapped, against: asked_against, pressed_ms: turn.now_ms, retry: None, discard_state: false });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, expects, starts, tapped, against: asked_against, pressed_ms: turn.now_ms, retry: None, next });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -1696,7 +1715,7 @@ impl LiveDevice {
         let mut out = Vec::new();
         let sent = peer.outgoing.take_if(|sent| sent.id.nonce == reply.nonce)
             .or_else(|| peer.look.take_if(|sent| sent.id.nonce == reply.nonce));
-        if let Some(sent) = sent.filter(|sent| !sent.discard_state) {
+        if let Some(sent) = sent {
             let changed = matches!(sent.purpose, Purpose::Look(Want::Full))
                 && peer.changed_press.take().is_some();
             let name = changed.then(|| peer.name.clone());
@@ -1796,9 +1815,6 @@ impl LiveDevice {
         }
         let Some(mut sent) = self.take_sent(id) else { return Vec::new() };
         let mut out = Vec::new();
-        if sent.discard_state {
-            return vec![LiveEffect::Answered { id, answer }];
-        }
         if turn.now_ms >= sent.until_ms {
             if matches!(sent.purpose, Purpose::Look(Want::Full)) {
                 self.retry_changed_press(id, false, turn, &mut out);
@@ -1857,21 +1873,24 @@ impl LiveDevice {
             Some(LiveAnswer::Refused(why)) => Outcome::Refused(why),
             None => return out,
         };
-        let refresh = !self.one_host_mode() && outcome == Outcome::Refused(Why::Changed)
-            && matches!(sent.purpose, Purpose::Command(_)) && self.selected_peer() == Some(id.peer);
-        if refresh && let Some(peer) = self.peer_mut(id.peer) {
-            // A previous look may have sampled the state before the refusal. Keep its slot
-            // until it settles, and let W31 schedule the first eligible new Full.
-            peer.invalidate_discovery();
-            peer.state = None;
-            peer.confirming = None;
-            peer.expect = None;
-            peer.look_owed.get_or_insert(turn.now_ms);
-            if turn.now_ms.saturating_sub(sent.pressed_ms) < RETRY_PRESS_MS
-                && let Some(intent) = sent.retry.take()
+        let mut refresh = false;
+        if !self.one_host_mode() && outcome == Outcome::Refused(Why::Changed)
+            && self.selected_peer() == Some(id.peer)
+            && let Some(peer) = self.peer_mut(id.peer)
+        {
+            let retry = sent.retry.take().filter(|_| turn.now_ms.saturating_sub(sent.pressed_ms) < RETRY_PRESS_MS
                 && peer.pressed.is_empty()
-                && peer.look.as_ref().is_none_or(|read| matches!(read.purpose, Purpose::Look(_)))
-            {
+                && peer.look.as_ref().is_none_or(|read| matches!(read.purpose, Purpose::Look(_))));
+            refresh = sent.next || retry.is_some();
+            if refresh {
+                // Samples requested before this refusal cannot resolve it. A fresh Full is due now.
+                peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
+                peer.state = None;
+                peer.confirming = None;
+                peer.expect = None;
+                peer.last_look = None;
+            }
+            if let Some(intent) = retry {
                 peer.changed_press = Some(ChangedPress { intent, nonce: id.nonce, pressed_ms: sent.pressed_ms });
                 return out;
             }
@@ -1925,9 +1944,7 @@ impl LiveDevice {
             // A bare answer cannot be used as the basis of the next press.
             peer.state = None;
             peer.confirming = None;
-            if !refresh {
-                peer.last_look = None;
-            }
+            peer.last_look = None;
         }
         let one_host = self.one_host_mode();
         if let Some(peer) = self.peer_mut(id.peer) {
@@ -1944,11 +1961,7 @@ impl LiveDevice {
             } else if !peer.pressed.is_empty() && peer.state.as_ref().is_none_or(|heard| !heard.fresh(turn.now_ms)) {
                 // An ambient look may have been sampled before this command.
                 // Request newer evidence before sending the next press.
-                if one_host {
-                    peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
-                } else {
-                    peer.invalidate_discovery();
-                }
+                peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
                 peer.last_look = None;
             }
         }
@@ -2040,7 +2053,7 @@ impl LiveDevice {
             };
             peer.notice = Some(notice);
             if selected {
-                peer.look_owed.get_or_insert(now_ms);
+                peer.notice_look_owed.get_or_insert(now_ms);
             }
             if let Some(view) = updated_view && let Some(selection) = self.selection.as_mut() {
                 selection.last_view = Some(view);
@@ -2051,7 +2064,7 @@ impl LiveDevice {
         if !steer {
             peer.last_look = None;
         } else if selected {
-            peer.look_owed.get_or_insert(now_ms);
+            peer.notice_look_owed.get_or_insert(now_ms);
         }
         peer.state = None;
         if selected && let Some(selection) = self.selection.as_mut()
@@ -2079,19 +2092,21 @@ impl LiveDevice {
         let selected = self.selected_peer();
         let Some(session) = self.session.as_mut() else { return };
         let line = session.line;
-        let mut declined = None;
         for (place, peer) in &mut session.peers {
             if selected != Some(LivePeer { line, place: *place, device: peer.device }) {
                 peer.look_owed = None;
+                peer.notice_look_owed = None;
                 peer.expect = None;
                 if peer.changed_press.take().is_some() {
-                    declined = Some((peer.device, peer.name.clone()));
+                    let outcome = Outcome::Refused(Why::Changed);
+                    let mut said = crate::link::notice::Said::plain(&words::outcome(outcome, &peer.name));
+                    said.about = Some(peer.device);
+                    said.name = peer.name.clone();
+                    said.reason = refused_by(outcome);
+                    self.selection_refusals.push_back(ScopedRefusal { account_generation: line.account_generation, said });
                 }
                 peer.clear_retry_intents();
             }
-        }
-        if let Some((device, name)) = declined {
-            self.selection_refusal = Some(self.changed_press_refusal(device, &name));
         }
     }
 
@@ -2101,7 +2116,6 @@ impl LiveDevice {
             .and_then(|selection| selection.last_view.clone());
         let selecting = self.selected_peer() == Some(id);
         let speaks = self.speaks();
-        let steer = !self.one_host_mode();
         let Some(peer) = self.peer_mut(id) else { return false };
         if peer.notice.is_some_and(|notice| state_order(state.against) < state_order(notice.against))
             || peer.state.as_ref().is_some_and(|old|
@@ -2141,15 +2155,7 @@ impl LiveDevice {
                     view.player.at_once(&command, heard_ms);
                     peer.confirming = Some(state.against);
                     peer.last_look = None;
-                    // Keep a discovery slot until the response arrives, even if this exact
-                    // acknowledgement has overtaken the sample it was waiting for.
-                    if let Some(read) = &mut peer.look && matches!(read.purpose, Purpose::Look(_)) {
-                        if steer {
-                            read.discard_state = true;
-                        } else {
-                            peer.look = None;
-                        }
-                    }
+                    peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
                 }
                 view
             })
@@ -2403,7 +2409,11 @@ impl LiveDevice {
     /// Advance active work. Supply a fresh nonce when a pull may need its one
     /// stop ask. None means that ask cannot be issued.
     pub fn poll(&mut self, stop_nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
-        let mut out: Vec<_> = self.selection_refusal.take().into_iter().collect();
+        self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
+        let account = self.session.as_ref().map(|session| session.line.account_generation);
+        let mut out: Vec<_> = self.selection_refusals.drain(..)
+            .filter(|refusal| account == Some(refusal.account_generation))
+            .map(LiveEffect::ScopedRefusal).collect();
         let now = turn.now_ms;
         if let Some(session) = self.session.as_mut() {
             let mut expired = Vec::new();
@@ -2412,7 +2422,7 @@ impl LiveDevice {
                 let id = LivePeer { line: session.line, place: *place, device: peer.device };
                 let live = (turn.authorized)(id, now);
                 let sent = peer.outgoing.take_if(|sent| !live || now >= sent.until_ms);
-                let look = peer.look.take_if(|sent| !live || now >= sent.until_ms).filter(|sent| !sent.discard_state);
+                let look = peer.look.take_if(|sent| !live || now >= sent.until_ms);
                 if peer.changed_press.take_if(|press| !live || now >= press.until_ms()
                     || look.as_ref().is_some_and(|sent| matches!(sent.purpose, Purpose::Look(Want::Full)))).is_some()
                 {
@@ -2558,8 +2568,14 @@ impl LiveDevice {
     pub fn next_deadline_ms(&self) -> Option<u64> {
         // A full look owed to the device steered, held back by its spacing: only when the look
         // could go then (W31 review, MUST 1).
-        let owed = self.selected_peer().and_then(|id| self.peer(id)).and_then(owed_look_at);
-        self.expiries_ms().into_iter().chain(owed).min()
+        if self.one_host_mode() {
+            let owed = self.selected_peer().and_then(|id| self.peer(id)).and_then(owed_look_at);
+            return self.expiries_ms().into_iter().chain(owed).min();
+        }
+        let now = self.look_clock_ms.max(1);
+        let discovery = self.look_schedule(now).map(|(_, _, at)| at).min();
+        let refused = (!self.selection_refusals.is_empty()).then_some(now);
+        self.expiries_ms().into_iter().chain(discovery).chain(refused).min().map(|at| at.max(now))
     }
 
     /// The deadlines a poll carries out: once one is not in the future, a poll then has work.
@@ -2593,7 +2609,7 @@ impl LiveDevice {
         if at == 0 {
             return Err("the next deadline is 0".into());
         }
-        if at > now_ms || self.expiries_ms().is_some_and(|expiry| expiry <= now_ms) || !self.looks_due(now_ms).is_empty() {
+        if at > now_ms || self.expiries_ms().is_some_and(|expiry| expiry <= now_ms) || !self.looks_due(now_ms).is_empty() || !self.selection_refusals.is_empty() {
             return Ok(());
         }
         Err(format!("the next deadline {at} is not in the future at {now_ms}, and neither a poll nor a look has work then"))
@@ -2619,27 +2635,19 @@ pub const EXPECT_LONG_MS: u64 = 12_000;
 /// None while nothing is owed, or while a look or a command is out to the device or a press
 /// waits for it: then the look cannot go, and its time is no deadline.
 fn owed_look_at(target: &Peer) -> Option<u64> {
-    let owed = target.look_owed?;
     if target.look.is_some() || target.outgoing.is_some() || !target.pressed.is_empty() {
         return None;
     }
-    Some(owed.max(discovery_at(target)))
+    let command = target.look_owed.map(|owed| spaced_look(target, owed, target.last_look.map(|(last, _)| last)));
+    let notice = target.notice_look_owed.map(|owed| spaced_look(target, owed, target.last_look_sent_ms));
+    command.into_iter().chain(notice).min()
 }
 
-/// W31 spacing is common to all discovery routes. One-host retains its existing owed-look
-/// spacing but bypasses this floor for ordinary discovery.
-fn discovery_at(target: &Peer) -> u64 {
-    let Some(last) = target.last_discovery_ms.or(target.last_look.map(|(last, _)| last)) else { return 0 };
-    let late = target.expect.is_some_and(|expect| {
-        last >= expect.since_ms.saturating_add(EXPECT_MS)
-    });
+fn spaced_look(target: &Peer, owed: u64, last: Option<u64>) -> u64 {
+    let Some(last) = last else { return owed };
+    let late = target.expect.is_some_and(|expect| last >= expect.since_ms.saturating_add(EXPECT_MS));
     let spacing = if late { LOOK_AGAIN_MS } else { LOOK_SOON_MS };
-    last.saturating_add(spacing)
-}
-
-/// An owed full look (W31) is due at `owed_look_at`.
-fn owed_look_due(target: &Peer, want: Want, now_ms: u64) -> bool {
-    want == Want::Full && owed_look_at(target).is_some_and(|at| now_ms >= at)
+    owed.max(last.saturating_add(spacing))
 }
 
 impl Heard {
@@ -2658,12 +2666,6 @@ impl Peer {
         }
     }
 
-    fn invalidate_discovery(&mut self) {
-        if let Some(read) = &mut self.look && matches!(read.purpose, Purpose::Look(_)) {
-            read.discard_state = true;
-        }
-    }
-
     fn last_state(&self) -> Option<StateNotice> {
         self.notice.into_iter().chain(self.state.as_ref().map(|heard| StateNotice {
             against: heard.state.against,
@@ -2675,7 +2677,7 @@ impl Peer {
         Self {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
-            last_read: 0, last_look: None, last_discovery_ms: None, look_owed: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
+            last_read: 0, last_look: None, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
             unresolved: Vec::new(),
         }
     }

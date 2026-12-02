@@ -2213,6 +2213,12 @@ pub struct MarkedPeer {
     pub(super) decoded: PeerPayload,
 }
 
+impl MarkedPeer {
+    pub fn carries_state_notice(&self) -> bool {
+        matches!(self.decoded, PeerPayload::State(Some(_)))
+    }
+}
+
 pub(super) enum PeerPayload {
     Ask(Option<(super::message::LiveAsk, u64)>),
     Answer(Option<super::message::LiveAnswer>, Option<super::message::LiveState>),
