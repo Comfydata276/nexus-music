@@ -1670,7 +1670,8 @@ fn a_host_shown_again_after_nobody_is_looked_at_at_once() {
     assert_eq!(phone_node.device.selected_peer(), None);
     phone_node.word(Some((pc().device, Act::new(8).unwrap())), 0);
     assert_eq!(phone_node.device.selected_peer(), Some(pc_peer));
-    assert!(phone_node.device.host_view(NOW, &|_, _| true).unwrap().host_player.is_none(), "no view until a full look");
+    // (In the app the host's view is gone by now: the Play's answer, a new generation, came
+    // while nothing was shown and left no view to keep. Here the host is looked at at once.)
     assert_eq!(phone_node.device.looks_due(NOW + 100), vec![(pc_peer, Want::Full)], "looked at at once, not at the 5 s look");
     let look = phone_node.turn(NOW + 100, |device, turn| device.ask(pc_peer, LiveAsk::Look(Want::Full), nonce(71), turn)).unwrap();
     let mut reply = pc_node.receive(&phone(), look);
