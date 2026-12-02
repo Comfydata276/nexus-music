@@ -535,9 +535,9 @@ fn a_judging_line_that_had_its_first_word_resets_the_back_off() {
     let mut now = 1;
     for delay in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000] {
         ready(&mut client, open, now);
-        let drop = drive(&mut client, now + 20, LineEvent::Closed { line: open.line });
-        assert_eq!(drop.next_ms, Some(now + 20 + delay));
-        now = drop.next_ms.unwrap();
+        drive(&mut client, now + 20, LineEvent::Closed { line: open.line });
+        assert_eq!(client.line_look().reopen_at, Some(now + 20 + delay));
+        now = client.line_look().reopen_at.unwrap();
         open = opening(&drive(&mut client, now, LineEvent::Tick { scope }));
     }
     ready(&mut client, open, now);

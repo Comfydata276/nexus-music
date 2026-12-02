@@ -480,6 +480,14 @@ export global Linked {
     callback pause(place: string);
     callback play-here();
     callback stop-steering();
+    // Why linking can't work just now, said in Connect in place of what could not act (W28):
+    // empty when it can, and when nobody is signed in to the Nexus server.
+    in property <string> unlinked;
+    // That reason is Offline mode: Connect offers to turn it off, as the offline chip does.
+    in property <bool> unlinked-offline;
+    callback offline-off();
+    // Whether the player bar has its Connect button (and Ctrl+Shift+D opens Connect).
+    out property <bool> has-connect: self.on || self.one-host || self.unlinked != "";
 
     // ---- One-host mode (design D2 3.2), read from core's `HostView`. ----
     // The one switch, off by default. Off: nothing below is read and every screen is today's.
