@@ -135,7 +135,9 @@ export component TextButton inherits Rectangle {
     min-width: label.preferred-width + (self.compact ? 28px : 40px) + (self.busy ? 25px : 0px);
     border-radius: self.height / 2;
     border-width: keys.has-focus ? 2px : self.primary || self.danger ? 0px : 1px;
-    border-color: keys.has-focus || touch.has-hover ? Theme.text : Theme.faint;
+    // On a primary button (the accent, as light as the text in some themes) the ring is the
+    // page's own dark, so that it shows in every theme (W29).
+    border-color: keys.has-focus && self.primary ? Theme.base : keys.has-focus || touch.has-hover ? Theme.text : Theme.faint;
     background: self.danger ? (touch.has-hover ? Theme.danger.brighter(0.1) : Theme.danger)
         : self.primary ? (touch.has-hover ? Theme.accent-bright.brighter(0.12) : Theme.accent-bright)
         : transparent;
@@ -669,9 +671,18 @@ export component Toggle inherits Rectangle {
     border-radius: 12px;
     background: self.on ? Theme.accent-bright : #ffffff2b;
     animate background { duration: 140ms; }
-    // Reachable by Tab, worked by Space and Enter, ringed while it has the keyboard (W29).
-    border-width: keys.has-focus ? 2px : 0px;
-    border-color: Theme.text;
+    // Reachable by Tab, worked by Space and Enter, ringed while it has the keyboard (W29): the
+    // ring stands 3 px outside, so that it shows whatever the switch's own colour (a switch
+    // that is on is the accent, as light as the ring in some themes).
+    if keys.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: self.height / 2;
+        border-width: 2px;
+        border-color: Theme.text;
+    }
 
     accessible-role: switch;
     accessible-label: self.label;
@@ -810,8 +821,10 @@ export component Chip inherits Rectangle {
     width: label.preferred-width + 28px;
     border-radius: 16px;
     background: self.selected ? Theme.text : touch.has-hover ? Theme.press : Theme.hover;
+    // The ring, inside (a row of chips clips to its height): the page's own dark on the chosen
+    // chip, the text's light on the others, so that it shows in every theme (W29).
     border-width: keys.has-focus ? 2px : 0px;
-    border-color: self.selected ? Theme.accent-bright : Theme.text;
+    border-color: self.selected ? Theme.base : Theme.text;
     animate background { duration: 120ms; }
 
     accessible-role: button;

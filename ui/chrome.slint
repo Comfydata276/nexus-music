@@ -2131,9 +2131,16 @@ export component PlayerBar inherits Rectangle {
                     accessible-role: button;
                     accessible-label: Player.playing ? "Pause" : "Play";
                     accessible-action-default => { Player.toggle(); }
-                    // Reachable by Tab, worked by Space and Enter (W29).
-                    border-width: play-keys.has-focus ? 2px : 0px;
-                    border-color: Theme.accent-bright;
+                    // Reachable by Tab, worked by Space and Enter (W29), its ring 3 px outside.
+                    if play-keys.has-focus: Rectangle {
+                        x: -3px;
+                        y: -3px;
+                        width: parent.width + 6px;
+                        height: parent.height + 6px;
+                        border-radius: self.height / 2;
+                        border-width: 2px;
+                        border-color: Theme.text;
+                    }
 
                     play-keys := FocusScope {
                         enabled: transport.can-transport;
