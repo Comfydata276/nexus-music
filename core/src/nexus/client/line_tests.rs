@@ -926,6 +926,10 @@ fn c37_a_lost_line_reopens_only_after_a_fresh_check() {
     let (check, plain) = hello_in(&at_due).expect("the check in the opening's place");
     assert!(plain, "the check carries nothing");
     assert!(client.line_look().checking);
+    // The passed due time is not a wake while the check is out (C37's walk: the app's clock
+    // spun on it).
+    assert!(at_due.next_ms.is_none_or(|next| next > due), "{:?} at {due}", at_due.next_ms);
+    assert!(drive_raw(&mut client, due + 1, LineEvent::Tick { scope }).next_ms.is_none_or(|next| next > due + 1));
     // Its failure: the opening's failure, on the line's back-off (as a failed open would be).
     client.happened_with_line(Happened::Failed { ask: check, failure: Failure { how: How::Connect, inside: None, permission: None } }, due + 5, &given());
     let next = client.line_look().reopen_at.expect("the back-off goes on");

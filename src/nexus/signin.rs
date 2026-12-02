@@ -127,6 +127,12 @@ fn line_clock() {
             let now = live::now_ms();
             if now >= at {
                 line_step(&mut machine, LineEvent::Tick { scope }, now);
+                // A wake that a step leaves due again (a fault in core's next time: C37's walk
+                // froze the app on one) is not driven again at once with the machine held: the
+                // lock is let go for a moment, so the asks and the window go on meanwhile.
+                if machine.line.as_ref().and_then(live::Driver::wake).is_some_and(|(_, again)| again <= live::now_ms()) {
+                    machine = LINE_WAKE.wait_timeout(machine, Duration::from_millis(250)).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+                }
                 continue;
             }
             // Recheck the boot clock after suspend, even on platforms whose condition

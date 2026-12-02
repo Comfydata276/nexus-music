@@ -166,9 +166,13 @@ enum Step {
     Reconnect,
     /// Time passes.
     Pass(u64),
+    /// C37: the server answers the check owed after a failure at once (false), or only when a
+    /// `Hello` step answers it (true).
+    Slow(bool),
 }
 
-const STEPS: [Step; 39] = [
+const STEPS: [Step; 41] = [
+    Step::Slow(true), Step::Slow(false),
     Step::Name(10), Step::Name(11), Step::Retire,
     Step::OpenFails(Fails::Refused), Step::OpenFails(Fails::Dropped), Step::OpenFails(Fails::Silent),
     Step::Refused(401), Step::Refused(403), Step::Refused(404), Step::Busy(5), Step::Busy(45), Step::SessionEnded,
@@ -229,6 +233,8 @@ struct World {
     quiet_on_life: bool,
     /// What a life move changed about the line, if anything.
     life: Option<String>,
+    /// C37: the owed check waits for a `Hello` step.
+    slow: bool,
 }
 
 impl World {
@@ -237,7 +243,7 @@ impl World {
         Self {
             client: Client::default(), scope: None, now: 1, model, opening: None, ready: None, old: None, hello: None,
             chance: Seeded(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1), twice: None,
-            host: seed % 2 == 1, words: 0, sends: Vec::new(), written: 0, quiet_on_life: false, life: None,
+            host: seed % 2 == 1, words: 0, sends: Vec::new(), written: 0, quiet_on_life: false, life: None, slow: false,
         }
     }
 
@@ -269,7 +275,7 @@ impl World {
     /// C37: the check owed after a failure is answered at once by our server when it can be
     /// reached (the line's opening, or a refusal's verdict, waits for it); unreachable, it waits.
     fn answer_owed(&mut self) {
-        if self.model.offline || !self.model.network {
+        if self.slow || self.model.offline || !self.model.network {
             return;
         }
         while let (Some(ask), Some(scope)) = (self.hello, self.scope) {
@@ -284,6 +290,11 @@ impl World {
             let given = self.given();
             let update = self.client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, self.now, &given);
             self.take(&update);
+            if self.model.signed_in && self.client.app_session().is_none() {
+                self.model.signed_in = false;
+                self.scope = None;
+                self.hello = None;
+            }
         }
     }
 
@@ -449,6 +460,12 @@ impl World {
                 let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), scope.backend, SPEAKS, has).unwrap();
                 self.happened(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) });
                 self.model.supported = live;
+                // C37: a "session ended" that waited for this check is obeyed now.
+                if self.model.signed_in && self.client.app_session().is_none() {
+                    self.model.signed_in = false;
+                    self.scope = None;
+                    self.hello = None;
+                }
             }
             Step::OpenSucceeds => {
                 let Some((permit, upgraded)) = self.opening.take() else { return most };
@@ -570,6 +587,12 @@ impl World {
                     }
                 }
             }
+            Step::Slow(slow) => {
+                self.slow = slow;
+                if !slow {
+                    self.answer_owed();
+                }
+            }
             Step::Reconnect => {
                 if let Some(scope) = self.scope {
                     self.line(LineEvent::Reconnect { scope });
@@ -607,13 +630,20 @@ fn check(world: &World, before: Option<u64>, step: Step, (most, young): (u64, Op
     }
     // (An opening that waits for the owed check of the server, out now, is scheduled: its
     // answer opens the line, its failure backs off, C37.)
+    // The app's next wake is never in the past: an app's clock that wakes for a due time and
+    // finds it still due would run again at once (C37's walk: it spun with the lock held).
+    if let Some(next) = world.client.next_line_ms().filter(|next| *next <= look.at_ms) {
+        return Err(format!("the next wake {next} is not after now {}: {look:?}", look.at_ms));
+    }
     if wants && look.connection.is_none() && !look.checking && look.reopen_at.is_none_or(|due| due <= look.at_ms) {
         return Err(format!("wanted, and nothing open or scheduled: {look:?}"));
     }
     if !wants && (look.connection.is_some() || look.reopen_at.is_some()) {
         return Err(format!("not wanted, yet open or scheduled: {look:?}"));
     }
-    if let Some(due) = look.reopen_at.filter(|due| Some(*due) != before) {
+    // (While the owed check stands in for a due opening, that due time was kept: it waits for
+    // the check's answer, C37.)
+    if let Some(due) = look.reopen_at.filter(|due| Some(*due) != before && !look.checking) {
         let least = match step {
             Step::Busy(seconds) => seconds * 1_000,
             _ => line::REOPEN_FIRST_MS * 3 / 4,

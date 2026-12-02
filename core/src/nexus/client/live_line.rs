@@ -1279,6 +1279,11 @@ impl Client {
         if matches!(answer, Outcome::Refused(Why::SessionEnded | Why::DataPutBack | Why::Incompatible { .. }, _)) {
             self.line.cancel();
             self.apply_line_outcome(answer, given, things);
+            // C37: an unstamped ending waits for the fresh check, which may fail: the reopening
+            // stays scheduled on the back-off, and the check is asked again in its place.
+            if self.live.as_ref().is_some_and(|live| live.pending_end.is_some()) {
+                self.line.lost(given, Lost::Failed, 0);
+            }
             return;
         }
         // Any other refusal is asked again (C27), on its own long back-off (C28); a 404 or 405
@@ -1472,8 +1477,14 @@ impl Client {
             // C37: after a failure the server shows it is ours (a hello, no secret) before
             // the line carries the session there again; the opening follows its answer.
             if self.live.as_ref().is_some_and(|live| live.owed_check) {
-                if !self.line.checking_first && self.ask_owed_check(things) {
-                    self.line.checking_first = true;
+                if !self.line.checking_first {
+                    if self.ask_owed_check(things) {
+                        self.line.checking_first = true;
+                    } else {
+                        // The check cannot be asked now (the asks are full): the opening has
+                        // failed, on the line's back-off; never a due time left in the past.
+                        self.line.lost(given, Lost::Failed, 0);
+                    }
                 }
             } else {
                 self.line.checking_first = false;
@@ -1721,7 +1732,10 @@ impl Client {
             .and_then(|_| policy.leave_at(at)).filter(|leave| *leave > at);
         // Connect's hold of a young loss ends (W28).
         let held_until = self.line.lost_at.map(|lost| lost.saturating_add(CONNECT_HOLD_MS)).filter(|until| *until > at);
-        [recheck, deadline, connection, self.line.reopen_at, self.line.reconcile_at, held_until,
+        // While the check stands in for a due opening, its answer or failure is what moves the
+        // line on: the opening's passed due time is not a wake (C37; it spun the app's clock).
+        let reopen = self.line.reopen_at.filter(|_| !self.line.checking_first);
+        [recheck, deadline, connection, reopen, self.line.reconcile_at, held_until,
             self.line.sharing_check_at, self.line.sharing_hello_due, frame_expiry, host_due, leave, hold]
             .into_iter().flatten().min()
     }
