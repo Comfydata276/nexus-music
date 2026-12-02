@@ -1193,12 +1193,14 @@ fn signing_out_offline_leaves_a_note_told_when_it_can_be() {
     let mut rig = Rig::new(DeviceKind::Phone);
     let out = rig.start(Kept { notes: vec![note.copy()], offline: true, ..Kept::default() });
     assert!(asks(&out).is_empty());
+    rig.confirm = false;
     let out = rig.happen(Happened::Offline(false));
     let verify = only_ask(&out).id;
     let out = rig.reply(verify, hello());
     let tell = only_ask(&out);
     assert!(tell.url.ends_with(account::SIGN_OUT) && tell.authorization.is_none());
     let tell = tell.id;
+    rig.confirm = true;
     rig.fail(tell, How::Connect);
     assert!(asks(&rig.happen(Happened::Tick)).is_empty());
     rig.now += TELL_EVERY_MS;

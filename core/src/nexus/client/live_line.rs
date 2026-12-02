@@ -1184,14 +1184,7 @@ impl Client {
             report.started_at_ms = report.started_at_ms.filter(|started| *started <= at_ms);
         }
         let mut update = LineUpdate::default();
-        self.advance_line_clock(at_ms);
-        self.note_line_wall(given.now_ms);
         self.fence_line();
-        // Even a stale callback advances time. A new policy can renew eligibility
-        // afterwards, but it cannot revive an expired connection.
-        self.check_line_deadlines(given);
-        self.invalidate_lost_line();
-        self.expire_authority(given, &mut update.things);
         let current = match &event {
             LineEvent::Host(HostLineEvent::Configure { scope, .. }) => self.same_line_scope(*scope),
             // A report from the same session counts whatever its life: the life is not part of
@@ -1206,6 +1199,13 @@ impl Client {
             | LineEvent::Text { line, .. } | LineEvent::Malformed { line } | LineEvent::Peer { line, .. } => self.line.accepts(*line),
         };
         if current {
+            self.advance_line_clock(at_ms);
+            self.note_line_wall(given.now_ms);
+            // Check the old grace and connection deadlines before accepting a callback.
+            // Configure can renew eligibility afterwards but cannot revive the old socket.
+            self.check_line_deadlines(given);
+            self.invalidate_lost_line();
+            self.expire_authority(given, &mut update.things);
             match event {
                 LineEvent::Configure { scope, steering, sharing, eligible_until_ms, cursors } => {
                     self.line.configure(Policy { scope, steering, sharing, until: eligible_until_ms, report: None }, cursors);
@@ -1267,10 +1267,10 @@ impl Client {
                 _ => {}
             }
             self.fence_line();
+            self.drive_line(given, &mut update.effects, &mut update.things);
         } else if let LineEvent::Peer { line, peer } = event {
             update.effects.push(not_delivered(line, peer.to, peer.nonce));
         }
-        self.drive_line(given, &mut update.effects, &mut update.things);
         let now = self.line.at_ms;
         self.keep_rechecking(given, now, &mut update.things);
         self.ask_for_held(&mut update.things);

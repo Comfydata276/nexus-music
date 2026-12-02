@@ -337,7 +337,7 @@ impl World {
 /// The rule, after every step, against the search's model: a signed-in, unverified account,
 /// online and not Offline, has a check in flight or one due between 1.5 s and the series'
 /// ceiling away; otherwise nothing is due.
-fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result<(), String> {
+fn check(world: &World, before: Option<u64>, series_before: Option<u64>, prompt: bool, step: Step) -> Result<(), String> {
     let look = world.client.recheck_look();
     let wants = world.model.wants();
     // C37 (the review's M5): nothing held waits without an outstanding or future check.
@@ -415,7 +415,7 @@ fn check(world: &World, before: Option<u64>, prompt: bool, step: Step) -> Result
     if !wants && look.due_ms.is_some() {
         return Err(format!("not wanted, yet a check is due: {look:?}"));
     }
-    if let Some(due) = world.client.live.as_ref().and_then(|live| live.recheck.due_ms).filter(|due| Some(*due) != before) {
+    if let Some(due) = world.client.live.as_ref().and_then(|live| live.recheck.due_ms).filter(|due| Some(*due) != series_before) {
         let most = if world.model.strange { RECHECK_STRANGE_MAX_MS } else { RECHECK_MAX_MS };
         if due < look.now_ms + RECHECK_FIRST_MS * 3 / 4 || due > look.now_ms + most {
             return Err(format!("a check due outside [{} ms, {most} ms]: {look:?}", RECHECK_FIRST_MS * 3 / 4));
@@ -451,8 +451,9 @@ fn run(seed: u64, length: usize) -> Result<(), (Vec<Step>, String)> {
         let step = STEPS[chance.below(STEPS.len())];
         steps.push(step);
         let before = world.client.recheck_look().due_ms;
+        let series_before = world.client.live.as_ref().and_then(|live| live.recheck.due_ms);
         let prompt = world.apply(step);
-        check(&world, before, prompt, step).map_err(|why| (steps.clone(), why))?;
+        check(&world, before, series_before, prompt, step).map_err(|why| (steps.clone(), why))?;
     }
     Ok(())
 }
