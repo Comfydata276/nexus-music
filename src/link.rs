@@ -614,10 +614,13 @@ impl Controller {
         }
     }
 
-    /// The account changed (or signed out): its own refusals are read, another's never shown.
-    fn load_refusals(&self) {
-        let file = crate::app_nexus_calls::current()
-            .map(|now| refusals_path(&self.paths.settings, &now.backend.to_hex(), now.account.get()));
+    /// The signed-in account's refusals file, read when it is not the one held (a sign-in, a
+    /// change of account, a sign-out): its own refusals are shown, another's never.
+    fn load_refusals(&self, scope: Option<nexus_core::nexus::client::AppScope>) {
+        let file = scope.map(|scope| refusals_path(&self.paths.settings, &scope.backend.to_hex(), scope.account.get()));
+        if *self.link.refusals_file.borrow() == file {
+            return;
+        }
         let lines = file.as_ref().and_then(|path| std::fs::read(path).ok()).map(|bytes| read_refusals(&bytes)).unwrap_or_default();
         *self.link.refusals.borrow_mut() = lines;
         *self.link.refusals_file.borrow_mut() = file;
@@ -728,9 +731,11 @@ impl Controller {
             self.link.devices.borrow_mut().clear();
             self.clear_link_note();
             self.link_let_go();
-            // Another account's refusals go with it (review M1): this account's are read.
-            self.load_refusals();
         }
+        // Another account's refusals go with it (review M1): this account's are read. Followed
+        // by the account itself, not the generation: the generation moves before the session is
+        // published (the C36 walk). The scope core gives here is the account itself.
+        self.load_refusals(account.map(|(scope, _)| scope));
         let global = self.ui.global::<ui::Linked>();
         let capability = account.and_then(|(_, capability)| capability);
         let available = capability == Some(true);
