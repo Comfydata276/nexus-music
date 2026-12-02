@@ -381,9 +381,10 @@ impl HostSocket {
         {
             let since = self.owed_since.get_or_insert(report.owed_since);
             *since = (*since).min(report.owed_since);
-            // Its claim is owed again, held from when it was first owed.
-            if report.claim.is_some() && self.hold_from.is_none() {
-                self.hold_from = Some(report.owed_since);
+            // Its claim is owed again, held from when it was first owed: the earlier of that and
+            // a newer claim's anchor, so failed writes never push the hold's start forward (C34).
+            if report.claim.is_some() {
+                self.hold_from = Some(self.hold_from.map_or(report.owed_since, |from| from.min(report.owed_since)));
             }
             if self.closing.is_some_and(|(closing, _)| closing == permit) {
                 self.closing = None;

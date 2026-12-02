@@ -1276,6 +1276,10 @@ struct Devices {
     words: String,
     /// Rows read so far, while more pages are being read.
     reading: Vec<DeviceRow>,
+    /// Opened while the session was not verified, and not listed since: the list follows the
+    /// session's check both ways, "working" exactly while `checking` is true and "can't reach"
+    /// while it is false, until the check names the backend and the list is asked (C34).
+    on_session: bool,
 }
 
 /// What an answer to a call came to (7.1, 12.1): done, refused (final), or nothing.
@@ -1743,7 +1747,7 @@ impl Form {
 
 impl Devices {
     fn not_asked() -> Devices {
-        Devices { state: ListState::NotAsked, rows: Vec::new(), words: String::new(), reading: Vec::new() }
+        Devices { state: ListState::NotAsked, rows: Vec::new(), words: String::new(), reading: Vec::new(), on_session: false }
     }
 }
 

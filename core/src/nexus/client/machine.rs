@@ -277,7 +277,7 @@ impl Client {
         }
         if check {
             // Opened while the session's check was out: asked as looked at (C32).
-            let opened = self.live.as_ref().is_some_and(|live| live.devices.state == ListState::Working);
+            let opened = self.live.as_ref().is_some_and(|live| live.devices.state == ListState::Working || live.devices.on_session);
             self.ask_devices(0, None, opened, out);
         }
         // The sending half: a hold is lifted by the backend being reachable again, never by
@@ -588,30 +588,50 @@ impl Client {
                 live.devices.words.clear();
                 live.devices.reading.clear();
             }
-        } else if self.session_checking() {
-            // The session's check is out or due within 15 s (the person waiting brought it
-            // near): the list waits for it, and is asked when it names the backend (C32, C34).
+        } else if self.wants_recheck() {
+            // Not verified: the list waits on the session's check, following `checking` both
+            // ways, and is asked as looked at when the check names the backend (C32, C34).
             if let Some(live) = self.live.as_mut() {
-                live.devices.state = ListState::Working;
+                live.devices.on_session = true;
                 live.devices.words.clear();
                 live.check_due = true;
             }
+            self.settle_devices_wait();
         } else if let Some(live) = self.live.as_mut() {
             live.devices.state = ListState::Failed;
             live.devices.words = words::devices(words::Devices::CantReach);
         }
     }
 
-    /// After every step: a list shown as being fetched with nothing out for it (no list asked,
-    /// no session's check out or due within 15 s) says why it is not there (C32, C34).
+    /// After every step (C32, C34): a list opened while the session was not verified follows its
+    /// check, "working" exactly while one is out or due within 15 s and "can't reach" while
+    /// not, until it is listed (or a list ask of its own is out). Any other list shown as being
+    /// fetched with nothing out for it says why it is not there.
     pub(super) fn settle_devices_wait(&mut self) {
-        let waits = self.session_checking();
+        let checking = self.session_checking();
         let Some(live) = self.live.as_mut() else { return };
-        if live.devices.state != ListState::Working || waits || live.waiting(|what| matches!(what, Purpose::Devices { .. })) {
+        let asked = live.waiting(|what| matches!(what, Purpose::Devices { .. }));
+        if !live.signed_in() || live.devices.state == ListState::Listed {
+            live.devices.on_session = false;
+        }
+        if asked {
             return;
         }
-        live.devices.state = ListState::Failed;
-        live.devices.words = words::devices(if live.offline { words::Devices::Offline } else { words::Devices::CantReach });
+        let state = live.devices.state;
+        if live.devices.on_session && !live.offline {
+            if checking && state != ListState::Working {
+                live.devices.state = ListState::Working;
+                live.devices.words.clear();
+            } else if !checking && state != ListState::Failed {
+                live.devices.state = ListState::Failed;
+                live.devices.words = words::devices(words::Devices::CantReach);
+            }
+            return;
+        }
+        if state == ListState::Working && !checking {
+            live.devices.state = ListState::Failed;
+            live.devices.words = words::devices(if live.offline { words::Devices::Offline } else { words::Devices::CantReach });
+        }
     }
 
     fn press_force_out(&mut self, device: u64, given: &Given, out: &mut Vec<Do>) {

@@ -682,3 +682,28 @@ fn a_newer_claim_while_unwritten_keeps_the_first_claim_s_hold() {
     tick(&mut client, scope, 3_000);
     assert_eq!(client.line_latest_claim(line, act), Some(1), "over two seconds after the first claim, not after the newer one");
 }
+
+/// C34 (the review's LATER 4, the lead's M4): a write that comes back not written after a newer
+/// claim has anchored the hold takes the earlier anchor back, so a run of failed writes cannot
+/// push the hold's start forward.
+#[test]
+fn a_failed_write_after_a_newer_claim_keeps_the_earlier_anchor() {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+    let act = line::Act::new(1).unwrap();
+    let first = first_report(&mut client, open);
+    grant(&mut client, first, 3);
+    word(&mut client, open.line, 4, 2, 1);
+    let paused = send(&report(&mut client, scope, 500, LineReport { sounding: false, ..play(1, 0) }));
+    grant(&mut client, paused, 500);
+    word(&mut client, open.line, 501, 3, 2);
+    // A claim owed at 1 000 and written at 1 100: the hold's anchor is cleared by the write.
+    let claim = send(&report(&mut client, scope, 1_000, play(1, 0)));
+    grant(&mut client, claim, 1_100);
+    // A newer claim at 1 500 anchors the hold afresh; then the 1 000 claim's write fails.
+    report(&mut client, scope, 1_500, play(1, 40));
+    host_event(&mut client, 1_600, HostLineEvent::NotWritten { permit: claim });
+    word(&mut client, open.line, 1_700, 4, 2);
+    assert!(client.line_latest_claim(open.line, act) > Some(2), "held");
+    drive(&mut client, 3_100, LineEvent::Tick { scope });
+    assert_eq!(client.line_latest_claim(open.line, act), Some(1), "over two seconds after the 1 000 claim, the earlier anchor");
+}
