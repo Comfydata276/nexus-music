@@ -225,6 +225,11 @@ pub(super) fn link_account() -> Option<(core::AppScope, Option<bool>)> {
 }
 
 /// What Connect shows, as core says (W28).
+/// C37 R5: the line's last refusal that will not change by itself, for the record.
+pub(super) fn line_refusal() -> Option<core::LineRefusal> {
+    machine().client.line_refusal()
+}
+
 pub(super) fn connect_shows(offline_here: bool) -> core::ConnectShows {
     machine().client.connect_shows(offline_here)
 }

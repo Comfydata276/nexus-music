@@ -230,6 +230,21 @@ pub enum ConnectReason {
     NoLinking,
     /// The Nexus server refused this copy as too old: nothing comes back until it is updated.
     TooOld,
+    /// C37 R5: the line's opening was refused by something that will not change by itself (C28:
+    /// not a 408, 429 or 5xx, not an end of the session). The line keeps trying on its long
+    /// back-off, up to every 15 minutes.
+    Refused,
+}
+
+/// C37 R5: the line's last refusal of the kind that will not change by itself, for the app's
+/// record: its status, and whether the body was the Nexus server's own refusal (its form,
+/// unstamped: the server stamps none today) or something else (a proxy's or a front's page).
+/// No address and no body. `serial` rises with each one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LineRefusal {
+    pub serial: u64,
+    pub status: u16,
+    pub from_server: bool,
 }
 
 impl ConnectReason {
@@ -554,6 +569,8 @@ pub(super) struct LiveLine {
     reopen_at: Option<u64>,
     // The next reopen's delay while lines keep failing; None starts a series at a second.
     retry_delay: Option<u64>,
+    /// C37 R5: the last refusal that will not change by itself, for the app's record.
+    last_refusal: Option<LineRefusal>,
     // Lines in a row that came back whole and then died within a minute (C27's damping), and
     // when the last of them died: the count is forgotten after a quiet `REOPEN_QUIET_MS` (C28).
     young: u32,
@@ -1264,6 +1281,8 @@ impl Client {
         }
         // Any other refusal is asked again (C27), on its own long back-off (C28); a 404 or 405
         // also asks whether the server still links devices, and a no there ends the series.
+        let serial = self.line.last_refusal.map_or(1, |last| last.serial.wrapping_add(1));
+        self.line.last_refusal = Some(LineRefusal { serial, status, from_server: matches!(answer, Outcome::Refused(..)) });
         self.line.lost(given, Lost::Refused, 0);
         if matches!(status, 404 | 405) && let Some(scope) = self.line.policy.as_ref().map(|policy| policy.scope) {
             self.check_line_hello(scope, things);
@@ -1524,6 +1543,11 @@ impl Client {
     /// What an app's Connect shows (W28): core's answer from the session and the line, the
     /// same on the PC and the phone. `offline_here`: Offline mode as the app has it this
     /// moment (core is told of it too, a step later).
+    /// C37 R5: the line's last refusal that will not change by itself, for the app's record.
+    pub fn line_refusal(&self) -> Option<LineRefusal> {
+        self.line.last_refusal
+    }
+
     pub fn connect_shows(&self, offline_here: bool) -> ConnectShows {
         let Some(live) = self.live.as_ref().filter(|live| live.signed_in()) else { return ConnectShows::Hidden };
         let Some(session) = self.app_session() else { return ConnectShows::Hidden };
@@ -1542,6 +1566,11 @@ impl Client {
         }
         if !self.line_supported() {
             return ConnectShows::Reason(ConnectReason::NoLinking);
+        }
+        // A refusal that will not change by itself (C28's long back-off): an answer, not a loss,
+        // so not held; said until the line opens again (C37 R5).
+        if self.line.refused && !matches!(self.line.shown, Some(LineStatus::Ready)) {
+            return ConnectShows::Reason(ConnectReason::Refused);
         }
         // A young loss (a local stall, a proxy dropping an idle line) keeps today's panel.
         if self.connect_held() {

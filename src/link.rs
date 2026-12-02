@@ -104,6 +104,19 @@ pub(crate) struct Link {
     refusals: RefCell<VecDeque<String>>,
     /// The file the refusals above belong to: the signed-in account's. None signed out.
     refusals_file: RefCell<Option<std::path::PathBuf>>,
+    /// C37 R5: the serial of the line refusal last recorded.
+    line_refusal_seen: Cell<u64>,
+}
+
+/// C37 R5: a refusal of the line's opening, as a line of the refusals record: when, the
+/// status, and what answered. No address and no body.
+fn line_refusal_line(at: &str, refusal: nexus_core::nexus::client::LineRefusal) -> String {
+    let who = if refusal.from_server {
+        "the Nexus server's own refusal (unstamped)"
+    } else {
+        "not the Nexus server's own answer (a proxy's or a front's page)"
+    };
+    format!("{at} linking connection refused: status {}; {who}", refusal.status)
 }
 
 /// Offline mode switched on while steering another device (W28, M3): with the one-host switch
@@ -163,6 +176,7 @@ impl Link {
             note_timer: slint::Timer::default(),
             refusals: RefCell::default(),
             refusals_file: RefCell::default(),
+            line_refusal_seen: Cell::new(0),
         }
     }
 
@@ -649,16 +663,32 @@ impl Controller {
         let Some(line) = said.refusal_line() else { return };
         crate::nexus::trace(format_args!("linking: {line}"));
         let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        self.keep_refusal(format!("{at} {line}"));
+    }
+
+    /// One line into the account's refusals record, and its file: whole or not at all, off the
+    /// window's thread.
+    fn keep_refusal(&self, line: String) {
         let mut refusals = self.link.refusals.borrow_mut();
         if refusals.len() == REFUSALS_KEPT {
             refusals.pop_front();
         }
-        refusals.push_back(format!("{at} {line}"));
-        // Whole or not at all, off the window's thread.
+        refusals.push_back(line);
         if let Some(path) = self.link.refusals_file.borrow().clone() {
             let bytes = write_refusals(&refusals);
             self.saver.write(path, move || Some(bytes));
         }
+    }
+
+    /// C37 R5: a new refusal of the line's opening (one that will not change by itself) goes
+    /// into the same record, seen on the link tick (the time is when it was seen, within a tick).
+    fn note_line_refusal(&self) {
+        let Some(refusal) = crate::nexus::line_refusal() else { return };
+        if self.link.line_refusal_seen.replace(refusal.serial) == refusal.serial {
+            return;
+        }
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        self.keep_refusal(line_refusal_line(&at, refusal));
     }
 
     /// The signed-in account's refusals file, read when it is not the one held (a sign-in, a
@@ -783,6 +813,7 @@ impl Controller {
         // by the account itself, not the generation: the generation moves before the session is
         // published (the C36 walk). The scope core gives here is the account itself.
         self.load_refusals(account.map(|(scope, _)| scope));
+        self.note_line_refusal();
         let global = self.ui.global::<ui::Linked>();
         let capability = account.and_then(|(_, capability)| capability);
         let available = capability == Some(true);
@@ -1633,6 +1664,17 @@ mod tests {
     use super::*;
     // W27's cases, unedited, now run against core's `Notes` (C36): the old and new agree.
     use nexus_core::link::notice::{MOVING_AT_MOST_MS, is_moving, reading_ms};
+
+    /// C37 R5: the line's refusal in the record: the status and what answered, nothing else.
+    #[test]
+    fn a_line_refusal_is_one_line_with_its_status_and_who_answered() {
+        use nexus_core::nexus::client::LineRefusal;
+        let ours = line_refusal_line("2026-12-02 19:00:00", LineRefusal { serial: 1, status: 403, from_server: true });
+        assert_eq!(ours, "2026-12-02 19:00:00 linking connection refused: status 403; the Nexus server's own refusal (unstamped)");
+        let front = line_refusal_line("2026-12-02 19:00:01", LineRefusal { serial: 2, status: 403, from_server: false });
+        assert!(front.ends_with("status 403; not the Nexus server's own answer (a proxy's or a front's page)"));
+        assert!(!front.contains('\n') && !front.contains("http"));
+    }
 
     /// C36 review M3: each account has its own refusals file; it keeps the last twenty, one
     /// line each, and reads back what it wrote.
