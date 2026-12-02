@@ -4725,7 +4725,7 @@ fn requests_kept_for(now: Option<crate::app_nexus_calls::Context>, probing: bool
 #[cfg(test)]
 mod requests_kept_tests {
     use super::*;
-    use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
+    use crate::app_nexus_calls::{AccountId, BackendId, SessionId};
 
     /// C34, the walk's first fault: the page was left the moment the session verified, before
     /// the new session's Requests status had answered. Kept while unverified, and while

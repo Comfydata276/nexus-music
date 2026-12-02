@@ -4,10 +4,10 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-pub(crate) use nexus_core::nexus::{account::AccountId, client::JournalAccount, proto::BackendId};
+pub(crate) use nexus_core::nexus::{account::{AccountId, SessionId}, client::JournalAccount, proto::BackendId};
 
 use nexus_core::nexus::{
-    account::{RequestHead, RequestId, SessionId},
+    account::{RequestHead, RequestId},
     client::{AppScope, AppSession},
     proto::SPEAKS,
     requests::{TransportError, TransportReply},
