@@ -1649,3 +1649,31 @@ fn a_start_made_in_a_held_view_shows_this_device() {
     assert_eq!((view.shown, view.line.as_str(), view.dim), (Shown::There { device: pc().device, car: false }, "Playing on Den", false));
     assert_eq!(phone_node.device.selected_peer().map(|peer| peer.device), Some(pc().device));
 }
+
+/// W32: a host shown again after a moment with nobody the host (a paused host's Play, judged
+/// before it sounds) is looked at at once. Until a full look its view is gone, and a follower's
+/// bar shows no song and its transport cannot be pressed; the 5 s look was up to 5 s away.
+#[test]
+fn a_host_shown_again_after_nobody_is_looked_at_at_once() {
+    let mut pc_node = host_node();
+    let mut phone_node = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let pc_act = pc_node.host_here();
+    let pc_peer = LivePeer { line: LINE, place: pc().place, device: pc().device };
+    phone_node.word(Some((pc().device, pc_act)), 0);
+    let look = phone_node.turn(NOW, |device, turn| device.ask(pc_peer, LiveAsk::Look(Want::Full), nonce(70), turn)).unwrap();
+    let mut reply = pc_node.receive(&phone(), look);
+    phone_node.receive(&pc(), reply.remove(0));
+    assert!(phone_node.device.host_view(NOW, &|_, _| true).unwrap().host_player.is_some(), "the host's view");
+    assert!(phone_node.device.looks_due(NOW + 100).is_empty(), "looked at just now");
+    // The host's new activation is judged before it sounds: nobody, for a moment; then the host again.
+    phone_node.word(None, 0);
+    assert_eq!(phone_node.device.selected_peer(), None);
+    phone_node.word(Some((pc().device, Act::new(8).unwrap())), 0);
+    assert_eq!(phone_node.device.selected_peer(), Some(pc_peer));
+    assert!(phone_node.device.host_view(NOW, &|_, _| true).unwrap().host_player.is_none(), "no view until a full look");
+    assert_eq!(phone_node.device.looks_due(NOW + 100), vec![(pc_peer, Want::Full)], "looked at at once, not at the 5 s look");
+    let look = phone_node.turn(NOW + 100, |device, turn| device.ask(pc_peer, LiveAsk::Look(Want::Full), nonce(71), turn)).unwrap();
+    let mut reply = pc_node.receive(&phone(), look);
+    phone_node.receive(&pc(), reply.remove(0));
+    assert!(phone_node.device.host_view(NOW + 100, &|_, _| true).unwrap().host_player.is_some(), "the view is back");
+}

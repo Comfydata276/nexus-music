@@ -2459,6 +2459,9 @@ impl Controller {
                 device.borrow_mut().host_heard(heard, at_ms);
             }
             self.link_host_step();
+            // A word that shows a host (again) owes it a full look: sent now and painted, not
+            // on the next player tick (W32).
+            self.link_turn(due_looks);
         }
     }
 

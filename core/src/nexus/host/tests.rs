@@ -1115,3 +1115,28 @@ fn a_paused_take_does_not_renew_itself_past_its_fifteen_minutes() {
     rig.at(expiry);
     assert_eq!(rig.report('P', sounding(1)), d(5, Hosts));
 }
+
+/// W32 (found by the Windows engineer; for the core engineer, the rule is not changed here).
+/// A paused host told to play again by a follower makes a new activation (4.1: `play` from
+/// paused) and reports it at once, before it sounds (`HostRule::activate`: "the new one is
+/// reported at once"). Rule 3 then makes nobody the host until its sounding report: every
+/// follower drops the host shown, its view and its transport for that moment (about 0.1 s on
+/// the two-copy rig, `ce9eb7f` and `51974d2`), and a press in it plays on the follower itself.
+/// The owner's text (1, "When nobody is the host") has nobody only after fifteen minutes or
+/// ten seconds unreachable. Run with `--ignored`: it fails until the rule is changed.
+#[test]
+#[ignore = "W32: fails today; rule 3 makes nobody the host while a paused host's own Play starts"]
+fn w32_a_paused_host_starting_again_stays_the_host_until_it_sounds() {
+    let mut rig = Rig::hosted("AB", 'A', s(10));
+    rig.at(s(20));
+    assert_eq!(rig.report('A', quiet(1)), d(2, Nothing), "paused: still the host");
+    rig.told('B', Some('A'), 0);
+    let before = rig.words_to('B').len();
+    rig.at(s(22));
+    // The follower's Play, carried out on the host: a new activation, not yet sounding.
+    rig.report('A', quiet(2).age(5));
+    rig.at(s(22) + 110);
+    assert_eq!(rig.report('A', sounding(2).age(115)), d(3, Hosts));
+    let named: Vec<_> = rig.words_to('B')[before..].iter().map(|word| word.device).collect();
+    assert!(named.iter().all(|host| *host == Some(dev('A'))), "B is never told nobody is the host: {named:?}");
+}

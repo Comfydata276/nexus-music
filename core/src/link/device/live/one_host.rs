@@ -528,6 +528,12 @@ impl LiveDevice {
             }
             Some((account_generation, device, name, last_view)) => {
                 self.selection = Some(Selection { account_generation, device, name, lost_ms: None, last_view });
+                // A host shown (again) is looked at at once, not at the next 5 s look: after a
+                // moment with nobody the host (a paused host's Play, judged before it sounds),
+                // the view is gone and the bar has no song until a full look (W32).
+                if let Some(peer) = self.session.as_mut().and_then(|session| session.peers.values_mut().find(|peer| peer.device == device)) {
+                    peer.last_look = None;
+                }
             }
             // Held, and the host has gone from the roster: its name and last player view are
             // kept for the held time (Part 3), as a view to show, not a peer to press.
