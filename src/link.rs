@@ -2533,7 +2533,9 @@ impl Controller {
                 (out, device.host_report(turn.now_ms))
             });
             if let Some((effects, report)) = effects {
-                if let Some(report) = report {
+                // The explicit leave already went to its session in link_host_leave_start.
+                // The player can still report leaving until it receives the next Ready.
+                if let Some(report) = report.filter(|report| !report.leaving) {
                     crate::nexus::trace(format_args!("one-host: report {report:?}"));
                     crate::nexus::link_host_report(report);
                 }

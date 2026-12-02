@@ -70,6 +70,43 @@ fn one_host_asks_for_words_and_carries_the_latest_report() {
     assert!(matches!(steer.policy(scope), LineEvent::Configure { .. }));
 }
 
+#[cfg(test)]
+#[test]
+fn a_sign_out_report_stays_with_its_session() {
+    let scope = AppScope {
+        generation: 1, backend: nexus_core::nexus::proto::BackendId::from_bytes([1; 16]),
+        account: account::AccountId::new(1).unwrap(), session: account::SessionId::new(1).unwrap(), restore: 1, life: 1,
+    };
+    let leaving = LineReport {
+        act: line::Act::new(9), sounding: true, leaving: true, started_at_ms: Some(5), ..LineReport::default()
+    };
+    let mut driver = Driver::new(true, true);
+    assert!(driver.set_scope(Some(scope)));
+    assert!(matches!(driver.report(leaving), Some(LineEvent::Host(HostLineEvent::Report { scope: current, report }))
+        if current == scope && report == leaving), "the old line must still get its leave");
+
+    let same_session = AppScope { life: 2, ..scope };
+    assert!(!driver.set_scope(Some(same_session)));
+    assert!(matches!(driver.policy(same_session), LineEvent::Host(HostLineEvent::Configure { report, .. })
+        if report == leaving));
+
+    assert!(!driver.set_scope(None));
+    assert!(driver.report(leaving).is_none(), "there is no line to leave during sign-out");
+    let signed_back_in = AppScope { generation: 2, session: account::SessionId::new(2).unwrap(), ..scope };
+    assert!(driver.set_scope(Some(signed_back_in)));
+    assert!(matches!(driver.policy(signed_back_in), LineEvent::Host(HostLineEvent::Configure { report, .. })
+        if report == LineReport::default()), "re-sign-in must start with a quiet, nonterminal report");
+
+    let playing = LineReport { leaving: false, ..leaving };
+    assert!(driver.report(playing).is_some());
+    let another_account = AppScope {
+        generation: 3, account: account::AccountId::new(2).unwrap(), session: account::SessionId::new(3).unwrap(), ..scope
+    };
+    assert!(driver.set_scope(Some(another_account)));
+    assert!(matches!(driver.policy(another_account), LineEvent::Host(HostLineEvent::Configure { report, .. })
+        if report == LineReport::default()), "a replacement account must not inherit a claim");
+}
+
 /// One clock for core's permits, callbacks and wakeups. It includes suspended time.
 pub(super) fn now_ms() -> u64 {
     #[cfg(windows)]
@@ -130,9 +167,14 @@ impl Driver {
     }
 
     fn set_scope(&mut self, scope: Option<AppScope>) -> bool {
-        let fresh = scope.is_some_and(|scope| self.scope.is_none_or(|before| !before.same_session(scope)));
+        let same_session = self.scope.zip(scope).is_some_and(|(before, after)| before.same_session(after));
+        let fresh = scope.is_some() && !same_session;
         if self.scope != scope {
             self.clock = None;
+        }
+        // A report from a departing session, including its leave, belongs to that session.
+        if self.scope.is_some() && !same_session {
+            self.report = LineReport::default();
         }
         self.scope = scope;
         if fresh {
@@ -162,10 +204,10 @@ impl Driver {
         Some(self.policy(scope))
     }
 
-    /// The link's state now (one-host mode only): kept for the next configuration, and
-    /// handed to core for the current scope.
+    /// The link's state now (one-host mode only), kept for configuration within this session.
+    /// On startup the player's state can arrive before the first session does.
     pub(super) fn report(&mut self, report: LineReport) -> Option<LineEvent> {
-        if !self.one_host {
+        if !self.one_host || (report.leaving && self.scope.is_none()) {
             return None;
         }
         self.report = report;
