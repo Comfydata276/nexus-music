@@ -370,6 +370,10 @@ impl Downloads {
         self.entries.len()
     }
 
+    pub fn pending_count(&self) -> usize {
+        self.jobs.len() + self.held.len()
+    }
+
     fn total_bytes(&self) -> u64 {
         self.entries.iter().map(|e| e.bytes).sum()
     }
@@ -1135,11 +1139,94 @@ impl Controller {
         }
     }
 
-    pub fn remove_all_downloads(self: &Rc<Self>) {
-        let ids: Vec<String> = self.downloads.borrow().songs().into_iter().map(|song| song.id).collect();
+    pub fn confirm_remove_all_downloads(&self) {
+        let downloads = self.downloads.borrow();
+        let pending = downloads.pending_count();
+        if downloads.downloaded_count() == 0 && pending == 0 && downloads.collections.is_empty() {
+            return self.toast("Nothing downloaded");
+        }
+        let taking = if downloads.downloaded_count() == 0 && pending == 0 {
+            "This stops keeping playlists downloaded.".to_string()
+        } else if downloads.downloaded_count() == 0 {
+            format!("This cancels {} and stops keeping playlists downloaded.", crate::controller::count(pending as u32, "pending download"))
+        } else if pending == 0 {
+            format!("This removes {} from this PC and stops keeping playlists downloaded.", downloads.summary())
+        } else {
+            format!("This removes {} from this PC, cancels {} and stops keeping playlists downloaded.", downloads.summary(), crate::controller::count(pending as u32, "pending download"))
+        };
+        self.confirm_action(
+            "Remove all downloads?",
+            &format!("{taking} Your library stays on the server and you can download the songs again."),
+            "Remove all",
+            |ctl| ctl.remove_all_downloads(),
+        );
+    }
+
+    fn remove_all_downloads(self: &Rc<Self>) {
+        let ids: Vec<String> = {
+            let downloads = self.downloads.borrow();
+            downloads.song_refs().chain(downloads.held.iter()).map(|song| song.id.clone()).collect()
+        };
         self.downloads.borrow_mut().forget_collections();
         self.remove_downloads(&ids);
         self.toast("Downloads removed");
+    }
+
+    pub fn confirm_remove_downloads(&self, mut ids: Vec<String>, collection: Option<String>) {
+        ids.sort_unstable();
+        ids.dedup();
+        let downloads = self.downloads.borrow();
+        let mut count = 0;
+        let mut bytes = 0;
+        for entry in &downloads.entries {
+            if ids.binary_search(&entry.song.id).is_ok() {
+                count += 1;
+                bytes += entry.bytes;
+            }
+        }
+        let size = crate::controller::storage_size(bytes);
+        let songs = crate::controller::count(count, "song");
+        let keeps_playlist = collection.as_ref().is_some_and(|id| downloads.collections.contains(id));
+        let playlist = if keeps_playlist { " and stops keeping this playlist downloaded" } else { "" };
+        self.confirm_action(
+            "Remove these downloads?",
+            &format!("This removes {songs}, {size}, from this PC{playlist}. The songs stay in your library and you can download them again."),
+            "Remove downloads",
+            move |ctl| {
+                if let Some(id) = &collection {
+                    ctl.keep_downloaded(id, false);
+                }
+                ctl.remove_downloads(&ids);
+                ctl.toast("Removed from downloads");
+            },
+        );
+    }
+
+    fn cancel_page_downloads(self: &Rc<Self>, mut ids: Vec<String>, collection: Option<String>) {
+        ids.sort_unstable();
+        ids.dedup();
+        let keep = if collection.as_ref().is_some_and(|id| self.downloads.borrow().collections.contains(id)) {
+            ", discards their progress and stops keeping this playlist downloaded"
+        } else {
+            " and discards their progress"
+        };
+        let cancel = move |ctl: &Rc<Self>, ids: &[String]| {
+            if let Some(id) = &collection {
+                ctl.keep_downloaded(id, false);
+            }
+            ctl.cancel_downloads(ids);
+            ctl.toast(if ids.len() == 1 { "Download cancelled" } else { "Downloads cancelled" });
+        };
+        if ids.len() < 2 {
+            cancel(self, &ids);
+        } else {
+            self.confirm_action(
+                "Cancel these downloads?",
+                &format!("This stops {} pending downloads{keep}. Completed downloads stay on this PC and you can start the downloads again.", ids.len()),
+                "Stop downloads",
+                move |ctl| cancel(ctl, &ids),
+            );
+        }
     }
 
     /// Brings every row for this song up to date with whether it's downloaded or on its way.
@@ -1242,8 +1329,7 @@ impl Controller {
     pub fn toggle_page_download(self: &Rc<Self>) {
         if matches!(self.current_route(), Some(Route::Downloads)) {
             let ids: Vec<String> = self.downloads.borrow().jobs.iter().map(|job| job.song.id.clone()).collect();
-            self.cancel_downloads(&ids);
-            return self.toast("Downloads cancelled");
+            return self.cancel_page_downloads(ids, None);
         }
         let songs = self.page.borrow().songs.clone();
         let collection = self.page_collection();
@@ -1254,18 +1340,10 @@ impl Controller {
             (songs.iter().all(|s| downloads.has(&s.id)), waiting)
         };
         if !waiting.is_empty() {
-            if let Some(id) = &collection {
-                self.keep_downloaded(id, false);
-            }
-            self.cancel_downloads(&waiting);
-            self.toast("Download cancelled");
+            self.cancel_page_downloads(waiting, collection);
         } else if all_saved {
             let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
-            if let Some(id) = &collection {
-                self.keep_downloaded(id, false);
-            }
-            self.remove_downloads(&ids);
-            self.toast("Removed from downloads");
+            self.confirm_remove_downloads(ids, collection);
         } else {
             // A playlist downloaded as a whole stays that way as songs are added to it.
             if let Some(id) = &collection {

@@ -112,10 +112,20 @@ pub(crate) fn install(window: &ui::MainWindow) {
     }).unwrap_or(()));
     pane.on_show_delete(|| with(|ctl| {
         let Some(context) = online() else { return };
-        DELETE_OWNER.with_borrow_mut(|owner| *owner = Some(context));
-        let pane = ctl.ui.global::<ui::Listening>();
-        pane.set_result("".into());
-        pane.set_page("delete".into());
+        ctl.confirm_action(
+            "Delete your listening history?",
+            "This deletes listening history and app activity, including search words, for your account across all your devices. Your library and downloads stay, and backups can retain this history for seven nights.",
+            "Delete history",
+            move |ctl| {
+                if online() != Some(context) {
+                    return;
+                }
+                DELETE_OWNER.with_borrow_mut(|owner| *owner = Some(context));
+                let pane = ctl.ui.global::<ui::Listening>();
+                pane.set_result("".into());
+                pane.set_page("delete".into());
+            },
+        );
     }).unwrap_or(()));
     pane.on_dismiss(|| with(|ctl| dismiss(&ctl.ui)).unwrap_or(()));
     pane.on_delete(move |password| with(|ctl| {

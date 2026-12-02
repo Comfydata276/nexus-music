@@ -41,7 +41,7 @@ pub fn post(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
 /// A change to a playlist that can be taken back: the playlist, and its songs before.
 pub enum Undo {
     /// Songs were taken out; `places` is where they were, lowest first.
-    Removed { playlist: String, before: Vec<Song>, places: Vec<usize> },
+    Removed { playlist: String, before: Vec<Song>, places: Vec<usize>, dates: Vec<crate::added::UndoDate> },
     /// The song at `from` was moved to `to`.
     Moved { playlist: String, before: Vec<Song>, from: usize, to: usize },
 }
@@ -712,7 +712,16 @@ impl Controller {
     /// Takes a copy of this session for export. The diagnostics worker builds the clean
     /// report, writes it and opens the file.
     pub fn save_diagnostics(&self) {
-        crate::diagnostics::save(self);
+        if self.paths.diagnostics.exists() {
+            self.confirm_action(
+                "Replace saved diagnostics?",
+                "This replaces the previous diagnostics file with a report from this session. The app’s diagnostics records stay.",
+                "Replace report",
+                |ctl| crate::diagnostics::save(ctl),
+            );
+        } else {
+            crate::diagnostics::save(self);
+        }
     }
 
     pub fn client(&self) -> Option<Client> {
@@ -772,6 +781,13 @@ impl Controller {
     /// since the page loaded are neither lost nor mistaken for the ones meant. `expected` is
     /// what the page took the playlist to hold before the change.
     pub fn edit_playlist(self: &Rc<Self>, id: String, expected: Vec<String>, edit: crate::playlists::Edit) {
+        self.edit_playlist_with_dates(id, expected, edit, None);
+    }
+
+    fn edit_playlist_with_dates(
+        self: &Rc<Self>, id: String, expected: Vec<String>, edit: crate::playlists::Edit,
+        dates: Option<Vec<crate::added::UndoDate>>,
+    ) {
         use crate::playlists::{Outcome, carry_out};
         let Some(client) = self.client() else { return };
         let turn = self.turn.get();
@@ -789,7 +805,10 @@ impl Controller {
                 if let Ok(Outcome::Done { before, .. }) = &result {
                     let (id, before) = (id.clone(), before.clone());
                     let at = chrono::Utc::now().timestamp();
-                    ctl.change_added(move |added| added.edited(&id, &before, &edit, at));
+                    ctl.change_added(move |added| match dates {
+                        Some(dates) => added.restored(&id, &before, &edit, &dates, at),
+                        None => added.edited(&id, &before, &edit, at),
+                    });
                 }
                 match result {
                     // It had changed elsewhere: show how it stands now. Either way its length
@@ -829,11 +848,11 @@ impl Controller {
             return;
         }
         self.ui.global::<ui::Toast>().set_visible(false);
-        let (playlist, restored, edit) = match undo {
-            Undo::Removed { playlist, before, places } => {
+        let (playlist, restored, edit, dates) = match undo {
+            Undo::Removed { playlist, before, places, dates } => {
                 let ids: Vec<String> = before.iter().map(|song| song.id.clone()).collect();
                 let edit = crate::playlists::restoring(&ids, &places);
-                (playlist, before, edit)
+                (playlist, before, edit, Some(dates))
             }
             Undo::Moved { playlist, before, from, to } => {
                 // The list as it was after the move, and the move back.
@@ -841,7 +860,7 @@ impl Controller {
                 let moved = ids.remove(from);
                 ids.insert(to, moved);
                 let edit = crate::playlists::moving(&ids, to, from);
-                (playlist, before, edit)
+                (playlist, before, edit, None)
             }
         };
         // What the page (if it's still on this playlist) holds now is what the server is
@@ -863,7 +882,7 @@ impl Controller {
             }
         }
         self.toast("Put back");
-        self.edit_playlist(playlist, expected, edit);
+        self.edit_playlist_with_dates(playlist, expected, edit, dates);
     }
 
     /// Saves the settings after a change the person made: flushed to the disk.
@@ -4039,8 +4058,7 @@ impl Controller {
         let (dir, pages) = (self.covers.dir().to_path_buf(), self.paths.pages.clone());
         let songs = self.song_cache.clone();
         self.api_pool.spawn(move || {
-            let kept = songs.size() as f64 / (1024.0 * 1024.0);
-            let kept = if kept >= 1024.0 { format!("{:.1} GB", kept / 1024.0) } else { format!("{kept:.0} MB") };
+            let kept = storage_size(songs.size());
             post(move |ctl| ctl.ui.global::<ui::Settings>().set_kept_songs(kept.into()));
             let page_bytes: u64 = std::fs::read_dir(&pages)
                 .into_iter()
@@ -4554,20 +4572,12 @@ impl Controller {
             with(|ctl| ctl.save_diagnostics());
         });
         settings.on_remove_downloads(|| {
-            with(|ctl| ctl.remove_all_downloads());
+            with(|ctl| ctl.confirm_remove_all_downloads());
         });
         settings.on_set_cache_limit(|index| {
             with(|ctl| {
                 let megabytes = config::CACHE_LIMITS.get(index as usize).map_or(0, |limit| limit.1);
-                ctl.change_setting(true, |s| s.cache_limit_mb = megabytes);
-                if megabytes == 0 {
-                    ctl.fetch_ahead.want(Vec::new());
-                    ctl.song_cache.clear();
-                } else {
-                    let cache = ctl.song_cache.clone();
-                    ctl.api_pool.spawn(move || cache.trim(megabytes as u64 * 1024 * 1024, &HashSet::new()));
-                }
-                ctl.refresh_cache_size();
+                ctl.select_cache_limit(megabytes);
             });
         });
         settings.on_set_cache_ahead(|index| {
@@ -4578,21 +4588,69 @@ impl Controller {
             });
         });
         settings.on_clear_cache(|| {
-            with(|ctl| {
-                ctl.covers.clear_disk();
-                ctl.fetch_ahead.want(Vec::new());
-                ctl.song_cache.clear();
-                ctl.cache.borrow_mut().clear();
-                let _ = std::fs::remove_dir_all(&ctl.paths.pages);
-                let _ = std::fs::create_dir_all(&ctl.paths.pages);
-                ctl.refresh_cache_size();
-                ctl.toast("Cache cleared");
-            });
+            with(|ctl| ctl.confirm_clear_cache());
         });
 
         self.wire_playback();
         self.wire_link();
         self.wire_actions();
+    }
+
+    fn confirm_clear_cache(&self) {
+        let page = self.ui.global::<ui::Settings>();
+        let (art, songs) = (page.get_cache_size(), page.get_kept_songs());
+        let size = if art.is_empty() || songs.is_empty() { String::new() } else { format!(" ({art} and {songs})") };
+        self.confirm_action(
+            "Clear the cache?",
+            &format!("This clears cached cover art, pages and kept songs{size}. Downloaded songs stay on this PC and the cache fills again as you use the app."),
+            "Clear cache",
+            |ctl| ctl.clear_cache(),
+        );
+    }
+
+    fn clear_cache(&self) {
+        self.covers.clear_disk();
+        self.fetch_ahead.want(Vec::new());
+        self.song_cache.clear();
+        self.cache.borrow_mut().clear();
+        let _ = std::fs::remove_dir_all(&self.paths.pages);
+        let _ = std::fs::create_dir_all(&self.paths.pages);
+        self.refresh_cache_size();
+        self.toast("Cache cleared");
+    }
+
+    fn select_cache_limit(&self, megabytes: u32) {
+        let previous = self.settings.borrow().cache_limit_mb;
+        if megabytes == previous {
+            return;
+        }
+        let limit = u64::from(megabytes) * 1024 * 1024;
+        // The size shown by Settings comes from a background scan. Consult the
+        // current directory before approving a change that could remove copies.
+        let kept = if megabytes < previous { self.song_cache.size() } else { 0 };
+        if kept > limit {
+            let (kept, limit) = (storage_size(kept), storage_size(limit));
+            self.confirm_action(
+                "Reduce space for kept songs?",
+                &format!("This reduces the kept songs cache from {kept} to {limit}, removing streaming copies. Downloaded songs stay on this PC."),
+                "Reduce space",
+                move |ctl| ctl.apply_cache_limit(megabytes),
+            );
+        } else {
+            self.apply_cache_limit(megabytes);
+        }
+    }
+
+    fn apply_cache_limit(&self, megabytes: u32) {
+        self.change_setting(true, |s| s.cache_limit_mb = megabytes);
+        if megabytes == 0 {
+            self.fetch_ahead.want(Vec::new());
+            self.song_cache.clear();
+        } else {
+            let cache = self.song_cache.clone();
+            self.api_pool.spawn(move || cache.trim(u64::from(megabytes) * 1024 * 1024, &HashSet::new()));
+        }
+        self.refresh_cache_size();
     }
 
     fn open_card(self: &Rc<Self>, card: &ui::Card) {
@@ -4720,6 +4778,11 @@ pub fn length(seconds: u32) -> String {
     }
 }
 
+pub(crate) fn storage_size(bytes: u64) -> String {
+    let megabytes = bytes as f64 / (1024.0 * 1024.0);
+    if megabytes >= 1024.0 { format!("{:.1} GB", megabytes / 1024.0) } else { format!("{megabytes:.0} MB") }
+}
+
 impl Controller {
     /// Applies an equaliser preset chosen from the menu.
     pub fn choose_preset(&self, index: usize) {
@@ -4748,20 +4811,38 @@ impl Controller {
         if name.is_empty() || EQ_PRESETS.iter().any(|(built_in, _)| *built_in == name) {
             return self.toast("That name is taken by one of the presets that come with the app.");
         }
+        if self.settings.borrow().eq_saved.iter().any(|(other, _)| *other == name) {
+            self.confirm_action(
+                "Replace this preset?",
+                &format!("This replaces “{name}” with your current equaliser settings. The previous curve will be lost."),
+                "Replace preset",
+                {
+                    let name = name.clone();
+                    move |ctl| ctl.keep_preset(&name)
+                },
+            );
+        } else {
+            self.keep_preset(&name);
+        }
+    }
+
+    fn keep_preset(&self, name: &str) {
         self.change_setting(true, |s| {
             let gains = s.eq_gains;
-            s.eq_saved.retain(|(other, _)| *other != name);
-            s.eq_saved.push((name.clone(), gains));
+            s.eq_saved.retain(|(other, _)| other != name);
+            s.eq_saved.push((name.to_string(), gains));
         });
         self.toast(format!("Saved “{name}”"));
     }
 
-    pub fn delete_saved_preset(&self, index: usize) {
-        self.change_setting(true, |s| {
-            if index < s.eq_saved.len() {
-                s.eq_saved.remove(index);
-            }
-        });
+    pub fn confirm_delete_preset(&self, index: usize) {
+        let Some((name, _)) = self.settings.borrow().eq_saved.get(index).cloned() else { return };
+        self.confirm_action(
+            "Delete this preset?",
+            &format!("This deletes the saved preset “{name}”. Your current equaliser settings stay."),
+            "Delete preset",
+            move |ctl| ctl.change_setting(true, |s| s.eq_saved.retain(|(saved, _)| *saved != name)),
+        );
     }
 }
 

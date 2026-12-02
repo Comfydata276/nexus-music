@@ -26,6 +26,12 @@ pub struct Added {
     kept: Kept,
 }
 
+#[derive(Clone, Copy)]
+pub struct UndoDate {
+    time: i64,
+    shared: bool,
+}
+
 fn ids(songs: &[Song]) -> Vec<&str> {
     songs.iter().map(|song| song.id.as_str()).collect()
 }
@@ -152,6 +158,43 @@ impl Added {
         self.kept.dates(playlist, &ids(songs))
     }
 
+    pub fn undo_dates(&self, playlist: &str, songs: &[Song], places: &[usize]) -> Vec<UndoDate> {
+        let dates = self.dates(playlist, songs);
+        let notes = self.kept.lists.get(playlist);
+        places.iter().map(|&place| UndoDate {
+            time: dates[place],
+            shared: notes.and_then(|notes| notes.get(&songs[place].id)).is_some_and(|note| note.at != 0),
+        }).collect()
+    }
+
+    /// Reinsert occurrence dates using the same anchors as the playlist edit. Other copies,
+    /// including ones added on another device, retain their dates.
+    pub fn restored(&mut self, playlist: &str, before: &[String], edit: &crate::playlists::Edit, dates: &[UndoDate], now: i64) -> bool {
+        let crate::playlists::Edit::Insert(songs) = edit else { return false };
+        let mut order = before.to_vec();
+        let mut times = self.kept.dates(playlist, &before.iter().map(String::as_str).collect::<Vec<_>>());
+        let notes = self.kept.lists.entry(playlist.to_string()).or_default();
+        let mut restored: HashMap<&str, bool> = HashMap::new();
+        for ((id, after), date) in songs.iter().zip(dates) {
+            let index = after.as_ref().map_or(0, |spot| {
+                nexus_core::playlists::positions(&order, std::slice::from_ref(spot)).first()
+                    .map_or(order.len(), |&index| index + 1)
+            });
+            order.insert(index, id.clone());
+            times.insert(index, date.time);
+            let shared = date.shared || before.contains(id) && notes.get(id).is_some_and(|note| note.at != 0);
+            *restored.entry(id).or_default() |= shared;
+        }
+        let mut shared = false;
+        for (id, publish) in restored {
+            let times = order.iter().zip(&times).filter_map(|(song, &time)| (song == id).then_some(time)).collect();
+            notes.insert(id.to_string(), Note { times, at: if publish { now } else { 0 } });
+            shared |= publish;
+        }
+        self.save();
+        shared
+    }
+
     /// The notes worth sharing with other devices: the dated ones, for playlists that still
     /// exist (when `playlists` lists them).
     pub fn shared(&self, playlists: Option<&HashSet<&str>>) -> Notes {
@@ -205,6 +248,26 @@ mod tests {
 
     fn songs(ids: &[&str]) -> Vec<Song> {
         ids.iter().map(|id| Song { id: id.to_string(), ..Default::default() }).collect()
+    }
+
+    #[test]
+    fn undo_removal_restores_each_occurrence_date_and_preserves_another_edit() {
+        use nexus_core::playlists::{Edit, apply, restoring, spot};
+
+        let mut added = Added::default();
+        let before = songs(&["a", "b", "a", "c"]);
+        let order = ["a", "b", "a", "c"].map(str::to_string);
+        added.record_at("list", &[("a".into(), 10), ("b".into(), 20), ("a".into(), 30), ("c".into(), 40)], true, 50);
+        let places = [0, 3];
+        let dates = added.undo_dates("list", &before, &places);
+        let remove = Edit::Remove(places.iter().map(|&place| spot(&order, place).unwrap()).collect());
+        added.edited("list", &order, &remove, 60);
+        added.record_at("list", &[("d".into(), 65)], false, 65);
+        let current = ["b", "a", "d"].map(str::to_string);
+        let restore = restoring(&order, &places);
+        assert!(added.restored("list", &current, &restore, &dates, 70));
+        assert_eq!(apply(&current, &restore), ["a", "b", "a", "c", "d"].map(str::to_string));
+        assert_eq!(added.dates("list", &songs(&["a", "b", "a", "c", "d"])), [10, 20, 30, 40, 65]);
     }
 
     fn scratch(name: &str) -> PathBuf {

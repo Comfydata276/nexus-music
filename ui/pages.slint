@@ -299,6 +299,7 @@ component ActionBar inherits Rectangle {
         if View.can-download && View.download-state != 1: VerticalLayout {
             alignment: center;
             IconButton {
+                keyboard: true;
                 width: 40px;
                 height: 40px;
                 icon: View.download-state == 2 ? Icons.circle-arrow-down : Icons.download;
@@ -325,6 +326,18 @@ component ActionBar inherits Rectangle {
                     accessible-role: button;
                     accessible-label: "Cancel downloading";
                     accessible-action-default => { View.download(); }
+
+                    stop-keys := FocusScope {
+                        key-pressed(event) => {
+                            if event.text == Key.Return || event.text == " " {
+                                View.download();
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
+                    if stop-keys.has-focus: FocusRing { radius: 20px; }
 
                     stop := TouchArea {
                         mouse-cursor: pointer;
@@ -375,6 +388,8 @@ component ActionBar inherits Rectangle {
         if View.has-menu: VerticalLayout {
             alignment: center;
             more := IconButton {
+                keyboard: true;
+                opens-menu: true;
                 width: 40px;
                 height: 40px;
                 icon: Icons.ellipsis;
@@ -1903,12 +1918,17 @@ component NexusAccount inherits VerticalLayout {
             in-out property <string> again;
             property <PasswordMatch> match: App.confirm-password(self.new, self.again);
             property <bool> can-save: !Settings.password-busy && self.match.matches;
+            property <bool> saving: Settings.password-busy;
+            changed saving => {
+                if self.saving {
+                    self.current = "";
+                    self.new = "";
+                    self.again = "";
+                }
+            }
             function save() {
                 if !self.can-save { return; }
                 Settings.change-password(self.current, self.new, self.again);
-                self.current = "";
-                self.new = "";
-                self.again = "";
             }
             spacing: 6px;
             max-width: 420px;

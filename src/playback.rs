@@ -1153,6 +1153,37 @@ impl Controller {
 
     /// Empties part of what's to come: with `queued`, the songs queued by hand; otherwise
     /// the rest of the list behind them.
+    fn confirm_clear_upcoming(&self, queued: bool) {
+        let player = self.ui.global::<ui::Player>();
+        let songs: Vec<_> = player.get_queue().iter().map(|song| song.id).collect();
+        let hand = player.get_queued().max(0) as usize;
+        let count = if queued { hand } else { songs.len().saturating_sub(hand + usize::from(player.get_queue_gap() >= 0)) };
+        if count == 0 {
+            return;
+        }
+        let revision = player.get_queue_revision();
+        let current = player.get_track().id;
+        let (title, part, button) = if queued { ("Clear the queue?", "the queue", "Clear queue") }
+            else { ("Clear what’s next?", "what’s next", "Clear") };
+        let count = crate::controller::count(count as u32, "song");
+        self.confirm_action(
+            title,
+            &format!("This removes {count} from {part}. The song playing now stays."),
+            button,
+            move |ctl| {
+                let player = ctl.ui.global::<ui::Player>();
+                if player.get_queue_revision() == revision && player.get_track().id == current
+                    && player.get_queued().max(0) as usize == hand
+                    && player.get_queue().iter().map(|song| song.id).eq(songs)
+                {
+                    ctl.clear_upcoming(queued);
+                } else {
+                    ctl.toast("The queue changed. Check it and try again.");
+                }
+            },
+        );
+    }
+
     pub fn clear_upcoming(self: &Rc<Self>, queued: bool) {
         if !self.link_press(LinkPress::Clear(queued)) {
             self.clear_upcoming_here(queued);
@@ -2669,7 +2700,7 @@ impl Controller {
             });
         });
         player.on_clear_queue(|queued| {
-            with(|ctl| ctl.clear_upcoming(queued));
+            with(|ctl| ctl.confirm_clear_upcoming(queued));
         });
         player.on_continue_here(|| {
             with(|ctl| ctl.continue_here());

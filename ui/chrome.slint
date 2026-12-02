@@ -1229,6 +1229,7 @@ export component QueuePanel inherits Rectangle {
                 alignment: center;
                 LinkText {
                     text: Player.queued > 0 ? "Clear queue" : "Clear";
+                    keyboard: true;
                     clicked => { Player.clear-queue(Player.queued > 0); }
                 }
             }
@@ -1286,6 +1287,7 @@ export component QueuePanel inherits Rectangle {
                             alignment: center;
                             LinkText {
                                 text: "Clear";
+                                keyboard: true;
                                 clicked => { Player.clear-queue(false); }
                             }
                         }

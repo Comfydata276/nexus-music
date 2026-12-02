@@ -24,101 +24,115 @@ component ListeningText inherits Text {
 
 export component ListeningOverlay inherits Rectangle {
     background: #000000a6;
+    callback focus-password();
+    focus-password => { password-input.focus(); }
 
-    // Capture clicks outside the sheet. Use its labelled action to dismiss it.
-    TouchArea { }
+    TouchArea {
+        clicked => {
+            if Listening.page == "delete" && !Listening.busy { Listening.dismiss(); }
+        }
+    }
 
-    sheet := Rectangle {
-        width: min(580px, root.width - 48px);
-        height: min(root.height - 80px, 420px);
-        border-radius: 12px;
-        border-width: 1px;
-        border-color: Theme.line;
-        background: Theme.overlay;
-
-        TouchArea { }
-
-        VerticalLayout {
-            padding: 24px;
-            spacing: 14px;
-
-            Text {
-                color: Theme.text;
-                text: Listening.page == "recording" ? "What this server records" : "Delete history";
-                font-family: Theme.display;
-                font-size: 25px;
-                font-weight: 700;
-                wrap: word-wrap;
+    FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape && !Listening.busy {
+                Listening.dismiss();
+                return accept;
             }
-
-            scroll := ScrollView {
-                vertical-stretch: 1;
-                vertical-scrollbar-policy: as-needed;
-                horizontal-scrollbar-policy: always-off;
-
-                VerticalLayout {
-                    width: scroll.visible-width;
-                    alignment: start;
-                    padding-right: 10px;
-                    spacing: 10px;
-
-                    if Listening.page == "recording": ListeningText {
-                        text: Listening.recording-notice;
-                    }
-
-                    if Listening.page == "delete": VerticalLayout {
-                        alignment: start;
-                        spacing: 12px;
-                        ListeningText { text: "This deletes the listening and app activity your Nexus server recorded for this account across all your devices, including search words. You can't undo it."; }
-                        ListeningText { text: "Nightly backups can retain this history for seven nights. Your server's admin may also have an earlier copy."; }
-                        ListeningText { text: "Enter your Nexus password to confirm."; }
-                        Field {
-                            text <=> sheet.password;
-                            label: "Nexus password";
-                            placeholder: "Nexus password";
-                            input-type: InputType.password;
-                            accepted => { sheet.submit(); }
-                        }
-                        if Listening.result != "": ListeningText { text: Listening.result; }
-                    }
-                }
-            }
-
-            HorizontalLayout {
-                alignment: end;
-                spacing: 10px;
-
-                if Listening.page == "delete": TextButton {
-                    text: "Cancel";
-                    keyboard: true;
-                    enabled: !Listening.busy;
-                    clicked => {
-                        sheet.password = "";
-                        Listening.dismiss();
-                    }
-                }
-                if Listening.page == "delete": TextButton {
-                    text: Listening.busy ? "Deleting…" : "Delete history";
-                    danger: true;
-                    busy: Listening.busy;
-                    keyboard: true;
-                    enabled: !Listening.busy && sheet.password != "";
-                    clicked => { sheet.submit(); }
-                }
-
-                if Listening.page != "delete": TextButton {
-                    text: "Done";
-                    primary: true;
-                    clicked => { Listening.dismiss(); }
-                }
-            }
+            return reject;
         }
 
-        property <string> password;
-        function submit() {
-            if !Listening.busy && self.password != "" {
-                Listening.delete(self.password);
-                self.password = "";
+        sheet := Rectangle {
+            width: min(580px, root.width - 48px);
+            height: min(root.height - 80px, 420px);
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.line;
+            background: Theme.overlay;
+
+            TouchArea { }
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                Text {
+                    color: Theme.text;
+                    text: Listening.page == "recording" ? "What this server records" : "Confirm your password";
+                    font-family: Theme.display;
+                    font-size: 25px;
+                    font-weight: 700;
+                    wrap: word-wrap;
+                }
+
+                scroll := ScrollView {
+                    vertical-stretch: 1;
+                    vertical-scrollbar-policy: as-needed;
+                    horizontal-scrollbar-policy: always-off;
+
+                    VerticalLayout {
+                        width: scroll.visible-width;
+                        alignment: start;
+                        padding-right: 10px;
+                        spacing: 10px;
+
+                        if Listening.page == "recording": ListeningText {
+                            text: Listening.recording-notice;
+                        }
+
+                        VerticalLayout {
+                            visible: Listening.page == "delete";
+                            alignment: start;
+                            spacing: 12px;
+                            ListeningText { text: "Enter your Nexus password to delete your listening history."; }
+                            password-input := Field {
+                                text <=> sheet.password;
+                                label: "Nexus password";
+                                placeholder: "Nexus password";
+                                input-type: InputType.password;
+                                accepted => { sheet.submit(); }
+                            }
+                            if Listening.result != "": ListeningText { text: Listening.result; }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 10px;
+
+                    if Listening.page == "delete": TextButton {
+                        text: "Cancel";
+                        keyboard: true;
+                        enabled: !Listening.busy;
+                        clicked => {
+                            sheet.password = "";
+                            Listening.dismiss();
+                        }
+                    }
+                    if Listening.page == "delete": TextButton {
+                        text: Listening.busy ? "Deleting…" : "Delete history";
+                        danger: true;
+                        busy: Listening.busy;
+                        keyboard: true;
+                        enabled: !Listening.busy && sheet.password != "";
+                        clicked => { sheet.submit(); }
+                    }
+
+                    if Listening.page != "delete": TextButton {
+                        text: "Done";
+                        primary: true;
+                        clicked => { Listening.dismiss(); }
+                    }
+                }
+            }
+
+            property <string> password;
+            function submit() {
+                if !Listening.busy && self.password != "" {
+                    Listening.delete(self.password);
+                    self.password = "";
+                }
             }
         }
     }
