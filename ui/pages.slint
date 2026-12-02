@@ -4,8 +4,8 @@ import { ScrollView, ListView, AboutSlint } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Listening } from "listening.slint";
 import { Icons } from "icons.slint";
-import { App, PasswordMatch, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow } from "types.slint";
-import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb } from "widgets.slint";
+import { App, PasswordMatch, View, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
+import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb, ChoiceKeys, FocusRing } from "widgets.slint";
 
 // Cover, title and summary at the top of an album, playlist or artist.
 component Hero inherits Rectangle {
@@ -2078,6 +2078,32 @@ component EqPanel inherits Rectangle {
         accessible-label: "Equaliser preset: " + Settings.eq-preset;
         accessible-action-default => { preset-touch.clicked(); }
 
+        // Reachable by Tab, opened by Enter, Space or Alt+Down, as "Play through" is (W30).
+        preset-keys := FocusScope {
+            key-pressed(event) => {
+                if Menu.open {
+                    return reject;
+                }
+                if (!event.modifiers.control && !event.modifiers.meta && !event.modifiers.alt && (event.text == Key.Return || event.text == " "))
+                    || (event.modifiers.alt && event.text == Key.DownArrow) {
+                    preset-touch.clicked();
+                    if Menu.open {
+                        Menu.move(1);
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        if preset-keys.has-focus: FocusRing {
+
+            width: parent.width + 6px;
+
+            height: parent.height + 6px;
+            radius: 16px;
+        }
+
         preset-touch := TouchArea {
             mouse-cursor: pointer;
             clicked => { Settings.choose-preset(preset.absolute-position.x, preset.absolute-position.y + preset.height + 4px); }
@@ -2155,6 +2181,71 @@ component EqPanel inherits Rectangle {
         stroke-width: 2px;
     }
 
+    // The six bands are one Tab stop (W30): Left and Right choose the band, Up and Down make it a
+    // decibel louder or quieter, Page Up and Page Down six, Home and End to the ends. Heard at
+    // each key; saved once, half a second after the last. Outside the bands' own list, which
+    // is drawn again at every change, so that the keyboard is not lost with it.
+    property <int> current-band: 0;
+    property <int> settle-band: 0;
+    function band-to(gain: float) {
+        Settings.set-eq-band(root.current-band, clamp(gain, -12, 12), false);
+        root.settle-band = root.current-band;
+        band-settle.running = false;
+        band-settle.running = true;
+    }
+    band-settle := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            Settings.set-eq-band(root.settle-band, Settings.eq-gains[root.settle-band], true);
+        }
+    }
+    bands-keys := FocusScope {
+        x: root.side - root.step / 2;
+        y: root.plot-top - 10px;
+        width: root.width - 2 * root.side + root.step;
+        height: root.plot-height + 52px;
+        key-pressed(event) => {
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+                return reject;
+            }
+            if event.text == Key.LeftArrow {
+                root.current-band = max(0, root.current-band - 1);
+                return accept;
+            }
+            if event.text == Key.RightArrow {
+                root.current-band = min(Settings.eq-labels.length - 1, root.current-band + 1);
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                root.band-to(Settings.eq-gains[root.current-band] + 1);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.band-to(Settings.eq-gains[root.current-band] - 1);
+                return accept;
+            }
+            if event.text == Key.PageUp {
+                root.band-to(Settings.eq-gains[root.current-band] + 6);
+                return accept;
+            }
+            if event.text == Key.PageDown {
+                root.band-to(Settings.eq-gains[root.current-band] - 6);
+                return accept;
+            }
+            if event.text == Key.Home {
+                root.band-to(-12);
+                return accept;
+            }
+            if event.text == Key.End {
+                root.band-to(12);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
     for label[band] in Settings.eq-labels: Rectangle {
         x: root.side + band * root.step - root.step / 2;
         y: root.plot-top - 10px;
@@ -2170,11 +2261,19 @@ component EqPanel inherits Rectangle {
 
         Rectangle {
             y: root.py(band) * 1px - parent.y - self.height / 2;
-            width: drag.has-hover || drag.pressed ? 16px : 12px;
+            width: drag.has-hover || drag.pressed || (bands-keys.has-focus && band == root.current-band) ? 16px : 12px;
             height: self.width;
             border-radius: self.width / 2;
             background: white;
             animate width { duration: 100ms; }
+
+            if bands-keys.has-focus && band == root.current-band: FocusRing {
+
+                width: parent.width + 6px;
+
+                height: parent.height + 6px;
+                radius: 8px;
+            }
         }
 
         Text {
@@ -2326,6 +2425,17 @@ export component SettingsPage inherits Rectangle {
                                 property <length> swatch: clamp((root.column - (self.across - 1) * 10px) / self.across, 76px, 124px);
                                 width: self.across * (self.swatch + 10px) - 10px;
                                 height: self.lines * 94px - 10px;
+                                // One stop for the swatches, the theme moved by the arrow keys (W30).
+                                theme-keys := ChoiceKeys {
+                                    count: Settings.themes.length;
+                                    selected: Settings.theme;
+                                    chosen(index) => { Settings.set-theme(index); }
+                                }
+                                if theme-keys.has-focus: FocusRing {
+                                    width: parent.width + 6px;
+                                    height: parent.height + 6px;
+                                    radius: 10px;
+                                }
                                 for option[index] in Settings.themes: ThemeSwatch {
                                     x: mod(index, parent.across) * (parent.swatch + 10px);
                                     y: floor(index / parent.across) * 94px;
@@ -2341,6 +2451,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Interface size";
                             detail: "Makes text and controls larger or smaller. Applies the next time the app starts.";
                             Segmented {
+                                keyboard: true;
                                 label: "Interface size";
                                 options: Settings.ui-scales;
                                 selected: Settings.ui-scale;
@@ -2370,6 +2481,10 @@ export component SettingsPage inherits Rectangle {
                                     width: 200px;
                                     value: Settings.crossfade / 12;
                                     label: "Crossfade length";
+                                    // A second a step, four a page (W30).
+                                    keyboard: true;
+                                    step: 1 / 12;
+                                    page-step: 4 / 12;
                                     moved(value) => { Settings.set-crossfade(value * 12, false); }
                                     released(value) => { Settings.set-crossfade(value * 12, true); }
                                 }
@@ -2432,6 +2547,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Streaming quality";
                             detail: Settings.qualities[Settings.quality].detail + (Settings.now-format != "" ? "\n" + Settings.now-format : "");
                             Segmented {
+                                keyboard: true;
                                 label: "Streaming quality";
                                 options: Settings.quality-names;
                                 selected: Settings.quality;
@@ -2443,6 +2559,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Play through";
                             detail: Settings.output-status;
                             device := Select {
+                                keyboard: true;
                                 label: "Play through";
                                 text: Settings.output-device;
                                 clicked => { Settings.choose-device(device.absolute-position.x, device.absolute-position.y + device.height + 4px); }
@@ -2478,6 +2595,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Level";
                             detail: "How loud that level is. Loud can round off the peaks of dynamic music; Normal and Quiet never do.";
                             Segmented {
+                                keyboard: true;
                                 label: "Volume level";
                                 options: Settings.volume-levels;
                                 selected: Settings.volume-level;
@@ -2490,6 +2608,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Level by";
                             detail: "Song makes every song equally loud. Album keeps an album's quiet and loud songs in proportion. Auto uses Album while you play an album through in order, and Song for playlists and shuffle.";
                             Segmented {
+                                keyboard: true;
                                 label: "Level by";
                                 options: Settings.level-modes;
                                 selected: Settings.level-mode;
@@ -2502,6 +2621,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Songs with nothing to go by";
                             detail: "Levelling goes by a tag in each file that says how much to turn the song down. A song without one is treated as if its tag said this much, which is about what most do, so it doesn't stand out louder than the rest.";
                             Segmented {
+                                keyboard: true;
                                 label: "Turn down songs without levelling tags by";
                                 options: Settings.untagged-levels;
                                 selected: Settings.untagged-level;
@@ -2538,6 +2658,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Preamp";
                             detail: "Turns everything down before the equaliser, so bands you've raised have room and don't distort. Auto turns it down by as much as the highest band is raised.";
                             Segmented {
+                                keyboard: true;
                                 label: "Equaliser preamp";
                                 options: Settings.preamps;
                                 selected: Settings.preamp;
@@ -2566,6 +2687,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Download quality";
                             detail: "What new downloads are saved as. Lossless keeps each file exactly as it is on your server; the others save smaller MP3 copies.";
                             Segmented {
+                                keyboard: true;
                                 label: "Download quality";
                                 options: Settings.quality-names;
                                 selected: Settings.download-quality;
@@ -2609,6 +2731,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Keep songs as they play";
                             detail: "Replays then start at once and need no connection. This is the space they may take; when it's used, the ones played longest ago make way. " + Settings.kept-songs + " kept now.";
                             Segmented {
+                                keyboard: true;
                                 label: "Space for kept songs";
                                 options: Settings.cache-limits;
                                 selected: Settings.cache-limit;
@@ -2640,6 +2763,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Fetch ahead";
                             detail: "How many songs after the one playing are fetched in advance. If your connection drops, the music carries on through those.";
                             Segmented {
+                                keyboard: true;
                                 label: "Songs fetched ahead";
                                 options: Settings.cache-aheads;
                                 selected: Settings.cache-ahead;
@@ -2762,6 +2886,7 @@ export component SettingsPage inherits Rectangle {
                             title: "Update channel";
                             detail: Settings.update-channel-detail;
                             Segmented {
+                                keyboard: true;
                                 label: "Update channel";
                                 options: ["Stable", "Beta"];
                                 selected: Settings.update-channel;
