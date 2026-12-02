@@ -63,6 +63,32 @@ fn start(client: &mut Client, account: u64, supports_live: bool) -> AppScope {
 }
 
 fn drive(client: &mut Client, at_ms: u64, event: LineEvent) -> LineUpdate {
+    let mut update = client.line_happened(event, at_ms, &given());
+    answer_checks(client, at_ms, &mut update);
+    update
+}
+
+/// C37: after a failure the line's opening waits for a hello that names our backend. In these
+/// tests (about the line's own schedule) our server answers it at once, as it did when the
+/// opening went at once; C37's own tests answer, fail or hold it by hand with `drive_raw`.
+fn answer_checks(client: &mut Client, at_ms: u64, update: &mut LineUpdate) {
+    while let Some(ask) = update.things.iter().find_map(|thing| match thing {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        _ => None,
+    }) {
+        update.things.retain(|thing| !matches!(thing, Do::Ask(asked) if asked.id == ask));
+        let Some(session) = client.app_session() else { return };
+        let has = if client.line_supported() { &[proto::HAS_ACCOUNTS, proto::HAS_LIVE][..] } else { &[proto::HAS_ACCOUNTS][..] };
+        let hello = proto::Hello::new(Version::parse("0.41.1").unwrap(), session.scope.backend, SPEAKS, has).unwrap();
+        let more = client.happened_with_line(Happened::Answered { ask, status: 200, body: AnswerBody::new(hello.to_json().into_bytes()) }, at_ms, &given());
+        update.effects.extend(more.effects);
+        update.things.extend(more.things);
+        update.next_ms = more.next_ms;
+    }
+}
+
+#[allow(dead_code)]
+fn drive_raw(client: &mut Client, at_ms: u64, event: LineEvent) -> LineUpdate {
     client.line_happened(event, at_ms, &given())
 }
 
