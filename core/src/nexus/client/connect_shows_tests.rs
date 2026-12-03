@@ -76,3 +76,45 @@ fn a_loss_of_the_line_is_held_for_three_seconds() {
         "3.1 s: told ({reason:?})");
     assert!(ended.effects.iter().any(|effect| matches!(effect, LineEffect::Show { .. })), "the hold's end is told");
 }
+
+#[test]
+fn c39_ready_line_reports_a_known_network_outage_and_recovers() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, first, 1);
+    let down_at = 5_000;
+    let down = client.happened_with_line(Happened::Network { up: false }, down_at, &given());
+    assert!(cancelled(&down, first.line));
+    assert!(client.app_session().unwrap().verified);
+    drive_raw(&mut client, down_at + CONNECT_HOLD_MS + 1, LineEvent::Tick { scope });
+    assert_eq!(shows(&client), ConnectShows::Reason(ConnectReason::CantReach));
+    let up_at = down_at + CONNECT_HOLD_MS + 2;
+    let up = client.happened_with_line(Happened::Network { up: true }, up_at, &given());
+    assert_eq!(shows(&client), ConnectShows::Reason(ConnectReason::Connecting), "while confirming");
+    let second = opening(&confirm(&mut client, up_at, up));
+    assert_eq!(shows(&client), ConnectShows::Reason(ConnectReason::Connecting), "while opening");
+    ready(&mut client, second, up_at + 1);
+    assert_eq!(shows(&client), ConnectShows::Linking);
+}
+
+#[test]
+fn c39_network_down_while_opening_reports_the_outage() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, scope, false, u64::MAX));
+    let down = client.happened_with_line(Happened::Network { up: false }, 10, &given());
+    assert!(cancelled(&down, first.line));
+    assert_eq!(shows(&client), ConnectShows::Reason(ConnectReason::CantReach));
+}
+
+#[test]
+fn c39_offline_wins_over_network_down() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let first = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, first, 1);
+    client.happened_with_line(Happened::Network { up: false }, 10, &given());
+    client.happened_with_line(Happened::Offline(true), 20, &given());
+    assert_eq!(shows(&client), ConnectShows::Reason(ConnectReason::Offline));
+}
