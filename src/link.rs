@@ -132,7 +132,6 @@ impl Drop for LinkDeviceTurn<'_> {
 pub(crate) struct Link {
     device: Option<LinkDevice>,
     pub(crate) caught: Cell<u64>,
-    pub(crate) volume_revision: Cell<u64>,
     shown: RefCell<Option<RemoteView>>,
     shown_summary: RefCell<Option<SteeringSummary>>,
     steering: Cell<bool>,
@@ -215,7 +214,6 @@ impl Link {
                 device
             })),
             caught: Cell::new(0),
-            volume_revision: Cell::new(0),
             shown: RefCell::default(),
             shown_summary: RefCell::default(),
             steering: Cell::new(false),
@@ -293,7 +291,7 @@ pub(crate) fn ingress(effect: LineEffect) {
         }
         LineEffect::Delivery { line, reply } => {
             post(move |ctl| {
-                ctl.link_apply(|device, _| device.delivery(line, reply));
+                ctl.link_apply(|device, turn| device.delivery_on_turn(line, reply, turn));
                 if one_host() {
                     ctl.show_link();
                 }
@@ -1649,8 +1647,11 @@ impl LivePlayer for Player<'_> {
         Some(f64::from(if player.muted { 0.0 } else { player.volume }))
     }
 
-    fn local_volume_revision(&self) -> u64 {
-        self.ctl.link.volume_revision.get()
+    fn apply_volume_step(&mut self, count: i8) -> Carried {
+        let saved_level = self.ctl.playback.borrow().volume;
+        // The local Volume wheel uses the saved level and the normal setter in either direction.
+        let to = (f64::from(saved_level) + f64::from(count) * 0.05).clamp(0.0, 1.0);
+        self.carry_out(&Command::Volume { to }, &Ready::Nothing, Who::Elsewhere)
     }
 
     fn handed(&self) -> Handed {

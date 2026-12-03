@@ -2,14 +2,14 @@
 //!
 //! They are the things one PC could do to another before this, and no others
 //! (`docs/linking-design.md`, 5.5). Commands state their desired result. The negotiated
-//! volume step carries its target edit revision and uses the numbered replay window.
+//! volume step uses the numbered replay window.
 //!
 //! | `do` | `with` | |
 //! |---|---|---|
 //! | `play`, `pause`, `next`, `previous` | nothing | |
 //! | `seek` | `to` | seconds into the song |
 //! | `volume` | `to` | 0 to 1 |
-//! | `volume_step` | `count`, `size`, `edit` | negotiated relative volume against a target edit |
+//! | `volume_step` | `count` | negotiated target volume notches |
 //! | `jump` | `at`, `id` | play the entry `at` places after the current song now |
 //! | `move` | `from`, `to`, `queued`, `id` | move an entry; `queued` is the part it lands in |
 //! | `remove` | `at`, `id` | take an entry out |
@@ -126,7 +126,7 @@ pub enum Command {
     Previous,
     Seek { to: f64 },
     Volume { to: f64 },
-    VolumeStep { count: i8, size: f64, edit: u64 },
+    VolumeStep { count: i8 },
     Jump { at: u64, id: String },
     Move { from: u64, to: u64, queued: bool, id: String },
     Remove { at: u64, id: String },
@@ -237,7 +237,7 @@ impl Command {
         Some(match self {
             Command::Play | Command::Pause | Command::Next | Command::Previous | Command::Moved | Command::Start => return None,
             Command::Seek { to } | Command::Volume { to } => json!({"to": to}),
-            Command::VolumeStep { count, size, edit } => json!({"count": count, "size": size, "edit": edit}),
+            Command::VolumeStep { count } => json!({"count": count}),
             Command::Jump { at, id } | Command::Remove { at, id } => json!({"at": at, "id": id}),
             Command::Move { from, to, queued, id } => json!({"from": from, "to": to, "queued": queued, "id": id}),
             Command::Clear { queued } => json!({"queued": queued}),
@@ -295,8 +295,6 @@ impl Command {
         let with = with?.as_object()?;
         Some(Self::VolumeStep {
             count: with.get("count")?.as_i64().filter(|count| *count != 0 && (-16..=16).contains(count))? as i8,
-            size: number(with, "size", 1.0).filter(|size| *size > 0.0)?,
-            edit: with.get("edit")?.as_u64().filter(|edit| *edit != 0)?,
         })
     }
 
@@ -346,6 +344,10 @@ impl Command {
     /// steering set and `play_this`, `start` and a paused `adopt`.
     pub fn from_value_one_host(value: &Value) -> Option<Command> {
         Command::read_speaking(value.get("do")?.as_str()?, value.get("with"), SPEAKS_ONE_HOST)
+    }
+
+    pub(crate) fn is_volume_step(&self) -> bool {
+        matches!(self, Command::VolumeStep { .. })
     }
 
     pub(crate) fn is_volume(&self) -> bool {

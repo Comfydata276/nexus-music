@@ -96,18 +96,8 @@ impl LiveAsk {
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 pub enum AppliedState {
-    Confirmed {
-        mask: u64,
-        sample: u64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        edit: Option<u64>,
-    },
-    Volume {
-        sample: u64,
-        volume: f64,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        edit: Option<u64>,
-    },
+    Confirmed { mask: u64, sample: u64 },
+    Volume { sample: u64, volume: f64 },
     Invalid,
 }
 
@@ -115,12 +105,11 @@ impl AppliedState {
     fn read(value: &Value) -> Option<Self> {
         let fields = value.as_object()?;
         let sample = fields.get("sample")?.as_u64().filter(|sample| *sample != 0)?;
-        let edit = fields.get("edit").and_then(Value::as_u64).filter(|edit| (1..=sample).contains(edit));
         if let Some(mask) = fields.get("mask") {
-            return Some(Self::Confirmed { mask: mask.as_u64()?, sample, edit });
+            return Some(Self::Confirmed { mask: mask.as_u64()?, sample });
         }
         let volume = fields.get("volume")?.as_f64().filter(|volume| (0.0..=1.0).contains(volume))?;
-        Some(Self::Volume { sample, volume, edit })
+        Some(Self::Volume { sample, volume })
     }
 }
 

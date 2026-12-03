@@ -68,7 +68,7 @@ struct Player {
     radio: bool,
     position: f64,
     volume: f64,
-    volume_revision: u64,
+    muted: bool,
     quantize_volume: bool,
     queued: Vec<String>,
     applies: Vec<(Command, Who)>,
@@ -88,7 +88,7 @@ impl Player {
             radio: false,
             position: 12.0,
             volume: 0.75,
-            volume_revision: 0,
+            muted: false,
             quantize_volume: false,
             queued: vec!["bay".into(), "glen".into(), "bay".into()],
             applies: Vec::new(),
@@ -116,11 +116,14 @@ impl LivePlayer for Player {
         Full::fitted(
             self.position, self.has_song.then(|| song(self.current)),
             self.queued.iter().map(|id| song(id)), self.queued.len(), "Evening",
-            false, 0, self.volume,
+            false, 0, self.applied_volume().unwrap(),
         )
     }
-    fn applied_volume(&self) -> Option<f64> { Some(self.volume) }
-    fn local_volume_revision(&self) -> u64 { self.volume_revision }
+    fn applied_volume(&self) -> Option<f64> { Some(if self.muted { 0.0 } else { self.volume }) }
+    fn apply_volume_step(&mut self, count: i8) -> Carried {
+        let to = (self.volume + f64::from(count) * 0.1).clamp(0.0, 1.0);
+        self.carry_out(&Command::Volume { to }, &Ready::Nothing, Who::Elsewhere)
+    }
     fn handed(&self) -> Handed {
         if self.radio {
             Handed::fitted(&[], 0, 0.0, "")
@@ -166,6 +169,7 @@ impl LivePlayer for Player {
                     let previous = std::mem::replace(&mut self.volume, measured);
                     return if previous == measured { Carried::AlreadySo } else { Carried::Changed };
                 }
+                self.muted = false;
                 self.volume = *to;
                 Carried::Changed
             }

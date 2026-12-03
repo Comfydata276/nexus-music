@@ -298,6 +298,7 @@ fn c44_r2_measured_level_remains_available_with_only_a_track_summary() {
 #[test]
 fn c44_released_frame_fixtures() {
     let (mut controller, mut target) = selected_pair();
+    controller.device.enable_volume_steps();
     let offered = full(&mut controller, &target, NOW, 41);
     let offered = String::from_utf8(sent(offered).1.payload.bytes().to_vec()).unwrap();
 
@@ -377,8 +378,7 @@ fn c44_r2_cached_look_and_receipt_reuse_the_original_samples() {
     target.poll(NOW + 14);
     target.connected = true;
     let replay = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: press }, NOW + 15));
-    let legacy = change_body(receipt, |value| { value["state"].as_object_mut().unwrap().remove("applied"); });
-    assert_eq!(sent(replay).1.payload.bytes(), sent_bytes(&legacy));
+    assert_eq!(sent(replay).1.payload.bytes(), sent_bytes(&receipt));
 }
 
 fn sent_bytes(effect: &LiveEffect) -> &[u8] {
@@ -387,32 +387,27 @@ fn sent_bytes(effect: &LiveEffect) -> &[u8] {
 }
 
 #[test]
-fn c44_r3_lost_authority_retires_both_directions_without_replacing_the_places() {
-    let (mut controller, mut target) = selected_pair();
-    let probe = full(&mut controller, &target, NOW, 41);
-    let (line, request) = sent(probe);
-    let replay = LiveEffect::Send { line, peer: request.clone() };
-    let reply = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: request }, NOW + 1));
-    controller.receive(&target.own, reply, NOW + 2);
-
-    for node in [&mut controller, &mut target] {
-        node.connected = false;
-        node.poll(NOW + 3);
-        node.connected = true;
-    }
-    let measured = controller.device.steering_volume(NOW + 4, &|id, at| controller.authority(id, at));
-    assert_eq!(measured, None, "the old measurement must not reappear");
-    let controller_peer = peer(target.line, &controller.own);
-    let notice = target.turn(NOW + 4, |device, turn| device.publish(controller_peer, nonce(70), Want::Brief, turn)).unwrap();
-    assert!(body(&notice).get("applied").is_none(), "the old serving grant must not reappear");
-    let duplicate = take_send(&mut target.receive(&controller.own, replay, NOW + 5));
-    assert!(body(&duplicate).get("applied").is_none(), "a cached confirmation cannot cross an authority lapse");
-
-    let fresh_probe = full(&mut controller, &target, NOW + 6, 42);
-    assert_eq!(body(&fresh_probe)["applied_v1"], 1);
-    let reply = take_send(&mut target.receive(&controller.own, fresh_probe, NOW + 7));
-    controller.receive(&target.own, reply, NOW + 8);
-    assert_eq!(controller.device.steering_volume(NOW + 8, &|id, at| controller.authority(id, at)), Some((0.75, true)));
+fn c44_r4_authority_is_checked_at_use_and_work_completion() {
+    let (mut controller, mut target) = confirmed_pair();
+    let press = take_send(&mut controller.turn(NOW + 10, |device, turn| device.press(None, Press::Volume(0.40), nonce(43), turn)));
+    let incoming = target.receive(&controller.own, press, NOW + 11);
+    let recipient = peer(target.line, &controller.own);
+    target.connected = false;
+    assert!(target.finish(work(&incoming), NOW + 12).is_empty());
+    assert_eq!(target.player.volume, 0.75);
+    assert!(target.turn(NOW + 13, |device, turn| device.publish(recipient, nonce(70), Want::Brief, turn)).is_none());
+    target.connected = true;
+    let notice = target.turn(NOW + 14, |device, turn| device.publish(recipient, nonce(71), Want::Brief, turn)).unwrap();
+    assert_eq!(body(&notice)["applied"]["volume"], 0.75);
+    controller.connected = false;
+    assert!(controller.receive(&target.own, notice, NOW + 15).is_empty());
+    let reading = |controller: &Node, at| controller.device.steering_volume(at, &|id, at| controller.authority(id, at));
+    assert_eq!(reading(&controller, NOW + 15), None);
+    controller.poll(NOW + 16);
+    controller.connected = true;
+    assert_eq!(reading(&controller, NOW + 17), Some((0.75, true)));
+    let fresh = full(&mut controller, &target, NOW + 18, 42);
+    assert!(body(&fresh).get("applied_v1").is_none());
 }
 
 #[test]
@@ -427,4 +422,52 @@ fn c44_r3_a_readback_already_in_hand_needs_no_extra_full_after_a_success_without
     let target_peer = peer(controller.line, &target.own);
     assert_eq!(volume(&controller, NOW + 15), 0.30);
     assert!(controller.device.peer(target_peer).unwrap().look_owed.is_none());
+}
+
+#[test]
+fn c44_r4_authority_lapse_does_not_reset_the_sample_floor() {
+    let (mut controller, mut target) = confirmed_pair();
+    let remote = peer(target.line, &controller.own);
+    target.player.volume = 0.4;
+    let older = target.turn(NOW + 3, |device, turn| device.publish(remote, nonce(45), Want::Brief, turn)).unwrap();
+    target.player.volume = 0.75;
+    let newer = target.turn(NOW + 4, |device, turn| device.publish(remote, nonce(46), Want::Brief, turn)).unwrap();
+    controller.receive(&target.own, newer, NOW + 5);
+    for node in [&mut controller, &mut target] {
+        node.connected = false;
+        node.poll(NOW + 6);
+        node.connected = true;
+    }
+    let ask = full(&mut controller, &target, NOW + 7, 47);
+    let response = take_send(&mut target.receive(&controller.own, ask, NOW + 8));
+    controller.poll(NOW + 7 + WAIT_MS);
+    controller.receive(&target.own, response, NOW + 7 + WAIT_MS);
+    controller.receive(&target.own, older, NOW + 8 + WAIT_MS);
+    let reading = controller.device.steering_volume(NOW + 8 + WAIT_MS, &|id, at| controller.authority(id, at));
+    assert_eq!(reading, Some((0.75, true)));
+}
+
+#[test]
+fn c44_r4_unnumbered_full_cannot_supply_a_measurement() {
+    let (mut controller, mut target) = confirmed_pair();
+    let remote = peer(target.line, &controller.own);
+    target.player.volume = 0.4;
+    let brief = target.turn(NOW + 3, |device, turn| device.publish(remote, nonce(45), Want::Brief, turn)).unwrap();
+    let full = target.turn(NOW + 4, |device, turn| device.publish(remote, nonce(46), Want::Full, turn)).unwrap();
+    let measurement = body(&brief)["applied"].clone();
+    let full = change_body(full, |state| state["applied"] = measurement);
+    controller.receive(&target.own, full, NOW + 5);
+    assert_eq!(controller.device.steering_volume(NOW + 5, &|id, at| controller.authority(id, at)), Some((0.75, true)));
+}
+
+#[test]
+fn c44_r4_full_measurement_requires_selection_when_received() {
+    let (mut controller, mut target) = confirmed_pair();
+    let target_peer = peer(controller.line, &target.own);
+    let ask = full(&mut controller, &target, NOW + 3, 45);
+    target.player.volume = 0.4;
+    let answer = take_send(&mut target.receive(&controller.own, ask, NOW + 4));
+    controller.device.let_go();
+    controller.receive(&target.own, answer, NOW + 5);
+    assert_eq!(controller.device.peer(target_peer).unwrap().applied.level, Some(0.75));
 }

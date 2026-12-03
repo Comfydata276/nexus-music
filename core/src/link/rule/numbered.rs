@@ -21,15 +21,6 @@ pub(in crate::link) enum SeenAsk {
 }
 
 impl AskWindow {
-    /// Update the cached reply while retaining the request's replay fence.
-    pub fn map_answer(&mut self, replace: impl FnOnce(&Payload) -> Option<Payload>) {
-        if let Some(ask) = self.0.as_mut()
-            && let Some(answer) = ask.answer.as_ref().and_then(replace)
-        {
-            ask.answer = Some(answer);
-        }
-    }
-
     pub fn see(&mut self, number: RequestId, frame: FromPeer) -> SeenAsk {
         if let Some(old) = self.0.as_ref() {
             if number.get() < old.number.get() {

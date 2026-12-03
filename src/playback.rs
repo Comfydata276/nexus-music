@@ -954,7 +954,6 @@ impl Controller {
 
     pub fn set_volume_here(self: &Rc<Self>, volume: f32) {
         self.came_in(Who::Here, What::Manner);
-        self.link.volume_revision.set(self.link.volume_revision.get().wrapping_add(1));
         {
             let mut pb = self.playback.borrow_mut();
             pb.volume = volume.clamp(0.0, 1.0);
@@ -2726,7 +2725,6 @@ impl Controller {
                 {
                     let mut pb = ctl.playback.borrow_mut();
                     ctl.came_in(Who::Here, What::Manner);
-                    ctl.link.volume_revision.set(ctl.link.volume_revision.get().wrapping_add(1));
                     pb.muted = !pb.muted;
                     ctl.settings.borrow_mut().muted = pb.muted;
                 }

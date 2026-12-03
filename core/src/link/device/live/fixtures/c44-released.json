@@ -2,7 +2,7 @@
   "frames": [
     {
       "name": "offered_full_look",
-      "wire": "{\"applied_v1\":1,\"speaks\":2,\"t\":\"look\",\"want\":\"full\"}"
+      "wire": "{\"applied_v1\":17,\"speaks\":2,\"t\":\"look\",\"want\":\"full\"}"
     },
     {
       "name": "legacy_full",
