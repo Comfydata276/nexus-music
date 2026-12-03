@@ -869,6 +869,95 @@ fn the_reopened_claims_covering_word_has_until_the_report_watchdog() {
 }
 
 #[test]
+fn s33_first_reopen_can_hear_a_covering_word_before_the_player_applies_it() {
+    use crate::link::host::{Heard, Rule, REPORT_WATCHDOG_MS};
+    use crate::link::host::recovery_overlap::{FIRST_REOPEN_OVERLAP_MS, REVIEW_GRANT_MS};
+
+    let recovered = 1_000;
+    let (mut client, scope, old, act) = a_claim_owed_afresh_at(recovered);
+    let old_deadline = recovered + REPORT_WATCHDOG_MS;
+    assert!(cancelled(&tick(&mut client, scope, old_deadline), old));
+    let first_at = old_deadline + line::REOPEN_FIRST_MS;
+    let open = opening(&tick(&mut client, scope, first_at));
+    ready(&mut client, open, first_at);
+    let line = open.line;
+    let rival = line::Word { n: 4, seen: 0, device: DeviceId::new(2), act: line::Act::new(2), away: false, car: false };
+    let bytes = |word| ServerFrame::Host(word).encode().unwrap();
+    let first = send(&text(&mut client, line, first_at, bytes(rival.clone()).bytes()));
+    let mut rule = Rule::new(DeviceId::new(1).unwrap());
+    rule.activate(act, 0, false, false);
+    rule.sounding(true);
+    rule.heard(Heard::Ready(line), first_at);
+    rule.heard(Heard::Word { line, word: rival.clone() }, first_at);
+    rule.report(first_at);
+
+    let replacement = send(&tick(&mut client, scope, first_at + 1_000));
+    assert_ne!(first, replacement);
+    let (sound, write) = grant(&mut client, replacement, first_at + REVIEW_GRANT_MS);
+    assert_eq!(write.write_by_ms - first_at, 3_800);
+    host_event(&mut client, first_at + 3_600, HostLineEvent::Written { permit: replacement });
+    let covering = line::Word { n: 5, seen: sound.seq, ..rival };
+    let received_at = first_at + REPORT_WATCHDOG_MS - 1;
+    let update = text(&mut client, line, received_at, bytes(covering.clone()).bytes());
+    assert!(update.effects.iter().any(|effect| matches!(effect,
+        LineEffect::Host(HostLineEffect::Word { line: at, word }) if *at == line && *word == covering)));
+
+    let applied_at = recovered + FIRST_REOPEN_OVERLAP_MS + 1;
+    tick(&mut client, scope, applied_at);
+    rule.tick(applied_at);
+    assert!(client.line_is_live(line, applied_at));
+    assert!(rule.state().sounding);
+    assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_none());
+    rule.heard(Heard::Word { line, word: covering }, applied_at);
+    assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_some());
+    eprintln!("S33: received at {} ms, first stop due at {} ms on the same live line",
+        received_at - recovered, applied_at - recovered);
+}
+
+#[test]
+fn s33_successful_writes_without_covering_words_can_keep_reopening() {
+    use crate::link::host::{Heard, Rule, REPORT_WATCHDOG_MS};
+
+    let recovered = 1_000;
+    let (mut client, scope, old, act) = a_claim_owed_afresh_at(recovered);
+    let mut retired_at = recovered + REPORT_WATCHDOG_MS;
+    assert!(cancelled(&tick(&mut client, scope, retired_at), old));
+    let mut rule = Rule::new(DeviceId::new(1).unwrap());
+    rule.activate(act, 0, false, false);
+    rule.sounding(true);
+
+    for repeat in 0..8 {
+        let at = retired_at + line::REOPEN_FIRST_MS;
+        let open = opening(&tick(&mut client, scope, at));
+        ready(&mut client, open, at);
+        let line = open.line;
+        rule.heard(Heard::Ready(line), at);
+
+        let rival = line::Word { n: 4 + repeat, seen: 0, device: DeviceId::new(2), act: line::Act::new(2), away: false, car: false };
+        let bytes = ServerFrame::Host(rival.clone()).encode().unwrap();
+        let permit = send(&text(&mut client, line, at, bytes.bytes()));
+        rule.heard(Heard::Word { line, word: rival }, at);
+        rule.report(at);
+        let (sound, _) = grant(&mut client, permit, at);
+        host_event(&mut client, at + 1, HostLineEvent::Written { permit });
+        assert_eq!(client.line_latest_claim(line, act), Some(sound.seq));
+
+        let just_before = at + REPORT_WATCHDOG_MS - 1;
+        tick(&mut client, scope, just_before);
+        rule.tick(just_before);
+        assert!(client.line_is_live(line, just_before));
+        assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_none());
+        retired_at = just_before + 1;
+        assert!(cancelled(&tick(&mut client, scope, retired_at), line));
+        rule.heard(Heard::Closed(line), retired_at);
+        assert!(rule.state().sounding);
+        assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_none());
+    }
+    eprintln!("S33: eight successful local writes, still playing at {} ms without judge coverage",
+        retired_at - recovered);
+}
+
+#[test]
 fn omitting_written_allows_an_old_rival_word_to_stop_a_successfully_written_claim() {
     use crate::link::host::{Heard, Rule};
 
