@@ -301,7 +301,8 @@ impl Controller {
         let mut player = Player { ctl: self, songs };
         let mut turn = LiveTurn { now_ms: crate::nexus::link_now_ms(), authorized: &authorized, player: &mut player };
         let result = event(&mut device, &mut turn);
-        let _ = device.take_press_outcomes();
+        assert!(!device.take_press_outcomes().iter().any(|effect| matches!(effect, LiveEffect::PressOutcomesLost)),
+            "the Windows player turn lost press outcomes");
         Some(result)
     }
 
@@ -468,7 +469,8 @@ impl Controller {
                         self.toast_note(refusal.said.words);
                     }
                 }
-                LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) | LiveEffect::PressRefused { .. } => {}
+                LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
+                | LiveEffect::PressRefused { .. } | LiveEffect::PressRoutedHere { .. } | LiveEffect::PressOutcomesLost => {}
             }
         }
         if let Some(nonce) = self.shared_queue_continuing()

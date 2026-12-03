@@ -1834,13 +1834,25 @@ fn steer_mode_at_random_keeps_its_deadline_and_the_look_bound() {
                     let press = [Press::Next, Press::Toggle, Press::Previous, Press::Seek(30.0), Press::Volume(0.5)][roll(5) as usize];
                     let view = node.view(now);
                     let nonce = fresh();
-                    presses.pressed(nonce);
+                    let peer = view.as_ref().map(|view| view.peer).or_else(|| node.device.selected_peer());
+                    let refused = match peer {
+                        None => Some(PressRefusalReason::NoSelection),
+                        Some(peer) if !node.authority(peer, now) => Some(PressRefusalReason::SelectionChanged),
+                        _ => None,
+                    };
+                    presses.pressed(nonce, peer, None, refused);
                     out = node.turn(now, |device, turn| device.press(view.as_ref(), press, nonce, turn));
                 }
                 3 => node.turn(now, |device, _| device.let_go()),
                 4 if roll(4) == 0 => {
                     let nonce = fresh();
-                    presses.pressed(nonce);
+                    let peer = node.device.selected_peer();
+                    let refused = match peer {
+                        None => Some(PressRefusalReason::NoSelection),
+                        Some(peer) if !node.authority(peer, now) => Some(PressRefusalReason::SelectionChanged),
+                        _ => None,
+                    };
+                    presses.pressed(nonce, peer, None, refused);
                     out = node.turn(now, |device, turn| device.play_here(nonce, turn));
                 }
                 5 => node.revoked = if node.revoked.is_some() { None } else { Some(other.own.place) },

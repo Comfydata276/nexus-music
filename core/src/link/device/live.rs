@@ -117,6 +117,10 @@ pub enum LiveEffect {
     /// With a peer, the line is that peer's line. Both may be absent before
     /// the device has seen its first line.
     PressRefused { peer: Option<LivePeer>, line: Option<LineId>, nonce: Nonce, reason: PressRefusalReason },
+    /// The client press is routed to ordinary local handling.
+    PressRoutedHere { nonce: Nonce },
+    /// Some names were lost because the client left the drain unread.
+    PressOutcomesLost,
     Say(String),
     /// A delayed selection refusal carries its own record. JSON clients still get Say words.
     #[serde(rename = "say")]
@@ -126,17 +130,37 @@ pub enum LiveEffect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PressRefusalReason {
-    /// The waiting queue or the request slot cannot accept the press.
+    /// The waiting queue or request slot is already occupied to capacity.
     QueueFull,
-    /// The command's queue, generation or required view is no longer usable.
+    /// The command's correlated evidence is stale or its version differs.
     OlderView,
+    /// The required correlated state has not arrived.
+    ViewUnavailable,
     NoVolumePermission,
     /// The press or the exchange it was waiting behind timed out.
     Expired,
     Superseded,
     EarlierRefused,
-    /// The intended remote route changed, went away or could not be used.
+    /// The intended remote selection or exact peer was replaced or lost.
     SelectionChanged,
+    /// The caller asked for remote control with no selected or captured device.
+    NoSelection,
+    /// This action is disabled under the current routing policy.
+    RouteUnavailable,
+    AlreadySelected,
+    IncompatiblePeer,
+    RemoteStartUnavailable,
+    /// The request's value, song selection or queue entry cannot be encoded or used.
+    InvalidInput,
+    /// This device has no sounding local queue to give.
+    NoLocalPlayback,
+    /// Local work or an outstanding mark blocks the handover.
+    LocalBusy,
+    RemoteBusy,
+    /// A take started and retired the presses waiting behind it.
+    HandoverStarted,
+    /// The line has exhausted the numbered request space for this peer and slot.
+    RequestLimit,
 }
 
 #[derive(Debug)]
@@ -474,7 +498,7 @@ impl PressAction {
 
 #[derive(Debug)]
 struct Selection {
-    account_generation: u64,
+    line: LineId,
     device: DeviceId,
     name: String,
     lost_ms: Option<u64>,
@@ -568,28 +592,66 @@ pub struct LiveDevice {
     said: std::cell::RefCell<VecDeque<crate::link::notice::Said>>,
     // Retired recovery outcomes stay with their account until they can be delivered.
     retired_refusals: VecDeque<ScopedRefusal>,
-    press_outcomes: Vec<LiveEffect>,
+    press_outcomes: PressOutcomes,
     look_clock_ms: u64,
 }
 
 /// How many recorded notices are kept for the app to ask for (C36).
 const SAID_KEPT: usize = 8;
 const REFUSALS_KEPT: usize = 8;
+// A turn can retire the old roster: up to MOST_PRESSED queued presses and one
+// choice read per remote place, plus the new press being handled by the turn.
+const PRESS_OUTCOME_LIMIT: usize = (line::MAX_PLACES - 1) * (MOST_PRESSED + 1) + 1;
+
+#[derive(Debug, Default)]
+struct PressOutcomes {
+    kept: Vec<LiveEffect>,
+    lost: bool,
+}
+
+impl PressOutcomes {
+    fn push(&mut self, outcome: LiveEffect) {
+        if self.kept.len() < PRESS_OUTCOME_LIMIT {
+            self.kept.push(outcome);
+        } else {
+            self.lost = true;
+        }
+    }
+
+    fn take(&mut self) -> Vec<LiveEffect> {
+        let Self { mut kept, lost } = std::mem::take(self);
+        if lost {
+            kept.push(LiveEffect::PressOutcomesLost);
+        }
+        kept
+    }
+}
 
 impl LiveDevice {
     /// Drain client press outcomes that have no ordinary wire receipt.
     ///
     /// Take these after each input or player turn, including calls that return
-    /// no effects. The ordinary effect lists still carry wire receipts. Match
-    /// those receipts only against fresh nonces issued for your own presses.
+    /// no effects. The ordinary effects still carry wire receipts. Match them
+    /// only against fresh nonces issued for your presses. A held device choice
+    /// retains its own line across a close. Add, play and Continue report a
+    /// local fallback here as PressRoutedHere, even when the call returns None.
+    ///
+    /// If the caller leaves this unread and exceeds the bound, the drain keeps
+    /// the oldest outcomes and ends with one PressOutcomesLost. After processing
+    /// those named outcomes, treat any still-unresolved press as possibly lost.
     pub fn take_press_outcomes(&mut self) -> Vec<LiveEffect> {
-        std::mem::take(&mut self.press_outcomes)
+        self.press_outcomes.take()
     }
 
     fn refuse_press(&mut self, peer: Option<LivePeer>, nonce: Nonce, reason: PressRefusalReason) {
-        let line = peer.map(|peer| peer.line).or_else(|| self.session.as_ref().map(|session| session.line))
-            .or(self.newest_line);
+        let line = peer.map(|peer| peer.line).or_else(|| self.selection.as_ref().map(|selection| selection.line));
         self.press_outcomes.push(LiveEffect::PressRefused { peer, line, nonce, reason });
+    }
+
+    fn refuse_missing_selection(&mut self, peer: Option<LivePeer>, nonce: Nonce) {
+        let reason = if peer.is_none() && self.selection.is_none() { PressRefusalReason::NoSelection }
+            else { PressRefusalReason::SelectionChanged };
+        self.refuse_press(peer, nonce, reason);
     }
 
     pub fn new(here: Here) -> Self {
@@ -597,7 +659,7 @@ impl LiveDevice {
             here, rule: Rule::default(), session: None, newest_line: None,
             selection: None, pending: None, adoption: None, pull: None,
             loaded_pull: None, mark: None, last_mark: 0,
-            mode: Mode::Steer, host: None, said: Default::default(), retired_refusals: VecDeque::new(), press_outcomes: Vec::new(), look_clock_ms: 0,
+            mode: Mode::Steer, host: None, said: Default::default(), retired_refusals: VecDeque::new(), press_outcomes: PressOutcomes::default(), look_clock_ms: 0,
         }
     }
 
@@ -673,7 +735,7 @@ impl LiveDevice {
         let mut out = self.session.as_ref().map(|session| session.line)
             .map_or_else(Vec::new, |previous| self.close(previous, now_ms));
         self.newest_line = Some(line);
-        if self.selection.as_ref().is_some_and(|selection| selection.account_generation != line.account_generation) {
+        if self.selection.as_ref().is_some_and(|selection| selection.line.account_generation != line.account_generation) {
             self.selection = None;
         }
         let own_device = own.device;
@@ -759,7 +821,7 @@ impl LiveDevice {
 
     /// Drop the presses waiting for this device; a start among them is kept aside to be
     /// resolved under its own press, with `reply` (one-host mode; steer mode forgets it).
-    fn drop_waiting_for(peer: &mut Peer, out: &mut Vec<LiveEffect>, reply: Reply, outcomes: &mut Vec<LiveEffect>,
+    fn drop_waiting_for(peer: &mut Peer, out: &mut Vec<LiveEffect>, reply: Reply, outcomes: &mut PressOutcomes,
         target: LivePeer, reason: PressRefusalReason) {
         if !peer.pressed.is_empty() {
             out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, peer.pressed.len())));
@@ -804,9 +866,10 @@ impl LiveDevice {
             return;
         }
         self.expire_selection(now_ms, out);
-        let current_name = self.selected_peer().and_then(|id| self.peer(id)).map(|peer| peer.name.clone());
+        let current = self.selected_peer().and_then(|id| self.peer(id).map(|peer| (id.line, peer.name.clone())));
         if let Some(selection) = self.selection.as_mut() {
-            if let Some(name) = current_name {
+            if let Some((line, name)) = current {
+                selection.line = line;
                 selection.lost_ms = None;
                 selection.name = name;
             } else {
@@ -824,7 +887,7 @@ impl LiveDevice {
         self.peer_with_outcomes(id).map(|(peer, _)| peer)
     }
 
-    fn peer_with_outcomes(&mut self, id: LivePeer) -> Option<(&mut Peer, &mut Vec<LiveEffect>)> {
+    fn peer_with_outcomes(&mut self, id: LivePeer) -> Option<(&mut Peer, &mut PressOutcomes)> {
         let peer = self.session.as_mut().filter(|session| session.line == id.line)?
             .peers.get_mut(&id.place).filter(|peer| peer.device == id.device)?;
         Some((peer, &mut self.press_outcomes))
@@ -837,7 +900,7 @@ impl LiveDevice {
     pub fn selected_peer(&self) -> Option<LivePeer> {
         let selection = self.selection.as_ref()?;
         let session = self.session.as_ref()?;
-        if selection.account_generation != session.line.account_generation {
+        if selection.line.account_generation != session.line.account_generation {
             return None;
         }
         session.peers.iter().find(|(_, peer)| peer.device == selection.device)
@@ -1002,17 +1065,24 @@ impl LiveDevice {
     }
 
     pub fn steer(&mut self, peer: LivePeer, turn: &LiveTurn<'_>) -> bool {
+        self.try_steer(peer, turn).is_ok()
+    }
+
+    fn try_steer(&mut self, peer: LivePeer, turn: &LiveTurn<'_>) -> Result<(), PressRefusalReason> {
         self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         // One-host mode: no tap sets what is shown (4.4).
-        if self.one_host_mode() || !self.authorized(peer, turn) {
-            return false;
+        if self.one_host_mode() {
+            return Err(PressRefusalReason::RouteUnavailable);
         }
-        let Some(target) = self.peer(peer) else { return false };
+        if !self.authorized(peer, turn) {
+            return Err(PressRefusalReason::SelectionChanged);
+        }
+        let target = self.peer(peer).ok_or(PressRefusalReason::SelectionChanged)?;
         if target.state.as_ref().is_some_and(|heard| heard.state.speaks != self.speaks()) {
-            return false;
+            return Err(PressRefusalReason::IncompatiblePeer);
         }
         let selection = Selection {
-            account_generation: peer.line.account_generation, device: peer.device,
+            line: peer.line, device: peer.device,
             name: target.name.clone(), lost_ms: None,
             last_view: target.state.as_ref().and_then(|heard| heard.view.clone()),
         };
@@ -1021,15 +1091,16 @@ impl LiveDevice {
         }
         self.selection = Some(selection);
         self.release_unselected();
-        true
+        Ok(())
     }
 
     pub fn let_go(&mut self) {
         if let Some(target) = self.selected_peer()
             && let Some((peer, outcomes)) = self.peer_with_outcomes(target)
         {
-            outcomes.extend(peer.pressed.drain(..).map(|press|
-                peer_press_refused(target, press.nonce, PressRefusalReason::SelectionChanged)));
+            for press in peer.pressed.drain(..) {
+                outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::SelectionChanged));
+            }
         }
         // One-host mode: what is shown is the word's, not this device's to let go of.
         if !self.one_host_mode() {
@@ -1338,7 +1409,7 @@ impl LiveDevice {
             LiveAsk::Look(want) => Purpose::Look(*want),
             LiveAsk::Do { command, against } => {
                 let actionable = if matches!(command, Command::Moved) {
-                    Err(PressRefusalReason::SelectionChanged)
+                    Err(PressRefusalReason::RouteUnavailable)
                 } else {
                     self.actionable(target, command, *against, turn)
                 };
@@ -1360,11 +1431,14 @@ impl LiveDevice {
             LiveAsk::Do { .. } => None,
         };
         let control = matches!(ask, LiveAsk::Do { .. });
-        let Some((_, effect)) = self.stage(target, ask, nonce, purpose, turn) else {
-            if control {
-                self.note_unstaged_move(target, nonce, turn);
+        let effect = match self.stage(target, ask, nonce, purpose, turn) {
+            Ok((_, effect)) => effect,
+            Err(reason) => {
+                if control {
+                    self.refuse_press(Some(target), nonce, reason);
+                }
+                return None;
             }
-            return None;
         };
         if let Some(spacing) = notice_spacing && let Some(session) = &mut self.session {
             session.notice_look_after_ms = turn.now_ms.saturating_add(spacing);
@@ -1399,14 +1473,14 @@ impl LiveDevice {
         let target = self.selected_peer();
         if self.host_route(HostPress::Transport) == Some(Route::Disabled) {
             // A held view: keep the existing quiet refusal (3.1).
-            self.refuse_press(view.map(|view| view.peer).or(target), nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_press(view.map(|view| view.peer).or(target), nonce, PressRefusalReason::RouteUnavailable);
             return Vec::new();
         }
         let starting = matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_));
         let Some(target) = target.filter(|peer| self.authorized(*peer, turn)) else {
             // One-host mode: a start with no host to send it to is resolved under its own press.
             self.unsendable(nonce, Reply::NotDelivered, starting);
-            self.refuse_press(view.map(|view| view.peer).or(target), nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_missing_selection(view.map(|view| view.peer).or(target), nonce);
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         if let Some(view) = view.filter(|view| view.peer != target) {
@@ -1415,7 +1489,7 @@ impl LiveDevice {
             return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
         }
         if starting && self.host_cannot_start(target, nonce, turn.now_ms) {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_press(Some(target), nonce, PressRefusalReason::RemoteStartUnavailable);
             return Vec::new();
         }
         if wait_for_full && self.selection.as_ref().is_some_and(|selection| selection.last_view.is_none())
@@ -1442,7 +1516,12 @@ impl LiveDevice {
         let Some(command) = command else {
             // (A Play to a player already playing has nothing to resolve.)
             self.unsendable(nonce, Reply::Refused, starting && !matches!(press, Press::Play(true)));
-            self.refuse_press(Some(target), nonce, PressRefusalReason::OlderView);
+            let reason = match view {
+                Some(view) if view.stale => PressRefusalReason::OlderView,
+                Some(_) if matches!(press, Press::Jump(_) | Press::Remove(_) | Press::Move(..)) => PressRefusalReason::InvalidInput,
+                _ => PressRefusalReason::ViewUnavailable,
+            };
+            self.refuse_press(Some(target), nonce, reason);
             return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
         };
         // Row indices and track-relative positions belong to the version the
@@ -1540,7 +1619,7 @@ impl LiveDevice {
         }
         let Some(heard) = peer.state.as_ref().filter(|heard| heard.fresh(turn.now_ms)) else { return };
         if heard.state.speaks != speaks {
-            Self::drop_waiting_for(peer, out, Reply::Refused, outcomes, target, PressRefusalReason::SelectionChanged);
+            Self::drop_waiting_for(peer, out, Reply::Refused, outcomes, target, PressRefusalReason::IncompatiblePeer);
             return;
         }
         if steer && let Some(press) = peer.pressed.front_mut() {
@@ -1570,7 +1649,7 @@ impl LiveDevice {
                 PressAction::AfterFull(input) => {
                     let Some(command) = heard.view.as_ref().and_then(|view| input.command(&view.player)) else {
                         out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
-                        outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::OlderView));
+                        outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::InvalidInput));
                         if starting {
                             peer.unresolved.push((press.nonce, Reply::Refused, tapped));
                         }
@@ -1589,16 +1668,18 @@ impl LiveDevice {
                 continue;
             }
             let ask = LiveAsk::Do { command, against };
-            if let Some((_, send)) = self.stage(target, ask, press.nonce, purpose, turn) {
-                if let Some(sent) = self.peer_mut(target).and_then(|peer| peer.outgoing.as_mut()) {
-                    sent.pressed_ms = press.pressed_ms;
-                    sent.retry = press.retry.filter(|intent| intent.queue == against.queue_number);
+            match self.stage(target, ask, press.nonce, purpose, turn) {
+                Ok((_, send)) => {
+                    if let Some(sent) = self.peer_mut(target).and_then(|peer| peer.outgoing.as_mut()) {
+                        sent.pressed_ms = press.pressed_ms;
+                        sent.retry = press.retry.filter(|intent| intent.queue == against.queue_number);
+                    }
+                    out.push(send);
                 }
-                out.push(send);
-            } else {
-                out.push(LiveEffect::Say(words::steering_presses_dropped(&name, 1)));
-                let reason = if self.authorized(target, turn) { PressRefusalReason::QueueFull } else { PressRefusalReason::SelectionChanged };
-                self.refuse_press(Some(target), press.nonce, reason);
+                Err(reason) => {
+                    out.push(LiveEffect::Say(words::steering_presses_dropped(&name, 1)));
+                    self.refuse_press(Some(target), press.nonce, reason);
+                }
             }
             return;
         }
@@ -1667,14 +1748,14 @@ impl LiveDevice {
     /// a sound-first give. An idle or empty peer is a valid selection.
     pub fn choose(&mut self, target: LivePeer, friend_jam: bool, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         if friend_jam {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_press(Some(target), nonce, PressRefusalReason::RouteUnavailable);
             return vec![LiveEffect::Say(words::IN_A_JAM.into())];
         }
         if self.one_host_mode() {
             return self.pick(target, nonce, turn);
         }
         if self.selected_peer() == Some(target) {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_press(Some(target), nonce, PressRefusalReason::AlreadySelected);
             return Vec::new();
         }
         let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else {
@@ -1688,7 +1769,7 @@ impl LiveDevice {
         if let Some(theirs) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.speaks)
             && theirs != self.speaks()
         {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_press(Some(target), nonce, PressRefusalReason::IncompatiblePeer);
             return vec![LiveEffect::Say(words::update_to_control(&name, theirs, self.here, true))];
         }
         self.catch_up(turn);
@@ -1698,12 +1779,17 @@ impl LiveDevice {
             let handed = turn.player.handed();
             if !handed.songs.is_empty() {
                 return match self.give_queue(target, nonce, handed, turn) {
-                    Some(send) => vec![send, LiveEffect::Say(words::moving(&name))],
-                    None => self.move_not_staged(target, &name, nonce, turn),
+                    Ok(send) => vec![send, LiveEffect::Say(words::moving(&name))],
+                    Err(reason) => {
+                        self.refuse_press(Some(target), nonce, reason);
+                        self.wait_for_control(target, &name, turn)
+                    }
                 };
             }
         }
-        if self.steer(target, turn) {
+        if let Err(reason) = self.try_steer(target, turn) {
+            self.refuse_press(Some(target), nonce, reason);
+        } else {
             // Radio and a stalled local stream cannot be handed on. Keep the
             // local queue in place and stop its intent before routing keys away.
             if entering && facts.playing
@@ -1711,51 +1797,52 @@ impl LiveDevice {
             {
                 self.rule.moved();
             }
-            if let Some((_, effect)) = self.stage(target, LiveAsk::Look(Want::Full), nonce, Purpose::Look(Want::Full), turn) {
-                if let Some(sent) = self.peer_mut(target).and_then(|peer| peer.look.as_mut()) {
-                    sent.selection_read = true;
+            match self.stage(target, LiveAsk::Look(Want::Full), nonce, Purpose::Look(Want::Full), turn) {
+                Ok((_, effect)) => {
+                    if let Some(sent) = self.peer_mut(target).and_then(|peer| peer.look.as_mut()) {
+                        sent.selection_read = true;
+                    }
+                    return vec![effect];
                 }
-                return vec![effect];
+                Err(reason) => self.refuse_press(Some(target), nonce, reason),
             }
-            let reason = if self.authorized(target, turn) { PressRefusalReason::QueueFull } else { PressRefusalReason::SelectionChanged };
-            self.refuse_press(Some(target), nonce, reason);
-        } else {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
         }
         Vec::new()
     }
 
     /// A handled remote selection always returns Some, including refusals.
-    /// None means there is no steered target, so the normal local path runs.
+    /// None means the normal local path runs and the drain reports PressRoutedHere.
     pub fn add(&mut self, ids: &[String], next: bool, nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>> {
         let Some(name) = self.steering().map(str::to_owned) else {
-            self.refuse_press(None, nonce, PressRefusalReason::SelectionChanged);
+            self.press_outcomes.push(LiveEffect::PressRoutedHere { nonce });
             return None;
         };
         let eligible = ids.iter().filter(|id| id_ok(id));
         let requested = eligible.clone().count();
         let ids: Vec<_> = eligible.take(MOST_ADDED).cloned().collect();
         if ids.is_empty() {
-            self.refuse_press(self.selected_peer(), nonce, PressRefusalReason::OlderView);
+            self.refuse_press(self.selected_peer(), nonce, PressRefusalReason::InvalidInput);
             return Some(vec![LiveEffect::Say(words::NOT_RADIO.into())]);
         }
         let sent = ids.len();
         Some(self.ask_selection(Command::Add { ids, next }, Purpose::Add { name, requested, sent }, nonce, turn))
     }
 
+    /// None routes the song locally and the drain reports PressRoutedHere.
     pub fn play(&mut self, ids: &[String], start: usize, context: &str, nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>> {
         if self.host_route(HostPress::Song).is_some_and(|route| !matches!(route, Route::Host(_))) {
             // One-host mode: with nobody the host, this device the host, in the car, or a held
             // view, a tapped song is a start here (4.6).
+            self.press_outcomes.push(LiveEffect::PressRoutedHere { nonce });
             return None;
         }
         let mut out: Vec<_> = self.selected_peer().and_then(|target| self.supersede_retry(target)).into_iter().collect();
         let Some(name) = self.steering().map(str::to_owned) else {
-            self.refuse_press(None, nonce, PressRefusalReason::SelectionChanged);
+            self.press_outcomes.push(LiveEffect::PressRoutedHere { nonce });
             return None;
         };
         let Some((adopt, left)) = Adopt::fitted(ids, start, 0, 0.0, context) else {
-            self.refuse_press(self.selected_peer(), nonce, PressRefusalReason::OlderView);
+            self.refuse_press(self.selected_peer(), nonce, PressRefusalReason::InvalidInput);
             out.push(LiveEffect::Say(words::cannot_play_there(&name)));
             return Some(out);
         };
@@ -1769,24 +1856,10 @@ impl LiveDevice {
     fn ask_selection(&mut self, command: Command, purpose: Purpose, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(target) = self.selected_peer() else {
             self.unsendable(nonce, Reply::NotDelivered, starts(&command));
-            self.refuse_press(None, nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_missing_selection(None, nonce);
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         self.enqueue(target, PressAction::Command(command, purpose), None, nonce, turn)
-    }
-
-    fn move_not_staged(&mut self, target: LivePeer, name: &str, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
-        self.note_unstaged_move(target, nonce, turn);
-        self.wait_for_control(target, name, turn)
-    }
-
-    fn note_unstaged_move(&mut self, target: LivePeer, nonce: Nonce, turn: &LiveTurn<'_>) {
-        let reason = match self.peer(target).filter(|_| self.authorized(target, turn)) {
-            Some(peer) if peer.outgoing.is_some() => PressRefusalReason::QueueFull,
-            Some(_) => PressRefusalReason::OlderView,
-            None => PressRefusalReason::SelectionChanged,
-        };
-        self.refuse_press(Some(target), nonce, reason);
     }
 
     fn wait_for_control(&self, target: LivePeer, name: &str, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -1822,24 +1895,30 @@ impl LiveDevice {
 
     fn actionable(&self, target: LivePeer, command: &Command, against: Against, turn: &LiveTurn<'_>) -> Result<(), PressRefusalReason> {
         let peer = self.peer(target).ok_or(PressRefusalReason::SelectionChanged)?;
-        let evidence = peer.state.as_ref().filter(|heard| {
-            heard.fresh(turn.now_ms) && heard.state.speaks == self.speaks()
-                && !heard.state.busy && heard.state.against == against
-        }).ok_or(PressRefusalReason::OlderView)?;
+        let evidence = peer.state.as_ref().ok_or(PressRefusalReason::ViewUnavailable)?;
+        if !evidence.fresh(turn.now_ms) || evidence.state.against != against {
+            return Err(PressRefusalReason::OlderView);
+        }
+        if evidence.state.speaks != self.speaks() {
+            return Err(PressRefusalReason::IncompatiblePeer);
+        }
+        if evidence.state.busy {
+            return Err(PressRefusalReason::RemoteBusy);
+        }
         if matches!(command, Command::Volume { .. }) && !evidence.state.can_set_volume {
             return Err(PressRefusalReason::NoVolumePermission);
         }
         Ok(())
     }
 
-    fn stage(&mut self, target: LivePeer, ask: LiveAsk, nonce: Nonce, purpose: Purpose, turn: &LiveTurn<'_>) -> Option<(AskId, LiveEffect)> {
+    fn stage(&mut self, target: LivePeer, ask: LiveAsk, nonce: Nonce, purpose: Purpose, turn: &LiveTurn<'_>) -> Result<(AskId, LiveEffect), PressRefusalReason> {
         self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         if !self.authorized(target, turn) {
-            return None;
+            return Err(PressRefusalReason::SelectionChanged);
         }
         let speaks = self.speaks();
         let steer = !self.one_host_mode();
-        let peer = self.peer_mut(target)?;
+        let peer = self.peer_mut(target).ok_or(PressRefusalReason::SelectionChanged)?;
         let fills_press = steer && peer.outgoing.is_none() && peer.pressed.front().is_some_and(|press| {
             (matches!(ask, LiveAsk::Look(Want::Full))
                 || matches!(ask, LiveAsk::Look(Want::Brief)) && !press.action.needs_full())
@@ -1851,10 +1930,10 @@ impl LiveDevice {
             (&mut peer.outgoing, &mut peer.last_sent)
         };
         if slot.is_some() {
-            return None;
+            return Err(PressRefusalReason::QueueFull);
         }
-        let number = RequestId::new(last.checked_add(1)?)?;
-        let payload = ask.payload_speaking(speaks)?;
+        let number = last.checked_add(1).and_then(RequestId::new).ok_or(PressRefusalReason::RequestLimit)?;
+        let payload = ask.payload_speaking(speaks).ok_or(PressRefusalReason::InvalidInput)?;
         let id = AskId { peer: target, nonce, number };
         if let LiveAsk::Look(want) = ask {
             peer.last_look = Some((turn.now_ms, want));
@@ -1898,7 +1977,7 @@ impl LiveDevice {
         };
         *last = number.get();
         *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, expects, starts, tapped, against: asked_against, pressed_ms: turn.now_ms, retry: None, resend: false, selection_read: false, next });
-        Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
+        Ok((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
     pub fn give(&mut self, target: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Option<LiveEffect> {
@@ -1909,31 +1988,41 @@ impl LiveDevice {
         }
         self.catch_up(turn);
         let facts = turn.player.facts();
-        if facts.sounding_queue != Some(facts.queue_number) || !facts.playing || self.selection.is_some() {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+        if facts.sounding_queue != Some(facts.queue_number) || !facts.playing {
+            self.refuse_press(Some(target), nonce, PressRefusalReason::NoLocalPlayback);
+            return None;
+        }
+        if self.selection.is_some() {
+            self.refuse_press(Some(target), nonce, PressRefusalReason::RouteUnavailable);
             return None;
         }
         let handed = turn.player.handed();
-        let send = self.give_queue(target, nonce, handed, turn);
-        if send.is_none() {
-            self.note_unstaged_move(target, nonce, turn);
+        match self.give_queue(target, nonce, handed, turn) {
+            Ok(send) => Some(send),
+            Err(reason) => {
+                self.refuse_press(Some(target), nonce, reason);
+                None
+            }
         }
-        send
     }
 
-    fn give_queue(&mut self, target: LivePeer, nonce: Nonce, handed: Handed, turn: &LiveTurn<'_>) -> Option<LiveEffect> {
+    fn give_queue(&mut self, target: LivePeer, nonce: Nonce, handed: Handed, turn: &LiveTurn<'_>) -> Result<LiveEffect, PressRefusalReason> {
         // The steering give marks and then pauses this device; never in one-host mode.
-        if self.one_host_mode() || self.rule.busy(turn.now_ms) || self.mark.is_some() {
-            return None;
+        if self.one_host_mode() {
+            return Err(PressRefusalReason::RouteUnavailable);
         }
-        let (adopt, left) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context)?;
+        if self.rule.busy(turn.now_ms) || self.mark.is_some() {
+            return Err(PressRefusalReason::LocalBusy);
+        }
+        let (adopt, left) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context)
+            .ok_or(PressRefusalReason::InvalidInput)?;
         let sent = adopt.songs.len();
         let left = left.saturating_add(usize::try_from(handed.more).unwrap_or(usize::MAX));
         let command = Command::Adopt(adopt);
-        let peer = self.peer(target)?;
-        let against = peer.state.as_ref()?.state.against;
+        let peer = self.peer(target).ok_or(PressRefusalReason::SelectionChanged)?;
+        let against = peer.state.as_ref().ok_or(PressRefusalReason::ViewUnavailable)?.state.against;
         let name = peer.name.clone();
-        self.actionable(target, &command, against, turn).ok()?;
+        self.actionable(target, &command, against, turn)?;
         let player = self.player_version(turn.player.facts().queue_number);
         let giving = Giving::begin(player.generation, turn.now_ms);
         self.stage(target, LiveAsk::Do { command, against }, nonce, Purpose::Give { giving, player, sent, left, name }, turn)
@@ -1950,26 +2039,30 @@ impl LiveDevice {
         peer.discard_obsolete_look(outcomes);
         let name = peer.name.clone();
         let pull = Purpose::Pull { player, name: name.clone(), continuing, took_ms };
-        if let Some((_, send)) = self.stage(target, LiveAsk::Look(Want::Queue), nonce, pull, turn) {
-            out.push(send);
-            out.push(LiveEffect::Say(words::moving(self.here.this_lower())));
-            if let Some((peer, outcomes)) = self.peer_with_outcomes(target) {
-                // What waited behind the take was not sent: a start among it is resolved under
-                // its own press, with the offer of what was tapped.
-                Self::drop_waiting_for(peer, out, Reply::Refused, outcomes, target, PressRefusalReason::SelectionChanged);
+        match self.stage(target, LiveAsk::Look(Want::Queue), nonce, pull, turn) {
+            Ok((_, send)) => {
+                out.push(send);
+                out.push(LiveEffect::Say(words::moving(self.here.this_lower())));
+                if let Some((peer, outcomes)) = self.peer_with_outcomes(target) {
+                    // What waited behind the take was not sent: a start among it is resolved under
+                    // its own press, with the offer of what was tapped.
+                    Self::drop_waiting_for(peer, out, Reply::Refused, outcomes, target, PressRefusalReason::HandoverStarted);
+                }
+                self.let_go();
             }
-            self.let_go();
-        } else {
-            let note = if continuing { words::queue_never_came(&name) } else { words::steering_presses_dropped(&name, 1) };
-            out.push(self.say_move(note, Some(target.device), &name, Some(crate::link::notice::Reason::here("not-sent"))));
-            let reason = if self.authorized(target, turn) { PressRefusalReason::QueueFull } else { PressRefusalReason::SelectionChanged };
-            self.refuse_press(Some(target), nonce, reason);
+            Err(reason) => {
+                let note = if continuing { words::queue_never_came(&name) } else { words::steering_presses_dropped(&name, 1) };
+                out.push(self.say_move(note, Some(target.device), &name, Some(crate::link::notice::Reason::here("not-sent"))));
+                self.refuse_press(Some(target), nonce, reason);
+            }
         }
     }
 
     /// A saved queue can identify its source by account device number. While
     /// that exact device is live, request its current queue through Play here.
     /// An unanswered or refused handover must never start the saved copy.
+    /// None leaves the saved copy to the caller and reports PressRoutedHere
+    /// when a nonce was supplied.
     pub fn continue_from(&mut self, source: DeviceId, nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Option<Vec<LiveEffect>> {
         self.let_go();
         let Some((target, peer)) = self.session.as_ref().and_then(|session|
@@ -1977,13 +2070,13 @@ impl LiveDevice {
                 (LivePeer { line: session.line, place, device: source }, peer)))
         else {
             if let Some(nonce) = nonce {
-                self.refuse_press(None, nonce, PressRefusalReason::SelectionChanged);
+                self.press_outcomes.push(LiveEffect::PressRoutedHere { nonce });
             }
             return None;
         };
         if !self.authorized(target, turn) {
             if let Some(nonce) = nonce {
-                self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+                self.press_outcomes.push(LiveEffect::PressRoutedHere { nonce });
             }
             return None;
         }
@@ -1991,13 +2084,13 @@ impl LiveDevice {
             if heard.state.speaks != self.speaks() {
                 let effect = self.say_move(words::update_to_move(&peer.name, heard.state.speaks, self.here), Some(source), &peer.name, Some(crate::link::notice::Reason::here("needs-update")));
                 if let Some(nonce) = nonce {
-                    self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+                    self.refuse_press(Some(target), nonce, PressRefusalReason::IncompatiblePeer);
                 }
                 return Some(vec![effect]);
             }
             if heard.fresh(turn.now_ms) && !heard.state.playing {
                 if let Some(nonce) = nonce {
-                    self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+                    self.press_outcomes.push(LiveEffect::PressRoutedHere { nonce });
                 }
                 return None;
             }
@@ -2025,7 +2118,7 @@ impl LiveDevice {
 
     pub fn play_here(&mut self, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(target) = self.selected_peer() else {
-            self.refuse_press(None, nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_missing_selection(None, nonce);
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         self.catch_up(turn);
@@ -2117,7 +2210,7 @@ impl LiveDevice {
             && let Some(command) = press.intent.still_means(heard)
         {
             let ask = LiveAsk::Do { command, against: heard.state.against };
-            if let Some((_, send)) = self.stage(look.peer, ask, press.nonce(look.nonce), Purpose::Command(name.clone()), turn) {
+            if let Ok((_, send)) = self.stage(look.peer, ask, press.nonce(look.nonce), Purpose::Command(name.clone()), turn) {
                 if let Some(sent) = self.peer_mut(look.peer).and_then(|peer| peer.outgoing.as_mut()) {
                     sent.pressed_ms = press.pressed_ms;
                     sent.resend = true;
@@ -2923,7 +3016,7 @@ impl LiveDevice {
                 let name = loaded.pull.name;
                 let continuing = loaded.pull.continuing.then_some(id);
                 let ask = LiveAsk::Do { command: Command::Moved, against: loaded.pull.source };
-                if let Some((_, effect)) = nonce.and_then(|nonce| self.stage(id.peer, ask, nonce, Purpose::StopGiver { name: name.clone(), continuing }, turn)) {
+                if let Some((_, effect)) = nonce.and_then(|nonce| self.stage(id.peer, ask, nonce, Purpose::StopGiver { name: name.clone(), continuing }, turn).ok()) {
                     out.push(effect);
                 } else {
                     out.push(self.say_move(words::took(Outcome::Unknown, &name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::here("not-sent"))));
@@ -3116,7 +3209,7 @@ fn peer_press_refused(peer: LivePeer, nonce: Nonce, reason: PressRefusalReason) 
 }
 
 impl Peer {
-    fn discard_obsolete_look(&mut self, outcomes: &mut Vec<LiveEffect>) {
+    fn discard_obsolete_look(&mut self, outcomes: &mut PressOutcomes) {
         if let Some(sent) = self.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)))
             && sent.selection_read
         {

@@ -503,7 +503,7 @@ impl LiveDevice {
         let found = wanted.and_then(|device| {
             let session = self.session.as_ref()?;
             let peer = session.peers.values().find(|peer| peer.device == device)?;
-            Some((session.line.account_generation, device, peer.name.clone(), peer.state.as_ref().and_then(|heard| heard.view.clone())))
+            Some((session.line, device, peer.name.clone(), peer.state.as_ref().and_then(|heard| heard.view.clone())))
         });
         // The host shown has changed: its words under the controls go (W20 walk 3).
         if self.selection.as_ref().map(|selection| selection.device) != wanted
@@ -522,14 +522,15 @@ impl LiveDevice {
             self.resolve_dropped();
         }
         match found {
-            Some((_, device, name, _)) if self.selection.as_ref().is_some_and(|selection| selection.device == device) => {
+            Some((line, device, name, _)) if self.selection.as_ref().is_some_and(|selection| selection.device == device) => {
                 if let Some(selection) = self.selection.as_mut() {
+                    selection.line = line;
                     selection.name = name;
                     selection.lost_ms = None;
                 }
             }
-            Some((account_generation, device, name, last_view)) => {
-                self.selection = Some(Selection { account_generation, device, name, lost_ms: None, last_view });
+            Some((line, device, name, last_view)) => {
+                self.selection = Some(Selection { line, device, name, lost_ms: None, last_view });
                 // Refresh when the selected host changes, using the same spacing and
                 // command guards as a refresh owed after an answer.
                 if let Some(peer) = self.selected_peer().and_then(|peer| self.peer_mut(peer)) {
@@ -863,7 +864,7 @@ impl LiveDevice {
                 _ => {}
             }
         }
-        self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+        self.refuse_press(Some(target), nonce, PressRefusalReason::RouteUnavailable);
         Vec::new()
     }
 
@@ -872,7 +873,7 @@ impl LiveDevice {
     /// device's sound.
     pub(super) fn one_host_give(&mut self, target: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         if !self.host_rule().is_some_and(|rule| rule.may_give()) {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_press(Some(target), nonce, PressRefusalReason::RouteUnavailable);
             return Vec::new();
         }
         self.catch_up(turn);
@@ -880,7 +881,7 @@ impl LiveDevice {
         let handed = turn.player.handed();
         let name = self.peer(target).map(|peer| peer.name.clone()).unwrap_or_default();
         let Some((adopt, _)) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context) else {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::OlderView);
+            self.refuse_press(Some(target), nonce, PressRefusalReason::InvalidInput);
             return vec![self.say_move(words::cannot_play_there(&name), Some(target.device), &name, Some(crate::link::notice::Reason::here("not-sendable")))];
         };
         let command = if facts.playing { Command::Adopt(adopt) } else { Command::AdoptPaused(adopt) };
@@ -899,16 +900,16 @@ impl LiveDevice {
         if let Some(theirs) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.speaks)
             && theirs != self.speaks()
         {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+            self.refuse_press(Some(target), nonce, PressRefusalReason::IncompatiblePeer);
             return vec![self.say_move(words::update_to_control(&name, theirs, self.here, true), Some(target.device), &name, Some(crate::link::notice::Reason::here("needs-update")))];
         }
         let Some(against) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.against) else {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::OlderView);
+            self.refuse_press(Some(target), nonce, PressRefusalReason::ViewUnavailable);
             return vec![LiveEffect::Say(words::LOOKING_FOR_IT.into())];
         };
         let say = matches!(command, Command::Adopt(_) | Command::AdoptPaused(_)).then(|| LiveEffect::Say(words::moving(&name)));
         match self.stage(target, LiveAsk::Do { command, against }, nonce, Purpose::Command(name.clone()), turn) {
-            Some((_, send)) => {
+            Ok((_, send)) => {
                 // The row shows a move under way until the word names it, the move is refused
                 // or lost, or its time runs out (3.1).
                 if let Some(side) = self.host.as_ref() {
@@ -916,7 +917,10 @@ impl LiveDevice {
                 }
                 std::iter::once(send).chain(say).collect()
             }
-            None => self.move_not_staged(target, &name, nonce, turn),
+            Err(reason) => {
+                self.refuse_press(Some(target), nonce, reason);
+                self.wait_for_control(target, &name, turn)
+            }
         }
     }
 

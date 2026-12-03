@@ -1787,3 +1787,18 @@ fn a_host_word_change_resolves_an_unsent_press_without_saying_the_discard_notice
         if *peer == target && *nonce == key));
     assert!(follower.device.take_press_outcomes().is_empty());
 }
+
+#[test]
+fn c42_r2_held_song_has_one_typed_local_end() {
+    let mut follower = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let host = Some((pc().device, Act::new(7).unwrap()));
+    follower.word(host, 0);
+    follower.word_at(host, 0, true, NOW + 1);
+    let view = follower.device.host_view(NOW + 1, &|_, _| true).unwrap();
+    assert!(view.dim && matches!(view.shown, Shown::Held { .. }));
+    let key = nonce(123);
+    assert!(follower.turn(NOW + 2, |device, turn| device.play(&["hill".into()], 0, "", key, turn)).is_none());
+    let outcomes = follower.device.take_press_outcomes();
+    assert!(matches!(&outcomes[..], [LiveEffect::PressRoutedHere { nonce }] if *nonce == key), "{outcomes:?}");
+    assert!(follower.device.take_press_outcomes().is_empty());
+}
