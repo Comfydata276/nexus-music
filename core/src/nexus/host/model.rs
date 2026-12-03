@@ -80,14 +80,24 @@ pub(super) enum Action {
     /// An admitted command that fails or times out before its apply.
     CommandFail(usize),
     Advance(Time),
+    /// The delayed writer takes a permit and encodes the report without sending it yet.
+    GrantReport(usize),
     /// C31 round 2: device 0's line writes the report it holds, late.
     WriteReport(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GrantedReport {
+    sound: Sound,
+    hold_from: Option<Time>,
+    write_by: Time,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Line {
     id: LineId,
     seq: u64,
+    granted: Option<GrantedReport>,
     /// The line client holds a state to report: the latest it was handed, unsent. A new socket
     /// owes one, sent first thing once it judges (4.10).
     owed: bool,
@@ -195,11 +205,23 @@ fn session(i: usize) -> SessionId {
 /// is not the device's current one.
 fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act, hold: ClaimHold) -> Option<u64> {
     let current = device.line.as_ref().filter(|current| client_line(current.id) == line)?;
+    let from = current.hold_from.into_iter().chain(current.granted.as_ref().and_then(|grant| grant.hold_from)).min();
     let held = hold == ClaimHold::UntilWritten
-        || current.hold_from.is_some_and(|from| now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
-    if held && current.owed && current.newest.is_some() && device.policy.held_claim() == Some(act) {
-        return Some(current.seq + 1);
+        || from.is_some_and(|from| now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
+    if held && current.newest.is_some() {
+        if current.owed && device.policy.held_claim() == Some(act) {
+            return Some(current.seq + 1);
+        }
+        if let Some(grant) = current.granted.as_ref().filter(|grant| grant.sound.act == Some(act)
+            && (grant.sound.sounding || grant.sound.holding))
+        {
+            return Some(grant.sound.seq);
+        }
     }
+    written_claim(current, act)
+}
+
+fn written_claim(current: &Line, act: Act) -> Option<u64> {
     current.claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
 }
 
@@ -293,30 +315,47 @@ impl World {
         }
     }
 
-    /// The line client writes the state it holds, once its socket judges (it has had a word):
-    /// numbered, its age worked out now, its claim recorded at the write.
-    fn write(&mut self, i: usize) {
+    /// Freeze the report and its age at the grant. It cannot reach the judge before a write.
+    fn grant(&mut self, i: usize) {
         let now = self.now;
         let unknown = self.ages == Ages::Unknown || (self.ages == Ages::Mixed && i % 2 == 1);
         let device = &mut self.devices[i];
         let Some(line) = device.line.as_mut() else { return };
-        if !line.owed || line.newest.is_none() {
+        if !line.owed || line.newest.is_none() || line.granted.is_some() {
             return;
         }
         line.owed = false;
-        line.hold_from = None;
         line.seq += 1;
         let state = device.policy;
         let mut sound = state.frame(line.seq, now as u64);
         if unknown {
             sound.age_ms = None;
         }
-        line.outbox.push_back(sound);
-        if let Some(act) = state.act.filter(|_| state.claims()) {
-            let seq = line.seq;
+        line.granted = Some(GrantedReport { sound, hold_from: line.hold_from.take(), write_by: now + crate::link::host::REPORT_WRITE_MS as Time });
+    }
+
+    fn write(&mut self, i: usize) {
+        self.grant(i);
+        let Some(line) = self.devices[i].line.as_mut() else { return };
+        let Some(grant) = line.granted.take() else { return };
+        let sound = grant.sound;
+        if let Some(act) = sound.act.filter(|_| sound.sounding || sound.holding) {
             line.claims.retain(|(known, _)| *known != act);
-            line.claims.push((act, seq));
+            line.claims.push((act, sound.seq));
         }
+        line.outbox.push_back(sound);
+    }
+
+    fn elapse(&mut self, step: Time) {
+        let until = self.now + step;
+        while let Some((deadline, i)) = self.devices.iter().enumerate().filter_map(|(i, device)|
+            device.line.as_ref()?.granted.as_ref().map(|grant| (grant.write_by, i)))
+            .filter(|(deadline, _)| *deadline <= until).min()
+        {
+            self.now = deadline;
+            self.close_line(i, Cause::Transport);
+        }
+        self.now = until;
     }
 
     /// The person made a press that can play, on device `i`.
@@ -371,7 +410,7 @@ impl World {
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
-        self.devices[i].line = Some(Line { id, seq: 0, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None, hold_from: None });
+        self.devices[i].line = Some(Line { id, seq: 0, granted: None, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None, hold_from: None });
         let now = self.now;
         self.devices[i].rule.heard(Heard::Ready(client_line(id)), now as u64);
         self.judge(Happened::Opened { line: id, device: device_id(i), session: session(i) });
@@ -404,8 +443,10 @@ impl World {
         let heard = Heard::Word { line: client_line(line.id), word };
         let now = self.now;
         device.rule.heard(heard, now as u64);
-        // After the first word on a socket the line reports the state it holds (4.2, 4.10).
-        self.write(i);
+        // An incoming word cannot complete an outstanding socket write.
+        if line.granted.is_none() {
+            self.write(i);
+        }
         Ok(())
     }
 
@@ -625,8 +666,12 @@ impl World {
                 if line.is_some_and(|l| !l.outbox.is_empty()) {
                     actions.push(Action::DeliverReport(i));
                 }
-                if i == 0 && line.is_some_and(|l| l.owed && l.newest.is_some()) {
-                    actions.push(Action::WriteReport(i));
+                if i == 0 && let Some(line) = line.filter(|line| line.newest.is_some()) {
+                    if line.granted.is_some() {
+                        actions.push(Action::WriteReport(i));
+                    } else if line.owed {
+                        actions.extend([Action::WriteReport(i), Action::GrantReport(i)]);
+                    }
                 }
                 if line.is_some_and(|l| l.slot.is_some() && l.wire.is_none()) {
                     actions.push(Action::WriteWord(i));
@@ -660,7 +705,7 @@ impl World {
         if matches!(action, Action::Press(_) | Action::Take(_) | Action::TakePaused(_) | Action::Pick(..)
             | Action::Follower(_) | Action::Pause(_) | Action::CarOn(_) | Action::CarOff(_))
         {
-            self.now += 100;
+            self.elapse(100);
         }
         match action {
             Action::Press(i) => self.activate(i, false, false),
@@ -776,6 +821,7 @@ impl World {
                 }
             }
             Action::DeliverReport(i) => self.deliver_report(i)?,
+            Action::GrantReport(i) => self.grant(i),
             Action::WriteReport(i) => self.write(i),
             Action::WriteWord(i) => self.write_word(i),
             Action::DeliverWord(i) => self.deliver_word(i)?,
@@ -787,7 +833,7 @@ impl World {
                 self.command_lost(i);
             }
             Action::Advance(step) => {
-                self.now += step;
+                self.elapse(step);
                 self.judge(Happened::Tick);
                 // The rule's own time: the car's five seconds, the renewal every five seconds
                 // while sounding in the car, a held view's ten.
@@ -797,6 +843,23 @@ impl World {
                     self.devices[i].in_car = self.devices[i].rule.in_car();
                     self.report(i, false);
                 }
+            }
+        }
+        self.check_rival_hold_during_write()
+    }
+
+    fn check_rival_hold_during_write(&self) -> Result<(), String> {
+        for (i, device) in self.devices.iter().enumerate() {
+            let Some(line) = device.line.as_ref() else { continue };
+            if device.sounding
+                && let Some(grant) = &line.granted
+                && grant.sound.act == device.act && (grant.sound.sounding || grant.sound.holding)
+                && grant.hold_from.is_some_and(|from| self.now >= from + crate::link::host::OWED_HOLD_MS as Time)
+                && line.newest.as_ref().and_then(|word| word.device).is_some_and(|host| host != device_id(i))
+                && device.rule.due(&|_, act, _| written_claim(line, act)).is_some()
+                && !self.would_stop(i)
+            {
+                return Err(format!("H7: device {i}'s granted report prevents a rival stop while unwritten"));
             }
         }
         Ok(())
@@ -825,7 +888,7 @@ impl World {
                     self.apply(Action::Sound(i))?;
                     moved = true;
                 }
-                if self.devices[i].line.as_ref().is_some_and(|l| l.owed && l.newest.is_some()) {
+                if self.devices[i].line.as_ref().is_some_and(|l| (l.owed || l.granted.is_some()) && l.newest.is_some()) {
                     self.write(i);
                     moved = true;
                 }
@@ -1162,7 +1225,7 @@ pub(super) fn random(devices: &str, ages: Ages, seeds: std::ops::Range<u64>, ste
                 actions[chance.below(actions.len())]
             } else {
                 let deliveries: Vec<Action> = actions.iter().copied()
-                    .filter(|a| matches!(a, Action::DeliverReport(_) | Action::WriteReport(_) | Action::DeliverWord(_) | Action::DeliverCommand(_) | Action::Sound(_)))
+                    .filter(|a| matches!(a, Action::DeliverReport(_) | Action::WriteReport(_) | Action::GrantReport(_) | Action::DeliverWord(_) | Action::DeliverCommand(_) | Action::Sound(_)))
                     .collect();
                 if deliveries.is_empty() { actions[chance.below(actions.len())] } else { deliveries[chance.below(deliveries.len())] }
             };
@@ -1368,4 +1431,25 @@ fn a_quiet_replacement_survives_an_older_nobody_word_with_its_claim_owed() {
 #[test]
 fn car_release_with_coalesced_reports_at_random() {
     random("PA", Ages::Known, 0..10_000, 60);
+}
+
+/// S31: an issued sound frame has yet to enter the wire when the rival hold ends.
+#[test]
+fn a_grant_does_not_cover_a_recovered_claim_on_the_model_s_line() {
+    use Action::*;
+    let mut world = World::new("AP", Ages::Known);
+    world.settle(None).unwrap();
+    for action in [Press(0), Sound(0), WriteReport(0), DeliverReport(0), Stall(0), WriteReport(0),
+        DeliverReport(0), Advance(4_000), Press(1), Sound(1), DeliverReport(1), WriteWord(0),
+        DeliverWord(0), Recover(0), Advance(1_800), GrantReport(0)]
+    {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.word_host(0), Some(Some(1)));
+    assert!(world.devices[0].line.as_ref().unwrap().granted.is_some());
+    world.apply(Advance(200)).unwrap();
+    assert!(world.would_stop(0));
+    world.apply(PlayerTurn(0)).unwrap();
+    assert!(!world.devices[0].sounding);
+    assert!(world.devices[1].sounding);
 }

@@ -19,7 +19,7 @@
 //! failing run prints its seed and its action list, shortened as far as it still fails.
 
 use super::*;
-use crate::link::host::{Authority, ClaimHold, REPORT_WATCHDOG_MS};
+use crate::link::host::{Authority, ClaimHold, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
 use crate::{
     link::{host::{Heard, Pressed, Route, State}, message::Entry, view::Press as Key},
     nexus::{
@@ -197,6 +197,14 @@ impl Library for Everything {
     fn has_songs(&self, ids: &[String]) -> Vec<bool> { ids.iter().map(|_| true).collect() }
 }
 
+#[derive(Debug, Clone)]
+struct GrantedReport {
+    sound: Sound,
+    owed_since: u64,
+    hold_from: Option<u64>,
+    write_by: u64,
+}
+
 /// A device's socket, as the server and the line client see it.
 #[derive(Debug)]
 struct Sock {
@@ -211,6 +219,7 @@ struct Sock {
     /// The line client holds a state not yet written.
     owed: bool,
     owed_since: Option<u64>,
+    granted: Option<GrantedReport>,
     seq: u64,
     claims: Vec<(Act, u64)>,
     up: VecDeque<Sound>,
@@ -287,6 +296,7 @@ pub(super) enum Action {
     Pick(usize, usize),
     CarOn(usize),
     CarOff(usize),
+    GrantReport(usize),
     WriteReport(usize),
     DeliverReport(usize),
     WriteWord(usize),
@@ -572,7 +582,7 @@ impl World {
         bytes[..8].copy_from_slice(&self.lines.to_le_bytes());
         bytes[15] = 0xA0 + i as u8;
         self.devs[i].sock = Some(Sock {
-            id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, owed_since: None, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
+            id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, owed_since: None, granted: None, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
             hold_from: None, stuck: false,
         });
         let device = self.devs[i].place.device;
@@ -723,15 +733,23 @@ impl World {
         let pending = self.devs[i].policy.held_claim();
         let now = self.now;
         let record = self.devs[i].sock.as_ref().map(|sock| {
-            (sock.id, sock.claims.clone(), sock.owed && sock.judging, sock.hold_from, sock.seq)
+            (sock.id, sock.claims.clone(), sock.owed && sock.judging, sock.hold_from, sock.seq, sock.granted.clone())
         });
         move |line, act, hold| record.as_ref()
             .filter(|(id, ..)| *id == line)
-            .and_then(|(_, claims, owed, from, seq)| {
+            .and_then(|(_, claims, owed, from, seq, granted)| {
+                let anchor = from.iter().copied().chain(granted.as_ref().and_then(|grant| grant.hold_from)).min();
                 let held = hold == ClaimHold::UntilWritten
-                    || from.is_some_and(|from| now < from + crate::link::host::OWED_HOLD_MS);
-                if *owed && pending == Some(act) && held {
-                    return Some(seq + 1);
+                    || anchor.is_some_and(|from| now < from + crate::link::host::OWED_HOLD_MS);
+                if held {
+                    if *owed && pending == Some(act) {
+                        return Some(seq + 1);
+                    }
+                    if let Some(grant) = granted.as_ref().filter(|grant| grant.sound.act == Some(act)
+                        && (grant.sound.sounding || grant.sound.holding))
+                    {
+                        return Some(grant.sound.seq);
+                    }
                 }
                 claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq)
             })
@@ -784,8 +802,13 @@ impl World {
                     }
                     actions.push(Close(i));
                     actions.push(Flap(i));
-                    if sock.judging && sock.owed && !sock.stuck {
-                        actions.push(WriteReport(i));
+                    if sock.judging && !sock.stuck {
+                        if sock.owed && sock.granted.is_none() {
+                            actions.push(GrantReport(i));
+                        }
+                        if sock.owed || sock.granted.is_some() {
+                            actions.push(WriteReport(i));
+                        }
                     }
                     if !sock.up.is_empty() {
                         actions.push(DeliverReport(i));
@@ -898,13 +921,16 @@ impl World {
                 .filter_map(|(i, dev)| dev.player.stop_requested_at.map(|at| (at + PLAYER_STOP_MS, false, i)))
                 .filter(|(at, _, _)| *at < to);
             let closes = self.devs.iter().enumerate()
-                .filter_map(|(i, dev)| Self::report_watchdog_due(dev).map(|at| (at, true, i)))
+                .filter_map(|(i, dev)| {
+                    let write_by = dev.sock.as_ref().and_then(|sock| sock.granted.as_ref()).map(|grant| grant.write_by);
+                    Self::report_watchdog_due(dev).into_iter().chain(write_by).min().map(|at| (at, true, i))
+                })
                 .filter(|(at, _, _)| *at <= to);
             let Some((at, close, i)) = completions.chain(closes).min() else { break };
             self.now = self.now.max(at);
             if close {
                 if trace() {
-                    eprintln!("  report watchdog closes {i} at {}", self.now);
+                    eprintln!("  report deadline closes {i} at {}", self.now);
                 }
                 self.close(i, Cause::Transport);
             } else {
@@ -918,8 +944,9 @@ impl World {
     /// The line client's unwritten-report watchdog starts when a judging socket owes
     /// a report. A later change to the report or a new word leaves that deadline alone.
     fn report_watchdog_due(dev: &Dev) -> Option<u64> {
-        let sock = dev.sock.as_ref().filter(|sock| sock.judging && sock.owed)?;
-        Some(sock.owed_since?.saturating_add(REPORT_WATCHDOG_MS))
+        let sock = dev.sock.as_ref().filter(|sock| sock.judging)?;
+        sock.owed_since.into_iter().chain(sock.granted.as_ref().map(|grant| grant.owed_since))
+            .min().map(|owed| owed.saturating_add(REPORT_WATCHDOG_MS))
     }
 
     /// H7's record (C32): after every action, the claim each rule owes, unhanded, and when it
@@ -1180,20 +1207,31 @@ impl World {
                 self.devs[i].device.host_car(on, now);
                 self.sync(i);
             }
-            WriteReport(i) => {
+            GrantReport(i) => {
                 let dev = &mut self.devs[i];
-                let state = dev.policy;
-                let Some(sock) = dev.sock.as_mut().filter(|sock| sock.judging && sock.owed && !sock.stuck) else { return Ok(()) };
+                let Some(sock) = dev.sock.as_mut().filter(|sock| sock.judging && !sock.stuck && sock.granted.is_none()) else { return Ok(()) };
+                let Some(owed_since) = sock.owed_since.take() else { return Ok(()) };
                 sock.owed = false;
-                sock.owed_since = None;
-                sock.hold_from = None;
                 sock.seq += 1;
-                sock.up.push_back(state.frame(sock.seq, now));
-                if let Some(act) = state.act.filter(|_| state.claims()) {
-                    let seq = sock.seq;
-                    sock.claims.retain(|(known, _)| *known != act);
-                    sock.claims.push((act, seq));
+                sock.granted = Some(GrantedReport {
+                    sound: dev.policy.frame(sock.seq, now),
+                    owed_since,
+                    hold_from: sock.hold_from.take(),
+                    write_by: (now + REPORT_WRITE_MS).min(owed_since + REPORT_WATCHDOG_MS),
+                });
+            }
+            WriteReport(i) => {
+                if self.devs[i].sock.as_ref().is_some_and(|sock| sock.granted.is_none()) {
+                    self.apply_one(GrantReport(i))?;
                 }
+                let Some(sock) = self.devs[i].sock.as_mut().filter(|sock| !sock.stuck) else { return Ok(()) };
+                let Some(grant) = sock.granted.take() else { return Ok(()) };
+                let sound = grant.sound;
+                if let Some(act) = sound.act.filter(|_| sound.sounding || sound.holding) {
+                    sock.claims.retain(|(known, _)| *known != act);
+                    sock.claims.push((act, sound.seq));
+                }
+                sock.up.push_back(sound);
             }
             DeliverReport(i) => self.deliver_report(i)?,
             WriteWord(i) => {
@@ -1422,6 +1460,9 @@ impl World {
         let rule_claims = rule.owed() && rule.state().held_claim().is_some() && rule.state().held_claim() == playing;
         let in_rule = dev.rule_owed.filter(|_| rule_claims);
         let in_line = sock.hold_from.filter(|_| sock.owed && sock.judging && dev.policy.held_claim().is_some() && dev.policy.held_claim() == playing);
+        let in_write = sock.granted.as_ref().filter(|grant| grant.sound.act == playing
+            && (grant.sound.sounding || grant.sound.holding)).and_then(|grant| grant.hold_from);
+        let in_line = in_line.into_iter().chain(in_write).min();
         let owed_from = in_rule.into_iter().chain(in_line).max();
         if rule.authority() == Authority::Nobody && (rule_claims || in_line.is_some()) {
             if in_line.is_some() {
@@ -1466,6 +1507,9 @@ impl World {
             dev.policy = State::default();
             if let Some(sock) = dev.sock.as_mut() {
                 sock.owed = true;
+                if sock.judging {
+                    sock.owed_since.get_or_insert(self.now);
+                }
             }
         }
         if !masked("life-unreported") && self.devs[i].sock.as_ref().map(|sock| sock.owed) != owed {
@@ -1540,7 +1584,7 @@ impl World {
                     self.apply(HandOver(0))?;
                 }
                 for _ in 0..8 {
-                    if self.devs[i].sock.as_ref().is_some_and(|sock| sock.judging && sock.owed) {
+                    if self.devs[i].sock.as_ref().is_some_and(|sock| sock.judging && (sock.owed || sock.granted.is_some())) {
                         self.apply(WriteReport(i))?;
                     }
                     while self.devs[i].sock.as_ref().is_some_and(|sock| !sock.up.is_empty()) {
@@ -1579,7 +1623,7 @@ impl World {
         self.peers.values().any(|queue| !queue.is_empty())
             || self.devs.iter().any(|dev| !(dev.works.is_empty() && dev.pulls.is_empty() && dev.marks.is_empty() && dev.pauses.is_empty())
                 || dev.sock.as_ref().is_some_and(|sock| !sock.ready || !sock.up.is_empty() || sock.slot.is_some() || sock.down.is_some()
-                    || (sock.judging && sock.owed && !sock.stuck))
+                    || (sock.judging && (sock.owed || sock.granted.is_some()) && !sock.stuck))
                 || (dev.player.intends && !dev.player.sounding && !dev.player.stalled)
                 || dev.player.stopping)
     }
@@ -1714,7 +1758,7 @@ impl Seeded {
 }
 
 fn is_delivery(action: &Action) -> bool {
-    matches!(action, Action::DeliverReady(_) | Action::WriteReport(_) | Action::DeliverReport(_) | Action::WriteWord(_)
+    matches!(action, Action::DeliverReady(_) | Action::GrantReport(_) | Action::WriteReport(_) | Action::DeliverReport(_) | Action::WriteWord(_)
         | Action::DeliverWord(_) | Action::DeliverPeer(..) | Action::Finish(_) | Action::Sound(_) | Action::Turn(_) | Action::Housekeep(_))
 }
 
@@ -2253,6 +2297,10 @@ fn watchdog_closes_nobody_hold_and_reopened_line_judges_the_recovery() {
         assert!(world.latest_claims(1)(retired_line, act, ClaimHold::UntilWritten).is_none());
         assert_eq!(world.devs[1].player.stop_requests, requests, "first word has seen no claim on this line");
 
+        for action in [Advance(1_800), GrantReport(1), Advance(200), Turn(1)] {
+            world.apply(action).unwrap();
+        }
+        assert_eq!(world.devs[1].player.stop_requests, requests, "a grant adds no covered claim on the new line");
         for action in [WriteReport(1), DeliverReport(1), WriteWord(1), DeliverWord(1), Turn(1)] {
             world.apply(action).unwrap();
         }
@@ -2300,4 +2348,21 @@ fn a_handed_rival_stop_survives_close_reopen_and_a_later_word() {
     assert!(world.rule(1).unwrap().retired(act));
     assert_eq!(world.devs[1].player.stop_requests, requests);
     assert_eq!(world.now - requested, PLAYER_STOP_MS);
+}
+
+/// S31: the claimant is still blocked in the socket write when the rival hold ends.
+#[test]
+fn a_granted_report_cannot_keep_a_rival_s_old_verdict_held() {
+    use Action::*;
+    let mut world = World::new(2);
+    release_the_car(&mut world);
+    seat_the_rival(&mut world);
+    for action in [Recover(1), DeliverWord(1), Advance(1_800), GrantReport(1), Advance(200), Turn(1)] {
+        world.apply(action).unwrap();
+    }
+    assert!(world.devs[1].sock.as_ref().unwrap().granted.is_some());
+    assert!(world.devs[1].player.stopping);
+    world.apply(Advance(1_100)).unwrap();
+    assert_eq!(world.who_sounds().0, [true, false]);
+    assert!(world.devs[1].sock.is_some());
 }

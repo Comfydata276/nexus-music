@@ -282,6 +282,8 @@ struct Current {
 pub const OWED_HOLD_MS: u64 = 2_000;
 /// A line with a report still owed at this age is retired.
 pub(crate) const REPORT_WATCHDOG_MS: u64 = 5_000;
+/// Maximum time a granted report may take to write to its socket.
+pub(crate) const REPORT_WRITE_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Dropped {

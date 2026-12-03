@@ -648,6 +648,42 @@ fn nobody_can_wait_for_an_unwritten_claim_after_the_bounded_hold() {
     assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::UntilWritten), Some(1));
 }
 
+/// S31: an expired permit, followed by a grant whose write stays blocked.
+#[test]
+fn a_granted_recovery_does_not_extend_the_rival_hold() {
+    use crate::link::host::{ClaimHold, Heard, Rule};
+
+    let (mut client, scope, line, act) = a_claim_owed_afresh_at(1_000);
+    let me = DeviceId::new(1).unwrap();
+    let rival = DeviceId::new(2).unwrap();
+    let mut rule = Rule::new(me);
+    rule.activate(act, 0, false, false);
+    rule.sounding(true);
+    rule.heard(Heard::Ready(line), 1_000);
+    let verdict = line::Word { n: 4, seen: 2, device: Some(rival), act: line::Act::new(2), away: false, car: false };
+    rule.heard(Heard::Word { line, word: verdict.clone() }, 1_000);
+    rule.report(1_000);
+    text(&mut client, line, 1_000, ServerFrame::Host(verdict).encode().unwrap().bytes());
+
+    let replacement = send(&tick(&mut client, scope, 2_000));
+    let (sound, write) = grant(&mut client, replacement, 2_800);
+    assert_eq!(sound.seq, 4);
+    assert_eq!(write.write_by_ms, 4_800);
+    tick(&mut client, scope, 2_999);
+    rule.tick(2_999);
+    assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_none());
+
+    tick(&mut client, scope, 3_000);
+    rule.tick(3_000);
+    assert!(client.line_is_live(line, 3_000));
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::Bounded), Some(1));
+    assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_some());
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::UntilWritten), Some(4));
+
+    host_event(&mut client, 4_600, HostLineEvent::Written { permit: replacement });
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::Bounded), Some(4));
+}
+
 /// C32 (LATER 3 b): a word more than three seconds after the claim became owed, the writes
 /// stuck, finds the hold over: the device is stopped before the report watchdog closes the line.
 #[test]

@@ -2,7 +2,7 @@
 //! milliseconds use the driver's clock for this boot that counts through sleep.
 
 use super::*;
-use crate::link::host::{ClaimHold, REPORT_WATCHDOG_MS as REPORT_WITHIN_MS};
+use crate::link::host::{ClaimHold, REPORT_WATCHDOG_MS as REPORT_WITHIN_MS, REPORT_WRITE_MS};
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
@@ -10,7 +10,6 @@ use std::collections::{HashMap, VecDeque};
 const JUDGE_WITHIN_MS: u64 = 5_000;
 const REPORT_PERMIT_MS: u64 = 1_000;
 const REPORT_SPACING_MS: u64 = 100;
-const REPORT_WRITE_MS: u64 = 2_000;
 const LEAVE_BEFORE_MS: u64 = 2_000;
 const MAX_UNSEEN_REPORTS: usize = line::MAX_MESSAGES_PER_SECOND * (REPORT_WITHIN_MS as usize / 1_000);
 // A Sound has two u64s, an optional u64 age, and five booleans.
@@ -97,7 +96,7 @@ pub enum HostLineEvent {
     Report { scope: AppScope, report: LineReport },
     /// No write was attempted. Return unused grants before requesting another.
     NotWritten { permit: LinePermit },
-    /// The worker finished writing a terminal report to the socket.
+    /// The worker finished writing the report to the socket.
     Written { permit: LinePermit },
 }
 
@@ -351,6 +350,8 @@ struct UnseenReport {
     ticket: ReportTicket,
     owed_since: u64,
     claim: Option<line::Act>,
+    hold_from: Option<u64>,
+    written: bool,
 }
 
 struct HostSocket {
@@ -423,8 +424,18 @@ impl HostSocket {
     }
 
     fn latest_claim(&self, act: line::Act) -> Option<u64> {
-        self.unseen.iter().rev().find(|report| report.claim == Some(act)).map(|report| report.ticket.seq)
-            .or_else(|| self.seen_claims.get(&act).copied())
+        self.unseen.iter().rev().find(|report| report.written && report.claim == Some(act))
+            .map(|report| report.ticket.seq).or_else(|| self.seen_claims.get(&act).copied())
+    }
+
+    fn unfinished(&self) -> impl DoubleEndedIterator<Item = &UnseenReport> {
+        self.unseen.iter().filter(|report| !report.written)
+    }
+
+    fn written(&mut self, permit: LinePermit) {
+        if let Some(report) = self.unseen.iter_mut().find(|report| report.ticket.permit == permit) {
+            report.written = true;
+        }
     }
 
     fn acknowledge(&mut self, seen: u64) {
@@ -440,15 +451,15 @@ impl HostSocket {
         if self.pending.is_some_and(|ticket| ticket.permit == permit) {
             self.pending = None;
         }
-        if let Some(index) = self.unseen.iter().position(|report| report.ticket.permit == permit)
+        if let Some(index) = self.unseen.iter().position(|report| !report.written && report.ticket.permit == permit)
             && let Some(report) = self.unseen.remove(index)
         {
             let since = self.owed_since.get_or_insert(report.owed_since);
             *since = (*since).min(report.owed_since);
             // Its claim is owed again, held from when it was first owed: the earlier of that and
             // a newer claim's anchor, so failed writes never push the hold's start forward (C34).
-            if report.claim.is_some() {
-                self.hold_from = Some(self.hold_from.map_or(report.owed_since, |from| from.min(report.owed_since)));
+            if let Some(from) = report.hold_from {
+                self.hold_from = Some(self.hold_from.map_or(from, |pending| pending.min(from)));
             }
             if self.closing.is_some_and(|(closing, _)| closing == permit) {
                 self.closing = None;
@@ -1075,10 +1086,10 @@ impl Client {
                 let body = ClientFrame::Sound(report.sound(ticket.seq, age_at)).encode().ok()?;
                 let text = std::str::from_utf8(body.bytes()).ok()?;
                 host.owed_since = None;
-                host.hold_from = None;
+                let hold_from = host.hold_from.take();
                 host.next_report_at = at_ms.saturating_add(REPORT_SPACING_MS);
                 let claim = report.act.filter(|_| report.sounding || report.holding);
-                host.unseen.push_back(UnseenReport { ticket, owed_since, claim });
+                host.unseen.push_back(UnseenReport { ticket, owed_since, claim, hold_from, written: false });
                 host.closing = close_by_ms.map(|deadline| (permit, deadline));
                 *sent = at_ms;
                 return Some(LineSend::Report {
@@ -1147,12 +1158,17 @@ impl Client {
     /// Read against the word being applied by the player, which can lag the line's newest word.
     pub fn line_claim_for_stop(&self, line: LineId, act: line::Act, hold: ClaimHold) -> Option<u64> {
         let host = self.line.connection.as_ref().filter(|conn| conn.id == line)?.host.as_ref()?;
-        let pending = match hold {
+        let protects_unwritten = match hold {
             ClaimHold::Bounded => self.owed_hold(host).is_some(),
-            ClaimHold::UntilWritten => host.status == LineJudging::Judging && host.report_unwritten(),
+            ClaimHold::UntilWritten => host.status == LineJudging::Judging,
         };
-        if pending && self.owed_claims(act) {
-            return Some(host.seq.saturating_add(1));
+        if protects_unwritten {
+            if host.report_unwritten() && self.owed_claims(act) {
+                return Some(host.seq.saturating_add(1));
+            }
+            if let Some(report) = host.unfinished().rev().find(|report| report.claim == Some(act)) {
+                return Some(report.ticket.seq);
+            }
         }
         host.latest_claim(act)
     }
@@ -1166,9 +1182,9 @@ impl Client {
     /// While the line holds a claim it has not written, less than `OWED_HOLD_MS` since the first
     /// claim of the unwritten stretch became owed: when that hold ends (C32, C34).
     fn owed_hold(&self, host: &HostSocket) -> Option<u64> {
-        let until = host.hold_from?.saturating_add(crate::link::host::OWED_HOLD_MS);
-        (host.status == LineJudging::Judging && host.report_unwritten() && self.line.at_ms < until)
-            .then_some(until)
+        let from = host.hold_from.into_iter().chain(host.unfinished().filter_map(|report| report.hold_from)).min()?;
+        let until = from.saturating_add(crate::link::host::OWED_HOLD_MS);
+        (host.status == LineJudging::Judging && self.line.at_ms < until).then_some(until)
     }
 
     /// True only while this exact epoch can still deliver to the steering layer.
@@ -1243,8 +1259,11 @@ impl Client {
                     }
                 }
                 LineEvent::Host(HostLineEvent::Written { permit }) => {
-                    if self.line.host_mut().is_some_and(|host| host.closing.is_some_and(|(p, _)| p == permit)) {
-                        self.line.finish_leave();
+                    if let Some(host) = self.line.host_mut() {
+                        host.written(permit);
+                        if host.closing.is_some_and(|(p, _)| p == permit) {
+                            self.line.finish_leave();
+                        }
                     }
                 }
                 LineEvent::Reconnect { .. } => {

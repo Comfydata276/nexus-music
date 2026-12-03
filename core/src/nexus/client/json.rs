@@ -29,7 +29,7 @@
 //! for an updated state. `line_send.report` carries the body and the claim's
 //! `write` metadata, including the exclusive `write_by_ms` for every report.
 //! Return `{"host":{"written":{"permit":PERMIT}}}` after
-//! a terminal send, or `{"host":{"not_written":{"permit":PERMIT}}}` when
+//! each successful report write, or `{"host":{"not_written":{"permit":PERMIT}}}` when
 //! the worker could not attempt a report write. `{"line_latest_claim":{"line":LINE_ID,
 //! "act":ACT}}` gives `{"seq":NUMBER_OR_NULL}` for the current socket and activation.
 //!
