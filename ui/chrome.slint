@@ -2233,7 +2233,7 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            if Linked.transport-waiting != "": Text {
+            if !Linked.partial && Linked.transport-waiting != "": Text {
                 height: 18px;
                 text: Linked.transport-waiting;
                 color: Theme.accent-bright;
@@ -2266,22 +2266,13 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            if Linked.partial && Linked.transport-waiting == "": Text {
-                height: 18px;
-                text: "Track details pending";
-                color: Theme.muted;
-                font-size: 12px;
-                horizontal-alignment: center;
-                vertical-alignment: center;
-            }
-
-            if !Linked.partial && Linked.transport-waiting == "" && !(Linked.one-host && Linked.no-strip && Linked.trouble != ""): HorizontalLayout {
+            if (Linked.partial || Linked.transport-waiting == "") && !(Linked.one-host && Linked.no-strip && Linked.trouble != ""): HorizontalLayout {
                 spacing: 8px;
                 alignment: center;
 
-                Text {
+                position-clock := Text {
                     width: 44px;
-                    text: Player.has-track ? Player.clock(seek.dragging ? seek.drag-value * Player.duration : Player.position) : "";
+                    text: Player.has-track && !Linked.partial ? Player.clock(seek.dragging ? seek.drag-value * Player.duration : Player.position) : "";
                     color: Theme.muted;
                     font-size: 12px;
                     horizontal-alignment: right;
@@ -2291,15 +2282,19 @@ export component PlayerBar inherits Rectangle {
                 seek := Slider {
                     width: clamp(root.width - 2 * root.side - 140px, 120px, 640px);
                     value: root.progress;
-                    enabled: Player.has-track && Player.duration > 0 && !Linked.stale && !transport.held;
+                    show-value: !Linked.partial;
+                    enabled: !Linked.partial && Player.has-track && Player.duration > 0 && !Linked.stale && !transport.held;
+                    accessible-enabled: !Linked.partial;
                     label: "Seek";
-                    released(value) => { Player.seek(value * Player.duration); }
+                    released(value) => {
+                        if !Linked.partial { Player.seek(value * Player.duration); }
+                    }
                 }
 
-                Text {
+                duration-clock := Text {
                     width: 44px;
                     // A radio station has no length.
-                    text: !Player.has-track ? "" : Player.duration > 0 ? Player.clock(Player.duration) : "Live";
+                    text: !Player.has-track || Linked.partial ? "" : Player.duration > 0 ? Player.clock(Player.duration) : "Live";
                     color: Theme.muted;
                     font-size: 12px;
                     vertical-alignment: center;

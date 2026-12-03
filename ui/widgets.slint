@@ -516,6 +516,7 @@ export component Cover inherits Rectangle {
 export component Slider inherits Rectangle {
     // 0 to 1.
     in property <float> value;
+    in property <bool> show-value: true;
     in property <bool> enabled: true;
     in property <string> label;
     out property <bool> dragging: touch.pressed;
@@ -532,7 +533,7 @@ export component Slider inherits Rectangle {
     in property <float> step: 0.05;
     in property <float> page-step: 0.2;
 
-    property <float> shown: self.dragging ? self.drag-value : clamp(self.value, 0, 1);
+    property <float> shown: !self.show-value ? 0 : self.dragging ? self.drag-value : clamp(self.value, 0, 1);
     height: 16px;
     min-width: 40px;
 
@@ -637,7 +638,7 @@ export component Slider inherits Rectangle {
         }
     }
 
-    if touch.has-hover || root.dragging || keys.has-focus: Rectangle {
+    if root.show-value && (touch.has-hover || root.dragging || keys.has-focus): Rectangle {
         x: clamp(root.width * root.shown - 6px, 0px, root.width - 12px);
         y: (parent.height - self.height) / 2;
         width: 12px;
