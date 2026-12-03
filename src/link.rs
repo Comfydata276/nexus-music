@@ -209,7 +209,9 @@ impl Link {
             device: enabled().then(|| LinkDevice::new(if one_host() {
                 LiveDevice::one_host(Here::Pc, seed())
             } else {
-                LiveDevice::new(Here::Pc)
+                let mut device = LiveDevice::new(Here::Pc);
+                device.enable_applied_volume();
+                device
             })),
             caught: Cell::new(0),
             shown: RefCell::default(),
@@ -517,7 +519,7 @@ impl Controller {
                         self.toast_note(refusal.said.words);
                     }
                 }
-                LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
+                LiveEffect::Answered { .. } | LiveEffect::VolumeApplied { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
                 | LiveEffect::PressRefused { .. } | LiveEffect::PressRoutedHere { .. } | LiveEffect::PressOutcomesLost => {}
             }
         }
@@ -1629,6 +1631,11 @@ impl LivePlayer for Player<'_> {
             pb.position, pb.current().map(entry_of), coming, pb.order.len().saturating_sub(pb.cursor + 1),
             &pb.context, pb.shuffle, pb.repeat, f64::from(if pb.muted { 0.0 } else { pb.volume }),
         )
+    }
+
+    fn applied_volume(&self) -> Option<f64> {
+        let player = self.ctl.playback.borrow();
+        Some(f64::from(if player.muted { 0.0 } else { player.volume }))
     }
 
     fn handed(&self) -> Handed {

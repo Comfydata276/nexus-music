@@ -919,6 +919,7 @@ mod tests {
     }
 }
 
-pub use live::{Against, LiveAnswer, LiveAsk, LiveState};
+pub use live::{Against, AppliedState, LiveAnswer, LiveAsk, LiveState};
+pub(crate) use live::APPLIED_VOLUME;
 
 mod live;
