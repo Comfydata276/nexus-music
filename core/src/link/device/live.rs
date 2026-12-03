@@ -3560,3 +3560,6 @@ fn refused_by(outcome: Outcome) -> Option<crate::link::notice::Reason> {
         Outcome::Done => None,
     }
 }
+
+#[cfg(test)]
+mod volume_step_model;
