@@ -227,7 +227,9 @@ impl Link {
             device: enabled().then(|| LinkDevice::new(if one_host() {
                 LiveDevice::one_host(Here::Pc, seed())
             } else {
-                LiveDevice::new(Here::Pc)
+                let mut device = LiveDevice::new(Here::Pc);
+                device.enable_volume_steps();
+                device
             })),
             caught: Cell::new(0),
             shown: RefCell::default(),
@@ -310,7 +312,7 @@ pub(crate) fn ingress(effect: LineEffect) {
         }
         LineEffect::Delivery { line, reply } => {
             post(move |ctl| {
-                ctl.link_apply(|device, _| device.delivery(line, reply));
+                ctl.link_apply(|device, turn| device.delivery_on_turn(line, reply, turn));
                 if one_host() {
                     ctl.show_link();
                 }
@@ -545,7 +547,7 @@ impl Controller {
                         self.toast_note(refusal.said.words);
                     }
                 }
-                LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
+                LiveEffect::Answered { .. } | LiveEffect::VolumeApplied { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
                 | LiveEffect::PressRefused { .. } | LiveEffect::PressRoutedHere { .. } | LiveEffect::PressOutcomesLost => {}
             }
         }
@@ -773,10 +775,16 @@ impl Controller {
             if !self.link_route_press() {
                 return false;
             }
-            if self.link.shown_summary.borrow().is_some() {
+            let measured = self.link.device.as_ref().and_then(|device|
+                device.try_borrow().ok()?.steering_volume(crate::nexus::link_now_ms(), &authorized))
+                .filter(|(_, can_set)| *can_set);
+            if measured.is_none() && self.link.shown_summary.borrow().is_some() {
                 return true;
             }
-            self.link.shown.borrow().as_ref().map_or(0.0, |view| view.player.full.volume)
+            measured.map_or_else(
+                || self.link.shown.borrow().as_ref().map_or(0.0, |view| view.player.full.volume),
+                |(level, _)| level,
+            )
         };
         let new = if volume > 0.0 {
             self.link.volume_before_mute.set(Some(volume));
@@ -1157,12 +1165,12 @@ impl Controller {
             self.link_arm_held_view(device.borrow().host_rule().and_then(HostRule::held_view_deadline), now_ms);
             self.link_show_press_outcomes();
         }
-        let (rows, selection, selected, view, summary, steering_words) = {
+        let (rows, selection, selected, view, summary, steering_words, measured_volume) = {
             let device = device.borrow();
             let view = device.view(now_ms, &authorized);
             let (summary, steering_words) = device.steering_presentation(view.as_ref(), now_ms, &authorized);
             (device.rows(now_ms, &authorized), device.steering().map(str::to_owned),
-                device.selected_peer(), view, summary, steering_words)
+                device.selected_peer(), view, summary, steering_words, device.steering_volume(now_ms, &authorized))
         };
         // Copies: the one-host view below reads the link while these are in use.
         let roster = self.link.devices.borrow().clone();
@@ -1239,7 +1247,7 @@ impl Controller {
             global.set_transport_waiting("".into());
             global.set_steering_status("".into());
             global.set_can_set_volume(!steering || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume));
-            return self.show_link_rest(view, summary, now_ms, steering, before);
+            return self.show_link_rest(view, summary, None, now_ms, steering, before);
         }
         let name = device_name.as_deref().unwrap_or_default();
         global.set_chosen_device(name.into());
@@ -1252,13 +1260,16 @@ impl Controller {
         global.set_play_here_waiting(steering_words.play_here.into());
         global.set_transport_waiting(steering_words.transport.into());
         global.set_steering_status(steering_words.status.into());
-        global.set_can_set_volume(!steering || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume));
-        self.show_link_rest(view, summary, now_ms, steering, before);
+        global.set_can_set_volume(!steering || measured_volume.map_or_else(
+            || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume),
+            |(_, can_set)| can_set,
+        ));
+        self.show_link_rest(view, summary, measured_volume.map(|(level, _)| level), now_ms, steering, before);
     }
 
-    fn show_link_rest(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, now_ms: u64, steering: bool, before: bool) {
+    fn show_link_rest(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, volume: Option<f64>, now_ms: u64, steering: bool, before: bool) {
         if steering {
-            self.show_link_player(view, summary, now_ms, before);
+            self.show_link_player(view, summary, volume, now_ms, before);
         } else if before {
             self.bump_link_queue_revision();
             self.link.shown.borrow_mut().take();
@@ -1414,7 +1425,7 @@ impl Controller {
         }
     }
 
-    fn show_link_player(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, now_ms: u64, was_steering: bool) {
+    fn show_link_player(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, volume: Option<f64>, now_ms: u64, was_steering: bool) {
         let (track_changed, queue_changed) = {
             let mut shown = self.link.shown.borrow_mut();
             let previous = shown.as_ref().map(|view| (view.peer, view.against.queue_number));
@@ -1454,7 +1465,7 @@ impl Controller {
         player.set_format("".into());
         player.set_shuffle(full.is_some_and(|full| full.shuffle));
         player.set_repeat(full.map_or(0, |full| i32::from(full.repeat)));
-        player.set_volume(full.map_or(0.0, |full| full.volume as f32));
+        player.set_volume(volume.unwrap_or_else(|| full.map_or(0.0, |full| full.volume)) as f32);
         player.set_muted(false);
         if track_changed {
             let song = full.and_then(|full| full.now.as_ref()).map(song_of);
@@ -1733,6 +1744,18 @@ impl LivePlayer for Player<'_> {
             pb.position, pb.current().map(entry_of), coming, pb.order.len().saturating_sub(pb.cursor + 1),
             &pb.context, pb.shuffle, pb.repeat, f64::from(if pb.muted { 0.0 } else { pb.volume }),
         )
+    }
+
+    fn applied_volume(&self) -> Option<f64> {
+        let player = self.ctl.playback.borrow();
+        Some(f64::from(if player.muted { 0.0 } else { player.volume }))
+    }
+
+    fn apply_volume_step(&mut self, count: i8) -> Carried {
+        let saved_level = self.ctl.playback.borrow().volume;
+        // The local Volume wheel uses the saved level and the normal setter in either direction.
+        let to = (f64::from(saved_level) + f64::from(count) * 0.05).clamp(0.0, 1.0);
+        self.carry_out(&Command::Volume { to }, &Ready::Nothing, Who::Elsewhere)
     }
 
     fn handed(&self) -> Handed {

@@ -59,9 +59,8 @@ pub struct Carrying(u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reservation {
     id: u64,
-    /// The generation it was accepted at: still the generation when it is carried out, or
-    /// something has been chosen since.
-    generation: u64,
+    /// Relative volume reservations have no player generation fence.
+    generation: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -140,10 +139,20 @@ impl Rule {
     /// A command arrives, made against `at`; `minute` is this device's minute now and
     /// `now_ms` its clock. Checked before any work is done for it.
     pub fn admit(&mut self, at: At, minute: u64, now_ms: u64) -> Result<Reservation, Why> {
+        self.reserve(at, minute, now_ms, Some(at.generation))
+    }
+
+    /// A negotiated relative volume step acts on the player it reaches. Keep
+    /// the same busy, minute and reservation limits without a player version fence.
+    pub(super) fn admit_relative_volume(&mut self, at: At, minute: u64, now_ms: u64) -> Result<Reservation, Why> {
+        self.reserve(at, minute, now_ms, None)
+    }
+
+    fn reserve(&mut self, at: At, minute: u64, now_ms: u64, generation: Option<u64>) -> Result<Reservation, Why> {
         if self.busy(now_ms) {
             return Err(Why::Busy);
         }
-        if at.generation != self.generation {
+        if generation.is_some_and(|generation| generation != self.generation) {
             return Err(Why::Changed);
         }
         in_time(at, minute)?;
@@ -151,7 +160,7 @@ impl Rule {
         // can no longer be the command that is open.)
         let id = self.name();
         self.command = Some((id, now_ms.saturating_add(OPEN_MS)));
-        Ok(Reservation { id, generation: self.generation })
+        Ok(Reservation { id, generation })
     }
 
     /// A command that was accepted turns out not to be one this device can carry out (the
@@ -176,7 +185,7 @@ impl Rule {
         let refused = if until <= now_ms && until != u64::MAX {
             // (A deadline at the end of the clock's range is no deadline.)
             Some(Why::Late)
-        } else if reservation.generation != self.generation {
+        } else if reservation.generation.is_some_and(|generation| generation != self.generation) {
             Some(Why::Changed)
         } else if !same_session {
             Some(Why::Cannot)
