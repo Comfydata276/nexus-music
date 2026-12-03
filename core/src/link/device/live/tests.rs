@@ -2208,6 +2208,95 @@ fn refused_pause(controller: &mut Node, player: &mut Node) -> (LivePeer, u64) {
     (target, at + 2)
 }
 
+fn busy_witness_look(controller: &mut Node, player: &mut Node, want: Want, at: u64, n: u8) -> Vec<LiveEffect> {
+    let target = peer(controller.line, &player.own);
+    assert_eq!(controller.device.looks_due(at), vec![(target, want)]);
+    let ask = controller.turn(at, |device, turn| device.ask(target, LiveAsk::Look(want), nonce(n), turn)).unwrap();
+    let reply = take_send(&mut player.receive(&controller.own, ask, at));
+    controller.receive(&player.own, reply, at + 5)
+}
+
+fn busy_witness_notice(controller: &mut Node, player: &mut Node, at: u64, n: u8) {
+    let target = peer(player.line, &controller.own);
+    let notice = player.turn(at, |device, turn| device.publish(target, nonce(n), Want::Brief, turn)).unwrap();
+    controller.receive(&player.own, notice, at);
+}
+
+#[test]
+fn c39_busy_witness_row_pause_probes_after_urgent_brief_is_busy() {
+    let (mut controller, mut player) = pair();
+    player.player.sound();
+    player.device.rule.wait(NOW, 500);
+    busy_witness_look(&mut controller, &mut player, Want::Brief, NOW, 30);
+    let target = peer(controller.line, &player.own);
+    assert!(controller.turn(NOW + 10, |device, turn| device.pause_row(target, nonce(31), turn)).is_empty());
+    player.device.rule.moved();
+    busy_witness_notice(&mut controller, &mut player, NOW + 50, 32);
+    busy_witness_look(&mut controller, &mut player, Want::Brief, NOW + 50, 33);
+    let next = NOW + 50 + LOOK_AGAIN_MS;
+    assert!(controller.device.looks_due(next - 1).is_empty());
+    assert_eq!(controller.device.next_deadline_ms(), Some(next));
+    let mut effects = busy_witness_look(&mut controller, &mut player, Want::Brief, next, 34);
+    let pause = sent(take_send(&mut effects)).1;
+    assert!(matches!(LiveAsk::read(&pause.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))));
+    assert_eq!(pause.nonce, nonce(31));
+}
+
+#[test]
+fn c39_busy_witness_chosen_pause_probes_after_same_generation_playing_notice() {
+    let (mut controller, mut player) = pair();
+    let target = peer(controller.line, &player.own);
+    player.device.rule.wait(NOW, 30);
+    assert!(controller.turn(NOW, |device, turn| device.steer(target, turn)));
+    busy_witness_look(&mut controller, &mut player, Want::Full, NOW, 40);
+    let view = controller.view(NOW + 10);
+    assert!(controller.turn(NOW + 10, |device, turn|
+        device.press(view.as_ref(), Press::Play(false), nonce(41), turn)).is_empty());
+    player.device.rule.moved();
+    busy_witness_notice(&mut controller, &mut player, NOW + 20, 42);
+    busy_witness_look(&mut controller, &mut player, Want::Full, NOW + 20, 43);
+    player.player.sound();
+    busy_witness_notice(&mut controller, &mut player, NOW + 30, 44);
+    let next = NOW + 20 + LOOK_AGAIN_MS;
+    assert!(controller.device.looks_due(next - 1).is_empty());
+    assert_eq!(controller.device.next_deadline_ms(), Some(next));
+    let mut effects = busy_witness_look(&mut controller, &mut player, Want::Full, next, 45);
+    let pause = sent(take_send(&mut effects)).1;
+    assert!(matches!(LiveAsk::read(&pause.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))));
+    assert_eq!(pause.nonce, nonce(41));
+}
+
+#[test]
+fn c39_busy_witness_unanswered_resend_retires_under_its_account() {
+    for same_account in [false, true] {
+        let (mut controller, mut player) = pair();
+        let (target, at) = refused_pause(&mut controller, &mut player);
+        let mut answer = busy_witness_look(&mut controller, &mut player, Want::Full, at, 50);
+        let resend = sent(take_send(&mut answer)).1;
+        assert!(matches!(LiveAsk::read(&resend.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))));
+        let retired = controller.device.close(controller.line, at + 1_000);
+        assert!(retired.iter().any(|effect| matches!(effect, LiveEffect::Unknown(_))));
+        assert!(retired.iter().all(|effect| !matches!(effect, LiveEffect::Say(_) | LiveEffect::ScopedRefusal(_))), "{retired:?}");
+        assert!(controller.poll(at + 1_001).is_empty());
+        let line = if same_account { NEW_LINE } else {
+            LineId { account_generation: LINE.account_generation + 1, line_generation: 1 }
+        };
+        assert!(controller.device.ready(line, ready(&controller.own, vec![player.own.clone()]), at + 1_002).is_empty());
+        controller.line = line;
+        let out = controller.poll(at + 1_003);
+        if same_account {
+            assert!(matches!(&out[..], [LiveEffect::ScopedRefusal(refusal)]
+                if refusal.account_generation == target.line.account_generation
+                    && refusal.said.about == Some(target.device)
+                    && refusal.said.reason == Some(crate::link::notice::Reason::here("no-answer"))), "{out:?}");
+        } else {
+            assert!(out.is_empty(), "{out:?}");
+        }
+        assert!(controller.poll(at + 1_004).is_empty());
+        assert!(controller.device.retired_refusals.is_empty());
+    }
+}
+
 #[test]
 fn c39_unresolved_toggle_supersedes_the_refused_pause_before_the_look_answers() {
     for clear_view in [false, true] {

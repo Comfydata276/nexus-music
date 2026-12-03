@@ -253,6 +253,7 @@ struct Sent {
     /// from here (LATER 6).
     pressed_ms: u64,
     retry: Option<RetryIntent>,
+    resend: bool,
     next: bool,
 }
 
@@ -284,6 +285,7 @@ struct Pressed {
     until_ms: u64,
     retry: Option<RetryIntent>,
     discovery_requested: bool,
+    waiting_on_busy: bool,
 }
 
 #[derive(Debug)]
@@ -1325,7 +1327,7 @@ impl LiveDevice {
         }
         peer.pressed.push_back(Pressed {
             action, original, pressed_ms: turn.now_ms, nonce, until_ms: turn.now_ms.saturating_add(MOVE_MS),
-            retry, discovery_requested: false,
+            retry, discovery_requested: false, waiting_on_busy: false,
         });
         self.note_press(nonce, starting);
         self.send_waiting(target, turn, &mut out);
@@ -1336,6 +1338,7 @@ impl LiveDevice {
     fn send_waiting(&mut self, target: LivePeer, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         let live = self.authorized(target, turn);
         let speaks = self.speaks();
+        let steer = !self.one_host_mode();
         let Some(peer) = self.peer_mut(target) else { return };
         if peer.pressed.is_empty() {
             return;
@@ -1351,6 +1354,9 @@ impl LiveDevice {
         if heard.state.speaks != speaks {
             Self::drop_waiting_for(peer, out, Reply::Refused);
             return;
+        }
+        if steer && let Some(press) = peer.pressed.front_mut() {
+            press.waiting_on_busy = heard.state.busy;
         }
         if heard.state.busy {
             return;
@@ -1445,9 +1451,10 @@ impl LiveDevice {
             let peer = LivePeer { line: session.line, place: *place, device: target.device };
             let want = if Some(peer) == selected { Want::Full } else { Want::Brief };
             // A new press can ask immediately. Once that read has gone, further
-            // notices invalidating the evidence share the notice spacing.
+            // notices invalidating the evidence share the notice spacing. A press
+            // already waiting on Busy has its own paced read.
             if let Some(press) = target.pressed.front()
-                && !(press.discovery_requested && press_state_at(target, press, now_ms) <= now_ms)
+                && (press.waiting_on_busy || !press.discovery_requested || press_state_at(target, press, now_ms) > now_ms)
             {
                 return None;
             }
@@ -1597,7 +1604,7 @@ impl LiveDevice {
         let fills_press = steer && peer.outgoing.is_none() && peer.pressed.front().is_some_and(|press| {
             (matches!(ask, LiveAsk::Look(Want::Full))
                 || matches!(ask, LiveAsk::Look(Want::Brief)) && !press.action.needs_full())
-                && press_state_at(peer, press, turn.now_ms) <= turn.now_ms
+                && (press.waiting_on_busy || press_state_at(peer, press, turn.now_ms) <= turn.now_ms)
         });
         let (slot, last) = if purpose.reads() {
             (&mut peer.look, &mut peer.last_read)
@@ -1650,7 +1657,7 @@ impl LiveDevice {
             _ => None,
         };
         *last = number.get();
-        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, expects, starts, tapped, against: asked_against, pressed_ms: turn.now_ms, retry: None, next });
+        *slot = Some(Sent { id, sent_ms: turn.now_ms, until_ms: turn.now_ms.saturating_add(wait), purpose, projection, expects, starts, tapped, against: asked_against, pressed_ms: turn.now_ms, retry: None, resend: false, next });
         Some((id, send(target, nonce, PeerKind::Ask, Some(number), payload)))
     }
 
@@ -1816,7 +1823,13 @@ impl LiveDevice {
             crate::link::notice::Reason::here("no-answer")
         };
         if let Some((note, name)) = note {
-            self.say_about(note, sent.id.peer.device, &name, Some(reason), out);
+            let target = sent.id.peer;
+            if sent.resend {
+                let refusal = scoped_refusal(target.line, target.device, &name, &note, Some(reason));
+                keep_scoped_refusal(&mut self.retired_refusals, refusal);
+            } else {
+                self.say_about(note, target.device, &name, Some(reason), out);
+            }
         }
     }
 
@@ -1838,6 +1851,7 @@ impl LiveDevice {
             if let Some((_, send)) = self.stage(look.peer, ask, press.nonce(look.nonce), Purpose::Command(name.clone()), turn) {
                 if let Some(sent) = self.peer_mut(look.peer).and_then(|peer| peer.outgoing.as_mut()) {
                     sent.pressed_ms = press.pressed_ms;
+                    sent.resend = true;
                 }
                 out.push(send);
                 return;
@@ -2461,13 +2475,7 @@ impl LiveDevice {
     /// stop ask. None means that ask cannot be issued.
     pub fn poll(&mut self, stop_nonce: Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
-        // Closing a line does not tell us whether this account has signed out.
-        // Keep its bounded outcomes until Ready identifies the active account.
-        let mut out: Vec<_> = if self.session.is_some() {
-            self.retired_refusals.drain(..).map(LiveEffect::ScopedRefusal).collect()
-        } else {
-            Vec::new()
-        };
+        let mut out = Vec::new();
         let now = turn.now_ms;
         if let Some(session) = self.session.as_mut() {
             let mut expired = Vec::new();
@@ -2495,6 +2503,9 @@ impl LiveDevice {
             for sent in expired {
                 self.unsent(sent, false, &mut out);
             }
+            // Closing a line does not tell us whether this account has signed out.
+            // Keep its bounded outcomes until Ready identifies the active account.
+            out.extend(self.retired_refusals.drain(..).map(LiveEffect::ScopedRefusal));
         }
 
         self.host_poll(now);
@@ -2717,24 +2728,35 @@ fn ordinary_look_at(target: &Peer, want: Want, now_ms: u64, steer: bool) -> u64 
     let every = if want == Want::Full { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
     let routine = target.last_look.filter(|(_, previous)| want != Want::Full || *previous == Want::Full)
         .map_or(now_ms, |(last, _)| last.saturating_add(every));
-    let waiting = target.pressed.front()
-        .filter(|press| target.outgoing.is_none() && (!steer || !press.discovery_requested))
+    let front = target.pressed.front().filter(|_| target.outgoing.is_none());
+    let waiting = front.filter(|press| !steer || !press.discovery_requested)
         .map(|press| press_state_at(target, press, now_ms));
+    // Busy state may be fresh enough to display while the press still needs usable state.
+    // Keep probing at the late-loading rate even if no further notice arrives.
+    let busy = front.filter(|press| steer && press.waiting_on_busy)
+        .map(|_| target.last_look_sent_ms.map_or(now_ms, |last| last.saturating_add(LOOK_AGAIN_MS)));
     let owed = (want == Want::Full).then(|| owed_look_at(target)).flatten();
-    waiting.into_iter().chain(owed).fold(routine, u64::min)
+    waiting.into_iter().chain(busy).chain(owed).fold(routine, u64::min)
 }
 
 fn changed_refusal(line: LineId, device: DeviceId, name: &str) -> ScopedRefusal {
     let outcome = Outcome::Refused(Why::Changed);
-    let mut said = crate::link::notice::Said::plain(&words::outcome(outcome, name));
+    scoped_refusal(line, device, name, &words::outcome(outcome, name), refused_by(outcome))
+}
+
+fn scoped_refusal(line: LineId, device: DeviceId, name: &str, words: &str, reason: Option<crate::link::notice::Reason>) -> ScopedRefusal {
+    let mut said = crate::link::notice::Said::plain(words);
     said.about = Some(device);
     said.name = name.to_owned();
-    said.reason = refused_by(outcome);
+    said.reason = reason;
     ScopedRefusal { account_generation: line.account_generation, said }
 }
 
 fn keep_changed_refusal(refusals: &mut VecDeque<ScopedRefusal>, line: LineId, peer: &Peer) {
-    let refusal = changed_refusal(line, peer.device, &peer.name);
+    keep_scoped_refusal(refusals, changed_refusal(line, peer.device, &peer.name));
+}
+
+fn keep_scoped_refusal(refusals: &mut VecDeque<ScopedRefusal>, refusal: ScopedRefusal) {
     refusals.retain(|old| old.account_generation != refusal.account_generation
         || old.said.about != refusal.said.about || old.said.words != refusal.said.words);
     if refusals.len() == REFUSALS_KEPT {
