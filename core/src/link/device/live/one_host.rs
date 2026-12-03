@@ -715,7 +715,7 @@ impl LiveDevice {
     pub fn take_under_way(&self) -> bool {
         self.pull.is_some() || self.session.as_ref().is_some_and(|session| session.peers.values().any(|peer|
             peer.look.as_ref().is_some_and(|sent| matches!(sent.purpose, Purpose::Pull { .. }))
-                || peer.pressed.iter().any(|press| matches!(press.action, PressAction::PlayHere(_)))))
+                || peer.pressed.iter().any(|press| matches!(press.action, PressAction::PlayHere { .. }))))
     }
 
     /// A press towards the host was made: it is the newest.

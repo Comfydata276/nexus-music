@@ -168,8 +168,8 @@ pub(crate) struct Link {
     note_timer: slint::Timer,
     look_timer: slint::Timer,
     look_wake: Cell<Option<u64>>,
-    held_view_timer: slint::Timer,
-    held_view_wake: Cell<Option<u64>>,
+    host_view_timer: slint::Timer,
+    host_view_wake: Cell<Option<u64>>,
     host_presses: RefCell<HostPresses>,
     /// The signed-in account's last refusals, as lines for Diagnostics' linking part (C36),
     /// newest last; read from and written to that account's own file (`refusals_path`).
@@ -251,8 +251,8 @@ impl Link {
             note_timer: slint::Timer::default(),
             look_timer: slint::Timer::default(),
             look_wake: Cell::new(None),
-            held_view_timer: slint::Timer::default(),
-            held_view_wake: Cell::new(None),
+            host_view_timer: slint::Timer::default(),
+            host_view_wake: Cell::new(None),
             host_presses: RefCell::default(),
             refusals: RefCell::default(),
             refusals_file: RefCell::default(),
@@ -1162,7 +1162,12 @@ impl Controller {
         let now_ms = crate::nexus::link_now_ms();
         if one_host() {
             device.advance_host_view(now_ms);
-            self.link_arm_held_view(device.borrow().host_rule().and_then(HostRule::held_view_deadline), now_ms);
+            let deadline = {
+                let device = device.borrow();
+                device.host_rule().and_then(HostRule::held_view_deadline).into_iter()
+                    .chain(device.bounded_take_deadline()).min()
+            };
+            self.link_arm_host_view(deadline, now_ms);
             self.link_show_press_outcomes();
         }
         let (rows, selection, selected, view, summary, steering_words, measured_volume) = {
@@ -1243,11 +1248,14 @@ impl Controller {
             global.set_following_host(steering);
             global.set_awaiting_full(steering && summary.is_none() && view.as_ref().is_none_or(|view| view.stale));
             global.set_partial(summary.is_some());
-            global.set_play_here_waiting("".into());
+            let waiting = device.borrow().play_here_pending();
+            global.set_play_here_waiting(if waiting { "Waiting for the host’s queue.".into() } else { "".into() });
             global.set_transport_waiting("".into());
             global.set_steering_status("".into());
             global.set_can_set_volume(!steering || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume));
-            return self.show_link_rest(view, summary, None, now_ms, steering, before);
+            self.show_link_rest(view, summary, None, now_ms, steering, before);
+            self.sync_mini_link();
+            return;
         }
         let name = device_name.as_deref().unwrap_or_default();
         global.set_chosen_device(name.into());
@@ -2811,18 +2819,24 @@ impl Controller {
         goes(self.link_host_route(pressed))
     }
 
-    fn link_arm_held_view(self: &Rc<Self>, deadline: Option<u64>, now_ms: u64) {
-        if self.link.held_view_wake.replace(deadline) == deadline {
+    fn link_arm_host_view(self: &Rc<Self>, deadline: Option<u64>, now_ms: u64) {
+        if self.link.host_view_wake.replace(deadline) == deadline {
             return;
         }
-        self.link.held_view_timer.stop();
+        self.link.host_view_timer.stop();
         if let Some(at) = deadline {
             let weak = Rc::downgrade(self);
-            self.link.held_view_timer.start(slint::TimerMode::SingleShot,
+            self.link.host_view_timer.start(slint::TimerMode::SingleShot,
                 std::time::Duration::from_millis(at.saturating_sub(now_ms).max(1)), move || {
                     if let Some(ctl) = weak.upgrade() {
-                        ctl.link.held_view_wake.set(None);
-                        ctl.show_link();
+                        ctl.link.host_view_wake.set(None);
+                        ctl.link_turn(|device, turn| {
+                            if device.bounded_take_deadline().is_some_and(|at| at <= turn.now_ms) {
+                                device.poll(nonce(), turn)
+                            } else {
+                                Vec::new()
+                            }
+                        });
                     }
                 });
         }
@@ -2905,7 +2919,8 @@ impl Controller {
     fn link_host_pick_here(self: &Rc<Self>) {
         self.clear_link_note();
         match self.link_host_goes(Pressed::Transport) {
-            Goes::Host => self.link_user_host_press(PLAY_HERE, |device, turn, nonce| device.play_here(nonce, turn)),
+            Goes::Host => self.link_user_host_press(PLAY_HERE, |device, turn, nonce|
+                device.play_here_with_bounded_wait(nonce, turn)),
             Goes::Nowhere => self.link_host_blocked(PLAY_HERE),
             Goes::Here => self.say_host_press(format!("{PLAY_HERE} wasn’t sent. No other host was available here.")),
         }

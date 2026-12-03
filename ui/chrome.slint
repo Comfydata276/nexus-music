@@ -1796,7 +1796,8 @@ export component HostConnectPanel inherits Rectangle {
                 }
 
                 if !Linked.host-here: HostRowView {
-                    device: { name: "This computer", tappable: Linked.here-tappable, moving: Linked.here-moving };
+                    device: { name: "This computer", about: Linked.play-here-waiting,
+                        tappable: Linked.here-tappable, moving: Linked.here-moving };
                     clicked => { Linked.pick-here(); }
                 }
 

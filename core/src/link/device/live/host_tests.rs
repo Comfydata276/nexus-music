@@ -1008,6 +1008,66 @@ fn a_take_is_timed_from_its_press_through_the_wait_for_a_full() {
     assert_eq!(state.started_at_ms, Some(NOW), "timed from the press");
 }
 
+#[test]
+fn a_pc_take_that_waits_has_one_deadline_through_queue_delivery_and_loading() {
+    let deadline = NOW + crate::link::host::HELD_MS;
+    for phase in ["waiting", "sent", "loading"] {
+        let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+        let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
+        let act = host.host_here();
+        pc_node.word(Some((host.me(), act)), 0);
+        let take = nonce(170);
+        let queued = pc_node.turn(NOW, |device, turn| device.play_here_with_bounded_wait(take, turn));
+        assert!(queued.is_empty());
+        assert!(pc_node.device.play_here_pending());
+        assert_eq!(pc_node.device.bounded_take_deadline(), Some(deadline));
+        if phase == "waiting" {
+            pc_node.turn(deadline - 1, |device, turn| device.poll(None, turn));
+            assert!(pc_node.device.take_press_outcomes().is_empty());
+            pc_node.turn(deadline, |device, turn| device.poll(None, turn));
+            assert!(matches!(&pc_node.device.take_press_outcomes()[..],
+                [LiveEffect::PressRefused { nonce, reason: PressRefusalReason::Expired, .. }]
+                    if *nonce == take));
+        } else {
+            let at = deadline - 1;
+            let peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+            let LiveEffect::Send { peer: look, .. } = pc_node.turn(at, |device, turn|
+                device.ask(peer, LiveAsk::Look(Want::Full), nonce(171), turn)).unwrap() else { unreachable!() };
+            let mut full = host.turn(at, |device, turn|
+                device.receive(MarkedPeer::at_ingress(LINE, look.forward(&pc())), turn));
+            let LiveEffect::Send { peer: full, .. } = take_send(&mut full) else { unreachable!() };
+            let mut effects = pc_node.turn(at, |device, turn|
+                device.receive(MarkedPeer::at_ingress(LINE, full.forward(&phone())), turn));
+            let LiveEffect::Send { peer: ask, .. } = take_send(&mut effects) else { unreachable!() };
+            let mut answer = host.turn(at, |device, turn|
+                device.receive(MarkedPeer::at_ingress(LINE, ask.forward(&pc())), turn));
+            let LiveEffect::Send { peer: answer, .. } = take_send(&mut answer) else { unreachable!() };
+            assert!(!pc_node.device.play_here_pending());
+            assert_eq!(pc_node.device.bounded_take_deadline(), Some(deadline));
+            let answer = MarkedPeer::at_ingress(LINE, answer.forward(&phone()));
+            if phase == "sent" {
+                let expired = pc_node.turn(deadline, |device, turn| device.receive(answer, turn));
+                assert!(expired.iter().any(|effect| matches!(effect, LiveEffect::Unknown(id) if id.nonce == take)));
+                assert!(!expired.iter().any(|effect| matches!(effect, LiveEffect::LoadPull { .. })));
+            } else {
+                let loading = pc_node.turn(at, |device, turn| device.receive(answer, turn));
+                let id = loading.iter().find_map(|effect| match effect {
+                    LiveEffect::LoadPull { id, .. } => Some(*id),
+                    _ => None,
+                }).expect("queue is loading");
+                assert_eq!(pc_node.device.bounded_take_deadline(), Some(deadline));
+                let expired = pc_node.turn(deadline, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+                assert!(expired.iter().any(|effect| matches!(effect, LiveEffect::Say(_))));
+            }
+        }
+        assert_eq!(pc_node.device.bounded_take_deadline(), None, "{phase}");
+        assert!(!pc_node.device.take_under_way(), "{phase}");
+        assert!(pc_node.player.applies.is_empty(), "{phase}");
+        assert!(!pc_node.turn(deadline + 1, |device, turn| device.poll(None, turn))
+            .iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "{phase}");
+    }
+}
+
 /// Review MUST 7, the reviewer's trace: A sounds and an app calls the public `give`. B loads
 /// the queue and answers `done` before it sounds; A still has its own host word. Nothing
 /// marks or pauses A; if B never sounds, A plays on.
