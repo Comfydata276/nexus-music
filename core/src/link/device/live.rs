@@ -215,6 +215,7 @@ pub struct SteeringWords {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SteeringSummary {
     pub peer: LivePeer,
+    pub against: Against,
     pub title: String,
     pub artist: String,
     pub playing: bool,
@@ -222,7 +223,7 @@ pub struct SteeringSummary {
 
 impl SteeringSummary {
     fn heard(peer: LivePeer, state: &LiveState) -> Self {
-        Self { peer, title: state.title.clone(), artist: state.artist.clone(), playing: state.playing }
+        Self { peer, against: state.against, title: state.title.clone(), artist: state.artist.clone(), playing: state.playing }
     }
 
     pub fn about(&self) -> String {
@@ -492,6 +493,7 @@ impl ChangedPress {
 enum PressAction {
     Command(Command, Purpose),
     AfterFull(Press),
+    HostTransport { command: Command, song: ShownSong },
     PlayHere { player: PlayerVersion, wait_until: Option<u64> },
 }
 
@@ -512,6 +514,7 @@ impl PressAction {
         match self {
             Self::Command(command, _) => starts(command),
             Self::AfterFull(press) => matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_)),
+            Self::HostTransport { command, .. } => matches!(command, Command::Play),
             Self::PlayHere { .. } => false,
         }
     }
@@ -550,6 +553,56 @@ struct Work {
     until_ms: u64,
     /// When this device began to carry it out (one-host mode times an activation from it).
     admitted_ms: u64,
+}
+
+/// The track painted at the press. A Brief identifies its own revision. A Full
+/// also establishes a song ID and its position relative to the end of that queue.
+#[derive(Debug)]
+struct ShownSong {
+    against: Against,
+    known: Option<(String, u64)>,
+}
+
+impl ShownSong {
+    fn capture(peer: LivePeer, view: Option<&RemoteView>, summary: Option<&SteeringSummary>) -> Option<Self> {
+        let view = view.filter(|view| view.peer == peer);
+        if let Some(summary) = summary {
+            if summary.peer != peer || summary.title.is_empty() {
+                return None;
+            }
+            let known = view.filter(|view| player_order(view.against) == player_order(summary.against))
+                .and_then(|view| Self::track(&view.player.full));
+            Some(Self { against: summary.against, known })
+        } else {
+            let view = view?;
+            Some(Self { against: view.against, known: Some(Self::track(&view.player.full)?) })
+        }
+    }
+
+    fn track(full: &Full) -> Option<(String, u64)> {
+        Some((full.now.as_ref()?.id.clone(), full.more.saturating_add(full.queue.len() as u64)))
+    }
+
+    fn check(&self, state: &LiveState) -> Result<(), PressRefusalReason> {
+        let track = state.full.as_ref().and_then(Self::track).ok_or(PressRefusalReason::ViewUnavailable)?;
+        if state.against.queue_number != self.against.queue_number
+            || self.known.as_ref().is_some_and(|shown| *shown != track)
+        {
+            return Err(PressRefusalReason::OlderView);
+        }
+        if self.known.is_none() && state.against.at.generation != self.against.at.generation {
+            return Err(PressRefusalReason::ViewUnavailable);
+        }
+        Ok(())
+    }
+}
+
+impl Pressed {
+    fn needs_state(&self, heard: &Heard) -> bool {
+        self.action.needs_full() && heard.view.is_none()
+            || matches!(self.action, PressAction::HostTransport { .. })
+                && (heard.since_ms < self.pressed_ms || heard.state.full.is_none())
+    }
 }
 
 #[derive(Debug)]
@@ -778,12 +831,27 @@ impl LiveDevice {
         said.about = about;
         said.name = name.to_owned();
         said.reason = reason;
+        self.say_recorded(said)
+    }
+
+    fn say_recorded(&self, said: crate::link::notice::Said) -> LiveEffect {
+        let effect = LiveEffect::Say(said.words.clone());
         let mut kept = self.said.borrow_mut();
         if kept.len() == SAID_KEPT {
             kept.pop_front();
         }
         kept.push_back(said);
-        LiveEffect::Say(words)
+        effect
+    }
+
+    fn say_pc_press_outcome(&self, id: AskId, name: &str, outcome: Outcome, phone_play: bool, out: &mut Vec<LiveEffect>) {
+        let words = words::pc_press_outcome(outcome, name, phone_play);
+        let mut said = crate::link::notice::Said {
+            words, kind: crate::link::notice::NoticeKind::Happened,
+            about: Some(id.peer.device), name: name.to_owned(), reason: refused_by(outcome), in_host_view: false,
+        };
+        said.in_host_view = self.explain_host_refusal(id.nonce, &said.words);
+        out.push(self.say_recorded(said));
     }
 
     /// How this device speaks: steer mode is [`SPEAKS`], one-host mode 3.
@@ -896,7 +964,7 @@ impl LiveDevice {
 
     fn retire_peer(&mut self, target: LivePeer, mut peer: Peer, out: &mut Vec<LiveEffect>) {
         if peer.changed_press.take().is_some() {
-            keep_changed_refusal(&mut self.retired_refusals, target.line, &peer);
+            keep_changed_refusal(&mut self.retired_refusals, target.line, &peer, self.here);
         }
         Self::drop_waiting_for(&mut peer, Some(out), Reply::NotDelivered, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged);
         for (nonce, reply, tapped) in peer.unresolved.drain(..) {
@@ -1610,6 +1678,55 @@ impl LiveDevice {
         self.press_control(view, press, nonce, turn, true)
     }
 
+    /// PC follower transport checks a Full requested at the press against the track on
+    /// the bar. The host still fences the single command at final apply.
+    pub fn press_on_host_player(&mut self, view: Option<&RemoteView>, summary: Option<&SteeringSummary>,
+        press: Press, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect>
+    {
+        let command = match press {
+            Press::Next => Command::Next,
+            Press::Play(true) => Command::Play,
+            Press::Play(false) => Command::Pause,
+            Press::Toggle => {
+                // Without a known Full, keep the first-Full route used for a new host.
+                if self.selection.as_ref().is_none_or(|selection| selection.last_view.is_none()) {
+                    return self.press_on_player(view, press, nonce, turn);
+                }
+                // The Brief does not decide whether the toggle means Play or Pause.
+                let Some(playing) = self.view(turn.now_ms, turn.authorized).filter(|view| !view.stale)
+                    .map(|view| view.player.playing)
+                    .or_else(|| self.fresh_selected(turn.now_ms, turn.authorized).map(|heard| heard.state.playing))
+                else {
+                    return self.press_on_player(view, press, nonce, turn);
+                };
+                if playing { Command::Pause } else { Command::Play }
+            }
+            _ => return self.press_on_player(view, press, nonce, turn),
+        };
+        let Some(target) = self.selected_peer().filter(|target|
+            self.one_host_mode() && self.host_route(HostPress::Transport) == Some(Route::Host(target.device))
+            && self.authorized(*target, turn)) else {
+            return self.press_on_player(view, press, nonce, turn);
+        };
+        let Some(song) = ShownSong::capture(target, view, summary) else {
+            if !matches!(press, Press::Next) {
+                return self.press_on_player(view, press, nonce, turn);
+            }
+            let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else {
+                self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+                return Vec::new();
+            };
+            self.refuse_press(Some(target), nonce, PressRefusalReason::ViewUnavailable);
+            return vec![self.say_move(words::press_song_unknown(&name), Some(target.device), &name,
+                Some(crate::link::notice::Reason::here("song-unavailable")))];
+        };
+        if command == Command::Play && self.host_cannot_start(target, nonce, turn.now_ms) {
+            self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::RemoteStartUnavailable, true));
+            return Vec::new();
+        }
+        self.enqueue(target, PressAction::HostTransport { command, song }, None, nonce, turn)
+    }
+
     fn press_control(&mut self, view: Option<&RemoteView>, press: Press, nonce: Nonce, turn: &LiveTurn<'_>, wait_for_full: bool) -> Vec<LiveEffect> {
         let mut out = Vec::new();
         if let Some(target) = self.selected_peer().filter(|target| view.is_none_or(|view| view.peer == *target)) {
@@ -1740,7 +1857,7 @@ impl LiveDevice {
         peer.clear_retry_intents();
         peer.changed_press.take()?;
         let name = peer.name.clone();
-        Some(LiveEffect::ScopedRefusal(changed_refusal(target.line, target.device, &name)))
+        Some(LiveEffect::ScopedRefusal(changed_refusal(target.line, target.device, &name, self.here)))
     }
 
     fn enqueue_with_retry(&mut self, target: LivePeer, action: PressAction, original: Option<Against>, nonce: Nonce, retry: Option<RetryIntent>,
@@ -1841,7 +1958,7 @@ impl LiveDevice {
         let (against, can_set_volume) = (heard.state.against, heard.state.can_set_volume);
         let name = peer.name.clone();
         while let Some(first) = peer.pressed.front() {
-            if (first.action.needs_full() && heard.view.is_none())
+            if first.needs_state(heard)
                 || (first.is_volume_step() && turn.now_ms < step_send_at)
             {
                 return;
@@ -1867,6 +1984,16 @@ impl LiveDevice {
                         }
                         continue;
                     };
+                    (command, Purpose::Command(name.clone()))
+                }
+                PressAction::HostTransport { command, song } => {
+                    if let Err(reason) = song.check(&heard.state) {
+                        outcomes.push(peer_press_refused(target, press.nonce, reason, true));
+                        let words = if reason == PressRefusalReason::OlderView { words::press_song_changed(&name) }
+                            else { words::press_song_unknown(&name) };
+                        out.push(LiveEffect::Say(words));
+                        continue;
+                    }
                     (command, Purpose::Command(name.clone()))
                 }
                 PressAction::PlayHere { player, wait_until } => {
@@ -2465,7 +2592,13 @@ impl LiveDevice {
             Purpose::Pull { name, .. } => Some((words::queue_never_came(&name), name)),
             Purpose::StopGiver { name, .. } => Some((words::took(outcome, &name), name)),
             Purpose::Pause(name) | Purpose::Command(name) | Purpose::Add { name, .. }
-            | Purpose::PlayThere { name, .. } => Some((words::outcome(outcome, &name), name)),
+            | Purpose::PlayThere { name, .. } => {
+                if self.here == Here::Pc && !sent.resend {
+                    self.say_pc_press_outcome(sent.id, &name, outcome, false, out);
+                    return;
+                }
+                Some((words::outcome(outcome, &name), name))
+            }
             _ => None,
         };
         // (Not delivered: the server said so. No answer: a time limit here ran out, C36.)
@@ -2486,7 +2619,7 @@ impl LiveDevice {
     }
 
     fn say_changed_press(&self, target: LivePeer, name: &str, out: &mut Vec<LiveEffect>) {
-        out.push(LiveEffect::ScopedRefusal(changed_refusal(target.line, target.device, name)));
+        out.push(LiveEffect::ScopedRefusal(changed_refusal(target.line, target.device, name, self.here)));
     }
 
     fn retry_changed_press(&mut self, look: AskId, full: bool, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
@@ -2646,8 +2779,7 @@ impl LiveDevice {
         }
         self.resolved_press(id.nonce, id.peer.device, if outcome == Outcome::Done { Reply::Done } else { Reply::Refused }, sent.starts, sent.tapped.clone());
         let one_host = self.one_host_mode();
-        let phone_play_refused = steer && self.here == Here::Pc && outcome == Outcome::Refused(Why::Cannot)
-            && matches!(&sent.projection, Some((Command::Play, _)))
+        let phone_play_refused = self.here == Here::Pc && matches!(&sent.projection, Some((Command::Play, _)))
             && self.peer(id.peer).is_some_and(|peer| peer.kind == DeviceKind::Phone);
         // One-host mode: a change this device's own command made is no reason to refuse the
         // presses that waited behind it; they move on to the state it left.
@@ -2800,8 +2932,12 @@ impl LiveDevice {
                 }
             }
             Purpose::Pause(name) => {
-                let words = if outcome == Outcome::Done { words::paused(&name) } else { words::outcome(outcome, &name) };
-                self.say_about(words, id.peer.device, &name, refused_by(outcome), &mut out);
+                if self.here == Here::Pc && outcome != Outcome::Done {
+                    self.say_pc_press_outcome(id, &name, outcome, false, &mut out);
+                } else {
+                    let words = if outcome == Outcome::Done { words::paused(&name) } else { words::outcome(outcome, &name) };
+                    self.say_about(words, id.peer.device, &name, refused_by(outcome), &mut out);
+                }
             }
             Purpose::StopGiver { name, continuing } => {
                 if outcome == Outcome::Done && let Some(id) = continuing {
@@ -2820,11 +2956,12 @@ impl LiveDevice {
             Purpose::Command(name) if !one_host && outcome == Outcome::Refused(Why::Changed) => {
                 self.say_changed_press(id.peer, &name, &mut out);
             }
-            Purpose::Command(name) if phone_play_refused => {
-                self.say_about(words::phone_play_refused(&name), id.peer.device, &name, refused_by(outcome), &mut out);
-            }
             Purpose::Command(name) | Purpose::Add { name, .. } | Purpose::PlayThere { name, .. } if outcome != Outcome::Done => {
-                self.say_about(words::outcome(outcome, &name), id.peer.device, &name, refused_by(outcome), &mut out);
+                if self.here == Here::Pc {
+                    self.say_pc_press_outcome(id, &name, outcome, phone_play_refused, &mut out);
+                } else {
+                    self.say_about(words::outcome(outcome, &name), id.peer.device, &name, refused_by(outcome), &mut out);
+                }
             }
             _ => {}
         }
@@ -2936,7 +3073,7 @@ impl LiveDevice {
                 peer.expect = None;
                 peer.full_wait = None;
                 if peer.changed_press.take().is_some() {
-                    keep_changed_refusal(&mut self.retired_refusals, line, peer);
+                    keep_changed_refusal(&mut self.retired_refusals, line, peer, self.here);
                 }
                 peer.clear_retry_intents();
             }
@@ -3554,8 +3691,7 @@ fn press_state_at(target: &Peer, press: &Pressed, now_ms: u64) -> u64 {
 fn one_host_look_at(target: &Peer, want: Want, now_ms: u64) -> Option<u64> {
     let every = if want == Want::Full { LOOK_EVERY_MS } else { LOOK_IDLE_MS };
     let waiting_for_state = target.outgoing.is_none() && target.pressed.front().is_some_and(|press|
-        target.state.as_ref().is_none_or(|heard| !heard.fresh(now_ms)
-            || press.action.needs_full() && heard.view.is_none()));
+        target.state.as_ref().is_none_or(|heard| !heard.fresh(now_ms) || press.needs_state(heard)));
     let discovery_due = target.look_owed.is_none() && (target.discovery_prompted
         || target.last_look.is_none_or(|(last, previous)| now_ms.saturating_sub(last) >= every
             || want == Want::Full && previous != Want::Full));
@@ -3582,9 +3718,11 @@ fn steer_look_at(target: &Peer, want: Want, now_ms: u64) -> u64 {
     waiting.into_iter().chain(busy).chain(owed).fold(routine, u64::min)
 }
 
-fn changed_refusal(line: LineId, device: DeviceId, name: &str) -> ScopedRefusal {
+fn changed_refusal(line: LineId, device: DeviceId, name: &str, here: Here) -> ScopedRefusal {
     let outcome = Outcome::Refused(Why::Changed);
-    scoped_refusal(line, device, name, &words::outcome(outcome, name), refused_by(outcome))
+    let words = if here == Here::Pc { words::pc_press_refused(Why::Changed, name, false) }
+        else { words::outcome(outcome, name) };
+    scoped_refusal(line, device, name, &words, refused_by(outcome))
 }
 
 fn scoped_refusal(line: LineId, device: DeviceId, name: &str, words: &str, reason: Option<crate::link::notice::Reason>) -> ScopedRefusal {
@@ -3595,8 +3733,8 @@ fn scoped_refusal(line: LineId, device: DeviceId, name: &str, words: &str, reaso
     ScopedRefusal { account_generation: line.account_generation, said }
 }
 
-fn keep_changed_refusal(refusals: &mut VecDeque<ScopedRefusal>, line: LineId, peer: &Peer) {
-    keep_scoped_refusal(refusals, changed_refusal(line, peer.device, &peer.name));
+fn keep_changed_refusal(refusals: &mut VecDeque<ScopedRefusal>, line: LineId, peer: &Peer, here: Here) {
+    keep_scoped_refusal(refusals, changed_refusal(line, peer.device, &peer.name, here));
 }
 
 fn keep_scoped_refusal(refusals: &mut VecDeque<ScopedRefusal>, refusal: ScopedRefusal) {

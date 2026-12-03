@@ -73,6 +73,7 @@ pub struct OfferTaken {
 pub(super) struct PressNotice {
     press: Nonce,
     notice: Notice,
+    words: Option<String>,
     /// What was tapped, for the offer to play it here; none for a plain Play.
     tapped: Option<Adopt>,
     /// When the words were first seen on a poll: they go fifteen seconds later.
@@ -672,7 +673,7 @@ impl LiveDevice {
                     }
                     said.push_back(press);
                 }
-                *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped, since_ms: None });
+                *side.trouble.borrow_mut() = Some(PressNotice { press, notice, words: None, tapped, since_ms: None });
             }
             None => {
                 let mut trouble = side.trouble.borrow_mut();
@@ -706,7 +707,14 @@ impl LiveDevice {
         let Some(heard) = self.peer(target).and_then(|peer| peer.state.as_ref()).filter(|heard| heard.fresh(now_ms)) else { return false };
         let Some(notice) = rule.before_start(target.device, heard.state.can_start.unwrap_or(true), heard.state.playing) else { return false };
         side.newest_press.set(Some(press));
-        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, tapped: None, since_ms: None });
+        let words = self.peer(target).filter(|_| self.here == Here::Pc).map(|peer| {
+            if peer.kind == DeviceKind::Phone {
+                words::phone_play_refused(&peer.name)
+            } else {
+                format!("{} can't be started from here. Open Nexus Music there and try again.", peer.name)
+            }
+        });
+        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, words, tapped: None, since_ms: None });
         true
     }
 
@@ -716,6 +724,15 @@ impl LiveDevice {
         self.pull.is_some() || self.session.as_ref().is_some_and(|session| session.peers.values().any(|peer|
             peer.look.as_ref().is_some_and(|sent| matches!(sent.purpose, Purpose::Pull { .. }))
                 || peer.pressed.iter().any(|press| matches!(press.action, PressAction::PlayHere { .. }))))
+    }
+
+    /// Use the correlated refusal in place of the generic words, keeping the same offer.
+    pub(super) fn explain_host_refusal(&self, nonce: Nonce, words: &str) -> bool {
+        let Some(side) = &self.host else { return false };
+        let mut trouble = side.trouble.borrow_mut();
+        let Some(shown) = trouble.as_mut().filter(|shown| shown.press == nonce) else { return false };
+        shown.words = Some(words.to_owned());
+        true
     }
 
     /// A press towards the host was made: it is the newest.
@@ -979,7 +996,7 @@ impl LiveDevice {
                 let play = shown.tapped.map(|adopt| OfferPlay {
                     songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context,
                 });
-                (words::trouble(shown.notice.trouble, &name), offer, play)
+                (shown.words.unwrap_or_else(|| words::trouble(shown.notice.trouble, &name)), offer, play)
             }
             None => (String::new(), String::new(), None),
         };

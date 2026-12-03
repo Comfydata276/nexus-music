@@ -744,6 +744,11 @@ impl Controller {
         self.show_toast(text.into(), "", Duration::from_millis(5200), true);
     }
 
+    pub(crate) fn toast_link_outcome(&self, text: &str) {
+        let shown_for = Duration::from_millis(nexus_core::link::notice::reading_ms(text));
+        self.show_toast(text.into(), "", shown_for, true);
+    }
+
     /// A toast with "Undo" on it, shown for longer so there's time to press it.
     pub fn toast_with_undo(&self, text: impl Into<SharedString>) {
         self.show_toast(text.into(), "Undo", Duration::from_secs(8), false);
@@ -1157,6 +1162,7 @@ impl Controller {
         mini.set_transport_waiting(if following { linked.get_transport_waiting() } else { "".into() });
         mini.set_following_host(following && linked.get_following_host());
         mini.set_held_reason(if following { linked.get_held_reason() } else { "".into() });
+        mini.set_host_trouble(if following { linked.get_trouble() } else { "".into() });
         mini.set_device_line(if following { linked.get_device_line() } else { "".into() });
         mini.set_dimmed(following && linked.get_dimmed());
     }

@@ -55,6 +55,7 @@ struct Player {
     async_stop: bool,
     /// A remote Play could start it now (the phone in the background: no).
     can_start: bool,
+    current_id: &'static str,
     applies: Vec<(Command, Who)>,
 }
 
@@ -68,6 +69,7 @@ impl Player {
             empty: false,
             async_stop: false,
             can_start: true,
+            current_id: "hill",
             applies: Vec::new(),
         }
     }
@@ -85,7 +87,7 @@ impl LivePlayer for Player {
         Brief { playing: self.facts.playing, title: "North Arcade".into(), artist: "Pine Atlas".into() }
     }
     fn full(&self) -> Full {
-        Full::fitted(12.0, Some(song("hill")), [song("bay")].into_iter(), 1, "Evening", false, 0, 0.75)
+        Full::fitted(12.0, Some(song(self.current_id)), [song("bay")].into_iter(), 1, "Evening", false, 0, 0.75)
     }
     fn handed(&self) -> Handed {
         Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
@@ -842,6 +844,95 @@ fn look(follower: &mut Node, host: &mut Node, number: u8) -> Vec<LiveEffect> {
 }
 
 #[test]
+fn pc_transport_checks_the_shown_song_with_a_new_full_and_sends_only_once() {
+    for (press, expected, same_song) in [
+        (Press::Next, Command::Next, true),
+        (Press::Next, Command::Next, false),
+        (Press::Play(false), Command::Pause, true),
+        (Press::Play(true), Command::Play, true),
+    ] {
+        let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+        let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+        let act = host.host_here();
+        follower.word(Some((host.me(), act)), 0);
+        look(&mut follower, &mut host, 165);
+        let shown = follower.device.view(NOW, &|_, _| true).unwrap();
+
+        // Local Pause and Play have moved the generation, but have not replaced the queue.
+        host.device.rule.moved();
+        host.device.rule.moved();
+        if !same_song {
+            // Same queue and even the same title as the one still shown on the follower.
+            host.player.current_id = "other-track";
+        }
+        let next = NOW + 500;
+        let mut effects = follower.turn(next, |device, turn| {
+            let mut effects = device.press_on_host_player(Some(&shown), None, press, nonce(166), turn);
+            assert!(sends(&effects).is_empty());
+            for (peer, want) in device.looks_due(turn.now_ms) {
+                effects.extend(device.ask(peer, LiveAsk::Look(want), nonce(167), turn));
+            }
+            effects
+        });
+        let LiveEffect::Send { peer: fresh_look, .. } = take_send(&mut effects) else { unreachable!() };
+        assert!(matches!(LiveAsk::read(&fresh_look.payload), Some((LiveAsk::Look(Want::Full), 3))));
+        let mut response = host.turn(next + 1, |device, turn|
+            device.receive(MarkedPeer::at_ingress(LINE, fresh_look.forward(&pc())), turn));
+        let LiveEffect::Send { peer: full, .. } = take_send(&mut response) else { unreachable!() };
+        let mut result = follower.turn(next + 2, |device, turn|
+            device.receive(MarkedPeer::at_ingress(LINE, full.clone().forward(&phone())), turn));
+        if same_song {
+            let LiveEffect::Send { peer: command, .. } = take_send(&mut result) else { unreachable!() };
+            assert!(matches!(LiveAsk::read(&command.payload),
+                Some((LiveAsk::Do { command, against }, 3)) if command == expected && against == host.against()));
+            let request = MarkedPeer::at_ingress(LINE, command.clone().forward(&pc()));
+            let (id, _) = work(&host.turn(next + 3, |device, turn| device.receive(request, turn)));
+            let settled = host.turn(next + 4, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+            assert!(matches!(answer(&settled), Some(LiveAnswer::Done | LiveAnswer::AlreadySo)));
+            let repeated = host.turn(next + 5, |device, turn|
+                device.receive(MarkedPeer::at_ingress(LINE, command.forward(&pc())), turn));
+            assert_eq!(answer(&repeated), answer(&settled));
+            assert_eq!(host.player.applies.len(), 1);
+        } else {
+            assert!(sends(&result).is_empty());
+            assert!(result.iter().any(|effect| matches!(effect, LiveEffect::Say(words)
+                if words == &words::press_song_changed("Pocket"))), "{result:?}");
+        }
+        let duplicate = follower.turn(next + 4, |device, turn|
+            device.receive(MarkedPeer::at_ingress(LINE, full.forward(&phone())), turn));
+        assert!(sends(&duplicate).is_empty());
+    }
+}
+
+#[test]
+fn pc_one_host_phone_play_refusal_keeps_the_offer_and_names_the_action() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    host.device.host_paused();
+    host.player.facts.playing = false;
+    host.player.facts.sounding_queue = None;
+    follower.word(Some((host.me(), act)), 0);
+    look(&mut follower, &mut host, 168);
+    // The phone could start when its Full was sent. Its state changed before final apply.
+    let mut play = follower.turn(NOW + 1, |device, turn| device.press(None, Press::Play(true), nonce(169), turn));
+    let (id, _) = work(&host.receive(&pc(), take_send(&mut play)));
+    host.player.can_start = false;
+    let mut refused = host.finish(id);
+    assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::Cannot)));
+    let result = follower.receive(&phone(), take_send(&mut refused));
+    let expected = words::phone_play_refused("Pocket");
+    assert!(result.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words == &expected)), "{result:?}");
+    let said = follower.device.said(&expected);
+    assert_eq!(said.reason, Some(crate::link::notice::Reason::device(Why::Cannot)));
+    assert!(said.in_host_view);
+    let shown = follower.device.host_view(NOW + 2, &|_, _| true).unwrap();
+    assert_eq!(shown.trouble, expected);
+    assert_eq!(shown.offer, "Play on this computer");
+    assert!(host.player.applies.is_empty());
+}
+
+#[test]
 fn a_followed_brief_paints_before_full_without_becoming_command_evidence() {
     let mut a = Node::new(&pc(), vec![phone()], Mode::OneHost);
     let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
@@ -1585,7 +1676,7 @@ fn can_start_is_its_own_fact() {
     let play = pc_follower.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(251), turn));
     assert!(sends(&play).is_empty(), "no Play that cannot work is sent");
     let view = pc_follower.device.host_view(NOW, &|_, _| true).unwrap();
-    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Pocket can't be started from here.", "Play on this computer"));
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), ("Couldn't start playback on Pocket. Open Nexus Music there and try again.", "Play on this computer"));
     let mut next = pc_follower.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(252), turn));
     let (id, _) = work(&phone_host.receive(&pc(), take_send(&mut next)));
     assert_eq!(answer(&phone_host.finish(id)), Some(LiveAnswer::Done), "other commands go");

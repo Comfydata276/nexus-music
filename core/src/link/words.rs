@@ -173,6 +173,39 @@ pub fn outcome(outcome: Outcome, name: &str) -> String {
     }
 }
 
+pub(super) fn press_song_unknown(name: &str) -> String {
+    format!("Couldn't confirm which song is on {name}. Wait for its song to appear and try again.")
+}
+
+pub(super) fn press_song_changed(name: &str) -> String {
+    format!("The song or queue on {name} changed. Check what is playing there and try again.")
+}
+
+/// An answered PC press uses the reason it actually received. A phone Play
+/// that returned Cannot can be tried once the app is open on that phone.
+pub(super) fn pc_press_refused(why: Why, name: &str, phone_play: bool) -> String {
+    match why {
+        Why::Changed => format!("{name} changed before that reached it. Check what’s playing there and try again. Nothing was done."),
+        Why::Busy => format!("{name} was busy. Wait for it to finish and try again."),
+        Why::Late => format!("That took too long to reach {name}. Check its connection and try again."),
+        Why::Invalid => format!("{name} did not accept that request. Check its player and try again."),
+        Why::Cannot if phone_play => phone_play_refused(name),
+        Why::Cannot => format!("{name} couldn’t carry out that request. Check its player before trying again."),
+        Why::NotHost => format!("{name} is no longer the host. Open Connect to see which device is playing."),
+        Why::Empty => format!("{name} had nothing to play. Choose a song there and try again."),
+        Why::Nothing => format!("That request had nothing to change on {name}. Check its player before trying again."),
+    }
+}
+
+pub(super) fn pc_press_outcome(outcome: Outcome, name: &str, phone_play: bool) -> String {
+    match outcome {
+        Outcome::Done => String::new(),
+        Outcome::Refused(why) => pc_press_refused(why, name, phone_play),
+        Outcome::NotReached => format!("The request didn’t reach {name}. Check its connection and try again."),
+        Outcome::Unknown => format!("{name} didn’t confirm the request. Check what is playing there before pressing again."),
+    }
+}
+
 pub(super) fn phone_play_refused(name: &str) -> String {
     format!("Couldn't start playback on {name}. Open Nexus Music there and try again.")
 }

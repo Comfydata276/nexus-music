@@ -98,6 +98,9 @@ pub struct Said {
     /// The device's name as the notice gives it (as Connect shows it).
     pub name: String,
     pub reason: Option<Reason>,
+    /// The one-host PC already paints these words under the player controls.
+    #[serde(skip)]
+    pub in_host_view: bool,
 }
 
 impl Said {
@@ -110,6 +113,7 @@ impl Said {
             about: None,
             name: String::new(),
             reason: None,
+            in_host_view: false,
         }
     }
 
@@ -173,6 +177,7 @@ pub struct Note {
     pub seen: bool,
     /// A move in progress, which lasts until the move ends.
     pub moving: bool,
+    keep_until_read: bool,
 }
 
 /// What the app is to do about the notice.
@@ -216,7 +221,7 @@ impl Notes {
             .max_by_key(|(_, name, _)| name.len())
             .map(|(device, _, about)| (*device, about_now(about).to_string())));
         let moving = said.kind == NoticeKind::Moving;
-        self.note = Some(Note { serial: self.serial, said_ms: now_ms, about, here: (here.0.to_string(), here.1), seen: open, moving });
+        self.note = Some(Note { serial: self.serial, said_ms: now_ms, about, here: (here.0.to_string(), here.1), seen: open, moving, keep_until_read: false });
         let ms = if moving { Some(MOVING_AT_MOST_MS) } else { open.then(|| reading_ms(words)) };
         NoteDo::Timer(ms.map(|ms| (self.serial, ms)))
     }
@@ -246,11 +251,18 @@ impl Notes {
         }
     }
 
+    /// A press outcome records what happened and remains true if the player moves.
+    pub fn keep_until_read(&mut self) {
+        if let Some(note) = &mut self.note {
+            note.keep_until_read = true;
+        }
+    }
+
     /// The list or the player changed: the notice goes if what it speaks of has changed (a
     /// move in progress goes by its outcome instead).
     pub fn check<'a>(&mut self, rows: impl IntoIterator<Item = (u64, &'a str)>, here: (&str, bool), now_ms: u64) -> NoteDo {
         let Some(note) = &self.note else { return NoteDo::Keep };
-        if note.moving || now_ms.saturating_sub(note.said_ms) < NOTE_SETTLES_MS {
+        if note.moving || note.keep_until_read || now_ms.saturating_sub(note.said_ms) < NOTE_SETTLES_MS {
             return NoteDo::Keep;
         }
         let there = note.about.as_ref().is_some_and(|(device, then)| {

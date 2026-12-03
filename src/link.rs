@@ -529,7 +529,9 @@ impl Controller {
                         .unwrap_or_else(|| Said::plain(&words));
                     self.note_refusal(&said);
                     if one_host() {
-                        self.link_host_notice(&said);
+                        if !said.in_host_view {
+                            self.link_host_notice(&said);
+                        }
                     } else {
                         self.say_link_note(&said);
                         self.toast_note(words);
@@ -680,8 +682,16 @@ impl Controller {
 
     fn link_press_view(self: &Rc<Self>, view: Option<&RemoteView>, press: Press) {
         if one_host() {
-            return self.link_user_host_press(host_press_name(press), |device, turn, nonce|
-                device.press_on_player(view, press, nonce, turn));
+            let summary = self.link.shown_summary.borrow().clone();
+            return self.link_user_host_press(host_press_name(press), |device, turn, nonce| {
+                if matches!(press, Press::Next | Press::Play(_) | Press::Toggle) {
+                    let mut effects = device.press_on_host_player(view, summary.as_ref(), press, nonce, turn);
+                    effects.extend(due_looks(device, turn));
+                    effects
+                } else {
+                    device.press_on_player(view, press, nonce, turn)
+                }
+            });
         }
         let summary = self.link.shown_summary.borrow().clone();
         self.link_turn(|device, turn| {
@@ -2037,7 +2047,10 @@ mod tests {
         assert_eq!(presses.settle(vec![outcome(), outcome()]), ["Next wasn’t sent. The host or its connection changed."]);
         assert!(presses.pending.is_empty());
 
-        let old = SteeringSummary { peer: target, title: "New song".into(), artist: "Atlas".into(), playing: true };
+        let against = nexus_core::link::message::Against {
+            at: nexus_core::link::message::At { generation: 1, minute: 1 }, queue_number: 1,
+        };
+        let old = SteeringSummary { peer: target, against, title: "New song".into(), artist: "Atlas".into(), playing: true };
         let showing = Some(Shown::There { device: target.device, car: false });
         let retained = followed_summary(showing, None, Some(&old), false).unwrap();
         assert_eq!(retained.title, "New song");
@@ -2847,6 +2860,11 @@ impl Controller {
         self.link.host_presses.borrow_mut().notice = Some(said.words.clone());
         if linked.get_open() && linked.get_unlinked().is_empty() && !self.mini_open.get() {
             self.say_link_note(said);
+            if said.reason.is_some() {
+                self.link.note.borrow_mut().keep_until_read();
+            }
+        } else if said.reason.is_some() {
+            self.toast_link_outcome(&said.words);
         } else {
             self.toast_note(said.words.as_str());
         }

@@ -2745,7 +2745,7 @@ fn c39_selection_refusal_keeps_fifo_device_metadata_for_identical_words() {
 
     // An independent same-text notice remains in the old Say journal, separate from these.
     let unrelated = place(4, first.own.name.as_str());
-    let unrelated_refusal = changed_refusal(line, unrelated.device, unrelated.name.as_str());
+    let unrelated_refusal = changed_refusal(line, unrelated.device, unrelated.name.as_str(), Here::Pc);
     controller.device.say_move(unrelated_refusal.said.words, Some(unrelated.device),
         unrelated.name.as_str(), unrelated_refusal.said.reason);
     let effects = controller.poll(at + 6);
@@ -2827,10 +2827,10 @@ fn c39_retired_refusal_store_keeps_distinct_newest_outcomes() {
     let mut refusals = VecDeque::new();
     for n in 0..=REFUSALS_KEPT {
         let place = place(2 + n as u8, "Pocket");
-        keep_changed_refusal(&mut refusals, LINE, &Peer::new(&place));
+        keep_changed_refusal(&mut refusals, LINE, &Peer::new(&place), Here::Pc);
     }
     let newest_again = place(3, "Pocket");
-    keep_changed_refusal(&mut refusals, LINE, &Peer::new(&newest_again));
+    keep_changed_refusal(&mut refusals, LINE, &Peer::new(&newest_again), Here::Pc);
     assert_eq!(refusals.len(), REFUSALS_KEPT);
     assert_eq!(refusals.front().unwrap().said.about, Some(place(4, "Pocket").device));
     assert_eq!(refusals.back().unwrap().said.about, Some(newest_again.device));

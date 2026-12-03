@@ -84,6 +84,7 @@ export component MiniPlayer inherits Window {
     in property <bool> following-host;
     in property <string> held-reason;
     in property <string> press-notice;
+    in property <string> host-trouble;
     in property <image> picture;
     out property <length> art-size: 100px;
     in property <bool> has-track;
@@ -183,8 +184,8 @@ export component MiniPlayer inherits Window {
                     overflow: elide;
                 }
 
-                if root.press-notice != "": Text {
-                    text: root.press-notice;
+                if root.press-notice != "" || root.host-trouble != "": Text {
+                    text: root.press-notice != "" ? root.press-notice : root.host-trouble;
                     color: Theme.text;
                     font-size: 12px;
                     overflow: elide;
