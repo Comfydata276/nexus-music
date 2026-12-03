@@ -1112,7 +1112,7 @@ export component QueuePanel inherits Rectangle {
             overflow: elide;
         }
 
-        if App.queue-tab == 0 && !Player.has-track && (Linked.steering == "" || !Linked.stale): HorizontalLayout {
+        if App.queue-tab == 0 && !Linked.partial && !Player.has-track && (Linked.steering == "" || !Linked.stale): HorizontalLayout {
             padding-left: 12px;
             padding-right: 12px;
             Text {
@@ -1197,7 +1197,7 @@ export component QueuePanel inherits Rectangle {
             }
         }
 
-        if App.queue-tab == 0 && Player.has-track: HorizontalLayout {
+        if App.queue-tab == 0 && (Player.has-track || Linked.partial): HorizontalLayout {
             padding-left: 12px;
             padding-right: Lane.gutter - Lane.reach + 8px;
             spacing: 14px;
@@ -1207,7 +1207,7 @@ export component QueuePanel inherits Rectangle {
             // heading for the rest of the list is then a row further down.
             Text {
                 horizontal-stretch: 1;
-                text: Player.queue.length == 0 ? "Nothing queued after this"
+                text: Linked.partial ? "Queue pending" : Player.queue.length == 0 ? "Nothing queued after this"
                     : Player.queued > 0 ? "Next in queue"
                     : Player.context == "" ? "Next up" : "Next from " + Player.context;
                 color: Theme.muted;
@@ -1473,7 +1473,9 @@ export component ConnectPanel inherits Rectangle {
                 if Linked.chosen-device != "": VerticalLayout {
                     spacing: 8px;
                     Text {
-                        text: "Steering " + Linked.chosen-device + (Linked.steering-status == "" ? "" : " · " + Linked.steering-status);
+                        text: "Steering " + Linked.chosen-device
+                            + (Linked.steering-summary != "" ? " · " + Linked.steering-summary
+                                : Linked.steering-status == "" ? "" : " · " + Linked.steering-status);
                         color: Linked.stale || Linked.steering == "" ? Theme.muted : Theme.accent-bright;
                         font-size: 14px;
                         font-weight: 600;
@@ -2090,7 +2092,7 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            if Player.has-track: VerticalLayout {
+            if Player.has-track && !Linked.partial: VerticalLayout {
                 alignment: center;
                 IconButton {
                     keyboard: true;
@@ -2110,7 +2112,7 @@ export component PlayerBar inherits Rectangle {
         x: 14px;
         width: root.side - 24px;
         height: root.height;
-        text: "Steering " + Linked.steering;
+        text: Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status;
         color: Linked.stale ? Theme.faint : Theme.accent-bright;
         font-size: 14px;
         font-weight: 600;
@@ -2121,7 +2123,7 @@ export component PlayerBar inherits Rectangle {
     // Transport.
     transport := Rectangle {
         property <bool> held: Linked.one-host && Linked.dimmed;
-        property <bool> can-transport: self.held ? false : Linked.awaiting-full || (Player.has-track && !Linked.stale);
+        property <bool> can-transport: self.held ? false : Linked.awaiting-full || Linked.partial || (Player.has-track && !Linked.stale);
         opacity: self.held || (Linked.stale && !Linked.awaiting-full) ? 0.5 : 1;
         x: 8px + root.side;
         width: root.width - 2 * root.side - 20px;
@@ -2141,9 +2143,9 @@ export component PlayerBar inherits Rectangle {
                         icon: Icons.shuffle;
                         icon-size: 17px;
                         active: Player.shuffle;
-                        enabled: !transport.held;
+                        enabled: !transport.held && !Linked.partial;
                         label: Player.shuffle ? "Turn off shuffle" : "Shuffle";
-                        clicked => { Player.toggle-shuffle(); }
+                        clicked => { if !Linked.partial { Player.toggle-shuffle(); } }
                     }
                 }
 
@@ -2224,14 +2226,14 @@ export component PlayerBar inherits Rectangle {
                         icon: Player.repeat == 2 ? Icons.repeat-1 : Icons.repeat;
                         icon-size: 17px;
                         active: Player.repeat != 0;
-                        enabled: !transport.held;
+                        enabled: !transport.held && !Linked.partial;
                         label: Player.repeat == 0 ? "Repeat" : Player.repeat == 1 ? "Repeat one" : "Turn off repeat";
-                        clicked => { Player.cycle-repeat(); }
+                        clicked => { if !Linked.partial { Player.cycle-repeat(); } }
                     }
                 }
             }
 
-            if Linked.transport-waiting != "": Text {
+            if !Linked.partial && Linked.transport-waiting != "": Text {
                 height: 18px;
                 text: Linked.transport-waiting;
                 color: Theme.accent-bright;
@@ -2264,13 +2266,13 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            if Linked.transport-waiting == "" && !(Linked.one-host && Linked.no-strip && Linked.trouble != ""): HorizontalLayout {
+            if (Linked.partial || Linked.transport-waiting == "") && !(Linked.one-host && Linked.no-strip && Linked.trouble != ""): HorizontalLayout {
                 spacing: 8px;
                 alignment: center;
 
-                Text {
+                position-clock := Text {
                     width: 44px;
-                    text: Player.has-track ? Player.clock(seek.dragging ? seek.drag-value * Player.duration : Player.position) : "";
+                    text: Player.has-track && !Linked.partial ? Player.clock(seek.dragging ? seek.drag-value * Player.duration : Player.position) : "";
                     color: Theme.muted;
                     font-size: 12px;
                     horizontal-alignment: right;
@@ -2280,15 +2282,19 @@ export component PlayerBar inherits Rectangle {
                 seek := Slider {
                     width: clamp(root.width - 2 * root.side - 140px, 120px, 640px);
                     value: root.progress;
-                    enabled: Player.has-track && Player.duration > 0 && !Linked.stale && !transport.held;
+                    show-value: !Linked.partial;
+                    enabled: !Linked.partial && Player.has-track && Player.duration > 0 && !Linked.stale && !transport.held;
+                    accessible-enabled: !Linked.partial;
                     label: "Seek";
-                    released(value) => { Player.seek(value * Player.duration); }
+                    released(value) => {
+                        if !Linked.partial { Player.seek(value * Player.duration); }
+                    }
                 }
 
-                Text {
+                duration-clock := Text {
                     width: 44px;
                     // A radio station has no length.
-                    text: !Player.has-track ? "" : Player.duration > 0 ? Player.clock(Player.duration) : "Live";
+                    text: !Player.has-track || Linked.partial ? "" : Player.duration > 0 ? Player.clock(Player.duration) : "Live";
                     color: Theme.muted;
                     font-size: 12px;
                     vertical-alignment: center;

@@ -48,7 +48,8 @@ fn ready(own: &line::Place, peers: Vec<line::Place>) -> line::Ready {
 }
 
 fn song(id: &str) -> Entry {
-    Entry { id: id.into(), title: "North Arcade".into(), artist: "Pine Atlas".into(), duration: 230, ..Entry::default() }
+    let (title, artist) = if id == "new-track" { ("Harbour Road", "Cedar Mile") } else { ("North Arcade", "Pine Atlas") };
+    Entry { id: id.into(), title: title.into(), artist: artist.into(), duration: 230, ..Entry::default() }
 }
 
 #[derive(Debug)]
@@ -94,10 +95,11 @@ impl LivePlayer for Player {
     fn catch_up(&mut self) -> bool { false }
     fn facts(&self) -> LiveFacts { self.facts }
     fn brief(&self) -> Brief {
+        let entry = self.has_song.then(|| song(self.current)).unwrap_or_default();
         Brief {
             playing: self.facts.playing,
-            title: if self.has_song { "North Arcade".into() } else { String::new() },
-            artist: if self.has_song { "Pine Atlas".into() } else { String::new() },
+            title: entry.title,
+            artist: entry.artist,
         }
     }
     fn full(&self) -> Full {
@@ -2230,6 +2232,238 @@ fn refused_pause(controller: &mut Node, player: &mut Node) -> (LivePeer, u64) {
     assert!(matches!(&controller.receive(&player.own, refused, at + 2)[..],
         [LiveEffect::Answered { answer: Some(LiveAnswer::Refused(Why::Changed)), .. }]));
     (target, at + 2)
+}
+
+fn c41_steered_pair() -> (Node, Node, LivePeer) {
+    let (mut controller, mut player) = pair();
+    player.player.sound();
+    let target = peer(controller.line, &player.own);
+    assert!(controller.turn(NOW, |device, turn| device.steer(target, turn)));
+    controller.hear(&mut player, Want::Full);
+    (controller, player, target)
+}
+
+fn c41_assert_new_bar(controller: &Node, now: u64, playing: bool) {
+    let view = controller.view(now);
+    assert!(view.as_ref().unwrap().stale);
+    let (summary, words) = controller.device.steering_presentation(view.as_ref(), now, &|peer, now| controller.authority(peer, now));
+    let shown = summary.as_ref().map(|summary| (summary.title.as_str(), summary.artist.as_str(), summary.playing));
+    assert_eq!(shown, Some(("Harbour Road", "Cedar Mile", playing)));
+    assert_ne!(words.status, words::LOOKING_FOR_IT);
+}
+
+#[test]
+fn c41_changed_answer_updates_the_bar_before_the_full() {
+    let (mut controller, mut player, target) = c41_steered_pair();
+    let view = controller.view(NOW + 1);
+    let next = take_send(&mut controller.turn(NOW + 1, |device, turn|
+        device.press_on_player(view.as_ref(), Press::Next, nonce(31), turn)));
+    let work = work(&player.receive(&controller.own, next, NOW + 2));
+    player.player.current = "new-track";
+    let reply = take_send(&mut player.finish(work, NOW + 3));
+    assert!(matches!(controller.receive(&player.own, reply, NOW + 4).as_slice(),
+        [LiveEffect::Answered { answer: Some(LiveAnswer::Changed), .. }]));
+    assert_eq!(controller.rows(NOW + 4)[0].about, "Playing Harbour Road");
+    c41_assert_new_bar(&controller, NOW + 4, true);
+    let sent_at = NOW + LOOK_SOON_MS;
+    assert_eq!(controller.device.looks_due(sent_at), vec![(target, Want::Full)]);
+    let look = controller.turn(sent_at, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(34), turn)).unwrap();
+    let mut replies = player.receive(&controller.own, look, sent_at);
+    controller.receive(&player.own, take_send(&mut replies), sent_at + 2_000);
+    assert!(controller.device.steering_summary(sent_at + 2_000, &|peer, now| controller.authority(peer, now)).is_none());
+    let full = controller.view(sent_at + 2_000).unwrap().player.full;
+    assert_eq!(full.now.unwrap().duration, 230);
+    assert_eq!(full.queue.len(), 3);
+    let (_, delays) = controller.device.steering_full_delays().unwrap();
+    assert_eq!((delays.len(), delays.front().copied()), (1, Some(SteeringFullDelay::Completed(LOOK_SOON_MS + 2_000 - 4))));
+}
+
+#[test]
+fn c41_new_notice_updates_the_bar_before_the_full() {
+    let (mut controller, mut player, target) = c41_steered_pair();
+    player.device.rule.moved();
+    player.player.current = "new-track";
+    player.player.facts.playing = false;
+    busy_witness_notice(&mut controller, &mut player, NOW + 1, 32);
+    c41_assert_new_bar(&controller, NOW + 1, false);
+    assert_eq!(controller.rows(NOW + 1)[0].about, "Paused on Harbour Road");
+    assert!(!controller.rows(NOW + 1)[0].ready, "a notice supplies display facts, not command evidence");
+    assert!(controller.device.looks_due(NOW + LOOK_SOON_MS - 1).is_empty());
+    assert_eq!(controller.device.looks_due(NOW + LOOK_SOON_MS), vec![(target, Want::Full)]);
+    let expired = NOW + 1 + FRESH_MS;
+    let view = controller.view(expired);
+    let (_, words) = controller.device.steering_presentation(view.as_ref(), expired, &|peer, now| controller.authority(peer, now));
+    assert_eq!(words.status, words::LOOKING_FOR_IT);
+}
+
+#[test]
+fn c41_new_brief_updates_the_bar_before_the_full() {
+    let (mut controller, mut player, _) = c41_steered_pair();
+    player.device.rule.moved();
+    player.player.current = "new-track";
+    controller.hear_at(&mut player, Want::Brief, NOW + 1);
+    c41_assert_new_bar(&controller, NOW + 1, true);
+}
+
+#[test]
+fn c41_chosen_row_keeps_the_busy_brief_while_the_first_full_is_held() {
+    let (mut controller, mut player) = pair();
+    controller.player.facts.playing = false;
+    controller.player.facts.sounding_queue = None;
+    player.player.current = "new-track";
+    player.player.sound();
+    player.device.rule.wait(NOW, 500);
+    controller.hear(&mut player, Want::Brief);
+    let target = peer(controller.line, &player.own);
+    let before = controller.rows(NOW);
+    assert_eq!(before[0].about, "In the middle of something…");
+    let look = take_send(&mut controller.turn(NOW + 1, |device, turn|
+        device.choose(target, false, nonce(56), turn)));
+    assert_eq!(controller.device.selected_peer(), Some(target));
+    assert!(matches!(LiveAsk::read(&sent(look).1.payload), Some((LiveAsk::Look(Want::Full), _))));
+    let (summary, _) = controller.device.steering_presentation(None, NOW + 2, &|peer, now| controller.authority(peer, now));
+    assert!(summary.is_some_and(|summary| summary.title == "Harbour Road" && summary.playing));
+    let chosen = controller.rows(NOW + 2);
+    assert_eq!(chosen[0].about, before[0].about);
+    assert_eq!(chosen[0].playing, before[0].playing);
+}
+
+#[test]
+fn c41_reordered_full_after_busy_cannot_replace_newer_row_facts() {
+    let (mut controller, mut player, target) = c41_steered_pair();
+    let at = NOW + LOOK_EVERY_MS;
+    assert_eq!(controller.device.looks_due(at), vec![(target, Want::Full)]);
+    let look = controller.turn(at, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(60), turn)).unwrap();
+    player.player.facts.playing = false;
+    player.player.facts.sounding_queue = None;
+    let old_full = take_send(&mut player.receive(&controller.own, look, at));
+    // A relay holds the Full for A while it forwards the two later command answers.
+    player.player.sound();
+    c41_next_answer(&mut controller, &mut player, "new-track", at + 10, 61);
+    let view = controller.view(at + 110);
+    let next = take_send(&mut controller.turn(at + 110, |device, turn|
+        device.press_on_player(view.as_ref(), Press::Next, nonce(62), turn)));
+    player.device.rule.wait(at + 110, 50);
+    let reply = take_send(&mut player.receive(&controller.own, next, at + 111));
+    assert!(matches!(controller.receive(&player.own, reply, at + 112).first(),
+        Some(LiveEffect::Answered { answer: Some(LiveAnswer::Refused(Why::Busy)), .. })));
+    assert!(!controller.rows(at + 112)[0].ready);
+    controller.receive(&player.own, old_full, at + 2_000);
+    let heard = controller.device.peer(target).unwrap().state.as_ref().unwrap();
+    assert!(heard.fresh(at + 2_000));
+    assert_eq!(heard.state.title, "North Arcade");
+    assert!(!heard.state.playing);
+    let view = controller.view(at + 2_000);
+    let (summary, words) = controller.device.steering_presentation(view.as_ref(), at + 2_000, &|peer, now| controller.authority(peer, now));
+    assert!(summary.is_some_and(|summary| summary.title == "Harbour Road" && summary.playing));
+    assert_ne!(words.status, words::LOOKING_FOR_IT);
+    let rows = controller.rows(at + 2_000);
+    assert_eq!(rows[0].about, "Playing Harbour Road");
+    assert!(rows[0].playing);
+    assert!(!rows[0].ready, "the old Full cannot make the row ready to pause the new song");
+}
+
+fn c41_next_answer(controller: &mut Node, player: &mut Node, title: &'static str, at: u64, number: u8) {
+    let view = controller.view(at);
+    let next = take_send(&mut controller.turn(at, |device, turn|
+        device.press_on_player(view.as_ref(), Press::Next, nonce(number), turn)));
+    let work = work(&player.receive(&controller.own, next, at + 1));
+    player.player.current = title;
+    let reply = take_send(&mut player.finish(work, at + 2));
+    assert!(matches!(controller.receive(&player.own, reply, at + 3).as_slice(),
+        [LiveEffect::Answered { answer: Some(LiveAnswer::Changed), .. }]));
+}
+
+#[test]
+fn c41_a_bare_busy_reply_keeps_the_song_from_the_answer_ahead_of_it() {
+    let (mut controller, mut player, target) = c41_steered_pair();
+    c41_next_answer(&mut controller, &mut player, "new-track", NOW + 1, 40);
+    let at = NOW + LOOK_SOON_MS;
+    let look = controller.turn(at, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(41), turn)).unwrap();
+    let full = take_send(&mut player.receive(&controller.own, look, at));
+    let view = controller.view(at);
+    let next = take_send(&mut controller.turn(at + 1, |device, turn|
+        device.press_on_player(view.as_ref(), Press::Next, nonce(42), turn)));
+    player.device.rule.wait(at + 1, 50);
+    let reply = take_send(&mut player.receive(&controller.own, next, at + 2));
+    assert!(matches!(controller.receive(&player.own, reply, at + 3).first(),
+        Some(LiveEffect::Answered { answer: Some(LiveAnswer::Refused(Why::Busy)), .. })));
+    c41_assert_new_bar(&controller, at + 3, true);
+    assert_eq!(controller.rows(at + 3)[0].about, "Playing Harbour Road");
+    assert!(controller.device.peer(target).unwrap().state.is_none());
+    controller.receive(&player.own, full, at + 2_000);
+    assert_eq!(controller.view(at + 2_000).unwrap().player.full.now.unwrap().title, "Harbour Road");
+}
+
+#[test]
+fn c41_a_newer_notice_retires_the_pending_answer_before_a_different_full() {
+    for queue in [42, 41] {
+        let (mut controller, mut player, target) = c41_steered_pair();
+        c41_next_answer(&mut controller, &mut player, "new-track", NOW + 1, 45);
+        player.device.rule.moved();
+        player.player.current = "hill";
+        player.player.facts.queue_number = queue;
+        busy_witness_notice(&mut controller, &mut player, NOW + 100, 46);
+        assert!(controller.device.peer(target).unwrap().full_wait.is_none());
+        controller.hear_at(&mut player, Want::Full, NOW + 2_000);
+        assert!(controller.device.steering_full_delays().unwrap().1.is_empty());
+    }
+}
+
+#[test]
+fn c41_a_newer_answer_has_its_own_full_timing() {
+    let (mut controller, mut player, target) = c41_steered_pair();
+    c41_next_answer(&mut controller, &mut player, "new-track", NOW + 1, 51);
+    let at = NOW + LOOK_SOON_MS;
+    let look = controller.turn(at, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(52), turn)).unwrap();
+    let old_full = take_send(&mut player.receive(&controller.own, look, at));
+    c41_next_answer(&mut controller, &mut player, "hill", at + 10, 53);
+    controller.receive(&player.own, old_full, at + 1_000);
+    assert!(controller.device.steering_full_delays().unwrap().1.is_empty());
+    controller.hear_at(&mut player, Want::Full, at + 2_000);
+    let delays = controller.device.steering_full_delays().unwrap().1;
+    assert_eq!((delays.len(), delays.front()), (1, Some(&SteeringFullDelay::Completed(1_987))));
+}
+
+#[test]
+fn c41_an_unfinished_timing_ends_once_after_a_minute() {
+    let (mut controller, mut player, _) = c41_steered_pair();
+    c41_next_answer(&mut controller, &mut player, "new-track", NOW + 1, 47);
+    let late = NOW + 4 + 60_001;
+    controller.poll(late);
+    let delays = controller.device.steering_full_delays().unwrap().1;
+    assert_eq!((delays.len(), delays.front()), (1, Some(&SteeringFullDelay::OverMinute)));
+    controller.hear_at(&mut player, Want::Full, late + 1);
+    controller.poll(late + 2);
+    assert_eq!(controller.device.steering_full_delays().unwrap().1.len(), 1);
+}
+
+#[test]
+fn c41_diagnostics_keeps_ten_completed_intervals_for_the_right_version() {
+    let (mut controller, mut player, target) = c41_steered_pair();
+    let older = player.turn(NOW, |device, turn| device.state(Want::Full, turn));
+    let mut newer = older.clone();
+    newer.against.at.generation = 9;
+    newer.against.at.minute += 1;
+    let remote = controller.device.peer_mut(target).unwrap();
+    for delay in 1..=12 {
+        remote.full_wait = Some(FullWait {
+            against: Against { at: At { minute: minute(NOW), ..newer.against.at }, ..newer.against },
+            title: newer.title.clone(), artist: newer.artist.clone(), answered_ms: NOW,
+        });
+        remote.check_full_wait(&older, NOW + delay, true);
+        assert!(remote.full_wait.is_some());
+        remote.check_full_wait(&newer, NOW + delay, true);
+        assert!(remote.full_wait.is_none());
+    }
+    let (_, delays) = controller.device.steering_full_delays().unwrap();
+    assert_eq!(delays.iter().copied().collect::<Vec<_>>(), (3..=12).map(SteeringFullDelay::Completed).collect::<Vec<_>>());
+    controller.device.close(controller.line, NOW + 13);
+    assert!(controller.device.steering_full_delays().is_none());
 }
 
 fn busy_witness_look(controller: &mut Node, player: &mut Node, want: Want, at: u64, n: u8) -> Vec<LiveEffect> {
