@@ -95,7 +95,8 @@ fn pre_stage_selection_changed() {
         } else {
             controller.device.let_go();
         }
-        refused(&mut controller, target, key, PressRefusalReason::SelectionChanged);
+        let reason = if close { PressRefusalReason::SelectionChanged } else { PressRefusalReason::LetGo };
+        refused(&mut controller, target, key, reason);
     }
 }
 
@@ -263,6 +264,31 @@ fn c42_r2_invalid_seek_does_not_report_queue_full() {
     assert!(matches!(&out[..], [LiveEffect::Say(s)] if *s == words::steering_presses_dropped("Pocket", 1)));
     assert!(controller.device.peer(target).unwrap().outgoing.is_none());
     refused(&mut controller, target, key, PressRefusalReason::InvalidInput);
+}
+
+#[test]
+fn c42_r3_an_aged_view_differs_from_an_overtaken_capture() {
+    let (mut controller, _, target) = c41_steered_pair();
+    let captured = controller.view(NOW).unwrap();
+    let at = NOW + FRESH_MS;
+    for (view, key, reason) in [
+        (None, nonce(125), PressRefusalReason::ViewUnavailable),
+        (Some(&captured), nonce(126), PressRefusalReason::OlderView),
+    ] {
+        let out = controller.turn(at, |device, turn| device.press(view, Press::Toggle, key, turn));
+        assert!(matches!(&out[..], [LiveEffect::Say(s)] if s == words::STEERING_VIEW_CHANGED));
+        refused(&mut controller, target, key, reason);
+    }
+}
+
+#[test]
+fn c42_r3_give_cannot_build_from_an_aged_full() {
+    let (mut controller, mut player) = pair();
+    let target = peer(controller.line, &player.own);
+    controller.hear(&mut player, Want::Full);
+    let key = nonce(127);
+    assert!(controller.turn(NOW + FRESH_MS, |device, turn| device.give(target, key, turn)).is_none());
+    refused(&mut controller, target, key, PressRefusalReason::ViewUnavailable);
 }
 
 #[test]

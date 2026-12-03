@@ -132,9 +132,10 @@ pub enum LiveEffect {
 pub enum PressRefusalReason {
     /// The waiting queue or request slot is already occupied to capacity.
     QueueFull,
-    /// The command's correlated evidence is stale or its version differs.
+    /// A view the caller captured or the press was built from was overtaken.
     OlderView,
-    /// The required correlated state has not arrived.
+    /// There is no fresh view to build the press from, either before one
+    /// arrives or after the last one ages out.
     ViewUnavailable,
     NoVolumePermission,
     /// The press or the exchange it was waiting behind timed out.
@@ -143,6 +144,8 @@ pub enum PressRefusalReason {
     EarlierRefused,
     /// The intended remote selection or exact peer was replaced or lost.
     SelectionChanged,
+    /// A let-go operation canceled the queued press.
+    LetGo,
     /// The caller asked for remote control with no selected or captured device.
     NoSelection,
     /// This action is disabled under the current routing policy.
@@ -636,9 +639,13 @@ impl LiveDevice {
     /// retains its own line across a close. Add, play and Continue report a
     /// local fallback here as PressRoutedHere, even when the call returns None.
     ///
-    /// If the caller leaves this unread and exceeds the bound, the drain keeps
-    /// the oldest outcomes and ends with one PressOutcomesLost. After processing
-    /// those named outcomes, treat any still-unresolved press as possibly lost.
+    /// Wake at next_deadline_ms, call poll and drain again. A staged press
+    /// without an answer or a delivery receipt can wait forever without polling.
+    ///
+    /// After PressOutcomesLost, settle each still-pending nonce issued before
+    /// this drain as Unknown. Ignore later completions for nonces no longer
+    /// pending. The marker cannot occur when draining every call and polling
+    /// the deadline.
     pub fn take_press_outcomes(&mut self) -> Vec<LiveEffect> {
         self.press_outcomes.take()
     }
@@ -1099,7 +1106,7 @@ impl LiveDevice {
             && let Some((peer, outcomes)) = self.peer_with_outcomes(target)
         {
             for press in peer.pressed.drain(..) {
-                outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::SelectionChanged));
+                outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::LetGo));
             }
         }
         // One-host mode: what is shown is the word's, not this device's to let go of.
@@ -1517,7 +1524,7 @@ impl LiveDevice {
             // (A Play to a player already playing has nothing to resolve.)
             self.unsendable(nonce, Reply::Refused, starting && !matches!(press, Press::Play(true)));
             let reason = match view {
-                Some(view) if view.stale => PressRefusalReason::OlderView,
+                Some(view) if view.stale || matches!(press, Press::Toggle) => PressRefusalReason::OlderView,
                 Some(_) if matches!(press, Press::Jump(_) | Press::Remove(_) | Press::Move(..)) => PressRefusalReason::InvalidInput,
                 _ => PressRefusalReason::ViewUnavailable,
             };
@@ -2020,7 +2027,8 @@ impl LiveDevice {
         let left = left.saturating_add(usize::try_from(handed.more).unwrap_or(usize::MAX));
         let command = Command::Adopt(adopt);
         let peer = self.peer(target).ok_or(PressRefusalReason::SelectionChanged)?;
-        let against = peer.state.as_ref().ok_or(PressRefusalReason::ViewUnavailable)?.state.against;
+        let against = peer.state.as_ref().filter(|heard| heard.fresh(turn.now_ms))
+            .ok_or(PressRefusalReason::ViewUnavailable)?.state.against;
         let name = peer.name.clone();
         self.actionable(target, &command, against, turn)?;
         let player = self.player_version(turn.player.facts().queue_number);

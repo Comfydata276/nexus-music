@@ -1789,6 +1789,20 @@ fn a_host_word_change_resolves_an_unsent_press_without_saying_the_discard_notice
 }
 
 #[test]
+fn c42_r3_let_go_discards_the_press_while_the_host_stays_selected() {
+    let (_, mut follower, target, _) = follower_with_host();
+    let key = nonce(124);
+    assert!(follower.turn(NOW + 1, |device, turn| device.press(None, Press::Volume(0.4), key, turn)).is_empty());
+    follower.device.let_go();
+    assert_eq!(follower.device.selected_peer(), Some(target));
+    let outcomes = follower.device.take_press_outcomes();
+    assert!(matches!(&outcomes[..],
+        [LiveEffect::PressRefused { peer: Some(peer), line: Some(line), nonce, reason: PressRefusalReason::LetGo }]
+        if *peer == target && *line == target.line && *nonce == key), "{outcomes:?}");
+    assert!(follower.device.take_press_outcomes().is_empty());
+}
+
+#[test]
 fn c42_r2_held_song_has_one_typed_local_end() {
     let mut follower = Node::new(&phone(), vec![pc()], Mode::OneHost);
     let host = Some((pc().device, Act::new(7).unwrap()));

@@ -1,8 +1,9 @@
 //! The Windows player adapter for the Nexus account line.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{BorrowError, BorrowMutError, Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}};
@@ -78,8 +79,57 @@ fn nonce() -> Option<Nonce> {
     Some(Nonce::from_bytes(bytes))
 }
 
+struct LinkDevice(RefCell<LiveDevice>);
+
+impl LinkDevice {
+    fn new(device: LiveDevice) -> Self {
+        Self(RefCell::new(device))
+    }
+
+    fn borrow(&self) -> Ref<'_, LiveDevice> {
+        self.0.borrow()
+    }
+
+    fn try_borrow(&self) -> Result<Ref<'_, LiveDevice>, BorrowError> {
+        self.0.try_borrow()
+    }
+
+    fn borrow_mut(&self) -> LinkDeviceTurn<'_> {
+        self.try_borrow_mut().expect("the link device is already borrowed")
+    }
+
+    fn try_borrow_mut(&self) -> Result<LinkDeviceTurn<'_>, BorrowMutError> {
+        self.0.try_borrow_mut().map(LinkDeviceTurn)
+    }
+}
+
+/// Windows ignores the press outcomes. Drain at the end of every mutable
+/// device access, including calls outside the ordinary player turn.
+struct LinkDeviceTurn<'a>(RefMut<'a, LiveDevice>);
+
+impl Deref for LinkDeviceTurn<'_> {
+    type Target = LiveDevice;
+
+    fn deref(&self) -> &LiveDevice {
+        &self.0
+    }
+}
+
+impl DerefMut for LinkDeviceTurn<'_> {
+    fn deref_mut(&mut self) -> &mut LiveDevice {
+        &mut self.0
+    }
+}
+
+impl Drop for LinkDeviceTurn<'_> {
+    fn drop(&mut self) {
+        assert!(!self.0.take_press_outcomes().iter().any(|effect| matches!(effect, LiveEffect::PressOutcomesLost)),
+            "the Windows device access lost press outcomes");
+    }
+}
+
 pub(crate) struct Link {
-    device: Option<RefCell<LiveDevice>>,
+    device: Option<LinkDevice>,
     pub(crate) caught: Cell<u64>,
     shown: RefCell<Option<RemoteView>>,
     shown_summary: RefCell<Option<SteeringSummary>>,
@@ -155,7 +205,7 @@ use nexus_core::link::notice::{NoteDo, Notes, Said};
 impl Link {
     pub(crate) fn new() -> Self {
         Self {
-            device: enabled().then(|| RefCell::new(if one_host() {
+            device: enabled().then(|| LinkDevice::new(if one_host() {
                 LiveDevice::one_host(Here::Pc, seed())
             } else {
                 LiveDevice::new(Here::Pc)
@@ -300,10 +350,7 @@ impl Controller {
         let mut device = self.link.device.as_ref()?.borrow_mut();
         let mut player = Player { ctl: self, songs };
         let mut turn = LiveTurn { now_ms: crate::nexus::link_now_ms(), authorized: &authorized, player: &mut player };
-        let result = event(&mut device, &mut turn);
-        assert!(!device.take_press_outcomes().iter().any(|effect| matches!(effect, LiveEffect::PressOutcomesLost)),
-            "the Windows player turn lost press outcomes");
-        Some(result)
+        Some(event(&mut device, &mut turn))
     }
 
     /// A frame from another device. An answer is shown at once, and a full look it leaves owed
@@ -1128,7 +1175,7 @@ impl Controller {
     /// app decides nothing here; it adds only the duplicate detail and the device's icon.
     /// Returns the rows a pick may name.
     fn show_host(
-        &self, device: &RefCell<LiveDevice>, now_ms: u64, roster: &[DeviceRow], kinds: &HashMap<u64, DeviceKind>,
+        &self, device: &LinkDevice, now_ms: u64, roster: &[DeviceRow], kinds: &HashMap<u64, DeviceKind>,
         detail: &dyn Fn(u64, &str) -> String,
     ) -> Option<Vec<(String, LivePeer)>> {
         let global = self.ui.global::<ui::Linked>();
@@ -1836,6 +1883,55 @@ mod tests {
     use super::*;
     // W27's cases, unedited, now run against core's `Notes` (C36): the old and new agree.
     use nexus_core::link::notice::{MOVING_AT_MOST_MS, is_moving, reading_ms};
+
+    #[test]
+    fn c42_r3_a_direct_windows_let_go_drains_before_painting() {
+        use nexus_core::nexus::{account::Name, client::LineId, line, proto::Speaks};
+
+        struct NoPlayerWork;
+        impl LivePlayer for NoPlayerWork {
+            fn catch_up(&mut self) -> bool { unreachable!() }
+            fn facts(&self) -> LiveFacts { unreachable!() }
+            fn brief(&self) -> Brief { unreachable!() }
+            fn full(&self) -> Full { unreachable!() }
+            fn handed(&self) -> nexus_core::link::message::Handed { unreachable!() }
+            fn has_song(&self) -> bool { unreachable!() }
+            fn entry_at(&self, _: usize) -> Option<String> { unreachable!() }
+            fn ahead(&self) -> Vec<String> { unreachable!() }
+            fn to_come(&self) -> usize { unreachable!() }
+            fn carry_out(&mut self, _: &Command, _: &Ready, _: Who) -> Carried { unreachable!() }
+        }
+
+        let device = LinkDevice::new(LiveDevice::one_host(Here::Pc, 7));
+        let line = LineId { account_generation: 1, line_generation: 1 };
+        let place = |id: u8, name: &str, kind| line::Place {
+            place: line::PlaceId::from_bytes([id; 16]),
+            device: DeviceId::new(u64::from(id)).unwrap(),
+            name: Name::new(name).unwrap(),
+            speaks: Speaks::new(1, 1).unwrap(),
+            kind,
+        };
+        let own = place(1, "This PC", DeviceKind::Pc);
+        let host = place(2, "Host", DeviceKind::Phone);
+        device.borrow_mut().ready(line, line::Ready {
+            place: own.place,
+            places: PlaceList::new(vec![own, host.clone()]).unwrap(),
+            revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+        }, 10);
+        device.borrow_mut().host_heard(Heard::Word { line, word: line::Word {
+            n: 1, device: Some(host.device), act: Act::new(1), away: false, car: false, seen: 0,
+        } }, 11);
+        let selected = LivePeer { line, place: host.place, device: host.device };
+        assert_eq!(device.borrow().selected_peer(), Some(selected));
+
+        let turn = LiveTurn { now_ms: 12, authorized: &|peer, _| peer == selected, player: &mut NoPlayerWork };
+        let key = Nonce::from_bytes([1; 16]);
+        assert!(device.borrow_mut().press(None, Press::Volume(0.4), key, &turn).is_empty());
+        assert!(device.borrow_mut().take_press_outcomes().is_empty());
+        device.borrow_mut().let_go();
+        assert_eq!(device.borrow().selected_peer(), Some(selected));
+        assert!(device.borrow_mut().take_press_outcomes().is_empty(), "let_go left an outcome before painting");
+    }
 
     /// C37 R5: the line's refusal in the record: the status and what answered, nothing else.
     #[test]
