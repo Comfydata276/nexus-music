@@ -742,16 +742,20 @@ fn c46_key_frames_can_fill_two_inbound_ask_buckets_in_one_rolling_second() {
     for count in [1, 2] {
         let places = [place(1, "Den"), place(2, "Wren"), place(3, "Finch")];
         let roster = &places[..=count];
-        let mut target = Node::new(&places[0], roster.to_vec());
+        let mut target = Node::new(&places[0], roster[1..].to_vec());
         target.device.enable_volume_steps();
         let mut staged = Vec::new();
         let mut sent_at = vec![Vec::new(); count];
-        let mut controllers: Vec<_> = roster[1..].iter().map(|own| Node::new(own, roster.to_vec())).collect();
+        let mut controllers: Vec<_> = roster[1..].iter().map(|own| {
+            Node::new(own, roster.iter().filter(|place| place.device != own.device).cloned().collect())
+        }).collect();
         for (index, controller) in controllers.iter_mut().enumerate() {
             controller.device.enable_volume_steps();
             let remote = peer(controller.line, &target.own);
             controller.turn(NOW, |device, turn| assert!(device.steer(remote, turn)));
             refresh(controller, &mut target, Want::Full, 31, NOW + 5 * index as u64);
+        }
+        for (index, controller) in controllers.iter_mut().enumerate() {
             let first = take_send(&mut key(controller, -1, 41, NOW + 100));
             sent_at[index].push(NOW + 100);
             let reply = apply(controller, &mut target, first, NOW + 105 + index as u64 * 3);
