@@ -18,7 +18,7 @@ use crate::{
         words::{self, Here},
     },
     nexus::{
-        account::{DeviceId, RequestId},
+        account::{DeviceId, DeviceKind, RequestId},
         client::LineId,
         line::{self, Act, FromPeer, Nonce, Payload, PeerKind, PlaceId, PlaceList, ToPeer},
     },
@@ -244,6 +244,7 @@ struct Session {
 #[derive(Debug)]
 struct Peer {
     device: DeviceId,
+    kind: DeviceKind,
     device_name: String,
     name: String,
     incoming: AskWindow,
@@ -794,6 +795,7 @@ impl LiveDevice {
         let mut previous = std::mem::take(&mut session.peers);
         for place in places.as_slice().iter().filter(|place| place.place != session.own) {
             let mut peer = previous.remove(&place.place).unwrap_or_else(|| Peer::new(place));
+            peer.kind = place.kind;
             peer.device_name = place.name.as_str().into();
             peer.name = if places.as_slice().iter().any(|other| other.device != place.device && other.name == place.name) {
                 let detail = words::device_detail(place.kind, place.device.get());
@@ -2344,6 +2346,9 @@ impl LiveDevice {
         }
         self.resolved_press(id.nonce, id.peer.device, if outcome == Outcome::Done { Reply::Done } else { Reply::Refused }, sent.starts, sent.tapped.clone());
         let one_host = self.one_host_mode();
+        let phone_play_refused = steer && self.here == Here::Pc && outcome == Outcome::Refused(Why::Cannot)
+            && matches!(&sent.projection, Some((Command::Play, _)))
+            && self.peer(id.peer).is_some_and(|peer| peer.kind == DeviceKind::Phone);
         // One-host mode: a change this device's own command made is no reason to refuse the
         // presses that waited behind it; they move on to the state it left.
         if one_host
@@ -2483,6 +2488,9 @@ impl LiveDevice {
             }
             Purpose::Command(name) if !one_host && outcome == Outcome::Refused(Why::Changed) => {
                 self.say_changed_press(id.peer, &name, &mut out);
+            }
+            Purpose::Command(name) if phone_play_refused => {
+                self.say_about(words::phone_play_refused(&name), id.peer.device, &name, refused_by(outcome), &mut out);
             }
             Purpose::Command(name) | Purpose::Add { name, .. } | Purpose::PlayThere { name, .. } if outcome != Outcome::Done => {
                 self.say_about(words::outcome(outcome, &name), id.peer.device, &name, refused_by(outcome), &mut out);
@@ -3036,7 +3044,8 @@ impl LiveDevice {
             }
             Took::NotStarted => {
                 self.pause_unsounded(id.peer, loaded.queue, turn);
-                out.push(self.say_move(words::did_not_start_here(&loaded.pull.name, self.here), Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::here("did-not-start"))));
+                let note = words::steering_take_did_not_start(&loaded.pull.name, self.here);
+                out.push(self.say_move(note, Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::here("did-not-start"))));
             }
         }
     }
@@ -3300,7 +3309,7 @@ impl Peer {
 
     fn new(place: &line::Place) -> Self {
         Self {
-            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
+            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, discovery_prompted: false, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
             display: None, full_wait: None, full_delays: VecDeque::new(), unresolved: Vec::new(),

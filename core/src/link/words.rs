@@ -173,6 +173,10 @@ pub fn outcome(outcome: Outcome, name: &str) -> String {
     }
 }
 
+pub(super) fn phone_play_refused(name: &str) -> String {
+    format!("Couldn't start playback on {name}. Open Nexus Music there and try again.")
+}
+
 /// What the person is told when music was to move to another device. `sent` songs went,
 /// and `left` did not fit.
 pub fn gave(gave: Gave, name: &str, left: usize, sent: usize, here: Here) -> String {
@@ -245,6 +249,10 @@ pub fn chosen_here_meanwhile(name: &str) -> String {
 
 pub fn did_not_start_here(name: &str, here: Here) -> String {
     format!("{} didn't start in time, so {name} was left playing.", here.this())
+}
+
+pub(super) fn steering_take_did_not_start(name: &str, here: Here) -> String {
+    format!("{} didn't start in time. Check what's playing on {name} before trying again.", here.this())
 }
 
 pub fn gone(name: &str, here: Here) -> String {

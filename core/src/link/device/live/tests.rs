@@ -311,6 +311,24 @@ fn pair() -> (Node, Node) {
 }
 
 #[test]
+fn c43_item2_phone_play_refused_suggests_opening_the_app() {
+    let (mut pc, mut phone) = pair();
+    let target = peer(pc.line, &phone.own);
+    pc.hear(&mut phone, Want::Full);
+    pc.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    phone.player.facts.accepts_control = false;
+    let play = take_send(&mut pc.turn(NOW + 1, |device, turn| device.press(None, Press::Play(true), nonce(10), turn)));
+    let refusal = take_send(&mut phone.receive(&pc.own, play, NOW + 2));
+    assert!(matches!(&refusal, LiveEffect::Send { peer, .. } if
+        LiveAnswer::read(&peer.payload) == Some(LiveAnswer::Refused(Why::Cannot))));
+    let effects = pc.receive(&phone.own, refusal, NOW + 3);
+    let note = "Couldn't start playback on Pocket. Open Nexus Music there and try again.";
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words == note)), "{effects:?}");
+    assert_eq!(pc.device.said(note).reason, Some(crate::link::notice::Reason::device(Why::Cannot)));
+    assert!(!phone.player.facts.playing);
+}
+
+#[test]
 fn duplicate_no_op_and_refusal_replay_the_exact_answer() {
     let (mut node, from) = talk();
     node.player.sound();
@@ -652,6 +670,26 @@ fn start_pull(giver: &mut Node, taker: &mut Node) -> AskId {
         }
         _ => None,
     }).unwrap()
+}
+
+#[test]
+fn c43_item2_move_that_did_not_start_makes_no_claim_about_the_source() {
+    let (mut pc, mut phone) = pair();
+    pc.player.facts.playing = false;
+    pc.player.facts.sounding_queue = None;
+    phone.player.sound();
+    let load = start_pull(&mut phone, &mut pc);
+    pc.turn(NOW + 2, |device, turn| device.finish_pull(load, &LibraryHere, turn));
+    phone.player.facts.playing = false;
+    phone.player.facts.sounding_queue = None;
+
+    let effects = pc.poll(NOW + MOVE_MS + 1);
+    let note = "This PC didn't start in time. Check what's playing on Pocket before trying again.";
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words == note)), "{effects:?}");
+    assert_eq!(pc.device.said(note).reason, Some(crate::link::notice::Reason::here("did-not-start")));
+    assert!(effects.iter().all(|effect| !matches!(effect, LiveEffect::Send { peer, .. } if
+        matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Do { command: Command::Moved, .. }, _))))));
+    assert!(!pc.player.facts.playing && !phone.player.facts.playing);
 }
 
 #[test]
