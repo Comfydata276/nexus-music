@@ -149,6 +149,22 @@ pub struct SteeringWords {
     pub transport: &'static str,
 }
 
+/// Current display facts when the steered device has yet to supply a matching Full.
+/// A notice can supply these facts without becoming evidence for a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteeringSummary {
+    pub peer: LivePeer,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+}
+
+impl SteeringSummary {
+    fn heard(peer: LivePeer, state: &LiveState) -> Self {
+        Self { peer, title: state.title.clone(), artist: state.artist.clone(), playing: state.playing }
+    }
+}
+
 #[derive(Debug)]
 struct Session {
     line: LineId,
@@ -188,7 +204,10 @@ struct Peer {
     pressed: VecDeque<Pressed>,
     changed_press: Option<ChangedPress>,
     notice: Option<StateNotice>,
+    notice_summary: Option<(u64, SteeringSummary)>,
     state: Option<Heard>,
+    full_wait: Option<FullWait>,
+    full_delays: VecDeque<u64>,
     // A brief acknowledgement can confirm delivery but doesn't report
     // volume or position. Keep those projections until the next Full.
     confirming: Option<Against>,
@@ -216,6 +235,14 @@ struct StateNotice {
     against: Against,
     playing: bool,
 }
+
+#[derive(Debug)]
+struct FullWait {
+    after: Option<Against>,
+    answered_ms: u64,
+}
+
+const FULL_DELAYS_KEPT: usize = 10;
 
 #[derive(Clone, Copy)]
 struct NoticeLook {
@@ -754,13 +781,23 @@ impl LiveDevice {
     }
 
     pub fn steering_words(&self, view: Option<&RemoteView>, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> SteeringWords {
+        self.steering_words_with_summary(view, false, now_ms, authorized)
+    }
+
+    pub fn steering_presentation(&self, view: Option<&RemoteView>, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> (Option<SteeringSummary>, SteeringWords) {
+        let summary = self.steering_summary(now_ms, authorized);
+        let words = self.steering_words_with_summary(view, summary.is_some(), now_ms, authorized);
+        (summary, words)
+    }
+
+    fn steering_words_with_summary(&self, view: Option<&RemoteView>, summarized: bool, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> SteeringWords {
         if self.selection.is_none() {
             return SteeringWords::default();
         }
         if !self.selected_peer().is_some_and(|peer| authorized(peer, now_ms)) {
             return SteeringWords { status: words::NOT_HERE, ..SteeringWords::default() };
         }
-        let looking = view.is_none_or(|view| view.stale);
+        let looking = !summarized && view.is_none_or(|view| view.stale);
         let waiting = if looking { words::LOOKING_FOR_IT } else { words::WAITING_FOR_DEVICE };
         SteeringWords {
             status: if looking || view.is_some_and(|view| view.pending) { waiting } else { "" },
@@ -803,6 +840,27 @@ impl LiveDevice {
             view.can_set_volume = false;
         }
         Some(view)
+    }
+
+    fn steering_summary(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<SteeringSummary> {
+        if self.one_host_mode() {
+            return None;
+        }
+        let id = self.selected_peer().filter(|id| authorized(*id, now_ms))?;
+        if let Some(heard) = self.fresh_selected(now_ms, authorized) {
+            return heard.view.is_none().then(|| SteeringSummary::heard(id, &heard.state));
+        }
+        let (heard_ms, summary) = self.peer(id)?.notice_summary.as_ref()?;
+        now_ms.checked_sub(*heard_ms).is_some_and(|age| age < FRESH_MS).then(|| summary.clone())
+    }
+
+    /// The selected peer's completed command-to-Full intervals, oldest first, on this line.
+    pub fn steering_full_delays(&self) -> Option<(&str, &VecDeque<u64>)> {
+        if self.one_host_mode() {
+            return None;
+        }
+        let peer = self.peer(self.selected_peer()?)?;
+        Some((&peer.name, &peer.full_delays))
     }
 
     /// During the stale-view grace period, a car toggle shows Play and takes
@@ -1910,8 +1968,14 @@ impl LiveDevice {
             if let Some(state) = state.filter(|state| matches!((want, &state.full, &state.queue),
                 (Want::Brief, None, None) | (Want::Full, Some(_), None)))
             {
+                let (against, compatible) = (state.against, state.speaks == self.speaks());
                 let accepted = self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, None);
                 if *want == Want::Full {
+                    if accepted && compatible && !self.one_host_mode() && self.selected_peer() == Some(id.peer)
+                        && let Some(peer) = self.peer_mut(id.peer)
+                    {
+                        peer.full_arrived(against, turn.now_ms);
+                    }
                     self.retry_changed_press(id, accepted, turn, &mut out);
                 }
                 let steered = self.selected_peer() == Some(id.peer);
@@ -1948,6 +2012,7 @@ impl LiveDevice {
                 && peer.look.as_ref().is_none_or(|read| matches!(read.purpose, Purpose::Look(_))));
             refresh = sent.next || retry.is_some();
             if refresh {
+                peer.full_wait = Some(FullWait { after: peer.last_state().map(|state| state.against), answered_ms: turn.now_ms });
                 // Samples requested before this refusal cannot resolve it. A fresh Full is due now.
                 peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
                 peer.state = None;
@@ -1986,13 +2051,15 @@ impl LiveDevice {
                         _ => false,
                     }
             });
-            self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, confirmed);
+            let (against, compatible) = (state.against, state.speaks == self.speaks());
+            let accepted = self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, confirmed);
             // The steered device moved on past the full view shown (a Next, a Play, a Pause):
             // the view is stale until a full look, owed now rather than at the next periodic
             // one, up to `LOOK_EVERY_MS` away (W31).
             // So too when the answer finds it not yet as the command should leave it (Next
             // answered while the next song loads): looked again until it is (`Peer::expect`).
             let steered = self.selected_peer() == Some(id.peer);
+            let steer = !self.one_host_mode();
             if let Some(peer) = self.peer_mut(id.peer)
                 && steered && outcome == Outcome::Done
             {
@@ -2003,6 +2070,9 @@ impl LiveDevice {
                 }
                 if peer.state.as_ref().is_some_and(|heard| heard.view.is_none()) || !Self::as_expected(peer, turn.now_ms) {
                     peer.look_owed.get_or_insert(turn.now_ms);
+                }
+                if steer && accepted && compatible && (peer.state.as_ref().is_some_and(|heard| heard.view.is_none()) || peer.confirming.is_some()) {
+                    peer.full_wait = Some(FullWait { after: Some(against), answered_ms: turn.now_ms });
                 }
             }
         } else if let Some(peer) = self.peer_mut(id.peer) {
@@ -2092,10 +2162,11 @@ impl LiveDevice {
 
     // Equal-version frames from a peer arrive in the order it sent them. A notice can
     // update the audible state without changing the generation (e.g. after buffering).
-    // Only a correlated reply can renew the age of the evidence or establish a new view.
+    // Only a correlated reply can renew command evidence or establish a Full view.
     fn notice_state(&mut self, id: LivePeer, state: &LiveState, now_ms: u64) {
         let selected = self.selected_peer() == Some(id);
         let steer = !self.one_host_mode();
+        let speaks = self.speaks();
         let Some(peer) = self.peer_mut(id) else { return };
         let against = state.against;
         let notice = StateNotice { against, playing: state.playing };
@@ -2120,6 +2191,7 @@ impl LiveDevice {
                 None
             };
             peer.notice = Some(notice);
+            peer.notice_summary = (state.speaks == speaks).then(|| (now_ms, SteeringSummary::heard(id, state)));
             if selected {
                 peer.notice_look_owed.get_or_insert(now_ms);
             }
@@ -2133,6 +2205,7 @@ impl LiveDevice {
             peer.last_look = None;
         } else {
             peer.notice_look_owed.get_or_insert(now_ms);
+            peer.notice_summary = (state.speaks == speaks).then(|| (now_ms, SteeringSummary::heard(id, state)));
         }
         peer.state = None;
         if selected && let Some(selection) = self.selection.as_mut()
@@ -2167,6 +2240,7 @@ impl LiveDevice {
                     peer.notice_look_owed = None;
                 }
                 peer.expect = None;
+                peer.full_wait = None;
                 if peer.changed_press.take().is_some() {
                     keep_changed_refusal(&mut self.retired_refusals, line, peer);
                 }
@@ -2227,6 +2301,7 @@ impl LiveDevice {
         };
         let new_view = selecting.then(|| view.clone()).flatten();
         let queue = state.against.queue_number;
+        peer.notice_summary = None;
         peer.state = Some(Heard { state, since_ms, view });
         if selecting && let Some(selection) = self.selection.as_mut() {
             if new_view.is_some() || selection.last_view.as_ref().is_some_and(|old| old.against.queue_number != queue) {
@@ -2772,6 +2847,15 @@ impl Heard {
 }
 
 impl Peer {
+    fn full_arrived(&mut self, against: Against, now_ms: u64) {
+        let Some(wait) = self.full_wait.take_if(|wait| wait.after.is_none_or(|before|
+            state_order(against) >= state_order(before))) else { return };
+        if self.full_delays.len() == FULL_DELAYS_KEPT {
+            self.full_delays.pop_front();
+        }
+        self.full_delays.push_back(now_ms.saturating_sub(wait.answered_ms));
+    }
+
     fn clear_retry_intents(&mut self) {
         if let Some(sent) = &mut self.outgoing {
             sent.retry = None;
@@ -2793,7 +2877,7 @@ impl Peer {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
-            unresolved: Vec::new(),
+            notice_summary: None, full_wait: None, full_delays: VecDeque::new(), unresolved: Vec::new(),
         }
     }
 }

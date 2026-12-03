@@ -12,7 +12,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringSummary},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Entry, Full, Handed, LiveAsk, Want},
     news::News,
@@ -82,6 +82,7 @@ pub(crate) struct Link {
     device: Option<RefCell<LiveDevice>>,
     pub(crate) caught: Cell<u64>,
     shown: RefCell<Option<RemoteView>>,
+    shown_summary: RefCell<Option<SteeringSummary>>,
     steering: Cell<bool>,
     devices: RefCell<Vec<DeviceRow>>,
     rows: RefCell<Vec<(String, LivePeer)>>,
@@ -161,6 +162,7 @@ impl Link {
             })),
             caught: Cell::new(0),
             shown: RefCell::default(),
+            shown_summary: RefCell::default(),
             steering: Cell::new(false),
             devices: RefCell::default(),
             rows: RefCell::default(),
@@ -572,6 +574,9 @@ impl Controller {
     }
 
     pub(crate) fn link_song(&self, row: i32) -> Option<Song> {
+        if self.link.shown_summary.borrow().is_some() {
+            return None;
+        }
         let view = self.link.shown.borrow();
         let queue = &view.as_ref()?.player.full;
         let entry = if row < 0 { queue.now.as_ref()? } else { queue.queue.get(row as usize)? };
@@ -592,10 +597,17 @@ impl Controller {
     }
 
     fn link_press_view(self: &Rc<Self>, view: Option<&RemoteView>, press: Press) {
-        self.link_turn(|device, turn| nonce().map_or_else(
-            || vec![LiveEffect::Say(words::no_random(Here::Pc))],
-            |nonce| device.press_on_player(view, press, nonce, turn),
-        ));
+        let summary = self.link.shown_summary.borrow().clone();
+        self.link_turn(|device, turn| {
+            let press = match (&summary, press) {
+                (Some(summary), Press::Toggle) if device.selected_peer() == Some(summary.peer) => Press::Play(!summary.playing),
+                _ => press,
+            };
+            nonce().map_or_else(
+                || vec![LiveEffect::Say(words::no_random(Here::Pc))],
+                |nonce| device.press_on_player(view, press, nonce, turn),
+            )
+        });
     }
 
     pub(crate) fn link_queue_menu(&self, opened: bool) {
@@ -674,6 +686,9 @@ impl Controller {
         }
         if !one_host() && !self.link_route_press() {
             return false;
+        }
+        if self.link.shown_summary.borrow().is_some() {
+            return true;
         }
         let volume = self.link.shown.borrow().as_ref().map_or(0.0, |view| view.player.full.volume);
         let new = if volume > 0.0 {
@@ -999,12 +1014,12 @@ impl Controller {
         let Some(device) = &self.link.device else { return };
         let global = self.ui.global::<ui::Linked>();
         let now_ms = crate::nexus::link_now_ms();
-        let (rows, selection, selected, view, steering_words) = {
+        let (rows, selection, selected, view, summary, steering_words) = {
             let device = device.borrow();
             let view = device.view(now_ms, &authorized);
-            let steering_words = device.steering_words(view.as_ref(), now_ms, &authorized);
+            let (summary, steering_words) = device.steering_presentation(view.as_ref(), now_ms, &authorized);
             (device.rows(now_ms, &authorized), device.steering().map(str::to_owned),
-                device.selected_peer(), view, steering_words)
+                device.selected_peer(), view, summary, steering_words)
         };
         // Copies: the one-host view below reads the link while these are in use.
         let roster = self.link.devices.borrow().clone();
@@ -1075,27 +1090,38 @@ impl Controller {
             global.set_transport_waiting("".into());
             global.set_steering_status("".into());
             global.set_can_set_volume(!steering || view.as_ref().is_some_and(|view| view.can_set_volume));
-            return self.show_link_rest(view, now_ms, steering, before);
+            return self.show_link_rest(view, None, now_ms, steering, before);
         }
         let name = device_name.as_deref().unwrap_or_default();
         global.set_chosen_device(name.into());
         global.set_steering(if steering { name } else { "" }.into());
-        let stale = steering && view.as_ref().is_none_or(|view| view.stale);
+        let stale = steering && summary.is_none() && view.as_ref().is_none_or(|view| view.stale);
         global.set_stale(stale);
-        global.set_awaiting_full(steering && view.is_none());
+        global.set_awaiting_full(steering && summary.is_none() && view.is_none());
+        global.set_partial(summary.is_some());
+        global.set_steering_summary(summary.as_ref().map_or_else(String::new, |summary| {
+            if summary.title.is_empty() {
+                "Nothing playing".into()
+            } else if summary.playing {
+                format!("Playing {}", summary.title)
+            } else {
+                format!("Paused on {}", summary.title)
+            }
+        }).into());
         global.set_play_here_waiting(steering_words.play_here.into());
         global.set_transport_waiting(steering_words.transport.into());
         global.set_steering_status(steering_words.status.into());
-        global.set_can_set_volume(!steering || view.as_ref().is_some_and(|view| view.can_set_volume));
-        self.show_link_rest(view, now_ms, steering, before);
+        global.set_can_set_volume(!steering || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume));
+        self.show_link_rest(view, summary, now_ms, steering, before);
     }
 
-    fn show_link_rest(self: &Rc<Self>, view: Option<RemoteView>, now_ms: u64, steering: bool, before: bool) {
+    fn show_link_rest(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, now_ms: u64, steering: bool, before: bool) {
         if steering {
-            self.show_link_player(view, now_ms, before);
+            self.show_link_player(view, summary, now_ms, before);
         } else if before {
             self.bump_link_queue_revision();
             self.link.shown.borrow_mut().take();
+            self.link.shown_summary.borrow_mut().take();
             self.link.volume_before_mute.set(None);
             self.ui.global::<ui::Player>().set_queue_cursor(-1);
             self.show_local_player();
@@ -1239,7 +1265,7 @@ impl Controller {
         }
     }
 
-    fn show_link_player(self: &Rc<Self>, view: Option<RemoteView>, now_ms: u64, was_steering: bool) {
+    fn show_link_player(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, now_ms: u64, was_steering: bool) {
         let (track_changed, queue_changed) = {
             let mut shown = self.link.shown.borrow_mut();
             let previous = shown.as_ref().map(|view| (view.peer, view.against.queue_number));
@@ -1248,9 +1274,11 @@ impl Controller {
                 self.ui.global::<ui::Player>().set_queue_cursor(-1);
                 self.link.volume_before_mute.set(None);
             }
-            let (track_changed, queue_changed) = changed_link_rows(
-                shown.as_ref().map(|view| &view.player.full), view.as_ref().map(|view| &view.player.full),
-            );
+            let old_summary = self.link.shown_summary.replace(summary.clone());
+            let old_full = shown.as_ref().filter(|_| old_summary.is_none()).map(|view| &view.player.full);
+            let new_full = view.as_ref().filter(|_| summary.is_none()).map(|view| &view.player.full);
+            let (track_changed, queue_changed) = changed_link_rows(old_full, new_full);
+            let track_changed = track_changed || summary_track(old_summary.as_ref()) != summary_track(summary.as_ref());
             let old_view = shown.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
             let new_view = view.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
             if old_view != new_view || track_changed || queue_changed {
@@ -1260,11 +1288,13 @@ impl Controller {
             (!was_steering || track_changed, !was_steering || queue_changed)
         };
         let shown = self.link.shown.borrow();
-        let view = shown.as_ref().map(|view| &view.player);
+        let view = shown.as_ref().filter(|_| summary.is_none()).map(|view| &view.player);
         let player = self.ui.global::<ui::Player>();
-        let playing = view.is_some_and(|view| view.playing);
+        let playing = summary.as_ref().map_or_else(|| view.is_some_and(|view| view.playing), |summary| summary.playing);
         #[cfg(windows)]
-        let confirmed_playing = shown.as_ref().is_some_and(|view| view.confirmed_playing);
+        let confirmed_playing = summary.as_ref().map_or_else(
+            || shown.as_ref().is_some_and(|view| view.confirmed_playing), |summary| summary.playing,
+        );
         let position = view.map_or(0.0, |view| view.position(now_ms));
         let full = view.map(|view| &view.full);
         player.set_playing(playing);
@@ -1279,9 +1309,13 @@ impl Controller {
         player.set_muted(false);
         if track_changed {
             let song = full.and_then(|full| full.now.as_ref()).map(song_of);
-            player.set_has_track(song.is_some());
+            let track = match &summary {
+                Some(summary) => ui::Track { title: summary.title.as_str().into(), artist: summary.artist.as_str().into(), ..Default::default() },
+                None => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
+            };
+            player.set_has_track(song.is_some() || summary.as_ref().is_some_and(|summary| !summary.title.is_empty()));
             player.set_track_id(song.as_ref().map_or("", |song| song.id.as_str()).into());
-            player.set_track(song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)));
+            player.set_track(track);
             player.set_context(full.map_or("", |full| full.context.as_str()).into());
             player.set_duration(song.as_ref().map_or(0.0, |song| song.duration as f32));
             #[cfg(windows)]
@@ -1388,8 +1422,19 @@ impl Controller {
                 .unwrap_or_else(|| "not yet known".into());
             format!("Linking: one host. Line: {line}. Server judges: {judging}.{}", self.refusals_text())
         } else {
-            format!("Linking: steering (one-host not built in). Line: {line}. Server judges: not asked.{}", self.refusals_text())
+            format!("Linking: steering (one-host not built in). Line: {line}. Server judges: not asked.{}{}",
+                self.refusals_text(), self.steering_full_times_text())
         }
+    }
+
+    fn steering_full_times_text(&self) -> String {
+        let Some(device) = self.link.device.as_ref().and_then(|device| device.try_borrow().ok()) else { return String::new() };
+        let generation = crate::nexus::link_account().map(|(scope, _)| scope.generation);
+        if device.selected_peer().map(|id| id.line.account_generation) != generation {
+            return String::new();
+        }
+        let Some((name, times)) = device.steering_full_delays() else { return String::new() };
+        report_full_times(name, times)
     }
 
     /// The last refusals, one a line, for Diagnostics' linking part (C36).
@@ -1454,6 +1499,23 @@ fn changed_link_rows(old: Option<&Full>, new: Option<&Full>) -> (bool, bool) {
         (None, None) => (false, false),
         _ => (true, true),
     }
+}
+
+fn summary_track(summary: Option<&SteeringSummary>) -> Option<(&str, &str)> {
+    summary.map(|summary| (summary.title.as_str(), summary.artist.as_str()))
+}
+
+fn report_full_times(name: &str, times: &VecDeque<u64>) -> String {
+    if times.is_empty() {
+        return String::new();
+    }
+    let mut ordered: Vec<_> = times.iter().copied().collect();
+    ordered.sort_unstable();
+    let median = (ordered[(ordered.len() - 1) / 2] as f64 + ordered[ordered.len() / 2] as f64) / 2.0;
+    let worst = ordered[ordered.len() - 1];
+    let entries = times.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    let name = name.replace(char::is_control, " ");
+    format!("\n{name}: time from a command’s answer to the Full that completed the player view.\n  Last {} (oldest first): {entries} ms. Median: {median} ms. Worst: {worst} ms.", times.len())
 }
 
 fn song_of(entry: &Entry) -> Song {

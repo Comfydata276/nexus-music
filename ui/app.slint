@@ -413,11 +413,11 @@ export component MainWindow inherits Window {
                 Player.previous();
                 return accept;
             }
-            if event.modifiers.control && event.text == Key.UpArrow {
+            if !Linked.partial && event.modifiers.control && event.text == Key.UpArrow {
                 Player.set-volume(clamp(Player.volume + 0.05, 0, 1));
                 return accept;
             }
-            if event.modifiers.control && event.text == Key.DownArrow {
+            if !Linked.partial && event.modifiers.control && event.text == Key.DownArrow {
                 Player.set-volume(clamp(Player.volume - 0.05, 0, 1));
                 return accept;
             }

@@ -1666,16 +1666,16 @@ export component NowPlayingPage inherits Rectangle {
         if root.wide: Rectangle {
             horizontal-stretch: 1;
 
-            if Lyrics.lines.length > 0: LyricsPage { }
+            if !Linked.partial && Lyrics.lines.length > 0: LyricsPage { }
 
-            if Lyrics.lines.length == 0: VerticalLayout {
+            if Linked.partial || Lyrics.lines.length == 0: VerticalLayout {
                 padding-left: 24px;
                 padding-right: 32px;
                 alignment: center;
                 spacing: 4px;
 
                 Text {
-                    text: Player.queue.length == 0 ? "Nothing queued after this" : "Up next";
+                    text: Linked.partial ? "Queue pending" : Player.queue.length == 0 ? "Nothing queued after this" : "Up next";
                     color: Theme.muted;
                     font-size: 13px;
                     font-weight: 600;
