@@ -926,24 +926,31 @@ impl LiveDevice {
         session.peers.iter().map(|(place, peer)| {
             let id = LivePeer { line: session.line, place: *place, device: peer.device };
             let live = authorized(id, now_ms);
-            let heard = peer.state.as_ref();
             let summary = summary.as_ref().filter(|summary| live && summary.peer == id);
-            let fresh = heard.filter(|heard| live && heard.fresh(now_ms));
+            let fresh = peer.state.as_ref().filter(|heard| live && heard.fresh(now_ms));
             let update = fresh.filter(|heard| heard.state.speaks != self.speaks())
                 .map_or_else(String::new, |heard| words::update_to_control(&peer.name, heard.state.speaks, self.here, false));
+            let display = summary.and(peer.display.as_ref());
+            // A late reply can still be within the freshness window after a bare Busy.
+            let fresh = fresh.filter(|heard| display.is_none_or(|display| {
+                let (generation, queue, _) = state_order(heard.state.against);
+                let (known_generation, known_queue, _) = state_order(display.against);
+                (generation, queue) >= (known_generation, known_queue)
+            }));
             LiveRow {
                 peer: id,
                 name: peer.device_name.clone(),
-                about: if let Some(summary) = summary {
+                about: if let Some(heard) = fresh {
+                    words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000)
+                } else if let Some(summary) = summary {
                     summary.about()
                 } else if live {
-                    fresh.map_or_else(|| words::LOOKING_FOR_IT.into(), |heard|
-                        words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000))
+                    words::LOOKING_FOR_IT.into()
                 } else {
                     words::NOT_HERE.into()
                 },
                 ready: fresh.is_some_and(|heard| heard.state.speaks == self.speaks()),
-                playing: summary.map_or_else(|| fresh.is_some_and(|heard| heard.state.playing), |summary| summary.playing),
+                playing: fresh.map_or_else(|| summary.is_some_and(|summary| summary.playing), |heard| heard.state.playing),
                 update,
             }
         }).collect()
