@@ -759,7 +759,7 @@ fn c46_key_frames_can_fill_two_inbound_ask_buckets_in_one_rolling_second() {
             let first = take_send(&mut key(controller, -1, 41, NOW + 100));
             sent_at[index].push(NOW + 100);
             let reply = apply(controller, &mut target, first, NOW + 105 + index as u64 * 3);
-            for key_index in 0..(40 / count) {
+            for key_index in 0..=(40 / count) {
                 let step = if key_index % 2 == 0 { 1 } else { -1 };
                 assert!(key(controller, step, 42 + key_index as u8, NOW + 150 + key_index as u64 * 50).is_empty());
             }
@@ -782,10 +782,12 @@ fn c46_key_frames_can_fill_two_inbound_ask_buckets_in_one_rolling_second() {
                 sent_at[lane].push(at + 2);
             }
         }
-        assert!(staged.iter().all(Option::is_none));
+        // Each controller can emit one more frame before learning the target
+        // has exhausted this second's bucket. Leave those frames in flight.
+        assert!(staged.iter().all(Option::is_some));
         assert_eq!(worst_second(&replies_at), 40);
         let controllers: Vec<_> = sent_at.iter().map(|frames| worst_second(frames)).collect();
-        assert_eq!(controllers, vec![40 / count; count]);
+        assert_eq!(controllers, vec![40 / count + 1; count]);
         eprintln!("C46 key-only {count} controller(s): rolling-second asks {controllers:?}, target answers 40");
     }
 }
