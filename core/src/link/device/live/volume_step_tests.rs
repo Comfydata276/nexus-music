@@ -182,7 +182,8 @@ fn c45_p46_three_fast_keys_each_apply_once_despite_a_delayed_full() {
     assert!(key(&mut controller, -1, 43, NOW + 12).is_empty());
     let look = look(&mut controller, &target, Want::Full, 33, NOW + 13);
     let delayed = take_send(&mut target.receive(&controller.own, look, NOW + 14));
-    for index in 0..3u64 {
+    let mut ended = Vec::new();
+    for index in 0..2u64 {
         let at = NOW + 15 + index * 4;
         let (line, again) = sent(copy_frame(&step));
         let answer = apply(&controller, &mut target, step, at);
@@ -190,11 +191,16 @@ fn c45_p46_three_fast_keys_each_apply_once_despite_a_delayed_full() {
         assert_eq!(body(&answer), body(&replay));
         if index == 0 { controller.receive(&target.own, copy_frame(&delayed), at + 2); }
         let mut effects = controller.receive(&target.own, answer, at + 3);
+        ended.extend(effects.iter().filter_map(|effect| match effect {
+            LiveEffect::Answered { id, answer: Some(LiveAnswer::Changed) } => Some(id.nonce),
+            _ => None,
+        }));
         assert!(controller.receive(&target.own, replay, at + 3).is_empty());
-        if index == 2 { break; }
+        if index == 1 { break; }
         step = take_send(&mut effects);
     }
-    assert_eq!(target.player.applies.len(), 3);
+    assert_eq!(ended, (41..44).map(nonce).collect::<Vec<_>>());
+    assert_eq!(target.player.applies.len(), 2);
     assert_volume(&target, 0.45);
 }
 
@@ -313,16 +319,24 @@ struct StepLedger {
     terminal: usize,
 }
 
+struct StagedKeys {
+    frame: LiveEffect,
+    nonces: Vec<Nonce>,
+}
+
 fn drain_generated_steps(
     controller: &mut Node,
     effects: Vec<LiveEffect>,
-    staged: &mut Option<LiveEffect>,
+    staged: &mut Option<StagedKeys>,
     ledger: &mut [StepLedger],
 ) {
     for effect in effects.into_iter().chain(controller.device.take_press_outcomes()) {
         let ended = match effect {
             send @ LiveEffect::Send { .. } => {
-                assert!(staged.replace(send).is_none());
+                let peer = controller.device.selected_peer().unwrap();
+                let sent = controller.device.peer(peer).unwrap().outgoing.as_ref().unwrap();
+                let nonces = sent.press_ids().map(|id| id.nonce).collect();
+                assert!(staged.replace(StagedKeys { frame: send, nonces }).is_none());
                 continue;
             }
             LiveEffect::Answered { id, .. } | LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => id.nonce,
@@ -349,11 +363,11 @@ fn c45_seeded_live_pairs_keep_the_step_and_c42_ledgers() {
         let mut answered = None;
         let mut ledger = Vec::new();
         for index in 0..40u8 {
-            let at = NOW + 20 + u64::from(index) * 4;
+            let at = NOW + 20 + u64::from(index) * 55;
             random ^= random << 13;
             random ^= random >> 7;
             random ^= random << 17;
-            let effects = match random % 8 {
+            let effects = match random % 9 {
                 0 | 1 | 2 => {
                     let id = index + 41;
                     ledger.push(StepLedger { nonce: nonce(id), applied: 0, terminal: 0 });
@@ -369,9 +383,8 @@ fn c45_seeded_live_pairs_keep_the_step_and_c42_ledgers() {
                     controller.receive(&target.own, answer, at + 2)
                 }
                 5 => {
-                    if let Some(request) = staged.take() {
+                    if let Some(StagedKeys { frame: request, nonces }) = staged.take() {
                         let command = body(&request);
-                        let nonce = sent(copy_frame(&request)).1.nonce;
                         let before = target.player.volume;
                         let presses_before = target.player.applies.len();
                         let mut incoming = target.receive(&controller.own, request, at);
@@ -381,11 +394,14 @@ fn c45_seeded_live_pairs_keep_the_step_and_c42_ledgers() {
                             take_send(&mut incoming)
                         };
                         if target.player.applies.len() > presses_before {
-                            let entry = ledger.iter_mut().find(|key| key.nonce == nonce).unwrap();
-                            entry.applied += 1;
-                            assert_eq!(entry.applied, 1, "seed {seed}, turn {index}, {entry:?}");
-                            let delta = command["with"]["count"].as_i64().unwrap() as f64 * 0.10;
-                            assert_volume(&target, (before + delta).clamp(0.0, 1.0));
+                            let count = command["with"]["count"].as_i64().unwrap();
+                            assert_eq!(count.unsigned_abs() as usize, nonces.len());
+                            for nonce in nonces {
+                                let entry = ledger.iter_mut().find(|key| key.nonce == nonce).unwrap();
+                                entry.applied += 1;
+                                assert_eq!(entry.applied, 1, "seed {seed}, turn {index}, {entry:?}");
+                            }
+                            assert_volume(&target, (before + count as f64 * 0.10).clamp(0.0, 1.0));
                         } else {
                             assert_volume(&target, before);
                         }
@@ -401,12 +417,13 @@ fn c45_seeded_live_pairs_keep_the_step_and_c42_ledgers() {
                         Vec::new()
                     }
                 }
-                _ => answered.as_ref().map_or_else(Vec::new, |response| controller.receive(&target.own, copy_frame(response), at)),
+                7 => answered.as_ref().map_or_else(Vec::new, |response| controller.receive(&target.own, copy_frame(response), at)),
+                _ => controller.poll(at),
             };
             drain_generated_steps(&mut controller, effects, &mut staged, &mut ledger);
         }
         controller.connected = false;
-        let effects = controller.poll(NOW + 200);
+        let effects = controller.poll(NOW + 2_500);
         drain_generated_steps(&mut controller, effects, &mut staged, &mut ledger);
         assert!(ledger.iter().all(|entry| entry.terminal == 1 && entry.applied <= 1), "seed {seed}, {ledger:?}");
         issued += ledger.len();
@@ -532,17 +549,15 @@ fn c45_r2_an_older_pause_refusal_keeps_the_c44_refresh_path() {
 }
 
 #[test]
-fn c45_late_step_bound_depends_on_each_press_deadline() {
-    let cases: [(u64, bool, &[u8], &[u8]); 3] = [
-        (0, false, &[41, 42, 43], &[44, 45]),
-        (7_000, false, &[41, 42, 43, 44], &[45]),
-        (0, true, &[41, 42, 43, 46], &[44, 45]),
-    ];
-    for (queued_at, fresh_press, expected_unknown, expected_expired) in cases {
+fn c46_late_notches_depend_on_each_press_deadline() {
+    // The first press can itself carry 16 notches. Following single keys
+    // saturate subsequent batches when their individual deadlines allow it.
+    let cases = [(0, false, 48, 3), (7_000, false, 64, 4), (0, true, 49, 4)];
+    for (queued_at, fresh_press, notches, count) in cases {
         let (mut controller, mut target) = stepped_pair();
         let start = NOW + 10;
-        let first = take_send(&mut key(&mut controller, -1, 41, start));
-        for id in 42..46 {
+        let first = take_send(&mut key(&mut controller, -16, 41, start));
+        for id in 42..106 {
             assert!(key(&mut controller, -1, id, start + queued_at).is_empty());
         }
         let mut late = vec![(0, first)];
@@ -550,7 +565,7 @@ fn c45_late_step_bound_depends_on_each_press_deadline() {
         for request in 1..=4 {
             let at = start + request * WAIT_MS;
             if fresh_press && request == 3 {
-                assert!(key(&mut controller, -1, 46, at - 1).is_empty());
+                assert!(key(&mut controller, -1, 106, at - 1).is_empty());
             }
             for effect in controller.poll(at) {
                 match effect {
@@ -560,20 +575,238 @@ fn c45_late_step_bound_depends_on_each_press_deadline() {
                 }
             }
         }
-        let count = expected_unknown.len();
-        assert_eq!(unknown, expected_unknown.iter().copied().map(nonce).collect::<Vec<_>>());
+        let ended_at = 42 + (if queued_at == 0 { 32 } else { 48 });
+        let expected = (41..ended_at).chain(fresh_press.then_some(106)).map(nonce).collect::<Vec<_>>();
+        assert_eq!(unknown, expected);
         assert_eq!(late.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
-            (0..count as u64).map(|index| index * WAIT_MS).collect::<Vec<_>>());
+            (0..count).map(|index| index * WAIT_MS).collect::<Vec<_>>());
         let expired: Vec<_> = controller.device.take_press_outcomes().into_iter().filter_map(|effect| match effect {
             LiveEffect::PressRefused { nonce, reason: PressRefusalReason::Expired, .. } => Some(nonce),
             _ => None,
         }).collect();
-        assert_eq!(expired, expected_expired.iter().copied().map(nonce).collect::<Vec<_>>());
+        assert_eq!(expired, (ended_at..106).map(nonce).collect::<Vec<_>>());
+        let mut delivered = 0;
         for (index, (_, ask)) in late.into_iter().enumerate() {
-            let at = start + 4 * WAIT_MS + 1_000 + 3 * index as u64;
+            let at = start + 4 * WAIT_MS + 1_000 + 4 * index as u64;
+            let copy = copy_frame(&ask);
+            delivered -= body(&ask)["with"]["count"].as_i64().unwrap();
             let response = apply(&controller, &mut target, ask, at);
-            assert!(controller.receive(&target.own, response, at + 2).is_empty());
+            let replay = take_send(&mut target.receive(&controller.own, copy, at + 2));
+            assert_eq!(body(&response), body(&replay));
+            assert!(controller.receive(&target.own, response, at + 3).is_empty());
         }
-        assert_volume(&target, 0.75 - count as f64 * 0.10);
+        assert_eq!(delivered, notches);
+        assert_eq!(target.player.applies.len(), count as usize);
     }
+}
+
+fn worst_second(frames: &[u64]) -> usize {
+    let mut start = 0;
+    frames.iter().enumerate().map(|(end, at)| {
+        while at - frames[start] >= 1_000 {
+            start += 1;
+        }
+        end - start + 1
+    }).max().unwrap_or(0)
+}
+
+fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, run_ms: u64) {
+    let (mut controller, mut target) = stepped_pair();
+    let from = controller.own.clone();
+    let selected = peer(controller.line, &target.own);
+    let watcher = peer(target.line, &controller.own);
+    let start = NOW + 100;
+    let mut frames = Vec::new();
+    let mut target_frames = Vec::new();
+    let mut step_frames = Vec::new();
+    let mut reads = 0;
+    let mut replies = BTreeMap::<u64, Vec<LiveEffect>>::new();
+    let mut keys = keys.iter().copied().enumerate().peekable();
+    let expected: Vec<_> = keys.clone().map(|(index, (_, count))| (nonce(41 + index as u8), count)).collect();
+    let mut outcomes = Vec::new();
+    let mut applied = Vec::new();
+    let mut last_generation = target.device.rule().generation();
+    for elapsed in 0..run_ms {
+        let at = start + elapsed;
+        let mut effects = Vec::new();
+        if elapsed % 30_000 == 0 {
+            frames.push(at);
+            target_frames.push(at);
+        }
+        while keys.peek().is_some_and(|(_, (due, _))| *due == elapsed) {
+            let (index, (_, count)) = keys.next().unwrap();
+            effects.extend(key(&mut controller, count, 41 + index as u8, at));
+        }
+        for reply in replies.remove(&at).unwrap_or_default() {
+            effects.extend(controller.receive(&target.own, reply, at));
+        }
+        if controller.device.next_deadline_ms().is_some_and(|deadline| deadline <= at) {
+            effects.extend(controller.poll(at));
+        }
+        for (peer, want) in controller.device.looks_due(at) {
+            let effect = controller.turn(at, |device, turn| device.ask(peer, LiveAsk::Look(want), nonce(250), turn));
+            effects.extend(effect);
+        }
+        for (peer, want) in target.device.looks_due(at) {
+            if let Some(ask) = target.turn(at, |device, turn| device.ask(peer, LiveAsk::Look(want), nonce(251), turn)) {
+                target_frames.push(at);
+                let answer = take_send(&mut controller.receive(&target.own, ask, at));
+                frames.push(at);
+                target.receive(&from, answer, at);
+            }
+        }
+        for effect in effects.into_iter().chain(controller.device.take_press_outcomes()) {
+            match effect {
+                LiveEffect::Send { .. } => {
+                    frames.push(at);
+                    let count = body(&effect)["with"]["count"].as_i64().map(|count| count as i8);
+                    let due = if count.is_some() {
+                        step_frames.push(at);
+                        if step_frames.len() == 1 { at + first_answer_ms } else { at + 10 }
+                    } else {
+                        reads += 1;
+                        at + 10
+                    };
+                    for effect in target.receive(&from, effect, at) {
+                        match effect {
+                            LiveEffect::Work { id, .. } => {
+                                let reply = take_send(&mut target.finish(id, at));
+                                applied.extend(std::iter::repeat_n(count.unwrap().signum(), count.unwrap().unsigned_abs() as usize));
+                                target_frames.push(at);
+                                replies.entry(due).or_default().push(reply);
+                            }
+                            reply @ LiveEffect::Send { .. } => {
+                                target_frames.push(at);
+                                replies.entry(due).or_default().push(reply);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                LiveEffect::Answered { id, answer: Some(LiveAnswer::Changed | LiveAnswer::AlreadySo) } => outcomes.push(id.nonce),
+                LiveEffect::Answered { answer: Some(answer), .. } => panic!("{label}: {answer:?}"),
+                LiveEffect::PressRefused { reason, .. } => panic!("{label}: {reason:?}"),
+                LiveEffect::PressOutcomesLost | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => panic!("{label}: {effect:?}"),
+                _ => {}
+            }
+        }
+        // A normal player publication on the target's tick, in addition to answers.
+        let generation = target.device.rule().generation();
+        if elapsed % 250 == 0 && last_generation != generation {
+            last_generation = generation;
+            let notice = target.turn(at, |device, turn| device.publish(watcher, nonce(252), Want::Brief, turn)).unwrap();
+            target_frames.push(at);
+            replies.entry(at + 10).or_default().push(notice);
+        }
+    }
+    let peak = worst_second(&frames);
+    let target_peak = worst_second(&target_frames);
+    let step_peak = worst_second(&step_frames);
+    eprintln!("C46 {label}: rolling-second frames controller={peak}, target={target_peak}, step={step_peak}; steps={}, looks={reads}", step_frames.len());
+    assert!(peak <= 12 && target_peak <= 13, "{label}: controller {peak}, target {target_peak}");
+    assert!(step_peak <= 7, "{label}: {step_peak} step frames");
+    assert_eq!(outcomes, expected.iter().map(|(nonce, _)| *nonce).collect::<Vec<_>>(), "{label}");
+    assert_eq!(applied, expected.iter().map(|(_, count)| *count).collect::<Vec<_>>(), "{label}");
+    let volume = expected.iter().fold(0.75_f64, |level, (_, count)| (level + f64::from(*count) * 0.10).clamp(0.0, 1.0));
+    assert_volume(&target, volume);
+    let at = start + run_ms;
+    let (controller_volume, _) = controller.device.steering_volume(at, &|id, at| controller.authority(id, at)).unwrap();
+    assert!((controller_volume - volume).abs() < 1e-7, "{label}: {controller_volume} != {volume}");
+    assert!(controller.view(at).is_some_and(|view| view.peer == selected && !view.stale));
+    if label == "two-second hold" {
+        assert_eq!(reads, 0);
+        assert!(step_frames.len() >= 8);
+        assert!(step_frames.last().unwrap() - start <= 2_200);
+    }
+}
+
+#[test]
+fn c46_two_second_hold_leaves_headroom_on_the_line() {
+    c46_drive_keys("two-second hold", &(0..40).map(|index| (index * 50, -1)).collect::<Vec<_>>(), 10, 2_500);
+}
+
+#[test]
+fn c46_held_receipt_burst_and_alternating_keys_stay_ordered_and_below_the_limit() {
+    let held: Vec<_> = (0..34).map(|index| (index * 58, -1)).collect();
+    let burst = vec![(0, -1); 200];
+    let down: Vec<_> = (0..200).map(|index| (index * 50, -1)).collect();
+    let alternating: Vec<_> = (0..200).map(|index| (index * 50, if index % 2 == 0 { -1 } else { 1 })).collect();
+    c46_drive_keys("first receipt held", &held, 2_200, 3_500);
+    c46_drive_keys("200-key burst", &burst, 10, 4_000);
+    c46_drive_keys("ten-second hold", &down, 10, 11_000);
+    c46_drive_keys("ten-second alternating", &alternating, 10, 38_000);
+}
+
+#[test]
+fn c46_grouped_keys_share_refusal_or_failed_delivery_without_affecting_the_next_key() {
+    for delivered in [false, true] {
+        let (mut controller, mut target) = stepped_pair();
+        let first = take_send(&mut key(&mut controller, -1, 41, NOW + 10));
+        assert!(key(&mut controller, -1, 42, NOW + 11).is_empty());
+        assert!(key(&mut controller, -1, 43, NOW + 12).is_empty());
+        let reply = apply(&controller, &mut target, first, NOW + 13);
+        let group = take_send(&mut controller.receive(&target.own, reply, NOW + 15));
+        assert_eq!(body(&group)["with"]["count"], -2);
+        let (line_id, message) = sent(copy_frame(&group));
+        assert!(key(&mut controller, 1, 44, NOW + 16).is_empty());
+        let effects = if delivered {
+            target.player.facts.can_set_volume = false;
+            let refusal = take_send(&mut target.receive(&controller.own, group, NOW + 17));
+            controller.receive(&target.own, refusal, NOW + 18)
+        } else {
+            controller.turn(NOW + 18, |device, turn| device.delivery_on_turn(line_id, line::Reply {
+                to: message.to, nonce: message.nonce, delivery: line::Delivery::NotDelivered,
+            }, turn))
+        };
+        let ended = effects.iter().filter_map(|effect| match effect {
+            LiveEffect::NotDelivered(id) if !delivered => Some(id.nonce),
+            LiveEffect::Answered { id, answer: Some(LiveAnswer::Refused(Why::Cannot)) } if delivered => Some(id.nonce),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(ended, [nonce(42), nonce(43)]);
+        assert!(controller.device.take_press_outcomes().is_empty());
+        assert_volume(&target, 0.65);
+        target.player.facts.can_set_volume = true;
+        if delivered {
+            assert!(controller.device.looks_due(NOW + 500).is_empty());
+            assert_eq!(controller.device.looks_due(NOW + 1_003), [(peer(controller.line, &target.own), Want::Full)]);
+            let read = look(&mut controller, &target, Want::Full, 33, NOW + 1_012);
+            let reply = take_send(&mut target.receive(&controller.own, read, NOW + 1_013));
+            let next = take_send(&mut controller.receive(&target.own, reply, NOW + 1_014));
+            assert_eq!(sent(copy_frame(&next)).1.nonce, nonce(44));
+            apply(&controller, &mut target, next, NOW + 1_015);
+            assert_volume(&target, 0.75);
+        } else {
+            let next = take_send(&mut controller.poll(NOW + 10 + STEP_SEND_MS));
+            assert_eq!(sent(copy_frame(&next)).1.nonce, nonce(44));
+            apply(&controller, &mut target, next, NOW + 11 + STEP_SEND_MS);
+            assert_volume(&target, 0.75);
+        }
+    }
+}
+
+#[test]
+fn c46_retiring_a_full_key_queue_reports_every_waiting_nonce() {
+    let (mut controller, _) = stepped_pair();
+    let _held = take_send(&mut key(&mut controller, -1, 41, NOW + 10));
+    let unique = |index: usize| {
+        let mut bytes = [255; line::PLACE_BYTES];
+        bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+        Nonce::from_bytes(bytes)
+    };
+    for index in 0..=MOST_WAITING_STEPS {
+        let effects = controller.turn(NOW + 11, |device, turn| device.step_volume(-1, unique(index), turn));
+        assert!(effects.iter().all(|effect| matches!(effect, LiveEffect::Say(_))));
+    }
+    let refused = controller.device.take_press_outcomes();
+    assert!(matches!(&refused[..], [LiveEffect::PressRefused { nonce, reason: PressRefusalReason::QueueFull, .. }]
+        if *nonce == unique(MOST_WAITING_STEPS)));
+    let line = controller.line;
+    let effects = controller.device.close(line, NOW + 12);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Unknown(id) if id.nonce == nonce(41))));
+    let queued = controller.device.take_press_outcomes().into_iter().map(|effect| match effect {
+        LiveEffect::PressRefused { nonce, reason: PressRefusalReason::SelectionChanged, .. } => nonce,
+        _ => panic!("unexpected outcome: {effect:?}"),
+    }).collect::<Vec<_>>();
+    assert_eq!(queued, (0..MOST_WAITING_STEPS).map(unique).collect::<Vec<_>>());
 }

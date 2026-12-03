@@ -51,6 +51,7 @@ pub const MOST_PLACE: u64 = 100_000;
 pub const MOST_MESSAGE: usize = 210_000;
 /// The most a `do` may be for a command that takes little with it, and for an `add`.
 pub const MOST_SIMPLE: usize = 256;
+pub(super) const MOST_STEP_NOTCHES: i8 = 16;
 pub const MOST_ADD: usize = 4096;
 /// The most characters of a context: what the queue is of ("Harbour Lights").
 pub const MOST_CONTEXT: usize = 80;
@@ -294,7 +295,8 @@ impl Command {
     pub(in crate::link) fn read_volume_step(with: Option<&Value>) -> Option<Self> {
         let with = with?.as_object()?;
         Some(Self::VolumeStep {
-            count: with.get("count")?.as_i64().filter(|count| *count != 0 && (-16..=16).contains(count))? as i8,
+            count: with.get("count")?.as_i64().and_then(|count| i8::try_from(count).ok())
+                .filter(|count| *count != 0 && (-MOST_STEP_NOTCHES..=MOST_STEP_NOTCHES).contains(count))?,
         })
     }
 

@@ -12,7 +12,7 @@ Keep absolute `volume {to}`. On Changed or AlreadySo, Windows reads back the eff
 
 Bit 4 negotiates relative volume. A numbered step carries a signed notch count. The target checks authority and permission on the player turn and uses its own volume-key action at its live level. Windows uses the saved level and unmutes in either direction, like its Volume wheel. The phone uses the platform’s stream step. The cache retains the first result at the same place. An earlier refusal, lost delivery or timeout leaves independent queued keys waiting for their own turn and deadline. Keep legacy absolute volume for peers that do not confirm bit 4.
 
-With one command slot, eight waiting presses, a 12-second request timeout and a 30-second deadline from each key, up to three simultaneous requests can apply after timing out. The bound is four when every key is pressed before the first timeout. A key pressed at 7 seconds can still use the slot at 36 seconds. Continued fresh input can refill the queue. The phone contract gives the bound's derivation and the full integration rules. [Steer volume contract for the phone](steer-volume-phone-contract.md)
+C46 batches adjacent waiting keys of the same direction and paces sends. Each wire step carries up to 16 notches. There is one command slot, with a 12-second request timeout and a 30-second waiting deadline from each key. Up to three timed-out requests can apply from simultaneous keys, or four when every key is pressed before the first timeout. That is up to 48 or 64 notches, respectively. Continued fresh input can refill the queue. The phone contract gives the bounds and integration rules. [Steer volume contract for the phone](steer-volume-phone-contract.md)
 
 ## (ii) Song identity for the cover
 
