@@ -27,7 +27,7 @@ use crate::{
 };
 
 mod applied;
-use applied::{AppliedVolume, VolumeRun};
+use applied::AppliedVolume;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct LivePeer {
@@ -255,7 +255,6 @@ struct Peer {
     device_name: String,
     name: String,
     applied: AppliedVolume,
-    volume_run: VolumeRun,
     incoming: AskWindow,
     incoming_reads: AskWindow,
     last_sent: u64,
@@ -478,7 +477,6 @@ impl ChangedPress {
 enum PressAction {
     Command(Command, Purpose),
     AfterFull(Press),
-    VolumeSteps(f64),
     PlayHere(PlayerVersion),
 }
 
@@ -491,11 +489,7 @@ impl PressAction {
     }
 
     fn needs_full(&self) -> bool {
-        self.command().is_none() && !self.is_volume_step()
-    }
-
-    fn is_volume_step(&self) -> bool {
-        matches!(self, Self::VolumeSteps(_))
+        self.command().is_none()
     }
 
     /// A press that starts music: Play, a tapped song or list, `start`, a Jump to a song.
@@ -503,7 +497,7 @@ impl PressAction {
         match self {
             Self::Command(command, _) => starts(command),
             Self::AfterFull(press) => matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_)),
-            Self::PlayHere(_) | Self::VolumeSteps(_) => false,
+            Self::PlayHere(_) => false,
         }
     }
 
@@ -871,9 +865,6 @@ impl LiveDevice {
     fn drop_waiting_for(peer: &mut Peer, out: &mut Vec<LiveEffect>, reply: Reply, outcomes: &mut PressOutcomes,
         target: LivePeer, reason: PressRefusalReason) {
         if !peer.pressed.is_empty() {
-            if peer.pressed.iter().any(|press| press.action.is_volume_step()) {
-                peer.volume_run.reset();
-            }
             out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, peer.pressed.len())));
             for press in peer.pressed.drain(..) {
                 outcomes.push(peer_press_refused(target, press.nonce, reason));
@@ -945,6 +936,14 @@ impl LiveDevice {
 
     fn authorized(&self, id: LivePeer, turn: &LiveTurn<'_>) -> bool {
         self.peer(id).is_some() && (turn.authorized)(id, turn.now_ms)
+    }
+
+    fn check_live_authority(&mut self, id: LivePeer, turn: &LiveTurn<'_>) -> bool {
+        let live = self.authorized(id, turn);
+        if !live && let Some(peer) = self.peer_mut(id) {
+            peer.revoke_applied();
+        }
+        live
     }
 
     pub fn selected_peer(&self) -> Option<LivePeer> {
@@ -1214,7 +1213,7 @@ impl LiveDevice {
     }
 
     pub fn publish(&mut self, target: LivePeer, nonce: Nonce, want: Want, turn: &mut LiveTurn<'_>) -> Option<LiveEffect> {
-        if want == Want::Queue || !self.authorized(target, turn) {
+        if want == Want::Queue || !self.check_live_authority(target, turn) {
             return None;
         }
         self.catch_up(turn);
@@ -1229,7 +1228,7 @@ impl LiveDevice {
         self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         let MarkedPeer { line, frame, decoded } = marked;
         let peer = LivePeer { line, place: frame.from, device: frame.device };
-        if !self.authorized(peer, turn) {
+        if !self.check_live_authority(peer, turn) {
             return Vec::new();
         }
         let id = |number| AskId { peer, number, nonce: frame.nonce };
@@ -1567,7 +1566,7 @@ impl LiveDevice {
             return Vec::new();
         }
         let starting = matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_));
-        let Some(target) = target.filter(|peer| self.authorized(*peer, turn)) else {
+        let Some(target) = target.filter(|peer| self.check_live_authority(*peer, turn)) else {
             // One-host mode: a start with no host to send it to is resolved under its own press.
             self.unsendable(nonce, Reply::NotDelivered, starting);
             self.refuse_missing_selection(view.map(|view| view.peer).or(target), nonce);
@@ -1637,28 +1636,6 @@ impl LiveDevice {
         self.enqueue_with_retry(target, PressAction::Command(command, Purpose::Command(name)), original, nonce, retry, turn)
     }
 
-    /// Queue signed hardware steps on the selected steer peer. The absolute
-    /// wire value is chosen only when the press can acquire the command slot.
-    pub fn step_volume(&mut self, count: i16, size: f64, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
-        let Some(target) = self.selected_peer() else {
-            self.refuse_missing_selection(None, nonce);
-            return Vec::new();
-        };
-        if self.one_host_mode() {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::RouteUnavailable);
-            return Vec::new();
-        }
-        if count == 0 || !size.is_finite() || size <= 0.0 || size > 1.0 {
-            if let Some((peer, outcomes)) = self.peer_with_outcomes(target) {
-                peer.drop_volume_steps(outcomes, target, PressRefusalReason::EarlierRefused);
-                peer.volume_run.reset();
-            }
-            self.refuse_press(Some(target), nonce, PressRefusalReason::InvalidInput);
-            return Vec::new();
-        }
-        self.enqueue(target, PressAction::VolumeSteps(f64::from(count) * size), None, nonce, turn)
-    }
-
     fn enqueue(&mut self, target: LivePeer, action: PressAction, original: Option<Against>, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
         self.enqueue_with_retry(target, action, original, nonce, None, turn)
     }
@@ -1688,8 +1665,7 @@ impl LiveDevice {
         };
         if let Some(command) = action.command().filter(|command| command.latest_only()) {
             peer.pressed.retain(|earlier| {
-                let keep = !earlier.action.is_volume_step()
-                    && earlier.action.command().is_none_or(|earlier| earlier.name() != command.name());
+                let keep = earlier.action.command().is_none_or(|earlier| earlier.name() != command.name());
                 if !keep {
                     outcomes.push(peer_press_refused(target, earlier.nonce, PressRefusalReason::Superseded));
                 }
@@ -1697,18 +1673,13 @@ impl LiveDevice {
             });
         }
         if peer.pressed.len() >= MOST_PRESSED {
-            if action.is_volume_step() {
-                peer.drop_volume_steps(outcomes, target, PressRefusalReason::EarlierRefused);
-                peer.volume_run.reset();
-            }
             let full = words::steering_presses_full(&peer.name);
             self.unsendable(nonce, Reply::Refused, starting);
             self.refuse_press(Some(target), nonce, PressRefusalReason::QueueFull);
             out.push(LiveEffect::Say(full));
             return out;
         }
-        let await_volume = peer.applied.confirmed()
-            && (action.is_volume_step() || matches!(action.command(), Some(Command::Volume { .. })));
+        let await_volume = peer.applied.confirmed() && matches!(action.command(), Some(Command::Volume { .. }));
         peer.pressed.push_back(Pressed {
             action, original, pressed_ms: turn.now_ms, nonce, until_ms: turn.now_ms.saturating_add(MOVE_MS),
             retry, discovery_requested: false, waiting_on_busy: false, await_volume,
@@ -1750,8 +1721,7 @@ impl LiveDevice {
         let (against, can_set_volume) = (heard.state.against, heard.state.can_set_volume);
         let name = peer.name.clone();
         while let Some(first) = peer.pressed.front() {
-            let step_base = peer.volume_run.base(&peer.applied);
-            if !peer.press_has_details(first, heard) {
+            if first.action.needs_full() && heard.view.is_none() {
                 return;
             }
             let press = peer.pressed.pop_front().unwrap();
@@ -1764,13 +1734,8 @@ impl LiveDevice {
                 continue;
             }
             let (starting, tapped) = (press.action.starts(), press.action.tapped());
-            let relative = press.action.is_volume_step();
             let (command, purpose) = match press.action {
                 PressAction::Command(command, purpose) => (command, purpose),
-                PressAction::VolumeSteps(delta) => {
-                    let to = (step_base.expect("the waiting press has a volume basis") + delta).clamp(0.0, 1.0);
-                    (Command::Volume { to }, Purpose::Command(name.clone()))
-                }
                 PressAction::AfterFull(input) => {
                     let Some(command) = heard.view.as_ref().and_then(|view| input.command(&view.player)) else {
                         out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
@@ -1790,11 +1755,6 @@ impl LiveDevice {
             if matches!(command, Command::Volume { .. }) && !can_set_volume {
                 out.push(LiveEffect::Say(words::remote_volume_unavailable(&name)));
                 outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::NoVolumePermission));
-                if relative {
-                    peer.drop_volume_steps(outcomes, target, PressRefusalReason::EarlierRefused);
-                    peer.volume_run.reset();
-                    return;
-                }
                 continue;
             }
             let ask = LiveAsk::Do { command, against };
@@ -1810,10 +1770,6 @@ impl LiveDevice {
                 Err(reason) => {
                     out.push(LiveEffect::Say(words::steering_presses_dropped(&name, 1)));
                     self.refuse_press(Some(target), press.nonce, reason);
-                    if relative && let Some((peer, outcomes)) = self.peer_with_outcomes(target) {
-                        peer.drop_volume_steps(outcomes, target, PressRefusalReason::EarlierRefused);
-                        peer.volume_run.reset();
-                    }
                 }
             }
             return;
@@ -2048,7 +2004,7 @@ impl LiveDevice {
 
     fn stage(&mut self, target: LivePeer, ask: LiveAsk, nonce: Nonce, purpose: Purpose, turn: &LiveTurn<'_>) -> Result<(AskId, LiveEffect), PressRefusalReason> {
         self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
-        if !self.authorized(target, turn) {
+        if !self.check_live_authority(target, turn) {
             return Err(PressRefusalReason::SelectionChanged);
         }
         let speaks = self.speaks();
@@ -2061,7 +2017,7 @@ impl LiveDevice {
             && matches!(ask, LiveAsk::Do { command: Command::Volume { .. }, .. });
         let fills_press = steer && peer.outgoing.is_none() && peer.pressed.front().is_some_and(|press| {
             (matches!(ask, LiveAsk::Look(Want::Full))
-                || matches!(ask, LiveAsk::Look(Want::Brief)) && !peer.press_needs_full(press))
+                || matches!(ask, LiveAsk::Look(Want::Brief)) && !press.action.needs_full())
                 && (press.waiting_on_busy || press_state_at(peer, press, turn.now_ms) <= turn.now_ms)
         });
         let (slot, last) = if purpose.reads() {
@@ -2301,11 +2257,6 @@ impl LiveDevice {
     }
 
     fn unsent(&mut self, sent: Sent, not_delivered: bool, out: &mut Vec<LiveEffect>) {
-        if matches!(sent.projection, Some((Command::Volume { .. }, _)))
-            && let Some(peer) = self.peer_mut(sent.id.peer)
-        {
-            peer.volume_run.reset();
-        }
         if !sent.purpose.reads() {
             self.resolved_press(sent.id.nonce, sent.id.peer.device, if not_delivered { Reply::NotDelivered } else { Reply::NoAnswer },
                 sent.starts, sent.tapped.clone());
@@ -2429,39 +2380,19 @@ impl LiveDevice {
             if let Some(state) = state.filter(|state| matches!((want, &state.full, &state.queue),
                 (Want::Brief, None, None) | (Want::Full, Some(_), None)))
             {
-                let mut measured = false;
                 if *want == Want::Full {
-                    measured = match state.applied {
+                    match state.applied {
                         Some(AppliedState::Confirmed { sample, .. }) if confirmed_offer => {
-                            self.observe_volume(id.peer, &state, sample, state.full.as_ref().unwrap().volume, false)
+                            self.observe_volume(id.peer, &state, sample, state.full.as_ref().unwrap().volume);
                         }
                         Some(AppliedState::Volume { sample, volume }) => {
-                            self.observe_volume(id.peer, &state, sample, volume, false)
+                            self.observe_volume(id.peer, &state, sample, volume);
                         }
-                        _ => false,
-                    };
+                        _ => {}
+                    }
                 }
-                let full_level = state.full.as_ref().map(|full| (state.against, full.volume));
                 let refreshed = self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, None);
                 if *want == Want::Full {
-                    if let Some((peer, outcomes)) = self.peer_with_outcomes(id.peer) {
-                        if measured
-                            && let Some((_, requested)) = peer.volume_run.wait_for_read_after.take_if(|(after, _)| id.number.get() > *after)
-                            && peer.applied.level.is_some_and(|level| volume_changed(requested, level))
-                        {
-                            peer.drop_volume_steps(outcomes, id.peer, PressRefusalReason::Superseded);
-                        }
-                        if refreshed && !peer.applied.confirmed()
-                            && let Some((against, level)) = full_level
-                        {
-                            let previous = peer.volume_run.base(&peer.applied);
-                            peer.volume_run.full = Some((against, level));
-                            peer.volume_run.requested = None;
-                            if !peer.volume_is_outstanding() && previous.is_some_and(|old| volume_changed(old, level)) {
-                                peer.drop_volume_steps(outcomes, id.peer, PressRefusalReason::Superseded);
-                            }
-                        }
-                    }
                     self.retry_changed_press(id, refreshed, turn, &mut out);
                 }
                 let steered = self.selected_peer() == Some(id.peer);
@@ -2540,13 +2471,6 @@ impl LiveDevice {
                 }
             }
         }
-        let sent_volume = match sent.projection.as_ref() {
-            Some((Command::Volume { to }, _)) if steer => Some(*to),
-            _ => None,
-        };
-        let answered_version = state.as_ref().map(|state| state.against);
-        let mut measured_receipt = false;
-        let mut measured_sample = None;
         if let Some(state) = state.filter(|_| !refresh) {
             let sample = state.applied;
             let confirmed = sent.projection.filter(|(command, before)| {
@@ -2567,12 +2491,9 @@ impl LiveDevice {
             // and queue state still goes through the request-time fence below.
             if volume_receipt && self.selected_peer() == Some(id.peer)
                 && let Some(AppliedState::Volume { sample, volume }) = sample
+                && self.observe_volume(id.peer, &state, sample, volume)
             {
-                measured_sample = Some((sample, volume));
-                measured_receipt = self.observe_volume(id.peer, &state, sample, volume, true);
-                if measured_receipt {
-                    out.push(LiveEffect::VolumeApplied { id, level: volume });
-                }
+                out.push(LiveEffect::VolumeApplied { id, level: volume });
             }
             let accepted = self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, confirmed);
             // The steered device moved on past the full view shown (a Next, a Play, a Pause):
@@ -2613,35 +2534,6 @@ impl LiveDevice {
             peer.prompt_discovery(one_host);
         }
         if let Some((peer, outcomes)) = self.peer_with_outcomes(id.peer) {
-            if let Some(requested) = sent_volume {
-                if outcome != Outcome::Done {
-                    peer.volume_run.reset();
-                } else if sent.await_volume && peer.applied.confirmed() {
-                    // A later sample can already be here while the receipt is
-                    // still in flight. Preserve it and end the run if it differs.
-                    if !measured_receipt {
-                        if let Some((sample, volume)) = measured_sample
-                            && peer.applied.is_newer_than(sample, answered_version)
-                        {
-                            if peer.applied.level.is_some_and(|level| volume_changed(level, volume)) {
-                                peer.drop_volume_steps(outcomes, id.peer, PressRefusalReason::Superseded);
-                            }
-                        } else {
-                            peer.volume_run.wait_for_read_after = Some((peer.last_read, requested));
-                            peer.owe_after_command(turn.now_ms);
-                        }
-                    }
-                } else if peer.volume_run.full.is_some_and(|(version, _)| {
-                    answered_version.is_some_and(|answer| player_order(version) > player_order(answer))
-                }) {
-                    peer.volume_run.reset();
-                    peer.drop_volume_steps(outcomes, id.peer, PressRefusalReason::Superseded);
-                } else {
-                    // Same fallback as the legacy key path: a successful
-                    // absolute request is provisional until a later Full.
-                    peer.volume_run.requested = Some(requested);
-                }
-            }
             if outcome != Outcome::Done && one_host {
                 // One-host mode: a start waiting behind this refused command is its own press,
                 // not part of the refusal; it is kept, and sent on fresh state (review MUST 5).
@@ -2732,21 +2624,14 @@ impl LiveDevice {
     // Equal-version frames from a peer arrive in the order it sent them. A notice can
     // update the audible state without changing the generation (e.g. after buffering).
     // Only a correlated reply can renew command evidence or establish a Full view.
-    fn observe_volume(&mut self, id: LivePeer, state: &LiveState, sample: u64, level: f64, receipt: bool) -> bool {
+    fn observe_volume(&mut self, id: LivePeer, state: &LiveState, sample: u64, level: f64) -> bool {
         if state.speaks != SPEAKS {
             return false;
         }
-        let Some((peer, outcomes)) = self.peer_with_outcomes(id) else { return false };
-        let previous = peer.applied.level;
-        let accepted = peer.applied.confirmed()
+        let Some(peer) = self.peer_mut(id) else { return false };
+        peer.applied.confirmed()
             && peer.last_state().is_none_or(|last| player_order(state.against) >= player_order(last.against))
-            && peer.applied.heard(sample, state.against, level, state.can_set_volume);
-        if accepted && !receipt && !peer.volume_is_outstanding() && peer.volume_run.wait_for_read_after.is_none()
-            && previous.is_some_and(|old| volume_changed(old, level))
-        {
-            peer.drop_volume_steps(outcomes, id, PressRefusalReason::Superseded);
-        }
-        accepted
+            && peer.applied.heard(sample, state.against, level, state.can_set_volume)
     }
 
     fn notice_state(&mut self, id: LivePeer, state: &LiveState, now_ms: u64) {
@@ -2754,7 +2639,7 @@ impl LiveDevice {
         let steer = !self.one_host_mode();
         let speaks = self.speaks();
         if steer && selected && let Some(AppliedState::Volume { sample, volume }) = state.applied {
-            self.observe_volume(id, state, sample, volume, false);
+            self.observe_volume(id, state, sample, volume);
         }
         let Some(peer) = self.peer_mut(id) else { return };
         let against = state.against;
@@ -3159,6 +3044,7 @@ impl LiveDevice {
                 if live {
                     peer.expire_full_wait(now);
                 } else {
+                    peer.revoke_applied();
                     peer.full_wait = None;
                 }
                 let sent = peer.outgoing.take_if(|sent| !live || now >= sent.until_ms);
@@ -3406,7 +3292,7 @@ fn look_spacing(target: &Peer, last: Option<u64>) -> u64 {
 
 fn press_state_at(target: &Peer, press: &Pressed, now_ms: u64) -> u64 {
     target.state.as_ref().filter(|heard| heard.since_ms <= now_ms
-        && target.press_has_details(press, heard))
+        && (!press.action.needs_full() || heard.view.is_some()))
         .map_or(now_ms, |heard| heard.since_ms.saturating_add(FRESH_MS))
 }
 
@@ -3476,34 +3362,24 @@ fn peer_press_refused(peer: LivePeer, nonce: Nonce, reason: PressRefusalReason) 
 }
 
 impl Peer {
-    fn volume_is_outstanding(&self) -> bool {
-        self.outgoing.as_ref().is_some_and(|sent| matches!(sent.projection, Some((Command::Volume { .. }, _))))
-    }
-
-    fn press_needs_full(&self, press: &Pressed) -> bool {
-        if press.action.is_volume_step() {
-            self.volume_run.base(&self.applied).is_none()
-        } else {
-            press.action.needs_full()
+    fn revoke_applied(&mut self) {
+        if let Some(sent) = &mut self.outgoing {
+            sent.await_volume = false;
         }
-    }
-
-    fn press_has_details(&self, press: &Pressed, heard: &Heard) -> bool {
-        if press.action.is_volume_step() {
-            self.volume_run.base(&self.applied).is_some()
-        } else {
-            !press.action.needs_full() || heard.view.is_some()
+        if self.applied.revoke() {
+            // Keep request numbers fenced without replaying an old grant or sample.
+            self.incoming_reads.map_answer(|payload| {
+                let mut state = LiveState::read(payload)?;
+                state.applied.take()?;
+                state.payload()
+            });
+            self.incoming.map_answer(|payload| {
+                let (answer, state) = LiveAnswer::read_with_state(payload)?;
+                let mut state = state?;
+                state.applied.take()?;
+                answer.encode(Some(&state))
+            });
         }
-    }
-
-    fn drop_volume_steps(&mut self, outcomes: &mut PressOutcomes, target: LivePeer, reason: PressRefusalReason) {
-        self.pressed.retain(|press| {
-            if !press.action.is_volume_step() {
-                return true;
-            }
-            outcomes.push(peer_press_refused(target, press.nonce, reason));
-            false
-        });
     }
 
     fn discard_obsolete_look(&mut self, outcomes: &mut PressOutcomes) {
@@ -3589,7 +3465,7 @@ impl Peer {
 
     fn new(place: &line::Place) -> Self {
         Self {
-            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(), volume_run: VolumeRun::default(),
+            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(),
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, discovery_prompted: false, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
             display: None, full_wait: None, full_delays: VecDeque::new(), unresolved: Vec::new(),
@@ -3600,10 +3476,6 @@ impl Peer {
 /// A command that starts music, for the resolution of a follower's press (4.6).
 fn starts(command: &Command) -> bool {
     matches!(command, Command::Play | Command::PlayThis(_) | Command::Start | Command::Jump { .. })
-}
-
-fn volume_changed(old: f64, level: f64) -> bool {
-    (old - level).abs() > 0.00001
 }
 
 fn player_order(against: Against) -> (u64, u64) {

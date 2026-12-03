@@ -34,6 +34,17 @@ impl AppliedVolume {
         matches!(self.support, Support::Confirmed)
     }
 
+    /// Keep the one-probe limit for a place that has never confirmed support.
+    pub fn revoke(&mut self) -> bool {
+        let served = self.serving;
+        let support = match self.support {
+            Support::Offered { .. } | Support::Legacy => Support::Legacy,
+            Support::Unclassified | Support::Confirmed => Support::Unclassified,
+        };
+        *self = Self { support, ..Self::default() };
+        served
+    }
+
     /// The offer outlives the read slot. Its reply can establish support but
     /// still be too old to establish any player state.
     pub fn classify(&mut self, id: AskId, applied: Option<AppliedState>, known: u64) -> bool {
@@ -58,11 +69,6 @@ impl AppliedVolume {
         self.can_set = can_set;
         true
     }
-
-    pub fn is_newer_than(&self, sample: u64, against: Option<Against>) -> bool {
-        self.latest.is_some_and(|(latest, version)| latest > sample
-            && against.is_some_and(|answered| player_order(version) >= player_order(answered)))
-    }
 }
 
 fn accepted_mask(mask: u64, offered: u64, known: u64) -> u64 {
@@ -79,32 +85,5 @@ mod tests {
         assert_eq!(accepted_mask(0b1010, 0b0011, 0b0111), 0b0010);
         assert_eq!(accepted_mask(0b1101, 0b0011, 0b0111), 0);
         assert_eq!(accepted_mask(0b1000, 0b0011, 0b0111), 0);
-    }
-}
-
-/// A legacy absolute success is provisional until a real Full replaces it.
-/// A negotiated success without a trustworthy sample waits for a newer Full.
-#[derive(Debug, Default)]
-pub(super) struct VolumeRun {
-    pub full: Option<(Against, f64)>,
-    pub requested: Option<f64>,
-    pub wait_for_read_after: Option<(u64, f64)>,
-}
-
-impl VolumeRun {
-    pub fn reset(&mut self) {
-        self.requested = None;
-        self.wait_for_read_after = None;
-    }
-
-    pub fn base(&self, applied: &AppliedVolume) -> Option<f64> {
-        if self.wait_for_read_after.is_some() {
-            return None;
-        }
-        if applied.confirmed() {
-            applied.level
-        } else {
-            self.requested.or_else(|| self.full.map(|(_, level)| level))
-        }
     }
 }
