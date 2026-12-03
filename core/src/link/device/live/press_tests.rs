@@ -2,7 +2,7 @@ use super::*;
 
 fn refused(node: &mut Node, target: LivePeer, key: Nonce, reason: PressRefusalReason) {
     let outcomes = node.device.take_press_outcomes();
-    assert!(matches!(&outcomes[..], [LiveEffect::PressRefused { peer: Some(peer), line: Some(line), nonce, reason: actual }]
+    assert!(matches!(&outcomes[..], [LiveEffect::PressRefused { peer: Some(peer), line: Some(line), nonce, reason: actual, .. }]
         if *peer == target && *line == target.line && *nonce == key && *actual == reason), "{outcomes:?}");
     assert!(node.device.take_press_outcomes().is_empty());
 }
@@ -109,7 +109,7 @@ fn a_press_without_any_line_still_resolves_under_its_nonce() {
     assert!(matches!(&device.press(None, Press::Volume(0.4), key, &turn)[..],
         [LiveEffect::Say(s)] if s == words::NOT_HERE));
     assert!(matches!(&device.take_press_outcomes()[..],
-        [LiveEffect::PressRefused { peer: None, line: None, nonce, reason: PressRefusalReason::NoSelection }] if *nonce == key));
+        [LiveEffect::PressRefused { peer: None, line: None, nonce, reason: PressRefusalReason::NoSelection, .. }] if *nonce == key));
     assert!(device.close(NEW_LINE, NOW).is_empty());
     device.play_here(nonce(100), &mut turn);
     assert!(matches!(&device.take_press_outcomes()[..],
@@ -189,7 +189,7 @@ impl PressLedger {
                     *phase = PressPhase::Ended;
                 }
             }
-            LiveEffect::PressRefused { peer, line, nonce, reason } => {
+            LiveEffect::PressRefused { peer, line, nonce, reason, .. } => {
                 let (expected, phase) = self.presses.get_mut(nonce).expect("refused a nonce never given as a press");
                 assert!(*phase == PressPhase::Waiting, "invalid pre-stage refusal: {effect:?}");
                 assert!(matches!(expected, ExpectedPress::Remote { peer: target, line: expected_line, refusal }
@@ -313,7 +313,7 @@ fn c42_r2_held_press_never_inherits_an_unopened_lines_identity() {
     assert!(matches!(&out[..], [LiveEffect::Say(s)] if s == words::NOT_HERE));
     let outcomes = controller.device.take_press_outcomes();
     assert!(matches!(&outcomes[..],
-        [LiveEffect::PressRefused { peer: None, line: Some(line), nonce, reason: PressRefusalReason::SelectionChanged }]
+        [LiveEffect::PressRefused { peer: None, line: Some(line), nonce, reason: PressRefusalReason::SelectionChanged, .. }]
         if *line == target.line && *nonce == key), "{outcomes:?}");
 
     let new_line = LineId { line_generation: NEW_LINE.line_generation + 1, ..NEW_LINE };

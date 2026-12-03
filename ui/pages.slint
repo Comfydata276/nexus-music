@@ -1569,7 +1569,7 @@ export component NowPlayingPage inherits Rectangle {
     property <length> art: clamp(min(self.height - 250px, (self.wide ? self.width * 0.42 : self.width) - 96px), 140px, 520px);
 
     if !Player.has-track: Text {
-        text: "Nothing is playing";
+        text: Linked.following-host ? "No host track to show" : "Nothing is playing";
         color: Theme.muted;
         font-family: Theme.display;
         font-size: 24px;
@@ -1675,7 +1675,7 @@ export component NowPlayingPage inherits Rectangle {
                 spacing: 4px;
 
                 Text {
-                    text: Linked.partial ? "Queue pending" : Player.queue.length == 0 ? "Nothing queued after this" : "Up next";
+                    text: Linked.partial ? (Linked.one-host ? "Host queue unavailable" : "Queue pending") : Player.queue.length == 0 ? "Nothing queued after this" : "Up next";
                     color: Theme.muted;
                     font-size: 13px;
                     font-weight: 600;

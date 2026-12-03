@@ -518,7 +518,7 @@ impl LiveDevice {
             && let Some((&place, peer)) = session.peers.iter_mut().find(|(_, peer)| peer.device == old)
         {
             let target = LivePeer { line: session.line, place, device: old };
-            Self::drop_waiting_for(peer, &mut Vec::new(), Reply::Refused, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged);
+            Self::drop_waiting_for(peer, None, Reply::Refused, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged);
             self.resolve_dropped();
         }
         match found {
@@ -1016,9 +1016,6 @@ impl LiveDevice {
         let Shown::There { device, .. } = self.host_rule()?.shown() else { return None };
         let selected = self.selected_peer().filter(|peer| peer.device == device && authorized(*peer, now_ms))?;
         let display = self.peer(selected)?.display.as_ref()?;
-        if now_ms.saturating_sub(display.since_ms) >= FRESH_MS {
-            return None;
-        }
         let full_covers = self.fresh_selected(now_ms, authorized).is_some_and(|heard| {
             heard.view.is_some() && match state_order(heard.state.against).cmp(&state_order(display.against)) {
                 std::cmp::Ordering::Greater => true,
@@ -1026,7 +1023,10 @@ impl LiveDevice {
                 std::cmp::Ordering::Less => false,
             }
         });
-        (!full_covers).then(|| display.summary.clone())
+        (!full_covers).then(|| SteeringSummary {
+            playing: display.summary.playing && now_ms.saturating_sub(display.since_ms) < FRESH_MS,
+            ..display.summary.clone()
+        })
     }
 
     /// Where a press here goes, in one-host mode; None in steer mode.

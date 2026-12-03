@@ -1165,6 +1165,9 @@ impl Controller {
             mini.set_steering(linked.get_steering());
             mini.set_awaiting_full(linked.get_awaiting_full());
             mini.set_transport_waiting(linked.get_transport_waiting());
+            mini.set_following_host(linked.get_following_host());
+            mini.set_held_reason(linked.get_held_reason());
+            mini.set_press_notice(self.host_press_toast().into());
             mini.set_device_line(linked.get_device_line());
             mini.set_dimmed(linked.get_dimmed());
             mini.set_starred(track.starred);
@@ -1176,6 +1179,9 @@ impl Controller {
         }
         mini.set_steering("".into());
         mini.set_awaiting_full(false);
+        mini.set_following_host(false);
+        mini.set_held_reason("".into());
+        mini.set_press_notice("".into());
         mini.set_transport_waiting("".into());
         mini.set_device_line("".into());
         mini.set_dimmed(false);

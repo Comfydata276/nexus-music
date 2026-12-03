@@ -503,6 +503,7 @@ export global Linked {
     in property <string> device-line;
     // `HostView.dim`: the transport and strip are held while waiting for a connection.
     in property <bool> dimmed;
+    in property <bool> following-host;
     in property <string> held-reason;
     // Connect's top: another device's row while it is the host (name empty otherwise), or,
     // with nobody the host, `HostView.nothing_playing` and `plays_here`.
@@ -571,6 +572,7 @@ export global Player {
     callback previous();
     callback seek(seconds: float);
     callback set-volume(volume: float);
+    callback change-volume(delta: float);
     callback toggle-mute();
     // Jump forwards or back by this many seconds.
     callback seek-by(seconds: float);

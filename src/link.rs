@@ -13,7 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressRefusalReason, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Entry, Full, Handed, LiveAsk, Want},
     news::News,
@@ -79,19 +79,32 @@ fn nonce() -> Option<Nonce> {
     Some(Nonce::from_bytes(bytes))
 }
 
-struct LinkDevice(RefCell<LiveDevice>);
+struct LinkDevice {
+    core: RefCell<LiveDevice>,
+    outcomes: RefCell<Vec<LiveEffect>>,
+    follows: bool,
+}
 
 impl LinkDevice {
     fn new(device: LiveDevice) -> Self {
-        Self(RefCell::new(device))
+        let follows = device.host_rule().is_some();
+        Self { core: RefCell::new(device), outcomes: RefCell::default(), follows }
+    }
+
+    fn advance_host_view(&self, now_ms: u64) {
+        let expired = self.core.borrow().host_rule().and_then(HostRule::held_view_deadline)
+            .is_some_and(|at| now_ms >= at);
+        if expired {
+            self.borrow_mut().host_tick(now_ms);
+        }
     }
 
     fn borrow(&self) -> Ref<'_, LiveDevice> {
-        self.0.borrow()
+        self.core.borrow()
     }
 
     fn try_borrow(&self) -> Result<Ref<'_, LiveDevice>, BorrowError> {
-        self.0.try_borrow()
+        self.core.try_borrow()
     }
 
     fn borrow_mut(&self) -> LinkDeviceTurn<'_> {
@@ -99,13 +112,12 @@ impl LinkDevice {
     }
 
     fn try_borrow_mut(&self) -> Result<LinkDeviceTurn<'_>, BorrowMutError> {
-        self.0.try_borrow_mut().map(LinkDeviceTurn)
+        self.core.try_borrow_mut().map(|core| LinkDeviceTurn(core, self.follows.then_some(&self.outcomes)))
     }
 }
 
-/// Windows ignores the press outcomes. Drain at the end of every mutable
-/// device access, including calls outside the ordinary player turn.
-struct LinkDeviceTurn<'a>(RefMut<'a, LiveDevice>);
+/// Drain every mutable access, including a judge's word with no regular effects.
+struct LinkDeviceTurn<'a>(RefMut<'a, LiveDevice>, Option<&'a RefCell<Vec<LiveEffect>>>);
 
 impl Deref for LinkDeviceTurn<'_> {
     type Target = LiveDevice;
@@ -126,6 +138,9 @@ impl Drop for LinkDeviceTurn<'_> {
         let outcomes = self.0.take_press_outcomes();
         debug_assert!(!outcomes.iter().any(|effect| matches!(effect, LiveEffect::PressOutcomesLost)),
             "the Windows device access lost press outcomes");
+        if let Some(sink) = self.1 {
+            sink.borrow_mut().extend(outcomes);
+        }
     }
 }
 
@@ -153,6 +168,9 @@ pub(crate) struct Link {
     note_timer: slint::Timer,
     look_timer: slint::Timer,
     look_wake: Cell<Option<u64>>,
+    held_view_timer: slint::Timer,
+    held_view_wake: Cell<Option<u64>>,
+    host_presses: RefCell<HostPresses>,
     /// The signed-in account's last refusals, as lines for Diagnostics' linking part (C36),
     /// newest last; read from and written to that account's own file (`refusals_path`).
     refusals: RefCell<VecDeque<String>>,
@@ -231,6 +249,9 @@ impl Link {
             note_timer: slint::Timer::default(),
             look_timer: slint::Timer::default(),
             look_wake: Cell::new(None),
+            held_view_timer: slint::Timer::default(),
+            held_view_wake: Cell::new(None),
+            host_presses: RefCell::default(),
             refusals: RefCell::default(),
             refusals_file: RefCell::default(),
             line_refusal_seen: Cell::new(None),
@@ -483,6 +504,10 @@ impl Controller {
     }
 
     fn link_effects(self: &Rc<Self>, effects: Vec<LiveEffect>) {
+        if one_host() {
+            self.link.host_presses.borrow_mut().receipts(&effects);
+            self.link_show_press_outcomes();
+        }
         for effect in effects {
             match effect {
                 LiveEffect::Send { line, peer } => crate::nexus::send_link(LineEvent::Peer { line, peer }),
@@ -501,8 +526,12 @@ impl Controller {
                     let said = self.link.device.as_ref().and_then(|device| device.try_borrow_mut().ok().map(|mut device| device.said(&words)))
                         .unwrap_or_else(|| Said::plain(&words));
                     self.note_refusal(&said);
-                    self.say_link_note(&said);
-                    self.toast_note(words);
+                    if one_host() {
+                        self.link_host_notice(&said);
+                    } else {
+                        self.say_link_note(&said);
+                        self.toast_note(words);
+                    }
                 }
                 LiveEffect::ScopedRefusal(refusal) => {
                     if let Some((scope, _)) = crate::nexus::link_account()
@@ -648,6 +677,10 @@ impl Controller {
     }
 
     fn link_press_view(self: &Rc<Self>, view: Option<&RemoteView>, press: Press) {
+        if one_host() {
+            return self.link_user_host_press(host_press_name(press), |device, turn, nonce|
+                device.press_on_player(view, press, nonce, turn));
+        }
         let summary = self.link.shown_summary.borrow().clone();
         self.link_turn(|device, turn| {
             let press = match (&summary, press) {
@@ -671,6 +704,7 @@ impl Controller {
         match menu_remove(goes, self.link_controls_remote()) {
             MenuRemove::ToCore => self.link_press_view(Some(&view), Press::Remove(offset)),
             MenuRemove::Toast => self.toast(words::STEERING_VIEW_CHANGED),
+            MenuRemove::Nothing if one_host() => self.link_host_blocked("Remove from queue"),
             MenuRemove::Nothing => {}
         }
         true
@@ -731,17 +765,19 @@ impl Controller {
     }
 
     pub(crate) fn link_mute(self: &Rc<Self>) -> bool {
-        // One-host mode: mute is a transport press (held: it does nothing).
-        if one_host() && self.link_host_goes(Pressed::Transport) != Goes::Host {
-            return self.link_host_goes(Pressed::Transport) == Goes::Nowhere;
-        }
-        if !one_host() && !self.link_route_press() {
-            return false;
-        }
-        if self.link.shown_summary.borrow().is_some() {
-            return true;
-        }
-        let volume = self.link.shown.borrow().as_ref().map_or(0.0, |view| view.player.full.volume);
+        let volume = if one_host() {
+            let Some(view) = self.link_host_details("Mute") else { return false };
+            let Some(view) = view else { return true };
+            view.player.full.volume
+        } else {
+            if !self.link_route_press() {
+                return false;
+            }
+            if self.link.shown_summary.borrow().is_some() {
+                return true;
+            }
+            self.link.shown.borrow().as_ref().map_or(0.0, |view| view.player.full.volume)
+        };
         let new = if volume > 0.0 {
             self.link.volume_before_mute.set(Some(volume));
             0.0
@@ -749,6 +785,52 @@ impl Controller {
             self.link.volume_before_mute.take().unwrap_or(0.5)
         };
         self.link_press(Press::Volume(new))
+    }
+
+    /// A local control, or the command evidence for a host-relative control.
+    /// The inner None means the press was refused and explained.
+    fn link_host_details(self: &Rc<Self>, name: &str) -> Option<Option<RemoteView>> {
+        match self.link_host_goes(Pressed::Transport) {
+            Goes::Here => None,
+            Goes::Nowhere => {
+                self.link_host_blocked(name);
+                Some(None)
+            }
+            Goes::Host => {
+                let view = self.link.shown.borrow().clone().filter(|view| !view.stale
+                    && self.link.device.as_ref().and_then(|device| device.borrow().selected_peer()) == Some(view.peer));
+                if view.is_none() {
+                    self.say_host_press(format!("{name} wasn’t sent. The host’s player details were unavailable."));
+                }
+                Some(view)
+            }
+        }
+    }
+
+    pub(crate) fn link_host_seek_by(self: &Rc<Self>, seconds: f64) -> bool {
+        let Some(view) = self.link_host_details("Seek") else { return false };
+        if let Some(view) = view {
+            let duration = view.player.full.now.as_ref().map_or(0.0, |track| f64::from(track.duration as f32));
+            if duration > 0.0 {
+                let position = f64::from(view.player.position(crate::nexus::link_now_ms()) as f32);
+                self.link_press_view(Some(&view), Press::Seek((position + seconds).clamp(0.0, (duration - 1.0).max(0.0))));
+            } else {
+                self.say_host_press("Seek wasn’t sent. The host reported no seekable track.".into());
+            }
+        }
+        true
+    }
+
+    pub(crate) fn host_local_seek_unavailable(self: &Rc<Self>) {
+        self.say_host_press("Seek wasn’t applied. This computer has no seekable track.".into());
+    }
+
+    pub(crate) fn link_host_change_volume(self: &Rc<Self>, delta: f64) -> bool {
+        let Some(view) = self.link_host_details("Volume change") else { return false };
+        if let Some(view) = view {
+            self.link_press_view(Some(&view), Press::Volume(f64::from((view.player.full.volume as f32 + delta as f32).clamp(0.0, 1.0))));
+        }
+        true
     }
 
     pub(crate) fn link_add(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
@@ -910,7 +992,16 @@ impl Controller {
         // Another device chosen: what was said of the last choice is past.
         self.clear_link_note();
         let peer = self.link.rows.borrow().iter().find(|(place, _)| key == place).map(|(_, peer)| *peer);
-        let Some(peer) = peer else { return self.toast_note(words::STEERING_VIEW_CHANGED) };
+        let Some(peer) = peer else {
+            if one_host() {
+                return self.say_host_press(format!("{PLAY_THERE} wasn’t sent. That device is no longer listed."));
+            }
+            return self.toast_note(words::STEERING_VIEW_CHANGED);
+        };
+        if one_host() {
+            self.link_host_route(Pressed::Transport);
+            return self.link_user_host_press(PLAY_THERE, |device, turn, nonce| device.choose(peer, false, nonce, turn));
+        }
         self.link_turn(|device, turn| {
             let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
             if pause {
@@ -966,6 +1057,8 @@ impl Controller {
                 post(|ctl| ctl.resume_shared_queue_if_running());
             }
             self.link.devices.borrow_mut().clear();
+            self.link.host_presses.borrow_mut().pending.clear();
+            self.clear_host_press_notice();
             self.clear_link_note();
             self.link_let_go();
         }
@@ -1059,6 +1152,11 @@ impl Controller {
         let Some(device) = &self.link.device else { return };
         let global = self.ui.global::<ui::Linked>();
         let now_ms = crate::nexus::link_now_ms();
+        if one_host() {
+            device.advance_host_view(now_ms);
+            self.link_arm_held_view(device.borrow().host_rule().and_then(HostRule::held_view_deadline), now_ms);
+            self.link_show_press_outcomes();
+        }
         let (rows, selection, selected, view, summary, steering_words) = {
             let device = device.borrow();
             let view = device.view(now_ms, &authorized);
@@ -1078,15 +1176,15 @@ impl Controller {
         let host_view = if one_host() { device.borrow().host_view(now_ms, &authorized) } else { None };
         let (view, summary, steering) = if one_host() {
             let host = host_view.as_ref();
-            let summary = match host.map(|view| view.shown) {
-                Some(Shown::There { .. }) => device.borrow().host_summary(now_ms, &authorized),
-                Some(Shown::Held { device }) => self.link.shown_summary.borrow().clone()
-                    .filter(|summary| summary.peer.device == device)
-                    .map(|summary| SteeringSummary { playing: false, ..summary }),
-                _ => None,
-            };
+            let player = host.and_then(|view| view.host_player.clone());
+            let current = device.borrow().host_summary(now_ms, &authorized);
+            let retained = self.link.shown_summary.borrow();
+            let prior = retained.as_ref().filter(|item| self.link.account.get() == Some(item.peer.line.account_generation));
+            let shown = host.map(|view| view.shown);
+            let fresh_full = player.as_ref().is_some_and(|view| Some(view.peer) == selected && !view.stale);
+            let summary = followed_summary(shown, current, prior, fresh_full);
             let following = host.is_some_and(|view| matches!(view.shown, Shown::There { .. } | Shown::Held { .. }));
-            (host.and_then(|view| view.host_player.clone()), summary, following)
+            (player, summary, following)
         } else {
             let steering = selected.is_some_and(|peer| authorized(peer, now_ms));
             (view, summary, steering)
@@ -1134,7 +1232,8 @@ impl Controller {
             global.set_chosen_device("".into());
             global.set_steering("".into());
             global.set_stale(false);
-            global.set_awaiting_full(steering && view.is_none() && summary.is_none() && !global.get_dimmed());
+            global.set_following_host(steering);
+            global.set_awaiting_full(steering && summary.is_none() && view.as_ref().is_none_or(|view| view.stale));
             global.set_partial(summary.is_some());
             global.set_play_here_waiting("".into());
             global.set_transport_waiting("".into());
@@ -1208,9 +1307,15 @@ impl Controller {
         let mut playing_on = view.playing_on.as_ref().map(&mut row).unwrap_or_else(|| ui::HostDevice {
             name: view.host_name.as_deref().unwrap_or_default().into(), ..Default::default()
         });
-        if let Some(summary) = summary.filter(|_| !view.dim) {
-            playing_on.about = summary.about().into();
-        }
+        let reported = summary.map(|brief| (brief.title.as_str(), brief.playing))
+            .or_else(|| view.host_player.as_ref().filter(|full| !full.stale)
+                .map(|full| (full.player.full.now.as_ref().map_or("", |song| song.title.as_str()), full.confirmed_playing)));
+        playing_on.about = match reported.filter(|_| !view.dim) {
+            Some(("", _)) => "No song reported".into(),
+            Some((title, true)) => format!("Playing {title}").into(),
+            Some((title, false)) => format!("Selected {title}").into(),
+            None => "".into(),
+        };
         let at_top = |id| matches!(view.shown, Shown::There { device, .. } | Shown::Held { device } if device.get() == id);
         let play_on: Vec<_> = view.play_on.iter().filter(|row| !at_top(row.peer.device.get())).map(&mut row).collect();
         let mut not_here: Vec<_> = view.not_here.iter().filter(|row| !at_top(row.peer.device.get()))
@@ -1232,7 +1337,7 @@ impl Controller {
         global.set_host_here(lines.host_here);
         global.set_device_line(lines.device_line.into());
         global.set_dimmed(lines.dimmed);
-        global.set_held_reason(lines.held_reason.into());
+        global.set_held_reason(if lines.dimmed { held_words(self.is_offline()).into() } else { "".into() });
         global.set_playing_on(playing_on);
         global.set_nothing_playing(lines.nothing_playing.into());
         global.set_plays_here(lines.plays_here.into());
@@ -1272,7 +1377,7 @@ impl Controller {
         for line in text.lines() {
             crate::nexus::trace(format_args!("one-host: control {line}"));
             match line.split_once(' ').unwrap_or((line, "")) {
-                ("take", _) => self.link_turn(|device, turn| nonce().map(|nonce| device.play_here(nonce, turn)).unwrap_or_default()),
+                ("take", _) => self.link_host_pick_here(),
                 ("offer", _) => self.link_host_take_offer(),
                 ("save", _) => self.save_shared_queue(),
                 // C34's walk: the window minimised, closed to the tray, or brought back.
@@ -1416,7 +1521,6 @@ struct HostLines {
     host_here: bool,
     device_line: String,
     dimmed: bool,
-    held_reason: &'static str,
     nothing_playing: String,
     plays_here: String,
     here_tappable: bool,
@@ -1432,7 +1536,6 @@ fn host_lines(view: &HostView, taking: bool) -> HostLines {
         host_here: matches!(view.shown, Shown::Here),
         device_line: view.line.clone(),
         dimmed: view.dim,
-        held_reason: if view.dim { HELD_PLAY } else { "" },
         nothing_playing: view.nothing_playing.clone(),
         plays_here: view.plays_here.clone(),
         here_tappable: view.host_name.is_some(),
@@ -1887,6 +1990,63 @@ mod tests {
     use nexus_core::link::notice::{MOVING_AT_MOST_MS, is_moving, reading_ms};
 
     #[test]
+    fn host_press_presentation_retires_quiet_drops_and_keeps_the_newer_title() {
+        use nexus_core::nexus::{client::LineId, line::PlaceId};
+        let target = LivePeer {
+            line: LineId { account_generation: 1, line_generation: 1 },
+            device: DeviceId::new(2).unwrap(), place: PlaceId::from_bytes([2; 16]),
+        };
+        let nonce = Nonce::from_bytes([4; 16]);
+        let outcome = || LiveEffect::PressRefused {
+            peer: Some(target), line: Some(target.line), nonce,
+            reason: PressRefusalReason::SelectionChanged, announced: false,
+        };
+        let mut presses = HostPresses::default();
+        presses.pending.insert(nonce, "Next");
+        assert_eq!(presses.settle(vec![outcome(), outcome()]), ["Next wasn’t sent. The host or its connection changed."]);
+        assert!(presses.pending.is_empty());
+
+        let old = SteeringSummary { peer: target, title: "New song".into(), artist: "Atlas".into(), playing: true };
+        let showing = Some(Shown::There { device: target.device, car: false });
+        let retained = followed_summary(showing, None, Some(&old), false).unwrap();
+        assert_eq!(retained.title, "New song");
+        assert!(!retained.playing);
+        assert!(followed_summary(showing, None, Some(&old), true).is_none());
+        assert!(followed_summary(Some(Shown::Nobody), None, Some(&old), false).is_none());
+    }
+
+    #[test]
+    fn a_windows_press_at_the_held_view_deadline_routes_locally_before_the_next_tick() {
+        use nexus_core::nexus::{account::Name, client::LineId, line, proto::Speaks};
+        let device = LinkDevice::new(LiveDevice::one_host(Here::Pc, 7));
+        let line = LineId { account_generation: 1, line_generation: 1 };
+        let me = line::Place {
+            place: line::PlaceId::from_bytes([1; 16]), device: DeviceId::new(1).unwrap(),
+            name: Name::new("This computer").unwrap(), kind: DeviceKind::Pc, speaks: Speaks::new(1, 1).unwrap(),
+        };
+        let host = DeviceId::new(2).unwrap();
+        device.borrow_mut().ready(line, line::Ready {
+            place: me.place, places: PlaceList::new(vec![me.clone()]).unwrap(),
+            revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+        }, 10);
+        device.borrow_mut().host_heard(Heard::Word { line, word: line::Word {
+            n: 1, device: Some(host), act: Act::new(1), away: false, car: false, seen: 0,
+        } }, 11);
+        device.borrow_mut().close(line, 37);
+        let replacement = LineId { line_generation: 2, ..line };
+        device.borrow_mut().ready(replacement, line::Ready {
+            place: me.place, places: PlaceList::new(vec![me]).unwrap(),
+            revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+        }, 100);
+        device.borrow_mut().close(replacement, 250);
+        let deadline = 37 + nexus_core::link::host::HELD_MS;
+        device.advance_host_view(deadline - 1);
+        assert_eq!(device.borrow().host_route(Pressed::Transport), Some(Route::Disabled));
+        device.advance_host_view(deadline);
+        assert_eq!(device.borrow().host_route(Pressed::Transport), Some(Route::Here));
+    }
+
+    #[test]
     fn c42_r3_a_direct_windows_let_go_drains_before_painting() {
         use nexus_core::nexus::{account::Name, client::LineId, line, proto::Speaks};
 
@@ -1915,9 +2075,10 @@ mod tests {
         };
         let own = place(1, "This PC", DeviceKind::Pc);
         let host = place(2, "Host", DeviceKind::Phone);
+        let rival = place(3, "Rival", DeviceKind::Pc);
         device.borrow_mut().ready(line, line::Ready {
             place: own.place,
-            places: PlaceList::new(vec![own, host.clone()]).unwrap(),
+            places: PlaceList::new(vec![own, host.clone(), rival.clone()]).unwrap(),
             revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
         }, 10);
         device.borrow_mut().host_heard(Heard::Word { line, word: line::Word {
@@ -1933,6 +2094,17 @@ mod tests {
         device.borrow_mut().let_go();
         assert_eq!(device.borrow().selected_peer(), Some(selected));
         assert!(device.borrow_mut().take_press_outcomes().is_empty(), "let_go left an outcome before painting");
+        device.outcomes.borrow_mut().clear();
+        let next = Nonce::from_bytes([2; 16]);
+        let mut turn = turn;
+        assert!(device.borrow_mut().press_on_player(None, Press::Next, next, &mut turn).is_empty());
+        device.borrow_mut().host_heard(Heard::Word { line, word: line::Word {
+            n: 2, device: Some(rival.device), act: Act::new(2), away: false, car: false, seen: 0,
+        } }, 13);
+        let mut presses = HostPresses::default();
+        presses.pending.insert(next, "Next");
+        assert_eq!(presses.settle(std::mem::take(&mut *device.outcomes.borrow_mut())),
+            ["Next wasn’t sent. The host or its connection changed."]);
     }
 
     /// C37 R5: the line's refusal in the record: the status and what answered, nothing else.
@@ -2157,7 +2329,7 @@ mod tests {
         // The held row can explain the refusal while the host cannot be reached.
         let held = host_lines(&view(Shown::Held { device: host }, "Playing on Study PC", true), false);
         assert!(held.dimmed && held.here_tappable);
-        assert_eq!(held.held_reason, "Waiting to reconnect to the host");
+        assert_eq!(held_words(false), "Waiting for the host connection.");
         assert!(host_lines(&view(Shown::Here, "", false), false).host_here);
         // A row: core's tappable and moving, the app's duplicate detail and icon.
         let tablet = host_device(&core_row("Tablet", 3, true), "Tablet · 03", true);
@@ -2415,10 +2587,98 @@ fn goes(route: Option<Route>) -> Goes {
     }
 }
 
-const HELD_PLAY: &str = "Waiting to reconnect to the host";
-const PLAY_RECONNECTING: &str = "Play didn’t go through. Linking is reconnecting.";
-const PAUSE_RECONNECTING: &str = "Pause didn’t go through. Linking is reconnecting.";
-const TAKE_RECONNECTING: &str = "The music didn’t move. Linking is reconnecting.";
+const PLAY_HERE: &str = "Play on this computer";
+const PLAY_THERE: &str = "Play on another device";
+
+fn held_words(offline: bool) -> &'static str {
+    if offline { "Offline mode. Play controls are on hold." }
+    else { "Waiting for the host connection." }
+}
+
+fn host_press_name(press: Press) -> &'static str {
+    match press {
+        Press::Toggle => "Play/Pause",
+        Press::Play(true) => "Play",
+        Press::Play(false) => "Pause",
+        Press::Next => "Next",
+        Press::Previous => "Previous",
+        Press::Seek(_) => "Seek",
+        Press::Volume(_) => "Volume change",
+        Press::Remove(_) => "Remove from queue",
+        Press::Jump(_) => "Play queue entry",
+        Press::Move(..) => "Move queue entry",
+        Press::Clear(_) => "Clear queue",
+        Press::Shuffle => "Shuffle",
+        Press::Repeat => "Repeat",
+    }
+}
+
+#[derive(Default)]
+struct HostPresses {
+    pending: HashMap<Nonce, &'static str>,
+    notice: Option<String>,
+}
+
+impl HostPresses {
+    fn receipts(&mut self, effects: &[LiveEffect]) {
+        for effect in effects {
+            if let LiveEffect::Answered { id, .. } | LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) = effect {
+                self.pending.remove(&id.nonce);
+            }
+        }
+    }
+
+    fn settle(&mut self, outgoing: Vec<LiveEffect>) -> Vec<String> {
+        let mut words = Vec::new();
+        for outcome in outgoing {
+            match outcome {
+                LiveEffect::PressRefused { nonce, reason, announced, .. } => {
+                    if let Some(name) = self.pending.remove(&nonce)
+                        && !announced
+                    {
+                        let why = match reason {
+                            PressRefusalReason::SelectionChanged => "The host or its connection changed.",
+                            PressRefusalReason::Superseded => "A newer press replaced it.",
+                            PressRefusalReason::Expired => "The request timed out.",
+                            PressRefusalReason::ViewUnavailable => "The player information wasn’t available.",
+                            _ => "",
+                        };
+                        words.push(if why.is_empty() { format!("{name} wasn’t sent.") }
+                            else { format!("{name} wasn’t sent. {why}") });
+                    }
+                }
+                LiveEffect::PressRoutedHere { nonce } => { self.pending.remove(&nonce); }
+                LiveEffect::NotDelivered(id) => {
+                    if let Some(name) = self.pending.remove(&id.nonce) {
+                        words.push(format!("{name} wasn’t delivered."));
+                    }
+                }
+                LiveEffect::Unknown(id) => {
+                    if let Some(name) = self.pending.remove(&id.nonce) {
+                        words.push(format!("{name} couldn’t be confirmed."));
+                    }
+                }
+                LiveEffect::PressOutcomesLost => {
+                    words.extend(self.pending.drain().map(|(_, name)| format!("{name} couldn’t be confirmed.")));
+                }
+                _ => {}
+            }
+        }
+        words
+    }
+}
+
+fn followed_summary(shown: Option<Shown>, current: Option<SteeringSummary>,
+    previous: Option<&SteeringSummary>, fresh_full: bool) -> Option<SteeringSummary>
+{
+    match shown? {
+        Shown::There { .. } if current.is_some() || fresh_full => current,
+        Shown::There { device, .. } | Shown::Held { device } => previous
+            .filter(|summary| summary.peer.device == device)
+            .map(|summary| SteeringSummary { playing: false, ..summary.clone() }),
+        Shown::Here | Shown::Nobody => None,
+    }
+}
 
 /// What one player's turn tells core (one-host mode), from what the player did since the
 /// last turn (4.1, 4.2).
@@ -2518,7 +2778,9 @@ impl Controller {
         if self.ways.whose().is_some() || self.link.host.here_once.get() {
             return None;
         }
-        self.link.device.as_ref()?.borrow().host_route(pressed)
+        let device = self.link.device.as_ref()?;
+        device.advance_host_view(crate::nexus::link_now_ms());
+        device.borrow().host_route(pressed)
     }
 
     /// Where a press here goes in one-host mode, by core's route alone.
@@ -2526,76 +2788,134 @@ impl Controller {
         goes(self.link_host_route(pressed))
     }
 
-    fn link_host_recovery_notice(self: &Rc<Self>, words: &'static str) {
-        let linked = self.ui.global::<ui::Linked>();
-        if linked.get_open() && linked.get_unlinked().is_empty() {
-            self.say_link_note(&Said::plain(words));
-        } else {
-            self.toast_note(words);
+    fn link_arm_held_view(self: &Rc<Self>, deadline: Option<u64>, now_ms: u64) {
+        if self.link.held_view_wake.replace(deadline) == deadline {
+            return;
+        }
+        self.link.held_view_timer.stop();
+        if let Some(at) = deadline {
+            let weak = Rc::downgrade(self);
+            self.link.held_view_timer.start(slint::TimerMode::SingleShot,
+                std::time::Duration::from_millis(at.saturating_sub(now_ms).max(1)), move || {
+                    if let Some(ctl) = weak.upgrade() {
+                        ctl.link.held_view_wake.set(None);
+                        ctl.show_link();
+                    }
+                });
         }
     }
 
-    fn clear_host_recovery_notice(&self) {
-        let is_recovery = |words: &str| matches!(words, PLAY_RECONNECTING | PAUSE_RECONNECTING | TAKE_RECONNECTING);
+    fn link_host_notice(self: &Rc<Self>, said: &Said) {
+        let linked = self.ui.global::<ui::Linked>();
+        self.link.host_presses.borrow_mut().notice = Some(said.words.clone());
+        if linked.get_open() && linked.get_unlinked().is_empty() && !self.mini_open.get() {
+            self.say_link_note(said);
+        } else {
+            self.toast_note(said.words.as_str());
+        }
+    }
+
+    fn say_host_press(self: &Rc<Self>, words: String) {
+        self.clear_host_press_notice();
+        self.link_host_notice(&Said::plain(&words));
+    }
+
+    pub(crate) fn host_press_toast(&self) -> String {
         let toast = self.ui.global::<ui::Toast>();
-        if is_recovery(toast.get_text().as_str()) {
+        if !toast.get_visible() {
+            return String::new();
+        }
+        self.link.host_presses.borrow().notice.clone()
+            .filter(|words| words == toast.get_text().as_str()).unwrap_or_default()
+    }
+
+    fn clear_host_press_notice(&self) {
+        let Some(words) = self.link.host_presses.borrow_mut().notice.take() else { return };
+        let toast = self.ui.global::<ui::Toast>();
+        if toast.get_text().as_str() == words {
             toast.set_visible(false);
             toast.set_text("".into());
         }
-        if is_recovery(self.ui.global::<ui::Linked>().get_note().as_str()) {
+        if self.ui.global::<ui::Linked>().get_note().as_str() == words {
             self.clear_link_note();
         }
     }
 
-    fn link_host_can_send(device: &LiveDevice) -> bool {
-        let now_ms = crate::nexus::link_now_ms();
-        device.selected_peer().is_some_and(|peer| authorized(peer, now_ms) && crate::nexus::link_has_report_ack(peer.line))
+    fn link_show_press_outcomes(self: &Rc<Self>) {
+        let Some(device) = &self.link.device else { return };
+        let outcomes = std::mem::take(&mut *device.outcomes.borrow_mut());
+        let messages = self.link.host_presses.borrow_mut().settle(outcomes);
+        if !messages.is_empty() {
+            self.say_host_press(messages.join(" "));
+        }
+    }
+
+    fn link_user_host_press(self: &Rc<Self>, name: &'static str,
+        action: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>, Nonce) -> Vec<LiveEffect>)
+    {
+        self.clear_host_press_notice();
+        let Some(nonce) = nonce() else { return self.say_host_press(words::no_random(Here::Pc)) };
+        self.link.host_presses.borrow_mut().pending.insert(nonce, name);
+        self.link_turn(|device, turn| {
+            let effects = action(device, turn, nonce);
+            // At admission a core rejection can already have supplied its own specific words.
+            // Only mark the outcome for this nonce. Older queued presses can settle in this turn.
+            let spoken = effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words)
+                if !nexus_core::link::notice::is_moving(words)));
+            let mut outcomes = device.take_press_outcomes();
+            if spoken {
+                for outcome in &mut outcomes {
+                    if let LiveEffect::PressRefused { nonce: key, announced, .. } = outcome
+                        && *key == nonce
+                    {
+                        *announced = true;
+                    }
+                }
+            }
+            if let Some(link) = &self.link.device {
+                link.outcomes.borrow_mut().extend(outcomes);
+            }
+            effects
+        });
     }
 
     fn link_host_pick_here(self: &Rc<Self>) {
-        self.clear_host_recovery_notice();
         self.clear_link_note();
-        let ready = self.link.device.as_ref().is_some_and(|device| {
-            let device = device.borrow();
-            matches!(device.host_route(Pressed::Transport), Some(Route::Host(_))) && Self::link_host_can_send(&device)
-        });
-        if !ready {
-            self.link_host_recovery_notice(TAKE_RECONNECTING);
-            return;
+        match self.link_host_goes(Pressed::Transport) {
+            Goes::Host => self.link_user_host_press(PLAY_HERE, |device, turn, nonce| device.play_here(nonce, turn)),
+            Goes::Nowhere => self.link_host_blocked(PLAY_HERE),
+            Goes::Here => self.say_host_press(format!("{PLAY_HERE} wasn’t sent. No other host was available here.")),
         }
-        self.link_turn(|device, turn| {
-            let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
-            device.play_here(nonce, turn)
-        });
     }
 
-    /// Core alone routes Play. If the host's connection is held or the new line
-    /// has yet to get a report through, tell the person and retire this press.
+    fn link_host_blocked(self: &Rc<Self>, name: &str) {
+        let reason = if self.is_offline() { "Offline mode was on." } else { "The host connection was unavailable." };
+        self.say_host_press(format!("{name} wasn’t sent. {reason}"));
+    }
+
+    /// The judged route chooses the player. The full command evidence in core chooses
+    /// what to send, even while the bar has a newer Brief.
     fn link_host_press(self: &Rc<Self>, press: Press) -> bool {
-        let refusal = match press {
-            Press::Toggle if self.ui.global::<ui::Player>().get_playing() => Some(PAUSE_RECONNECTING),
-            Press::Toggle | Press::Play(true) => Some(PLAY_RECONNECTING),
-            Press::Play(false) => Some(PAUSE_RECONNECTING),
-            _ => None,
-        };
-        if refusal.is_some() {
-            self.clear_host_recovery_notice();
-        }
+        self.clear_host_press_notice();
         match self.link_host_goes(Pressed::Transport) {
-            Goes::Here => false,
-            Goes::Nowhere => {
-                if let Some(words) = refusal {
-                    self.link_host_recovery_notice(words);
+            Goes::Here => {
+                let requires_track = matches!(press, Press::Toggle | Press::Play(_) | Press::Next | Press::Previous | Press::Seek(_));
+                if requires_track && self.ways.whose().is_none() && self.playback.borrow().current().is_none() {
+                    self.say_host_press(format!("{} wasn’t applied. This computer has no song selected.", host_press_name(press)));
+                    return true;
                 }
+                false
+            }
+            Goes::Nowhere => {
+                let name = if matches!(press, Press::Toggle) {
+                    if self.ui.global::<ui::Player>().get_playing() { "Pause" } else { "Play" }
+                } else {
+                    host_press_name(press)
+                };
+                self.link_host_blocked(name);
                 true
             }
             Goes::Host => {
-                if let Some(words) = refusal
-                    && !self.link.device.as_ref().is_some_and(|device| Self::link_host_can_send(&device.borrow()))
-                {
-                    self.link_host_recovery_notice(words);
-                    return true;
-                }
                 self.link.host.sent_to_host();
                 let view = self.link.shown.borrow().clone();
                 self.link_press_view(view.as_ref(), press);
@@ -2604,9 +2924,9 @@ impl Controller {
         }
     }
 
-    /// A tapped song, album or list in one-host mode: `play_this` to the host (core keeps
-    /// what was tapped for the offer), or a start here.
+    /// A tapped song, album or list goes to the host or starts here under the held-view rule.
     fn link_host_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str) -> bool {
+        self.clear_host_press_notice();
         if self.link_host_goes(Pressed::Song) != Goes::Host {
             return false;
         }
@@ -2614,25 +2934,22 @@ impl Controller {
         let ids: Vec<_> = songs.iter().map(|song| {
             if song.radio_url.is_empty() { song.id.clone() } else { String::new() }
         }).collect();
-        self.link_turn(|device, turn| match nonce() {
-            None => vec![LiveEffect::Say(words::no_random(Here::Pc))],
-            Some(nonce) => device.play(&ids, start, context, nonce, turn)
-                .unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]),
-        });
+        self.link_user_host_press("Play song", |device, turn, nonce| device.play(&ids, start, context, nonce, turn)
+            .unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]));
         true
     }
 
-    /// Songs queued in one-host mode: on the host, here, or nowhere while the view is held.
     fn link_host_add(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
         match self.link_host_goes(Pressed::Transport) {
             Goes::Here => false,
-            Goes::Nowhere => true,
+            Goes::Nowhere => {
+                self.link_host_blocked("Add to queue");
+                true
+            }
             Goes::Host => {
                 let ids: Vec<_> = songs.iter().filter(|song| song.radio_url.is_empty()).map(|song| song.id.clone()).collect();
-                self.link_turn(|device, turn| match nonce() {
-                    None => vec![LiveEffect::Say(words::no_random(Here::Pc))],
-                    Some(nonce) => device.add(&ids, next, nonce, turn).unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]),
-                });
+                self.link_user_host_press("Add to queue", |device, turn, nonce|
+                    device.add(&ids, next, nonce, turn).unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]));
                 true
             }
         }
@@ -2845,6 +3162,7 @@ impl Controller {
             if let Some(device) = &self.link.device {
                 device.borrow_mut().host_heard(heard, at_ms);
             }
+            self.link_show_press_outcomes();
             self.link_host_step();
             // A word that shows a host (again) owes it a full look: sent now and painted, not
             // on the next player tick (W32).

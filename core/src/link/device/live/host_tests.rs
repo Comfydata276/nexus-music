@@ -1834,7 +1834,7 @@ fn c42_r3_let_go_discards_the_press_while_the_host_stays_selected() {
     assert_eq!(follower.device.selected_peer(), Some(target));
     let outcomes = follower.device.take_press_outcomes();
     assert!(matches!(&outcomes[..],
-        [LiveEffect::PressRefused { peer: Some(peer), line: Some(line), nonce, reason: PressRefusalReason::LetGo }]
+        [LiveEffect::PressRefused { peer: Some(peer), line: Some(line), nonce, reason: PressRefusalReason::LetGo, .. }]
         if *peer == target && *line == target.line && *nonce == key), "{outcomes:?}");
     assert!(follower.device.take_press_outcomes().is_empty());
 }
