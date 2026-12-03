@@ -1603,7 +1603,7 @@ impl Controller {
         );
     }
 
-    pub fn play_card(self: &Rc<Self>, card: &ui::Card) {
+    pub fn play_card(self: &Rc<Self>, card: &ui::Card, playing: bool) {
         let (id, title) = (card.id.to_string(), card.title.to_string());
         // The play button on what's already playing pauses and resumes it.
         let key = match card.kind {
@@ -1612,8 +1612,8 @@ impl Controller {
             ui::CardKind::Mix => format!("mix:{id}"),
             _ => String::new(),
         };
-        if self.is_playing_from(&key) {
-            return self.toggle_play();
+        if !playing || self.is_playing_from(&key) {
+            return self.set_playing(playing);
         }
         let target = match card.kind {
             ui::CardKind::Album => Target::Album { id, title: title.clone() },

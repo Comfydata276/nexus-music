@@ -2086,7 +2086,7 @@ impl Controller {
         let pb = self.playback.borrow();
         let player = self.ui.global::<ui::Player>();
         if !self.link_steering() {
-            player.set_playing(pb.playing);
+            self.show_playing(pb.playing);
             player.set_volume(pb.volume);
             player.set_muted(pb.muted);
             player.set_shuffle(pb.shuffle);
@@ -2693,6 +2693,9 @@ impl Controller {
         player.on_toggle(|| {
             with(|ctl| ctl.toggle_play());
         });
+        player.on_set_playing(|playing| {
+            with(|ctl| ctl.set_playing(playing));
+        });
         player.on_next(|| {
             with(|ctl| ctl.next_track());
         });
@@ -2942,11 +2945,11 @@ impl Controller {
 
     /// The page's play button: plays its list from the top, or shuffled if the list is set
     /// to shuffle. If the list is already what's playing, it pauses or resumes instead.
-    pub fn play_page(self: &Rc<Self>) {
+    pub fn play_page(self: &Rc<Self>, playing: bool) {
         // If this page's list is what's playing, the button pauses and resumes it.
         let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
-        if self.is_playing_from(&key) {
-            return self.toggle_play();
+        if !playing || self.is_playing_from(&key) {
+            return self.set_playing(playing);
         }
         let (source, context) = {
             let page = self.page.borrow();

@@ -251,7 +251,7 @@ component ActionBar inherits Rectangle {
                 size: 54px;
                 playing: View.playing-here && Player.playing;
                 label: (self.playing ? "Pause " : "Play ") + View.title;
-                clicked => { View.play(); }
+                clicked => { View.play(!self.playing); }
             }
         }
 
@@ -711,7 +711,7 @@ component ShelfView inherits Rectangle {
             width: parent.width;
             card: card;
             activated => { View.card-activated(card); }
-            play => { View.card-play(card); }
+            play(playing) => { View.card-play(card, playing); }
             menu(x, y) => { View.card-menu(card, x, y); }
         }
     }
@@ -772,7 +772,7 @@ component QuickTile inherits Rectangle {
             size: 36px;
             playing: Player.playing && App.playing-source == "album:" + root.card.id;
             label: (self.playing ? "Pause " : "Play ") + root.card.title;
-            clicked => { View.card-play(root.card); }
+            clicked => { View.card-play(root.card, !self.playing); }
         }
     }
 }
@@ -1437,7 +1437,7 @@ export component GridPage inherits Rectangle {
                         width: root.card-width;
                         card: card;
                         activated => { View.card-activated(card); }
-                        play => { View.card-play(card); }
+                        play(playing) => { View.card-play(card, playing); }
                         menu(x, y) => { View.card-menu(card, x, y); }
                     }
                 }

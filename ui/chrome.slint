@@ -66,7 +66,7 @@ component PlaylistItem inherits Rectangle {
     property <bool> playing: Player.playing && App.playing-source == "playlist:" + self.playlist.id;
     in property <bool> selected;
     callback clicked;
-    callback play;
+    callback play(playing: bool);
     callback rested;
     callback menu(x: length, y: length);
 
@@ -138,8 +138,8 @@ component PlaylistItem inherits Rectangle {
                     mouse-cursor: pointer;
                     accessible-role: button;
                     accessible-label: (root.playing ? "Pause " : "Play ") + root.playlist.name;
-                    accessible-action-default => { root.play(); }
-                    clicked => { root.play(); }
+                    accessible-action-default => { root.play(!root.playing); }
+                    clicked => { root.play(!root.playing); }
                     pointer-event(event) => {
                         if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                             root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
@@ -382,8 +382,8 @@ export component Sidebar inherits Rectangle {
                         clicked => {
                             View.card-activated({ kind: CardKind.playlist, id: playlist.id, title: playlist.name, cover: playlist.cover });
                         }
-                        play => {
-                            View.card-play({ kind: CardKind.playlist, id: playlist.id, title: playlist.name });
+                        play(playing) => {
+                            View.card-play({ kind: CardKind.playlist, id: playlist.id, title: playlist.name }, playing);
                         }
                         rested => {
                             View.card-hovered({ kind: CardKind.playlist, id: playlist.id });
@@ -1193,7 +1193,7 @@ export component QueuePanel inherits Rectangle {
                 width: parent.width - Lane.gutter + Lane.reach;
                 track: Player.track;
                 current: true;
-                play => { Player.toggle(); }
+                play => { Player.set-playing(!Player.playing); }
                 menu(x, y) => { Player.queue-menu(-1, x, y); }
             }
         }
@@ -2197,7 +2197,7 @@ export component PlayerBar inherits Rectangle {
                     accessible-label: Player.playing ? "Pause" : "Play";
                     accessible-enabled: !Linked.one-host || transport.can-toggle;
                     accessible-action-default => {
-                        if !Linked.one-host || transport.can-toggle { Player.toggle(); }
+                        if !Linked.one-host || transport.can-toggle { Player.set-playing(!Player.playing); }
                     }
                     // Reachable by Tab, worked by Space and Enter (W29), its ring 3 px outside.
                     if play-keys.has-focus: Rectangle {
@@ -2214,7 +2214,7 @@ export component PlayerBar inherits Rectangle {
                         enabled: transport.can-toggle;
                         key-pressed(event) => {
                             if event.text == " " || event.text == Key.Return {
-                                Player.toggle();
+                                Player.set-playing(!Player.playing);
                                 return accept;
                             }
                             return reject;
@@ -2224,7 +2224,7 @@ export component PlayerBar inherits Rectangle {
                     toggle := TouchArea {
                         enabled: transport.can-toggle;
                         mouse-cursor: pointer;
-                        clicked => { Player.toggle(); }
+                        clicked => { Player.set-playing(!Player.playing); }
                     }
 
                     Icon {

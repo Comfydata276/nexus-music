@@ -1220,7 +1220,7 @@ export component SkeletonRows inherits Rectangle {
 export component MediaCard inherits Rectangle {
     in property <Card> card;
     callback activated;
-    callback play;
+    callback play(playing: bool);
     callback menu(x: length, y: length);
 
     property <bool> is-genre: self.card.kind == CardKind.genre;
@@ -1272,7 +1272,7 @@ export component MediaCard inherits Rectangle {
                 adds: true;
                 label: "Request " + root.card.title;
                 animate y, opacity { duration: 160ms; easing: ease-out; }
-                clicked => { root.play(); }
+                clicked => { root.play(true); }
             }
 
             if root.card.id != "" && root.card.kind != CardKind.artist && root.card.kind != CardKind.outside-artist && root.card.kind != CardKind.request: PlayButton {
@@ -1286,7 +1286,7 @@ export component MediaCard inherits Rectangle {
                     : root.card.kind == CardKind.mix ? "mix:" : "none:") + root.card.id;
                 label: (self.playing ? "Pause " : "Play ") + root.card.title;
                 animate y, opacity { duration: 160ms; easing: ease-out; }
-                clicked => { root.play(); }
+                clicked => { root.play(!self.playing); }
             }
         }
 
@@ -1456,7 +1456,7 @@ export component TrackRow inherits Rectangle {
                     label: root.current && Player.playing ? "Pause" : "Play " + root.track.title;
                     clicked => {
                         if root.current {
-                            Player.toggle();
+                            Player.set-playing(!Player.playing);
                         } else {
                             root.activated();
                         }
@@ -1492,7 +1492,7 @@ export component TrackRow inherits Rectangle {
                             label: root.current && Player.playing ? "Pause" : "Play " + root.track.title;
                             clicked => {
                                 if root.current {
-                                    Player.toggle();
+                                    Player.set-playing(!Player.playing);
                                 } else {
                                     root.activated();
                                 }

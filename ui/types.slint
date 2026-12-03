@@ -385,7 +385,7 @@ export global View {
 
     in-out property <length> scroll-y;
 
-    callback play();
+    callback play(playing: bool);
     callback toggle-shuffle();
     // A column heading was clicked.
     callback sort-column(column: int);
@@ -416,7 +416,7 @@ export global View {
     callback card-activated(card: Card);
     // The pointer has rested on something that opens a page: a cue to fetch it early.
     callback card-hovered(card: Card);
-    callback card-play(card: Card);
+    callback card-play(card: Card, playing: bool);
     callback card-menu(card: Card, x: length, y: length);
     callback set-sort(index: int);
     callback columns-changed(columns: int);
@@ -568,6 +568,7 @@ export global Player {
     in property <string> sleep;
 
     callback toggle();
+    callback set-playing(playing: bool);
     callback next();
     callback previous();
     callback seek(seconds: float);

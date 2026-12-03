@@ -24,7 +24,7 @@ export component Tray inherits SystemTrayIcon {
     in property <bool> has-track;
     in property <bool> shown <=> root.visible;
     callback open;
-    callback toggle-play;
+    callback set-playing(playing: bool);
     callback next;
     callback previous;
     callback quit;
@@ -42,10 +42,16 @@ export component Tray inherits SystemTrayIcon {
 
         MenuSeparator { }
 
-        MenuItem {
-            title: root.playing ? "Pause" : "Play";
+        if root.playing: MenuItem {
+            title: "Pause";
             enabled: root.has-track;
-            activated => { root.toggle-play(); }
+            activated => { root.set-playing(false); }
+        }
+
+        if !root.playing: MenuItem {
+            title: "Play";
+            enabled: root.has-track;
+            activated => { root.set-playing(true); }
         }
 
         MenuItem {
@@ -95,6 +101,7 @@ export component MiniPlayer inherits Window {
     in property <string> elapsed;
     in property <string> total;
     callback toggle;
+    callback set-playing(playing: bool);
     callback next;
     callback previous;
     callback toggle-star;
@@ -257,7 +264,7 @@ export component MiniPlayer inherits Window {
                     tint: Theme.text;
                     enabled: root.dimmed || root.has-track || root.awaiting-full;
                     label: root.playing ? "Pause" : "Play";
-                    clicked => { root.toggle(); }
+                    clicked => { root.set-playing(!root.playing); }
                 }
 
                 IconButton {

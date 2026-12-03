@@ -1063,8 +1063,8 @@ impl Controller {
             tray.on_open(|| {
                 with(|ctl| ctl.show_window());
             });
-            tray.on_toggle_play(|| {
-                with(|ctl| ctl.toggle_play());
+            tray.on_set_playing(|playing| {
+                with(|ctl| ctl.set_playing(playing));
             });
             tray.on_next(|| {
                 with(|ctl| ctl.next_track());
@@ -1117,6 +1117,10 @@ impl Controller {
             mini.on_toggle(|| {
                 with(|ctl| ctl.toggle_play());
             });
+            mini.on_set_playing(|playing| {
+                with(|ctl| ctl.set_playing(playing));
+            });
+            mini.set_playing(self.ui.global::<ui::Player>().get_playing());
             mini.on_next(|| {
                 with(|ctl| ctl.next_track());
             });
@@ -1163,6 +1167,14 @@ impl Controller {
         self.show_window();
     }
 
+    /// Update both transport buttons on the turn that paints local or linked playback.
+    pub(crate) fn show_playing(&self, playing: bool) {
+        self.ui.global::<ui::Player>().set_playing(playing);
+        if let Some(mini) = self.mini.borrow().as_ref() {
+            mini.set_playing(playing);
+        }
+    }
+
     /// Paint the mini player's link state on the same turn as the main link view.
     pub(crate) fn sync_mini_link(&self) {
         let mini = self.mini.borrow();
@@ -1199,7 +1211,6 @@ impl Controller {
             let (position, length) = (player.get_position(), player.get_duration());
             let details_known = !linked.get_partial();
             mini.set_has_track(player.get_has_track());
-            mini.set_playing(player.get_playing());
             mini.set_song(track.title);
             mini.set_artist(track.artist);
             mini.set_starred(track.starred);
@@ -1212,7 +1223,6 @@ impl Controller {
         let pb = self.playback.borrow();
         let song = pb.current();
         mini.set_has_track(song.is_some());
-        mini.set_playing(pb.playing);
         mini.set_song(song.map(|song| song.title.as_str()).unwrap_or_default().into());
         mini.set_artist(song.map(|song| song.artist_label()).unwrap_or_default().into());
         mini.set_starred(song.is_some_and(|song| self.is_starred(song)));
@@ -1236,22 +1246,21 @@ impl Controller {
     pub fn sync_tray(&self) {
         #[cfg(windows)]
         {
-            let pb = self.playback.borrow();
-            let liked = pb.current().is_some_and(|song| self.is_starred(song));
-            crate::taskbar::update(pb.playing, pb.current().is_some(), liked);
-        }
-        #[cfg(windows)]
-        if let Some(tray) = self.tray.borrow().as_ref() {
-            let pb = self.playback.borrow();
-            tray.set_shown(self.settings.borrow().close_to_tray);
-            tray.set_playing(pb.playing);
-            tray.set_has_track(pb.current().is_some());
-            tray.set_now(
-                pb.current()
-                    .map(|song| format!("{} - {}", song.title, song.artist_label()))
-                    .unwrap_or_default()
-                    .into(),
-            );
+            let player = self.ui.global::<ui::Player>();
+            let track = player.get_track();
+            let playing = player.get_playing();
+            let has_track = player.get_has_track();
+            crate::taskbar::update(playing, has_track, track.starred);
+            if let Some(tray) = self.tray.borrow().as_ref() {
+                tray.set_shown(self.settings.borrow().close_to_tray);
+                tray.set_playing(playing);
+                tray.set_has_track(has_track);
+                tray.set_now(if has_track {
+                    format!("{} - {}", track.title, track.artist).into()
+                } else {
+                    "".into()
+                });
+            }
         }
     }
 
@@ -4249,8 +4258,8 @@ impl Controller {
         });
 
         let view = self.ui.global::<ui::View>();
-        view.on_play(|| {
-            with(|ctl| ctl.play_page());
+        view.on_play(|playing| {
+            with(|ctl| ctl.play_page(playing));
         });
         view.on_toggle_shuffle(|| {
             with(|ctl| ctl.toggle_page_shuffle());
@@ -4339,8 +4348,8 @@ impl Controller {
                 }
             });
         });
-        view.on_card_play(|card| {
-            with(|ctl| ctl.play_card(&card));
+        view.on_card_play(|card, playing| {
+            with(|ctl| ctl.play_card(&card, playing));
         });
         view.on_card_menu(|card, x, y| {
             with(|ctl| ctl.open_card_menu(&card, x, y));

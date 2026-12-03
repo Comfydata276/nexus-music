@@ -1482,7 +1482,8 @@ impl Controller {
         );
         let position = view.map_or(0.0, |view| view.position(now_ms));
         let full = view.map(|view| &view.full);
-        player.set_playing(playing);
+        let playing_changed = player.get_playing() != playing;
+        self.show_playing(playing);
         player.set_position(position as f32);
         player.set_buffering(false);
         player.set_reconnecting(false);
@@ -1516,6 +1517,9 @@ impl Controller {
         drop(shown);
         if track_changed {
             self.sync_playing();
+        }
+        if track_changed || playing_changed {
+            self.sync_tray();
         }
         #[cfg(windows)]
         self.media_playing(confirmed_playing, position);

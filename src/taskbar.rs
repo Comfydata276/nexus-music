@@ -10,7 +10,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Shell::{
     DefSubclassProc, ITaskbarList3, SetWindowSubclass, TBPF_NOPROGRESS, TBPF_NORMAL, THB_FLAGS, THB_ICON,
-    THB_TOOLTIP, THBF_DISABLED, THBF_ENABLED, THBN_CLICKED, THUMBBUTTON, TaskbarList,
+    THB_TOOLTIP, THBF_DISABLED, THBF_ENABLED, THBF_HIDDEN, THBN_CLICKED, THUMBBUTTON, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, HICON, ICONINFO, RegisterWindowMessageW, WM_COMMAND,
@@ -20,9 +20,10 @@ use windows::core::w;
 use crate::controller::post;
 
 const PREVIOUS: u32 = 0;
-const TOGGLE: u32 = 1;
+const PLAY: u32 = 1;
 const NEXT: u32 = 2;
 const LIKE: u32 = 3;
+const PAUSE: u32 = 4;
 
 struct Bar {
     list: ITaskbarList3,
@@ -145,7 +146,7 @@ fn tip(text: &str) -> [u16; 260] {
 }
 
 impl Bar {
-    fn buttons(&self) -> [THUMBBUTTON; 4] {
+    fn buttons(&self) -> [THUMBBUTTON; 5] {
         let flags = if self.has_track { THBF_ENABLED } else { THBF_DISABLED };
         let button = |id: u32, icon: HICON, text: &str| THUMBBUTTON {
             dwMask: THB_ICON | THB_TOOLTIP | THB_FLAGS,
@@ -157,7 +158,12 @@ impl Bar {
         };
         [
             button(PREVIOUS, self.previous, "Previous"),
-            if self.playing { button(TOGGLE, self.pause, "Pause") } else { button(TOGGLE, self.play, "Play") },
+            // Keep a fixed ID for each action. A queued click still means
+            // what the thumbnail showed before a later button update.
+            THUMBBUTTON { dwFlags: if self.playing { THBF_HIDDEN } else { flags },
+                ..button(PLAY, self.play, "Play") },
+            THUMBBUTTON { dwFlags: if self.playing { flags } else { THBF_HIDDEN },
+                ..button(PAUSE, self.pause, "Pause") },
             button(NEXT, self.next, "Next"),
             if self.liked {
                 button(LIKE, self.liked_icon, "Remove from Liked songs")
@@ -191,7 +197,8 @@ unsafe extern "system" fn on_message(
     if message == WM_COMMAND && ((wparam.0 >> 16) & 0xffff) as u32 == THBN_CLICKED {
         match (wparam.0 & 0xffff) as u32 {
             PREVIOUS => post(|ctl| ctl.previous_track()),
-            TOGGLE => post(|ctl| ctl.toggle_play()),
+            PLAY => post(|ctl| ctl.set_playing(true)),
+            PAUSE => post(|ctl| ctl.set_playing(false)),
             NEXT => post(|ctl| ctl.next_track()),
             LIKE => post(|ctl| ctl.toggle_current_star()),
             _ => {}
