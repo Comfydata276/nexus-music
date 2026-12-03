@@ -163,6 +163,25 @@ impl SteeringSummary {
     fn heard(peer: LivePeer, state: &LiveState) -> Self {
         Self { peer, title: state.title.clone(), artist: state.artist.clone(), playing: state.playing }
     }
+
+    pub fn about(&self) -> String {
+        if self.title.is_empty() {
+            "Nothing playing".into()
+        } else if self.playing {
+            format!("Playing {}", self.title)
+        } else {
+            format!("Paused on {}", self.title)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DisplayState {
+    // The latest presentation evidence survives invalidating the command state on Busy.
+    against: Against,
+    since_ms: u64,
+    summary: SteeringSummary,
+    from_notice: bool,
 }
 
 #[derive(Debug)]
@@ -204,10 +223,10 @@ struct Peer {
     pressed: VecDeque<Pressed>,
     changed_press: Option<ChangedPress>,
     notice: Option<StateNotice>,
-    notice_summary: Option<(u64, SteeringSummary)>,
+    display: Option<DisplayState>,
     state: Option<Heard>,
     full_wait: Option<FullWait>,
-    full_delays: VecDeque<u64>,
+    full_delays: VecDeque<SteeringFullDelay>,
     // A brief acknowledgement can confirm delivery but doesn't report
     // volume or position. Keep those projections until the next Full.
     confirming: Option<Against>,
@@ -238,8 +257,22 @@ struct StateNotice {
 
 #[derive(Debug)]
 struct FullWait {
-    after: Option<Against>,
+    against: Against,
+    title: String,
+    artist: String,
     answered_ms: u64,
+}
+
+impl FullWait {
+    fn deadline(&self) -> Option<u64> {
+        self.answered_ms.checked_add(60_000)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteeringFullDelay {
+    Completed(u64),
+    OverMinute,
 }
 
 const FULL_DELAYS_KEPT: usize = 10;
@@ -847,15 +880,17 @@ impl LiveDevice {
             return None;
         }
         let id = self.selected_peer().filter(|id| authorized(*id, now_ms))?;
-        if let Some(heard) = self.fresh_selected(now_ms, authorized) {
-            return heard.view.is_none().then(|| SteeringSummary::heard(id, &heard.state));
+        let display = self.peer(id)?.display.as_ref()?;
+        if self.fresh_selected(now_ms, authorized).is_some_and(|heard|
+            heard.view.is_some() && state_order(heard.state.against) >= state_order(display.against))
+        {
+            return None;
         }
-        let (heard_ms, summary) = self.peer(id)?.notice_summary.as_ref()?;
-        now_ms.checked_sub(*heard_ms).is_some_and(|age| age < FRESH_MS).then(|| summary.clone())
+        now_ms.checked_sub(display.since_ms).is_some_and(|age| age < FRESH_MS).then(|| display.summary.clone())
     }
 
     /// The selected peer's completed command-to-Full intervals, oldest first, on this line.
-    pub fn steering_full_delays(&self) -> Option<(&str, &VecDeque<u64>)> {
+    pub fn steering_full_delays(&self) -> Option<(&str, &VecDeque<SteeringFullDelay>)> {
         if self.one_host_mode() {
             return None;
         }
@@ -887,24 +922,28 @@ impl LiveDevice {
 
     pub fn rows(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Vec<LiveRow> {
         let Some(session) = &self.session else { return Vec::new() };
+        let summary = self.steering_summary(now_ms, authorized);
         session.peers.iter().map(|(place, peer)| {
             let id = LivePeer { line: session.line, place: *place, device: peer.device };
             let live = authorized(id, now_ms);
             let heard = peer.state.as_ref();
+            let summary = summary.as_ref().filter(|summary| live && summary.peer == id);
             let fresh = heard.filter(|heard| live && heard.fresh(now_ms));
             let update = fresh.filter(|heard| heard.state.speaks != self.speaks())
                 .map_or_else(String::new, |heard| words::update_to_control(&peer.name, heard.state.speaks, self.here, false));
             LiveRow {
                 peer: id,
                 name: peer.device_name.clone(),
-                about: if live {
+                about: if let Some(summary) = summary {
+                    summary.about()
+                } else if live {
                     fresh.map_or_else(|| words::LOOKING_FOR_IT.into(), |heard|
                         words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000))
                 } else {
                     words::NOT_HERE.into()
                 },
                 ready: fresh.is_some_and(|heard| heard.state.speaks == self.speaks()),
-                playing: fresh.is_some_and(|heard| heard.state.playing),
+                playing: summary.map_or_else(|| fresh.is_some_and(|heard| heard.state.playing), |summary| summary.playing),
                 update,
             }
         }).collect()
@@ -1968,14 +2007,8 @@ impl LiveDevice {
             if let Some(state) = state.filter(|state| matches!((want, &state.full, &state.queue),
                 (Want::Brief, None, None) | (Want::Full, Some(_), None)))
             {
-                let (against, compatible) = (state.against, state.speaks == self.speaks());
                 let accepted = self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, None);
                 if *want == Want::Full {
-                    if accepted && compatible && !self.one_host_mode() && self.selected_peer() == Some(id.peer)
-                        && let Some(peer) = self.peer_mut(id.peer)
-                    {
-                        peer.full_arrived(against, turn.now_ms);
-                    }
                     self.retry_changed_press(id, accepted, turn, &mut out);
                 }
                 let steered = self.selected_peer() == Some(id.peer);
@@ -2003,7 +2036,8 @@ impl LiveDevice {
             None => return out,
         };
         let mut refresh = false;
-        if !self.one_host_mode() && outcome == Outcome::Refused(Why::Changed)
+        let steer = !self.one_host_mode();
+        if steer && outcome == Outcome::Refused(Why::Changed)
             && self.selected_peer() == Some(id.peer)
             && let Some(peer) = self.peer_mut(id.peer)
         {
@@ -2012,7 +2046,10 @@ impl LiveDevice {
                 && peer.look.as_ref().is_none_or(|read| matches!(read.purpose, Purpose::Look(_))));
             refresh = sent.next || retry.is_some();
             if refresh {
-                peer.full_wait = Some(FullWait { after: peer.last_state().map(|state| state.against), answered_ms: turn.now_ms });
+                peer.expire_full_wait(turn.now_ms);
+                // A bare changed refusal identifies no new song to time.
+                peer.full_wait = None;
+                peer.display.take_if(|display| !display.from_notice);
                 // Samples requested before this refusal cannot resolve it. A fresh Full is due now.
                 peer.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)));
                 peer.state = None;
@@ -2051,7 +2088,7 @@ impl LiveDevice {
                         _ => false,
                     }
             });
-            let (against, compatible) = (state.against, state.speaks == self.speaks());
+            let compatible = state.speaks == self.speaks();
             let accepted = self.hear_state(id.peer, state, sent.sent_ms, turn.now_ms, confirmed);
             // The steered device moved on past the full view shown (a Next, a Play, a Pause):
             // the view is stale until a full look, owed now rather than at the next periodic
@@ -2059,7 +2096,6 @@ impl LiveDevice {
             // So too when the answer finds it not yet as the command should leave it (Next
             // answered while the next song loads): looked again until it is (`Peer::expect`).
             let steered = self.selected_peer() == Some(id.peer);
-            let steer = !self.one_host_mode();
             if let Some(peer) = self.peer_mut(id.peer)
                 && steered && outcome == Outcome::Done
             {
@@ -2071,12 +2107,22 @@ impl LiveDevice {
                 if peer.state.as_ref().is_some_and(|heard| heard.view.is_none()) || !Self::as_expected(peer, turn.now_ms) {
                     peer.look_owed.get_or_insert(turn.now_ms);
                 }
-                if steer && accepted && compatible && (peer.state.as_ref().is_some_and(|heard| heard.view.is_none()) || peer.confirming.is_some()) {
-                    peer.full_wait = Some(FullWait { after: Some(against), answered_ms: turn.now_ms });
+                if steer && accepted && compatible && peer.full_wait.is_none()
+                    && let Some(heard) = &peer.state
+                    && (heard.view.is_none() || peer.confirming.is_some())
+                    && peer.display.as_ref().is_some_and(|display| display.against == heard.state.against)
+                {
+                    peer.full_wait = Some(FullWait {
+                        against: heard.state.against, title: heard.state.title.clone(), artist: heard.state.artist.clone(),
+                        answered_ms: turn.now_ms,
+                    });
                 }
             }
         } else if let Some(peer) = self.peer_mut(id.peer) {
             // A bare answer cannot be used as the basis of the next press.
+            if steer && outcome != Outcome::Refused(Why::Busy) {
+                peer.display.take_if(|display| !display.from_notice);
+            }
             peer.state = None;
             peer.confirming = None;
             peer.last_look = None;
@@ -2191,7 +2237,8 @@ impl LiveDevice {
                 None
             };
             peer.notice = Some(notice);
-            peer.notice_summary = (state.speaks == speaks).then(|| (now_ms, SteeringSummary::heard(id, state)));
+            peer.remember_display(id, state, now_ms, speaks, true);
+            peer.check_full_wait(state, now_ms, false);
             if selected {
                 peer.notice_look_owed.get_or_insert(now_ms);
             }
@@ -2205,7 +2252,8 @@ impl LiveDevice {
             peer.last_look = None;
         } else {
             peer.notice_look_owed.get_or_insert(now_ms);
-            peer.notice_summary = (state.speaks == speaks).then(|| (now_ms, SteeringSummary::heard(id, state)));
+            peer.remember_display(id, state, now_ms, speaks, true);
+            peer.check_full_wait(state, now_ms, false);
         }
         peer.state = None;
         if selected && let Some(selection) = self.selection.as_mut()
@@ -2254,6 +2302,7 @@ impl LiveDevice {
             .filter(|_| self.selected_peer() == Some(id))
             .and_then(|selection| selection.last_view.clone());
         let selecting = self.selected_peer() == Some(id);
+        let steer = !self.one_host_mode();
         let speaks = self.speaks();
         let Some(peer) = self.peer_mut(id) else { return false };
         if peer.notice.is_some_and(|notice| state_order(state.against) < state_order(notice.against))
@@ -2301,7 +2350,10 @@ impl LiveDevice {
         };
         let new_view = selecting.then(|| view.clone()).flatten();
         let queue = state.against.queue_number;
-        peer.notice_summary = None;
+        if steer {
+            peer.remember_display(id, &state, since_ms, speaks, false);
+            peer.check_full_wait(&state, heard_ms, state.speaks == speaks && state.full.is_some());
+        }
         peer.state = Some(Heard { state, since_ms, view });
         if selecting && let Some(selection) = self.selection.as_mut() {
             if new_view.is_some() || selection.last_view.as_ref().is_some_and(|old| old.against.queue_number != queue) {
@@ -2558,6 +2610,11 @@ impl LiveDevice {
             for (place, peer) in &mut session.peers {
                 let id = LivePeer { line: session.line, place: *place, device: peer.device };
                 let live = (turn.authorized)(id, now);
+                if live {
+                    peer.expire_full_wait(now);
+                } else {
+                    peer.full_wait = None;
+                }
                 let sent = peer.outgoing.take_if(|sent| !live || now >= sent.until_ms);
                 let look = peer.look.take_if(|sent| !live || now >= sent.until_ms);
                 if peer.changed_press.take_if(|press| !live || now >= press.until_ms()
@@ -2726,6 +2783,7 @@ impl LiveDevice {
                 peer.look.as_ref().map(|sent| sent.until_ms),
                 peer.pressed.front().map(|press| press.until_ms),
                 peer.changed_press.as_ref().map(ChangedPress::until_ms),
+                peer.full_wait.as_ref().and_then(FullWait::deadline),
             ].into_iter().flatten())
             .chain(self.pending.as_ref().map(|work| work.until_ms))
             .chain(self.mark.as_ref().map(|mark| mark.until_ms))
@@ -2847,13 +2905,47 @@ impl Heard {
 }
 
 impl Peer {
-    fn full_arrived(&mut self, against: Against, now_ms: u64) {
-        let Some(wait) = self.full_wait.take_if(|wait| wait.after.is_none_or(|before|
-            state_order(against) >= state_order(before))) else { return };
+    fn remember_display(&mut self, id: LivePeer, state: &LiveState, since_ms: u64, speaks: u64, from_notice: bool) {
+        if self.display.as_ref().is_some_and(|last| state_order(last.against) > state_order(state.against)) {
+            return;
+        }
+        self.display = (state.speaks == speaks).then(|| DisplayState {
+            against: state.against, since_ms, summary: SteeringSummary::heard(id, state), from_notice,
+        });
+    }
+
+    fn check_full_wait(&mut self, state: &LiveState, now_ms: u64, complete: bool) {
+        self.expire_full_wait(now_ms);
+        let Some(wait) = &self.full_wait else { return };
+        // The minute is a freshness stamp, so it may advance without changing the song.
+        let (generation, queue, _) = state_order(wait.against);
+        let (incoming_generation, incoming_queue, _) = state_order(state.against);
+        let expected = (generation, queue);
+        let incoming = (incoming_generation, incoming_queue);
+        let same_song = state.title == wait.title && state.artist == wait.artist;
+        if incoming > expected || (incoming == expected && !same_song) {
+            self.full_wait = None;
+        } else if complete && incoming == expected && state.full.as_ref().is_some_and(|full|
+            full.now.as_ref().map_or(wait.title.is_empty() && wait.artist.is_empty(), |song|
+                song.title == wait.title && song.artist == wait.artist))
+        {
+            let elapsed = now_ms.saturating_sub(wait.answered_ms);
+            self.full_wait = None;
+            self.record_full_delay(SteeringFullDelay::Completed(elapsed));
+        }
+    }
+
+    fn expire_full_wait(&mut self, now_ms: u64) {
+        if self.full_wait.take_if(|wait| wait.deadline().is_some_and(|at| now_ms >= at)).is_some() {
+            self.record_full_delay(SteeringFullDelay::OverMinute);
+        }
+    }
+
+    fn record_full_delay(&mut self, delay: SteeringFullDelay) {
         if self.full_delays.len() == FULL_DELAYS_KEPT {
             self.full_delays.pop_front();
         }
-        self.full_delays.push_back(now_ms.saturating_sub(wait.answered_ms));
+        self.full_delays.push_back(delay);
     }
 
     fn clear_retry_intents(&mut self) {
@@ -2877,7 +2969,7 @@ impl Peer {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
-            notice_summary: None, full_wait: None, full_delays: VecDeque::new(), unresolved: Vec::new(),
+            display: None, full_wait: None, full_delays: VecDeque::new(), unresolved: Vec::new(),
         }
     }
 }

@@ -1157,6 +1157,7 @@ impl Controller {
             let linked = self.ui.global::<ui::Linked>();
             let track = player.get_track();
             let (position, length) = (player.get_position(), player.get_duration());
+            let details_known = !linked.get_partial();
             mini.set_has_track(player.get_has_track());
             mini.set_playing(player.get_playing());
             mini.set_song(track.title);
@@ -1168,8 +1169,8 @@ impl Controller {
             mini.set_dimmed(linked.get_dimmed());
             mini.set_starred(track.starred);
             mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
-            mini.set_elapsed(if player.get_has_track() { clock(position as u32).into() } else { "".into() });
-            mini.set_total(if length > 0.0 { clock(length as u32).into() } else { "".into() });
+            mini.set_elapsed(if details_known && player.get_has_track() { clock(position as u32).into() } else { "".into() });
+            mini.set_total(if details_known && length > 0.0 { clock(length as u32).into() } else { "".into() });
             mini.set_picture(picture(&track.cover));
             return;
         }

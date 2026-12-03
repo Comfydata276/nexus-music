@@ -12,7 +12,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringSummary},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Entry, Full, Handed, LiveAsk, Want},
     news::News,
@@ -1099,15 +1099,7 @@ impl Controller {
         global.set_stale(stale);
         global.set_awaiting_full(steering && summary.is_none() && view.is_none());
         global.set_partial(summary.is_some());
-        global.set_steering_summary(summary.as_ref().map_or_else(String::new, |summary| {
-            if summary.title.is_empty() {
-                "Nothing playing".into()
-            } else if summary.playing {
-                format!("Playing {}", summary.title)
-            } else {
-                format!("Paused on {}", summary.title)
-            }
-        }).into());
+        global.set_steering_summary(summary.as_ref().map_or_else(String::new, SteeringSummary::about).into());
         global.set_play_here_waiting(steering_words.play_here.into());
         global.set_transport_waiting(steering_words.transport.into());
         global.set_steering_status(steering_words.status.into());
@@ -1505,17 +1497,32 @@ fn summary_track(summary: Option<&SteeringSummary>) -> Option<(&str, &str)> {
     summary.map(|summary| (summary.title.as_str(), summary.artist.as_str()))
 }
 
-fn report_full_times(name: &str, times: &VecDeque<u64>) -> String {
+fn report_full_times(name: &str, times: &VecDeque<SteeringFullDelay>) -> String {
     if times.is_empty() {
         return String::new();
     }
-    let mut ordered: Vec<_> = times.iter().copied().collect();
+    let mut ordered: Vec<_> = times.iter().filter_map(|delay| match delay {
+        SteeringFullDelay::Completed(ms) => Some(*ms),
+        SteeringFullDelay::OverMinute => None,
+    }).collect();
     ordered.sort_unstable();
-    let median = (ordered[(ordered.len() - 1) / 2] as f64 + ordered[ordered.len() / 2] as f64) / 2.0;
-    let worst = ordered[ordered.len() - 1];
-    let entries = times.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    let median = if ordered.is_empty() {
+        "no completed waits".into()
+    } else {
+        let middle = (ordered[(ordered.len() - 1) / 2] as f64 + ordered[ordered.len() / 2] as f64) / 2.0;
+        format!("{middle} ms (completed waits)")
+    };
+    let worst = if ordered.len() < times.len() {
+        "over a minute".into()
+    } else {
+        format!("{} ms", ordered[ordered.len() - 1])
+    };
+    let entries = times.iter().map(|delay| match delay {
+        SteeringFullDelay::Completed(ms) => format!("{ms} ms"),
+        SteeringFullDelay::OverMinute => "over a minute".into(),
+    }).collect::<Vec<_>>().join(", ");
     let name = name.replace(char::is_control, " ");
-    format!("\n{name}: time from a command’s answer to the Full that completed the player view.\n  Last {} (oldest first): {entries} ms. Median: {median} ms. Worst: {worst} ms.", times.len())
+    format!("\n{name}: time from a command’s answer to the Full that completed the player view.\n  Last {} (oldest first): {entries}. Median: {median}. Worst: {worst}.", times.len())
 }
 
 fn song_of(entry: &Entry) -> Song {

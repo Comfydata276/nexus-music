@@ -2145,7 +2145,7 @@ export component PlayerBar inherits Rectangle {
                         active: Player.shuffle;
                         enabled: !transport.held && !Linked.partial;
                         label: Player.shuffle ? "Turn off shuffle" : "Shuffle";
-                        clicked => { Player.toggle-shuffle(); }
+                        clicked => { if !Linked.partial { Player.toggle-shuffle(); } }
                     }
                 }
 
@@ -2228,7 +2228,7 @@ export component PlayerBar inherits Rectangle {
                         active: Player.repeat != 0;
                         enabled: !transport.held && !Linked.partial;
                         label: Player.repeat == 0 ? "Repeat" : Player.repeat == 1 ? "Repeat one" : "Turn off repeat";
-                        clicked => { Player.cycle-repeat(); }
+                        clicked => { if !Linked.partial { Player.cycle-repeat(); } }
                     }
                 }
             }
