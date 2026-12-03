@@ -514,9 +514,11 @@ impl LiveDevice {
         // The host shown has changed: what waited for the old one is not sent to it; a start
         // among it is resolved under its own press (found by the harness, seed 754).
         if let Some(old) = self.selection.as_ref().map(|selection| selection.device).filter(|old| wanted != Some(*old))
-            && let Some(peer) = self.session.as_mut().and_then(|session| session.peers.values_mut().find(|peer| peer.device == old))
+            && let Some(session) = &mut self.session
+            && let Some((&place, peer)) = session.peers.iter_mut().find(|(_, peer)| peer.device == old)
         {
-            Self::drop_waiting_for(peer, &mut Vec::new(), Reply::Refused);
+            let target = LivePeer { line: session.line, place, device: old };
+            Self::drop_waiting_for(peer, &mut Vec::new(), Reply::Refused, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged);
             self.resolve_dropped();
         }
         match found {
@@ -854,12 +856,15 @@ impl LiveDevice {
     /// A tap on another device's row in the list (3.1, 4.7), stage A: with nobody the host,
     /// `start` there; with this device the host, give it the music (`adopt`, paused if it is).
     pub fn pick(&mut self, target: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
-        let Some(rule) = self.host_rule() else { return Vec::new() };
-        match rule.authority() {
-            Authority::Nobody => self.send_move(target, Command::Start, nonce, turn),
-            Authority::Host { device, .. } if Some(device) == rule.me() => self.one_host_give(target, nonce, turn),
-            _ => Vec::new(),
+        if let Some(rule) = self.host_rule() {
+            match rule.authority() {
+                Authority::Nobody => return self.send_move(target, Command::Start, nonce, turn),
+                Authority::Host { device, .. } if Some(device) == rule.me() => return self.one_host_give(target, nonce, turn),
+                _ => {}
+            }
         }
+        self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+        Vec::new()
     }
 
     /// The one-host give (4.7): `adopt` with this device's queue, `paused` if it is paused. No
@@ -867,6 +872,7 @@ impl LiveDevice {
     /// device's sound.
     pub(super) fn one_host_give(&mut self, target: LivePeer, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         if !self.host_rule().is_some_and(|rule| rule.may_give()) {
+            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
             return Vec::new();
         }
         self.catch_up(turn);
@@ -874,6 +880,7 @@ impl LiveDevice {
         let handed = turn.player.handed();
         let name = self.peer(target).map(|peer| peer.name.clone()).unwrap_or_default();
         let Some((adopt, _)) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context) else {
+            self.refuse_press(Some(target), nonce, PressRefusalReason::OlderView);
             return vec![self.say_move(words::cannot_play_there(&name), Some(target.device), &name, Some(crate::link::notice::Reason::here("not-sendable")))];
         };
         let command = if facts.playing { Command::Adopt(adopt) } else { Command::AdoptPaused(adopt) };
@@ -881,16 +888,22 @@ impl LiveDevice {
     }
 
     fn send_move(&mut self, target: LivePeer, command: Command, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
-        let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else { return Vec::new() };
+        let Some(name) = self.peer(target).map(|peer| peer.name.clone()) else {
+            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+            return Vec::new();
+        };
         if !self.authorized(target, turn) {
+            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
             return vec![self.say_move(words::gone(&name, self.here), Some(target.device), &name, Some(crate::link::notice::Reason::server("device-gone")))];
         }
         if let Some(theirs) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.speaks)
             && theirs != self.speaks()
         {
+            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
             return vec![self.say_move(words::update_to_control(&name, theirs, self.here, true), Some(target.device), &name, Some(crate::link::notice::Reason::here("needs-update")))];
         }
         let Some(against) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.against) else {
+            self.refuse_press(Some(target), nonce, PressRefusalReason::OlderView);
             return vec![LiveEffect::Say(words::LOOKING_FOR_IT.into())];
         };
         let say = matches!(command, Command::Adopt(_) | Command::AdoptPaused(_)).then(|| LiveEffect::Say(words::moving(&name)));
@@ -903,7 +916,7 @@ impl LiveDevice {
                 }
                 std::iter::once(send).chain(say).collect()
             }
-            None => self.wait_for_control(target, &name, turn),
+            None => self.move_not_staged(target, &name, nonce, turn),
         }
     }
 

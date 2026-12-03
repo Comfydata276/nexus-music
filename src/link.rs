@@ -300,7 +300,9 @@ impl Controller {
         let mut device = self.link.device.as_ref()?.borrow_mut();
         let mut player = Player { ctl: self, songs };
         let mut turn = LiveTurn { now_ms: crate::nexus::link_now_ms(), authorized: &authorized, player: &mut player };
-        Some(event(&mut device, &mut turn))
+        let result = event(&mut device, &mut turn);
+        let _ = device.take_press_outcomes();
+        Some(result)
     }
 
     /// A frame from another device. An answer is shown at once, and a full look it leaves owed
@@ -466,7 +468,7 @@ impl Controller {
                         self.toast_note(refusal.said.words);
                     }
                 }
-                LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) => {}
+                LiveEffect::Answered { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_) | LiveEffect::PressRefused { .. } => {}
             }
         }
         if let Some(nonce) = self.shared_queue_continuing()

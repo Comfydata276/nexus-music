@@ -1743,3 +1743,47 @@ fn a_press_waiting_for_a_full_still_gets_its_evidence_before_refresh_spacing() {
     assert_eq!(sends(&effects).len(), 1, "the queued Next goes with the Full's evidence");
     assert!(follower.device.looks_due(NOW + LOOK_SOON_MS).is_empty(), "no duplicate refresh");
 }
+
+#[test]
+fn a_one_host_refusal_resolves_each_dropped_press_and_keeps_the_start() {
+    let (mut host, mut follower, target, _) = follower_with_host();
+    let look = follower.turn(NOW, |device, turn| device.ask(target, LiveAsk::Look(Want::Full), nonce(81), turn)).unwrap();
+    let full = host.receive(&phone(), look).remove(0);
+    follower.receive(&pc(), full);
+    let pause = follower.turn(NOW + 1, |device, turn| device.press(None, Press::Play(false), nonce(82), turn)).remove(0);
+    let volume = nonce(83);
+    let next = nonce(84);
+    let start = nonce(85);
+    assert!(follower.turn(NOW + 2, |device, turn| device.press(None, Press::Volume(0.4), volume, turn)).is_empty());
+    assert!(follower.turn(NOW + 3, |device, turn| device.press(None, Press::Next, next, turn)).is_empty());
+    assert!(follower.turn(NOW + 4, |device, turn| device.press(None, Press::Play(true), start, turn)).is_empty());
+
+    host.player.refuse_stop = true;
+    let (id, command) = work(&host.receive_at(&phone(), pause, NOW + 5));
+    assert_eq!(command, Command::Pause);
+    let reply = host.turn(NOW + 5, |device, turn| device.finish(id, &LibraryHere, &[], turn)).remove(0);
+    let out = follower.receive_at(&pc(), reply, NOW + 6);
+    assert!(out.iter().any(|effect| matches!(effect, LiveEffect::Answered { id, answer: Some(LiveAnswer::Refused(_)) } if id.nonce == nonce(82))));
+    let dropped = follower.device.take_press_outcomes();
+    assert_eq!(dropped.len(), 2, "{dropped:?}");
+    for (effect, key) in dropped.iter().zip([volume, next]) {
+        assert!(matches!(effect, LiveEffect::PressRefused { peer: Some(peer), nonce, reason: PressRefusalReason::EarlierRefused, .. }
+            if *peer == target && *nonce == key), "{effect:?}");
+    }
+    let start_sent = sends(&out).iter().any(|frame| frame.nonce == start);
+    let start_waiting = follower.device.peer(target).unwrap().pressed.iter().any(|press| press.nonce == start);
+    assert!(start_sent ^ start_waiting, "the start is still pending under its own nonce");
+    assert!(follower.device.take_press_outcomes().is_empty());
+}
+
+#[test]
+fn a_host_word_change_resolves_an_unsent_press_without_saying_the_discard_notice() {
+    let (_, mut follower, target, _) = follower_with_host();
+    let key = nonce(86);
+    assert!(follower.turn(NOW + 1, |device, turn| device.press(None, Press::Volume(0.4), key, turn)).is_empty());
+    follower.word_at(None, 0, false, NOW + 2);
+    assert!(matches!(&follower.device.take_press_outcomes()[..],
+        [LiveEffect::PressRefused { peer: Some(peer), nonce, reason: PressRefusalReason::SelectionChanged, .. }]
+        if *peer == target && *nonce == key));
+    assert!(follower.device.take_press_outcomes().is_empty());
+}

@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "discovery_search.rs"]
 mod discovery_search;
+#[path = "press_tests.rs"]
+mod press_tests;
 use crate::{
     link::{
         message::Entry,
@@ -1808,6 +1810,7 @@ fn steer_mode_at_random_keeps_its_deadline_and_the_look_bound() {
         let mut to_other: Vec<(u64, LiveEffect)> = Vec::new();
         let mut to_node: Vec<(u64, LiveEffect)> = Vec::new();
         let (mut full_looks, mut done, mut steers) = (0u64, 0u64, 0u64);
+        let mut presses = press_tests::PressLedger::default();
         let mut next_nonce = 0u64;
         let mut fresh = || {
             next_nonce += 1;
@@ -1831,11 +1834,13 @@ fn steer_mode_at_random_keeps_its_deadline_and_the_look_bound() {
                     let press = [Press::Next, Press::Toggle, Press::Previous, Press::Seek(30.0), Press::Volume(0.5)][roll(5) as usize];
                     let view = node.view(now);
                     let nonce = fresh();
+                    presses.pressed(nonce);
                     out = node.turn(now, |device, turn| device.press(view.as_ref(), press, nonce, turn));
                 }
                 3 => node.turn(now, |device, _| device.let_go()),
                 4 if roll(4) == 0 => {
                     let nonce = fresh();
+                    presses.pressed(nonce);
                     out = node.turn(now, |device, turn| device.play_here(nonce, turn));
                 }
                 5 => node.revoked = if node.revoked.is_some() { None } else { Some(other.own.place) },
@@ -1852,8 +1857,10 @@ fn steer_mode_at_random_keeps_its_deadline_and_the_look_bound() {
                     }
                 }
             }
+            out.extend(node.device.take_press_outcomes());
             // What the node sends goes to the device: delivered now, a moment later, or never.
             for effect in out {
+                presses.effect(&effect);
                 if let LiveEffect::Send { peer: message, .. } = &effect {
                     if message.kind == PeerKind::Ask && matches!(LiveAsk::read(&message.payload), Some((LiveAsk::Look(Want::Full), _))) {
                         full_looks += 1;
@@ -1892,14 +1899,22 @@ fn steer_mode_at_random_keeps_its_deadline_and_the_look_bound() {
                 {
                     done += 1;
                 }
-                let more = node.receive(&other.own, effect, now);
+                let mut more = node.receive(&other.own, effect, now);
+                more.extend(node.device.take_press_outcomes());
                 for effect in more {
+                    presses.effect(&effect);
                     if matches!(effect, LiveEffect::Send { .. }) {
                         to_other.push((now, effect));
                     }
                 }
             }
         }
+        let mut closing = node.device.close(node.line, now);
+        closing.extend(node.device.take_press_outcomes());
+        for effect in &closing {
+            presses.effect(effect);
+        }
+        presses.all_ended(seed);
         // One full look per answered command, the repeats while it loads, the 5 s look, and
         // the first look on each choice.
         let repeats = EXPECT_MS / LOOK_SOON_MS + (EXPECT_LONG_MS - EXPECT_MS) / LOOK_AGAIN_MS + 1;
