@@ -938,14 +938,6 @@ impl LiveDevice {
         self.peer(id).is_some() && (turn.authorized)(id, turn.now_ms)
     }
 
-    fn check_live_authority(&mut self, id: LivePeer, turn: &LiveTurn<'_>) -> bool {
-        let live = self.authorized(id, turn);
-        if !live && let Some(peer) = self.peer_mut(id) {
-            peer.revoke_applied();
-        }
-        live
-    }
-
     pub fn selected_peer(&self) -> Option<LivePeer> {
         let selection = self.selection.as_ref()?;
         let session = self.session.as_ref()?;
@@ -1213,7 +1205,7 @@ impl LiveDevice {
     }
 
     pub fn publish(&mut self, target: LivePeer, nonce: Nonce, want: Want, turn: &mut LiveTurn<'_>) -> Option<LiveEffect> {
-        if want == Want::Queue || !self.check_live_authority(target, turn) {
+        if want == Want::Queue || !self.authorized(target, turn) {
             return None;
         }
         self.catch_up(turn);
@@ -1228,7 +1220,7 @@ impl LiveDevice {
         self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         let MarkedPeer { line, frame, decoded } = marked;
         let peer = LivePeer { line, place: frame.from, device: frame.device };
-        if !self.check_live_authority(peer, turn) {
+        if !self.authorized(peer, turn) {
             return Vec::new();
         }
         let id = |number| AskId { peer, number, nonce: frame.nonce };
@@ -1566,7 +1558,7 @@ impl LiveDevice {
             return Vec::new();
         }
         let starting = matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_));
-        let Some(target) = target.filter(|peer| self.check_live_authority(*peer, turn)) else {
+        let Some(target) = target.filter(|peer| self.authorized(*peer, turn)) else {
             // One-host mode: a start with no host to send it to is resolved under its own press.
             self.unsendable(nonce, Reply::NotDelivered, starting);
             self.refuse_missing_selection(view.map(|view| view.peer).or(target), nonce);
@@ -2004,7 +1996,7 @@ impl LiveDevice {
 
     fn stage(&mut self, target: LivePeer, ask: LiveAsk, nonce: Nonce, purpose: Purpose, turn: &LiveTurn<'_>) -> Result<(AskId, LiveEffect), PressRefusalReason> {
         self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
-        if !self.check_live_authority(target, turn) {
+        if !self.authorized(target, turn) {
             return Err(PressRefusalReason::SelectionChanged);
         }
         let speaks = self.speaks();
@@ -2625,7 +2617,7 @@ impl LiveDevice {
     // update the audible state without changing the generation (e.g. after buffering).
     // Only a correlated reply can renew command evidence or establish a Full view.
     fn observe_volume(&mut self, id: LivePeer, state: &LiveState, sample: u64, level: f64) -> bool {
-        if state.speaks != SPEAKS {
+        if state.speaks != SPEAKS || self.selected_peer() != Some(id) {
             return false;
         }
         let Some(peer) = self.peer_mut(id) else { return false };
@@ -2638,7 +2630,9 @@ impl LiveDevice {
         let selected = self.selected_peer() == Some(id);
         let steer = !self.one_host_mode();
         let speaks = self.speaks();
-        if steer && selected && let Some(AppliedState::Volume { sample, volume }) = state.applied {
+        if steer && state.full.is_none() && state.queue.is_none()
+            && let Some(AppliedState::Volume { sample, volume }) = state.applied
+        {
             self.observe_volume(id, state, sample, volume);
         }
         let Some(peer) = self.peer_mut(id) else { return };
@@ -3044,7 +3038,6 @@ impl LiveDevice {
                 if live {
                     peer.expire_full_wait(now);
                 } else {
-                    peer.revoke_applied();
                     peer.full_wait = None;
                 }
                 let sent = peer.outgoing.take_if(|sent| !live || now >= sent.until_ms);
@@ -3362,26 +3355,6 @@ fn peer_press_refused(peer: LivePeer, nonce: Nonce, reason: PressRefusalReason) 
 }
 
 impl Peer {
-    fn revoke_applied(&mut self) {
-        if let Some(sent) = &mut self.outgoing {
-            sent.await_volume = false;
-        }
-        if self.applied.revoke() {
-            // Keep request numbers fenced without replaying an old grant or sample.
-            self.incoming_reads.map_answer(|payload| {
-                let mut state = LiveState::read(payload)?;
-                state.applied.take()?;
-                state.payload()
-            });
-            self.incoming.map_answer(|payload| {
-                let (answer, state) = LiveAnswer::read_with_state(payload)?;
-                let mut state = state?;
-                state.applied.take()?;
-                answer.encode(Some(&state))
-            });
-        }
-    }
-
     fn discard_obsolete_look(&mut self, outcomes: &mut PressOutcomes) {
         if let Some(sent) = self.look.take_if(|sent| matches!(sent.purpose, Purpose::Look(_)))
             && sent.selection_read
