@@ -1728,6 +1728,13 @@ export component HostConnectPanel inherits Rectangle {
             overflow: elide;
         }
 
+        if Linked.held-reason != "": Text {
+            text: Linked.held-reason;
+            color: Theme.muted;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+
         if Linked.unlinked != "": UnlinkedView {
             here: "This computer";
         }
@@ -1842,7 +1849,9 @@ export component DeviceStrip inherits Rectangle {
     background: strip.has-hover && !Linked.dimmed ? Theme.accent.brighter(0.12) : Theme.accent;
     opacity: Linked.dimmed && Linked.offer == "" ? 0.5 : 1;
     accessible-role: button;
-    accessible-label: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
+    property <string> words: Linked.trouble != "" ? Linked.trouble
+        : Linked.held-reason != "" ? Linked.held-reason : Linked.device-line;
+    accessible-label: root.words;
     accessible-enabled: !Linked.dimmed;
     accessible-action-default => {
         if !Linked.dimmed {
@@ -1895,7 +1904,7 @@ export component DeviceStrip inherits Rectangle {
         }
 
         Text {
-            text: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
+            text: root.words;
             accessible-role: none;
             color: root.ink;
             font-size: 12px;
@@ -2069,7 +2078,7 @@ export component PlayerBar inherits Rectangle {
                     // One-host mode: nothing while another device is the host; in the fallback
                     // to the strip, the device line in accent.
                     property <bool> elsewhere: Linked.one-host && Linked.host-name != "";
-                    text: self.elsewhere ? (Linked.no-strip ? Linked.device-line : "")
+                    text: self.elsewhere ? (Linked.no-strip ? (Linked.held-reason != "" ? Linked.held-reason : Linked.device-line) : "")
                         : Linked.steering != "" ? (Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status) : self.waiting != "" ? self.waiting : Player.format;
                     color: self.elsewhere ? Theme.accent-bright : self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
                     opacity: self.elsewhere && Linked.dimmed ? 0.5 : 1;
@@ -2124,6 +2133,8 @@ export component PlayerBar inherits Rectangle {
     transport := Rectangle {
         property <bool> held: Linked.one-host && Linked.dimmed;
         property <bool> can-transport: self.held ? false : Linked.awaiting-full || Linked.partial || (Player.has-track && !Linked.stale);
+        // A held Play can explain why it cannot start. Core's route still blocks transport.
+        property <bool> can-toggle: self.held || self.can-transport;
         opacity: self.held || (Linked.stale && !Linked.awaiting-full) ? 0.5 : 1;
         x: 8px + root.side;
         width: root.width - 2 * root.side - 20px;
@@ -2170,7 +2181,10 @@ export component PlayerBar inherits Rectangle {
                     opacity: Player.has-track || Linked.awaiting-full ? 1 : 0.4;
                     accessible-role: button;
                     accessible-label: Player.playing ? "Pause" : "Play";
-                    accessible-action-default => { Player.toggle(); }
+                    accessible-enabled: !Linked.one-host || transport.can-toggle;
+                    accessible-action-default => {
+                        if !Linked.one-host || transport.can-toggle { Player.toggle(); }
+                    }
                     // Reachable by Tab, worked by Space and Enter (W29), its ring 3 px outside.
                     if play-keys.has-focus: Rectangle {
                         x: -3px;
@@ -2183,7 +2197,7 @@ export component PlayerBar inherits Rectangle {
                     }
 
                     play-keys := FocusScope {
-                        enabled: transport.can-transport;
+                        enabled: transport.can-toggle;
                         key-pressed(event) => {
                             if event.text == " " || event.text == Key.Return {
                                 Player.toggle();
@@ -2194,7 +2208,7 @@ export component PlayerBar inherits Rectangle {
                     }
 
                     toggle := TouchArea {
-                        enabled: transport.can-transport;
+                        enabled: transport.can-toggle;
                         mouse-cursor: pointer;
                         clicked => { Player.toggle(); }
                     }

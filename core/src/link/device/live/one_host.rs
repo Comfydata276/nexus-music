@@ -1010,6 +1010,25 @@ impl LiveDevice {
         })
     }
 
+    /// The named, reachable host's display state while its Full view is catching up.
+    /// A brief never supplies command evidence or changes where a press goes.
+    pub fn host_summary(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<SteeringSummary> {
+        let Shown::There { device, .. } = self.host_rule()?.shown() else { return None };
+        let selected = self.selected_peer().filter(|peer| peer.device == device && authorized(*peer, now_ms))?;
+        let display = self.peer(selected)?.display.as_ref()?;
+        if now_ms.saturating_sub(display.since_ms) >= FRESH_MS {
+            return None;
+        }
+        let full_covers = self.fresh_selected(now_ms, authorized).is_some_and(|heard| {
+            heard.view.is_some() && match state_order(heard.state.against).cmp(&state_order(display.against)) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => SteeringSummary::heard(selected, &heard.state) == display.summary,
+                std::cmp::Ordering::Less => false,
+            }
+        });
+        (!full_covers).then(|| display.summary.clone())
+    }
+
     /// Where a press here goes, in one-host mode; None in steer mode.
     pub fn host_route(&self, pressed: Pressed) -> Option<Route> {
         Some(self.host_rule()?.route(pressed))

@@ -2512,6 +2512,9 @@ impl LiveDevice {
         let against = state.against;
         let notice = StateNotice { against, playing: state.playing };
         let order = state_order(against);
+        if !steer && peer.last_state().is_none_or(|last| order >= state_order(last.against)) {
+            peer.remember_display(id, state, now_ms, speaks, true);
+        }
         if let Some(last) = peer.last_state() && order <= state_order(last.against) {
             if !steer || order < state_order(last.against) || notice.playing == last.playing {
                 return;
@@ -2649,6 +2652,10 @@ impl LiveDevice {
         if steer {
             peer.remember_display(id, &state, since_ms, speaks, false);
             peer.check_full_wait(&state, heard_ms, state.speaks == speaks && state.full.is_some());
+        } else if peer.display.as_ref().is_none_or(|display|
+            (state_order(state.against), since_ms) >= (state_order(display.against), display.since_ms))
+        {
+            peer.remember_display(id, &state, since_ms, speaks, false);
         }
         peer.state = Some(Heard { state, since_ms, view });
         if selecting && let Some(selection) = self.selection.as_mut() {

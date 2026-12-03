@@ -153,6 +153,10 @@ pub(crate) fn send_link(event: nexus_core::nexus::client::LineEvent) {
     signin::line_event(event);
 }
 
+pub(crate) fn link_has_report_ack(line: nexus_core::nexus::client::LineId) -> bool {
+    signin::link_has_report_ack(line)
+}
+
 pub(crate) fn link_account() -> Option<(nexus_core::nexus::client::AppScope, Option<bool>)> {
     signin::link_account()
 }

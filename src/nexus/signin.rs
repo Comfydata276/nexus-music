@@ -257,6 +257,10 @@ pub(super) fn link_line_is_live(line: LineId) -> bool {
     line_io_allowed() && machine().client.line_is_live(line, live::now_ms())
 }
 
+pub(super) fn link_has_report_ack(line: LineId) -> bool {
+    line_io_allowed() && machine().client.line_has_report_ack(line, live::now_ms())
+}
+
 pub(super) fn link_account() -> Option<(core::AppScope, Option<bool>)> {
     let machine = machine();
     let session = machine.client.app_session()?;

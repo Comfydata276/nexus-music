@@ -1213,6 +1213,13 @@ impl Client {
                 && conn.host.as_ref().is_none_or(|host| !host.write_blocked(at_ms)))
     }
 
+    /// A one-host connection has exchanged a report with the judge. A word with
+    /// seen=0 can name a host before the report worker can send anything on this line.
+    pub fn line_has_report_ack(&self, line: LineId, at_ms: u64) -> bool {
+        self.line_is_live(line, at_ms) && self.line.connection.as_ref().and_then(|conn| conn.host.as_ref())
+            .is_some_and(|host| host.last_seen > 0)
+    }
+
     /// This session's current Ready place for a saved queue's sound evidence.
     pub fn line_place(&self, scope: AppScope, at_ms: u64) -> Option<PlaceId> {
         if self.app_session()?.scope != scope {

@@ -841,6 +841,43 @@ fn look(follower: &mut Node, host: &mut Node, number: u8) -> Vec<LiveEffect> {
     follower.receive(&host.own, reply.remove(0))
 }
 
+#[test]
+fn a_followed_brief_paints_before_full_without_becoming_command_evidence() {
+    let mut a = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let act = a.host_here();
+    b.word(Some((a.me(), act)), 0);
+    let peer = b.device.selected_peer().unwrap();
+    let full = a.turn(NOW, |device, turn| device.state(Want::Full, turn));
+    let playing = a.turn(NOW, |device, turn| device.state(Want::Brief, turn));
+    assert!(playing.playing);
+    let mut paused = playing;
+    paused.playing = false;
+
+    let first = NOW + 10;
+    b.turn(first, |device, turn| {
+        device.notice_state(peer, &paused, first);
+        let display = device.host_summary(first, turn.authorized).unwrap();
+        assert_eq!((display.title.as_str(), display.artist.as_str(), display.playing), ("North Arcade", "Pine Atlas", false));
+        assert!(device.fresh_selected(first, turn.authorized).is_none());
+    });
+
+    // An old Full of the same version can finish the read without repainting the notice.
+    b.turn(first + 10, |device, turn| {
+        assert!(device.hear_state(peer, full.clone(), NOW, turn.now_ms, None));
+        assert!(!device.host_summary(turn.now_ms, turn.authorized).unwrap().playing);
+    });
+    b.turn(first + 20, |device, turn| {
+        let full = LiveState { playing: false, ..full };
+        assert!(device.hear_state(peer, full, first + 11, turn.now_ms, None));
+        assert!(device.host_summary(turn.now_ms, turn.authorized).is_none());
+        assert!(!device.view(turn.now_ms, turn.authorized).unwrap().player.playing);
+    });
+
+    b.word_at(None, 0, false, first + 30);
+    assert!(b.device.host_summary(first + 30, &|_, _| true).is_none());
+}
+
 /// Review MUST 5, the reviewer's trace: B follows quiet host A and sends Volume. A carries
 /// out C's Add first. B taps a song while Volume is outstanding; it waits. A refuses the
 /// stale Volume (`changed`). The song is not thrown away: it is sent on fresh state and A

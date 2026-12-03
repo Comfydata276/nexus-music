@@ -354,16 +354,15 @@ impl Controller {
         Some(event(&mut device, &mut turn))
     }
 
-    /// A frame from another device. An answer is shown at once, and a full look it leaves owed
-    /// (the steered device moved on past the view shown) goes out at once, rather than both on
-    /// the player's next tick (W31). Other frames are painted on the tick, as before.
+    /// Paint an answer or a state notice on the window turn that receives it. A state
+    /// notice's paint does not change when one-host mode can send its next Full look.
     fn link_receive(self: &Rc<Self>, marked: MarkedPeer) {
         let wake = Cell::new(None);
         let steer = !one_host();
-        let notice = steer && marked.carries_state_notice();
+        let notice = marked.carries_state_notice();
         let Some(effects) = self.link_with(&Songs::default(), |device, turn| {
             let mut out = device.receive(marked, turn);
-            if notice || out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
+            if (steer && notice) || out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
                 if steer {
                     drive_steer_looks(device, turn, &mut out);
                 } else {
@@ -1051,13 +1050,7 @@ impl Controller {
             // A row under "Play on": the music moves there (or starts there, with nobody the
             // host); "This computer": the music is taken here; the offer: a start here.
             linked.on_pick(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
-            linked.on_pick_here(|| {
-                crate::controller::with(|ctl| ctl.clear_link_note());
-                crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
-                    let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
-                    device.play_here(nonce, turn)
-                }));
-            });
+            linked.on_pick_here(|| { crate::controller::with(Controller::link_host_pick_here); });
             linked.on_take_offer(|| { crate::controller::with(Controller::link_host_take_offer); });
         }
     }
@@ -1082,17 +1075,21 @@ impl Controller {
             let kind = kinds.get(&id).copied().or_else(|| roster.iter().find(|row| row.id == id).map(|row| row.kind));
             if duplicates { words::device_detail(kind.unwrap_or(DeviceKind::Pc), id) } else { String::new() }
         };
-        // The core retains the last view through its grace period.
-        // On the PC the player and queue immediately show the local controls.
-        // One-host mode: the player shows core's `host_player`, the host there or held (its
-        // last view, dimmed); steer mode shows a chosen peer only while it is reachable.
-        let (view, steering) = if one_host() {
-            let player = device.borrow().host_view(now_ms, &authorized).and_then(|view| view.host_player);
-            let shown = player.is_some();
-            (player, shown)
+        let host_view = if one_host() { device.borrow().host_view(now_ms, &authorized) } else { None };
+        let (view, summary, steering) = if one_host() {
+            let host = host_view.as_ref();
+            let summary = match host.map(|view| view.shown) {
+                Some(Shown::There { .. }) => device.borrow().host_summary(now_ms, &authorized),
+                Some(Shown::Held { device }) => self.link.shown_summary.borrow().clone()
+                    .filter(|summary| summary.peer.device == device)
+                    .map(|summary| SteeringSummary { playing: false, ..summary }),
+                _ => None,
+            };
+            let following = host.is_some_and(|view| matches!(view.shown, Shown::There { .. } | Shown::Held { .. }));
+            (host.and_then(|view| view.host_player.clone()), summary, following)
         } else {
             let steering = selected.is_some_and(|peer| authorized(peer, now_ms));
-            (view, steering)
+            (view, summary, steering)
         };
         let device_name = selection.as_ref().map(|selection| {
             let device = selected.or_else(|| view.as_ref().map(|view| view.peer));
@@ -1118,9 +1115,9 @@ impl Controller {
                 about: words::NOT_HERE.into(), ..Default::default()
             }));
         self.check_link_note(&rows, now_ms);
-        let host_view = one_host().then(|| self.show_host(device, now_ms, &roster, &kinds, &detail)).flatten();
-        if let Some(host_keys) = host_view {
-            // One-host mode: the steering properties stay empty; the new screens read the host.
+        if one_host() {
+            let taking = device.borrow().take_under_way();
+            let host_keys = self.show_host(host_view.as_ref(), summary.as_ref(), taking, &roster, &kinds, &detail);
             *self.link.rows.borrow_mut() = host_keys;
             list.clear();
         } else {
@@ -1137,12 +1134,13 @@ impl Controller {
             global.set_chosen_device("".into());
             global.set_steering("".into());
             global.set_stale(false);
-            global.set_awaiting_full(false);
+            global.set_awaiting_full(steering && view.is_none() && summary.is_none() && !global.get_dimmed());
+            global.set_partial(summary.is_some());
             global.set_play_here_waiting("".into());
             global.set_transport_waiting("".into());
             global.set_steering_status("".into());
-            global.set_can_set_volume(!steering || view.as_ref().is_some_and(|view| view.can_set_volume));
-            return self.show_link_rest(view, None, now_ms, steering, before);
+            global.set_can_set_volume(!steering || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume));
+            return self.show_link_rest(view, summary, now_ms, steering, before);
         }
         let name = device_name.as_deref().unwrap_or_default();
         global.set_chosen_device(name.into());
@@ -1172,22 +1170,13 @@ impl Controller {
         }
     }
 
-    /// One-host mode: `Linked` filled from core's `HostView` (design 3.2; W21's shape). The
-    /// app decides nothing here; it adds only the duplicate detail and the device's icon.
-    /// Returns the rows a pick may name.
+    /// Paint the one-host Connect view. Use the same current Brief as the bar when
+    /// the host's Full is still catching up. Returns the rows a pick may name.
     fn show_host(
-        &self, device: &LinkDevice, now_ms: u64, roster: &[DeviceRow], kinds: &HashMap<u64, DeviceKind>,
-        detail: &dyn Fn(u64, &str) -> String,
-    ) -> Option<Vec<(String, LivePeer)>> {
+        &self, view: Option<&HostView>, summary: Option<&SteeringSummary>, taking: bool,
+        roster: &[DeviceRow], kinds: &HashMap<u64, DeviceKind>, detail: &dyn Fn(u64, &str) -> String,
+    ) -> Vec<(String, LivePeer)> {
         let global = self.ui.global::<ui::Linked>();
-        let device = device.borrow();
-        let view = device.host_view(now_ms, &authorized);
-        let taking = device.take_under_way();
-        // "This computer" takes the music only when core would send the take (4.7): another
-        // device is the host by the word, and it is reachable on the line now.
-        let may_take = device.host_rule().and_then(HostRule::may_take_from).is_some()
-            && device.selected_peer().is_some_and(|peer| authorized(peer, now_ms));
-        drop(device);
         global.set_one_host(true);
         let mut keys = Vec::new();
         let phone = |id: u64| {
@@ -1203,6 +1192,7 @@ impl Controller {
             global.set_host_here(false);
             global.set_device_line("".into());
             global.set_dimmed(false);
+            global.set_held_reason("".into());
             global.set_playing_on(ui::HostDevice::default());
             global.set_nothing_playing(words::NOTHING_PLAYING.into());
             global.set_plays_here(words::music_you_start_plays(Here::Pc).into());
@@ -1213,26 +1203,36 @@ impl Controller {
             global.set_trouble("".into());
             global.set_offer("".into());
             global.set_settings_line("".into());
-            return Some(keys);
+            return keys;
         };
-        let playing_on = view.playing_on.as_ref().map(&mut row).unwrap_or_default();
-        let play_on: Vec<_> = view.play_on.iter().map(&mut row).collect();
-        let mut not_here: Vec<_> = view.not_here.iter().map(&mut row).map(|row| ui::HostDevice { tappable: false, ..row }).collect();
+        let mut playing_on = view.playing_on.as_ref().map(&mut row).unwrap_or_else(|| ui::HostDevice {
+            name: view.host_name.as_deref().unwrap_or_default().into(), ..Default::default()
+        });
+        if let Some(summary) = summary.filter(|_| !view.dim) {
+            playing_on.about = summary.about().into();
+        }
+        let at_top = |id| matches!(view.shown, Shown::There { device, .. } | Shown::Held { device } if device.get() == id);
+        let play_on: Vec<_> = view.play_on.iter().filter(|row| !at_top(row.peer.device.get())).map(&mut row).collect();
+        let mut not_here: Vec<_> = view.not_here.iter().filter(|row| !at_top(row.peer.device.get()))
+            .map(&mut row).map(|row| ui::HostDevice { tappable: false, ..row }).collect();
         // Devices of the account seen but not on the line now, as Connect lists them today.
         let live: HashSet<u64> = view.playing_on.iter().chain(&view.play_on).chain(&view.not_here)
             .map(|row| row.peer.device.get()).collect();
-        not_here.extend(roster.iter().filter(|row| !row.this_one && !live.contains(&row.id)).map(|row| {
+        not_here.extend(roster.iter().filter(|row| !row.this_one && !at_top(row.id) && !live.contains(&row.id)).map(|row| {
             let extra = detail(row.id, &row.name);
             ui::HostDevice {
                 name: if extra.is_empty() { row.name.clone() } else { format!("{} ({extra})", row.name) }.into(),
                 phone: row.kind == DeviceKind::Phone, ..Default::default()
             }
         }));
-        let lines = host_lines(&view, may_take, taking);
+        // Allow a click while following a remembered host. The handler either issues a
+        // take or explains immediately why it couldn't, using the live rule at the press.
+        let lines = host_lines(view, taking);
         global.set_host_name(lines.host_name.into());
         global.set_host_here(lines.host_here);
         global.set_device_line(lines.device_line.into());
         global.set_dimmed(lines.dimmed);
+        global.set_held_reason(lines.held_reason.into());
         global.set_playing_on(playing_on);
         global.set_nothing_playing(lines.nothing_playing.into());
         global.set_plays_here(lines.plays_here.into());
@@ -1256,7 +1256,7 @@ impl Controller {
         if self.link.host.shown.replace(summary.clone()) != summary {
             crate::nexus::trace(format_args!("one-host: view {summary}"));
         }
-        Some(keys)
+        keys
     }
 
     /// Debug builds: `NEXUS_TEST_W20_CONTROL=<file>` holds lines the walks write in place of
@@ -1409,14 +1409,14 @@ fn host_device(row: &HostRow, extra: &str, phone: bool) -> ui::HostDevice {
     }
 }
 
-/// `Linked`'s single values from core's view, unchanged (3.2). `may_take` and `taking` are
-/// core's take rule and its take in hand, read beside the view.
+/// `Linked`'s single values from core's view. `taking` is the take already in hand.
 #[derive(Debug, PartialEq)]
 struct HostLines {
     host_name: String,
     host_here: bool,
     device_line: String,
     dimmed: bool,
+    held_reason: &'static str,
     nothing_playing: String,
     plays_here: String,
     here_tappable: bool,
@@ -1426,15 +1426,16 @@ struct HostLines {
     settings: String,
 }
 
-fn host_lines(view: &HostView, may_take: bool, taking: bool) -> HostLines {
+fn host_lines(view: &HostView, taking: bool) -> HostLines {
     HostLines {
         host_name: view.host_name.clone().unwrap_or_default(),
         host_here: matches!(view.shown, Shown::Here),
         device_line: view.line.clone(),
         dimmed: view.dim,
+        held_reason: if view.dim { HELD_PLAY } else { "" },
         nothing_playing: view.nothing_playing.clone(),
         plays_here: view.plays_here.clone(),
-        here_tappable: may_take,
+        here_tappable: view.host_name.is_some(),
         here_moving: taking,
         trouble: view.trouble.clone(),
         offer: view.offer.clone(),
@@ -2148,15 +2149,16 @@ mod tests {
     }
 
     #[test]
-    fn the_screens_read_core_s_view_unchanged() {
+    fn the_screens_show_the_held_view_and_why_play_cannot_go() {
         let host = DeviceId::new(2).unwrap();
-        let there = host_lines(&view(Shown::There { device: host, car: false }, "Playing on Study PC", false), true, false);
+        let there = host_lines(&view(Shown::There { device: host, car: false }, "Playing on Study PC", false), false);
         assert_eq!((there.host_name.as_str(), there.host_here, there.device_line.as_str(), there.dimmed), ("Study PC", false, "Playing on Study PC", false));
         assert_eq!((there.trouble.as_str(), there.offer.as_str(), there.here_tappable), ("Study PC isn't answering.", "Play on this computer", true));
-        // Held: dimmed, and "This computer" only as core's take rule says.
-        let held = host_lines(&view(Shown::Held { device: host }, "Playing on Study PC", true), false, false);
-        assert!(held.dimmed && !held.here_tappable);
-        assert!(host_lines(&view(Shown::Here, "", false), false, false).host_here);
+        // The held row can explain the refusal while the host cannot be reached.
+        let held = host_lines(&view(Shown::Held { device: host }, "Playing on Study PC", true), false);
+        assert!(held.dimmed && held.here_tappable);
+        assert_eq!(held.held_reason, "Waiting to reconnect to the host");
+        assert!(host_lines(&view(Shown::Here, "", false), false).host_here);
         // A row: core's tappable and moving, the app's duplicate detail and icon.
         let tablet = host_device(&core_row("Tablet", 3, true), "Tablet · 03", true);
         assert_eq!(tablet.name.as_str(), "Tablet (Tablet · 03)");
@@ -2172,7 +2174,7 @@ mod tests {
         let mut device = LiveDevice::one_host(Here::Pc, 7);
         host_status(&mut device, nexus_core::nexus::client::LineStatus::Unsupported);
         let view = device.host_view(0, &|_, _| false).expect("a one-host view");
-        let lines = host_lines(&view, false, false);
+        let lines = host_lines(&view, false);
         assert_eq!(lines.settings, words::SERVER_LINKING_OFF);
     }
 
@@ -2413,6 +2415,11 @@ fn goes(route: Option<Route>) -> Goes {
     }
 }
 
+const HELD_PLAY: &str = "Waiting to reconnect to the host";
+const PLAY_RECONNECTING: &str = "Play didn’t go through. Linking is reconnecting.";
+const PAUSE_RECONNECTING: &str = "Pause didn’t go through. Linking is reconnecting.";
+const TAKE_RECONNECTING: &str = "The music didn’t move. Linking is reconnecting.";
+
 /// What one player's turn tells core (one-host mode), from what the player did since the
 /// last turn (4.1, 4.2).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -2519,14 +2526,76 @@ impl Controller {
         goes(self.link_host_route(pressed))
     }
 
-    /// A transport press or queue edit in one-host mode (4.6): here, to the host, or nothing at
-    /// all while the view is held. A press core routes to the host never plays here, whatever
-    /// becomes of it on the way: core says why it did not go.
+    fn link_host_recovery_notice(self: &Rc<Self>, words: &'static str) {
+        let linked = self.ui.global::<ui::Linked>();
+        if linked.get_open() && linked.get_unlinked().is_empty() {
+            self.say_link_note(&Said::plain(words));
+        } else {
+            self.toast_note(words);
+        }
+    }
+
+    fn clear_host_recovery_notice(&self) {
+        let is_recovery = |words: &str| matches!(words, PLAY_RECONNECTING | PAUSE_RECONNECTING | TAKE_RECONNECTING);
+        let toast = self.ui.global::<ui::Toast>();
+        if is_recovery(toast.get_text().as_str()) {
+            toast.set_visible(false);
+            toast.set_text("".into());
+        }
+        if is_recovery(self.ui.global::<ui::Linked>().get_note().as_str()) {
+            self.clear_link_note();
+        }
+    }
+
+    fn link_host_can_send(device: &LiveDevice) -> bool {
+        let now_ms = crate::nexus::link_now_ms();
+        device.selected_peer().is_some_and(|peer| authorized(peer, now_ms) && crate::nexus::link_has_report_ack(peer.line))
+    }
+
+    fn link_host_pick_here(self: &Rc<Self>) {
+        self.clear_host_recovery_notice();
+        self.clear_link_note();
+        let ready = self.link.device.as_ref().is_some_and(|device| {
+            let device = device.borrow();
+            matches!(device.host_route(Pressed::Transport), Some(Route::Host(_))) && Self::link_host_can_send(&device)
+        });
+        if !ready {
+            self.link_host_recovery_notice(TAKE_RECONNECTING);
+            return;
+        }
+        self.link_turn(|device, turn| {
+            let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
+            device.play_here(nonce, turn)
+        });
+    }
+
+    /// Core alone routes Play. If the host's connection is held or the new line
+    /// has yet to get a report through, tell the person and retire this press.
     fn link_host_press(self: &Rc<Self>, press: Press) -> bool {
+        let refusal = match press {
+            Press::Toggle if self.ui.global::<ui::Player>().get_playing() => Some(PAUSE_RECONNECTING),
+            Press::Toggle | Press::Play(true) => Some(PLAY_RECONNECTING),
+            Press::Play(false) => Some(PAUSE_RECONNECTING),
+            _ => None,
+        };
+        if refusal.is_some() {
+            self.clear_host_recovery_notice();
+        }
         match self.link_host_goes(Pressed::Transport) {
             Goes::Here => false,
-            Goes::Nowhere => true,
+            Goes::Nowhere => {
+                if let Some(words) = refusal {
+                    self.link_host_recovery_notice(words);
+                }
+                true
+            }
             Goes::Host => {
+                if let Some(words) = refusal
+                    && !self.link.device.as_ref().is_some_and(|device| Self::link_host_can_send(&device.borrow()))
+                {
+                    self.link_host_recovery_notice(words);
+                    return true;
+                }
                 self.link.host.sent_to_host();
                 let view = self.link.shown.borrow().clone();
                 self.link_press_view(view.as_ref(), press);

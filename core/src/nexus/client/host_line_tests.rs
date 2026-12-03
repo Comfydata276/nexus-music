@@ -83,6 +83,22 @@ fn no_report_before_the_first_word() {
 }
 
 #[test]
+fn a_new_host_line_has_no_report_ack_until_the_judge_has_seen_a_report() {
+    let (mut client, _, open) = start_host(u64::MAX, LineReport::default());
+    let first = first_report(&mut client, open);
+    assert!(client.line_is_live(open.line, 2));
+    assert!(!client.line_has_report_ack(open.line, 2), "the first word has seen zero");
+    let (sound, _) = grant(&mut client, first, 3);
+    assert!(!client.line_has_report_ack(open.line, 3), "a grant is still recovering");
+    host_event(&mut client, 4, HostLineEvent::Written { permit: first });
+    assert!(!client.line_has_report_ack(open.line, 4), "a write has not been acknowledged");
+    word(&mut client, open.line, 5, 2, sound.seq);
+    assert!(client.line_has_report_ack(open.line, 5));
+    drive(&mut client, 6, LineEvent::Closed { line: open.line });
+    assert!(!client.line_has_report_ack(open.line, 6));
+}
+
+#[test]
 fn the_current_socket_owns_claims_before_words_and_after_partial_acknowledgements() {
     let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
     let act = line::Act::new(1).unwrap();
