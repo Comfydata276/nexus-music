@@ -342,8 +342,10 @@ fn c43_item2_phone_play_refused_suggests_opening_the_app() {
         LiveAnswer::read(&peer.payload) == Some(LiveAnswer::Refused(Why::Cannot))));
     let effects = pc.receive(&phone.own, refusal, NOW + 3);
     let note = "Couldn't start playback on Pocket. Open Nexus Music there and try again.";
-    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words == note)), "{effects:?}");
-    assert_eq!(pc.device.said(note).reason, Some(crate::link::notice::Reason::device(Why::Cannot)));
+    let notice = effects.iter().find(|effect| matches!(effect, LiveEffect::PressNotice(said)
+        if said.words == note && said.reason == Some(crate::link::notice::Reason::device(Why::Cannot))))
+        .expect("the refusal carries its words and reason together");
+    assert_eq!(serde_json::to_value(notice).unwrap(), serde_json::json!({"say": note}));
     assert!(!phone.player.facts.playing);
 }
 

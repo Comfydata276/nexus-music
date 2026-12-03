@@ -787,7 +787,7 @@ impl LiveDevice {
             .map(|sent| sent.pressed_ms.saturating_add(NO_ANSWER_MS));
         let waiting = session.peers.values()
             .flat_map(|peer| peer.pressed.iter())
-            .filter(|press| press.action.starts() && self.no_answer_due(press.nonce))
+            .filter(|press| !press.action.is_host_transport() && press.action.starts() && self.no_answer_due(press.nonce))
             .map(|press| press.pressed_ms.saturating_add(NO_ANSWER_MS));
         let words = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().and_then(|shown| shown.since_ms))
             .map(|since| since.saturating_add(TROUBLE_MS));
@@ -817,7 +817,8 @@ impl LiveDevice {
             {
                 self.resolved_press(sent.id.nonce, sent.id.peer.device, Reply::NoAnswer, true, sent.tapped.clone());
             }
-            for press in peer.pressed.iter().filter(|press| press.action.starts() && now_ms >= press.pressed_ms.saturating_add(NO_ANSWER_MS)) {
+            for press in peer.pressed.iter().filter(|press| !press.action.is_host_transport() && press.action.starts()
+                && now_ms >= press.pressed_ms.saturating_add(NO_ANSWER_MS)) {
                 if self.no_answer_due(press.nonce) {
                     self.resolved_press(press.nonce, peer.device, Reply::NoAnswer, true, press.action.tapped());
                 }
@@ -898,7 +899,7 @@ impl LiveDevice {
         let handed = turn.player.handed();
         let name = self.peer(target).map(|peer| peer.name.clone()).unwrap_or_default();
         let Some((adopt, _)) = Adopt::fitted(&handed.songs, 0, handed.queued, handed.position, &handed.context) else {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::InvalidInput);
+            self.record_press_refusal(Some(target), nonce, PressRefusalReason::InvalidInput, true);
             return vec![self.say_move(words::cannot_play_there(&name), Some(target.device), &name, Some(crate::link::notice::Reason::here("not-sendable")))];
         };
         let command = if facts.playing { Command::Adopt(adopt) } else { Command::AdoptPaused(adopt) };
@@ -911,17 +912,17 @@ impl LiveDevice {
             return Vec::new();
         };
         if !self.authorized(target, turn) {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
+            self.record_press_refusal(Some(target), nonce, PressRefusalReason::SelectionChanged, true);
             return vec![self.say_move(words::gone(&name, self.here), Some(target.device), &name, Some(crate::link::notice::Reason::server("device-gone")))];
         }
         if let Some(theirs) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.speaks)
             && theirs != self.speaks()
         {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::IncompatiblePeer);
+            self.record_press_refusal(Some(target), nonce, PressRefusalReason::IncompatiblePeer, true);
             return vec![self.say_move(words::update_to_control(&name, theirs, self.here, true), Some(target.device), &name, Some(crate::link::notice::Reason::here("needs-update")))];
         }
         let Some(against) = self.peer(target).and_then(|peer| peer.state.as_ref()).map(|heard| heard.state.against) else {
-            self.refuse_press(Some(target), nonce, PressRefusalReason::ViewUnavailable);
+            self.record_press_refusal(Some(target), nonce, PressRefusalReason::ViewUnavailable, true);
             return vec![LiveEffect::Say(words::LOOKING_FOR_IT.into())];
         };
         let say = matches!(command, Command::Adopt(_) | Command::AdoptPaused(_)).then(|| LiveEffect::Say(words::moving(&name)));
@@ -935,7 +936,7 @@ impl LiveDevice {
                 std::iter::once(send).chain(say).collect()
             }
             Err(reason) => {
-                self.refuse_press(Some(target), nonce, reason);
+                self.record_press_refusal(Some(target), nonce, reason, true);
                 self.wait_for_control(target, &name, turn)
             }
         }

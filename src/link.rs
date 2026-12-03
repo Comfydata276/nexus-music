@@ -165,6 +165,7 @@ pub(crate) struct Link {
     /// The notice at the foot of Connect about something that just happened (core's `Say`):
     /// its life is core's `Notes` (C36; W27's rules). The timer ends its reading time.
     note: RefCell<Notes>,
+    note_is_press: Cell<bool>,
     note_timer: slint::Timer,
     look_timer: slint::Timer,
     look_wake: Cell<Option<u64>>,
@@ -248,6 +249,7 @@ impl Link {
             telling: RefCell::default(),
             host: HostDrive::default(),
             note: RefCell::default(),
+            note_is_press: Cell::new(false),
             note_timer: slint::Timer::default(),
             look_timer: slint::Timer::default(),
             look_wake: Cell::new(None),
@@ -528,13 +530,17 @@ impl Controller {
                     let said = self.link.device.as_ref().and_then(|device| device.try_borrow_mut().ok().map(|mut device| device.said(&words)))
                         .unwrap_or_else(|| Said::plain(&words));
                     self.note_refusal(&said);
-                    if one_host() {
-                        if !said.in_host_view {
-                            self.link_host_notice(&said);
-                        }
+                    if one_host() || said.reason.is_some() {
+                        self.link_press_notice(&said);
                     } else {
                         self.say_link_note(&said);
                         self.toast_note(words);
+                    }
+                }
+                LiveEffect::PressNotice(said) => {
+                    self.note_refusal(&said);
+                    if !said.in_host_view {
+                        self.link_press_notice(&said);
                     }
                 }
                 LiveEffect::ScopedRefusal(refusal) => {
@@ -545,8 +551,7 @@ impl Controller {
                         if self.link.refusals_file.borrow().as_ref() == Some(&path) {
                             self.note_refusal(&refusal.said);
                         }
-                        self.say_link_note(&refusal.said);
-                        self.toast_note(refusal.said.words);
+                        self.link_press_notice(&refusal.said);
                     }
                 }
                 LiveEffect::Answered { .. } | LiveEffect::VolumeApplied { .. } | LiveEffect::NotDelivered(_) | LiveEffect::Unknown(_)
@@ -887,6 +892,7 @@ impl Controller {
     /// reading time once Connect shows it, and gone sooner when what it speaks of changes
     /// (`Notes`, where every decision is made and tested).
     fn say_link_note(self: &Rc<Self>, said: &Said) {
+        self.link.note_is_press.set(false);
         let linked = self.ui.global::<ui::Linked>();
         linked.set_note(said.words.as_str().into());
         let now_ms = crate::nexus::link_now_ms();
@@ -963,6 +969,7 @@ impl Controller {
         match todo {
             NoteDo::Keep => {}
             NoteDo::Clear => {
+                self.link.note_is_press.set(false);
                 self.link.note_timer.stop();
                 self.ui.global::<ui::Linked>().set_note("".into());
             }
@@ -1764,6 +1771,10 @@ impl LivePlayer for Player<'_> {
         )
     }
 
+    fn queue_revision(&self) -> Option<u64> {
+        Some(self.ctl.playback.borrow().queue_revision)
+    }
+
     fn applied_volume(&self) -> Option<f64> {
         let player = self.ctl.playback.borrow();
         Some(f64::from(if player.muted { 0.0 } else { player.volume }))
@@ -2043,8 +2054,8 @@ mod tests {
             reason: PressRefusalReason::SelectionChanged, announced: false,
         };
         let mut presses = HostPresses::default();
-        presses.pending.insert(nonce, "Next");
-        assert_eq!(presses.settle(vec![outcome(), outcome()]), ["Next wasn’t sent. The host or its connection changed."]);
+        presses.pending.insert(nonce, ("Next", None));
+        assert_eq!(presses.settle(vec![outcome(), outcome()]), ["Next wasn’t sent. The host or its connection changed. Check Connect and try again."]);
         assert!(presses.pending.is_empty());
 
         let against = nexus_core::link::message::Against {
@@ -2146,9 +2157,9 @@ mod tests {
             n: 2, device: Some(rival.device), act: Act::new(2), away: false, car: false, seen: 0,
         } }, 13);
         let mut presses = HostPresses::default();
-        presses.pending.insert(next, "Next");
+        presses.pending.insert(next, ("Next", None));
         assert_eq!(presses.settle(std::mem::take(&mut *device.outcomes.borrow_mut())),
-            ["Next wasn’t sent. The host or its connection changed."]);
+            ["Next wasn’t sent. The host or its connection changed. Check Connect and try again."]);
     }
 
     /// C37 R5: the line's refusal in the record: the status and what answered, nothing else.
@@ -2659,8 +2670,7 @@ fn host_press_name(press: Press) -> &'static str {
 
 #[derive(Default)]
 struct HostPresses {
-    pending: HashMap<Nonce, &'static str>,
-    notice: Option<String>,
+    pending: HashMap<Nonce, (&'static str, Option<String>)>,
 }
 
 impl HostPresses {
@@ -2677,7 +2687,7 @@ impl HostPresses {
         for outcome in outgoing {
             match outcome {
                 LiveEffect::PressRefused { nonce, reason, announced, .. } => {
-                    if let Some(name) = self.pending.remove(&nonce)
+                    if let Some((name, target)) = self.pending.remove(&nonce)
                         && !announced
                     {
                         let why = match reason {
@@ -2687,23 +2697,24 @@ impl HostPresses {
                             PressRefusalReason::ViewUnavailable => "The player information wasn’t available.",
                             _ => "",
                         };
-                        words.push(if why.is_empty() { format!("{name} wasn’t sent.") }
-                            else { format!("{name} wasn’t sent. {why}") });
+                        let to = target.map_or_else(String::new, |target| format!(" to {target}"));
+                        words.push(if why.is_empty() { format!("{name} wasn’t sent{to}. Check Connect and try again.") }
+                            else { format!("{name} wasn’t sent{to}. {why} Check Connect and try again.") });
                     }
                 }
                 LiveEffect::PressRoutedHere { nonce } => { self.pending.remove(&nonce); }
                 LiveEffect::NotDelivered(id) => {
-                    if let Some(name) = self.pending.remove(&id.nonce) {
+                    if let Some((name, _)) = self.pending.remove(&id.nonce) {
                         words.push(format!("{name} wasn’t delivered."));
                     }
                 }
                 LiveEffect::Unknown(id) => {
-                    if let Some(name) = self.pending.remove(&id.nonce) {
+                    if let Some((name, _)) = self.pending.remove(&id.nonce) {
                         words.push(format!("{name} couldn’t be confirmed."));
                     }
                 }
                 LiveEffect::PressOutcomesLost => {
-                    words.extend(self.pending.drain().map(|(_, name)| format!("{name} couldn’t be confirmed.")));
+                    words.extend(self.pending.drain().map(|(_, (name, _))| format!("{name} couldn’t be confirmed.")));
                 }
                 _ => {}
             }
@@ -2855,43 +2866,38 @@ impl Controller {
         }
     }
 
-    fn link_host_notice(self: &Rc<Self>, said: &Said) {
+    fn link_press_notice(self: &Rc<Self>, said: &Said) {
+        self.clear_host_press_notice();
         let linked = self.ui.global::<ui::Linked>();
-        self.link.host_presses.borrow_mut().notice = Some(said.words.clone());
         if linked.get_open() && linked.get_unlinked().is_empty() && !self.mini_open.get() {
             self.say_link_note(said);
+            self.link.note_is_press.set(!linked.get_note().is_empty());
             if said.reason.is_some() {
                 self.link.note.borrow_mut().keep_until_read();
             }
-        } else if said.reason.is_some() {
-            self.toast_link_outcome(&said.words);
         } else {
-            self.toast_note(said.words.as_str());
+            self.toast_link_outcome(&said.words, said.reason.is_some());
         }
     }
 
     fn say_host_press(self: &Rc<Self>, words: String) {
-        self.clear_host_press_notice();
-        self.link_host_notice(&Said::plain(&words));
+        self.link_press_notice(&Said::plain(&words));
     }
 
-    pub(crate) fn host_press_toast(&self) -> String {
+    pub(crate) fn host_press_toast(&self) -> slint::SharedString {
         let toast = self.ui.global::<ui::Toast>();
-        if !toast.get_visible() {
-            return String::new();
-        }
-        self.link.host_presses.borrow().notice.clone()
-            .filter(|words| words == toast.get_text().as_str()).unwrap_or_default()
+        if toast.get_visible() && toast.get_link_outcome() { toast.get_text() } else { "".into() }
     }
 
     fn clear_host_press_notice(&self) {
-        let Some(words) = self.link.host_presses.borrow_mut().notice.take() else { return };
         let toast = self.ui.global::<ui::Toast>();
-        if toast.get_text().as_str() == words {
+        if toast.get_link_outcome() {
+            toast.set_link_outcome(false);
             toast.set_visible(false);
             toast.set_text("".into());
+            self.sync_mini_link();
         }
-        if self.ui.global::<ui::Linked>().get_note().as_str() == words {
+        if self.link.note_is_press.get() {
             self.clear_link_note();
         }
     }
@@ -2910,27 +2916,9 @@ impl Controller {
     {
         self.clear_host_press_notice();
         let Some(nonce) = nonce() else { return self.say_host_press(words::no_random(Here::Pc)) };
-        self.link.host_presses.borrow_mut().pending.insert(nonce, name);
         self.link_turn(|device, turn| {
-            let effects = action(device, turn, nonce);
-            // At admission a core rejection can already have supplied its own specific words.
-            // Only mark the outcome for this nonce. Older queued presses can settle in this turn.
-            let spoken = effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words)
-                if !nexus_core::link::notice::is_moving(words)));
-            let mut outcomes = device.take_press_outcomes();
-            if spoken {
-                for outcome in &mut outcomes {
-                    if let LiveEffect::PressRefused { nonce: key, announced, .. } = outcome
-                        && *key == nonce
-                    {
-                        *announced = true;
-                    }
-                }
-            }
-            if let Some(link) = &self.link.device {
-                link.outcomes.borrow_mut().extend(outcomes);
-            }
-            effects
+            self.link.host_presses.borrow_mut().pending.insert(nonce, (name, device.steering().map(str::to_owned)));
+            action(device, turn, nonce)
         });
     }
 

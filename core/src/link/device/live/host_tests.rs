@@ -56,6 +56,8 @@ struct Player {
     /// A remote Play could start it now (the phone in the background: no).
     can_start: bool,
     current_id: &'static str,
+    next_id: &'static str,
+    queue_revision: u64,
     applies: Vec<(Command, Who)>,
 }
 
@@ -70,6 +72,8 @@ impl Player {
             async_stop: false,
             can_start: true,
             current_id: "hill",
+            next_id: "bay",
+            queue_revision: 0,
             applies: Vec::new(),
         }
     }
@@ -87,8 +91,9 @@ impl LivePlayer for Player {
         Brief { playing: self.facts.playing, title: "North Arcade".into(), artist: "Pine Atlas".into() }
     }
     fn full(&self) -> Full {
-        Full::fitted(12.0, Some(song(self.current_id)), [song("bay")].into_iter(), 1, "Evening", false, 0, 0.75)
+        Full::fitted(12.0, Some(song(self.current_id)), [song(self.next_id)].into_iter(), 1, "Evening", false, 0, 0.75)
     }
+    fn queue_revision(&self) -> Option<u64> { Some(self.queue_revision) }
     fn handed(&self) -> Handed {
         Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
     }
@@ -286,6 +291,10 @@ fn pc() -> line::Place {
 
 fn phone() -> line::Place {
     place(2, "Pocket")
+}
+
+fn second_pc() -> line::Place {
+    line::Place { kind: DeviceKind::Pc, ..place(2, "Desk") }
 }
 
 fn tablet() -> line::Place {
@@ -837,10 +846,14 @@ fn a_jump_that_starts_a_paused_host_makes_a_new_activation() {
 
 /// Brings `follower` a fresh Full of `host`; what the follower then does.
 fn look(follower: &mut Node, host: &mut Node, number: u8) -> Vec<LiveEffect> {
+    look_at(follower, host, number, NOW)
+}
+
+fn look_at(follower: &mut Node, host: &mut Node, number: u8, at: u64) -> Vec<LiveEffect> {
     let host_peer = LivePeer { line: LINE, place: host.own.place, device: host.own.device };
-    let asked = follower.turn(NOW, |device, turn| device.ask(host_peer, LiveAsk::Look(Want::Full), nonce(number), turn)).unwrap();
-    let mut reply = host.receive(&follower.own, asked);
-    follower.receive(&host.own, reply.remove(0))
+    let asked = follower.turn(at, |device, turn| device.ask(host_peer, LiveAsk::Look(Want::Full), nonce(number), turn)).unwrap();
+    let mut reply = host.receive_at(&follower.own, asked, at);
+    follower.receive_at(&host.own, reply.remove(0), at)
 }
 
 #[test]
@@ -851,8 +864,8 @@ fn pc_transport_checks_the_shown_song_with_a_new_full_and_sends_only_once() {
         (Press::Play(false), Command::Pause, true),
         (Press::Play(true), Command::Play, true),
     ] {
-        let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
-        let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+        let mut host = Node::new(&second_pc(), vec![pc()], Mode::OneHost);
+        let mut follower = Node::new(&pc(), vec![second_pc()], Mode::OneHost);
         let act = host.host_here();
         follower.word(Some((host.me(), act)), 0);
         look(&mut follower, &mut host, 165);
@@ -880,11 +893,11 @@ fn pc_transport_checks_the_shown_song_with_a_new_full_and_sends_only_once() {
             device.receive(MarkedPeer::at_ingress(LINE, fresh_look.forward(&pc())), turn));
         let LiveEffect::Send { peer: full, .. } = take_send(&mut response) else { unreachable!() };
         let mut result = follower.turn(next + 2, |device, turn|
-            device.receive(MarkedPeer::at_ingress(LINE, full.clone().forward(&phone())), turn));
+            device.receive(MarkedPeer::at_ingress(LINE, full.clone().forward(&second_pc())), turn));
         if same_song {
             let LiveEffect::Send { peer: command, .. } = take_send(&mut result) else { unreachable!() };
             assert!(matches!(LiveAsk::read(&command.payload),
-                Some((LiveAsk::Do { command, against }, 3)) if command == expected && against == host.against()));
+                Some((LiveAsk::Do { command, against }, 3)) if command == expected && against == shown.against));
             let request = MarkedPeer::at_ingress(LINE, command.clone().forward(&pc()));
             let (id, _) = work(&host.turn(next + 3, |device, turn| device.receive(request, turn)));
             let settled = host.turn(next + 4, |device, turn| device.finish(id, &LibraryHere, &[], turn));
@@ -896,10 +909,10 @@ fn pc_transport_checks_the_shown_song_with_a_new_full_and_sends_only_once() {
         } else {
             assert!(sends(&result).is_empty());
             assert!(result.iter().any(|effect| matches!(effect, LiveEffect::Say(words)
-                if words == &words::press_song_changed("Pocket"))), "{result:?}");
+                if words == &words::press_song_changed("Desk"))), "{result:?}");
         }
         let duplicate = follower.turn(next + 4, |device, turn|
-            device.receive(MarkedPeer::at_ingress(LINE, full.forward(&phone())), turn));
+            device.receive(MarkedPeer::at_ingress(LINE, full.forward(&second_pc())), turn));
         assert!(sends(&duplicate).is_empty());
     }
 }
@@ -922,8 +935,11 @@ fn pc_one_host_phone_play_refusal_keeps_the_offer_and_names_the_action() {
     assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::Cannot)));
     let result = follower.receive(&phone(), take_send(&mut refused));
     let expected = words::phone_play_refused("Pocket");
-    assert!(result.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words == &expected)), "{result:?}");
-    let said = follower.device.said(&expected);
+    let said = result.iter().find_map(|effect| match effect {
+        LiveEffect::PressNotice(said) => Some(said),
+        _ => None,
+    }).expect("correlated refusal");
+    assert_eq!(said.words, expected);
     assert_eq!(said.reason, Some(crate::link::notice::Reason::device(Why::Cannot)));
     assert!(said.in_host_view);
     let shown = follower.device.host_view(NOW + 2, &|_, _| true).unwrap();
@@ -2003,4 +2019,163 @@ fn c42_r2_held_song_has_one_typed_local_end() {
     let outcomes = follower.device.take_press_outcomes();
     assert!(matches!(&outcomes[..], [LiveEffect::PressRoutedHere { nonce }] if *nonce == key), "{outcomes:?}");
     assert!(follower.device.take_press_outcomes().is_empty());
+}
+
+#[test]
+fn s37_review_next_refuses_a_later_copy_in_an_edited_queue() {
+    for revise_player_generation in [true, false] {
+        let target = second_pc();
+        let mut host = Node::new(&target, vec![pc()], Mode::OneHost);
+        let mut follower = Node::new(&pc(), vec![target.clone()], Mode::OneHost);
+        let act = host.host_here();
+        follower.word(Some((host.me(), act)), 0);
+        look(&mut follower, &mut host, 200);
+        let shown = follower.device.view(NOW, &|_, _| true).unwrap();
+
+        // B advances from X to a second X and inserts another entry. The Full
+        // still has X and the same number of entries ahead at the same queue
+        // number. An edit unaccompanied by a Ways event is fenced too.
+        host.player.next_id = "inserted";
+        host.player.queue_revision += 2;
+        if revise_player_generation {
+            host.device.rule.moved();
+            host.device.rule.moved();
+        }
+        follower.turn(NOW + 500, |device, turn|
+            device.press_on_host_player(Some(&shown), None, Press::Next, nonce(201), turn));
+        let mut result = look_at(&mut follower, &mut host, 202, NOW + 500);
+        let send = take_send(&mut result);
+        let result = host.receive_at(&pc(), send, NOW + 501);
+        assert_eq!(answer(&result), Some(LiveAnswer::Refused(Why::Changed)));
+        assert!(host.player.applies.is_empty());
+    }
+}
+
+#[test]
+fn s37_review_pause_before_first_full_cannot_start_the_replacement_song() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    let peer = host.device.rows(NOW, &|_, _| true)[0].peer;
+    let brief = host.turn(NOW, |device, turn| device.publish(peer, nonce(200), Want::Brief, turn)).unwrap();
+    follower.receive(&phone(), brief);
+    let shown = follower.device.host_summary(NOW, &|_, _| true).unwrap();
+    assert!(shown.playing);
+
+    assert!(sends(&follower.turn(NOW, |device, turn|
+        device.press_on_host_player(None, Some(&shown), Press::Toggle, nonce(201), turn))).is_empty());
+    host.player.current_id = "replacement";
+    host.player.facts.playing = false;
+    host.player.facts.sounding_queue = None;
+    host.device.rule.moved();
+    let result = look(&mut follower, &mut host, 202);
+    assert!(sends(&result).is_empty(), "{result:?}");
+}
+
+#[test]
+fn s37_review_applied_next_with_lost_answer_is_unknown() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    look(&mut follower, &mut host, 200);
+    let mut result = follower.turn(NOW, |device, turn| device.press(None, Press::Next, nonce(201), turn));
+    let (id, _) = work(&host.receive(&pc(), take_send(&mut result)));
+    assert_eq!(answer(&host.finish(id)), Some(LiveAnswer::Done));
+    let result = follower.device.close(LINE, NOW + 1);
+    assert!(result.iter().any(|effect| matches!(effect, LiveEffect::Unknown(id) if id.nonce == nonce(201))), "{result:?}");
+    assert!(!result.iter().any(|effect| matches!(effect, LiveEffect::NotDelivered(_))), "{result:?}");
+    assert!(result.iter().any(|effect| matches!(effect, LiveEffect::PressNotice(said)
+        if said.words.contains("It may have gone through."))), "{result:?}");
+    assert_eq!(host.player.applies.len(), 1);
+}
+
+#[test]
+fn s37_review_queued_pc_play_has_one_terminal_notice() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    look(&mut follower, &mut host, 200);
+    let shown = follower.device.view(NOW, &|_, _| true).unwrap();
+    follower.turn(NOW + 1, |device, turn| {
+        device.press_on_host_player(Some(&shown), None, Press::Play(true), nonce(201), turn);
+        let target = device.selected_peer().unwrap();
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(202), turn).unwrap()
+    });
+    let at = NOW + crate::link::host::NO_ANSWER_MS + 1;
+    follower.turn(at, |device, turn| device.poll(None, turn));
+    assert!(follower.device.host_view(at, &|_, _| true).unwrap().trouble.is_empty());
+    let expired = follower.turn(NOW + MOVE_MS + 1, |device, turn| device.poll(None, turn));
+    assert!(!expired.iter().any(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))), "{expired:?}");
+    let outcomes = follower.device.take_press_outcomes();
+    assert_eq!(outcomes.iter().filter(|effect| matches!(effect,
+        LiveEffect::PressRefused { nonce: press, reason: PressRefusalReason::Expired, announced: false, .. }
+        if *press == nonce(201))).count(), 1);
+    assert!(follower.device.host_view(NOW + MOVE_MS + 1, &|_, _| true).unwrap().trouble.is_empty());
+}
+
+#[test]
+fn s37_review_not_host_does_not_claim_the_recipient_lost_the_seat() {
+    let other = second_pc();
+    let mut target = Node::new(&other, vec![pc()], Mode::OneHost);
+    let mut requester = Node::new(&pc(), vec![other.clone()], Mode::OneHost);
+    requester.word(None, 0);
+    target.word(None, 0);
+    look(&mut requester, &mut target, 200);
+    let peer = requester.device.rows(NOW, &|_, _| true)[0].peer;
+    let mut result = requester.turn(NOW + 1, |device, turn| device.pick(peer, nonce(201), turn));
+    let request = take_send(&mut result);
+    let act = target.host_here();
+    requester.word_at(Some((target.me(), act)), 0, false, NOW + 2);
+    let mut refused = target.receive_at(&pc(), request, NOW + 3);
+    assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::NotHost)));
+    let result = requester.receive_at(&other, take_send(&mut refused), NOW + 4);
+    assert!(result.iter().any(|effect| matches!(effect, LiveEffect::PressNotice(said)
+        if said.reason == Some(crate::link::notice::Reason::device(Why::NotHost))
+        && said.words == "Desk declined the playback request. Open Connect to see which device is playing."
+    )), "{result:?}");
+}
+
+#[test]
+fn s37_review_an_edit_after_admission_still_refuses_next_at_final_apply() {
+    let target = second_pc();
+    let mut host = Node::new(&target, vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![target.clone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    look(&mut follower, &mut host, 200);
+    let shown = follower.device.view(NOW, &|_, _| true).unwrap();
+    host.device.rule.moved(); // Pause and Play can advance the generation without a queue edit.
+    follower.turn(NOW + 500, |device, turn|
+        device.press_on_host_player(Some(&shown), None, Press::Next, nonce(201), turn));
+    let mut replay = look_at(&mut follower, &mut host, 202, NOW + 500);
+    let (id, _) = work(&host.receive_at(&pc(), take_send(&mut replay), NOW + 501));
+
+    // Edit and undo before applying the Next. The visible queue can be
+    // identical again, but it is no longer the one shown at the press.
+    host.player.queue_revision += 2;
+    let result = host.turn(NOW + 502, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    assert_eq!(answer(&result), Some(LiveAnswer::Refused(Why::Changed)));
+    assert!(host.player.applies.is_empty());
+}
+
+#[test]
+fn s37_review_next_waiting_for_a_full_names_the_changed_connection() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    look(&mut follower, &mut host, 200);
+    let shown = follower.device.view(NOW, &|_, _| true).unwrap();
+    let waiting = follower.turn(NOW + 500, |device, turn|
+        device.press_on_host_player(Some(&shown), None, Press::Next, nonce(201), turn));
+    assert!(sends(&waiting).is_empty());
+    let result = follower.device.close(LINE, NOW + 501);
+    assert!(!result.iter().any(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))), "{result:?}");
+    let outcomes = follower.device.take_press_outcomes();
+    assert_eq!(outcomes.iter().filter(|effect| matches!(effect,
+        LiveEffect::PressRefused { nonce: press, reason: PressRefusalReason::SelectionChanged, announced: false, .. }
+        if *press == nonce(201))).count(), 1);
 }

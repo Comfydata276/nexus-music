@@ -42,6 +42,9 @@ pub struct Playback {
     pub order: Vec<usize>,
     /// Position of the current track within `order`.
     pub cursor: usize,
+    /// Changes with queue edits and moves between entries, even between copies of one song.
+    pub(crate) queue_revision: u64,
+    revision_entry: Option<(usize, usize)>,
     pub context: String,
     /// The page the queue was started from (its route key), and for each entry of `queue`
     /// its position in that page's song list. Used to mark the row that's playing: the
@@ -107,6 +110,8 @@ impl Playback {
             queue: Vec::new(),
             order: Vec::new(),
             cursor: 0,
+            queue_revision: 0,
+            revision_entry: None,
             context: String::new(),
             source: String::new(),
             origins: Vec::new(),
@@ -721,6 +726,7 @@ impl Controller {
     /// Call after anything that changes what should play next.
     fn next_changed(self: &Rc<Self>) {
         self.discard_queue_undo();
+        self.playback.borrow_mut().queue_revision += 1;
         let (armed, next_token, position) = {
             let pb = self.playback.borrow();
             (pb.next_token != 0, pb.next_token, pb.position)
@@ -1813,6 +1819,7 @@ impl Controller {
                 }
                 let entries = pb.queue.len();
                 pb.origins.resize(entries, None);
+                pb.queue_revision += 1;
                 // What follows no longer comes from the album or playlist that was chosen. (A
                 // radio stays a radio: more of the same is what it is.)
                 if !pb.context.ends_with(" radio") {
@@ -2009,6 +2016,11 @@ impl Controller {
         {
             // The song that's playing has had its turn: it's no longer waiting in the queue.
             let mut pb = self.playback.borrow_mut();
+            let entry = pb.order.get(pb.cursor).map(|&index| (pb.cursor, index));
+            if entry != pb.revision_entry {
+                pb.revision_entry = entry;
+                pb.queue_revision += 1;
+            }
             if let Some(&entry) = pb.order.get(pb.cursor) {
                 if let Some(song) = pb.queue.get_mut(entry) {
                     song.queued = false;

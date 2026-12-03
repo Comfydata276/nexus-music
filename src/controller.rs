@@ -744,9 +744,11 @@ impl Controller {
         self.show_toast(text.into(), "", Duration::from_millis(5200), true);
     }
 
-    pub(crate) fn toast_link_outcome(&self, text: &str) {
-        let shown_for = Duration::from_millis(nexus_core::link::notice::reading_ms(text));
-        self.show_toast(text.into(), "", shown_for, true);
+    pub(crate) fn toast_link_outcome(&self, text: &str, refusal: bool) {
+        let ms = if refusal { nexus_core::link::notice::reading_ms(text) } else { 5200 };
+        self.show_toast(text.into(), "", Duration::from_millis(ms), true);
+        self.ui.global::<ui::Toast>().set_link_outcome(true);
+        self.sync_mini_link();
     }
 
     /// A toast with "Undo" on it, shown for longer so there's time to press it.
@@ -773,15 +775,25 @@ impl Controller {
         self.discard_queue_undo();
         diagnostics::observe(diagnostics::Line::Note(diagnostics::Note::AppMessage));
         let toast = self.ui.global::<ui::Toast>();
+        let was_link_outcome = toast.get_link_outcome();
+        toast.set_link_outcome(false);
         toast.set_wrap_note(wrap);
         toast.set_text(text);
         toast.set_action(action.into());
         toast.set_visible(true);
+        if was_link_outcome {
+            self.sync_mini_link();
+        }
         let weak = self.ui.as_weak();
         self.toast_timer.start(slint::TimerMode::SingleShot, shown_for, move || {
             with(|ctl| ctl.discard_queue_undo());
             if let Some(ui) = weak.upgrade() {
-                ui.global::<ui::Toast>().set_visible(false);
+                let toast = ui.global::<ui::Toast>();
+                toast.set_visible(false);
+                if toast.get_link_outcome() {
+                    toast.set_link_outcome(false);
+                    with(|ctl| ctl.sync_mini_link());
+                }
             }
         });
     }
@@ -1163,6 +1175,7 @@ impl Controller {
         mini.set_following_host(following && linked.get_following_host());
         mini.set_held_reason(if following { linked.get_held_reason() } else { "".into() });
         mini.set_host_trouble(if following { linked.get_trouble() } else { "".into() });
+        mini.set_press_notice(self.host_press_toast());
         mini.set_device_line(if following { linked.get_device_line() } else { "".into() });
         mini.set_dimmed(following && linked.get_dimmed());
     }
@@ -1189,7 +1202,6 @@ impl Controller {
             mini.set_playing(player.get_playing());
             mini.set_song(track.title);
             mini.set_artist(track.artist);
-            mini.set_press_notice(self.host_press_toast().into());
             mini.set_starred(track.starred);
             mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
             mini.set_elapsed(if details_known && player.get_has_track() { clock(position as u32).into() } else { "".into() });
@@ -1197,7 +1209,6 @@ impl Controller {
             mini.set_picture(picture(&track.cover));
             return;
         }
-        mini.set_press_notice("".into());
         let pb = self.playback.borrow();
         let song = pb.current();
         mini.set_has_track(song.is_some());
