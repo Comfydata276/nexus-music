@@ -610,7 +610,7 @@ fn worst_second(frames: &[u64]) -> usize {
     }).max().unwrap_or(0)
 }
 
-fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, run_ms: u64) {
+fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, answer_ms: u64, run_ms: u64) {
     let (mut controller, mut target) = stepped_pair();
     let from = controller.own.clone();
     let selected = peer(controller.line, &target.own);
@@ -662,7 +662,7 @@ fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, run_ms:
                     let count = body(&effect)["with"]["count"].as_i64().map(|count| count as i8);
                     let due = if count.is_some() {
                         step_frames.push(at);
-                        if step_frames.len() == 1 { at + first_answer_ms } else { at + 10 }
+                        if step_frames.len() == 1 { at + first_answer_ms } else { at + answer_ms }
                     } else {
                         reads += 1;
                         at + 10
@@ -703,8 +703,6 @@ fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, run_ms:
     let target_peak = worst_second(&target_frames);
     let step_peak = worst_second(&step_frames);
     eprintln!("C46 {label}: rolling-second frames controller={peak}, target={target_peak}, step={step_peak}; steps={}, looks={reads}", step_frames.len());
-    assert!(peak <= 12 && target_peak <= 13, "{label}: controller {peak}, target {target_peak}");
-    assert!(step_peak <= 7, "{label}: {step_peak} step frames");
     assert_eq!(outcomes, expected.iter().map(|(nonce, _)| *nonce).collect::<Vec<_>>(), "{label}");
     assert_eq!(applied, expected.iter().map(|(_, count)| *count).collect::<Vec<_>>(), "{label}");
     let volume = expected.iter().fold(0.75_f64, |level, (_, count)| (level + f64::from(*count) * 0.10).clamp(0.0, 1.0));
@@ -715,26 +713,77 @@ fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, run_ms:
     assert!(controller.view(at).is_some_and(|view| view.peer == selected && !view.stale));
     if label == "two-second hold" {
         assert_eq!(reads, 0);
-        assert!(step_frames.len() >= 8);
+        assert_eq!(step_frames.len(), 40);
         assert!(step_frames.last().unwrap() - start <= 2_200);
     }
 }
 
 #[test]
-fn c46_two_second_hold_leaves_headroom_on_the_line() {
-    c46_drive_keys("two-second hold", &(0..40).map(|index| (index * 50, -1)).collect::<Vec<_>>(), 10, 2_500);
+fn c46_two_second_hold_uses_the_receipts_without_fulls() {
+    c46_drive_keys("two-second hold", &(0..40).map(|index| (index * 50, -1)).collect::<Vec<_>>(), 10, 10, 2_500);
 }
 
 #[test]
-fn c46_held_receipt_burst_and_alternating_keys_stay_ordered_and_below_the_limit() {
+fn c46_held_receipt_and_burst_keep_every_key() {
     let held: Vec<_> = (0..34).map(|index| (index * 58, -1)).collect();
     let burst = vec![(0, -1); 200];
-    let down: Vec<_> = (0..200).map(|index| (index * 50, -1)).collect();
-    let alternating: Vec<_> = (0..200).map(|index| (index * 50, if index % 2 == 0 { -1 } else { 1 })).collect();
-    c46_drive_keys("first receipt held", &held, 2_200, 3_500);
-    c46_drive_keys("200-key burst", &burst, 10, 4_000);
-    c46_drive_keys("ten-second hold", &down, 10, 11_000);
-    c46_drive_keys("ten-second alternating", &alternating, 10, 38_000);
+    c46_drive_keys("first receipt held", &held, 2_200, 10, 3_500);
+    c46_drive_keys("200-key burst", &burst, 10, 10, 4_000);
+}
+
+#[test]
+fn c46_three_down_then_up_keep_their_order_on_a_slow_line() {
+    let keys = [(0, -1), (150, -1), (300, -1), (650, 1)];
+    c46_drive_keys("one-second replies", &keys, 1_000, 1_000, 3_500);
+}
+
+#[test]
+fn c46_key_frames_can_fill_two_inbound_ask_buckets_in_one_rolling_second() {
+    for count in [1, 2] {
+        let places = [place(1, "Den"), place(2, "Wren"), place(3, "Finch")];
+        let roster = &places[..=count];
+        let mut target = Node::new(&places[0], roster.to_vec());
+        target.device.enable_volume_steps();
+        let mut staged = Vec::new();
+        let mut sent_at = vec![Vec::new(); count];
+        let mut controllers: Vec<_> = roster[1..].iter().map(|own| Node::new(own, roster.to_vec())).collect();
+        for (index, controller) in controllers.iter_mut().enumerate() {
+            controller.device.enable_volume_steps();
+            let remote = peer(controller.line, &target.own);
+            controller.turn(NOW, |device, turn| assert!(device.steer(remote, turn)));
+            refresh(controller, &mut target, Want::Full, 31, NOW + 5 * index as u64);
+            let first = take_send(&mut key(controller, -1, 41, NOW + 100));
+            sent_at[index].push(NOW + 100);
+            let reply = apply(controller, &mut target, first, NOW + 105 + index as u64 * 3);
+            for key_index in 0..(40 / count) {
+                let step = if key_index % 2 == 0 { 1 } else { -1 };
+                assert!(key(controller, step, 42 + key_index as u8, NOW + 150 + key_index as u64 * 50).is_empty());
+            }
+            sent_at[index].push(NOW + 2_900);
+            staged.push(Some(take_send(&mut controller.receive(&target.own, reply, NOW + 2_900))));
+        }
+
+        let mut replies_at = Vec::new();
+        for index in 0..40 {
+            let lane = index % count;
+            let at = NOW + if index < 20 { 2_920 + index as u64 * 4 } else { 3_000 + (index - 20) as u64 * 4 };
+            let command = staged[lane].take().unwrap();
+            assert_eq!(body(&command)["with"]["count"].as_i64().unwrap().abs(), 1);
+            let controller = &mut controllers[lane];
+            let reply = apply(controller, &mut target, command, at);
+            replies_at.push(at + 1);
+            staged[lane] = controller.receive(&target.own, reply, at + 2).into_iter()
+                .find(|effect| matches!(effect, LiveEffect::Send { .. }));
+            if staged[lane].is_some() {
+                sent_at[lane].push(at + 2);
+            }
+        }
+        assert!(staged.iter().all(Option::is_none));
+        assert_eq!(worst_second(&replies_at), 40);
+        let controllers: Vec<_> = sent_at.iter().map(|frames| worst_second(frames)).collect();
+        assert_eq!(controllers, vec![40 / count; count]);
+        eprintln!("C46 key-only {count} controller(s): rolling-second asks {controllers:?}, target answers 40");
+    }
 }
 
 #[test]
@@ -749,7 +798,7 @@ fn c46_grouped_keys_share_refusal_or_failed_delivery_without_affecting_the_next_
         assert_eq!(body(&group)["with"]["count"], -2);
         let (line_id, message) = sent(copy_frame(&group));
         assert!(key(&mut controller, 1, 44, NOW + 16).is_empty());
-        let effects = if delivered {
+        let mut effects = if delivered {
             target.player.facts.can_set_volume = false;
             let refusal = take_send(&mut target.receive(&controller.own, group, NOW + 17));
             controller.receive(&target.own, refusal, NOW + 18)
@@ -777,9 +826,9 @@ fn c46_grouped_keys_share_refusal_or_failed_delivery_without_affecting_the_next_
             apply(&controller, &mut target, next, NOW + 1_015);
             assert_volume(&target, 0.75);
         } else {
-            let next = take_send(&mut controller.poll(NOW + 10 + STEP_SEND_MS));
+            let next = take_send(&mut effects);
             assert_eq!(sent(copy_frame(&next)).1.nonce, nonce(44));
-            apply(&controller, &mut target, next, NOW + 11 + STEP_SEND_MS);
+            apply(&controller, &mut target, next, NOW + 19);
             assert_volume(&target, 0.75);
         }
     }
@@ -809,4 +858,25 @@ fn c46_retiring_a_full_key_queue_reports_every_waiting_nonce() {
         _ => panic!("unexpected outcome: {effect:?}"),
     }).collect::<Vec<_>>();
     assert_eq!(queued, (0..MOST_WAITING_STEPS).map(unique).collect::<Vec<_>>());
+}
+
+#[test]
+fn c46_exact_step_ack_rebases_a_waiting_seek_without_a_full() {
+    let (mut controller, mut target) = stepped_pair();
+    let shown = controller.view(NOW + 9).unwrap();
+    let step = take_send(&mut key(&mut controller, -1, 41, NOW + 10));
+    assert!(controller.turn(NOW + 11, |device, turn|
+        device.press(Some(&shown), Press::Seek(35.0), nonce(42), turn)).is_empty());
+    let answer = apply(&controller, &mut target, step, NOW + 12);
+    let mut effects = controller.receive(&target.own, answer, NOW + 14);
+    let refused = controller.device.take_press_outcomes();
+    assert!(refused.is_empty(), "queued Seek was refused: {refused:?}");
+    let seek = take_send(&mut effects);
+    let command = body(&seek);
+    assert_eq!(command["do"], "seek");
+    assert_eq!(command["at"][0], shown.against.at.generation + 1);
+    assert_eq!(command["queue_number"], shown.against.queue_number);
+    assert!(controller.device.looks_due(NOW + 14).is_empty());
+    apply(&controller, &mut target, seek, NOW + 15);
+    assert_eq!(target.player.position, 35.0);
 }
