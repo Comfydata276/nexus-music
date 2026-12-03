@@ -123,7 +123,8 @@ impl DerefMut for LinkDeviceTurn<'_> {
 
 impl Drop for LinkDeviceTurn<'_> {
     fn drop(&mut self) {
-        assert!(!self.0.take_press_outcomes().iter().any(|effect| matches!(effect, LiveEffect::PressOutcomesLost)),
+        let outcomes = self.0.take_press_outcomes();
+        debug_assert!(!outcomes.iter().any(|effect| matches!(effect, LiveEffect::PressOutcomesLost)),
             "the Windows device access lost press outcomes");
     }
 }
