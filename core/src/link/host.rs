@@ -837,4 +837,7 @@ impl Rule {
 }
 
 #[cfg(test)]
+pub(crate) mod recovery_overlap;
+
+#[cfg(test)]
 mod tests;

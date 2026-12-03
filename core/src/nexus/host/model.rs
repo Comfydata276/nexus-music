@@ -28,7 +28,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::*;
-use crate::link::host::{Asked, ClaimHold, Heard, Pressed, Route, Rule, State};
+use crate::link::host::{Asked, ClaimHold, Heard, Pressed, Route, Rule, State, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
+use crate::link::host::recovery_overlap::{FIRST_REOPEN_OVERLAP_MS, OLD_OVERLAP_MS, PLAYER_STOP_MS, REVIEW_GRANT_MS, successful_writes};
 use crate::nexus::account::{DeviceId, SessionId};
 use crate::nexus::client;
 use crate::nexus::line::{Act, Sound, Word};
@@ -98,6 +99,8 @@ struct Line {
     id: LineId,
     seq: u64,
     granted: Option<GrantedReport>,
+    /// On a fresh rival line the first recovered claim owes a covering word by this time.
+    first_recovery_due: Option<Time>,
     /// The line client holds a state to report: the latest it was handed, unsent. A new socket
     /// owes one, sent first thing once it judges (4.10).
     owed: bool,
@@ -331,7 +334,8 @@ impl World {
         if unknown {
             sound.age_ms = None;
         }
-        line.granted = Some(GrantedReport { sound, hold_from: line.hold_from.take(), write_by: now + crate::link::host::REPORT_WRITE_MS as Time });
+        let write_by = (now + REPORT_WRITE_MS as Time).min(line.first_recovery_due.unwrap_or(Time::MAX));
+        line.granted = Some(GrantedReport { sound, hold_from: line.hold_from.take(), write_by });
     }
 
     fn write(&mut self, i: usize) {
@@ -348,8 +352,11 @@ impl World {
 
     fn elapse(&mut self, step: Time) {
         let until = self.now + step;
-        while let Some((deadline, i)) = self.devices.iter().enumerate().filter_map(|(i, device)|
-            device.line.as_ref()?.granted.as_ref().map(|grant| (grant.write_by, i)))
+        while let Some((deadline, i)) = self.devices.iter().enumerate().filter_map(|(i, device)| {
+            let line = device.line.as_ref()?;
+            line.first_recovery_due.into_iter().chain(line.granted.as_ref().map(|grant| grant.write_by))
+                .min().map(|at| (at, i))
+        })
             .filter(|(deadline, _)| *deadline <= until).min()
         {
             self.now = deadline;
@@ -410,7 +417,7 @@ impl World {
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
-        self.devices[i].line = Some(Line { id, seq: 0, granted: None, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None, hold_from: None });
+        self.devices[i].line = Some(Line { id, seq: 0, granted: None, first_recovery_due: None, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None, hold_from: None });
         let now = self.now;
         self.devices[i].rule.heard(Heard::Ready(client_line(id)), now as u64);
         self.judge(Happened::Opened { line: id, device: device_id(i), session: session(i) });
@@ -438,13 +445,22 @@ impl World {
         let Some(word) = line.wire.take() else { return Ok(()) };
         if line.newest.is_none() && line.owed {
             line.note_claim(self.now, device.policy.held_claim());
+            if i == 0 && device.sounding && device.policy.held_claim().is_some()
+                && word.device.is_some_and(|host| host != device_id(i))
+            {
+                line.first_recovery_due = Some(self.now + REPORT_WATCHDOG_MS as Time);
+            }
+        }
+        if word.seen > 0 {
+            line.first_recovery_due = None;
         }
         line.newest = Some(word.clone());
         let heard = Heard::Word { line: client_line(line.id), word };
         let now = self.now;
         device.rule.heard(heard, now as u64);
-        // An incoming word cannot complete an outstanding socket write.
-        if line.granted.is_none() {
+        // Device 0 can delay the first recovery write on a fresh rival line. Receiving
+        // another verdict before that write cannot complete it.
+        if line.granted.is_none() && line.first_recovery_due.is_none() {
             self.write(i);
         }
         Ok(())
@@ -1452,4 +1468,87 @@ fn a_grant_does_not_cover_a_recovered_claim_on_the_model_s_line() {
     world.apply(PlayerTurn(0)).unwrap();
     assert!(!world.devices[0].sounding);
     assert!(world.devices[1].sounding);
+}
+
+fn open_recovery_line(world: &mut World) {
+    use Action::*;
+    for action in [Reconnect(0), WriteWord(0), DeliverWord(0), PlayerTurn(0)] {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.word_host(0), Some(Some(1)));
+    let line = world.devices[0].line.as_ref().unwrap();
+    assert_eq!(line.seq, 0);
+    assert_eq!(line.first_recovery_due, Some(world.now + REPORT_WATCHDOG_MS as Time));
+}
+
+fn recover_after_nobody() -> (World, Time) {
+    use Action::*;
+    let mut world = World::new("PA", Ages::Known);
+    world.settle(None).unwrap();
+    for action in [CarOn(0), Press(0), Sound(0), WriteReport(0), DeliverReport(0), Stall(0),
+        WriteReport(0), DeliverReport(0), CarOff(0), Advance(5_000), WriteReport(0),
+        DeliverReport(0), WriteWord(0), DeliverWord(0), Press(1), Sound(1), DeliverReport(1),
+        Recover(0)]
+    {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.word_host(0), Some(None));
+    assert_eq!(world.kept.seat().unwrap().device, device_id(1));
+    let began = world.now;
+    // The real watchdog on the old line is covered by the live-device and client tests.
+    for action in [
+        Advance(REPORT_WATCHDOG_MS as Time), Close(0, Cause::Transport),
+        Advance(crate::nexus::line::REOPEN_FIRST_MS as Time)
+    ] {
+        world.apply(action).unwrap();
+    }
+    open_recovery_line(&mut world);
+    (world, began)
+}
+
+#[test]
+fn first_reopen_overlap_search_in_the_judge_model() {
+    use Action::*;
+    let (fresh, began) = recover_after_nobody();
+    let mut longest = 0;
+    let mut count = 0;
+    for (grant, written, seen) in successful_writes() {
+        let mut world = fresh.clone();
+        for action in [Advance(grant as Time), GrantReport(0), Advance((written - grant) as Time),
+            PlayerTurn(0), WriteReport(0), Advance((seen - written) as Time), PlayerTurn(0)]
+        {
+            world.apply(action).unwrap();
+        }
+        assert!(world.devices.iter().all(|device| device.sounding));
+        for action in [DeliverReport(0), WriteWord(0), DeliverWord(0), PlayerTurn(0)] {
+            world.apply(action).unwrap();
+        }
+        assert!(!world.devices[0].sounding && world.devices[1].sounding);
+        let elapsed = (world.now - began) as u64;
+        assert!(elapsed <= FIRST_REOPEN_OVERLAP_MS - PLAYER_STOP_MS);
+        longest = longest.max(elapsed);
+        count += 1;
+    }
+    assert_eq!(longest, FIRST_REOPEN_OVERLAP_MS - PLAYER_STOP_MS - 1);
+    assert!(longest > OLD_OVERLAP_MS);
+    eprintln!("S32 model recovery timing: {count} schedules, longest {longest} ms with a synchronous stop");
+}
+
+#[test]
+fn a_fresh_rival_line_cannot_stop_a_recovery_during_repeated_write_timeouts() {
+    use Action::*;
+    let (mut world, _) = recover_after_nobody();
+    for retry in 0..8 {
+        for action in [Advance(REVIEW_GRANT_MS as Time), GrantReport(0), Advance(REPORT_WRITE_MS as Time)] {
+            world.apply(action).unwrap();
+        }
+        assert!(world.devices[0].line.is_none());
+        assert!(world.devices.iter().all(|device| device.sounding));
+        assert_eq!(world.kept.seat().unwrap().device, device_id(1));
+
+        let delay = (crate::nexus::line::REOPEN_FIRST_MS << retry).min(crate::nexus::line::REOPEN_MAX_MS);
+        world.apply(Advance(delay as Time)).unwrap();
+        open_recovery_line(&mut world);
+        assert!(world.devices.iter().all(|device| device.sounding));
+    }
 }

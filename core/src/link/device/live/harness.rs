@@ -19,7 +19,8 @@
 //! failing run prints its seed and its action list, shortened as far as it still fails.
 
 use super::*;
-use crate::link::host::{Authority, ClaimHold, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
+use crate::link::host::{Authority, ClaimHold, Shown, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
+use crate::link::host::recovery_overlap::{FIRST_REOPEN_OVERLAP_MS, OLD_OVERLAP_MS, PLAYER_STOP_MS, REVIEW_GRANT_MS, successful_writes};
 use crate::{
     link::{host::{Heard, Pressed, Route, State}, message::Entry, view::Press as Key},
     nexus::{
@@ -84,10 +85,6 @@ struct Player {
     /// before it finishes (C31 round 2, seed 102914).
     stop_stalled: bool,
 }
-
-// A shared player assumption for both H7 paths. Sync completes in the request turn,
-// and an accepted asynchronous stop finishes within one 1,000 ms player interval.
-const PLAYER_STOP_MS: u64 = 1_000;
 
 const AHEAD: [&str; 2] = ["a1", "a2"];
 
@@ -219,6 +216,8 @@ struct Sock {
     /// The line client holds a state not yet written.
     owed: bool,
     owed_since: Option<u64>,
+    /// The first recovered report on a fresh rival line is owed through receipt of its word.
+    first_recovery_due: Option<u64>,
     granted: Option<GrantedReport>,
     seq: u64,
     claims: Vec<(Act, u64)>,
@@ -582,7 +581,7 @@ impl World {
         bytes[..8].copy_from_slice(&self.lines.to_le_bytes());
         bytes[15] = 0xA0 + i as u8;
         self.devs[i].sock = Some(Sock {
-            id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, owed_since: None, granted: None, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
+            id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, owed_since: None, first_recovery_due: None, granted: None, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
             hold_from: None, stuck: false,
         });
         let device = self.devs[i].place.device;
@@ -946,7 +945,8 @@ impl World {
     fn report_watchdog_due(dev: &Dev) -> Option<u64> {
         let sock = dev.sock.as_ref().filter(|sock| sock.judging)?;
         sock.owed_since.into_iter().chain(sock.granted.as_ref().map(|grant| grant.owed_since))
-            .min().map(|owed| owed.saturating_add(REPORT_WATCHDOG_MS))
+            .map(|owed| owed.saturating_add(REPORT_WATCHDOG_MS))
+            .chain(sock.first_recovery_due).min()
     }
 
     /// H7's record (C32): after every action, the claim each rule owes, unhanded, and when it
@@ -1217,7 +1217,7 @@ impl World {
                     sound: dev.policy.frame(sock.seq, now),
                     owed_since,
                     hold_from: sock.hold_from.take(),
-                    write_by: (now + REPORT_WRITE_MS).min(owed_since + REPORT_WATCHDOG_MS),
+                    write_by: (now + REPORT_WRITE_MS).min(owed_since + REPORT_WATCHDOG_MS).min(sock.first_recovery_due.unwrap_or(u64::MAX)),
                 });
             }
             WriteReport(i) => {
@@ -1240,12 +1240,23 @@ impl World {
                 }
             }
             DeliverWord(i) => {
-                let held = self.devs[i].policy.held_claim();
-                let Some(sock) = self.devs[i].sock.as_mut().filter(|sock| sock.ready) else { return Ok(()) };
+                let dev = &mut self.devs[i];
+                let held = dev.policy.held_claim();
+                let sounding = dev.player.sounding;
+                let me = dev.place.device;
+                let Some(sock) = dev.sock.as_mut().filter(|sock| sock.ready) else { return Ok(()) };
                 let Some(word) = sock.down.take() else { return Ok(()) };
                 if !sock.judging && sock.owed {
                     sock.owed_since = Some(now);
                     sock.note_claim(now, held);
+                    if held.is_some() && sounding
+                        && word.device.is_some_and(|host| host != me)
+                    {
+                        sock.first_recovery_due = Some(now + REPORT_WATCHDOG_MS);
+                    }
+                }
+                if word.seen > 0 {
+                    sock.first_recovery_due = None;
                 }
                 sock.judging = true;
                 let line = sock.id;
@@ -2253,70 +2264,147 @@ fn a_rival_verdict_bounds_the_owed_recovery_in_both_orders() {
     }
 }
 
+fn open_recovery_line(world: &mut World) {
+    use Action::*;
+    for action in [Open(1), DeliverReady(1), WriteWord(1), DeliverWord(1), Turn(1)] {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.word_host(1), Some(0));
+    let sock = world.devs[1].sock.as_ref().unwrap();
+    assert!(sock.claims.is_empty());
+    assert_eq!(sock.first_recovery_due, Some(world.now + REPORT_WATCHDOG_MS));
+}
+
+fn recover_after_nobody(recovery_first: bool) -> (World, u64) {
+    use Action::*;
+    let mut world = World::new(2);
+    release_the_car(&mut world);
+    let retired_line = world.rule(1).unwrap().line().unwrap();
+    if recovery_first {
+        world.apply(Recover(1)).unwrap();
+    }
+    seat_the_rival(&mut world);
+    if !recovery_first {
+        world.apply(Recover(1)).unwrap();
+    }
+    world.apply(StallWrites(1)).unwrap();
+    let act = world.rule(1).unwrap().act().unwrap();
+    let requests = world.devs[1].player.stop_requests;
+    let deadline = World::report_watchdog_due(&world.devs[1]).unwrap();
+    let owed_since = world.devs[1].sock.as_ref().unwrap().owed_since.unwrap();
+    assert_eq!(deadline - owed_since, REPORT_WATCHDOG_MS);
+    world.apply(Advance(deadline - world.now - 1)).unwrap();
+    world.apply(Turn(1)).unwrap();
+    assert_eq!(world.rule(1).unwrap().authority(), Authority::Nobody);
+    assert_eq!(world.devs[1].player.stop_requests, requests);
+
+    world.apply(Advance(1)).unwrap();
+    assert!(world.devs[1].sock.is_none());
+    assert_eq!(world.rule(1).unwrap().authority(), Authority::Unknown);
+    assert!(world.latest_claims(1)(retired_line, act, ClaimHold::UntilWritten).is_none());
+    world.apply(Turn(1)).unwrap();
+    assert_eq!(world.who_sounds().0, [true, true]);
+    assert_eq!(world.devs[1].player.stop_requests, requests);
+
+    world.apply(Advance(line::REOPEN_FIRST_MS)).unwrap();
+    open_recovery_line(&mut world);
+    assert_ne!(world.rule(1).unwrap().line(), Some(retired_line));
+    assert!(world.latest_claims(1)(retired_line, act, ClaimHold::UntilWritten).is_none());
+    assert_eq!(world.devs[1].player.stop_requests, requests);
+    (world, owed_since)
+}
+
+fn finish_recovered_claim(world: &mut World, delay_since_grant: u64, judge_delay: u64) {
+    use Action::*;
+    let act = world.rule(1).unwrap().act().unwrap();
+    let requests = world.devs[1].player.stop_requests;
+    for action in [Advance(delay_since_grant), Turn(1)] {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.devs[1].player.stop_requests, requests);
+    for action in [WriteReport(1), Advance(judge_delay), DeliverReport(1), WriteWord(1), DeliverWord(1), Turn(1)] {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.devs[1].player.stop_requested_at, Some(world.now));
+    assert_eq!(world.devs[1].player.stop_requests, requests + 1);
+    world.apply(Advance(PLAYER_STOP_MS)).unwrap();
+    world.apply(FinishStop(1)).unwrap();
+    world.apply(Turn(1)).unwrap();
+    assert_eq!(world.who_sounds().0, [true, false]);
+    assert!(world.rule(1).unwrap().retired(act));
+    assert_eq!(world.devs[1].player.stop_requests, requests + 1);
+}
+
 #[test]
 fn watchdog_closes_nobody_hold_and_reopened_line_judges_the_recovery() {
     use Action::*;
     for recovery_first in [true, false] {
-        let mut world = World::new(2);
-        release_the_car(&mut world);
-        let retired_line = world.rule(1).unwrap().line().unwrap();
-        if recovery_first {
-            world.apply(Recover(1)).unwrap();
+        let (mut world, began) = recover_after_nobody(recovery_first);
+        for action in [Advance(REVIEW_GRANT_MS), GrantReport(1), Advance(1_300), Turn(1)] {
+            world.apply(action).unwrap();
         }
-        seat_the_rival(&mut world);
-        if !recovery_first {
-            world.apply(Recover(1)).unwrap();
+        assert_eq!(world.who_sounds().0, [true, true], "the reader's 3,100 ms turn");
+        assert!(world.now - began > OLD_OVERLAP_MS);
+        finish_recovered_claim(&mut world, 500, 0);
+        assert_eq!(world.now - began, 10_600);
+        assert!(world.now - began <= FIRST_REOPEN_OVERLAP_MS);
+    }
+}
+
+#[test]
+fn first_reopen_overlap_search_sweeps_write_and_covering_word_boundaries() {
+    use Action::*;
+    let mut count = 0;
+    let mut longest = 0;
+    for (grant, written, seen) in successful_writes() {
+        let (mut world, began) = recover_after_nobody(false);
+        world.apply(Advance(grant)).unwrap();
+        world.apply(GrantReport(1)).unwrap();
+        finish_recovered_claim(&mut world, written - grant, seen - written);
+        let elapsed = world.now - began;
+        assert!(elapsed <= FIRST_REOPEN_OVERLAP_MS, "{:?} took {elapsed} ms", (grant, written, seen));
+        longest = longest.max(elapsed);
+        count += 1;
+    }
+    assert_eq!(longest, FIRST_REOPEN_OVERLAP_MS - 1);
+    eprintln!("S32 harness recovery timing: {count} schedules, longest {longest} ms");
+}
+
+#[test]
+fn repeated_missed_writes_keep_both_players_sounding_across_fresh_lines() {
+    use Action::*;
+    let (mut world, began) = recover_after_nobody(false);
+    let a = world.devs[1].place.device;
+    let b = world.devs[0].place.device;
+    let requests = world.devs[1].player.stop_requests;
+    let mut previous = world.rule(1).unwrap().line().unwrap();
+    for retry in 0..8 {
+        for action in [Advance(REVIEW_GRANT_MS), GrantReport(1), Advance(REPORT_WRITE_MS - 1), Turn(1)] {
+            world.apply(action).unwrap();
         }
-        world.apply(StallWrites(1)).unwrap();
-        let act = world.rule(1).unwrap().act().unwrap();
-        let requests = world.devs[1].player.stop_requests;
-        let deadline = World::report_watchdog_due(&world.devs[1]).unwrap();
-        let owed_since = world.devs[1].sock.as_ref().unwrap().owed_since.unwrap();
-        assert_eq!(deadline - owed_since, REPORT_WATCHDOG_MS);
-        world.apply(Advance(deadline - world.now - 1)).unwrap();
-        world.apply(Turn(1)).unwrap();
-        assert_eq!(world.rule(1).unwrap().authority(), Authority::Nobody);
-        assert_eq!(world.devs[1].player.stop_requests, requests);
+        assert_eq!(world.who_sounds().0, [true, true]);
+        assert_eq!(world.rule(1).unwrap().shown(), Shown::Here);
+        assert_eq!(world.rule(0).unwrap().shown(), Shown::Here);
+        assert_eq!(world.rule(1).unwrap().me(), Some(a));
 
         world.apply(Advance(1)).unwrap();
         assert!(world.devs[1].sock.is_none());
         assert_eq!(world.rule(1).unwrap().authority(), Authority::Unknown);
-        assert!(world.latest_claims(1)(retired_line, act, ClaimHold::UntilWritten).is_none());
-        world.apply(Turn(1)).unwrap();
-        assert_eq!(world.who_sounds().0, [true, true]);
         assert_eq!(world.devs[1].player.stop_requests, requests);
+        assert_eq!(world.kept.seat().unwrap().device, b);
+        assert_eq!(world.who_sounds().0, [true, true]);
+        assert_eq!(world.route(1, Pressed::Transport), Some(Route::Here));
+        assert_eq!(world.route(0, Pressed::Transport), Some(Route::Here));
 
-        for action in [Advance(line::REOPEN_FIRST_MS), Open(1), DeliverReady(1), WriteWord(1),
-            DeliverWord(1), Turn(1)]
-        {
-            world.apply(action).unwrap();
-        }
-        let reopened = world.rule(1).unwrap().line().unwrap();
-        assert_ne!(reopened, retired_line);
-        assert_eq!(world.word_host(1), Some(0));
-        assert!(world.latest_claims(1)(retired_line, act, ClaimHold::UntilWritten).is_none());
-        assert_eq!(world.devs[1].player.stop_requests, requests, "first word has seen no claim on this line");
-
-        for action in [Advance(1_800), GrantReport(1), Advance(200), Turn(1)] {
-            world.apply(action).unwrap();
-        }
-        assert_eq!(world.devs[1].player.stop_requests, requests, "a grant adds no covered claim on the new line");
-        for action in [WriteReport(1), DeliverReport(1), WriteWord(1), DeliverWord(1), Turn(1)] {
-            world.apply(action).unwrap();
-        }
-        let requested = world.devs[1].player.stop_requested_at.unwrap();
-        assert_eq!(requested, world.now, "the rival verdict can now stop that claim");
-        assert_eq!(world.devs[1].player.stop_requests, requests + 1);
-        world.apply(Advance(PLAYER_STOP_MS)).unwrap();
-        world.apply(FinishStop(1)).unwrap();
-        world.apply(Turn(1)).unwrap();
-        assert_eq!(world.who_sounds().0, [true, false]);
-        assert!(world.rule(1).unwrap().retired(act));
-        assert_eq!(world.devs[1].player.stop_requests, requests + 1);
-        assert_eq!(world.now - requested, PLAYER_STOP_MS);
-        eprintln!("recovery first {recovery_first}: watchdog at {} ms, reopen after {} ms, completion in {} ms",
-            deadline - owed_since, line::REOPEN_FIRST_MS, world.now - requested);
+        let backoff = (line::REOPEN_FIRST_MS << retry).min(line::REOPEN_MAX_MS);
+        world.apply(Advance(backoff)).unwrap();
+        open_recovery_line(&mut world);
+        let line = world.rule(1).unwrap().line().unwrap();
+        assert_ne!(line, previous);
+        previous = line;
     }
+    assert!(world.now - began > FIRST_REOPEN_OVERLAP_MS);
+    eprintln!("S32 missed writes: eight judging lines retired, still both sounding at {} ms", world.now - began);
 }
 
 #[test]

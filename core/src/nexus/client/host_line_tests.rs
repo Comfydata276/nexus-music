@@ -803,3 +803,97 @@ fn c39_host_connect_keeps_its_prior_presentation_during_route_change_and_network
     assert!(down.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unavailable, .. })));
     assert_eq!(client.connect_shows(false), ConnectShows::Linking);
 }
+
+/// At reopen the covering word can arrive after the write's deadline, as long as
+/// the report's five-second watchdog still accepts it.
+#[test]
+fn the_reopened_claims_covering_word_has_until_the_report_watchdog() {
+    use crate::link::host::{Heard, Rule, REPORT_WATCHDOG_MS};
+    use crate::link::host::recovery_overlap::REVIEW_GRANT_MS;
+
+    for (arrives_in_time, apply_delay) in [(true, 0), (true, 2_000), (false, 0)] {
+        let (mut client, scope, old, act) = a_claim_owed_afresh_at(1_000);
+        let old_deadline = 1_000 + REPORT_WATCHDOG_MS;
+        assert!(cancelled(&tick(&mut client, scope, old_deadline), old));
+        let reopened_at = old_deadline + line::REOPEN_FIRST_MS;
+        let open = opening(&tick(&mut client, scope, reopened_at));
+        ready(&mut client, open, reopened_at);
+        let line = open.line;
+        let first_at = reopened_at + 1;
+        let rival = line::Word { n: 1, seen: 0, device: DeviceId::new(2), act: line::Act::new(2), away: false, car: false };
+        let bytes = |word| ServerFrame::Host(word).encode().unwrap();
+        let first = send(&text(&mut client, line, first_at, bytes(rival.clone()).bytes()));
+
+        let mut rule = Rule::new(DeviceId::new(1).unwrap());
+        rule.activate(act, 0, false, false);
+        rule.sounding(true);
+        rule.heard(Heard::Ready(line), first_at);
+        rule.heard(Heard::Word { line, word: rival.clone() }, first_at);
+        rule.report(first_at);
+
+        let replacement = send(&tick(&mut client, scope, first_at + 1_000));
+        assert_ne!(first, replacement);
+        assert!(client.waits_for_line(first, first_at + 1_000).is_none());
+        let (sound, granted) = grant(&mut client, replacement, first_at + REVIEW_GRANT_MS);
+        assert_eq!(granted.write_by_ms, first_at + 3_800);
+        assert_eq!(sound.act, Some(act));
+
+        for at in [first_at + 3_100, first_at + 3_600] {
+            tick(&mut client, scope, at);
+            rule.tick(at);
+            assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_none());
+        }
+        host_event(&mut client, first_at + 3_600, HostLineEvent::Written { permit: replacement });
+        let seen_at = first_at + REPORT_WATCHDOG_MS - u64::from(arrives_in_time);
+        let covering = line::Word { n: 2, seen: sound.seq, ..rival };
+        let update = text(&mut client, line, seen_at, bytes(covering.clone()).bytes());
+        if arrives_in_time {
+            assert!(!cancelled(&update, line));
+            assert!(update.effects.iter().any(|effect| matches!(effect,
+                LineEffect::Host(HostLineEffect::Word { line: at, word }) if *at == line && word.seen == sound.seq)));
+            let applied_at = seen_at + apply_delay;
+            tick(&mut client, scope, applied_at);
+            rule.tick(applied_at);
+            assert!(client.line_is_live(line, applied_at));
+            assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_none(),
+                "a received word cannot stop the player before it is applied");
+            rule.heard(Heard::Word { line, word: covering }, applied_at);
+            assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_some());
+        } else {
+            assert!(cancelled(&update, line));
+            assert!(update.effects.iter().all(|effect| !matches!(effect, LineEffect::Host(_))));
+            rule.heard(Heard::Closed(line), seen_at);
+            assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_none());
+        }
+    }
+}
+
+#[test]
+fn omitting_written_allows_an_old_rival_word_to_stop_a_successfully_written_claim() {
+    use crate::link::host::{Heard, Rule};
+
+    for forward_written in [true, false] {
+        let (mut client, scope, line, act) = a_claim_owed_afresh_at(1_000);
+        let mut rule = Rule::new(DeviceId::new(1).unwrap());
+        rule.activate(act, 0, false, false);
+        rule.sounding(true);
+        rule.heard(Heard::Ready(line), 1_000);
+        let verdict = line::Word { n: 4, seen: 2, device: DeviceId::new(2), act: line::Act::new(2), away: false, car: false };
+        let old_word = ServerFrame::Host(verdict.clone()).encode().unwrap();
+        rule.heard(Heard::Word { line, word: verdict }, 1_000);
+        rule.report(1_000);
+        text(&mut client, line, 1_000, old_word.bytes());
+        let replacement = send(&tick(&mut client, scope, 2_000));
+        let (sound, _) = grant(&mut client, replacement, 2_800);
+        // The wire completed before the hold expired. Only one bridge reports it to core.
+        if forward_written {
+            host_event(&mut client, 2_999, HostLineEvent::Written { permit: replacement });
+        }
+        tick(&mut client, scope, 3_000);
+        rule.tick(3_000);
+        let stop = rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold));
+        assert_eq!(stop.is_none(), forward_written, "a missing completion permits the older stop");
+        word(&mut client, line, 3_001, 5, sound.seq);
+        assert_eq!(client.line_latest_claim(line, act), Some(sound.seq), "acknowledgement also credits the write");
+    }
+}
