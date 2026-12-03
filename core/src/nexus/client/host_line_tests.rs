@@ -869,7 +869,7 @@ fn the_reopened_claims_covering_word_has_until_the_report_watchdog() {
 }
 
 #[test]
-fn s33_first_reopen_can_hear_a_covering_word_before_the_player_applies_it() {
+fn s33_first_reopen_stops_when_a_late_application_covers_the_claim() {
     use crate::link::host::{Heard, Rule, REPORT_WATCHDOG_MS};
     use crate::link::host::recovery_overlap::{FIRST_REOPEN_OVERLAP_MS, REVIEW_GRANT_MS};
 
@@ -909,14 +909,16 @@ fn s33_first_reopen_can_hear_a_covering_word_before_the_player_applies_it() {
     assert!(rule.state().sounding);
     assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_none());
     rule.heard(Heard::Word { line, word: covering }, applied_at);
-    assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_some());
-    eprintln!("S33: received at {} ms, first stop due at {} ms on the same live line",
+    assert_eq!(rule.turn(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).unwrap().act, act);
+    assert!(!rule.state().sounding);
+    eprintln!("S33: received at {} ms, stopped on application at {} ms on the same live line",
         received_at - recovered, applied_at - recovered);
 }
 
 #[test]
-fn s33_successful_writes_without_covering_words_can_keep_reopening() {
-    use crate::link::host::{Heard, Rule, REPORT_WATCHDOG_MS};
+fn s33_two_successful_writes_without_covering_words_still_give_way() {
+    use crate::link::host::{ClaimHold, Heard, Rule, REPORT_WATCHDOG_MS};
+    use crate::link::host::recovery_overlap::TWO_RETIRED_OVERLAP_MS;
 
     let recovered = 1_000;
     let (mut client, scope, old, act) = a_claim_owed_afresh_at(recovered);
@@ -926,7 +928,7 @@ fn s33_successful_writes_without_covering_words_can_keep_reopening() {
     rule.activate(act, 0, false, false);
     rule.sounding(true);
 
-    for repeat in 0..8 {
+    for repeat in 0..3 {
         let at = retired_at + line::REOPEN_FIRST_MS;
         let open = opening(&tick(&mut client, scope, at));
         ready(&mut client, open, at);
@@ -938,6 +940,25 @@ fn s33_successful_writes_without_covering_words_can_keep_reopening() {
         let permit = send(&text(&mut client, line, at, bytes.bytes()));
         rule.heard(Heard::Word { line, word: rival }, at);
         rule.report(at);
+        if repeat == 2 {
+            let latest = |line, act, hold| client.line_claim_for_stop(line, act, hold);
+            assert_eq!(rule.turn(&latest).unwrap().act, act);
+            assert!(!rule.state().sounding);
+            assert_eq!(at - recovered, 18_000);
+            assert!(at - recovered < TWO_RETIRED_OVERLAP_MS);
+
+            let next = line::Act::new(3).unwrap();
+            rule.activate(next, at + 1, false, false);
+            rule.sounding(true);
+            // The replacement activation cannot use the old evidence, even before hand-over.
+            assert!(rule.due(&latest).is_none());
+            report(&mut client, scope, at + 1, play(next.get(), at + 1));
+            assert_eq!(client.line_claim_for_stop(line, next, ClaimHold::GiveWay), None);
+            assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::GiveWay), None);
+            eprintln!("S33: two successful local writes, stopped at {} ms without judge coverage",
+                at - recovered);
+            break;
+        }
         let (sound, _) = grant(&mut client, permit, at);
         host_event(&mut client, at + 1, HostLineEvent::Written { permit });
         assert_eq!(client.line_latest_claim(line, act), Some(sound.seq));
@@ -953,8 +974,6 @@ fn s33_successful_writes_without_covering_words_can_keep_reopening() {
         assert!(rule.state().sounding);
         assert!(rule.due(&|line, act, hold| client.line_claim_for_stop(line, act, hold)).is_none());
     }
-    eprintln!("S33: eight successful local writes, still playing at {} ms without judge coverage",
-        retired_at - recovered);
 }
 
 #[test]

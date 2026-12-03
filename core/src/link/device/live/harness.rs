@@ -19,8 +19,8 @@
 //! failing run prints its seed and its action list, shortened as far as it still fails.
 
 use super::*;
-use crate::link::host::{Authority, ClaimHold, Shown, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
-use crate::link::host::recovery_overlap::{FIRST_REOPEN_OVERLAP_MS, OLD_OVERLAP_MS, PLAYER_STOP_MS, REVIEW_GRANT_MS, successful_writes};
+use crate::link::host::{Authority, ClaimHold, RivalRetirements, Shown, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
+use crate::link::host::recovery_overlap::{FIRST_REOPEN_OVERLAP_MS, OLD_OVERLAP_MS, PLAYER_STOP_MS, REVIEW_GRANT_MS, TWO_RETIRED_OVERLAP_MS, successful_writes};
 use crate::{
     link::{host::{Heard, Pressed, Route, State}, message::Entry, view::Press as Key},
     nexus::{
@@ -248,6 +248,7 @@ struct Dev {
     sock: Option<Sock>,
     /// The latest state handed to the line client (kept across sockets, as C21 keeps it).
     policy: State,
+    rival_retirements: RivalRetirements,
     /// What the app last told the device about its player: (intends, sounding).
     told: (bool, bool),
     /// The activation the app last saw (a pause is not told for one core has just made).
@@ -390,7 +391,7 @@ impl World {
             let player = Player { style, gapless: i % 2 == 0, ..Player::default() };
             Dev {
                 device, player, place: place(i), sock: None,
-                policy: State::default(), told: (false, false), told_act: None,
+                policy: State::default(), rival_retirements: RivalRetirements::default(), told: (false, false), told_act: None,
                 works: VecDeque::new(), pulls: VecDeque::new(), marks: VecDeque::new(), pauses: VecDeque::new(),
                 beaten_by: None,
                 rule_owed: None,
@@ -543,6 +544,7 @@ impl World {
         }
         if let Some(state) = dev.device.host_report(now) {
             dev.policy = state;
+            dev.rival_retirements.activation(state.act);
             if let Some(sock) = dev.sock.as_mut() {
                 sock.owed = true;
                 if sock.judging {
@@ -591,6 +593,8 @@ impl World {
     fn close(&mut self, i: usize, cause: Cause) {
         if let Some(sock) = self.devs[i].sock.take() {
             let now = self.now;
+            let dev = &mut self.devs[i];
+            dev.rival_retirements.retire(dev.policy.sounding && !dev.policy.leaving);
             self.judge(Happened::Closed { line: sock.judge, cause, heard_at: now as i64 });
             if sock.ready {
                 self.call(i, |device, _| device.close(sock.id, now));
@@ -730,6 +734,7 @@ impl World {
     /// The claim record of device `i`'s current socket, as `line_claim_for_stop` reads it.
     fn latest_claims(&self, i: usize) -> impl Fn(LineId, Act, ClaimHold) -> Option<u64> + use<> {
         let pending = self.devs[i].policy.held_claim();
+        let rival_retirements = self.devs[i].rival_retirements;
         let now = self.now;
         let record = self.devs[i].sock.as_ref().map(|sock| {
             (sock.id, sock.claims.clone(), sock.owed && sock.judging, sock.hold_from, sock.seq, sock.granted.clone())
@@ -737,6 +742,9 @@ impl World {
         move |line, act, hold| record.as_ref()
             .filter(|(id, ..)| *id == line)
             .and_then(|(_, claims, owed, from, seq, granted)| {
+                if hold == ClaimHold::GiveWay {
+                    return rival_retirements.give_way(act);
+                }
                 let anchor = from.iter().copied().chain(granted.as_ref().and_then(|grant| grant.hold_from)).min();
                 let held = hold == ClaimHold::UntilWritten
                     || anchor.is_some_and(|from| now < from + crate::link::host::OWED_HOLD_MS);
@@ -1262,6 +1270,12 @@ impl World {
                 let line = sock.id;
                 let seen_claim = sock.claims.iter().any(|(_, seq)| word.seen >= *seq);
                 let other = word.device.map(|device| device.get() as usize - 1).filter(|host| *host != i);
+                let covers = held.is_some_and(|act| !sock.owed
+                    && sock.granted.as_ref().is_none_or(|grant| {
+                        grant.sound.act != Some(act) || !(grant.sound.sounding || grant.sound.holding) || word.seen >= grant.sound.seq
+                    })
+                    && sock.claims.iter().any(|(known, seq)| *known == act && word.seen >= *seq));
+                dev.rival_retirements.word(other.is_some(), covers);
                 if let Some(host) = other.filter(|_| seen_claim) {
                     self.devs[i].beaten_by = Some(host);
                 }
@@ -1468,6 +1482,11 @@ impl World {
             return Ok(());
         }
         let playing = rule.act();
+        if dev.player.sounding && playing.and_then(|act| dev.rival_retirements.give_way(act)).is_some()
+            && matches!(rule.authority(), Authority::Host { device, .. } if device != dev.place.device)
+        {
+            return Err(format!("C6: device {i} took a player turn after a third uncovered rival line without stopping"));
+        }
         let rule_claims = rule.owed() && rule.state().held_claim().is_some() && rule.state().held_claim() == playing;
         let in_rule = dev.rule_owed.filter(|_| rule_claims);
         let in_line = sock.hold_from.filter(|_| sock.owed && sock.judging && dev.policy.held_claim().is_some() && dev.policy.held_claim() == playing);
@@ -2371,15 +2390,24 @@ fn first_reopen_overlap_search_sweeps_write_and_covering_word_boundaries() {
 }
 
 #[test]
-fn repeated_missed_writes_keep_both_players_sounding_across_fresh_lines() {
+fn repeated_missed_writes_give_way_after_two_retirements() {
+    for grant in [REVIEW_GRANT_MS, REPORT_WATCHDOG_MS - REPORT_WRITE_MS - 1] {
+        let elapsed = replay_repeated_missed_writes(grant);
+        assert_eq!(elapsed, 5_000 + 4_000 + 2 * (grant + REPORT_WRITE_MS) + PLAYER_STOP_MS);
+        assert!(elapsed <= TWO_RETIRED_OVERLAP_MS);
+        eprintln!("S33 missed writes: grant at {grant} ms, both players overlap for {elapsed} ms");
+    }
+}
+
+fn replay_repeated_missed_writes(grant: u64) -> u64 {
     use Action::*;
     let (mut world, began) = recover_after_nobody(false);
     let a = world.devs[1].place.device;
     let b = world.devs[0].place.device;
     let requests = world.devs[1].player.stop_requests;
     let mut previous = world.rule(1).unwrap().line().unwrap();
-    for retry in 0..8 {
-        for action in [Advance(REVIEW_GRANT_MS), GrantReport(1), Advance(REPORT_WRITE_MS - 1), Turn(1)] {
+    for retry in 0..2 {
+        for action in [Advance(grant), GrantReport(1), Advance(REPORT_WRITE_MS - 1), Turn(1)] {
             world.apply(action).unwrap();
         }
         assert_eq!(world.who_sounds().0, [true, true]);
@@ -2403,8 +2431,13 @@ fn repeated_missed_writes_keep_both_players_sounding_across_fresh_lines() {
         assert_ne!(line, previous);
         previous = line;
     }
-    assert!(world.now - began > FIRST_REOPEN_OVERLAP_MS);
-    eprintln!("S32 missed writes: eight judging lines retired, still both sounding at {} ms", world.now - began);
+    assert_eq!(world.devs[1].player.stop_requested_at, Some(world.now));
+    assert_eq!(world.devs[1].player.stop_requests, requests + 1);
+    world.apply(Advance(PLAYER_STOP_MS)).unwrap();
+    world.apply(FinishStop(1)).unwrap();
+    assert_eq!(world.who_sounds().0, [true, false]);
+    assert_eq!(world.rule(1).unwrap().shown(), Shown::There { device: b, car: false });
+    world.now - began
 }
 
 #[test]

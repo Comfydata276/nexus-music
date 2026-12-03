@@ -2,7 +2,7 @@
 //! milliseconds use the driver's clock for this boot that counts through sleep.
 
 use super::*;
-use crate::link::host::{ClaimHold, REPORT_WATCHDOG_MS as REPORT_WITHIN_MS, REPORT_WRITE_MS};
+use crate::link::host::{ClaimHold, RivalRetirements, REPORT_WATCHDOG_MS as REPORT_WITHIN_MS, REPORT_WRITE_MS};
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
@@ -428,6 +428,14 @@ impl HostSocket {
             .map(|report| report.ticket.seq).or_else(|| self.seen_claims.get(&act).copied())
     }
 
+    fn covers_claim(&self, act: line::Act, seen: u64) -> bool {
+        // A newer owed or granted claim may still be unacknowledged. In that
+        // case coverage of an earlier written claim does not end this run.
+        !self.report_unwritten()
+            && !self.unfinished().any(|report| report.claim == Some(act))
+            && self.latest_claim(act).is_some_and(|claim| claim <= seen)
+    }
+
     fn unfinished(&self) -> impl DoubleEndedIterator<Item = &UnseenReport> {
         self.unseen.iter().filter(|report| !report.written)
     }
@@ -581,6 +589,7 @@ pub(super) struct LineLook {
 pub(super) struct LiveLine {
     policy: Option<Policy>,
     connection: Option<Conn>,
+    rival_retirements: RivalRetirements,
     frames: Vec<PendingFrame>,
     deliveries: Vec<LineEffect>,
     reads: [Read; 3],
@@ -644,6 +653,7 @@ impl LiveLine {
 
     fn forget(&mut self) {
         self.cancel();
+        self.rival_retirements = RivalRetirements::default();
         self.young = 0;
         // A refusal belongs to the account and session it was made under (R5).
         self.last_refusal = None;
@@ -660,6 +670,10 @@ impl LiveLine {
 
     fn cancel(&mut self) {
         if let Some(connection) = self.connection.take() {
+            if connection.host.is_some() {
+                self.rival_retirements.retire(self.policy.as_ref().and_then(|policy| policy.report)
+                    .is_some_and(|report| report.sounding && !report.leaving));
+            }
             // A line that held Ready a minute clears the damping, however it ended (C28).
             if let ConnState::Ready { ready_since, .. } = connection.state
                 && self.at_ms.saturating_sub(ready_since) >= line::REOPEN_STABLE_MS
@@ -724,6 +738,7 @@ impl LiveLine {
         if !policy.sharing {
             self.suspend_reads();
         }
+        self.rival_retirements.activation(policy.report.and_then(|report| report.act));
         self.policy = Some(policy);
         self.resume_after_leave();
     }
@@ -735,6 +750,7 @@ impl LiveLine {
     fn update_report(&mut self, report: LineReport) {
         let Some(policy) = self.policy.as_mut().filter(|p| p.report.is_some()) else { return };
         policy.report = Some(report);
+        self.rival_retirements.activation(report.act);
         let at = self.at_ms;
         if let Some(host) = self.host_mut() {
             host.owe(at);
@@ -1161,6 +1177,7 @@ impl Client {
         let protects_unwritten = match hold {
             ClaimHold::Bounded => self.owed_hold(host).is_some(),
             ClaimHold::UntilWritten => host.status == LineJudging::Judging,
+            ClaimHold::GiveWay => return self.line.rival_retirements.give_way(act),
         };
         if protects_unwritten {
             if host.report_unwritten() && self.owed_claims(act) {
@@ -1530,6 +1547,8 @@ impl Client {
                     update.effects.push(LineEffect::Host(HostLineEffect::Judging { line: id, status: LineJudging::Judging }));
                 }
                 host.acknowledge(word.seen);
+                let covered = claim.is_some_and(|act| host.covers_claim(act, word.seen));
+                self.line.rival_retirements.word(word.device.is_some_and(|host| host != *device), covered);
                 update.effects.push(LineEffect::Host(HostLineEffect::Word { line: id, word }));
             }
             ServerFrame::Places(new) => {

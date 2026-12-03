@@ -28,8 +28,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::*;
-use crate::link::host::{Asked, ClaimHold, Heard, Pressed, Route, Rule, State, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
-use crate::link::host::recovery_overlap::{FIRST_REOPEN_OVERLAP_MS, OLD_OVERLAP_MS, PLAYER_STOP_MS, REVIEW_GRANT_MS, successful_writes};
+use crate::link::host::{Asked, ClaimHold, Heard, Pressed, RivalRetirements, Route, Rule, State, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
+use crate::link::host::recovery_overlap::{FIRST_REOPEN_OVERLAP_MS, OLD_OVERLAP_MS, PLAYER_STOP_MS, REVIEW_GRANT_MS, TWO_RETIRED_OVERLAP_MS, successful_writes};
 use crate::nexus::account::{DeviceId, SessionId};
 use crate::nexus::client;
 use crate::nexus::line::{Act, Sound, Word};
@@ -139,6 +139,7 @@ struct Device {
     /// The latest state the rule handed the line client; kept across sockets, as the line
     /// client keeps it.
     policy: State,
+    rival_retirements: RivalRetirements,
     line: Option<Line>,
     /// It left on purpose: its line stays closed until it reconnects by choice.
     left: bool,
@@ -208,6 +209,9 @@ fn session(i: usize) -> SessionId {
 /// is not the device's current one.
 fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act, hold: ClaimHold) -> Option<u64> {
     let current = device.line.as_ref().filter(|current| client_line(current.id) == line)?;
+    if hold == ClaimHold::GiveWay {
+        return device.rival_retirements.give_way(act);
+    }
     let from = current.hold_from.into_iter().chain(current.granted.as_ref().and_then(|grant| grant.hold_from)).min();
     let held = hold == ClaimHold::UntilWritten
         || from.is_some_and(|from| now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
@@ -243,6 +247,7 @@ impl World {
                 in_car: false,
                 rule: Rule::new(device_id(i)),
                 policy: Rule::new(device_id(i)).state(),
+                rival_retirements: RivalRetirements::default(),
                 line: None,
                 left: false,
                 act: None,
@@ -305,6 +310,7 @@ impl World {
         let state = if leaving { Some(device.rule.leaving()) } else { device.rule.report(now as u64) };
         let Some(state) = state else { return };
         device.policy = state;
+        device.rival_retirements.activation(state.act);
         if let Some(line) = device.line.as_mut() {
             line.owed = true;
             if line.newest.is_some() {
@@ -414,6 +420,10 @@ impl World {
     }
 
     fn reconnect(&mut self, i: usize) {
+        if self.devices[i].line.is_some() {
+            let device = &mut self.devices[i];
+            device.rival_retirements.retire(device.policy.sounding && !device.policy.leaving);
+        }
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
@@ -426,7 +436,9 @@ impl World {
     fn close_line(&mut self, i: usize, cause: Cause) {
         if let Some(line) = self.devices[i].line.take() {
             let now = self.now;
-            self.devices[i].rule.heard(Heard::Closed(client_line(line.id)), now as u64);
+            let device = &mut self.devices[i];
+            device.rival_retirements.retire(device.policy.sounding && !device.policy.leaving);
+            device.rule.heard(Heard::Closed(client_line(line.id)), now as u64);
             self.judge(Happened::Closed { line: line.id, cause, heard_at: now });
         }
     }
@@ -451,6 +463,13 @@ impl World {
                 line.first_recovery_due = Some(self.now + REPORT_WATCHDOG_MS as Time);
             }
         }
+        let covers = device.policy.held_claim().is_some_and(|act| {
+            !line.owed && line.granted.as_ref().is_none_or(|grant| {
+                grant.sound.act != Some(act) || !(grant.sound.sounding || grant.sound.holding) || word.seen >= grant.sound.seq
+            }) && written_claim(line, act).is_some_and(|seq| word.seen >= seq)
+        });
+        let rival = word.device.is_some_and(|host| host != device_id(i));
+        device.rival_retirements.word(rival, covers);
         if word.seen > 0 {
             line.first_recovery_due = None;
         }
@@ -832,6 +851,7 @@ impl World {
                 let now = self.now;
                 for device in &mut self.devices {
                     if let Some(line) = device.line.take() {
+                        device.rival_retirements.retire(device.policy.sounding && !device.policy.leaving);
                         device.rule.heard(Heard::Closed(client_line(line.id)), now as u64);
                     }
                 }
@@ -841,7 +861,15 @@ impl World {
             Action::WriteReport(i) => self.write(i),
             Action::WriteWord(i) => self.write_word(i),
             Action::DeliverWord(i) => self.deliver_word(i)?,
-            Action::PlayerTurn(i) => self.player_turn(i),
+            Action::PlayerTurn(i) => {
+                self.player_turn(i);
+                let device = &self.devices[i];
+                if device.sounding && device.act.and_then(|act| device.rival_retirements.give_way(act)).is_some()
+                    && self.word_host(i).flatten().is_some_and(|host| host != i)
+                {
+                    return Err(format!("C6: device {i} is still sounding after a player turn on the next rival verdict"));
+                }
+            }
             Action::DeliverCommand(i) => self.deliver_command(i),
             Action::ApplyCommand(i) => self.apply_command(i),
             Action::CommandFail(i) => {
@@ -1535,10 +1563,10 @@ fn first_reopen_overlap_search_in_the_judge_model() {
 }
 
 #[test]
-fn a_fresh_rival_line_cannot_stop_a_recovery_during_repeated_write_timeouts() {
+fn two_retired_uncovered_rival_lines_end_a_recovery_on_the_next_verdict() {
     use Action::*;
-    let (mut world, _) = recover_after_nobody();
-    for retry in 0..8 {
+    let (mut world, began) = recover_after_nobody();
+    for retry in 0..2 {
         for action in [Advance(REVIEW_GRANT_MS as Time), GrantReport(0), Advance(REPORT_WRITE_MS as Time)] {
             world.apply(action).unwrap();
         }
@@ -1549,6 +1577,45 @@ fn a_fresh_rival_line_cannot_stop_a_recovery_during_repeated_write_timeouts() {
         let delay = (crate::nexus::line::REOPEN_FIRST_MS << retry).min(crate::nexus::line::REOPEN_MAX_MS);
         world.apply(Advance(delay as Time)).unwrap();
         open_recovery_line(&mut world);
-        assert!(world.devices.iter().all(|device| device.sounding));
+        assert_eq!(world.devices[0].sounding, retry == 0);
     }
+    assert!(world.devices[1].sounding);
+    assert_eq!(world.now - began, 16_600);
+    assert!((world.now - began) as u64 <= TWO_RETIRED_OVERLAP_MS - PLAYER_STOP_MS);
+}
+
+#[test]
+fn c6_a_newer_start_loses_after_two_reports_miss_judging_by_the_watchdog() {
+    use Action::*;
+    let mut world = World::new("PA", Ages::Known);
+    world.settle(None).unwrap();
+    for action in [Press(1), Sound(1), DeliverReport(1), Press(0), Sound(0),
+        Close(0, Cause::Transport), Advance(crate::nexus::line::REOPEN_FIRST_MS as Time)]
+    {
+        world.apply(action).unwrap();
+    }
+    // B was seated before A's local press. Before A's report is judged, B's
+    // first word on each fresh socket is accurate, but it has seen no claim from A.
+    open_recovery_line(&mut world);
+    let b = device_id(1);
+    for _ in 0..2 {
+        world.apply(WriteReport(0)).unwrap();
+        assert_eq!(world.kept.seat().unwrap().device, b);
+        let mut timely = world.clone();
+        for action in [Advance(REPORT_WATCHDOG_MS as Time - 1), DeliverReport(0), WriteWord(0),
+            DeliverWord(0), PlayerTurn(0)]
+        {
+            timely.apply(action).unwrap();
+        }
+        assert_eq!(timely.kept.seat().unwrap().device, device_id(0));
+        assert!(timely.devices[0].sounding);
+        world.apply(Advance(REPORT_WATCHDOG_MS as Time)).unwrap();
+        world.apply(DeliverReport(0)).unwrap();
+        assert!(world.devices[0].line.is_none());
+        assert!(world.devices[0].sounding);
+        world.apply(Advance(crate::nexus::line::REOPEN_FIRST_MS as Time)).unwrap();
+        open_recovery_line(&mut world);
+    }
+    assert!(!world.devices[0].sounding && world.devices[1].sounding);
+    assert_eq!(world.kept.seat().unwrap().device, b);
 }

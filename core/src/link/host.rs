@@ -124,6 +124,9 @@ pub enum ClaimHold {
     Bounded,
     /// A word names nobody. Preserve the claim while it awaits a write on this line.
     UntilWritten,
+    /// Ask if the current line has a rival verdict after two uncovered retirements.
+    /// The client answers with sequence zero (which is never a report number) or None.
+    GiveWay,
 }
 
 /// The line client's latest claim, read at the player's turn. A pending claim covered by
@@ -284,6 +287,49 @@ pub const OWED_HOLD_MS: u64 = 2_000;
 pub(crate) const REPORT_WATCHDOG_MS: u64 = 5_000;
 /// Maximum time a granted report may take to write to its socket.
 pub(crate) const REPORT_WRITE_MS: u64 = 2_000;
+const RIVAL_RETIREMENTS_TO_GIVE_WAY: u8 = 2;
+
+/// C6 counts retired judging lines for one activation. Hearing and coverage come from
+/// the account driver, which can be ahead of the player. The drive to stop still needs
+/// a live line and an applied rival word on the player's side.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RivalRetirements {
+    act: Option<Act>,
+    retired: u8,
+    heard_rival: bool,
+    latest_rival: bool,
+    covered: bool,
+}
+
+impl RivalRetirements {
+    pub(crate) fn activation(&mut self, act: Option<Act>) {
+        if self.act != act {
+            *self = Self { act, ..Self::default() };
+        }
+    }
+
+    pub(crate) fn word(&mut self, rival: bool, covers_claim: bool) {
+        if covers_claim {
+            self.retired = 0;
+            self.covered = true;
+        }
+        self.heard_rival |= rival;
+        self.latest_rival = rival;
+    }
+
+    pub(crate) fn retire(&mut self, sounding: bool) {
+        if sounding && self.act.is_some() && self.heard_rival && !self.covered {
+            self.retired = (self.retired + 1).min(RIVAL_RETIREMENTS_TO_GIVE_WAY);
+        }
+        self.heard_rival = false;
+        self.latest_rival = false;
+        self.covered = false;
+    }
+
+    pub(crate) fn give_way(&self, act: Act) -> Option<u64> {
+        (self.act == Some(act) && self.retired == RIVAL_RETIREMENTS_TO_GIVE_WAY && self.latest_rival).then_some(0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Dropped {
@@ -632,6 +678,12 @@ impl Rule {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
+        let stop = Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate };
+        if play.sounding && word.device.is_some_and(|host| Some(host) != self.me)
+            && latest_claim(current.id, play.act, ClaimHold::GiveWay) == Some(0)
+        {
+            return Some(stop);
+        }
         let hold = if word.device.is_none() {
             if self.has_owed_claim(play.act) {
                 return None;
@@ -645,7 +697,7 @@ impl Rule {
         };
         let claim = latest_claim(current.id, play.act, hold)?;
         let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
-        (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
+        (word.seen >= claim && !named).then_some(stop)
     }
 
     /// The stopping rule without the owed claim's hold: for the harness's H7 (C31 round 2).

@@ -3,6 +3,42 @@
 
 use super::*;
 
+#[test]
+fn c6_counts_only_rival_retirements_and_resets_on_coverage_or_a_new_activation() {
+    let act = Act::new(1).unwrap();
+    let next = Act::new(2).unwrap();
+    let mut run = RivalRetirements::default();
+    run.activation(Some(act));
+    run.word(true, false);
+    run.retire(true);
+    assert_eq!(run.give_way(act), None);
+
+    // No word on this line. An offline interval leaves the first retirement intact.
+    run.retire(true);
+    run.word(true, false);
+    assert_eq!(run.give_way(act), None, "the first reopened judging line keeps its window");
+    run.retire(true);
+    assert_eq!(run.give_way(act), None, "an offline device never gives way");
+    run.word(false, false);
+    assert_eq!(run.give_way(act), None, "Nobody or this device cannot stop via C6");
+    run.word(true, false);
+    assert_eq!(run.give_way(act), Some(0));
+
+    let mut retry = run;
+    retry.activation(Some(next));
+    assert_eq!(retry.give_way(act), None);
+    retry.word(true, false);
+    assert_eq!(retry.give_way(next), None);
+
+    run.word(true, true);
+    assert_eq!(run.give_way(act), None, "coverage takes effect at receipt");
+    run.retire(true);
+    run.word(true, false);
+    run.retire(true);
+    run.word(true, false);
+    assert_eq!(run.give_way(act), None, "a covered line cannot count at retirement");
+}
+
 fn dev(n: u64) -> DeviceId {
     DeviceId::new(n).unwrap()
 }
