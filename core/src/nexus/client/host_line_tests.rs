@@ -742,3 +742,28 @@ fn nobody_hold_ends_with_the_watchdog_socket_and_reopen_reports_the_claim() {
     assert_eq!(client.line_claim_for_stop(open.line, act, ClaimHold::Bounded), Some(sound.seq));
     assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::UntilWritten), None);
 }
+
+#[test]
+fn c39_host_connect_keeps_its_prior_presentation_during_route_change_and_network_down() {
+    let (mut client, scope, first) = start_host(u64::MAX, LineReport::default());
+    ready(&mut client, first, 1);
+    assert_eq!(client.connect_shows(false), ConnectShows::Linking);
+
+    let at = 5_000;
+    let route = client.happened_with_line(Happened::TransportChanged, at, &given());
+    assert!(cancelled(&route, first.line));
+    assert!(route.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unavailable, .. })));
+    assert!(!opens(&route));
+    assert_eq!(client.connect_shows(false), ConnectShows::Linking);
+    let tick = drive_raw(&mut client, at + 3_001, LineEvent::Tick { scope });
+    assert!(!opens(&tick));
+    assert!(!tick.effects.iter().any(|effect| matches!(effect, LineEffect::Show { .. })));
+    assert_eq!(client.connect_shows(false), ConnectShows::Linking);
+
+    let second = opening(&confirm(&mut client, at + 3_002, route));
+    ready(&mut client, second, at + 3_003);
+    let down = client.happened_with_line(Happened::Network { up: false }, at + 3_004, &given());
+    assert!(cancelled(&down, second.line));
+    assert!(down.effects.iter().any(|effect| matches!(effect, LineEffect::Show { status: LineStatus::Unavailable, .. })));
+    assert_eq!(client.connect_shows(false), ConnectShows::Linking);
+}
