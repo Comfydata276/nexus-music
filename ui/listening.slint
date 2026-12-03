@@ -40,7 +40,8 @@ export component ListeningOverlay inherits Rectangle {
 
         sheet := Rectangle {
             width: min(580px, root.width - 48px);
-            height: min(root.height - 80px, 420px);
+            // Cap long notices so their body scrolls above the buttons.
+            height: min(content.preferred-height, min(root.height - 80px, 420px));
             border-radius: 12px;
             border-width: 1px;
             border-color: Theme.line;
@@ -48,7 +49,7 @@ export component ListeningOverlay inherits Rectangle {
 
             TouchArea { }
 
-            VerticalLayout {
+            content := VerticalLayout {
                 padding: 24px;
                 spacing: 14px;
 
@@ -62,34 +63,38 @@ export component ListeningOverlay inherits Rectangle {
                 }
 
                 scroll := ScrollView {
+                    preferred-height: Listening.page == "recording"
+                        ? recording.preferred-height : password-form.preferred-height;
+                    content-height: self.preferred-height;
                     vertical-stretch: 1;
                     vertical-scrollbar-policy: as-needed;
                     horizontal-scrollbar-policy: always-off;
 
-                    VerticalLayout {
-                        width: scroll.visible-width;
-                        alignment: start;
-                        padding-right: 10px;
-                        spacing: 10px;
+                    recording := ListeningText {
+                        visible: Listening.page == "recording";
+                        x: 0px;
+                        y: 0px;
+                        width: scroll.visible-width - 10px;
+                        text: Listening.recording-notice;
+                    }
 
-                        if Listening.page == "recording": ListeningText {
-                            text: Listening.recording-notice;
-                        }
+                    password-form := VerticalLayout {
+                        visible: Listening.page == "delete";
+                        x: 0px;
+                        y: 0px;
+                        width: scroll.visible-width - 10px;
+                        height: self.preferred-height;
+                        spacing: 12px;
 
-                        VerticalLayout {
-                            visible: Listening.page == "delete";
-                            alignment: start;
-                            spacing: 12px;
-                            ListeningText { text: "Enter your Nexus password to delete your listening history."; }
-                            password-input := Field {
-                                text <=> sheet.password;
-                                label: "Nexus password";
-                                placeholder: "Nexus password";
-                                input-type: InputType.password;
-                                accepted => { sheet.submit(); }
-                            }
-                            if Listening.result != "": ListeningText { text: Listening.result; }
+                        ListeningText { text: "Enter your Nexus password to delete your listening history."; }
+                        password-input := Field {
+                            text <=> sheet.password;
+                            label: "Nexus password";
+                            placeholder: "Nexus password";
+                            input-type: InputType.password;
+                            accepted => { sheet.submit(); }
                         }
+                        if Listening.result != "": ListeningText { text: Listening.result; }
                     }
                 }
 
