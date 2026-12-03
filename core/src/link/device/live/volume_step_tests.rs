@@ -532,38 +532,45 @@ fn c45_r2_an_older_pause_refusal_keeps_the_c44_refresh_path() {
 }
 
 #[test]
-fn c45_r2_three_late_steps_per_burst_but_fresh_presses_extend_the_sequence() {
-    for more in [false, true] {
+fn c45_late_step_bound_depends_on_each_press_deadline() {
+    let cases: [(u64, bool, &[u8], &[u8]); 3] = [
+        (0, false, &[41, 42, 43], &[44, 45]),
+        (7_000, false, &[41, 42, 43, 44], &[45]),
+        (0, true, &[41, 42, 43, 46], &[44, 45]),
+    ];
+    for (queued_at, fresh_press, expected_unknown, expected_expired) in cases {
         let (mut controller, mut target) = stepped_pair();
         let start = NOW + 10;
         let first = take_send(&mut key(&mut controller, -1, 41, start));
         for id in 42..46 {
-            assert!(key(&mut controller, -1, id, start).is_empty());
+            assert!(key(&mut controller, -1, id, start + queued_at).is_empty());
         }
-        let mut late = vec![first];
-        let mut unknown = 0;
+        let mut late = vec![(0, first)];
+        let mut unknown = Vec::new();
         for request in 1..=4 {
             let at = start + request * WAIT_MS;
-            if more && request == 3 {
+            if fresh_press && request == 3 {
                 assert!(key(&mut controller, -1, 46, at - 1).is_empty());
             }
             for effect in controller.poll(at) {
                 match effect {
-                    LiveEffect::Unknown(_) => unknown += 1,
-                    ask @ LiveEffect::Send { .. } if body(&ask)["do"] == "volume_step" => late.push(ask),
+                    LiveEffect::Unknown(id) => unknown.push(id.nonce),
+                    ask @ LiveEffect::Send { .. } if body(&ask)["do"] == "volume_step" => late.push((at - start, ask)),
                     _ => {}
                 }
             }
         }
-        let count = if more { 4 } else { 3 };
-        assert_eq!((unknown, late.len()), (count, count));
+        let count = expected_unknown.len();
+        assert_eq!(unknown, expected_unknown.iter().copied().map(nonce).collect::<Vec<_>>());
+        assert_eq!(late.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
+            (0..count as u64).map(|index| index * WAIT_MS).collect::<Vec<_>>());
         let expired: Vec<_> = controller.device.take_press_outcomes().into_iter().filter_map(|effect| match effect {
             LiveEffect::PressRefused { nonce, reason: PressRefusalReason::Expired, .. } => Some(nonce),
             _ => None,
         }).collect();
-        assert_eq!(expired, [nonce(44), nonce(45)]);
-        for (index, ask) in late.into_iter().enumerate() {
-            let at = start + 4 * WAIT_MS + 1 + 3 * index as u64;
+        assert_eq!(expired, expected_expired.iter().copied().map(nonce).collect::<Vec<_>>());
+        for (index, (_, ask)) in late.into_iter().enumerate() {
+            let at = start + 4 * WAIT_MS + 1_000 + 3 * index as u64;
             let response = apply(&controller, &mut target, ask, at);
             assert!(controller.receive(&target.own, response, at + 2).is_empty());
         }

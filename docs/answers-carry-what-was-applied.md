@@ -12,6 +12,8 @@ Keep absolute `volume {to}`. On Changed or AlreadySo, Windows reads back the eff
 
 Bit 4 negotiates relative volume. A numbered step carries a signed notch count. The target checks authority and permission on the player turn and uses its own volume-key action at its live level. Windows uses the saved level and unmutes in either direction, like its Volume wheel. The phone uses the platform’s stream step. The cache retains the first result at the same place. An earlier refusal, lost delivery or timeout leaves independent queued keys waiting for their own turn and deadline. Keep legacy absolute volume for peers that do not confirm bit 4.
 
+With one command slot, eight waiting presses, a 12-second request timeout and a 30-second deadline from each key, up to three simultaneous requests can apply after timing out. The bound is four when every key is pressed before the first timeout. A key pressed at 7 seconds can still use the slot at 36 seconds. Continued fresh input can refill the queue. The phone contract gives the bound's derivation and the full integration rules. [Steer volume contract for the phone](steer-volume-phone-contract.md)
+
 ## (ii) Song identity for the cover
 
 Both targets put the bounded library song ID from the current entry in Changed state and Brief notices. Core carries it with the C41 summary. Each app looks up the cover in the current account's library or cache, fences late art to the entry and uses the placeholder on a miss. A released sender's Brief still waits for the Full's ID. Title and artist are insufficient to identify art.
