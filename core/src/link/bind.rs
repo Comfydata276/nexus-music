@@ -2220,7 +2220,7 @@ impl MarkedPeer {
 }
 
 pub(super) enum PeerPayload {
-    Ask(Option<(super::message::LiveAsk, u64, u8)>),
+    Ask(Option<(super::message::LiveAsk, u64, u64)>),
     Answer(Option<super::message::LiveAnswer>, Option<super::message::LiveState>),
     State(Option<super::message::LiveState>),
 }

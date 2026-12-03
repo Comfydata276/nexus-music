@@ -1,0 +1,386 @@
+{
+  "frames": [
+    {
+      "name": "offered_full_look",
+      "wire": "{\"applied_v1\":1,\"speaks\":2,\"t\":\"look\",\"want\":\"full\"}"
+    },
+    {
+      "name": "legacy_full",
+      "wire": "{\"artist\":\"Pine Atlas\",\"at\":[1,12],\"busy\":false,\"can_set_volume\":true,\"full\":{\"context\":\"Evening\",\"more\":0,\"now\":{\"album\":\"\",\"artist\":\"Pine Atlas\",\"duration\":230,\"id\":\"hill\",\"title\":\"North Arcade\"},\"position\":12.0,\"queue\":[{\"album\":\"\",\"artist\":\"Pine Atlas\",\"duration\":230,\"id\":\"bay\",\"title\":\"North Arcade\"},{\"album\":\"\",\"artist\":\"Pine Atlas\",\"duration\":230,\"id\":\"glen\",\"title\":\"North Arcade\"},{\"album\":\"\",\"artist\":\"Pine Atlas\",\"duration\":230,\"id\":\"bay\",\"title\":\"North Arcade\"}],\"repeat\":0,\"shuffle\":false,\"volume\":0.75},\"playing\":false,\"queue_number\":42,\"speaks\":2,\"steering\":\"\",\"title\":\"North Arcade\"}"
+    },
+    {
+      "name": "legacy_brief",
+      "wire": "{\"artist\":\"Pine Atlas\",\"at\":[1,12],\"busy\":false,\"can_set_volume\":true,\"playing\":false,\"queue_number\":42,\"speaks\":2,\"steering\":\"\",\"title\":\"North Arcade\"}"
+    },
+    {
+      "name": "volume_changed",
+      "wire": "{\"changed\":true,\"state\":{\"artist\":\"Pine Atlas\",\"at\":[2,12],\"busy\":false,\"can_set_volume\":true,\"playing\":false,\"queue_number\":42,\"speaks\":2,\"steering\":\"\",\"title\":\"North Arcade\"}}"
+    },
+    {
+      "name": "volume_already_so",
+      "wire": "{\"already_so\":true,\"state\":{\"artist\":\"Pine Atlas\",\"at\":[2,12],\"busy\":false,\"can_set_volume\":true,\"playing\":false,\"queue_number\":42,\"speaks\":2,\"steering\":\"\",\"title\":\"North Arcade\"}}"
+    },
+    {
+      "name": "volume_refused",
+      "wire": "{\"refused\":\"cannot\"}"
+    },
+    {
+      "name": "legacy_notice",
+      "wire": "{\"artist\":\"Pine Atlas\",\"at\":[2,12],\"busy\":false,\"can_set_volume\":false,\"playing\":false,\"queue_number\":42,\"speaks\":2,\"steering\":\"\",\"title\":\"North Arcade\"}"
+    }
+  ],
+  "released": [
+    {
+      "build": "windows",
+      "commit": "5c9d8bd24ce9d8bd19b2eda7cb59443589ab1a76",
+      "parses": [
+        {
+          "look": "full",
+          "name": "offered_full_look",
+          "speaks": 2
+        },
+        {
+          "name": "legacy_full",
+          "state": {
+            "against": {
+              "at": [
+                1,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": true,
+            "can_start": null,
+            "full": {
+              "context": "Evening",
+              "more": 0,
+              "now": {
+                "album": "",
+                "artist": "Pine Atlas",
+                "duration": 230,
+                "id": "hill",
+                "queued": false,
+                "title": "North Arcade"
+              },
+              "position": 12.0,
+              "queue": [
+                {
+                  "album": "",
+                  "artist": "Pine Atlas",
+                  "duration": 230,
+                  "id": "bay",
+                  "queued": false,
+                  "title": "North Arcade"
+                },
+                {
+                  "album": "",
+                  "artist": "Pine Atlas",
+                  "duration": 230,
+                  "id": "glen",
+                  "queued": false,
+                  "title": "North Arcade"
+                },
+                {
+                  "album": "",
+                  "artist": "Pine Atlas",
+                  "duration": 230,
+                  "id": "bay",
+                  "queued": false,
+                  "title": "North Arcade"
+                }
+              ],
+              "repeat": 0,
+              "shuffle": false,
+              "volume": 0.75
+            },
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        },
+        {
+          "name": "legacy_brief",
+          "state": {
+            "against": {
+              "at": [
+                1,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": true,
+            "can_start": null,
+            "full": null,
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        },
+        {
+          "answer": "changed",
+          "name": "volume_changed",
+          "state": {
+            "against": {
+              "at": [
+                2,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": true,
+            "can_start": null,
+            "full": null,
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        },
+        {
+          "answer": "already_so",
+          "name": "volume_already_so",
+          "state": {
+            "against": {
+              "at": [
+                2,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": true,
+            "can_start": null,
+            "full": null,
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        },
+        {
+          "answer": {
+            "refused": "cannot"
+          },
+          "name": "volume_refused",
+          "state": null
+        },
+        {
+          "name": "legacy_notice",
+          "state": {
+            "against": {
+              "at": [
+                2,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": false,
+            "can_start": null,
+            "full": null,
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        }
+      ]
+    },
+    {
+      "build": "phone",
+      "commit": "3ccc9d56c4d80a8a2d2f076322e77d06368da375",
+      "parses": [
+        {
+          "look": "full",
+          "name": "offered_full_look",
+          "speaks": 2
+        },
+        {
+          "name": "legacy_full",
+          "state": {
+            "against": {
+              "at": [
+                1,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": true,
+            "can_start": null,
+            "full": {
+              "context": "Evening",
+              "more": 0,
+              "now": {
+                "album": "",
+                "artist": "Pine Atlas",
+                "duration": 230,
+                "id": "hill",
+                "queued": false,
+                "title": "North Arcade"
+              },
+              "position": 12.0,
+              "queue": [
+                {
+                  "album": "",
+                  "artist": "Pine Atlas",
+                  "duration": 230,
+                  "id": "bay",
+                  "queued": false,
+                  "title": "North Arcade"
+                },
+                {
+                  "album": "",
+                  "artist": "Pine Atlas",
+                  "duration": 230,
+                  "id": "glen",
+                  "queued": false,
+                  "title": "North Arcade"
+                },
+                {
+                  "album": "",
+                  "artist": "Pine Atlas",
+                  "duration": 230,
+                  "id": "bay",
+                  "queued": false,
+                  "title": "North Arcade"
+                }
+              ],
+              "repeat": 0,
+              "shuffle": false,
+              "volume": 0.75
+            },
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        },
+        {
+          "name": "legacy_brief",
+          "state": {
+            "against": {
+              "at": [
+                1,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": true,
+            "can_start": null,
+            "full": null,
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        },
+        {
+          "answer": "changed",
+          "name": "volume_changed",
+          "state": {
+            "against": {
+              "at": [
+                2,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": true,
+            "can_start": null,
+            "full": null,
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        },
+        {
+          "answer": "already_so",
+          "name": "volume_already_so",
+          "state": {
+            "against": {
+              "at": [
+                2,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": true,
+            "can_start": null,
+            "full": null,
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        },
+        {
+          "answer": {
+            "refused": "cannot"
+          },
+          "name": "volume_refused",
+          "state": null
+        },
+        {
+          "name": "legacy_notice",
+          "state": {
+            "against": {
+              "at": [
+                2,
+                12
+              ],
+              "queue_number": 42
+            },
+            "artist": "Pine Atlas",
+            "busy": false,
+            "can_set_volume": false,
+            "can_start": null,
+            "full": null,
+            "intends": null,
+            "playing": false,
+            "queue": null,
+            "speaks": 2,
+            "steering": "",
+            "title": "North Arcade"
+          }
+        }
+      ]
+    }
+  ]
+}

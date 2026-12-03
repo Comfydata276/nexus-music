@@ -5,7 +5,7 @@ use super::*;
 use crate::nexus::line::Payload;
 
 const LIVE_OVERHEAD: usize = 64;
-pub(crate) const APPLIED_VOLUME: u8 = 1;
+pub(crate) const APPLIED_VOLUME: u64 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Against {
@@ -52,7 +52,7 @@ impl LiveAsk {
         Self::read_with_offer(payload).map(|(ask, speaks, _)| (ask, speaks))
     }
 
-    pub(crate) fn read_with_offer(payload: &Payload) -> Option<(Self, u64, u8)> {
+    pub(crate) fn read_with_offer(payload: &Payload) -> Option<(Self, u64, u64)> {
         let bytes = payload.bytes();
         if bytes.len() > MOST_MESSAGE + LIVE_OVERHEAD {
             return None;
@@ -81,7 +81,7 @@ impl LiveAsk {
         };
         let offer = match &ask {
             Self::Look(Want::Full) => fields.get("applied_v1").and_then(Value::as_u64)
-                .and_then(|mask| u8::try_from(mask).ok()).unwrap_or(0),
+                .unwrap_or(0),
             _ => 0,
         };
         Some((ask, speaks, offer))
@@ -91,7 +91,7 @@ impl LiveAsk {
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 pub enum AppliedState {
-    Confirmed { mask: u8, sample: u64 },
+    Confirmed { mask: u64, sample: u64 },
     Volume { sample: u64, volume: f64 },
     Invalid,
 }
@@ -100,11 +100,8 @@ impl AppliedState {
     fn read(value: &Value) -> Option<Self> {
         let fields = value.as_object()?;
         let sample = fields.get("sample")?.as_u64().filter(|sample| *sample != 0)?;
-        if fields.len() != 2 {
-            return None;
-        }
         if let Some(mask) = fields.get("mask") {
-            return Some(Self::Confirmed { mask: u8::try_from(mask.as_u64()?).ok()?, sample });
+            return Some(Self::Confirmed { mask: mask.as_u64()?, sample });
         }
         let volume = fields.get("volume")?.as_f64().filter(|volume| (0.0..=1.0).contains(volume))?;
         Some(Self::Volume { sample, volume })
