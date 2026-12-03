@@ -132,6 +132,7 @@ impl Drop for LinkDeviceTurn<'_> {
 pub(crate) struct Link {
     device: Option<LinkDevice>,
     pub(crate) caught: Cell<u64>,
+    pub(crate) volume_revision: Cell<u64>,
     shown: RefCell<Option<RemoteView>>,
     shown_summary: RefCell<Option<SteeringSummary>>,
     steering: Cell<bool>,
@@ -210,10 +211,11 @@ impl Link {
                 LiveDevice::one_host(Here::Pc, seed())
             } else {
                 let mut device = LiveDevice::new(Here::Pc);
-                device.enable_applied_volume();
+                device.enable_volume_steps();
                 device
             })),
             caught: Cell::new(0),
+            volume_revision: Cell::new(0),
             shown: RefCell::default(),
             shown_summary: RefCell::default(),
             steering: Cell::new(false),
@@ -1645,6 +1647,10 @@ impl LivePlayer for Player<'_> {
     fn applied_volume(&self) -> Option<f64> {
         let player = self.ctl.playback.borrow();
         Some(f64::from(if player.muted { 0.0 } else { player.volume }))
+    }
+
+    fn local_volume_revision(&self) -> u64 {
+        self.ctl.link.volume_revision.get()
     }
 
     fn handed(&self) -> Handed {

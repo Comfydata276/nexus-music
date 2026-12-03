@@ -2,6 +2,8 @@ use super::*;
 
 #[path = "applied_tests.rs"]
 mod applied_tests;
+#[path = "volume_step_tests.rs"]
+mod volume_step_tests;
 #[path = "discovery_search.rs"]
 mod discovery_search;
 #[path = "press_tests.rs"]
@@ -66,6 +68,7 @@ struct Player {
     radio: bool,
     position: f64,
     volume: f64,
+    volume_revision: u64,
     quantize_volume: bool,
     queued: Vec<String>,
     applies: Vec<(Command, Who)>,
@@ -85,6 +88,7 @@ impl Player {
             radio: false,
             position: 12.0,
             volume: 0.75,
+            volume_revision: 0,
             quantize_volume: false,
             queued: vec!["bay".into(), "glen".into(), "bay".into()],
             applies: Vec::new(),
@@ -116,6 +120,7 @@ impl LivePlayer for Player {
         )
     }
     fn applied_volume(&self) -> Option<f64> { Some(self.volume) }
+    fn local_volume_revision(&self) -> u64 { self.volume_revision }
     fn handed(&self) -> Handed {
         if self.radio {
             Handed::fitted(&[], 0, 0.0, "")

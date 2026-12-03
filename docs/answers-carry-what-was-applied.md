@@ -8,7 +8,9 @@ Extend steer with an `applied_v1` capability bitmask on the first selected Full 
 
 Keep absolute `volume {to}`. On Changed or AlreadySo, Windows reads back the effective player level and Android reads the actual media stream level after clamping and quantization. Core ties that value to the staged request number and nonce. Both controllers update their sliders from the receipt unless newer volume evidence exists. Refusals and unknowns use C42 outcomes. A released target uses ordinary Full-based reconciliation. Hardware-key steps belong to C45.
 
-A relative `volume_step` would need separate negotiation, a bounded count and a defined step scale. Each app would apply and clamp against its live level on the player turn. Core would keep step order and deduplicate receipts and execution. Absolute slider requests can supersede one another, while relative steps at a limit cannot safely be combined in general. Mixed pairs still use the absolute path.
+### C45 hardware steps
+
+After a peer confirms C44 volume, the following existing Full can offer bit 4 with bit 0. A target that confirms both attaches its edit revision to the grant and its later volume samples. A step carries a signed count, positive normalized size and that target revision. The target checks the revision again on the player turn, computes from its actual level, clamps and applies through the normal volume setter. Numbered replay keeps the result of the first application. A local or remote slider write advances the target revision, even when the value returns to its earlier level. A receipt advances only steps dependent on its own edit. The released path keeps its original first probe and absolute hardware-key behavior.
 
 ## (ii) Song identity for the cover
 

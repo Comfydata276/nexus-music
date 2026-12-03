@@ -6,6 +6,7 @@ use crate::nexus::line::Payload;
 
 const LIVE_OVERHEAD: usize = 64;
 pub(crate) const APPLIED_VOLUME: u64 = 1;
+pub(crate) const APPLIED_STEPS: u64 = 1 << 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Against {
@@ -27,10 +28,10 @@ impl LiveAsk {
 
     /// As said by a device in the mode that speaks `speaks` (one-host mode says 3).
     pub fn payload_speaking(&self, speaks: u64) -> Option<Payload> {
-        self.payload_with_offer(speaks, false)
+        self.payload_with_offer(speaks, 0)
     }
 
-    pub(crate) fn payload_with_offer(&self, speaks: u64, offer: bool) -> Option<Payload> {
+    pub(crate) fn payload_with_offer(&self, speaks: u64, offer: u64) -> Option<Payload> {
         let mut value = match self {
             Self::Look(want) => json!({"t": "look", "want": want.text(), "speaks": speaks}),
             Self::Do { command, against } => {
@@ -40,8 +41,8 @@ impl LiveAsk {
                 ask
             }
         };
-        if offer && matches!(self, Self::Look(Want::Full)) {
-            value["applied_v1"] = json!(APPLIED_VOLUME);
+        if offer != 0 && matches!(self, Self::Look(Want::Full)) {
+            value["applied_v1"] = json!(offer);
         }
         let payload = Payload::read(value.to_string().as_bytes()).ok()?;
         Self::read(&payload)?;
@@ -70,7 +71,11 @@ impl LiveAsk {
                     return None;
                 }
                 Self::Do {
-                    command: Command::read_speaking(name, fields.get("with"), speaks)?,
+                    command: if name == "volume_step" && speaks == SPEAKS {
+                        Command::read_volume_step(fields.get("with"))?
+                    } else {
+                        Command::read_speaking(name, fields.get("with"), speaks)?
+                    },
                     against: Against {
                         at: at(fields.get("at")?)?,
                         queue_number: fields.get("queue_number")?.as_u64()?,
@@ -91,8 +96,18 @@ impl LiveAsk {
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 pub enum AppliedState {
-    Confirmed { mask: u64, sample: u64 },
-    Volume { sample: u64, volume: f64 },
+    Confirmed {
+        mask: u64,
+        sample: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edit: Option<u64>,
+    },
+    Volume {
+        sample: u64,
+        volume: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        edit: Option<u64>,
+    },
     Invalid,
 }
 
@@ -100,11 +115,12 @@ impl AppliedState {
     fn read(value: &Value) -> Option<Self> {
         let fields = value.as_object()?;
         let sample = fields.get("sample")?.as_u64().filter(|sample| *sample != 0)?;
+        let edit = fields.get("edit").and_then(Value::as_u64).filter(|edit| (1..=sample).contains(edit));
         if let Some(mask) = fields.get("mask") {
-            return Some(Self::Confirmed { mask: mask.as_u64()?, sample });
+            return Some(Self::Confirmed { mask: mask.as_u64()?, sample, edit });
         }
         let volume = fields.get("volume")?.as_f64().filter(|volume| (0.0..=1.0).contains(volume))?;
-        Some(Self::Volume { sample, volume })
+        Some(Self::Volume { sample, volume, edit })
     }
 }
 

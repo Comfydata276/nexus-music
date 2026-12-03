@@ -5,6 +5,7 @@ use std::collections::{HashSet, VecDeque};
 struct Reading {
     level: i8,
     edit: u8,
+    slider: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -12,6 +13,7 @@ struct PressedKey {
     id: usize,
     by: i8,
     edit: u8,
+    slider: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -47,6 +49,7 @@ struct World {
 enum Write {
     Slider(i8),
     Key(usize),
+    NewAuthority,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,7 +70,7 @@ enum Action {
 
 impl World {
     fn new(relative: bool) -> Self {
-        let initial = Reading { level: 3, edit: 1 };
+        let initial = Reading { level: 3, edit: 1, slider: 0 };
         Self { live: true, relative, target: initial, known: initial, held: None, pending: VecDeque::new(), wire: None,
             issued: Vec::new(), applied: Vec::new(), terminal: Vec::new(), writes: Vec::new() }
     }
@@ -90,7 +93,8 @@ impl World {
     }
 
     fn write(&mut self, level: i8, write: Write) {
-        self.target = Reading { level, edit: self.target.edit + 1 };
+        let slider = self.target.slider + u8::from(matches!(write, Write::Slider(_)));
+        self.target = Reading { level, edit: self.target.edit + 1, slider };
         self.writes.push(write);
     }
 
@@ -101,7 +105,7 @@ impl World {
                 let id = self.issued.len();
                 self.issued.push(by);
                 if self.relative {
-                    self.pending.push_back(PressedKey { id, by, edit: self.known.edit });
+                    self.pending.push_back(PressedKey { id, by, edit: self.known.edit, slider: self.known.slider });
                 } else {
                     // A legacy caller uses the existing absolute path outside this operation.
                     self.terminal.push((id, Terminal::Dropped));
@@ -127,6 +131,7 @@ impl World {
             Apply | Refuse if self.live && self.wire.is_some_and(|(_, result)| result.is_none()) => {
                 let (key, _) = self.wire.take().unwrap();
                 let result = if matches!(action, Apply) && key.edit == self.target.edit {
+                    assert_eq!(key.slider, self.target.slider, "a rebased old key crossed a slider write: {self:?}");
                     self.write((self.target.level + key.by).clamp(0, 4), Write::Key(key.id));
                     self.applied.push(key.id);
                     Result::Applied(self.target)
@@ -161,7 +166,7 @@ impl World {
             }
             Renew if !self.live => {
                 self.live = true;
-                self.write(self.target.level, Write::Slider(self.target.level));
+                self.write(self.target.level, Write::NewAuthority);
                 self.hear(self.target);
             }
             _ => return false,
@@ -175,6 +180,7 @@ impl World {
             explained = match *write {
                 Write::Slider(level) => level,
                 Write::Key(id) => (explained + self.issued[id]).clamp(0, 4),
+                Write::NewAuthority => explained,
             };
         }
         assert_eq!(self.target.level, explained, "{self:?}");
@@ -191,7 +197,7 @@ impl World {
             }
         }
         if !self.relative {
-            assert!(self.writes.iter().all(|write| matches!(write, Write::Slider(_))));
+            assert!(self.writes.iter().all(|write| matches!(write, Write::Slider(_) | Write::NewAuthority)));
         }
         assert!(self.known.edit <= self.target.edit, "{self:?}");
     }
