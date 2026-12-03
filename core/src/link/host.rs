@@ -451,8 +451,11 @@ impl Rule {
     }
 
     fn drop_line(&mut self, old: Current, now_ms: u64) {
-        let host = old.newest.and_then(|word| word.device).filter(|host| Some(*host) != self.me);
-        self.dropped = host.map(|host| Dropped { at_ms: now_ms, host });
+        // A replacement that closed before the judge spoke cannot change the held view.
+        if let Some(word) = old.newest {
+            let host = word.device.filter(|host| Some(*host) != self.me);
+            self.dropped = host.map(|host| Dropped { at_ms: now_ms, host });
+        }
     }
 
     /// A new activation (4.1): a press here, a command carried out here that starts sound or
@@ -565,12 +568,17 @@ impl Rule {
         self.car.in_car && self.play.is_some_and(|play| play.sounding)
     }
 
+    /// The deadline for a locally held view while the line has no judge's word.
+    pub fn held_view_deadline(&self) -> Option<u64> {
+        self.dropped.map(|dropped| dropped.at_ms.saturating_add(HELD_MS))
+    }
+
     /// When [`Rule::tick`] must next be called if nothing else happens first.
     pub fn next_deadline(&self) -> Option<u64> {
         [
             self.car.gone_since.map(|since| since.saturating_add(CAR_GONE_MS)),
             self.renew_at.filter(|_| self.renewing()),
-            self.dropped.map(|dropped| dropped.at_ms.saturating_add(HELD_MS)),
+            self.held_view_deadline(),
             self.hold_until(),
         ].into_iter().flatten().min()
     }

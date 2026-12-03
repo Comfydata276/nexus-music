@@ -841,6 +841,43 @@ fn look(follower: &mut Node, host: &mut Node, number: u8) -> Vec<LiveEffect> {
     follower.receive(&host.own, reply.remove(0))
 }
 
+#[test]
+fn a_followed_brief_paints_before_full_without_becoming_command_evidence() {
+    let mut a = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let act = a.host_here();
+    b.word(Some((a.me(), act)), 0);
+    let peer = b.device.selected_peer().unwrap();
+    let full = a.turn(NOW, |device, turn| device.state(Want::Full, turn));
+    let playing = a.turn(NOW, |device, turn| device.state(Want::Brief, turn));
+    assert!(playing.playing);
+    let mut paused = playing;
+    paused.playing = false;
+
+    let first = NOW + 10;
+    b.turn(first, |device, turn| {
+        device.notice_state(peer, &paused, first);
+        let display = device.host_summary(first, turn.authorized).unwrap();
+        assert_eq!((display.title.as_str(), display.artist.as_str(), display.playing), ("North Arcade", "Pine Atlas", false));
+        assert!(device.fresh_selected(first, turn.authorized).is_none());
+    });
+
+    // An old Full of the same version can finish the read without repainting the notice.
+    b.turn(first + 10, |device, turn| {
+        assert!(device.hear_state(peer, full.clone(), NOW, turn.now_ms, None));
+        assert!(!device.host_summary(turn.now_ms, turn.authorized).unwrap().playing);
+    });
+    b.turn(first + 20, |device, turn| {
+        let full = LiveState { playing: false, ..full };
+        assert!(device.hear_state(peer, full, first + 11, turn.now_ms, None));
+        assert!(device.host_summary(turn.now_ms, turn.authorized).is_none());
+        assert!(!device.view(turn.now_ms, turn.authorized).unwrap().player.playing);
+    });
+
+    b.word_at(None, 0, false, first + 30);
+    assert!(b.device.host_summary(first + 30, &|_, _| true).is_none());
+}
+
 /// Review MUST 5, the reviewer's trace: B follows quiet host A and sends Volume. A carries
 /// out C's Add first. B taps a song while Volume is outstanding; it waits. A refuses the
 /// stale Volume (`changed`). The song is not thrown away: it is sent on fresh state and A
@@ -969,6 +1006,66 @@ fn a_take_is_timed_from_its_press_through_the_wait_for_a_full() {
     let state = b.device.host_report(later).unwrap();
     assert!(state.deliberate && state.sounding);
     assert_eq!(state.started_at_ms, Some(NOW), "timed from the press");
+}
+
+#[test]
+fn a_pc_take_that_waits_has_one_deadline_through_queue_delivery_and_loading() {
+    let deadline = NOW + crate::link::host::HELD_MS;
+    for phase in ["waiting", "sent", "loading"] {
+        let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+        let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
+        let act = host.host_here();
+        pc_node.word(Some((host.me(), act)), 0);
+        let take = nonce(170);
+        let queued = pc_node.turn(NOW, |device, turn| device.play_here_with_bounded_wait(take, turn));
+        assert!(queued.is_empty());
+        assert!(pc_node.device.play_here_pending());
+        assert_eq!(pc_node.device.bounded_take_deadline(), Some(deadline));
+        if phase == "waiting" {
+            pc_node.turn(deadline - 1, |device, turn| device.poll(None, turn));
+            assert!(pc_node.device.take_press_outcomes().is_empty());
+            pc_node.turn(deadline, |device, turn| device.poll(None, turn));
+            assert!(matches!(&pc_node.device.take_press_outcomes()[..],
+                [LiveEffect::PressRefused { nonce, reason: PressRefusalReason::Expired, .. }]
+                    if *nonce == take));
+        } else {
+            let at = deadline - 1;
+            let peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+            let LiveEffect::Send { peer: look, .. } = pc_node.turn(at, |device, turn|
+                device.ask(peer, LiveAsk::Look(Want::Full), nonce(171), turn)).unwrap() else { unreachable!() };
+            let mut full = host.turn(at, |device, turn|
+                device.receive(MarkedPeer::at_ingress(LINE, look.forward(&pc())), turn));
+            let LiveEffect::Send { peer: full, .. } = take_send(&mut full) else { unreachable!() };
+            let mut effects = pc_node.turn(at, |device, turn|
+                device.receive(MarkedPeer::at_ingress(LINE, full.forward(&phone())), turn));
+            let LiveEffect::Send { peer: ask, .. } = take_send(&mut effects) else { unreachable!() };
+            let mut answer = host.turn(at, |device, turn|
+                device.receive(MarkedPeer::at_ingress(LINE, ask.forward(&pc())), turn));
+            let LiveEffect::Send { peer: answer, .. } = take_send(&mut answer) else { unreachable!() };
+            assert!(!pc_node.device.play_here_pending());
+            assert_eq!(pc_node.device.bounded_take_deadline(), Some(deadline));
+            let answer = MarkedPeer::at_ingress(LINE, answer.forward(&phone()));
+            if phase == "sent" {
+                let expired = pc_node.turn(deadline, |device, turn| device.receive(answer, turn));
+                assert!(expired.iter().any(|effect| matches!(effect, LiveEffect::Unknown(id) if id.nonce == take)));
+                assert!(!expired.iter().any(|effect| matches!(effect, LiveEffect::LoadPull { .. })));
+            } else {
+                let loading = pc_node.turn(at, |device, turn| device.receive(answer, turn));
+                let id = loading.iter().find_map(|effect| match effect {
+                    LiveEffect::LoadPull { id, .. } => Some(*id),
+                    _ => None,
+                }).expect("queue is loading");
+                assert_eq!(pc_node.device.bounded_take_deadline(), Some(deadline));
+                let expired = pc_node.turn(deadline, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+                assert!(expired.iter().any(|effect| matches!(effect, LiveEffect::Say(_))));
+            }
+        }
+        assert_eq!(pc_node.device.bounded_take_deadline(), None, "{phase}");
+        assert!(!pc_node.device.take_under_way(), "{phase}");
+        assert!(pc_node.player.applies.is_empty(), "{phase}");
+        assert!(!pc_node.turn(deadline + 1, |device, turn| device.poll(None, turn))
+            .iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "{phase}");
+    }
 }
 
 /// Review MUST 7, the reviewer's trace: A sounds and an app calls the public `give`. B loads
@@ -1797,7 +1894,7 @@ fn c42_r3_let_go_discards_the_press_while_the_host_stays_selected() {
     assert_eq!(follower.device.selected_peer(), Some(target));
     let outcomes = follower.device.take_press_outcomes();
     assert!(matches!(&outcomes[..],
-        [LiveEffect::PressRefused { peer: Some(peer), line: Some(line), nonce, reason: PressRefusalReason::LetGo }]
+        [LiveEffect::PressRefused { peer: Some(peer), line: Some(line), nonce, reason: PressRefusalReason::LetGo, .. }]
         if *peer == target && *line == target.line && *nonce == key), "{outcomes:?}");
     assert!(follower.device.take_press_outcomes().is_empty());
 }

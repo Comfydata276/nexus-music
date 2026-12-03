@@ -81,6 +81,9 @@ export component MiniPlayer inherits Window {
     // One-host mode: `Linked.device-line` and `Linked.dimmed`, copied in as `steering` is.
     in property <string> device-line;
     in property <bool> dimmed;
+    in property <bool> following-host;
+    in property <string> held-reason;
+    in property <string> press-notice;
     in property <image> picture;
     out property <length> art-size: 100px;
     in property <bool> has-track;
@@ -162,7 +165,7 @@ export component MiniPlayer inherits Window {
             VerticalLayout {
                 spacing: 2px;
                 Text {
-                    text: root.has-track ? root.song : "Nothing playing";
+                    text: root.has-track ? root.song : root.following-host ? "No host track to show" : "Nothing playing";
                     color: Theme.text;
                     font-size: 15px;
                     font-weight: 700;
@@ -171,12 +174,19 @@ export component MiniPlayer inherits Window {
 
                 Text {
                     // One-host mode: the host's name in accent in place of the artist.
-                    text: root.transport-waiting != "" ? root.transport-waiting
+                    text: root.held-reason != "" ? root.held-reason : root.transport-waiting != "" ? root.transport-waiting
                         : root.device-line != "" ? root.device-line
                         : root.steering != "" ? "Steering " + root.steering : root.artist;
                     color: root.transport-waiting == "" && root.device-line != "" ? Theme.accent-bright : Theme.muted;
                     opacity: root.dimmed ? 0.5 : 1;
                     font-size: 13px;
+                    overflow: elide;
+                }
+
+                if root.press-notice != "": Text {
+                    text: root.press-notice;
+                    color: Theme.text;
+                    font-size: 12px;
                     overflow: elide;
                 }
             }
@@ -235,7 +245,7 @@ export component MiniPlayer inherits Window {
                 IconButton {
                     icon: Icons.prev-fill;
                     icon-size: 16px;
-                    enabled: (root.has-track || root.awaiting-full) && !root.dimmed;
+                    enabled: root.dimmed || root.has-track || root.awaiting-full;
                     label: "Previous";
                     clicked => { root.previous(); }
                 }
@@ -244,7 +254,7 @@ export component MiniPlayer inherits Window {
                     icon: root.playing ? Icons.pause-fill : Icons.play-fill;
                     icon-size: 20px;
                     tint: Theme.text;
-                    enabled: (root.has-track || root.awaiting-full) && !root.dimmed;
+                    enabled: root.dimmed || root.has-track || root.awaiting-full;
                     label: root.playing ? "Pause" : "Play";
                     clicked => { root.toggle(); }
                 }
@@ -252,7 +262,7 @@ export component MiniPlayer inherits Window {
                 IconButton {
                     icon: Icons.next-fill;
                     icon-size: 16px;
-                    enabled: (root.has-track || root.awaiting-full) && !root.dimmed;
+                    enabled: root.dimmed || root.has-track || root.awaiting-full;
                     label: "Next";
                     clicked => { root.next(); }
                 }
@@ -346,7 +356,7 @@ export component MainWindow inherits Window {
             root.take-keys();
         }
     }
-    property <bool> strip-there: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "");
+    property <bool> strip-there: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "");
     changed strip-there => {
         if !self.strip-there && (KeyHome.on-strip || KeyHome.on-offer) {
             root.take-keys();
@@ -413,12 +423,14 @@ export component MainWindow inherits Window {
                 Player.previous();
                 return accept;
             }
-            if !Linked.partial && event.modifiers.control && event.text == Key.UpArrow {
-                Player.set-volume(clamp(Player.volume + 0.05, 0, 1));
+            if (Linked.one-host || !Linked.partial) && event.modifiers.control && event.text == Key.UpArrow {
+                if Linked.one-host { Player.change-volume(0.05); }
+                else { Player.set-volume(clamp(Player.volume + 0.05, 0, 1)); }
                 return accept;
             }
-            if !Linked.partial && event.modifiers.control && event.text == Key.DownArrow {
-                Player.set-volume(clamp(Player.volume - 0.05, 0, 1));
+            if (Linked.one-host || !Linked.partial) && event.modifiers.control && event.text == Key.DownArrow {
+                if Linked.one-host { Player.change-volume(-0.05); }
+                else { Player.set-volume(clamp(Player.volume - 0.05, 0, 1)); }
                 return accept;
             }
             if event.modifiers.alt && event.text == Key.LeftArrow {
@@ -575,7 +587,7 @@ export component MainWindow inherits Window {
             property <length> gap: Theme.gap;
             property <length> bar: 84px;
             // One-host mode: the accent strip under the player bar (design D2 3.2); none otherwise.
-            property <length> strip: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "") ? 22px : 0px;
+            property <length> strip: Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "") ? 22px : 0px;
             // The top bar's height: panels start below it.
             property <length> top: 60px;
             property <length> side: root.side-width;
@@ -712,7 +724,7 @@ export component MainWindow inherits Window {
                 ? max(root.toast-left, min((root.width - self.width) / 2, root.toast-right - self.width))
                 : (root.width - self.width) / 2;
             y: root.height - self.height - (App.signed-in ? 100px : 32px)
-                - (App.signed-in && Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "") ? 22px : 0px);
+                - (App.signed-in && Linked.one-host && !Linked.no-strip && (Linked.host-name != "" || Linked.trouble != "" || Linked.held-reason != "") ? 22px : 0px);
         }
 
         // What's being dragged, following the pointer.

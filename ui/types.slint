@@ -493,7 +493,7 @@ export global Linked {
 
     // ---- One-host mode (design D2 3.2), read from core's `HostView`. ----
     // The one switch, off by default. Off: nothing below is read and every screen is today's.
-    // On: the steering properties above are not read by the new screens (leave them empty).
+    // On: share the bar's pending and partial state without selecting a device to steer.
     in property <bool> one-host;
     // Another device is the host (shown, or held while it is away): its name; else empty.
     in property <string> host-name;
@@ -501,8 +501,10 @@ export global Linked {
     in property <bool> host-here;
     // `HostView.line`: "Playing on {name}" while another device is the host; else empty.
     in property <string> device-line;
-    // `HostView.dim`: the transport, the strip and the devices button are dimmed and disabled.
+    // `HostView.dim`: the transport and strip are held while waiting for a connection.
     in property <bool> dimmed;
+    in property <bool> following-host;
+    in property <string> held-reason;
     // Connect's top: another device's row while it is the host (name empty otherwise), or,
     // with nobody the host, `HostView.nothing_playing` and `plays_here`.
     in property <HostDevice> playing-on;
@@ -570,6 +572,7 @@ export global Player {
     callback previous();
     callback seek(seconds: float);
     callback set-volume(volume: float);
+    callback change-volume(delta: float);
     callback toggle-mute();
     // Jump forwards or back by this many seconds.
     callback seek-by(seconds: float);

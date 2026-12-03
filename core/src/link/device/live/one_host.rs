@@ -518,7 +518,7 @@ impl LiveDevice {
             && let Some((&place, peer)) = session.peers.iter_mut().find(|(_, peer)| peer.device == old)
         {
             let target = LivePeer { line: session.line, place, device: old };
-            Self::drop_waiting_for(peer, &mut Vec::new(), Reply::Refused, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged);
+            Self::drop_waiting_for(peer, None, Reply::Refused, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged);
             self.resolve_dropped();
         }
         match found {
@@ -715,7 +715,7 @@ impl LiveDevice {
     pub fn take_under_way(&self) -> bool {
         self.pull.is_some() || self.session.as_ref().is_some_and(|session| session.peers.values().any(|peer|
             peer.look.as_ref().is_some_and(|sent| matches!(sent.purpose, Purpose::Pull { .. }))
-                || peer.pressed.iter().any(|press| matches!(press.action, PressAction::PlayHere(_)))))
+                || peer.pressed.iter().any(|press| matches!(press.action, PressAction::PlayHere { .. }))))
     }
 
     /// A press towards the host was made: it is the newest.
@@ -1007,6 +1007,25 @@ impl LiveDevice {
                 String::new()
             },
             host_player: shown_host.and_then(|_| self.view(now_ms, authorized)),
+        })
+    }
+
+    /// The named, reachable host's display state while its Full view is catching up.
+    /// A brief never supplies command evidence or changes where a press goes.
+    pub fn host_summary(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<SteeringSummary> {
+        let Shown::There { device, .. } = self.host_rule()?.shown() else { return None };
+        let selected = self.selected_peer().filter(|peer| peer.device == device && authorized(*peer, now_ms))?;
+        let display = self.peer(selected)?.display.as_ref()?;
+        let full_covers = self.fresh_selected(now_ms, authorized).is_some_and(|heard| {
+            heard.view.is_some() && match state_order(heard.state.against).cmp(&state_order(display.against)) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => SteeringSummary::heard(selected, &heard.state) == display.summary,
+                std::cmp::Ordering::Less => false,
+            }
+        });
+        (!full_covers).then(|| SteeringSummary {
+            playing: display.summary.playing && now_ms.saturating_sub(display.since_ms) < FRESH_MS,
+            ..display.summary.clone()
         })
     }
 

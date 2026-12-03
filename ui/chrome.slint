@@ -1116,7 +1116,8 @@ export component QueuePanel inherits Rectangle {
             padding-left: 12px;
             padding-right: 12px;
             Text {
-                text: Linked.steering != "" ? "Nothing playing" : "Nothing is playing. Pick an album or playlist to start a queue.";
+                text: Linked.following-host ? "No host track to show"
+                    : Linked.steering != "" ? "Nothing playing" : "Nothing is playing. Pick an album or playlist to start a queue.";
                 color: Theme.faint;
                 font-size: 13px;
                 wrap: word-wrap;
@@ -1126,7 +1127,7 @@ export component QueuePanel inherits Rectangle {
         // Another device has been playing since this one did anything: offer to pick it up.
         // One-host mode: only with nobody the host, reworded (design D2 3.1, 3.2).
         if App.queue-tab == 0 && Linked.steering == "" && Player.elsewhere != ""
-            && (!Linked.one-host || (Linked.host-name == "" && !Linked.host-here)): Rectangle {
+            && (!Linked.one-host || (!Linked.following-host && !Linked.host-here)): Rectangle {
             height: 58px;
             Rectangle {
                 x: 4px;
@@ -1207,7 +1208,7 @@ export component QueuePanel inherits Rectangle {
             // heading for the rest of the list is then a row further down.
             Text {
                 horizontal-stretch: 1;
-                text: Linked.partial ? "Queue pending" : Player.queue.length == 0 ? "Nothing queued after this"
+                text: Linked.partial ? (Linked.one-host ? "Host queue unavailable" : "Queue pending") : Player.queue.length == 0 ? "Nothing queued after this"
                     : Player.queued > 0 ? "Next in queue"
                     : Player.context == "" ? "Next up" : "Next from " + Player.context;
                 color: Theme.muted;
@@ -1599,7 +1600,7 @@ component HostRowView inherits Rectangle {
     opacity: root.away ? 0.55 : 1;
     accessible-role: button;
     accessible-label: root.device.name + (root.device.about == "" ? "" : ", " + root.device.about)
-        + (root.device.update == "" ? "" : ". " + root.device.update) + (root.top ? ", playing here" : "");
+        + (root.device.update == "" ? "" : ". " + root.device.update);
     accessible-enabled: root.can-click;
     accessible-action-default => { if root.can-click { root.clicked(); } }
 
@@ -1728,6 +1729,13 @@ export component HostConnectPanel inherits Rectangle {
             overflow: elide;
         }
 
+        if Linked.held-reason != "": Text {
+            text: Linked.held-reason;
+            color: Theme.muted;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+
         if Linked.unlinked != "": UnlinkedView {
             here: "This computer";
         }
@@ -1788,7 +1796,8 @@ export component HostConnectPanel inherits Rectangle {
                 }
 
                 if !Linked.host-here: HostRowView {
-                    device: { name: "This computer", tappable: Linked.here-tappable, moving: Linked.here-moving };
+                    device: { name: "This computer", about: Linked.play-here-waiting,
+                        tappable: Linked.here-tappable, moving: Linked.here-moving };
                     clicked => { Linked.pick-here(); }
                 }
 
@@ -1842,7 +1851,9 @@ export component DeviceStrip inherits Rectangle {
     background: strip.has-hover && !Linked.dimmed ? Theme.accent.brighter(0.12) : Theme.accent;
     opacity: Linked.dimmed && Linked.offer == "" ? 0.5 : 1;
     accessible-role: button;
-    accessible-label: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
+    property <string> words: Linked.held-reason != "" ? Linked.held-reason
+        : Linked.trouble != "" ? Linked.trouble : Linked.device-line;
+    accessible-label: root.words;
     accessible-enabled: !Linked.dimmed;
     accessible-action-default => {
         if !Linked.dimmed {
@@ -1895,7 +1906,7 @@ export component DeviceStrip inherits Rectangle {
         }
 
         Text {
-            text: Linked.trouble != "" ? Linked.trouble : Linked.device-line;
+            text: root.words;
             accessible-role: none;
             color: root.ink;
             font-size: 12px;
@@ -2069,7 +2080,7 @@ export component PlayerBar inherits Rectangle {
                     // One-host mode: nothing while another device is the host; in the fallback
                     // to the strip, the device line in accent.
                     property <bool> elsewhere: Linked.one-host && Linked.host-name != "";
-                    text: self.elsewhere ? (Linked.no-strip ? Linked.device-line : "")
+                    text: self.elsewhere ? (Linked.no-strip ? (Linked.held-reason != "" ? Linked.held-reason : Linked.device-line) : "")
                         : Linked.steering != "" ? (Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status) : self.waiting != "" ? self.waiting : Player.format;
                     color: self.elsewhere ? Theme.accent-bright : self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
                     opacity: self.elsewhere && Linked.dimmed ? 0.5 : 1;
@@ -2120,10 +2131,24 @@ export component PlayerBar inherits Rectangle {
         overflow: elide;
     }
 
+    if Linked.one-host && Linked.no-strip && !Player.has-track && Linked.held-reason != "": Text {
+        x: 14px;
+        width: root.side - 24px;
+        height: root.height;
+        text: Linked.held-reason;
+        color: Theme.accent-bright;
+        font-size: 12px;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        overflow: elide;
+    }
+
     // Transport.
     transport := Rectangle {
         property <bool> held: Linked.one-host && Linked.dimmed;
-        property <bool> can-transport: self.held ? false : Linked.awaiting-full || Linked.partial || (Player.has-track && !Linked.stale);
+        property <bool> can-transport: self.held || Linked.awaiting-full || Linked.partial || (Player.has-track && !Linked.stale);
+        // A held Play can explain why it cannot start. Core's route still blocks transport.
+        property <bool> can-toggle: self.can-transport;
         opacity: self.held || (Linked.stale && !Linked.awaiting-full) ? 0.5 : 1;
         x: 8px + root.side;
         width: root.width - 2 * root.side - 20px;
@@ -2170,7 +2195,10 @@ export component PlayerBar inherits Rectangle {
                     opacity: Player.has-track || Linked.awaiting-full ? 1 : 0.4;
                     accessible-role: button;
                     accessible-label: Player.playing ? "Pause" : "Play";
-                    accessible-action-default => { Player.toggle(); }
+                    accessible-enabled: !Linked.one-host || transport.can-toggle;
+                    accessible-action-default => {
+                        if !Linked.one-host || transport.can-toggle { Player.toggle(); }
+                    }
                     // Reachable by Tab, worked by Space and Enter (W29), its ring 3 px outside.
                     if play-keys.has-focus: Rectangle {
                         x: -3px;
@@ -2183,7 +2211,7 @@ export component PlayerBar inherits Rectangle {
                     }
 
                     play-keys := FocusScope {
-                        enabled: transport.can-transport;
+                        enabled: transport.can-toggle;
                         key-pressed(event) => {
                             if event.text == " " || event.text == Key.Return {
                                 Player.toggle();
@@ -2194,7 +2222,7 @@ export component PlayerBar inherits Rectangle {
                     }
 
                     toggle := TouchArea {
-                        enabled: transport.can-transport;
+                        enabled: transport.can-toggle;
                         mouse-cursor: pointer;
                         clicked => { Player.toggle(); }
                     }
@@ -2413,7 +2441,8 @@ export component PlayerBar inherits Rectangle {
                     label: "Volume";
                     moved(value) => { Player.set-volume(value); }
                     scrolled(delta) => {
-                        Player.set-volume(clamp(Player.volume + (delta > 0 ? 0.05 : -0.05), 0, 1));
+                        if Linked.one-host { Player.change-volume(delta > 0 ? 0.05 : -0.05); }
+                        else { Player.set-volume(clamp(Player.volume + (delta > 0 ? 0.05 : -0.05), 0, 1)); }
                     }
                 }
             }

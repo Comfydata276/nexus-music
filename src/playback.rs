@@ -2693,10 +2693,21 @@ impl Controller {
         player.on_set_volume(|volume| {
             with(|ctl| ctl.set_volume(volume));
         });
+        player.on_change_volume(|delta| {
+            with(|ctl| {
+                if !ctl.link_host_change_volume(f64::from(delta)) {
+                    let volume = ctl.playback.borrow().volume;
+                    ctl.set_volume((volume + delta).clamp(0.0, 1.0));
+                }
+            });
+        });
         player.on_seek_by(|seconds| {
             with(|ctl| {
+                if crate::link::one_host() && ctl.link_host_seek_by(f64::from(seconds)) {
+                    return;
+                }
                 let (position, duration) = {
-                    if ctl.link_controls_remote() {
+                    if !crate::link::one_host() && ctl.link_controls_remote() {
                         let player = ctl.ui.global::<ui::Player>();
                         (f64::from(player.get_position()), f64::from(player.get_duration()))
                     } else {
@@ -2707,6 +2718,8 @@ impl Controller {
                 // A radio station has no length to move about in.
                 if duration > 0.0 {
                     ctl.seek((position + seconds as f64).clamp(0.0, (duration - 1.0).max(0.0)));
+                } else if crate::link::one_host() {
+                    ctl.host_local_seek_unavailable();
                 }
             });
         });

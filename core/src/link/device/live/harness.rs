@@ -2487,3 +2487,60 @@ fn a_granted_report_cannot_keep_a_rival_s_old_verdict_held() {
     assert_eq!(world.who_sounds().0, [true, false]);
     assert!(world.devs[1].sock.is_some());
 }
+
+/// The early bar Brief changes what the PC can paint. The Toggle still waits for
+/// exactly the same Full and stages the same command with the same evidence.
+#[test]
+fn early_brief_does_not_change_the_command_bytes_for_a_waiting_toggle() {
+    fn outgoing(brief_first: bool) -> (LivePeer, Vec<u8>) {
+        let pc = place(0);
+        let host = place(1);
+        let line = LineId { account_generation: 1, line_generation: 1 };
+        let target = LivePeer { line, place: host.place, device: host.device };
+        let mut follower = LiveDevice::one_host(Here::Pc, 1);
+        let host_device = LiveDevice::one_host(Here::Phone, 2);
+        let mut host_player = Player { queue: 4, intends: true, sounding: true, ..Default::default() };
+        let full = host_device.state(Want::Full, &mut LiveTurn {
+            now_ms: 120, authorized: &|_, _| true, player: &mut host_player,
+        });
+        follower.ready(line, line::Ready {
+            place: pc.place,
+            places: PlaceList::new(vec![pc, host]).unwrap(),
+            revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+        }, 110);
+        follower.host_heard(Heard::Word { line, word: Word {
+            n: 1, seen: 1, device: Some(target.device), act: Act::new(1), away: false, car: false,
+        } }, 111);
+        let mut player = Player::default();
+        let mut turn = LiveTurn { now_ms: 112, authorized: &|peer, _| peer == target, player: &mut player };
+        let look = follower.ask(target, LiveAsk::Look(Want::Full), Nonce::from_bytes([1; 16]), &mut turn).unwrap();
+        let LiveEffect::Send { peer: look, .. } = look else { panic!("expected a Full look"); };
+
+        if brief_first {
+            let paused = LiveState { playing: false, full: None, ..full.clone() };
+            let notice = line::FromPeer {
+                from: target.place, device: target.device, nonce: Nonce::from_bytes([2; 16]),
+                kind: PeerKind::State, number: None, payload: paused.payload().unwrap(),
+            };
+            follower.receive(MarkedPeer::at_ingress(line, notice), &mut turn);
+            assert!(!follower.host_summary(turn.now_ms, turn.authorized).unwrap().playing);
+        }
+
+        turn.now_ms = 113;
+        assert!(follower.press_on_player(None, Key::Toggle, Nonce::from_bytes([3; 16]), &mut turn).is_empty());
+        turn.now_ms = 120;
+        let answer = line::FromPeer {
+            from: target.place, device: target.device, nonce: look.nonce,
+            kind: PeerKind::Answer, number: look.number, payload: full.payload().unwrap(),
+        };
+        let effects = follower.receive(MarkedPeer::at_ingress(line, answer), &mut turn);
+        let (line, sent) = effects.into_iter().find_map(|effect| match effect {
+            LiveEffect::Send { line, peer } if peer.kind == PeerKind::Ask => Some((line, peer)),
+            _ => None,
+        }).expect("the Full releases the queued Toggle");
+        let (ask, _) = LiveAsk::read(&sent.payload).unwrap();
+        assert_eq!(ask, LiveAsk::Do { command: Command::Pause, against: full.against });
+        (LivePeer { line, place: sent.to, device: target.device }, sent.payload.bytes().to_vec())
+    }
+    assert_eq!(outgoing(true), outgoing(false));
+}

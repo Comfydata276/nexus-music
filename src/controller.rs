@@ -1120,6 +1120,9 @@ impl Controller {
             *self.mini.borrow_mut() = Some(mini);
             self.apply_theme();
         }
+        if crate::link::one_host() {
+            self.sync_mini_link();
+        }
         self.sync_mini();
         let shown = self.mini.borrow().as_ref().is_some_and(|mini| mini.show().is_ok());
         if !shown {
@@ -1143,9 +1146,27 @@ impl Controller {
         self.show_window();
     }
 
+    /// Paint the mini player's link state on the same turn as the main link view.
+    pub(crate) fn sync_mini_link(&self) {
+        let mini = self.mini.borrow();
+        let Some(mini) = mini.as_ref() else { return };
+        let linked = self.ui.global::<ui::Linked>();
+        let following = self.link_steering();
+        mini.set_steering(if following { linked.get_steering() } else { "".into() });
+        mini.set_awaiting_full(following && linked.get_awaiting_full());
+        mini.set_transport_waiting(if following { linked.get_transport_waiting() } else { "".into() });
+        mini.set_following_host(following && linked.get_following_host());
+        mini.set_held_reason(if following { linked.get_held_reason() } else { "".into() });
+        mini.set_device_line(if following { linked.get_device_line() } else { "".into() });
+        mini.set_dimmed(following && linked.get_dimmed());
+    }
+
     /// Tells the small player what's playing and how far through it is. Called four times
     /// a second while it's open.
     pub fn sync_mini(&self) {
+        if !crate::link::one_host() {
+            self.sync_mini_link();
+        }
         let mini = self.mini.borrow();
         let Some(mini) = mini.as_ref() else { return };
         let scale = mini.window().scale_factor();
@@ -1162,11 +1183,7 @@ impl Controller {
             mini.set_playing(player.get_playing());
             mini.set_song(track.title);
             mini.set_artist(track.artist);
-            mini.set_steering(linked.get_steering());
-            mini.set_awaiting_full(linked.get_awaiting_full());
-            mini.set_transport_waiting(linked.get_transport_waiting());
-            mini.set_device_line(linked.get_device_line());
-            mini.set_dimmed(linked.get_dimmed());
+            mini.set_press_notice(self.host_press_toast().into());
             mini.set_starred(track.starred);
             mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
             mini.set_elapsed(if details_known && player.get_has_track() { clock(position as u32).into() } else { "".into() });
@@ -1174,11 +1191,7 @@ impl Controller {
             mini.set_picture(picture(&track.cover));
             return;
         }
-        mini.set_steering("".into());
-        mini.set_awaiting_full(false);
-        mini.set_transport_waiting("".into());
-        mini.set_device_line("".into());
-        mini.set_dimmed(false);
+        mini.set_press_notice("".into());
         let pb = self.playback.borrow();
         let song = pb.current();
         mini.set_has_track(song.is_some());
