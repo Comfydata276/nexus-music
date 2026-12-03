@@ -870,7 +870,7 @@ impl World {
                 .filter_map(|(i, dev)| dev.player.stop_requested_at.map(|at| (at + PLAYER_STOP_MS, false, i)))
                 .filter(|(at, _, _)| *at < to);
             let closes = self.devs.iter().enumerate()
-                .filter_map(|(i, dev)| Self::nobody_watchdog_due(dev).map(|at| (at, true, i)))
+                .filter_map(|(i, dev)| Self::report_watchdog_due(dev).map(|at| (at, true, i)))
                 .filter(|(at, _, _)| *at <= to);
             let Some((at, close, i)) = completions.chain(closes).min() else { break };
             self.now = self.now.max(at);
@@ -887,14 +887,11 @@ impl World {
         Ok(())
     }
 
-    /// Model the line client's unwritten-report watchdog where the Nobody hold uses it.
-    /// The timer belongs to the writer's current socket, starting at handover or its first word.
-    fn nobody_watchdog_due(dev: &Dev) -> Option<u64> {
-        let rule = dev.device.host_rule()?;
-        let sock = dev.sock.as_ref().filter(|sock| sock.judging && sock.owed && rule.line() == Some(sock.id))?;
-        let claim = dev.policy.held_claim()?;
-        (rule.authority() == Authority::Nobody && rule.act() == Some(claim))
-            .then_some(sock.owed_since?.saturating_add(REPORT_WATCHDOG_MS))
+    /// The line client's unwritten-report watchdog starts when a judging socket owes
+    /// a report. A later change to the report or a new word leaves that deadline alone.
+    fn report_watchdog_due(dev: &Dev) -> Option<u64> {
+        let sock = dev.sock.as_ref().filter(|sock| sock.judging && sock.owed)?;
+        Some(sock.owed_since?.saturating_add(REPORT_WATCHDOG_MS))
     }
 
     /// H7's record (C32): after every action, the claim each rule owes, unhanded, and when it
@@ -1368,7 +1365,7 @@ impl World {
         let owed_from = in_rule.into_iter().chain(in_line).max();
         if rule.authority() == Authority::Nobody && (rule_claims || in_line.is_some()) {
             if in_line.is_some() {
-                let deadline = Self::nobody_watchdog_due(dev)
+                let deadline = Self::report_watchdog_due(dev)
                     .ok_or_else(|| format!("H7: device {i}'s unwritten Nobody claim has no watchdog"))?;
                 if self.now >= deadline {
                     return Err(format!("H7: device {i}'s Nobody hold survived its line watchdog"));
@@ -1861,6 +1858,21 @@ fn a_recovered_claim_survives_a_stalled_write_under_nobody() {
     assert_eq!(search(2, 15_013..15_014, 300), Ok(1));
 }
 
+/// A quiet report starts the watchdog before it can be coalesced with a sounding claim.
+#[test]
+fn a_quiet_owed_report_cannot_keep_an_expired_line_for_a_later_claim() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [CarOn(1), Rest, Pick(0, 1), CarOff(1), Advance(5_000), StallWrites(1)] {
+        world.apply(action).unwrap();
+    }
+    assert!(!world.devs[1].player.sounding);
+    world.apply(Advance(5_000)).unwrap();
+    assert!(world.devs[1].sock.is_none());
+    world.apply(LifeMove(0)).unwrap();
+    assert_eq!(search(2, 100_358..100_359, 300), Ok(1));
+}
+
 /// The device's state after a sequence: (intends, sounding, stopping).
 fn player_of(world: &World, i: usize) -> (bool, bool, bool) {
     let player = &world.devs[i].player;
@@ -2073,7 +2085,7 @@ fn watchdog_closes_nobody_hold_and_reopened_line_judges_the_recovery() {
         world.apply(StallWrites(1)).unwrap();
         let act = world.rule(1).unwrap().act().unwrap();
         let requests = world.devs[1].player.stop_requests;
-        let deadline = World::nobody_watchdog_due(&world.devs[1]).unwrap();
+        let deadline = World::report_watchdog_due(&world.devs[1]).unwrap();
         let owed_since = world.devs[1].sock.as_ref().unwrap().owed_since.unwrap();
         assert_eq!(deadline - owed_since, REPORT_WATCHDOG_MS);
         world.apply(Advance(deadline - world.now - 1)).unwrap();
