@@ -1851,8 +1851,8 @@ export component DeviceStrip inherits Rectangle {
     background: strip.has-hover && !Linked.dimmed ? Theme.accent.brighter(0.12) : Theme.accent;
     opacity: Linked.dimmed && Linked.offer == "" ? 0.5 : 1;
     accessible-role: button;
-    property <string> words: Linked.held-reason != "" ? Linked.held-reason
-        : Linked.trouble != "" ? Linked.trouble : Linked.device-line;
+    property <string> words: Linked.trouble != "" ? Linked.trouble
+        : Linked.held-reason != "" ? Linked.held-reason : Linked.device-line;
     accessible-label: root.words;
     accessible-enabled: !Linked.dimmed;
     accessible-action-default => {
@@ -2077,10 +2077,10 @@ export component PlayerBar inherits Rectangle {
 
                 now-format := Text {
                     property <string> waiting: Player.reconnecting ? "Reconnecting…" : Player.stalled ? "Buffering…" : "";
-                    // One-host mode: nothing while another device is the host; in the fallback
-                    // to the strip, the device line in accent.
+                    // Keep the wait visible here while the strip is showing the press outcome.
                     property <bool> elsewhere: Linked.one-host && Linked.host-name != "";
-                    text: self.elsewhere ? (Linked.no-strip ? (Linked.held-reason != "" ? Linked.held-reason : Linked.device-line) : "")
+                    property <bool> show-link-line: Linked.no-strip || (Linked.held-reason != "" && Linked.trouble != "");
+                    text: self.elsewhere ? (self.show-link-line ? (Linked.held-reason != "" ? Linked.held-reason : Linked.device-line) : "")
                         : Linked.steering != "" ? (Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status) : self.waiting != "" ? self.waiting : Player.format;
                     color: self.elsewhere ? Theme.accent-bright : self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
                     opacity: self.elsewhere && Linked.dimmed ? 0.5 : 1;
@@ -2131,7 +2131,7 @@ export component PlayerBar inherits Rectangle {
         overflow: elide;
     }
 
-    if Linked.one-host && Linked.no-strip && !Player.has-track && Linked.held-reason != "": Text {
+    if Linked.one-host && !Player.has-track && Linked.held-reason != "" && (Linked.no-strip || Linked.trouble != ""): Text {
         x: 14px;
         width: root.side - 24px;
         height: root.height;
