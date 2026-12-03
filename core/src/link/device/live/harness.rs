@@ -1930,6 +1930,16 @@ fn a_recovered_claim_survives_a_stalled_write_under_nobody() {
     assert_eq!(player_of(&world, 1), (true, true, false));
     assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[1].place.device));
     assert_eq!(search(2, 15_013..15_014, 300), Ok(1));
+
+    // Also reproduce the live-line car release when the pre-debounce report
+    // was written in time and the recovery is the write that stalls.
+    let mut live = World::new(2);
+    release_the_car(&mut live);
+    for action in [Recover(1), StallWrites(1), Advance(13_000), Turn(1), Rest] {
+        live.apply(action).unwrap();
+    }
+    assert_eq!(player_of(&live, 1), (true, true, false));
+    assert_eq!(live.devs[1].player.stop_requests, 0);
 }
 
 /// A quiet report starts the watchdog before it can be coalesced with a sounding claim.
@@ -2154,8 +2164,10 @@ fn a_start_made_while_the_line_is_away_is_claimed_on_the_next_line() {
 
 fn release_the_car(world: &mut World) {
     use Action::*;
-    for action in [CarOn(1), Press(1), Rest, Stall(1), CarOff(1), Advance(5_000),
-        WriteReport(1), DeliverReport(1), WriteWord(1), DeliverWord(1)]
+    // Deliver the initial stall report before the five-second disconnect debounce.
+    // Otherwise the report watchdog closes this socket before the car release can use it.
+    for action in [CarOn(1), Press(1), Rest, Stall(1), WriteReport(1), DeliverReport(1),
+        CarOff(1), Advance(5_000), WriteReport(1), DeliverReport(1), WriteWord(1), DeliverWord(1)]
     {
         world.apply(action).unwrap();
     }
