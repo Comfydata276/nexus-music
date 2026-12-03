@@ -253,6 +253,8 @@ struct Dev {
     /// H7's own record of the rule's owed claims (C32, C34): when the harness first saw a claim
     /// owed in the current owed stretch (not handed to the line yet).
     rule_owed: Option<u64>,
+    /// Set only by this device's own local Pause, cleared by its next transport press.
+    local_pause_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +310,12 @@ pub(super) enum Action {
     StallWrites(usize),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ExpectedGive {
+    pressed_at: u64,
+    loaded: Option<Act>,
+}
+
 /// A press that can play, and whether the person has since cancelled it, or been told what
 /// became of it: for a follower's start, the line with the offer (4.6); for a move, the words
 /// the apps already have (4.7).
@@ -331,6 +339,7 @@ struct Expect {
     /// A take, and whether its queue was loaded.
     take: bool,
     loaded: bool,
+    give: Option<ExpectedGive>,
 }
 
 pub(super) struct World {
@@ -341,6 +350,7 @@ pub(super) struct World {
     peers: BTreeMap<(usize, usize), VecDeque<(LineId, line::Place, ToPeer)>>,
     nonces: u64,
     expected: Option<Expect>,
+    cancelled_paused_give: bool,
     /// The person's follower Pause, since their last start, and the host it went to: a move
     /// from that host made now may find the music paused when it lands, and is then paused.
     paused_since_start: Option<usize>,
@@ -375,9 +385,10 @@ impl World {
                 works: VecDeque::new(), pulls: VecDeque::new(), marks: VecDeque::new(), pauses: VecDeque::new(),
                 beaten_by: None,
                 rule_owed: None,
+                local_pause_at: None,
             }
         }).collect();
-        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, paused_since_start: None, stalled_out: None, handing: false }
+        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false }
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -596,7 +607,7 @@ impl World {
         if !moving {
             self.paused_since_start = None;
         }
-        self.expected = Some(Expect { device, moving, cancelled: false, press: None, on: None, lost_to: None, winner_ended: false, plain: false, take: false, loaded: false });
+        self.expected = Some(Expect { device, moving, cancelled: false, press: None, on: None, lost_to: None, winner_ended: false, plain: false, take: false, loaded: false, give: None });
     }
 
     fn told_of_press(&mut self) {
@@ -627,6 +638,22 @@ impl World {
         let sent = self.devs[i].device.host.as_ref().and_then(|side| side.moving_to.get()).is_some_and(|(_, moving, _)| moving == press);
         if !sent {
             self.press_failed(i, press);
+        }
+    }
+
+    /// A Give is exempted only when its own loaded activation times out and the
+    /// source's latest local transport press was a Pause after this Give.
+    fn gave_up_give(&mut self, target: usize, act: Act, source: DeviceId) {
+        let Some(expect) = self.expected.as_mut().filter(|expect| !expect.cancelled && expect.on == Some(target)) else {
+            return;
+        };
+        let source_device = &self.devs[expect.device];
+        if source_device.place.device == source
+            && let Some(give) = expect.give.filter(|give| give.loaded == Some(act))
+            && source_device.local_pause_at.is_some_and(|at| at > give.pressed_at)
+        {
+            expect.cancelled = true;
+            self.cancelled_paused_give = true;
         }
     }
 
@@ -726,6 +753,7 @@ impl World {
     fn start_here(&mut self, i: usize, deliberate: bool) {
         let now = self.now;
         let dev = &mut self.devs[i];
+        dev.local_pause_at = None;
         // A choice made on the player here: the order of choices moves on, as the app's Ways
         // tell the device.
         dev.device.counted(crate::ways::Owed { count: true, claim: true });
@@ -924,6 +952,12 @@ impl World {
         }
         let now = self.now;
         match action {
+            Offer(i) | FPlay(i) | FPause(i) | FNext(i) | FPlayThis(i) | FJump(i)
+            | Take(i) | Give(i, _) | Pick(i, _) => self.devs[i].local_pause_at = None,
+            Pause(i) => self.devs[i].local_pause_at = Some(now),
+            _ => {}
+        }
+        match action {
             Open(i) => self.open(i),
             DeliverReady(i) => {
                 let Some(id) = self.devs[i].sock.as_ref().map(|sock| sock.id) else { return Ok(()) };
@@ -1116,6 +1150,9 @@ impl World {
                 self.expect(i, true);
                 self.expect_press(nonce);
                 self.expect_on(Some(j));
+                if let Some(expect) = self.expected.as_mut() {
+                    expect.give = Some(ExpectedGive { pressed_at: now, loaded: None });
+                }
                 // The public steering entry point, as an app could still call it.
                 self.call(i, |device, turn| device.give(target, nonce, turn).into_iter().collect::<Vec<_>>());
                 self.unsent_move(i, nonce);
@@ -1124,10 +1161,14 @@ impl World {
                 let Some(target) = self.peer_of(i, j) else { return Ok(()) };
                 let nonce = self.nonce();
                 // A start there, or a give of music that is playing; a paused give holds.
-                if !self.rule(i).is_some_and(|rule| rule.may_give()) || (self.devs[i].player.intends && self.paused_since_start != Some(i)) {
+                let giving = self.rule(i).is_some_and(|rule| rule.may_give());
+                if !giving || (self.devs[i].player.intends && self.paused_since_start != Some(i)) {
                     self.expect(i, true);
                     self.expect_press(nonce);
                     self.expect_on(Some(j));
+                    if giving && let Some(expect) = self.expected.as_mut() {
+                        expect.give = Some(ExpectedGive { pressed_at: now, loaded: None });
+                    }
                 } else {
                     self.cancel();
                 }
@@ -1197,7 +1238,18 @@ impl World {
             Finish(i) => {
                 let dev = &mut self.devs[i];
                 if let Some(id) = dev.works.pop_front() {
+                    let before = dev.device.host.as_ref().and_then(|side| side.arriving);
                     self.call(i, |device, turn| device.finish(id, &Everything, &[], turn));
+                    let arriving = self.devs[i].device.host.as_ref().and_then(|side| side.arriving);
+                    if arriving != before
+                        && let Some((act, Some(source), _)) = arriving
+                        && let Some(expect) = self.expected.as_mut()
+                        && expect.press == Some(id.nonce) && expect.on == Some(i)
+                        && self.devs[expect.device].place.device == source
+                        && let Some(give) = expect.give.as_mut()
+                    {
+                        give.loaded = Some(act);
+                    }
                 } else if let Some(id) = dev.pulls.pop_front() {
                     self.call(i, |device, turn| device.finish_pull(id, &Everything, turn));
                 } else if let Some(request) = dev.marks.pop_front() {
@@ -1258,7 +1310,15 @@ impl World {
                     self.call(i, |device, turn| device.ask(peer, LiveAsk::Look(want), nonce, turn).into_iter().collect::<Vec<_>>());
                 }
                 let nonce = self.nonce();
+                let expired = self.devs[i].device.host.as_ref().and_then(|side| side.arriving)
+                    .filter(|(act, _, deadline)| now >= *deadline && self.rule(i).and_then(|rule| rule.act()) == Some(*act));
                 self.call(i, |device, turn| device.poll(Some(nonce), turn));
+                if let Some((act, Some(source), _)) = expired
+                    && self.rule(i).is_some_and(|rule| rule.act().is_none())
+                    && self.devs[i].device.host.as_ref().is_some_and(|side| side.arriving.is_none())
+                {
+                    self.gave_up_give(i, act, source);
+                }
                 self.devs[i].device.host_tick(now);
                 self.sync(i);
             }
@@ -1660,7 +1720,7 @@ fn is_delivery(action: &Action) -> bool {
 
 /// One seeded run: stretches of random actions, each followed by a rest and, now and then, a
 /// deliberate start tried at rest.
-fn generate(count: usize, seed: u64, steps: usize) -> (Vec<Action>, Result<(), String>) {
+fn generate(count: usize, seed: u64, steps: usize) -> (Vec<Action>, Result<bool, String>) {
     let mut chance = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut world = World::new(count);
     let mut path = Vec::new();
@@ -1687,7 +1747,7 @@ fn generate(count: usize, seed: u64, steps: usize) -> (Vec<Action>, Result<(), S
         }
     }
     path.push(Action::Rest);
-    let result = world.apply(Action::Rest);
+    let result = world.apply(Action::Rest).map(|()| world.cancelled_paused_give);
     (path, result)
 }
 
@@ -1726,17 +1786,26 @@ fn shorten(count: usize, mut actions: Vec<Action>, why: String) -> (Vec<Action>,
 
 /// The runs for these seeds; the first failure, shortened, with its seed.
 pub(super) fn search(count: usize, seeds: std::ops::Range<u64>, steps: usize) -> Result<usize, String> {
+    search_runs(count, seeds, steps).map(|(runs, _)| runs)
+}
+
+/// Count runs, and the subset that reach the source-Pause amendment.
+fn search_runs(count: usize, seeds: std::ops::Range<u64>, steps: usize) -> Result<(usize, usize), String> {
     let mut runs = 0;
+    let mut paused_gives = 0;
     for seed in seeds {
         let (path, result) = generate(count, seed, steps);
         runs += 1;
-        if let Err(why) = result {
-            let (actions, why) = shorten(count, path, why);
-            return Err(format!("{why}\n  {count} devices, seed {seed}\n  the shortest failing sequence found ({} actions):\n    {}",
-                actions.len(), actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join("\n    ")));
+        match result {
+            Ok(amended) => paused_gives += usize::from(amended),
+            Err(why) => {
+                let (actions, why) = shorten(count, path, why);
+                return Err(format!("{why}\n  {count} devices, seed {seed}\n  the shortest failing sequence found ({} actions):\n    {}",
+                    actions.len(), actions.iter().map(|a| format!("{a:?}")).collect::<Vec<_>>().join("\n    ")));
+            }
         }
     }
-    Ok(runs)
+    Ok((runs, paused_gives))
 }
 
 fn runs(default: u64) -> u64 {
@@ -1763,18 +1832,23 @@ fn the_live_device_in_one_host_mode_at_random_long() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(
         std::env::var("NEXUS_HARNESS_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(900));
     let mut total = 0;
+    let mut paused_gives = 0;
     for (count, base) in [(2, 100_000u64), (3, 500_000)] {
         let mut seed = base;
         while seed < base + n && std::time::Instant::now() < deadline {
             let end = (seed + 100).min(base + n);
-            match search(count, seed..end, 300) {
-                Ok(runs) => total += runs,
+            match search_runs(count, seed..end, 300) {
+                Ok((runs, amended)) => {
+                    total += runs;
+                    paused_gives += amended;
+                }
                 Err(failure) => panic!("{failure}"),
             }
             seed = end;
         }
     }
     eprintln!("the live device at random: {total} runs of 300 steps, no failure");
+    eprintln!("H2 source Pause after a timed-out Give: {paused_gives} runs");
 }
 
 /// By hand: every distinct failure (by its first words) over `NEXUS_HARNESS_RUNS` seeds for
@@ -1871,6 +1945,61 @@ fn a_quiet_owed_report_cannot_keep_an_expired_line_for_a_later_claim() {
     assert!(world.devs[1].sock.is_none());
     world.apply(LifeMove(0)).unwrap();
     assert_eq!(search(2, 100_358..100_359, 300), Ok(1));
+}
+
+fn give_from_the_pc_to_the_third_device() -> World {
+    use Action::*;
+    let mut world = World::new(3);
+    for action in [CarOn(1), Press(1), Rest, Take(0), Rest, Pick(0, 2)] {
+        world.apply(action).unwrap();
+    }
+    world
+}
+
+/// Seed 504,848 also reproduces on f408a01. The arrival timeout leaves the source
+/// as it was, and the person's later local Pause means that source is silent.
+#[test]
+fn a_give_that_times_out_leaves_its_locally_paused_source_silent() {
+    use Action::*;
+    let mut world = give_from_the_pc_to_the_third_device();
+    let stop_requests = |world: &World| world.devs.iter().map(|d| d.player.stop_requests).collect::<Vec<_>>();
+    let before = stop_requests(&world);
+    for action in [Pause(0), DeliverPeer(0, 2), Finish(2), Advance(13_000), Advance(13_000)] {
+        world.apply(action).unwrap();
+    }
+    let give = world.expected.unwrap().give.unwrap();
+    assert!(world.devs[0].local_pause_at.is_some_and(|at| at > give.pressed_at));
+    assert!(!world.devs[0].player.paused_by_command);
+    assert!(!world.expected.unwrap().cancelled);
+    assert_eq!(stop_requests(&world), before);
+
+    world.apply(Housekeep(2)).unwrap();
+    assert!(world.expected.unwrap().cancelled && world.cancelled_paused_give);
+    let after = stop_requests(&world);
+    assert_eq!(after, vec![before[0], before[1], before[2] + 1], "only the arrival timeout stopped a player");
+    world.apply(Rest).unwrap();
+    assert_eq!(world.who_sounds().0, [false, false, false]);
+    assert_eq!(player_of(&world, 0), (false, false, false));
+    assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[0].place.device));
+    assert_eq!(stop_requests(&world), after, "no judge word requested a stop");
+}
+
+#[test]
+fn the_source_pause_amendment_only_applies_to_a_give_that_times_out() {
+    use Action::*;
+    let mut world = give_from_the_pc_to_the_third_device();
+    for action in [DeliverPeer(0, 2), Finish(2), Advance(26_000), Housekeep(2), Rest] {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.who_sounds().0, [true, false, false]);
+    assert!(!world.cancelled_paused_give);
+
+    let mut world = give_from_the_pc_to_the_third_device();
+    for action in [Pause(0), DeliverPeer(0, 2), Finish(2), Sound(2), Rest] {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.who_sounds().0, [false, false, true]);
+    assert!(!world.cancelled_paused_give);
 }
 
 /// The device's state after a sequence: (intends, sounding, stopping).
