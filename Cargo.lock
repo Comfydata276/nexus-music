@@ -3290,7 +3290,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-music"
-version = "0.41.16"
+version = "0.41.17"
 dependencies = [
  "chrono",
  "cpal",
