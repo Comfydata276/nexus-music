@@ -120,7 +120,9 @@ impl LiveDevice {
 
     /// Called on player turns after ordinary sends. The current sound replaces any queued
     /// transition. A Full, result or ordinary notice already sent with it satisfies the update.
-    pub fn publish_sound(&mut self, nonce: impl FnMut() -> Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+    /// Pass the places still waiting for an ordinary notice of this state so that notice can
+    /// carry the transition on its own.
+    pub fn publish_sound(&mut self, nonce: impl FnMut() -> Option<Nonce>, ordinary_pending: &[LivePeer], turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         let mut nonce = nonce;
         if self.enabled_player_bits() & APPLIED_SOUND == 0 {
             return Vec::new();
@@ -132,6 +134,7 @@ impl LiveDevice {
         )) {
             return Vec::new();
         }
+        self.catch_up(turn);
         let Some(sound) = turn.player.applied_sound() else { return Vec::new() };
         let Some(session) = &self.session else { return Vec::new() };
         let targets: Vec<_> = session.peers.iter().filter_map(|(place, peer)| {
@@ -140,7 +143,7 @@ impl LiveDevice {
             })
         }).collect();
         targets.into_iter().filter_map(|target| {
-            if !self.authorized(target, turn) {
+            if ordinary_pending.contains(&target) || !self.authorized(target, turn) {
                 return None;
             }
             let serving = self.peer(target)?.applied.serving;

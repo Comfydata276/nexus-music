@@ -183,7 +183,7 @@ impl PlayerApplied {
         let state_sample = fields.get("state_sample")?.as_u64().filter(|n| *n != 0)?;
         let song = match fields.get("song") {
             Some(Value::Null) => Some(None),
-            Some(Value::String(id)) if id_ok(id) => Some(Some(id.clone())),
+            Some(Value::String(id)) => Some(id_ok(id).then(|| id.clone())),
             _ => None,
         };
         let sound = match fields.get("sound") {
@@ -290,7 +290,16 @@ impl LiveState {
         Self::from_fields(&fields)
     }
 
+    pub(in crate::link) fn is_sound_notice(&self) -> bool {
+        self.player_applied.as_ref().is_some_and(|sample| sample.sound_notice)
+    }
+
     fn from_fields(fields: &Map<String, Value>) -> Option<Self> {
+        let applied = fields.get("applied");
+        let player_applied = applied.and_then(PlayerApplied::read);
+        if player_applied.is_none() && applied.and_then(|extra| extra.get("sound_notice")).and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
         Some(Self {
             speaks: speaks(fields)?,
             against: Against {
@@ -316,7 +325,7 @@ impl LiveState {
             can_start: fields.get("can_start").and_then(Value::as_bool),
             intends: fields.get("intends").and_then(Value::as_bool),
             applied: fields.get("applied").map(|value| AppliedState::read(value).unwrap_or(AppliedState::Invalid)),
-            player_applied: fields.get("applied").and_then(PlayerApplied::read),
+            player_applied,
         })
     }
 }

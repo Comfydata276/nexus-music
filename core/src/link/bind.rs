@@ -2217,6 +2217,10 @@ impl MarkedPeer {
     pub fn carries_state_notice(&self) -> bool {
         matches!(self.decoded, PeerPayload::State(Some(_)))
     }
+
+    pub fn carries_ordinary_state_notice(&self) -> bool {
+        matches!(&self.decoded, PeerPayload::State(Some(state)) if !state.is_sound_notice())
+    }
 }
 
 pub(super) enum PeerPayload {

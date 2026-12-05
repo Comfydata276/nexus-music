@@ -711,7 +711,7 @@ fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, answer_
         }
         if sound && matches!(elapsed, 15 | 1_015) {
             target.player.applied_status = if elapsed == 15 { Some(SoundStatus::Playing) } else { Some(SoundStatus::Stalled) };
-            for notice in target.turn(at, |device, turn| device.publish_sound(|| Some(nonce(253)), turn)) {
+            for notice in target.turn(at, |device, turn| device.publish_sound(|| Some(nonce(253)), &[], turn)) {
                 target_frames.push(at);
                 sound_frames.push(at);
                 replies.entry(at + 10).or_default().push(notice);

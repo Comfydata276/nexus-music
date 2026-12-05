@@ -1235,6 +1235,7 @@ impl LiveDevice {
 
     pub fn rows(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Vec<LiveRow> {
         let Some(session) = &self.session else { return Vec::new() };
+        let selected = self.selected_peer();
         let summary = self.steering_summary(now_ms, authorized);
         session.peers.iter().map(|(place, peer)| {
             let id = LivePeer { line: session.line, place: *place, device: peer.device };
@@ -1252,18 +1253,19 @@ impl LiveDevice {
             }));
             let described = fresh.map(|heard| (heard.state.against, heard.state.playing))
                 .or_else(|| summary.map(|summary| (summary.against, summary.playing)));
+            let sound = |version| (selected == Some(id)).then(|| peer.observed_sound(version, now_ms)).flatten();
             let playing = described.is_some_and(|(version, playing)|
-                peer.observed_sound(version, now_ms).map_or(playing, |sound| sound.status.play_wanted(playing)));
+                sound(version).map_or(playing, |sample| sample.status.play_wanted(playing)));
             LiveRow {
                 peer: id,
                 name: peer.device_name.clone(),
                 about: if let Some(heard) = fresh {
                     let state = &heard.state;
                     (!state.busy && state.steering.is_empty()).then(||
-                        peer.sound_about(state.against, now_ms, &state.title)).flatten()
+                        sound(state.against).map(|sample| sample.status.about(&state.title))).flatten()
                         .unwrap_or_else(|| words::live_about(state, now_ms.saturating_sub(heard.since_ms) / 1_000))
                 } else if let Some(summary) = summary {
-                    peer.sound_about(summary.against, now_ms, &summary.title).unwrap_or_else(|| summary.about())
+                    sound(summary.against).map(|sample| sample.status.about(&summary.title)).unwrap_or_else(|| summary.about())
                 } else if live {
                     words::LOOKING_FOR_IT.into()
                 } else {
@@ -1444,12 +1446,14 @@ impl LiveDevice {
             }
             (PeerPayload::State(state), None) => {
                 if let Some(state) = state.filter(|state| state.queue.is_none()) {
-                    if state.full.is_none() {
-                        self.observe_player_facts(peer, &state, turn);
-                    }
-                    let sound_only = state.player_applied.as_ref().is_some_and(|sample| sample.sound_notice)
-                        && self.peer(peer).is_some_and(|peer| peer.applied.confirmed_bit(APPLIED_SOUND));
-                    if !sound_only {
+                    if state.is_sound_notice() {
+                        if state.full.is_none() && self.peer(peer).is_some_and(|peer| peer.applied.confirmed_bit(APPLIED_SOUND)) {
+                            self.observe_player_facts(peer, &state, turn);
+                        }
+                    } else {
+                        if state.full.is_none() {
+                            self.observe_player_facts(peer, &state, turn);
+                        }
                         self.notice_state(peer, &state, turn.now_ms);
                     }
                 }

@@ -976,7 +976,7 @@ impl LiveDevice {
                 let update = fresh.filter(|_| !same)
                     .map_or_else(String::new, |heard| words::update_to_control(&peer.name, heard.state.speaks, self.here, false));
                 let sound_about = peer.display.as_ref().filter(|display|
-                    live && fresh.is_none_or(|heard| !heard.state.busy
+                    live && host == Some(peer.device) && fresh.is_none_or(|heard| !heard.state.busy
                         && player_order(display.against) >= player_order(heard.state.against)))
                     .and_then(|display| peer.sound_about(display.against, now_ms, &display.summary.title));
                 let about = sound_about.unwrap_or_else(|| fresh.map_or_else(String::new,

@@ -30,6 +30,7 @@ pub mod relay;
 pub mod rule;
 pub mod secret;
 pub mod seen;
+pub mod sound;
 pub mod steer;
 pub mod text;
 pub mod turn;

@@ -15,7 +15,7 @@ use nexus_core::link::{
     command::Command,
     device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressRefusalReason, RemotePlayerFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
-    message::{Entry, Full, Handed, LiveAsk, SoundSample, SoundStatus, Want},
+    message::{Entry, Full, Handed, LiveAsk, SoundSample, Want},
     news::News,
     moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
     rule::Waiting,
@@ -379,8 +379,9 @@ impl Controller {
         event: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> T,
     ) -> Option<T> {
         let mut device = self.link.device.as_ref()?.borrow_mut();
-        let mut player = Player { ctl: self, songs };
-        let mut turn = LiveTurn { now_ms: crate::nexus::link_now_ms(), authorized: &authorized, player: &mut player };
+        let now_ms = crate::nexus::link_now_ms();
+        let mut player = Player { ctl: self, songs, now_ms };
+        let mut turn = LiveTurn { now_ms, authorized: &authorized, player: &mut player };
         Some(event(&mut device, &mut turn))
     }
 
@@ -390,9 +391,10 @@ impl Controller {
         let wake = Cell::new(None);
         let steer = !one_host();
         let notice = marked.carries_state_notice();
+        let ordinary_notice = marked.carries_ordinary_state_notice();
         let Some(effects) = self.link_with(&Songs::default(), |device, turn| {
             let mut out = device.receive(marked, turn);
-            if (steer && notice) || out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
+            if (steer && ordinary_notice) || out.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. })) {
                 if steer {
                     drive_steer_looks(device, turn, &mut out);
                 } else {
@@ -403,7 +405,7 @@ impl Controller {
             }
             out
         }) else { return };
-        if steer && (notice || effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }))) {
+        if steer && (ordinary_notice || effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }))) {
             self.link_arm_look_wake(wake.get());
         }
         let answered = effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }));
@@ -474,14 +476,14 @@ impl Controller {
         }
         self.link_account();
         self.link_turn(|device, turn| {
+            turn.player.applied_sound();
             let mut effects = device.poll(nonce(), turn);
             let looks = due_looks(device, turn);
-            if looks.is_empty() && effects.is_empty() {
-                effects.extend(self.link_news(device, turn));
-            } else {
-                effects.extend(looks);
-            }
-            effects.extend(device.publish_sound(nonce, turn));
+            let can_publish = looks.is_empty() && effects.is_empty();
+            effects.extend(looks);
+            let (ordinary, pending) = self.link_news(device, turn, can_publish);
+            effects.extend(ordinary);
+            effects.extend(device.publish_sound(nonce, &pending, turn));
             effects
         });
         if one_host() {
@@ -490,13 +492,15 @@ impl Controller {
         self.link_host_step();
     }
 
-    fn link_news(&self, device: &mut LiveDevice, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+    fn link_news(&self, device: &mut LiveDevice, turn: &mut LiveTurn<'_>, can_publish: bool)
+        -> (Option<LiveEffect>, Vec<LivePeer>)
+    {
         let facts = turn.player.facts();
         let sounding = facts.sounding_queue == Some(facts.queue_number);
         // A start's confirmed audio is the news for that player generation.
-        // The periodic looks still answer normally while the player buffers.
+        // While silence blocks ordinary news, a dedicated notice can carry its status.
         if facts.playing && !sounding {
-            return Vec::new();
+            return (None, Vec::new());
         }
         let mut telling = self.link.telling.borrow_mut();
         if telling.is_empty() {
@@ -505,13 +509,22 @@ impl Controller {
             (device.rule().generation(), facts.queue_number, device.rule().busy(turn.now_ms),
                 sounding, facts.can_set_volume, brief.title, brief.artist, device.steering()).hash(&mut hash);
             let peers = device.rows(turn.now_ms, &authorized);
-            if self.link.news.borrow_mut().due(hash.finish(), peers.len(), turn.now_ms) {
+            let mut news = self.link.news.borrow_mut();
+            let print = hash.finish();
+            if can_publish && news.due(print, peers.len(), turn.now_ms) {
                 telling.extend(peers.into_iter().map(|row| row.peer));
+            } else if news.pending(print, peers.len()) {
+                return (None, peers.into_iter().map(|row| row.peer).collect());
             }
         }
         // Space out a roster-wide update. Each notice can cause a fresh look
         // and a reply, even if this device has nothing else to send.
-        telling.pop_front().and_then(|peer| device.publish(peer, nonce()?, Want::Brief, turn)).into_iter().collect()
+        let ordinary = if can_publish {
+            telling.pop_front().and_then(|peer| device.publish(peer, nonce()?, Want::Brief, turn))
+        } else {
+            None
+        };
+        (ordinary, telling.iter().copied().collect())
     }
 
     fn link_effects(self: &Rc<Self>, effects: Vec<LiveEffect>) {
@@ -1515,16 +1528,14 @@ impl Controller {
         #[cfg(windows)]
         let confirmed_playing = facts.sound.map_or_else(|| summary.as_ref().map_or_else(
             || shown.as_ref().is_some_and(|view| view.confirmed_playing), |summary| summary.playing,
-        ), |sound| sound.status == SoundStatus::Playing);
+        ), |sound| sound.status == nexus_core::link::message::SoundStatus::Playing);
         let position = view.map_or(0.0, |view| {
             let Some(sound) = facts.sound else { return view.position(now_ms) };
-            let sampled = sound.position_ms.map_or_else(|| view.position(facts.heard_ms), |ms| f64::from(ms) / 1000.0);
-            let advance = if sound.status == SoundStatus::Playing {
-                now_ms.saturating_sub(facts.heard_ms) as f64 / 1000.0
-            } else {
-                0.0
-            };
-            (sampled + advance).min(view.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration)))
+            nexus_core::link::sound::position(
+                sound, view.position(facts.heard_ms),
+                view.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration)),
+                facts.heard_ms, now_ms,
+            )
         });
         let full = view.map(|view| &view.full);
         let playing_changed = player.get_playing() != playing;
@@ -1787,6 +1798,7 @@ enum Find {
 struct Player<'a> {
     ctl: &'a Rc<Controller>,
     songs: &'a Songs,
+    now_ms: u64,
 }
 
 fn entry_of(song: &Song) -> Entry {
@@ -1819,7 +1831,7 @@ impl LivePlayer for Player<'_> {
     }
 
     fn applied_sound(&self) -> Option<SoundSample> {
-        self.ctl.link_sound()
+        self.ctl.link_sound(self.now_ms)
     }
 
     fn full(&self) -> Full {
@@ -1899,6 +1911,9 @@ impl LivePlayer for Player<'_> {
             }
         };
         if already {
+            if matches!(command, Command::Pause) {
+                ctl.set_playing_here(false);
+            }
             return Carried::AlreadySo;
         }
         let _choice = ctl.begin_player_action(who, true);

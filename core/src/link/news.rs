@@ -32,7 +32,7 @@ impl News {
     /// likes; says yes only when the state has changed since the last news and the gap has
     /// passed, and takes that as the news having been sent.
     pub fn due(&mut self, print: u64, others: usize, now_ms: u64) -> bool {
-        if others == 0 || self.told == Some(print) {
+        if !self.pending(print, others) {
             return false;
         }
         if self.told_ms.is_some_and(|last| now_ms.checked_sub(last).is_none_or(|since| since < gap_ms(others))) {
@@ -40,6 +40,11 @@ impl News {
         }
         (self.told, self.told_ms) = (Some(print), Some(now_ms));
         true
+    }
+
+    /// Whether an ordinary notice still needs a turn, including during its spacing gap.
+    pub fn pending(&self, print: u64, others: usize) -> bool {
+        others != 0 && self.told != Some(print)
     }
 
     /// The room is a new one, or this device has a new place in it: whoever is there has

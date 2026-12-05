@@ -31,7 +31,7 @@ fn c48_answer_carries_song_and_sound_before_the_full() {
     assert_eq!(facts.song.as_deref(), Some("hill"));
     assert_eq!(facts.sound.unwrap().status, SoundStatus::Starting);
     assert!(pc.device.remote_player_facts(target, summary.against, NOW + 13, &|_, _| false).song.is_none());
-    assert!(phone.turn(NOW + 14, |device, turn| device.publish_sound(|| Some(nonce(20)), turn)).is_empty());
+    assert!(phone.turn(NOW + 14, |device, turn| device.publish_sound(|| Some(nonce(20)), &[], turn)).is_empty());
 }
 
 #[test]
@@ -42,19 +42,19 @@ fn c48_sound_notice_coalesces_per_peer_and_does_not_ask_for_a_look() {
     let looks = pc.device.looks_due(NOW + 30);
     phone.player.sound();
     phone.player.applied_status = Some(SoundStatus::Playing);
-    let mut effects = phone.turn(NOW + 20, |device, turn| device.publish_sound(|| Some(nonce(21)), turn));
+    let mut effects = phone.turn(NOW + 20, |device, turn| device.publish_sound(|| Some(nonce(21)), &[], turn));
     assert_eq!(effects.len(), 1);
     pc.receive(&phone.own, take_send(&mut effects), NOW + 30);
     assert_eq!(pc.device.looks_due(NOW + 30), looks);
     let facts = |pc: &Node, now| pc.device.remote_player_facts(target, against, now, &|id, now| pc.authority(id, now));
     assert_eq!(facts(&pc, NOW + 30).sound.unwrap().status, SoundStatus::Playing);
     phone.player.position += 2.0;
-    assert!(phone.turn(NOW + 31, |device, turn| device.publish_sound(|| Some(nonce(22)), turn)).is_empty());
+    assert!(phone.turn(NOW + 31, |device, turn| device.publish_sound(|| Some(nonce(22)), &[], turn)).is_empty());
     for (ms, status) in [(500, SoundStatus::Buffering), (1019, SoundStatus::Stalled)] {
         phone.player.applied_status = Some(status);
-        assert!(phone.turn(NOW + ms, |device, turn| device.publish_sound(|| Some(nonce(23)), turn)).is_empty());
+        assert!(phone.turn(NOW + ms, |device, turn| device.publish_sound(|| Some(nonce(23)), &[], turn)).is_empty());
     }
-    let stalled = take_send(&mut phone.turn(NOW + 1020, |device, turn| device.publish_sound(|| Some(nonce(24)), turn)));
+    let stalled = take_send(&mut phone.turn(NOW + 1020, |device, turn| device.publish_sound(|| Some(nonce(24)), &[], turn)));
     let (_, packet) = sent(stalled);
     assert_eq!(LiveState::read(&packet.payload).unwrap().player_applied.unwrap().sound, Some(Some(SoundStatus::Stalled)));
 }
@@ -91,7 +91,7 @@ fn mixed_exchange(new_pc: bool, new_phone: bool) -> Vec<Vec<u8>> {
     relay(&phone, &mut pc, reply, at + 3);
     let ordinary = phone.turn(at + 4, |device, turn| device.publish(reader, nonce(34), Want::Brief, turn)).unwrap();
     relay(&phone, &mut pc, ordinary, at + 4);
-    assert!(phone.turn(at + 5, |device, turn| device.publish_sound(|| Some(nonce(35)), turn)).is_empty());
+    assert!(phone.turn(at + 5, |device, turn| device.publish_sound(|| Some(nonce(35)), &[], turn)).is_empty());
     frames
 }
 
@@ -125,4 +125,98 @@ fn c48_sound_facts_reject_reordered_samples_and_keep_volume_serial_separate() {
     let state = LiveState::read(&reply.payload).unwrap();
     assert!(matches!(state.applied, Some(AppliedState::Confirmed { sample: 1, mask: APPLIED_VOLUME })));
     assert!(state.player_applied.is_none());
+}
+
+#[test]
+fn c48_reconnected_reader_drops_sound_until_it_confirms_again() {
+    let (mut pc, mut phone) = confirmed_pair();
+    let old_line = pc.line;
+    pc.line = LineId { line_generation: old_line.line_generation + 1, ..old_line };
+    pc.device.ready(pc.line, ready(&pc.own, vec![phone.own.clone()]), NOW + 1);
+    let target = peer(pc.line, &phone.own);
+    pc.hear_at(&mut phone, Want::Brief, NOW + 2);
+    assert!(pc.turn(NOW + 3, |device, turn| device.steer(target, turn)));
+    let before = pc.rows(NOW + 4);
+    let looks = pc.device.looks_due(NOW + 4);
+    phone.device.rule.moved();
+    phone.player.sound();
+    phone.player.applied_status = Some(SoundStatus::Playing);
+    let notice = take_send(&mut phone.turn(NOW + 4, |device, turn| device.publish_sound(|| Some(nonce(61)), &[], turn)));
+    assert!(pc.receive(&phone.own, notice, NOW + 4).is_empty());
+    let after = pc.rows(NOW + 4);
+    assert_eq!((&after[0].about, after[0].playing), (&before[0].about, before[0].playing));
+    assert_eq!(pc.device.looks_due(NOW + 4), looks);
+    assert!(pc.device.peer(target).unwrap().notice_look_owed.is_none());
+    assert!(pc.device.remote_player_facts(target, phone.against(), NOW + 4, &|_, _| true).sound.is_none());
+}
+
+#[test]
+fn c48_an_unselected_row_uses_the_ordinary_brief_at_the_same_version() {
+    let (mut pc, mut phone) = confirmed_pair();
+    let reader = peer(phone.line, &pc.own);
+    phone.player.sound();
+    phone.player.applied_status = Some(SoundStatus::Playing);
+    let notice = phone.turn(NOW + 1, |device, turn| device.publish(reader, nonce(62), Want::Brief, turn)).unwrap();
+    pc.receive(&phone.own, notice, NOW + 1);
+    pc.device.let_go();
+    let at = NOW + LOOK_IDLE_MS;
+    phone.player.facts.playing = false;
+    phone.player.facts.sounding_queue = None;
+    pc.hear_at(&mut phone, Want::Brief, at);
+    let row = &pc.rows(at)[0];
+    assert!(!row.playing, "{}", row.about);
+    assert_eq!(row.about, "Paused on North Arcade");
+}
+
+#[test]
+fn c48_a_newer_sound_notice_leaves_ordinary_discovery_and_full_intact() {
+    for (transition_first, ordinary_first) in [(false, true), (true, true), (true, false)] {
+        let (mut pc, mut phone) = confirmed_pair();
+        let reader = peer(phone.line, &pc.own);
+        let target = peer(pc.line, &phone.own);
+        phone.device.rule.moved();
+        phone.player.current = "new-track";
+        phone.player.applied_status = Some(SoundStatus::Starting);
+        let at = NOW + 1_000;
+        if transition_first {
+            let transition = take_send(&mut phone.turn(at, |device, turn| device.publish_sound(|| Some(nonce(63)), &[], turn)));
+            pc.receive(&phone.own, transition, at);
+            let view = pc.view(at);
+            let summary = pc.device.steering_presentation(view.as_ref(), at, &|_, _| true).0.unwrap();
+            assert_eq!(summary.title, "Harbour Road");
+            assert!(pc.device.peer(target).unwrap().notice_look_owed.is_none());
+        }
+        if ordinary_first {
+            let ordinary = phone.turn(at + 1, |device, turn| device.publish(reader, nonce(64), Want::Brief, turn)).unwrap();
+            pc.receive(&phone.own, ordinary, at + 1);
+            assert_eq!(pc.device.peer(target).unwrap().notice_look_owed, Some(at + 1));
+        }
+        pc.hear_at(&mut phone, Want::Full, at + 2);
+        let full = pc.view(at + 2).unwrap();
+        assert!(!full.stale);
+        assert_eq!(full.against, phone.against());
+        assert_eq!(full.player.full.now.as_ref().unwrap().title, "Harbour Road");
+        assert_eq!(full.player.full.queue.len(), phone.player.queued.len());
+    }
+}
+
+#[test]
+fn c48_ordinary_notice_waiting_for_its_turn_carries_the_transition_once() {
+    let (mut pc, mut phone) = confirmed_pair();
+    let target = peer(phone.line, &pc.own);
+    phone.player.sound();
+    phone.player.applied_status = Some(SoundStatus::Playing);
+    for at in [NOW + 1, NOW + 250] {
+        assert!(phone.turn(at, |device, turn|
+            device.publish_sound(|| Some(nonce(65)), &[target], turn)).is_empty());
+    }
+    let ordinary = phone.turn(NOW + 500, |device, turn|
+        device.publish(target, nonce(66), Want::Brief, turn)).unwrap();
+    let LiveEffect::Send { peer: packet, .. } = &ordinary else { panic!("expected a notice") };
+    let facts = LiveState::read(&packet.payload).unwrap().player_applied.unwrap();
+    assert!(!facts.sound_notice);
+    assert_eq!(facts.sound, Some(Some(SoundStatus::Playing)));
+    pc.receive(&phone.own, ordinary, NOW + 501);
+    assert!(phone.turn(NOW + 502, |device, turn|
+        device.publish_sound(|| Some(nonce(67)), &[], turn)).is_empty());
 }

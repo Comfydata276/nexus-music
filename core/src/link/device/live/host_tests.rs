@@ -2207,7 +2207,7 @@ fn c48_one_host_sound_notice_is_presentation_only() {
     let before = follower.device.host_rule().unwrap().shown();
     let due = follower.device.looks_due(NOW + 2);
     host.player.facts.sounding_queue = None;
-    let notice = host.turn(NOW + 1, |device, turn| device.publish_sound(|| Some(nonce(91)), turn)).remove(0);
+    let notice = host.turn(NOW + 1, |device, turn| device.publish_sound(|| Some(nonce(91)), &[], turn)).remove(0);
     follower.receive_at(&pc(), notice, NOW + 2);
     let facts = follower.device.remote_player_facts(id, against, NOW + 2, &|_, _| true);
     assert!(facts.song.is_none());

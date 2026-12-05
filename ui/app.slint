@@ -184,8 +184,8 @@ export component MiniPlayer inherits Window {
                 Text {
                     // One-host mode: the host's name in accent in place of the artist.
                     text: root.held-reason != "" ? root.held-reason : root.transport-waiting != "" ? root.transport-waiting
-                        : root.remote-sound != "" ? root.remote-sound
                         : root.device-line != "" ? root.device-line
+                        : root.remote-sound != "" ? root.remote-sound
                         : root.steering != "" ? "Steering " + root.steering : root.artist;
                     color: root.transport-waiting == "" && root.device-line != "" ? Theme.accent-bright : Theme.muted;
                     opacity: root.dimmed ? 0.5 : 1;

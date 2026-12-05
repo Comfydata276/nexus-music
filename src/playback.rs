@@ -1,9 +1,9 @@
 //! The play queue and transport: what plays next, shuffle and repeat, seeking, play counts
 //! and lyrics. All on the UI thread; the audio itself is the engine's business.
 
+use nexus_core::link::sound::{SoundTick, SoundTracker};
 use nexus_core::link::view::Press as LinkPress;
 
-use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -87,9 +87,7 @@ pub struct Playback {
     /// a second) it hasn't moved although it's meant to be playing.
     seen_at: Option<f64>,
     stuck_ticks: u32,
-    /// Distinguish the parked output position from new sound after resuming.
-    link_resume_from: Option<(u64, f64)>,
-    link_audible_token: Cell<u64>,
+    link_sound: SoundTracker,
     /// Similar songs are being fetched to continue after the queue.
     /// Songs whose kept copy was thrown away because it wouldn't play.
     dropped_kept: HashSet<String>,
@@ -142,8 +140,7 @@ impl Playback {
             opened_with: (0, 0),
             seen_at: None,
             stuck_ticks: 0,
-            link_resume_from: None,
-            link_audible_token: Cell::new(0),
+            link_sound: SoundTracker::default(),
             dropped_kept: HashSet::new(),
             bad_downloads: HashSet::new(),
             autoplay_loading: false,
@@ -479,12 +476,21 @@ impl Controller {
 
     /// Loads the track at the cursor into the engine.
     fn start_current(self: &Rc<Self>, at: f64) {
+        self.load_current(at, true);
+    }
+
+    fn load_current(self: &Rc<Self>, at: f64, new_entry: bool) {
         let Some(client) = self.client() else { return };
         let (request, playing) = {
             let mut pb = self.playback.borrow_mut();
             let Some(song) = pb.current().cloned() else { return };
             let token = pb.new_token();
             pb.current_token = token;
+            if new_entry {
+                pb.link_sound.start(token);
+            } else {
+                pb.link_sound.reload(token);
+            }
             pb.next_token = 0;
             pb.position = at;
             pb.resume_at = 0.0;
@@ -513,7 +519,7 @@ impl Controller {
             let pb = self.playback.borrow();
             (pb.listened, pb.scrobbled)
         };
-        self.start_current(at);
+        self.load_current(at, false);
         let mut pb = self.playback.borrow_mut();
         pb.listened = listened;
         pb.scrobbled = scrobbled;
@@ -781,8 +787,10 @@ impl Controller {
                 return;
             }
             pb.playing = !pb.playing;
-            pb.link_resume_from = if pb.playing { self.engine.sounding() } else { None };
-            pb.link_audible_token.set(0);
+            let playing = pb.playing;
+            let parked = playing.then(|| self.engine.sounding()).flatten()
+                .filter(|(token, _)| *token == pb.current_token).map(|(_, seconds)| seconds);
+            pb.link_sound.play_press(playing, parked);
             journal::pause(!pb.playing);
             if pb.playing && pb.current_token == 0 {
                 journal::beginning(began.unwrap_or_else(|| self.journal_choice()));
@@ -826,6 +834,8 @@ impl Controller {
     pub fn set_playing_here(self: &Rc<Self>, playing: bool) {
         if self.playback.borrow().playing != playing {
             self.toggle_play_here();
+        } else if !playing {
+            self.playback.borrow_mut().link_sound.play_press(false, None);
         }
     }
 
@@ -909,6 +919,8 @@ impl Controller {
             let seconds = seconds.clamp(0.0, (duration - 1.0).max(0.0));
             self.came_in(Who::Here, What::Playing);
             journal::seek(pb.position, seconds);
+            let before = self.engine.sounding().filter(|(token, _)| *token == pb.current_token).map(|(_, seconds)| seconds);
+            pb.link_sound.seek(before);
             pb.position = seconds;
             pb.last_tick = seconds;
             pb.resume_at = seconds;
@@ -1428,7 +1440,14 @@ impl Controller {
             }
             Event::NoDevice => {
                 // Playing on with nothing to play through would count songs nobody heard.
-                let was_playing = std::mem::replace(&mut self.playback.borrow_mut().playing, false);
+                let was_playing = {
+                    let mut pb = self.playback.borrow_mut();
+                    let was_playing = std::mem::replace(&mut pb.playing, false);
+                    if was_playing {
+                        pb.link_sound.failed();
+                    }
+                    was_playing
+                };
                 if was_playing {
                     journal::pause(true);
                     self.came_in(Who::Nobody, What::Playing);
@@ -1615,6 +1634,7 @@ impl Controller {
         self.toast(format!("Couldn't play “{title}”. {message}"));
         if give_up {
             let mut pb = self.playback.borrow_mut();
+            pb.link_sound.failed();
             pb.playing = false;
             pb.current_token = 0;
             drop(pb);
@@ -2440,31 +2460,20 @@ impl Controller {
         }
     }
 
-    pub(crate) fn link_sound(&self) -> Option<nexus_core::link::message::SoundSample> {
-        use nexus_core::link::message::{SoundSample, SoundStatus};
-        let pb = self.playback.borrow();
-        pb.current()?;
-        let output = self.engine.output_sample();
-        let audible = output.flatten().filter(|(token, _)| *token != 0 && *token == pb.current_token);
-        let advanced = audible.is_some() && audible != pb.link_resume_from;
-        if advanced && pb.playing {
-            pb.link_audible_token.set(pb.current_token);
-        }
-        let status = if !pb.playing {
-            SoundStatus::Paused
-        } else if pb.waiting_for_server || pb.stuck_ticks >= 6 {
-            SoundStatus::Stalled
-        } else if advanced {
-            SoundStatus::Playing
-        } else if pb.current_token != 0 && pb.link_audible_token.get() == pb.current_token {
-            if output.is_some() { SoundStatus::Buffering } else { SoundStatus::Playing }
-        } else {
-            SoundStatus::Starting
+    pub(crate) fn link_sound(&self, now_ms: u64) -> Option<nexus_core::link::message::SoundSample> {
+        let mut pb = self.playback.borrow_mut();
+        let tick = SoundTick {
+            now_ms,
+            has_entry: pb.current().is_some(),
+            playing: pb.playing,
+            current: pb.current_token,
+            next: pb.next_token,
+            output: self.engine.output_sample(),
+            server_wait: pb.waiting_for_server,
         };
-        Some(SoundSample {
-            status,
-            position_ms: audible.map(|(_, seconds)| (seconds * 1000.0) as u32),
-        })
+        let current = tick.current;
+        pb.link_sound.observe(tick);
+        pb.link_sound.sample(current)
     }
 
     /// One-host mode's view of the output: whether the player means to play, the tracks it
