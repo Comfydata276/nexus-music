@@ -18,8 +18,8 @@
 //! Nothing a person typed, no code, session or secret is kept here beyond the one lookup, or
 //! written anywhere.
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::Mutex;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
 
 use nexus_core::nexus::account::{self, AccountId, Credential, DeviceId, DeviceSecret, Email, NotAllowed, NotSignedIn, OneTimeCode, Refusal, SessionId, SignIn, SignOutNote};
 use nexus_core::nexus::kept::{Fingerprint, SessionKind};
@@ -155,6 +155,8 @@ pub fn before_body(callers: Callers, shown: Shown) -> Result<Option<Caller>, Ans
 pub struct Admission {
     reader: Mutex<Connection>,
     pub(crate) live_registry: crate::live::RegistrySlot,
+    pub(crate) recap_allowance: OnceLock<u64>,
+    pub(crate) recap_blocked: Mutex<BTreeMap<u64, u64>>,
     pub seen: Seen,
     codes: CodeKey,
     clock: Clock,
@@ -180,6 +182,7 @@ impl Admission {
         let live_registry = keeper.live_registry.clone();
         Ok(Admission {
             reader: Mutex::new(reader), live_registry, seen: Seen::new(known),
+            recap_allowance: OnceLock::new(), recap_blocked: Mutex::new(BTreeMap::new()),
             codes: CodeKey::of(keeper), clock, sharing_clock: keeper.sharing_clock.clone(),
         })
     }

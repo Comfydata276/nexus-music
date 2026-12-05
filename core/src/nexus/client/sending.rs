@@ -39,6 +39,8 @@ pub(super) struct Sending {
     /// The hold was made by the answer being dealt with now: that answer's own settling
     /// does not lift it (the B1 rule).
     held_now: bool,
+    // An empty legacy read can leave a stale count while the recap round starts.
+    drained: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -101,6 +103,13 @@ impl Sending {
         self.held = None;
         self.held_now = false;
         self.fresh = false;
+        self.drained = false;
+    }
+
+    pub(super) fn legacy_drained(&self, account: JournalAccount, life: u64) -> bool {
+        self.reading.is_none() && self.round.is_none()
+            && self.waiting.is_some_and(|waiting| (waiting.account, waiting.life) == (account, life)
+                && (self.drained || waiting.pending == 0))
     }
 
     /// The answer being dealt with is done: a hold it made may be lifted from now.
@@ -118,7 +127,7 @@ impl Diagnostics {
 
 impl Live {
     /// The journal of the account signed in now, and its life.
-    fn journal(&self) -> Option<(JournalAccount, u64)> {
+    pub(super) fn journal(&self) -> Option<(JournalAccount, u64)> {
         let saved = self.saved.as_ref()?;
         saved.session.as_ref()?;
         Some((JournalAccount { backend_id: BackendId::from_hex(&saved.backend_id)?, account: saved.account }, saved.life))
@@ -129,7 +138,7 @@ impl Client {
     /// Whether anything of the sending half may be read or sent now: signed in, the backend
     /// at the active address read this run and the one expected, not a stranger, not too
     /// old, not Offline.
-    fn may_send(&self) -> bool {
+    pub(super) fn may_send(&self) -> bool {
         let Some(live) = self.live.as_ref() else { return false };
         let Some(saved) = live.saved.as_ref() else { return false };
         live.signed_in()
@@ -139,7 +148,7 @@ impl Client {
             && BackendId::from_hex(&saved.backend_id).is_some_and(|expected| self.seen(&saved.nexus) == Some(expected))
     }
 
-    fn next_read(&mut self) -> u64 {
+    pub(super) fn next_read(&mut self) -> u64 {
         self.next_read = self.next_read.wrapping_add(1).max(1);
         self.next_read
     }
@@ -158,7 +167,7 @@ impl Client {
         let Some(live) = self.live.as_ref() else { return };
         let Some((account, life)) = live.journal() else { return };
         let sending = &live.sending;
-        if sending.round.is_some() || sending.reading.is_some() || sending.held.is_some() || live.waiting(|what| matches!(what, Purpose::Events { .. })) {
+        if (live.recap.enabled && sending.drained) || sending.round.is_some() || sending.reading.is_some() || sending.held.is_some() || live.waiting(|what| matches!(what, Purpose::Events { .. } | Purpose::RecapEvents { .. })) {
             return;
         }
         let Some(waiting) = sending.waiting.filter(|waiting| waiting.account == account && waiting.life == life && waiting.pending > 0) else { return };
@@ -186,6 +195,11 @@ impl Client {
     /// it held, past any wait it asked for.
     pub(super) fn lift_hold(&mut self, reached: Option<Reached>, given: &Given) {
         let Some(live) = self.live.as_mut() else { return };
+        if reached.is_some() && !live.sending.held_now {
+            // Preserve the ordinary retry of deferred rows when the backend
+            // comes back, even if that round already reached its end.
+            live.sending.drained = false;
+        }
         let Some(held) = live.sending.held else { return };
         let lifted = match reached {
             Some(Reached::Answer) => !live.sending.held_now,
@@ -221,6 +235,7 @@ impl Client {
             return;
         }
         live.sending.waiting = Some(Waiting { account, life, pending, from_sequence });
+        live.sending.drained = false;
         if live.sending.reading.is_some() {
             live.sending.fresh = true;
         }
@@ -242,6 +257,7 @@ impl Client {
         if !ours || found.is_empty() || !self.may_send() {
             if let Some(live) = self.live.as_mut() {
                 live.sending.round = None;
+                live.sending.drained = ours && found.is_empty() && !fresh;
             }
             // A flush was reported after this read's snapshot: read once more, from the same
             // place. Once: a second empty read with nothing new ends the round.
@@ -364,10 +380,12 @@ impl Client {
         let Some(live) = self.live.as_mut() else { return };
         live.retain_flights(out, |flight| match &flight.what {
             Purpose::Events { batch, .. } => batch.life() >= life,
+            Purpose::RecapNotice { scope, .. } | Purpose::RecapEvents { scope, .. } => scope.life >= life,
             Purpose::App { endpoint, scope, .. } if endpoint.life_bound() => scope.life >= life,
             _ => true,
         });
         live.sending.reset();
+        live.recap.clear_scope();
         if live.sending.waiting.is_some_and(|waiting| waiting.life < life) {
             live.sending.waiting = None;
         }

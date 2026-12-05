@@ -43,6 +43,7 @@ struct Fixture {
     child: Option<Child>,
     clock_server: Option<(tokio::sync::oneshot::Sender<()>, JoinHandle<()>)>,
     budget: Option<u64>,
+    recap_allowance: Option<u64>,
 }
 
 impl Fixture {
@@ -52,7 +53,7 @@ impl Fixture {
         std::fs::create_dir(root.join("data")).unwrap();
         std::fs::create_dir(root.join("state")).unwrap();
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        Self { root, port, child: None, clock_server: None, budget: None }
+        Self { root, port, child: None, clock_server: None, budget: None, recap_allowance: None }
     }
 
     fn program(&self) -> Command {
@@ -65,7 +66,10 @@ impl Fixture {
             .env("NEXUS_STATE", self.root.join("state"))
             .env("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org");
         if let Some(budget) = self.budget {
-            cmd.env("NEXUS_DATA_BUDGET", budget.to_string());
+            cmd.env("NEXUS_DATA_BUDGET", budget.to_string()).env("NEXUS_RECAP_ALLOWANCE", "1MB");
+        }
+        if let Some(allowance) = self.recap_allowance {
+            cmd.env("NEXUS_RECAP_ALLOWANCE", allowance.to_string());
         }
         cmd
     }
@@ -1794,6 +1798,7 @@ mod listening {
         keeper.close();
         // The store must index existing starts when it upgrades form 2.
         let db = fixture.db();
+        db.execute_batch(include_str!("fixtures/remove-form-9-test-schema.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-8-test-schema.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-6-test-columns.sql")).unwrap();
         db.execute_batch(include_str!("fixtures/remove-form-5-test-tables.sql")).unwrap();
@@ -1955,7 +1960,7 @@ mod no_temp {
 fn no_temp_server_child() {
     let (Ok(root), Ok(port)) = (std::env::var("S22_ROOT"), std::env::var("S22_PORT")) else { return };
     no_temp::install();
-    let mut fixture = Fixture { root: PathBuf::from(root), port: port.parse().unwrap(), child: None, clock_server: None, budget: None };
+    let mut fixture = Fixture { root: PathBuf::from(root), port: port.parse().unwrap(), child: None, clock_server: None, budget: None, recap_allowance: None };
     fixture.start_with_clock();
     loop {
         std::thread::sleep(Duration::from_secs(60));
@@ -1999,4 +2004,184 @@ fn one_account_records_past_10000_plays_with_no_temporary_storage() {
     fixture.stop();
     assert_eq!(refused, None, "recording was refused (play, HTTP status)");
     assert_eq!(count(&fixture, "listening_events"), 10_500);
+}
+
+#[test]
+fn recap_keeps_original_objects_and_holds_the_whole_call_until_account_acceptance() {
+    let mut fixture = Fixture::new("recap-original");
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    let (other_device, other_stamp) = fixture.sign_in(with_password(), 2);
+    assert_eq!(who.notice, account::Notice::recording_at(account::Notice::GENRES_VERSION));
+    assert_eq!(other_device.notice, who.notice);
+    let old = start(1, 100, 0);
+    assert_outcomes(send(&fixture, &who, &batch(&stamp, &[old.clone()])), &batch(&stamp, &[old]), &[Outcome::Taken]);
+    let known = String::from_utf8(start(2, 200, 0).line().unwrap()).unwrap();
+    let known = known.trim_end()
+        .replacen('{', r#"{ "future"  : [1e2, "text"] ,"#, 1)
+        .replacen(r#""event":{"#, r#""event":{ "unknown_payload": 1e999,"#, 1);
+    let unknown = format!(r#"{{ "sequence": 3, "id":"{}", "at_ms":300, "event":{{"kind":"new_story", "value":1e-2}} }}"#, id(3).to_hex());
+    let head = serde_json::to_string(&head(&stamp)).unwrap();
+    let body = format!(r#"{{"head":{head},"life":{},"notice_version":4,"events":[{known},{unknown}]}}"#, stamp.life);
+    let (status, held) = fixture.post("/nexus/api/events/send/recap", Some(&who), body.as_bytes());
+    assert_eq!(status, 200);
+    assert_eq!(json::<String>(&held, "$.done.result.kind"), "notice_needed");
+    assert_eq!(count(&fixture, "listening_events"), 1);
+    let accept = format!(r#"{{"head":{},"version":4}}"#, serde_json::to_string(&self::head(&other_stamp)).unwrap());
+    assert_eq!(fixture.post("/nexus/api/events/recap/notice", Some(&other_device), accept.as_bytes()).0, 200);
+    let (status, reply) = fixture.post("/nexus/api/events/send/recap", Some(&who), body.as_bytes());
+    assert_eq!(status, 200);
+    assert_eq!(json::<String>(&reply, "$.done.result.kind"), "events");
+    let connection = fixture.db();
+    let mut statement = connection.prepare("SELECT raw_event, is_start FROM listening_events ORDER BY row_id").unwrap();
+    let rows: Vec<(Option<String>, i64)> = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(rows, [(None, 1), (Some(known), 1), (Some(unknown), 0)]);
+    assert_eq!(json::<i64>(&fixture.stats(&who, &stamp, None), "$.done.result.starts"), 2);
+}
+
+fn recap_notice(fixture: &Fixture, who: &SignedIn, stamp: &Stamp, version: Option<u64>) -> (u16, Vec<u8>) {
+    let body = serde_json::json!({"head":head(stamp),"version":version}).to_string();
+    fixture.post("/nexus/api/events/recap/notice", Some(who), body.as_bytes())
+}
+
+fn recap_upload(fixture: &Fixture, who: &SignedIn, stamp: &Stamp, events: &[String]) -> (u16, Vec<u8>) {
+    fixture.post("/nexus/api/events/send/recap", Some(who), recap_body(stamp, events).as_bytes())
+}
+
+fn recap_body(stamp: &Stamp, events: &[String]) -> String {
+    format!(r#"{{"head":{},"life":{},"notice_version":4,"events":[{}]}}"#,
+        serde_json::to_string(&head(stamp)).unwrap(), stamp.life, events.join(","))
+}
+
+fn future_event(n: u64, size: usize) -> String {
+    let start = format!(r#"{{"id":"{}","at_ms":100,"sequence":{},"event":{{"kind":"future","fact":""#,id(n).to_hex(),n);
+    let tail = "\"}}";
+    assert!(size >= start.len() + tail.len());
+    format!("{start}{}{tail}", "x".repeat(size - start.len() - tail.len()))
+}
+
+#[test]
+fn recap_upload_limits_hold_batches_whole_and_keep_legacy_open() {
+    let mut fixture = Fixture::new("recap-limits");
+    fixture.recap_allowance = Some(1024);
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+    let (status, body) = recap_upload(&fixture, &who, &stamp, &[future_event(1, 200), future_event(2, 700)]);
+    assert_eq!(status, 200);
+    assert_eq!(json::<String>(&body, "$.done.result.kind"), "account_full");
+    assert_eq!(count(&fixture, "listening_events"), 0);
+    let (_, body) = recap_notice(&fixture, &who, &stamp, None);
+    assert_eq!(json::<i64>(&body, "$.done.result.account_full"), 1);
+    let legacy = batch(&stamp, &[start(9, 900, 0)]);
+    assert_outcomes(send(&fixture, &who, &legacy), &legacy, &[Outcome::Taken]);
+    fixture.stop();
+    fixture.recap_allowance = Some(1_000_000);
+    fill_test_database(&fixture);
+    fixture.budget = Some(1_000_000);
+    fixture.start();
+    let (_, body) = recap_upload(&fixture, &who, &stamp, &[future_event(1, 200)]);
+    assert_eq!(json::<String>(&body, "$.done.result.kind"), "data_full");
+    assert_eq!(count(&fixture, "listening_events"), 1);
+    assert_eq!(count(&fixture, "listening_device_labels"), 0);
+}
+
+#[test]
+fn recap_five_hundred_rows_at_the_batch_cap_and_a_row_at_eight_kib() {
+    let mut fixture = Fixture::new("recap-caps");
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+    let mut rows: Vec<_> = (1..=499).map(|id| future_event(id, 1040)).collect();
+    rows.push(future_event(500, 200));
+    let remaining = events::BATCH_BYTES - recap_body(&stamp, &rows).len();
+    rows[499] = future_event(500, 200 + remaining);
+    assert_eq!(recap_body(&stamp, &rows).len(), events::BATCH_BYTES);
+    let (status, reply) = recap_upload(&fixture, &who, &stamp, &rows);
+    assert_eq!(status, 200);
+    assert_eq!(json::<String>(&reply, "$.done.result.result.answers[#-1].outcome"), "taken");
+    assert_eq!(count(&fixture, "listening_events"), 500);
+    let (_, reply) = recap_upload(&fixture, &who, &stamp, &[
+        future_event(501, 8192), future_event(502, 8193),
+    ]);
+    assert_eq!(json::<String>(&reply, "$.done.result.result.answers[0].outcome"), "taken");
+    assert_eq!(json::<String>(&reply, "$.done.result.result.answers[1].outcome"), "refused");
+    assert_eq!(count(&fixture, "listening_events"), 501);
+}
+
+#[test]
+fn recap_history_erase_removes_raw_rows_and_device_labels_and_clears_charge() {
+    let mut fixture = Fixture::new("recap-erase");
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+    assert_eq!(recap_upload(&fixture, &who, &stamp, &[future_event(1, 200)]).0, 200);
+    assert_eq!(count(&fixture, "listening_device_labels"), 1);
+
+    let revision = json::<i64>(&fixture.stats(&who, &stamp, None), "$.done.result.account_revision") as u64;
+    let id = RequestId::new(17).unwrap();
+    let grant = account::encode(&GrantRequest {
+        head: head(&stamp), password: Password::presented(PASSWORD).unwrap(),
+        change: GrantChange::DeleteListeningData { account: who.person.id, target_revision: revision, request_id: id },
+    }).unwrap();
+    let (status, body) = fixture.post(account::GRANT, Some(&who), grant.bytes());
+    let Reply::Done { result: GrantIssued { grant }, .. } = account::read_reply::<GrantIssued>(status, &body).unwrap() else {
+        panic!("grant refused");
+    };
+    let delete = account::encode(&DeleteListeningData {
+        head: head(&stamp), request_id: id,
+        change: DeleteListeningDataTarget { account: who.person.id, target_revision: revision }, grant,
+    }).unwrap();
+    assert_eq!(fixture.post(account::DELETE_LISTENING_DATA, Some(&who), delete.bytes()).0, 200);
+    assert_eq!(count(&fixture, "listening_events"), 0);
+    assert_eq!(count(&fixture, "listening_device_labels"), 0);
+    let state: (i64, i64) = fixture.db().query_row("SELECT recap_bytes, recap_notice_version FROM accounts", [],
+        |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+    assert_eq!(state, (0, 4));
+}
+
+#[test]
+fn recap_allowance_cannot_exceed_the_data_budget() {
+    let fixture = Fixture::new("recap-allowance-setting");
+    let output = fixture.program().env("NEXUS_DATA_BUDGET", "1MB").env("NEXUS_RECAP_ALLOWANCE", "2MB")
+        .args(["set-up", EMAIL, "Fixture"]).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("NEXUS_RECAP_ALLOWANCE must be at or below NEXUS_DATA_BUDGET"));
+}
+
+#[test]
+fn recap_form_nine_is_atomic_at_each_schema_step_and_refused_by_the_form_eight_opener() {
+    use nexus_music_server::store::data::{Data, MIGRATIONS, Migration, Opened};
+    use nexus_core::nexus::proto::BackendId;
+    let fixture = Fixture::new("recap-form-nine");
+    let root = fixture.root.join("data");
+    let old = &MIGRATIONS[..8];
+    let steps = MIGRATIONS[8].sql.to_owned();
+    assert_eq!(MIGRATIONS[8].form, 9);
+    let backend = BackendId::from_bytes([3; 16]);
+    for end in steps.match_indices(";\n").map(|(offset, _)| offset + 1) {
+        if steps[..end].contains("BEGIN") && !steps[..end].contains("END;") { continue; }
+        let inserted_failure = format!("{}\nINSERT INTO missing_table VALUES (1);", &steps[..end]);
+        let mut withheld = old.to_vec();
+        withheld.push(Migration { form: 9, sql: inserted_failure.leak() });
+        if !root.join("nexus.db").exists() {
+            Data::create_with(&root, &backend, 1000, old).unwrap().close();
+        }
+        assert!(Data::open_with(&root, end as u64 + 3000, &withheld).is_err());
+        let Opened::Open(still_old) = Data::open_with(&root, 1000, old).unwrap() else { panic!("missing data"); };
+        assert_eq!(still_old.form().unwrap(), 8);
+        assert!(still_old.connection().prepare("SELECT raw_event FROM listening_events").is_err());
+        still_old.close();
+    }
+    let Opened::Open(new) = Data::open(&root, 9000).unwrap() else { panic!("missing data"); };
+    assert_eq!(new.form().unwrap(), 9);
+    new.close();
+    let before = std::fs::read(root.join("nexus.db")).unwrap();
+    let error = Data::open_with(&root, 10000, old).err().unwrap();
+    assert!(error.contains("newer Nexus server"));
+    assert_eq!(std::fs::read(root.join("nexus.db")).unwrap(), before);
 }

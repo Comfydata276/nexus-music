@@ -177,7 +177,7 @@ impl Client {
             Purpose::Hello(_) | Purpose::Verify { .. } => (Method::Get, HELLO_WITHIN_MS, HELLO_MAX_BYTES),
             Purpose::SignIn { .. } => (Method::Post, SIGN_IN_WITHIN_MS, account::SIGN_IN_REPLY_MAX_BYTES),
             Purpose::Devices { .. } => (Method::Post, CALL_WITHIN_MS, account::LIST_REPLY_MAX_BYTES),
-            Purpose::Events { .. } => (Method::Post, CALL_WITHIN_MS, events::BATCH_REPLY_BYTES),
+            Purpose::Events { .. } | Purpose::RecapEvents { .. } => (Method::Post, CALL_WITHIN_MS, events::BATCH_REPLY_BYTES),
             Purpose::App { endpoint, .. } => {
                 let (within, max) = endpoint.limits();
                 (Method::Post, within, max)
@@ -702,6 +702,7 @@ impl Client {
             live.stranger = false;
             live.backend_blocked = false;
             live.sending.reset();
+            live.recap.clear_scope();
             live.diagnostics.drop_read();
         }
         self.set_form(state, 0);
@@ -1135,6 +1136,8 @@ impl Client {
                 self.answered_tell(backend, session, origin, outcome, body.1, out);
             }
             Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, from, given, out),
+            Purpose::RecapNotice { scope, .. } => self.answered_recap_notice(scope, status, bytes, from, given, out),
+            Purpose::RecapEvents { scope, batch } => self.answered_recap_events(scope, batch, status, bytes, from, given, out),
             Purpose::Diagnostics => self.answered_diagnostics(status, bytes, from, given, out),
             Purpose::App { request, endpoint, scope, write } => {
                 let result = self.answer_for_app(endpoint, scope, write, status, bytes, from, given, out);
@@ -1290,6 +1293,7 @@ impl Client {
         self.observed_hello(&origin, hello.id);
         self.heard_line_hello(&origin, &hello);
         self.heard_overview_hello(&origin, &hello);
+        if active { self.heard_recap_hello(&origin, &hello); }
         self.heard_default(&origin, hello.diagnostics_default());
         self.fence_diagnostics();
         let Some(live) = self.live.as_mut() else { return };
@@ -1412,6 +1416,7 @@ impl Client {
         }
         self.heard_line_hello(&at, &hello);
         self.heard_overview_hello(&at, &hello);
+        self.heard_recap_hello(&at, &hello);
         self.heard_default(&at, hello.diagnostics_default());
         self.fence_diagnostics();
         let ours: Speaks = SPEAKS;
@@ -1473,6 +1478,7 @@ impl Client {
         live.check_due = false;
         live.account_generation = generation;
         live.sending.reset();
+        live.recap.clear_scope();
         live.diagnostics.drop_read();
         // "Too old" was another backend's, if it was said elsewhere.
         if live.too_old.as_deref().is_some_and(|said| *said != origin.origin().to_string()) {
@@ -1775,7 +1781,7 @@ impl Client {
             Purpose::Tell { .. } => {}
             Purpose::Events { account, batch } => self.failed_events((account, batch.life()), given),
             // That attempt is spent; the next is the schedule's.
-            Purpose::Diagnostics | Purpose::App { .. } => self.unreached(given),
+            Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. } => self.unreached(given),
         }
     }
 
@@ -1828,10 +1834,11 @@ impl Client {
                 Purpose::Tell { .. } => {}
                 Purpose::App { request, .. } => out.push(Do::AppResult { request, result: AppResult::Stopped }),
                 Purpose::Verify { .. } => live.flight.push(flight),
-                Purpose::Events { .. } | Purpose::Diagnostics => {}
+                Purpose::Events { .. } | Purpose::Diagnostics | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. } => {}
             }
         }
         live.sending.reset();
+        live.recap.pause();
         live.diagnostics.drop_read();
         if live.renewal.refused.is_some() && live.renewal.owed.is_some() {
             live.music_state = Some(words::Music::WhenOnline);

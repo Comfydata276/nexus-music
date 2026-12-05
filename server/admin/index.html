@@ -1617,7 +1617,7 @@ dialog .choice { border-color: #ffffff24; }
         !Object.hasOwn(musicStates, row.music)) throw new Error();
     return {
       after: id(row.id), name: row.name, email: row.email, enabled: row.enabled,
-      admin: row.admin, requestsEnabled: row.requests_enabled, music: row.music,
+      admin: row.admin, requestsEnabled: row.requests_enabled, music: row.music, recapFull: row.recap_full === true,
       managed: row.music === "managed" || row.music === "managed_unavailable",
     };
   }
@@ -2413,6 +2413,8 @@ dialog .choice { border-color: #ffffff24; }
     const rows = element("div", "rows");
     body.append(rows);
     rows.append(musicGroup(row, own, where, prefix));
+    if (row.recapFull) rows.append(setting("Listening history",
+      element("p", "note warn", own ? "Your listening history on this server is full." : "Their listening history on this server is full.")).row);
 
     const reset = setting("Password", element("p", "", own
       ? "Resetting your own password signs you out here as well. You get a one-time code to choose a new one in the app."

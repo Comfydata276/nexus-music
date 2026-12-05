@@ -157,6 +157,8 @@ pub use confirmation::HELLO_FLOOR_MS;
 mod recheck;
 pub use recheck::{RECHECK_FIRST_MS, RECHECK_MAX_MS, RECHECK_QUICK_FOR_MS, RECHECK_QUICK_MS, RECHECK_STRANGE_MAX_MS};
 mod sending;
+mod recap_recording;
+pub use recap_recording::{RecapInput, RecapJournalDo, RecapStatus};
 pub mod words;
 
 #[cfg(test)]
@@ -509,6 +511,7 @@ impl Note {
 /// Something that happened. Its debug form shows no Diagnostics text and no event's
 /// content (its events show as `Placed(..)`): lengths and counts only.
 pub enum Happened {
+    Recap(RecapInput),
     /// The person pressed something.
     Pressed(Press),
     /// Start one typed feature POST. The caller's request number only correlates effects.
@@ -574,6 +577,7 @@ pub enum Happened {
 impl fmt::Debug for Happened {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Happened::Recap(event) => f.debug_tuple("Recap").field(event).finish(),
             Happened::AppPost { request, scope, path, .. } => f.debug_struct("AppPost").field("request", request).field("scope", scope).field("path", path).finish(),
             Happened::AppCancelled { request } => f.debug_struct("AppCancelled").field("request", request).finish(),
             Happened::Pressed(press) => f.debug_tuple("Pressed").field(press).finish(),
@@ -1167,6 +1171,7 @@ struct Live {
     stranger: bool,
     /// The sending half's events (13.3).
     sending: sending::Sending,
+    recap: recap_recording::RecapSending,
     /// Diagnostics (14).
     diagnostics: sending::Diagnostics,
     /// C29: the session's check asked again while it is unverified.
@@ -1221,6 +1226,8 @@ enum Purpose {
     Tell { backend: BackendId, session: u64, origin: String },
     /// A batch of the journal's events, for this account (13.3).
     Events { account: JournalAccount, batch: events::Batch },
+    RecapNotice { scope: AppScope, accept: bool },
+    RecapEvents { scope: AppScope, batch: events::recap::Upload },
     /// The Diagnostics report (14.4).
     Diagnostics,
     App { request: u64, endpoint: app_calls::Endpoint, scope: AppScope, write: Option<super::write::Identity> },
@@ -1510,6 +1517,9 @@ impl Client {
         }
         match flight.what {
             Purpose::App { endpoint, scope, .. } if endpoint.sharing() => self.sharing_current(scope),
+            Purpose::RecapNotice { scope, .. } => self.recap_authority().is_some_and(|(current, _)| current == scope),
+            Purpose::RecapEvents { scope, .. } => self.recap_authority().is_some_and(|(current, _)| current == scope)
+                && self.recap_status().is_some_and(|status| status.confirmed),
             _ => true,
         }
     }
@@ -1633,6 +1643,7 @@ impl Client {
             too_old: None,
             stranger: false,
             sending: sending::Sending::default(),
+            recap: recap_recording::RecapSending::default(),
             diagnostics,
             recheck: recheck::Recheck::default(),
             person_quick_ms: None,
@@ -1696,6 +1707,7 @@ impl Client {
                     live.flight.retain(|flight| !matches!(flight.what, Purpose::App { request: pending, .. } if pending == request));
                 }
             }
+            Happened::Recap(event) => self.recap_input(event, &mut out),
             Happened::Pressed(press) => self.pressed(press, given, &mut out),
             Happened::ResponseHead { ask, backend } => { self.reject_foreign_answer(ask, Some(backend), given, &mut out); }
             Happened::Answered { ask, status, body } => self.answered(ask, status, &body, given, &mut out),
@@ -1754,6 +1766,7 @@ impl Client {
                 self.in_use(on)
             }
         }
+        self.recap_due(given, &mut out);
         // Nothing held waits with no check out to release or fail it (C37, the review's M5).
         self.ask_for_held(&mut out);
         self.flush_checks(&mut out);

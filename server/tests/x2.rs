@@ -2804,7 +2804,7 @@ fn form_8_adds_empty_archives_keeps_form_7_listening_and_fences_old_writers() {
     let expected = line(&db);
     drop(db);
 
-    let data::Opened::Open(upgraded) = Data::open(&data_dir, T0 + MINUTE).unwrap() else { panic!("data missing") };
+    let data::Opened::Open(upgraded) = Data::open_with(&data_dir, T0 + MINUTE, &data::MIGRATIONS[..8]).unwrap() else { panic!("data missing") };
     assert_eq!(upgraded.form().unwrap(), 8);
     assert_eq!(line(upgraded.connection()), expected);
     let count: i64 = upgraded.connection().query_row("SELECT count(*) FROM removed_plays", [], |row| row.get(0)).unwrap();
@@ -2819,7 +2819,7 @@ fn form_8_adds_empty_archives_keeps_form_7_listening_and_fences_old_writers() {
     let refusal = Data::open_with(&data_dir, T0 + 2 * MINUTE, seven).err().unwrap();
     assert!(refusal.contains("in form 8") && refusal.contains("knows form 7"));
     assert_eq!(fs::read(&path).unwrap(), bytes);
-    let data::Opened::Open(reopened) = Data::open(&data_dir, T0 + 3 * MINUTE).unwrap() else { panic!("data missing") };
+    let data::Opened::Open(reopened) = Data::open_with(&data_dir, T0 + 3 * MINUTE, &data::MIGRATIONS[..8]).unwrap() else { panic!("data missing") };
     assert_eq!(line(reopened.connection()), expected);
     reopened.close();
     assert_eq!(before_form_copies(&root), 1);

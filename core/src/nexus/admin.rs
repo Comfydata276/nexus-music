@@ -166,15 +166,28 @@ impl wire::Value for MusicState {
     }
 }
 
-object! {
-    Account {
-        id: AccountId,
-        email: Email,
-        name: Name,
-        admin: bool,
-        enabled: bool,
-        requests_enabled: bool,
-        music: MusicState,
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Account {
+    pub id: AccountId,
+    pub email: Email,
+    pub name: Name,
+    pub admin: bool,
+    pub enabled: bool,
+    pub requests_enabled: bool,
+    pub music: MusicState,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recap_full: bool,
+}
+
+impl wire::Value for Account {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        let fields = Fields::read(raw)?;
+        Ok(Self {
+            id: fields.get("id")?, email: fields.get("email")?, name: fields.get("name")?,
+            admin: fields.get("admin")?, enabled: fields.get("enabled")?, requests_enabled: fields.get("requests_enabled")?,
+            music: fields.get("music")?,
+            recap_full: fields.0.get("recap_full").map(|value| bool::read(value)).transpose()?.unwrap_or(false),
+        })
     }
 }
 
@@ -1191,7 +1204,7 @@ mod tests {
             id: AccountId::new(u64::MAX - id as u64).unwrap(),
             email: Email::new(&email).unwrap(),
             name: Name::new(&"\"".repeat(account::NAME_MAX_BYTES)).unwrap(),
-            admin: true, enabled: false, requests_enabled: false, music: MusicState::TypeAgain,
+            admin: true, enabled: false, requests_enabled: false, music: MusicState::TypeAgain, recap_full: false,
         }
     }
 

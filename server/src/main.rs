@@ -241,9 +241,9 @@ fn run(settings: Settings) -> ExitCode {
             capabilities.push(HAS_LIVE);
             let hello = Hello::new(hello.nexus, hello.id, hello.speaks, &capabilities).expect("valid backend capabilities");
             let live = live::Config::new(settings.live_lines, record::revisions);
-            serve::Shell::backend_with_live(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(), settings.data_budget, live)
+            serve::Shell::make_backend(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(), settings.data_budget, settings.recap_allowance, Some(live))
         } else {
-            serve::Shell::backend(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(), settings.data_budget)
+            serve::Shell::make_backend(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(), settings.data_budget, settings.recap_allowance, None)
         };
         serve::serve(listener, shell, true).await;
         ExitCode::SUCCESS

@@ -191,14 +191,14 @@ impl Shell {
     /// session does (S8), at [`head::ROUTES`]. The page's calls with no session are taken
     /// only from `public_origin` (`NEXUS_PUBLIC_ORIGIN`). The validated data budget caps event intake.
     pub fn backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64) -> Arc<Self> {
-        Self::make_backend(proxy, hello, accounts, public_origin, data_budget, None)
+        Self::make_backend(proxy, hello, accounts, public_origin, data_budget, data_budget.min(nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT), None)
     }
 
     pub fn backend_with_live(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, live: LiveConfig) -> Arc<Self> {
-        Self::make_backend(proxy, hello, accounts, public_origin, data_budget, Some(live))
+        Self::make_backend(proxy, hello, accounts, public_origin, data_budget, data_budget.min(nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT), Some(live))
     }
 
-    fn make_backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, live: Option<LiveConfig>) -> Arc<Self> {
+    pub fn make_backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, recap_allowance: u64, live: Option<LiveConfig>) -> Arc<Self> {
         let mut routes = head::ROUTES.to_vec();
         let live = live.map(|config| {
             assert!(accounts.admission.live_registry.set(config.registry.clone()).is_ok(), "one live registry per backend");
@@ -210,6 +210,7 @@ impl Shell {
         let public_origin = public_origin.map(Arc::<str>::from);
         let router = crate::accounts::routes::router(base_router(hello, accounts.desk.diagnostics.clone()), accounts.clone(), public_origin.clone());
         let admit = accounts.admission.clone();
+        let _ = admit.recap_allowance.set(recap_allowance);
         let requests = crate::requests::Requests::new(accounts.clone(), public_origin.clone());
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
         let router = if live.is_some() {
@@ -217,7 +218,7 @@ impl Shell {
         } else {
             router
         };
-        let router = crate::events::router(router, accounts, public_origin, data_budget, live.is_some());
+        let router = crate::events::router(router, accounts, public_origin, data_budget, recap_allowance, live.is_some());
         let router = requests.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
         Arc::new(Shell { response_backend: Some(backend_header(hello)), admit: Some(admit), requests: Some(requests), live, ..Arc::into_inner(shell).expect("made just now") })
