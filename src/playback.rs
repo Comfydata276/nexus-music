@@ -2469,6 +2469,7 @@ impl Controller {
             playing: pb.playing,
             current: pb.current_token,
             next: pb.next_token,
+            duration: pb.current().map_or(0.0, |song| f64::from(song.duration)),
             output: self.engine.output_sample(),
             server_wait: pb.waiting_for_server,
         };
