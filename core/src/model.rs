@@ -29,6 +29,12 @@ pub struct Song {
     /// Everyone credited on the song, when the server says (it may name only the first
     /// otherwise, in `artist`).
     pub artists: Vec<Credit>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub album_artists: Vec<Credit>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub music_brainz_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub album_music_brainz_id: String,
     pub track: u32,
     pub disc_number: u32,
     pub year: u32,
@@ -77,16 +83,19 @@ fn song_genres<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<SongGenr
 
 /// An artist named on a song.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Credit {
     pub id: String,
     pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub music_brainz_id: String,
 }
 
 impl Song {
     /// Releases spare space in a song being kept as part of a library snapshot.
     pub fn compact_lists(&mut self) {
         self.artists.shrink_to_fit();
+        self.album_artists.shrink_to_fit();
         self.genres.shrink_to_fit();
     }
 
@@ -102,6 +111,8 @@ pub struct Album {
     pub name: String,
     pub artist: String,
     pub artist_id: String,
+    pub artists: Vec<Credit>,
+    pub music_brainz_id: String,
     pub display_artist: String,
     pub cover_art: String,
     pub song_count: u32,

@@ -209,7 +209,9 @@ pub struct ListReport {
 /// Reads the exported playlists, finds their songs in the library and makes the playlists
 /// on the server. A playlist that already exists by that name gains the songs it's missing,
 /// so the same files can be brought in again once more music has been added to the library.
-pub fn run(client: &crate::subsonic::Client, index: &Index, paths: &[PathBuf]) -> Result<Vec<ListReport>, String> {
+pub fn run(
+    client: &crate::subsonic::Client, index: &Index, paths: &[PathBuf], observed: Option<&crate::journal::ActionTime>,
+) -> Result<Vec<ListReport>, String> {
     let lists = read(paths);
     if lists.is_empty() {
         return Err("No playlists found there. Choose the CSV files from Exportify, or Playlist1.json from Spotify's data download.".into());
@@ -274,6 +276,13 @@ pub fn run(client: &crate::subsonic::Client, index: &Index, paths: &[PathBuf]) -
                     report.dated = found;
                 }
             }
+        }
+        if let Some(observed) = observed.filter(|_| !report.playlist.is_empty()) {
+            if !report.existed {
+                observed.playlist("playlist_created", &report.playlist, Some(&report.name), None);
+            }
+            observed.playlist_songs("playlist_songs_added", &report.playlist, Some(&report.name),
+                report.dated.iter().map(|(song, _)| song.as_str()));
         }
         reports.push(report);
     }

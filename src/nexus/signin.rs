@@ -46,7 +46,7 @@ use nexus_core::nexus::client::words;
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalAccount, JournalDo, Keep, Kept, LineEffect,
-    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, Saved, Screen, Shown, SignInState, Typed,
+    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, RecapInput, RecapJournalDo, RecapStatus, Saved, Screen, Shown, SignInState, Typed,
 };
 use nexus_core::nexus::proto::{self, Version};
 use nexus_core::origin::{Address, HandoverSource};
@@ -103,10 +103,11 @@ struct Machine {
     /// The app session as the last list carried it: a step that changes only it (core's
     /// "checking", turning by time on a line tick) still gives a list, so it is published (C34).
     session: Option<core::AppSession>,
+    recap: Option<RecapStatus>,
 }
 
 static MACHINE: LazyLock<Mutex<Machine>> =
-    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None }));
+    LazyLock::new(|| Mutex::new(Machine { client: Client::default(), epoch: 0, started: false, app: None, asks: HashMap::new(), started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None }));
 
 static LINE_WAKE: Condvar = Condvar::new();
 
@@ -366,6 +367,8 @@ struct Batch {
     epoch: u64,
     dos: Vec<Do>,
     line: Vec<LineEffect>,
+    recap: Vec<RecapJournalDo>,
+    recap_status: Option<RecapStatus>,
     cause: Cause,
     /// The step's number: the worker is given the lists in this order (read by its test).
     #[cfg_attr(not(test), allow(dead_code))]
@@ -375,7 +378,7 @@ struct Batch {
 #[cfg(test)]
 impl Batch {
     fn of(epoch: u64, dos: Vec<Do>, cause: Cause) -> Batch {
-        Batch { epoch, dos, line: Vec::new(), cause, made: 0 }
+        Batch { epoch, dos, line: Vec::new(), recap: Vec::new(), recap_status: None, cause, made: 0 }
     }
 }
 
@@ -477,11 +480,17 @@ fn queue_batch(machine: &mut Machine, update: LineUpdate, cause: Cause) {
     let session = machine.client.app_session();
     let session_changed = session != machine.session;
     machine.session = session;
-    if !gives_a_list(update.things.is_empty() && update.effects.is_empty(), answered_hello, session_changed) {
+    let recap = machine.client.take_recap_journal();
+    let recap_status = machine.client.recap_status();
+    let recap_changed = recap_status != machine.recap;
+    machine.recap = recap_status.clone();
+    if !gives_a_list(update.things.is_empty() && update.effects.is_empty() && recap.is_empty(),
+        answered_hello, session_changed || recap_changed)
+    {
         return;
     }
     machine.made += 1;
-    send_job(Job::Batch(Batch { epoch: machine.epoch, dos: update.things, line: update.effects, cause, made: machine.made }));
+    send_job(Job::Batch(Batch { epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status, cause, made: machine.made }));
 }
 
 /// Offline mode switched by the person (before anything else is done for it when it goes on,
@@ -736,6 +745,16 @@ pub fn install(ui: &ui::MainWindow) {
         }
         press_on(&weak, Press::NoticeSeen);
     });
+    app_global.on_recap_accept(|| tell(Happened::Recap(RecapInput::Accept)));
+    let weak = ui.as_weak();
+    app_global.on_recap_later(move || {
+        if let Some(ui) = weak.upgrade() { ui.global::<ui::App>().set_recap_open(false); }
+    });
+    let weak = ui.as_weak();
+    ui.global::<ui::Settings>().on_read_recap_notice(move || {
+        if let Some(ui) = weak.upgrade() { ui.global::<ui::App>().set_recap_open(true); }
+        tell(Happened::Recap(RecapInput::Refresh));
+    });
     let weak = ui.as_weak();
     app_global.on_sign_out(move || {
         let window = weak.clone();
@@ -853,6 +872,7 @@ fn same_confirmation_session(before: Option<crate::app_nexus_calls::Context>) ->
 }
 
 fn stop_machine(machine: &mut Machine) {
+    machine.recap = None;
     if machine.line.is_some() {
         machine.client.stop_with_line();
         machine.line = None;
@@ -961,6 +981,7 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
     let start = matches!(batch.cause, Cause::Start);
     let epoch = batch.epoch;
     let line = std::mem::take(&mut batch.line);
+    let recap_status = batch.recap_status.clone();
     match perform(paths, batch) {
         Done::All => {}
         Done::NotKept => {
@@ -977,12 +998,12 @@ fn run_current(paths: &config::Paths, mut batch: Batch) -> Done {
     if start {
         // Who is signed in, for the journal and Diagnostics: what was kept, as the start left
         // it (a sign-in it forgot publishes nothing).
-        let saved = view().record.saved.clone();
-        on_window(epoch, move || {
-            let saved = saved.as_ref().and_then(read_saved);
-            crate::journal::publish_account(saved.as_ref());
-        });
+        let saved = view().record.saved.clone().as_ref().and_then(read_saved);
+        let recap = crate::journal::kept_recap_switch(paths, saved.as_ref());
+        on_window(epoch, move || crate::journal::publish_account(saved.as_ref(), recap));
+        tell(Happened::Recap(RecapInput::Enable));
     }
+    on_window(epoch, move || show_recap(recap_status));
     app_calls::publish();
     for effect in line {
         perform_line(epoch, effect);
@@ -1055,7 +1076,7 @@ fn not_kept() {
 /// and what is on this PC plays on; the sign-in form says so.
 fn not_kept_shown() {
     *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    crate::journal::publish_account(None);
+    crate::journal::publish_account(None, false);
     crate::diagnostics::detach();
     let Some(ui) = crate::controller::with(|ctl| ctl.ui.as_weak()).and_then(|weak| weak.upgrade()) else { return };
     let plays = crate::controller::with(|ctl| {
@@ -1130,7 +1151,12 @@ fn start_machine(paths: &config::Paths) -> Option<Batch> {
         let update = machine.drive_line(update, now, &given);
         LINE_WAKE.notify_one();
         machine.made += 1;
-        let batch = Batch { epoch: machine.epoch, dos: update.things, line: update.effects, cause: Cause::Start, made: machine.made };
+        let recap = machine.client.take_recap_journal();
+        let recap_status = machine.client.recap_status();
+        let batch = Batch {
+            epoch: machine.epoch, dos: update.things, line: update.effects, recap, recap_status,
+            cause: Cause::Start, made: machine.made,
+        };
         (batch, boot_offline)
     };
     note(format_args!("client started"));
@@ -1213,12 +1239,15 @@ fn on_window_settled(epoch: u64, job: impl FnOnce() -> Option<Receiver<bool>> + 
 /// Does each thing, in the order given. Says how it went: if a keep or forget did not hold,
 /// or a write it waits for did not finish, nothing after it was done.
 fn perform(paths: &config::Paths, batch: Batch) -> Done {
-    let Batch { epoch, dos, cause, .. } = batch;
+    let Batch { epoch, dos, cause, recap, .. } = batch;
+    let (lifecycle, recap): (Vec<_>, _) = recap.into_iter().partition(|effect|
+        matches!(effect, RecapJournalDo::LifeMoved { .. } | RecapJournalDo::ResendAll { .. }));
+    let mut lifecycle = lifecycle.into_iter().peekable();
     if ends_session(&dos, &view().record) {
         // Before any credential is touched: nothing more is recorded or sent for it.
-        on_window(epoch, || crate::journal::publish_account(None));
+        on_window(epoch, || crate::journal::publish_account(None, false));
     }
-    for thing in dos {
+    for (index, thing) in dos.into_iter().enumerate() {
         if epoch != epoch_now() || QUITTING.load(Ordering::SeqCst) {
             return Done::Stopped;
         }
@@ -1252,7 +1281,7 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
                     view().record = SignedIn::default();
                     on_window(epoch, move || {
                         *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                        crate::journal::publish_account(None);
+                        crate::journal::publish_account(None, false);
                         note(format_args!("sign-in forgotten"));
                         crate::controller::with(|ctl| ctl.sign_out("", owner));
                     });
@@ -1298,7 +1327,9 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
             Do::Hand(hand) => {
                 let cause = cause.clone();
                 let sharing = matches!(&hand, Hand::Login { .. }).then(|| shared_entry(paths)).flatten();
-                on_window(epoch, move || hand_over(hand, &cause, sharing));
+                let saved = view().record.saved.clone().as_ref().and_then(read_saved);
+                let recap = crate::journal::kept_recap_switch(paths, saved.as_ref());
+                on_window(epoch, move || hand_over(hand, &cause, sharing, recap));
                 true
             }
             Do::Show(shown) => {
@@ -1310,6 +1341,16 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
             note(format_args!("a keep or forget did not hold: nothing after it is done"));
             return Done::NotKept;
         }
+        while lifecycle.peek().is_some_and(|effect| match effect {
+            RecapJournalDo::LifeMoved { after, .. } | RecapJournalDo::ResendAll { after, .. } => *after == index + 1,
+            _ => false,
+        }) {
+            if do_recap_journal(epoch, lifecycle.next().unwrap()) != Done::All { return Done::Stopped; }
+        }
+    }
+    debug_assert!(lifecycle.next().is_none());
+    for effect in recap {
+        if do_recap_journal(epoch, effect) != Done::All { return Done::Stopped; }
     }
     Done::All
 }
@@ -1386,6 +1427,67 @@ fn do_journal(epoch: u64, journal: JournalDo) -> Done {
     }
 }
 
+fn do_recap_journal(epoch: u64, journal: RecapJournalDo) -> Done {
+    let taken = match &journal {
+        RecapJournalDo::Taken { account, life, .. } => Some((*account, *life)),
+        _ => None,
+    };
+    let (handed, receipt) = mpsc::channel();
+    if !on_window(epoch, move || { let _ = handed.send(crate::journal::handle_recap(journal, tell)); }) {
+        return Done::Stopped;
+    }
+    match receipt.recv() {
+        Ok(None) => Done::All,
+        Ok(Some(change)) if settled(&change, SETTLE_WAIT, |()| true) => {
+            if let Some((account, life)) = taken {
+                crate::controller::post(move |ctl| {
+                    if epoch == epoch_now() && !QUITTING.load(Ordering::SeqCst) {
+                        ctl.shared_journal_taken(account, life);
+                        crate::listening::journal_taken(ctl, account, life);
+                    }
+                });
+            }
+            Done::All
+        }
+        _ => Done::Stopped,
+    }
+}
+
+thread_local! {
+    static RECAP_OFFERED: std::cell::Cell<Option<(JournalAccount, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+fn show_recap(status: Option<RecapStatus>) {
+    crate::journal::recap_confirmed(status.as_ref());
+    crate::controller::with(|ctl| {
+        let app = ctl.ui.global::<ui::App>();
+        let settings = ctl.ui.global::<ui::Settings>();
+        settings.set_listening_history_full(status.as_ref().is_some_and(|status| status.account_full));
+        if status.as_ref().is_some_and(|status| status.confirmed)
+            && let Some((_, body)) = account::Notice::RECAP_TEXT.split_once("\n\n")
+        {
+            ctl.ui.global::<ui::Listening>().set_recording_notice(body.into());
+        }
+        let pending = status.as_ref().and_then(|status| Some((status, status.notice?)));
+        settings.set_recap_notice_pending(pending.is_some());
+        if let Some((status, text)) = pending {
+            let (heading, body) = text.split_once("\n\n").unwrap_or(("", text));
+            app.set_recap_title(heading.into());
+            app.set_recap_text(body.into());
+            app.set_recap_accepting(status.accepting);
+            let account = (status.account, status.life);
+            if crate::journal::recording() && RECAP_OFFERED.get() != Some(account) {
+                RECAP_OFFERED.set(Some(account));
+                app.set_recap_open(true);
+            }
+        } else {
+            if status.as_ref().is_some_and(|status| status.confirmed) { RECAP_OFFERED.set(None); }
+            app.set_recap_open(false);
+            app.set_recap_text("".into());
+        }
+    });
+}
+
 // ---- keeping ---------------------------------------------------------------------------------------
 
 fn notice_path(paths: &config::Paths) -> std::path::PathBuf {
@@ -1440,7 +1542,8 @@ fn keep_saved(paths: &config::Paths, epoch: u64, saved: Saved, cause: &Cause) ->
     record_decision(paths);
     note(format_args!("kept session={} music={}", saved.session.is_some(), saved.music.is_some()));
     view().record = record;
-    on_window(epoch, move || crate::journal::publish_account(Some(&saved)));
+    let recap = crate::journal::kept_recap_switch(paths, Some(&saved));
+    on_window(epoch, move || crate::journal::publish_account(Some(&saved), recap));
     true
 }
 
@@ -1724,7 +1827,7 @@ pub(super) fn music_hand_is_current(handed: (u64, u64)) -> bool {
     *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) == Some(handed)
 }
 
-fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Entry>) {
+fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Entry>, recap: bool) {
     match hand {
         Hand::Login { login, generation } => {
             let record = view().record.clone();
@@ -1756,7 +1859,7 @@ fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Ent
             // The player can restore a local queue as soon as it receives this login.
             // Publish the kept account first so the queue can retain its interrupted play.
             let saved = record.saved.as_ref().and_then(read_saved);
-            crate::journal::publish_account(saved.as_ref());
+            crate::journal::publish_account(saved.as_ref(), recap);
             crate::controller::with(|ctl| {
                 if ctl.client().is_some() && ctl.account() == folder {
                     ctl.music_login_renewed(&music, (music.count, generation));
@@ -1919,7 +2022,7 @@ mod tests {
     fn a_step_that_changes_only_the_app_session_gives_a_list() {
         assert!(gives_a_list(true, false, true) && !gives_a_list(true, false, false));
         let mut machine = Machine { client: Client::default(), epoch: 0, started: true, app: None, asks: HashMap::new(),
-            started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None };
+            started_at: None, made: 0, line: None, hold_wake_until: None, boundaries: boundaries::Sample::default(), session: None, recap: None };
         let app = App { version: Version::parse("0.41.1").unwrap(), kind: DeviceKind::Pc, device_name: crate::config::device_name("") };
         let mut signed = saved();
         signed.notice = None;

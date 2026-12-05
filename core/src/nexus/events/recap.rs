@@ -122,21 +122,23 @@ fn project(kind: &str, mut event: Fields<'_>) -> Result<(Kind, bool, bool), Wron
     match kind {
         "start" => {
             validate_play(&event)?;
-            let from = Fields::read(raw_field(&event, "from")?)?;
-            match text(&from, "kind")?.as_str() {
-                "album" | "playlist" | "artist" | "radio" | "mix" => string(raw_field(&from, "id")?)?,
-                "search" => string(raw_field(&from, "words")?)?,
-                "downloads" => {
-                    optional(&from, "id", string)?;
-                    changes.push(("from", r#"{"kind":"queue"}"#));
+            if let Some(from) = event.0.get("from") {
+                let from = Fields::read(from)?;
+                match text(&from, "kind")?.as_str() {
+                    "album" | "playlist" | "artist" | "radio" | "mix" => string(raw_field(&from, "id")?)?,
+                    "search" => string(raw_field(&from, "words")?)?,
+                    "downloads" => {
+                        optional(&from, "id", string)?;
+                        changes.push(("from", r#"{"kind":"queue"}"#));
+                    }
+                    "queue" | "liked_songs" => {}
+                    _ => omit.push("from"),
                 }
-                "queue" | "liked_songs" => {}
-                _ => omit.push("from"),
             }
-            if !recognized::<Began>(raw_field(&event, "began")?)? {
+            if let Some(began) = event.0.get("began") && !recognized::<Began>(began)? {
                 omit.push("began");
             }
-            if !recognized::<Sound>(raw_field(&event, "sound")?)? {
+            if let Some(sound) = event.0.get("sound") && !recognized::<Sound>(sound)? {
                 omit.push("sound");
             }
         }
@@ -230,9 +232,7 @@ fn validate_play(value: &Fields<'_>) -> Result<(), Wrong> {
     }
     for key in ["car_connected", "offline_mode", "shuffle"] { optional(value, key, boolean)?; }
     optional(value, "genres", strings)?;
-    let from = Fields::read(raw_field(value, "from")?)?;
-    optional(&from, "name", string)?;
-    Ok(())
+    optional(value, "from", |raw| optional(&Fields::read(raw)?, "name", string))
 }
 
 fn validate_action(kind: &str, value: &Fields<'_>) -> Result<(), Wrong> {
@@ -245,7 +245,7 @@ fn validate_action(kind: &str, value: &Fields<'_>) -> Result<(), Wrong> {
         "offline_switched" => boolean(raw_field(value, "offline_mode")?),
         _ => {
             string(raw_field(value, "playlist_id")?)?;
-            string(raw_field(value, "playlist_name")?)?;
+            optional(value, "playlist_name", string)?;
             optional(value, "previous_name", string)?;
             if matches!(kind, "playlist_songs_added" | "playlist_songs_removed") {
                 strings(raw_field(value, "song_ids")?)?;
@@ -420,6 +420,8 @@ pub fn next_journal_sequence(old: Option<u64>, recap: Option<u64>) -> Option<u64
 pub struct JournalSegment {
     pub oldest_at_ms: u64,
     pub file: KeptFile,
+    /// The open append target counts toward the cap and cannot be removed.
+    pub active: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -438,7 +440,7 @@ pub fn retention(legacy: &[JournalSegment], recap: &[JournalSegment], life: u64,
         .collect();
     segments.sort_by_key(|(_, _, segment)| segment.oldest_at_ms);
     let files: Vec<_> = segments.iter().map(|(_, _, segment)| segment.file).collect();
-    let plan = remove_files(&files, life, now_ms);
+    let plan = remove_files_except(&files, life, now_ms, |index| segments[index].2.active);
     let mut retained = Retention { legacy: Vec::new(), recap: Vec::new(), dropped: plan.dropped };
     for index in plan.remove {
         let (lane, index, _) = segments[index];
@@ -474,6 +476,15 @@ pub fn open_starts<'a>(
     recap: impl IntoIterator<Item = &'a Row>,
     saved: Option<&Continuation>,
 ) -> Vec<EventId> {
+    open_starts_with_snapshots(legacy, recap, [saved, None])
+}
+
+/// One snapshot per journal can preserve an identity whose segment was pruned.
+pub fn open_starts_with_snapshots<'a>(
+    legacy: impl IntoIterator<Item = &'a Placed>,
+    recap: impl IntoIterator<Item = &'a Row>,
+    saved: [Option<&Continuation>; 2],
+) -> Vec<EventId> {
     let mut legacy: Vec<_> = legacy.into_iter().filter_map(|row| {
         let record = row.record();
         Some((row.sequence(), record.at_ms(), record.id(), PlayMark::of(record.id(), record.kind())?))
@@ -487,8 +498,10 @@ pub fn open_starts<'a>(
     let mut recap = recap.into_iter().peekable();
 
     let mut plays = BTreeMap::new();
-    if let Some(saved) = saved && let Some(start) = saved.latest() {
-        plays.insert(start, (0, saved.open().is_some(), saved.resumable().is_none()));
+    for snapshot in saved.into_iter().flatten() {
+        if let Some(start) = snapshot.latest() {
+            plays.insert(start, (0, snapshot.open().is_some(), snapshot.resumable().is_none()));
+        }
     }
     // Each journal has its own device order. At the boundary use the event
     // time because the shipped writer may have reused numbers while downgraded.
@@ -507,7 +520,8 @@ pub fn open_starts<'a>(
         };
         order += 1;
         let state = plays.entry(id).or_insert((order, open, ended));
-        let saved_start = matches!(mark, PlayMark::Start(_)) && saved.is_some_and(|s| s.latest() == Some(id));
+        let saved_start = matches!(mark, PlayMark::Start(_))
+            && saved.into_iter().flatten().any(|snapshot| snapshot.latest() == Some(id));
         if !state.2 && !saved_start {
             *state = (order, open, ended);
         }
@@ -683,13 +697,24 @@ mod tests {
     #[test]
     fn journal_retention_removes_the_oldest_pending_file_across_both_formats() {
         let segment = |life, oldest_at_ms, bytes, pending| JournalSegment {
-            oldest_at_ms, file: KeptFile { life, bytes, events: 2, pending, final_at_ms: Some(oldest_at_ms) },
+            oldest_at_ms, active: false, file: KeptFile { life, bytes, events: 2, pending, final_at_ms: Some(oldest_at_ms) },
         };
         let legacy = [segment(2, 20, WAITING_BYTES / 2, 2), segment(1, 40, 10, 2)];
         let recap = [segment(2, 10, WAITING_BYTES / 2, 2), segment(2, 30, 1, 1)];
         assert_eq!(retention(&legacy, &recap, 2, 40), Retention {
             legacy: vec![1], recap: vec![0], dropped: 2,
         });
+    }
+
+    #[test]
+    fn retention_counts_active_segments_without_removing_them() {
+        let make = |oldest_at_ms, bytes, active| JournalSegment {
+            oldest_at_ms, active,
+            file: KeptFile { life: 1, bytes, events: 1, pending: 1, final_at_ms: None },
+        };
+        let legacy = [make(20, WAITING_BYTES - 1, false)];
+        let recap = [make(10, 2, true)];
+        assert_eq!(retention(&legacy, &recap, 1, 30), Retention { legacy: vec![0], recap: vec![], dropped: 1 });
     }
 
     #[test]

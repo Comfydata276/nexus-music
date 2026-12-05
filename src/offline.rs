@@ -32,6 +32,10 @@ impl Pending {
 }
 
 impl Pending {
+    fn record(&self, at: Option<&crate::journal::ActionTime>) {
+        if let (Some(at), Self::Star { kind, id, starred }) = (at, self) { at.star(kind, id, *starred); }
+    }
+
     /// What the change is about. Changes to the same thing have to reach the server in order.
     fn id(&self) -> &str {
         match self {
@@ -43,11 +47,11 @@ impl Pending {
 /// Writes down the changes still to be sent. While one of them is a like or a rating, every
 /// write of the file waits for the disk, whatever asked for it: a play counted, or an answer
 /// from the network, writes the person's press again too. Only plays: as `asked`.
-fn write_pending(path: &std::path::Path, held: &[&Pending], asked: Durable) {
+fn write_pending(path: &std::path::Path, held: &[&Pending], asked: Durable) -> bool {
     let durable = if held.iter().any(|change| !matches!(change, Pending::Played { .. })) { Durable::Flushed } else { asked };
-    if let Ok(json) = serde_json::to_vec(held) {
-        let _ = crate::config::write_whole(path, &json, durable, &crate::config::REPLACING);
-    }
+    serde_json::to_vec(held).ok().is_some_and(|json|
+        crate::config::write_whole(path, &json, durable, &crate::config::REPLACING).is_ok()
+    )
 }
 
 pub fn load_pending(path: &std::path::Path) -> Vec<Pending> {
@@ -107,16 +111,16 @@ impl Controller {
 
     /// Writes down what's still to be sent. Changes on their way to the server stay on file
     /// until it has answered, so closing the app part-way can't lose them.
-    fn save_pending(&self, durable: Durable) {
-        let Some(path) = self.pending_path() else { return };
+    fn save_pending(&self, durable: Durable) -> bool {
+        let Some(path) = self.pending_path() else { return false };
         let (sending, pending) = (self.sending.borrow(), self.pending.borrow());
         let held: Vec<&Pending> = sending.iter().chain(pending.iter()).collect();
-        write_pending(&path, &held, durable);
+        write_pending(&path, &held, durable)
     }
 
     /// "Like all" offline: the changes it held, written down once for the press.
-    pub(crate) fn save_pending_for_press(&self) {
-        self.save_pending(Durable::Flushed);
+    pub(crate) fn save_pending_for_press(&self) -> bool {
+        self.save_pending(Durable::Flushed)
     }
 
     /// Sends a change to the server, or keeps it for later when that isn't possible.
@@ -128,13 +132,14 @@ impl Controller {
     /// `submit`; offline, `save` false leaves writing it down to the caller, once for many
     /// (`save_pending_for_press`).
     pub(crate) fn submit_saving(self: &Rc<Self>, change: Pending, refused: impl FnOnce(&Rc<Controller>, String) + Send + 'static, save: bool) {
+        let observed = matches!(&change, Pending::Star { .. }).then(crate::journal::ActionTime::now).flatten();
         if self.is_offline() {
             // A like or a rating is the person's press, and waits for the disk; a play counted
             // is playback moving on, and doesn't (unless a like is waiting too: `write_pending`).
             let durable = if matches!(change, Pending::Played { .. }) { Durable::InPassing } else { Durable::Flushed };
-            self.pending.borrow_mut().push(change);
-            if save {
-                self.save_pending(durable);
+            self.pending.borrow_mut().push(change.clone());
+            if save && self.save_pending(durable) {
+                change.record(observed.as_ref());
             }
             return;
         }
@@ -142,14 +147,14 @@ impl Controller {
         self.request(
             move |client| sent.send(client),
             move |ctl, result| match result {
-                Ok(()) => {}
+                Ok(()) => change.record(observed.as_ref()),
                 // The server said no.
                 Err(error @ ApiError::Server { .. }) if !error.sign_in_refused() => refused(ctl, error.to_string()),
                 // It couldn't be asked: no connection, or a proxy answering in its place.
                 // (An answer from the network: in passing.)
                 Err(_) => {
-                    ctl.pending.borrow_mut().push(change);
-                    ctl.save_pending(Durable::InPassing);
+                    ctl.pending.borrow_mut().push(change.clone());
+                    if ctl.save_pending(Durable::InPassing) { change.record(observed.as_ref()); }
                     ctl.set_unreachable(true);
                 }
             },
@@ -230,8 +235,12 @@ impl Controller {
         if self.settings.borrow().offline == on {
             return;
         }
+        let observed = crate::journal::ActionTime::now();
         self.settings.borrow_mut().offline = on;
         self.save_settings();
+        if let Some(observed) = observed {
+            observed.record(serde_json::json!({"kind": "offline_switched", "offline_mode": on}));
+        }
         if let Some(client) = self.client() {
             client.set_offline(on);
         }

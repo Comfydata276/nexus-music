@@ -1430,6 +1430,13 @@ fn artist_extras(client: &Client, id: &str, page: &PageData, publish: &mut dyn F
     }
     let mut page = page.clone();
     page.songs = top;
+    for song in &mut page.songs {
+        for credit in song.artists.iter_mut().chain(&mut song.album_artists) {
+            if credit.id == id && credit.music_brainz_id.is_empty() {
+                credit.music_brainz_id.clone_from(&info.music_brainz_id);
+            }
+        }
+    }
     page.about = about;
     page.shelves.retain(|s| s.title != "Fans also like" && s.title != "Not in your library");
     let fans = (!similar.is_empty()).then(|| ShelfData { title: "Fans also like".into(), route: String::new(), wrap: false, cards: similar });

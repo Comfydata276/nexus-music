@@ -915,8 +915,12 @@ impl Controller {
             }
             match (result, wanted) {
                 (Ok(fetched), Some(_)) => {
+                    let first = !downloads.has(id);
                     downloads.batch_done += 1;
                     downloads.add(fetched.entry);
+                    if first && let Some(observed) = crate::journal::ActionTime::now() {
+                        observed.record(serde_json::json!({"kind": "download_added", "song_id": id}));
+                    }
                 }
                 // A go that was cancelled finished anyway. Its file goes, if this go made it
                 // and the song has not been asked for again or downloaded since.
@@ -1020,7 +1024,22 @@ impl Controller {
 
     /// Deletes these songs' saved copies, and stops any that are still on their way.
     pub fn remove_downloads(self: &Rc<Self>, ids: &[String]) {
+        let observed = crate::journal::ActionTime::now();
+        let kept: Vec<_> = if observed.is_some() {
+            let downloads = self.downloads.borrow();
+            let mut seen = HashSet::new();
+            ids.iter().filter(|id| downloads.has(id) && seen.insert(id.as_str())).collect()
+        } else {
+            Vec::new()
+        };
         self.downloads.borrow_mut().remove_many(ids);
+        if let Some(observed) = observed {
+            for id in kept {
+                if !self.downloads.borrow().has(id) {
+                    observed.record(serde_json::json!({"kind": "download_removed", "song_id": id}));
+                }
+            }
+        }
         self.cancel_downloads(ids);
     }
 

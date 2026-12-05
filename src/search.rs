@@ -640,7 +640,7 @@ mod library {
             songs: vec![Song {
                 id: "s1".into(),
                 title: "Une chanson — \"live\"".into(),
-                artists: vec![nexus_core::model::Credit { id: "ar1".into(), name: "Beyoncé".into() }],
+                artists: vec![nexus_core::model::Credit { id: "ar1".into(), name: "Beyoncé".into(), ..Default::default() }],
                 genres: vec![nexus_core::model::SongGenre { name: "Pop".into() }],
                 ..Default::default()
             }],

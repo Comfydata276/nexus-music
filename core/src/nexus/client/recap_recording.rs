@@ -28,7 +28,7 @@ pub enum RecapJournalDo {
     ResendAll { #[serde(serialize_with = "hex_id")] backend_id: BackendId, after: usize },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RecapStatus {
     pub account: JournalAccount,
     pub life: u64,

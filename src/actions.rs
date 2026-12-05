@@ -1322,10 +1322,15 @@ impl Controller {
                 }
                 let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
                 let label = name.clone();
+                let observed = crate::journal::ActionTime::now();
                 self.request(
                     move |client| client.create_playlist(&name, &ids).map(|playlist| (playlist, ids)),
                     move |ctl, result| match result {
                         Ok((playlist, ids)) => {
+                            if let Some(observed) = &observed {
+                                observed.playlist("playlist_created", &playlist.id, Some(&label), None);
+                                observed.playlist_songs("playlist_songs_added", &playlist.id, Some(&label), ids.iter().map(String::as_str));
+                            }
                             let at = chrono::Utc::now().timestamp();
                             ctl.change_added(move |added| {
                                 added.create(&playlist.id, &ids, at);
@@ -1348,10 +1353,15 @@ impl Controller {
                 }
                 let key = format!("playlist:{id}");
                 let page = Route::Playlist(id.clone());
+                let prior_name = self.listening_playlist_name(&id);
+                let observed = crate::journal::ActionTime::now();
                 self.request(
-                    move |client| client.rename_playlist(&id, &name),
+                    move |client| client.rename_playlist(&id, &name).map(|()| (id, name)),
                     move |ctl, result| match result {
-                        Ok(()) => {
+                        Ok((id, name)) => {
+                            if let Some(observed) = &observed {
+                                observed.playlist("playlist_renamed", &id, Some(&name), prior_name.as_deref());
+                            }
                             ctl.invalidate(&key);
                             ctl.reload_playlists();
                             if ctl.current_route() == Some(page) {
@@ -1368,10 +1378,15 @@ impl Controller {
     fn delete_playlist(self: &Rc<Self>, id: String) {
         let key = format!("playlist:{id}");
         let page = Route::Playlist(id.clone());
+        let name = self.listening_playlist_name(&id);
+        let observed = crate::journal::ActionTime::now();
         self.request(
-            move |client| client.delete_playlist(&id),
+            move |client| client.delete_playlist(&id).map(|()| id),
             move |ctl, result| match result {
-                Ok(()) => {
+                Ok(id) => {
+                    if let Some(observed) = &observed {
+                        observed.playlist("playlist_deleted", &id, name.as_deref(), None);
+                    }
                     ctl.invalidate(&key);
                     // (Back to the usual choices, on every device.)
                     ctl.choose(nexus_core::step::Change::Usual { key: key.clone() });
@@ -1432,13 +1447,9 @@ impl Controller {
     }
 
     fn add_songs_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>) {
-        let name = self
-            .playlists
-            .borrow()
-            .iter()
-            .find(|p| p.id == playlist_id)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "playlist".into());
+        let known_name = self.listening_playlist_name(&playlist_id);
+        let name = known_name.clone().unwrap_or_else(|| "playlist".into());
+        let observed = crate::journal::ActionTime::now();
         let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
         let key = format!("playlist:{playlist_id}");
         let page = Route::Playlist(playlist_id.clone());
@@ -1446,6 +1457,9 @@ impl Controller {
             move |client| client.add_to_playlist(&playlist_id, &ids).map(|()| (playlist_id, ids)),
             move |ctl, result| match result {
                 Ok((playlist_id, ids)) => {
+                    if let Some(observed) = &observed {
+                        observed.playlist_songs("playlist_songs_added", &playlist_id, known_name.as_deref(), ids.iter().map(String::as_str));
+                    }
                     let at = chrono::Utc::now().timestamp();
                     ctl.change_added(move |added| {
                         added.record(&playlist_id, &ids, at);
@@ -1685,12 +1699,16 @@ impl Controller {
 
     /// Likes or unlikes these songs. Unliked songs leave the Liked songs page if it's showing.
     fn set_song_stars(self: &Rc<Self>, ids: Vec<String>, starred: bool) {
+        let offline = self.is_offline();
+        let observed = offline.then(crate::journal::ActionTime::now).flatten();
         for id in &ids {
             self.star_saving("id", id.clone(), starred, false);
         }
         // Offline, what "Like all" holds is written down once for the press, not once a song.
-        if self.is_offline() && !ids.is_empty() {
-            self.save_pending_for_press();
+        if offline && !ids.is_empty() && self.save_pending_for_press()
+            && let Some(observed) = observed
+        {
+            for id in &ids { observed.star("id", id, starred); }
         }
         if starred || ids.is_empty() || !self.page.borrow().liked_songs {
             return;

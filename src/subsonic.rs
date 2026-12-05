@@ -902,7 +902,12 @@ impl Client {
     }
 
     pub fn album(&self, id: &str) -> ApiResult<Album> {
-        self.call("getAlbum", &[("id", id)], Some("album"))
+        let mut album: Album = self.call("getAlbum", &[("id", id)], Some("album"))?;
+        for song in &mut album.songs {
+            if song.album_artists.is_empty() { song.album_artists.clone_from(&album.artists); }
+            if song.album_music_brainz_id.is_empty() { song.album_music_brainz_id.clone_from(&album.music_brainz_id); }
+        }
+        Ok(album)
     }
 
     pub fn artists(&self) -> ApiResult<Vec<Artist>> {

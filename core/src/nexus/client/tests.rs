@@ -4343,3 +4343,21 @@ fn recap_enabled_legacy_lane_retries_a_deferred_row_before_marking_drained() {
     let out = rig.events_read(read, 1, vec![]);
     assert!(read_asked(&out).is_none());
 }
+
+#[test]
+fn recap_notice_is_queried_after_a_fresh_password_sign_in() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.start(Kept::default());
+    rig.happen(Happened::Recap(RecapInput::Enable));
+    let hello = ask_to(&rig.sign_in_press(), proto::HELLO).id;
+    let out = rig.reply(hello, recap_hello());
+    let ask = ask_to(&out, account::SIGN_IN).id;
+    let out = rig.reply(ask, done(SignedIn {
+        session: Session::from_bytes(SESSION), session_id: SessionId::new(SESSION_ID).unwrap(), sign_out: revoke(),
+        person: person(), device: DeviceId::new(3).unwrap(), restore: 1,
+        music: MusicLoginResult::Login(login(4)), notice: Notice::recording_at(3),
+    }, receipt(4)));
+    let notice = ask_to(&out, ev::recap::NOTICE_PATH).id;
+    rig.reply(notice, recap_notice(0, 1));
+    assert_eq!(rig.client.recap_status().unwrap().notice, Some(Notice::RECAP_TEXT));
+}

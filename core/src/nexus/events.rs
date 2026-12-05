@@ -1138,6 +1138,10 @@ pub struct RemoveFiles {
 /// answered file as settled, with the same age and byte limits as files all taken.
 /// On restore use [`Outcome::should_send`] to mark taken events waiting again.
 pub fn remove_files(files: &[KeptFile], life: u64, now_ms: u64) -> RemoveFiles {
+    remove_files_except(files, life, now_ms, |_| false)
+}
+
+fn remove_files_except(files: &[KeptFile], life: u64, now_ms: u64, active: impl Fn(usize) -> bool) -> RemoveFiles {
     let mut waiting = 0u128;
     let mut taken = 0u128;
     for file in files.iter().filter(|file| file.life == life && file.events > 0) {
@@ -1149,6 +1153,7 @@ pub fn remove_files(files: &[KeptFile], life: u64, now_ms: u64) -> RemoveFiles {
     }
     let mut plan = RemoveFiles { remove: Vec::new(), dropped: 0 };
     for (index, file) in files.iter().enumerate() {
+        if active(index) { continue; }
         if file.life != life || file.events == 0 {
             plan.remove.push(index);
         } else if file.pending == 0 {

@@ -1354,7 +1354,17 @@ impl Controller {
                             && !song.queued && !pb.journal_autoplay.contains(&song.id);
                         let route = if from_source { &pb.source } else { "" };
                         let origin = pb.journal_from.as_ref().filter(|_| from_source);
-                        journal::started(token, song, route, origin, pb.position, pb.listened);
+                        let linked_route = (journal::recording_recap() && from_source)
+                            .then(|| pb.link_source.as_ref().map(SourceList::route_key)).flatten();
+                        let route = linked_route.as_deref().unwrap_or(route);
+                        let facts = journal::recording_recap().then(|| journal::StartPlayer {
+                            source_name: if from_source { &pb.context } else { "" },
+                            source_route: route,
+                            offline_mode: self.settings.borrow().offline,
+                            shuffle: pb.shuffle,
+                            repeat: pb.repeat,
+                        });
+                        journal::started(token, song, route, origin, pb.position, pb.listened, facts);
                         if !pb.playing {
                             // Output already advanced before this pause reached the window.
                             journal::pause(true);
@@ -2574,6 +2584,7 @@ impl Controller {
             let mut pb = self.playback.borrow_mut();
             pb.journal_autoplay.clear();
             pb.journal_from = None;
+            pb.journal_generation = journal::generation();
             pb.origins = vec![None; songs.len()];
             pb.source.clear();
             pb.source_list.clear();

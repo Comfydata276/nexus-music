@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::config::clear_leftovers;
 
-use super::{Account, Counters, Message, Observed, Scope, events, new_id, now_ms, reader::{ChangeRequest, Update, Waiting}};
+use super::{Account, Counters, Message, Observed, RecapObservation, Scope, events, local_time, new_id, now_ms, reader::{ChangeRequest, Update, Waiting}};
 use events::{EventId, FileTail, JournalFile, KeptFile, Kind, Loss, LossCounts, Record, Stopped, continuation::Continuation};
+
+pub(super) mod recap_lane;
 
 const RESERVATION: u64 = 64;
 const POLL: Duration = Duration::from_millis(150);
@@ -130,6 +132,10 @@ struct Current {
     numbers: Vec<u64>,
     files: Vec<KeptFile>,
     first_waiting: Vec<Option<u64>>,
+    oldest_at_ms: Vec<u64>,
+    latest_start_at: Option<u64>,
+    recap: recap_lane::Lane,
+    opened: Option<(EventId, u64)>,
     can_append: bool,
     continuation: Continuation,
 }
@@ -300,6 +306,28 @@ fn remove(path: &Path) -> io::Result<()> {
     })
 }
 
+fn append_flushed(path: &Path, bytes: &[u8], previous: u64) -> io::Result<bool> {
+    let started = Instant::now();
+    let mut output = OpenOptions::new().append(true).open(path)?;
+    if let Err(error) = output.write_all(bytes) {
+        return if output.metadata().is_ok_and(|metadata| metadata.len() == previous) {
+            Err(error)
+        } else {
+            Ok(false)
+        };
+    }
+    if output.sync_data().is_err() { return Ok(false); }
+    crate::config::flushed(path, started);
+    Ok(true)
+}
+
+fn attach_local(value: &mut serde_json::Value, time: events::recap::LocalTime) {
+    let mut local = serde_json::Map::new();
+    if let Some(offset) = time.offset_min { local.insert("offset_min".into(), offset.into()); }
+    if let Some(zone) = time.zone { local.insert("zone".into(), zone.into()); }
+    if !local.is_empty() { value["local"] = local.into(); }
+}
+
 fn retention(directory: &JournalDirectory, life: u64) -> io::Result<events::RemoveFiles> {
     let mut files = Vec::new();
     for number in directory.numbers()? {
@@ -330,7 +358,8 @@ impl Writer {
             state.reserved = kept_high_water(&root)?;
         }
         let mut writer = Self {
-            root, sequence: state.reserved, prior_line_full: state.loss.line_full, state, persisted_drops: 0,
+            sequence: state.reserved.max(recap_lane::high_water(&root)?),
+            root, prior_line_full: state.loss.line_full, state, persisted_drops: 0,
             current: None, recovered: HashSet::new(), resumed: None,
         };
         writer.complete_change()?;
@@ -393,7 +422,8 @@ impl Writer {
     }
 
     fn next_sequence(&mut self) -> io::Result<u64> {
-        let sequence = events::next_sequence(self.sequence).ok_or_else(|| invalid(()))?;
+        let sequence = events::recap::next_journal_sequence(Some(self.sequence), None)
+            .ok_or_else(|| invalid(()))?;
         if sequence > self.state.reserved {
             // Reserve before using any number, even if the last event is later pruned.
             self.save(State {
@@ -422,11 +452,13 @@ impl Writer {
         }
         let continuation = directory.read_continuation().filter(|saved| saved.life == scope.life)
             .map(|saved| saved.play).unwrap_or_default();
+        let recover = !self.recovered.contains(&scope);
+        let (recap, recap_rows) = recap_lane::Lane::scan(&self.root, scope, recover)?;
         let mut current = Current {
             scope, directory, numbers: Vec::new(), files: Vec::new(),
-            first_waiting: Vec::new(), can_append: false, continuation,
+            first_waiting: Vec::new(), oldest_at_ms: Vec::new(), recap,
+            opened: None, can_append: false, continuation, latest_start_at: None,
         };
-        let recover = !self.recovered.contains(&scope);
         if recover {
             current.directory.clear_leftovers();
         }
@@ -448,12 +480,16 @@ impl Writer {
             let final_at_ms = outcomes.values().map(|settled| settled.at_ms()).max();
             current.numbers.push(number);
             current.first_waiting.push(first);
+            current.oldest_at_ms.push(file.events.first().map_or(0, |row| row.record().at_ms()));
             current.files.push(KeptFile {
                 life: file.life, bytes: bytes as u64, events: file.events.len() as u64,
                 pending, final_at_ms,
             });
             if file.life == scope.life {
                 for row in &file.events {
+                    if matches!(row.record().kind(), Kind::Start { .. }) {
+                        current.latest_start_at = Some(row.record().at_ms());
+                    }
                     current.continuation.observe(row);
                 }
                 if recover {
@@ -463,27 +499,53 @@ impl Writer {
         }
         // Compute recovery before pruning, so removing an old file containing a stop
         // cannot turn a previously closed start into an open one.
-        let mut open = events::open_starts(recover_files.iter().flat_map(|file| &file.events));
         if recover {
-            // The latest play can span several app runs or a pruned segment.
-            // Its ordered snapshot supplies the current open or closed state.
-            if let Some(last) = current.continuation.latest() {
-                open.retain(|start| *start != last);
+            let legacy: Vec<_> = recover_files.iter().flat_map(|file| &file.events).collect();
+            let switched = current.recap.switched(scope.life);
+            let open = if switched {
+                events::recap::open_starts_with_snapshots(legacy.iter().copied(), &recap_rows,
+                    [Some(&current.continuation), Some(&current.recap.continuation)])
+            } else {
+                let mut open = events::open_starts(legacy.iter().copied());
+                if let Some(last) = current.continuation.latest() { open.retain(|start| *start != last); }
+                open.extend(current.continuation.open());
+                open
+            };
+            let position = read_json::<Checkpoint>(&current.directory.checkpoint()).ok().flatten()
+                .filter(|saved| saved.life == scope.life).map(|saved| (saved.start, saved.position));
+            let measured = read_json::<events::recap::Checkpoint>(&current.recap.checkpoint()).ok().flatten();
+            for start in open {
+                let id = new_id().ok_or_else(|| io::Error::other("journal id unavailable"))?;
+                let at = now_ms();
+                let result = if switched {
+                    let opens = |row: &events::Placed| {
+                        match row.record().kind() {
+                            Kind::Start { .. } => row.record().id() == start,
+                            Kind::Resume { start: id, .. } => *id == start,
+                            _ => false,
+                        }
+                    };
+                    let last_open = legacy.iter().copied().chain(recap_rows.iter().filter_map(|row| row.ordinary()))
+                        .filter(|row| opens(row)).max_by_key(|row| (row.record().at_ms(), row.sequence()))
+                        .map_or(0, events::Placed::sequence);
+                    let saved = measured.filter(|checkpoint| checkpoint.start == start && checkpoint.life == scope.life
+                        && (last_open == 0 || checkpoint.opened == last_open));
+                    let stop = if saved.is_some() {
+                        events::recap::recovered_stop(start, scope.life, saved.unwrap().opened, saved, id, at)
+                    } else {
+                        events::end_open_start(start, position, id, at)
+                    }.map_err(invalid)?;
+                    self.append_recap(&mut current, stop, Some(RecapObservation { local: local_time(at), start: None }))
+                } else {
+                    let stop = events::end_open_start(start, position, id, at).map_err(invalid)?;
+                    self.append(&mut current, stop)
+                }?;
+                if !result {
+                    return Err(io::Error::other("could not confirm the recovery append"));
+                }
             }
-            open.extend(current.continuation.open());
         }
-        let position = read_json::<Checkpoint>(&current.directory.checkpoint()).ok().flatten()
-            .filter(|saved| saved.life == scope.life)
-            .map(|saved| (saved.start, saved.position));
         self.prune(&mut current)?;
-        for start in open {
-            let id = new_id().ok_or_else(|| io::Error::other("journal id unavailable"))?;
-            let stop = events::end_open_start(start, position, id, now_ms()).map_err(invalid)?;
-            if !self.append(&mut current, stop)? {
-                return Err(io::Error::other("could not confirm the recovery append"));
-            }
-            self.prune(&mut current)?;
-        }
         self.recovered.insert(scope);
         self.current = Some(current);
         Ok(())
@@ -507,26 +569,16 @@ impl Writer {
             )?;
             current.numbers.push(sequence);
             current.first_waiting.push(Some(sequence));
+            current.oldest_at_ms.push(at);
             current.files.push(KeptFile {
                 life: current.scope.life, bytes: append.bytes.len() as u64, events: 1,
                 pending: 1, final_at_ms: Some(at),
             });
             current.can_append = true;
         } else if let (Some(&number), Some(file)) = (current.numbers.last(), current.files.last_mut()) {
-            let path = current.directory.journal(number);
-            let started = Instant::now();
-            let mut output = OpenOptions::new().append(true).open(&path)?;
-            if let Err(error) = output.write_all(&append.bytes) {
-                return if output.metadata().is_ok_and(|metadata| metadata.len() == file.bytes) {
-                    Err(error)
-                } else {
-                    Ok(false)
-                };
-            }
-            if output.sync_data().is_err() {
+            if !append_flushed(&current.directory.journal(number), &append.bytes, file.bytes)? {
                 return Ok(false);
             }
-            crate::config::flushed(&path, started);
             if let Some(first) = current.first_waiting.last_mut() {
                 first.get_or_insert(sequence);
             }
@@ -535,24 +587,80 @@ impl Writer {
             file.pending += 1;
             file.final_at_ms = Some(at);
         }
+        if matches!(event.record().kind(), Kind::Start { .. }) { current.latest_start_at = Some(at); }
         current.continuation.observe(&event);
+        Self::opened(current, &event);
+        Ok(true)
+    }
+
+    fn opened(current: &mut Current, event: &events::Placed) {
+        match event.record().kind() {
+            Kind::Start { .. } => current.opened = Some((event.record().id(), event.sequence())),
+            Kind::Resume { start, .. } => current.opened = Some((*start, event.sequence())),
+            Kind::Stop { start, .. } if current.opened.is_some_and(|(open, _)| open == *start) =>
+                current.opened = None,
+            _ => {}
+        }
+    }
+
+    fn append_recap(&mut self, current: &mut Current, record: Record, observation: Option<RecapObservation>) -> io::Result<bool> {
+        let sequence = self.next_sequence()?;
+        let placed = record.place(sequence).map_err(invalid)?;
+        let RecapObservation { local, start } = observation.unwrap_or(RecapObservation {
+            local: events::recap::LocalTime::default(), start: None,
+        });
+        let row = if matches!(placed.record().kind(), Kind::Start { .. }) {
+            let mut facts = start.map(|facts| *facts).unwrap_or_default();
+            facts.local = local;
+            events::recap::Row::start(&placed, facts).map_err(invalid)?
+        } else {
+            let mut value = serde_json::to_value(&placed).map_err(invalid)?;
+            if matches!(placed.record().kind(), Kind::Stop { duration_ms: Some(0), .. }) {
+                value["event"]["duration_ms"] = serde_json::Value::Null;
+            }
+            attach_local(&mut value, local);
+            events::recap::Row::read(&serde_json::to_vec(&value).map_err(invalid)?).map_err(invalid)?
+        };
+        if !current.recap.append(current.scope.life, &row)? { return Ok(false); }
+        Self::opened(current, &placed);
+        if row.close_legacy_play(&mut current.continuation) {
+            current.directory.keep_continuation(current.scope.life, &current.continuation)?;
+        }
+        if let Kind::Stop { start, .. } = placed.record().kind()
+            && read_json::<events::recap::Checkpoint>(&current.recap.checkpoint()).ok().flatten()
+                .is_some_and(|point| point.start == *start)
+        {
+            remove(&current.recap.checkpoint())?;
+        }
         Ok(true)
     }
 
     fn prune(&mut self, current: &mut Current) -> io::Result<()> {
-        let plan = events::remove_files(&current.files, current.scope.life, now_ms());
-        if !plan.remove.is_empty() {
+        let now = now_ms();
+        if current.files.last().is_some_and(|file| file.pending == 0
+            && file.final_at_ms.and_then(|at| now.checked_sub(at)).is_some_and(|age| age >= events::KEEP_MS))
+        {
+            current.can_append = false;
+        }
+        current.recap.seal_expired(now);
+        let legacy: Vec<_> = current.files.iter().zip(&current.oldest_at_ms).enumerate().map(|(index, (file, time))|
+            events::recap::JournalSegment {
+                file: *file, oldest_at_ms: *time, active: current.can_append && index + 1 == current.files.len(),
+            }
+        ).collect();
+        let mut plan = events::recap::retention(&legacy, &current.recap.segments(), current.scope.life, now);
+        if !plan.legacy.is_empty() || !plan.recap.is_empty() {
             current.directory.keep_continuation(current.scope.life, &current.continuation)?;
-            let files = plan.remove.iter().map(|&index| current.numbers[index]).collect();
+            let files = plan.legacy.iter().map(|&index| current.numbers[index]).collect();
             self.change(current.scope.account, Change::Remove(files), Some((Loss::FilesFull, plan.dropped)), 0)?;
-            for index in plan.remove.into_iter().rev() {
-                if index + 1 == current.files.len() {
-                    current.can_append = false;
-                }
+            plan.legacy.sort_unstable();
+            for index in plan.legacy.into_iter().rev() {
                 current.files.remove(index);
                 current.numbers.remove(index);
                 current.first_waiting.remove(index);
+                current.oldest_at_ms.remove(index);
             }
+            current.recap.prune(current.scope.life, plan.recap)?;
         }
         Ok(())
     }
@@ -563,6 +671,13 @@ impl Writer {
     }
 
     fn event_kind(&mut self, current: &Current, id: EventId, observation: Observed) -> Option<Kind> {
+        let play = if current.recap.continuation.latest().is_some()
+            && (current.latest_start_at.is_none() || current.recap.latest_start_at >= current.latest_start_at)
+        {
+            &current.recap.continuation
+        } else {
+            &current.continuation
+        };
         match observation {
             Observed::Event(mut kind) => {
                 match &mut kind {
@@ -574,14 +689,15 @@ impl Writer {
             }
             Observed::RestoredStart(kind) => {
                 let Kind::Start { song_id, position_ms, .. } = &kind else { return None };
-                let Some(start) = current.continuation.for_song(song_id) else { return Some(kind); };
+                let Some(start) = play.for_song(song_id) else { return Some(kind); };
                 self.resumed = Some(Resumed { scope: current.scope, offered: id, start });
                 Some(Kind::Resume { start, position_ms: *position_ms })
             }
-            Observed::EndRestored(place) => current.continuation.for_song(&place.song_id).map(|start| Kind::Stop {
+            Observed::EndRestored(place) => play.for_song(&place.song_id).map(|start| Kind::Stop {
                 start, position_ms: Some(place.position_ms), duration_ms: Some(place.duration_ms),
                 heard_ms: Some(0), why: Stopped::Stopped,
             }),
+            Observed::Actions(_) => None,
         }
     }
 
@@ -595,12 +711,38 @@ impl Writer {
                     return Ok(());
                 }
                 let Some(mut current) = self.current.take() else { return Err(invalid(())) };
-                let Some(kind) = self.event_kind(&current, observation.id, observation.kind) else {
-                    self.current = Some(current);
-                    return Ok(());
+                let using_recap = current.recap.choose(scope.life, observation.recap.is_some())?;
+                let result = match observation.kind {
+                    Observed::Actions(actions) if using_recap => {
+                        let mut finished = true;
+                        for (index, action) in actions.into_iter().enumerate() {
+                            let id = if index == 0 { observation.id } else { new_id().ok_or_else(|| invalid(()))? };
+                            let sequence = self.next_sequence()?;
+                            let mut value = serde_json::json!({
+                                "id": id, "sequence": sequence, "at_ms": observation.at, "event": action,
+                            });
+                            if let Some(facts) = &observation.recap { attach_local(&mut value, facts.local.clone()); }
+                            let row = events::recap::Row::read(&serde_json::to_vec(&value).map_err(invalid)?).map_err(invalid)?;
+                            if !current.recap.append(scope.life, &row)? {
+                                finished = false;
+                                break;
+                            }
+                            self.prune(&mut current)?;
+                        }
+                        Ok(finished)
+                    }
+                    observed => {
+                        let Some(kind) = self.event_kind(&current, observation.id, observed) else {
+                            self.current = Some(current);
+                            return Ok(());
+                        };
+                        let record = Record::new(observation.id, observation.at, kind).map_err(invalid);
+                        record.and_then(|record| {
+                            if using_recap { self.append_recap(&mut current, record, observation.recap) }
+                            else { self.append(&mut current, record) }
+                        })
+                    }
                 };
-                let record = Record::new(observation.id, observation.at, kind).map_err(invalid);
-                let result = record.and_then(|record| self.append(&mut current, record));
                 // On an uncertain write, rescan rather than append after a torn line.
                 if matches!(result, Ok(true)) && self.prune(&mut current).is_ok() {
                     self.current = Some(current);
@@ -608,6 +750,21 @@ impl Writer {
                 result.map(drop)
             }
             Message::Wake => Ok(()),
+            Message::RecapCheckpoint(scope, active) => {
+                if !self.activate_current_life(scope)? { return Ok(()); }
+                let active = active.map(|(start, position, heard)| (self.resolved_start(scope, start), position, heard));
+                let current = self.current.as_mut().ok_or_else(|| invalid(()))?;
+                current.recap.choose(scope.life, true)?;
+                if let (Some((start, position_ms, heard_ms)), Some((open, opened))) = (active, current.opened)
+                    && start == open
+                {
+                    let checkpoint = events::recap::Checkpoint {
+                        life: scope.life, start, opened, position_ms, heard_ms: Some(heard_ms),
+                    };
+                    write_json(&current.recap.checkpoint(), &checkpoint)?;
+                }
+                Ok(())
+            }
             Message::Checkpoint(scope, start, position) => {
                 if let Some(current) = self.current.as_ref().filter(|current| current.scope == scope) {
                     write_json(&current.directory.checkpoint(), &Checkpoint {
@@ -641,7 +798,8 @@ impl Writer {
         Some(Waiting {
             scope: current.scope,
             pending: current.files.iter().map(|file| file.pending).sum(),
-            from: current.first_waiting.iter().filter_map(|first| *first).next().unwrap_or_default(),
+            from: current.first_waiting.iter().find_map(|first| *first).unwrap_or_default(),
+            recap: false,
         })
     }
 
@@ -658,6 +816,38 @@ impl Writer {
                 }
             }
             Update::Settle(scope, ref ids, outcome) => self.settle(scope, ids, outcome)?,
+            Update::RecapSettle(scope, ref ids, outcome) => {
+                let count = if let Some(current) = self.current.as_mut().filter(|current| current.scope == scope) {
+                    current.recap.settle(scope, ids, outcome)?
+                } else {
+                    recap_lane::Lane::scan(&self.root, scope, false)?.0.settle(scope, ids, outcome)?
+                };
+                if count != 0 && outcome.outcome() == events::Outcome::Refused {
+                    let mut state = self.state.clone();
+                    state.loss.add(Loss::Refused, count);
+                    self.save(state)?;
+                }
+            }
+            Update::RecapLifeMoved(scope) => {
+                // The legacy lifecycle effect has installed the new life first.
+                let directory = JournalDirectory::new(&self.root, scope.account);
+                if read_json::<u64>(&directory.life())? != Some(scope.life) { return Ok(()); }
+                if self.current.as_ref().is_some_and(|current| current.scope == scope) {
+                    let mut current = self.current.take().unwrap();
+                    self.prune(&mut current)?;
+                    self.current = Some(current);
+                } else {
+                    recap_lane::Lane::scan(&self.root, scope, false)?.0.retire_old_lives(scope.life)?;
+                }
+            }
+            Update::RecapResendAll(backend) => {
+                recap_lane::resend(&self.root, backend)?;
+                if let Some(current) = &mut self.current
+                    && current.scope.account.backend == backend
+                {
+                    current.recap = recap_lane::Lane::scan(&self.root, current.scope, false)?.0;
+                }
+            }
             Update::ResendAll(backend) => {
                 self.complete_resend()?;
                 self.save(State { resending: Some(backend), ..self.state.clone() })?;
@@ -804,9 +994,10 @@ struct QueuedChange {
 fn changes_overlap(first: &Update, second: &Update) -> bool {
     fn target(update: &Update) -> Option<([u8; 16], Option<u64>)> {
         match *update {
-            Update::Settle(scope, ..) | Update::LifeMoved(scope) =>
+            Update::Settle(scope, ..) | Update::LifeMoved(scope)
+            | Update::RecapSettle(scope, ..) | Update::RecapLifeMoved(scope) =>
                 Some((scope.account.backend, Some(scope.account.number))),
-            Update::ResendAll(backend) => Some((backend, None)),
+            Update::ResendAll(backend) | Update::RecapResendAll(backend) => Some((backend, None)),
             Update::ScopeChanged(_) => None,
         }
     }
@@ -852,7 +1043,7 @@ pub(super) fn run(
     root: PathBuf,
     line: Receiver<Message>,
     updates: Receiver<ChangeRequest>,
-    current_waiting: Arc<Mutex<Option<Waiting>>>,
+    current_waiting: Arc<Mutex<VecDeque<Waiting>>>,
     counters: &Counters,
 ) {
     let mut writer = Writer::open(root.clone()).ok();
@@ -880,7 +1071,7 @@ pub(super) fn run(
                 visible = scope;
                 dirty = true;
                 if let Ok(mut waiting) = current_waiting.lock() {
-                    *waiting = None;
+                    waiting.clear();
                 }
             } else {
                 queued_updates.push_back(QueuedChange { request, retry: Retry::default() });
@@ -915,8 +1106,9 @@ pub(super) fn run(
                 }
             }
 
-            if let Ok(message @ (Message::Event(scope, _) | Message::Checkpoint(scope, ..))) = message {
+            if let Ok(message @ (Message::Event(scope, _) | Message::Checkpoint(scope, ..) | Message::RecapCheckpoint(scope, ..))) = message {
                 let event = matches!(message, Message::Event(..));
+                let changed_form = matches!(message, Message::RecapCheckpoint(..));
                 let ready = recording.as_ref().is_none_or(|(account, retry)| *account != scope || retry.ready(now));
                 if writer.recovery_pending() || !ready {
                     if event {
@@ -934,7 +1126,7 @@ pub(super) fn run(
                 } else {
                     recording = recording.filter(|(account, _)| *account != scope);
                 }
-                dirty |= event;
+                dirty |= event || changed_form;
             }
 
             if !writer.recovery_pending() && visible.is_some() && last_retention.elapsed() >= Duration::from_secs(60) {
@@ -977,7 +1169,16 @@ pub(super) fn run(
                     dirty = false;
                 }
                 if let Ok(mut waiting) = current_waiting.lock() {
-                    *waiting = writer.waiting().filter(|waiting| Some(waiting.scope) == visible);
+                    waiting.clear();
+                    if let Some(legacy) = writer.waiting().filter(|waiting| Some(waiting.scope) == visible) {
+                        let scope = legacy.scope;
+                        waiting.push_back(legacy);
+                        if let Some(current) = &writer.current
+                            && current.recap.switched(scope.life)
+                        {
+                            waiting.push_back(current.recap.waiting(scope));
+                        }
+                    }
                 }
                 last_notice = Some(Instant::now());
             }
@@ -1028,13 +1229,13 @@ mod tests {
     }
 
     fn observation(id: u8, kind: Kind) -> Observation {
-        Observation { id: EventId::from_bytes([id; 16]), at: 100, kind: Observed::Event(kind) }
+        Observation { id: EventId::from_bytes([id; 16]), at: 100, kind: Observed::Event(kind), recap: None }
     }
 
     fn recorded(observation: Observed) -> Kind {
         match observation {
             Observed::Event(kind) | Observed::RestoredStart(kind) => kind,
-            Observed::EndRestored(_) => panic!("expected an observation with a journal event"),
+            Observed::EndRestored(_) | Observed::Actions(_) => panic!("expected an observation with a journal event"),
         }
     }
 
@@ -1258,7 +1459,7 @@ mod tests {
         let (update, updates) = mpsc::channel();
         let (finished, receipt) = mpsc::channel();
         let root = folder.0.clone();
-        let waiting = Arc::new(Mutex::new(None));
+        let waiting = Arc::new(Mutex::new(VecDeque::new()));
         let counters = Arc::new(Counters::default());
         let worker = counters.clone();
         update.send(ChangeRequest {
@@ -1543,4 +1744,96 @@ mod tests {
             assert!(read(&folder.0, scope, 0, 8, usize::MAX).is_empty());
         }
     }
+    fn recap_rows(root: &Path, scope: Scope) -> Vec<events::recap::Row> {
+        let directory = recap_lane::directory(root, scope.account);
+        directory.numbers().unwrap().into_iter()
+            .filter_map(|file| recap_lane::read(&directory, file).unwrap().1)
+            .filter(|file| file.life == scope.life)
+            .flat_map(|file| file.rows).collect()
+    }
+
+    #[test]
+    fn recap_switch_leaves_legacy_bytes_and_uses_the_next_number_for_a_new_start() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(42, 1, 1);
+        let mut writer = Writer::open(root.clone()).unwrap();
+        writer.handle(Message::Event(scope, open(1))).unwrap();
+        assert!(!recap_lane::root_at(&root).exists());
+        let directory = JournalDirectory::new(&root, scope.account);
+        let old = fs::read(directory.journal(1)).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        let mut listening = start(2);
+        listening.recap = Some(RecapObservation {
+            local: events::recap::LocalTime { offset_min: Some(600), zone: Some("Windows: E. Australia Standard Time".into()) },
+            start: Some(Box::new(events::recap::StartFacts {
+                shuffle: Some(false), album_id: Some("fixture-album".into()), ..Default::default()
+            })),
+        });
+        writer.handle(Message::Event(scope, listening)).unwrap();
+        assert_eq!(fs::read(directory.journal(1)).unwrap(), old);
+        let rows = recap_rows(&root, scope);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].sequence(), 2);
+        let value = serde_json::from_str::<serde_json::Value>(rows[0].original()).unwrap();
+        assert_eq!(value["local"]["offset_min"], 600);
+        assert_eq!(value["event"]["album_id"], "fixture-album");
+        assert_eq!(value["event"]["shuffle"], false);
+        assert!(directory.read_continuation().is_none());
+        assert_eq!(writer.current.as_ref().unwrap().continuation.latest(), None);
+    }
+
+    #[test]
+    fn a_mid_song_switch_recovers_heard_time_once_and_closes_the_shipped_snapshot() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(43, 1, 1);
+        let mut writer = Writer::open(root.clone()).unwrap();
+        let first = start(1);
+        let id = first.id;
+        writer.handle(Message::Event(scope, first)).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, Some((id, 4010, 3910)))).unwrap();
+        drop(writer);
+
+        for _ in 0..2 {
+            let mut next = Writer::open(root.clone()).unwrap();
+            next.activate_current_life(scope).unwrap();
+            let rows = recap_rows(&root, scope);
+            assert_eq!(rows.len(), 1);
+            assert!(matches!(rows[0].ordinary().unwrap().record().kind(), Kind::Stop {
+                start, position_ms: Some(4010), heard_ms: Some(3910), why: Stopped::Unknown, ..
+            } if *start == id));
+            let directory = JournalDirectory::new(&root, scope.account);
+            let saved = directory.read_continuation().unwrap();
+            assert_eq!(saved.play.latest(), Some(id));
+            assert_eq!(saved.play.open(), None);
+            assert_eq!(read(&root, scope, 0, usize::MAX, usize::MAX).len(), 1);
+        }
+    }
+
+    #[test]
+    fn recap_receipts_and_put_back_only_change_their_own_journal() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(44, 1, 1);
+        let mut writer = Writer::open(root.clone()).unwrap();
+        let legacy = open(1);
+        let legacy_id = legacy.id;
+        writer.handle(Message::Event(scope, legacy)).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        let recap = open(2);
+        let recap_id = recap.id;
+        writer.handle(Message::Event(scope, recap)).unwrap();
+        writer.update(&Update::Settle(scope, vec![legacy_id], Settlement::Taken(10))).unwrap();
+        writer.update(&Update::RecapSettle(scope, vec![recap_id], Settlement::Taken(11))).unwrap();
+        assert_eq!(writer.waiting().unwrap().pending, 0);
+        assert_eq!(writer.current.as_ref().unwrap().recap.waiting(scope).pending, 0);
+        writer.update(&Update::RecapResendAll(scope.account.backend)).unwrap();
+        assert_eq!(writer.waiting().unwrap().pending, 0);
+        assert_eq!(writer.current.as_ref().unwrap().recap.waiting(scope).pending, 1);
+        writer.update(&Update::ResendAll(scope.account.backend)).unwrap();
+        assert_eq!(writer.waiting().unwrap().pending, 1);
+        assert_eq!(writer.current.as_ref().unwrap().recap.waiting(scope).pending, 1);
+    }
+
 }

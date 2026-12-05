@@ -6,19 +6,20 @@ use super::{EVENT_LIMIT, Kind, Placed, Row, Wrong, clean_display_text};
 
 const LABEL_BYTES: usize = 200;
 
+#[derive(Clone)]
 pub struct Credit {
     pub id: Option<String>,
     pub name: String,
     pub mbid: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LocalTime {
     pub offset_min: Option<i16>,
     pub zone: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StartFacts {
     pub local: LocalTime,
     pub artists: Vec<Credit>,
@@ -46,7 +47,8 @@ impl Row {
     pub fn start(placed: &Placed, facts: StartFacts) -> Result<Self, Wrong> {
         if !matches!(placed.record().kind(), Kind::Start { .. }) { return Err(Wrong::Field); }
         let mut value = serde_json::to_value(placed).map_err(|_| Wrong::Form)?;
-        value["event"]["from"] = start_source(&value["event"]["from"], &facts);
+        let source = start_source(&value["event"]["from"], &facts);
+        if !source.is_null() { value["event"]["from"] = source; }
         let event = &mut value["event"];
         put(event, "album_id", facts.album_id.and_then(opaque_id));
         put(event, "release_year", facts.release_year.filter(|year| (1..=9999).contains(year)));
@@ -106,7 +108,9 @@ fn start_source(existing: &Value, facts: &StartFacts) -> Value {
         source = json!({"kind": "downloads"});
         put(&mut source, "id", facts.downloads_id.clone().and_then(opaque_id));
     }
-    put(&mut source, "name", facts.source_name.clone().and_then(|name| label(name, LABEL_BYTES)));
+    if source.is_object() {
+        put(&mut source, "name", facts.source_name.clone().and_then(|name| label(name, LABEL_BYTES)));
+    }
     source
 }
 

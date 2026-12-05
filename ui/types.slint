@@ -191,6 +191,12 @@ export global App {
     // whole, over the window, until the person presses OK (W7c item 10). Empty: none.
     in-out property <string> nexus-notice;
     callback notice-seen();
+    in-out property <bool> recap-open;
+    in property <string> recap-title;
+    in property <string> recap-text;
+    in property <bool> recap-accepting;
+    callback recap-accept();
+    callback recap-later();
     in property <string> requests-upgrade;
     in property <string> requests-upgrade-title;
     callback requests-upgrade-seen();
@@ -694,6 +700,9 @@ export global Settings {
     // sentence about the music sign-in when there is one.
     in property <string> nexus-row;
     in property <string> nexus-live;
+    in property <bool> recap-notice-pending;
+    in property <bool> listening-history-full;
+    callback read-recap-notice();
     in property <string> nexus-who;
     // The same account as Connect names it: the email, or the name when there is none.
     in property <string> nexus-signed-in-as;

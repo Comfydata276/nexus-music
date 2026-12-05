@@ -2836,6 +2836,22 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
+                        if App.nexus-signed-in && Settings.recap-notice-pending: SettingRow {
+                            title: "Listening history recording notice";
+                            TextButton {
+                                keyboard: true;
+                                text: "Read";
+                                clicked => { Settings.read-recap-notice(); }
+                            }
+                        }
+
+                        if App.nexus-signed-in && Settings.listening-history-full: Text {
+                            text: "Your listening history on this server is full";
+                            color: Theme.muted;
+                            font-size: 14px;
+                            wrap: word-wrap;
+                        }
+
                         if Settings.requests-account-note != "": Text {
                             text: Settings.requests-account-note;
                             color: Theme.muted;

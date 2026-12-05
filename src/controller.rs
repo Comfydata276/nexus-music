@@ -807,6 +807,12 @@ impl Controller {
         });
     }
 
+    pub(crate) fn listening_playlist_name(&self, id: &str) -> Option<String> {
+        self.page.borrow().playlist.as_ref().filter(|playlist| playlist.id == id)
+            .map(|playlist| playlist.name.clone())
+            .or_else(|| self.playlists.borrow().iter().find(|playlist| playlist.id == id).map(|playlist| playlist.name.clone()))
+    }
+
     /// Carries out a change to a playlist on the server. The playlist is looked at as it is
     /// there now, and the change applied to that, so songs added or removed somewhere else
     /// since the page loaded are neither lost nor mistaken for the ones meant. `expected` is
@@ -822,6 +828,8 @@ impl Controller {
         use crate::playlists::{Outcome, carry_out};
         let Some(client) = self.client() else { return };
         let turn = self.turn.get();
+        let name = self.listening_playlist_name(&id);
+        let observed = crate::journal::ActionTime::now();
         self.playlist_pool.spawn(move || {
             let result = carry_out(&client, &id, &expected, &edit);
             post(move |ctl| {
@@ -834,6 +842,19 @@ impl Controller {
                 // what it took out is told to the other devices. (Only what the change itself
                 // did: whatever else the playlist gained meanwhile is not this PC's to date.)
                 if let Ok(Outcome::Done { before, .. }) = &result {
+                    if let Some(observed) = &observed {
+                        use crate::playlists::Edit;
+                        match &edit {
+                            Edit::Remove(spots) => {
+                                let rows = crate::playlists::positions(before, spots);
+                                observed.playlist_songs("playlist_songs_removed", &id, name.as_deref(),
+                                    rows.into_iter().map(|index| before[index].as_str()));
+                            }
+                            Edit::Insert(songs) => observed.playlist_songs("playlist_songs_added", &id, name.as_deref(),
+                                songs.iter().map(|(song, _)| song.as_str())),
+                            Edit::Move { .. } => {}
+                        }
+                    }
                     let (id, before) = (id.clone(), before.clone());
                     let at = chrono::Utc::now().timestamp();
                     ctl.change_added(move |added| match dates {
@@ -2264,8 +2285,9 @@ impl Controller {
         let (Some(client), Some(index)) = (self.client(), crate::search::current()) else { return };
         self.toast("Importing your playlists…");
         let turn = self.turn.get();
+        let observed = crate::journal::ActionTime::now();
         self.api_pool.spawn(move || {
-            let result = crate::import::run(&client, &index, &paths);
+            let result = crate::import::run(&client, &index, &paths, observed.as_ref());
             // The songs that weren't found, as a file beside the ones that were chosen.
             let mut saved = None;
             if let Ok(reports) = &result {
