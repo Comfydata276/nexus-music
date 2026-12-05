@@ -3135,3 +3135,163 @@ fn c50_second_next_follows_a_chosen_queue_row() {
         assert!(follower.device.take_press_outcomes().is_empty());
     }
 }
+
+#[test]
+fn c50_third_volume_replacement_keeps_the_next_in_order() {
+    for mode in [Mode::Steer, Mode::OneHost] {
+        let (mut host, mut follower, shown) = chain_pair(mode, 0);
+        closing_read(&mut follower, &mut host, Want::Full, 199, NOW + 10);
+        let at = NOW + 20;
+        let view = follower.device.view(at, &|_, _| true).unwrap();
+        let mut pause = follower.turn(at, |device, turn|
+            device.press(Some(&view), Press::Play(false), nonce(200), turn));
+        follower.turn(at + 1, |device, turn| device.press(None, Press::Volume(0.2), nonce(201), turn));
+        follower.turn(at + 2, |device, turn| device.press_on_summary(&shown.aim(), Press::Next, nonce(202), turn));
+        follower.turn(at + 3, |device, turn| device.press(None, Press::Volume(0.4), nonce(203), turn));
+        assert!(matches!(follower.device.take_press_outcomes().as_slice(),
+            [LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::Superseded, announced: false, .. }]
+                if *key == nonce(201)));
+        let mut next = closing_apply(&mut host, &mut follower, &mut pause, at + 4, Command::Pause);
+        assert_eq!(sends(&next).len(), 1, "{mode:?}: {next:?}");
+        assert!(follower.device.take_press_outcomes().is_empty());
+        let mut volume = closing_apply(&mut host, &mut follower, &mut next, at + 7, Command::Next);
+        if sends(&volume).is_empty() {
+            volume = closing_read(&mut follower, &mut host, Want::Full, 204, at + 10);
+        }
+        closing_apply(&mut host, &mut follower, &mut volume, at + 13, Command::Volume { to: 0.4 });
+        assert_eq!(host.player.transport_cursor, Some(1));
+        assert_eq!(host.player.volume, 0.4);
+    }
+}
+
+#[test]
+fn c50_third_natural_advance_stops_three_presses_with_one_message() {
+    for mode in [Mode::Steer, Mode::OneHost] {
+        let (mut host, mut follower, shown) = chain_pair(mode, 0);
+        let at = NOW + 20;
+        let aim = shown.aim();
+        let mut first = follower.turn(at, |device, turn| device.press_on_summary(&aim, Press::Next, nonce(200), turn));
+        for i in 1..=2 {
+            follower.turn(at + u64::from(i), |device, turn|
+                device.press_on_summary(&aim, Press::Next, nonce(200 + i), turn));
+        }
+        // The song ends before the first skip reaches the player.
+        host.player.transport_cursor = Some(1);
+        host.player.current_id = TRANSPORT_SONGS[1];
+        host.player.queue_revision += 1;
+        host.device.rule.moved();
+        let effects = if mode == Mode::OneHost {
+            closing_read(&mut follower, &mut host, Want::Full, 203, at + 5)
+        } else {
+            let refused = take_send(&mut host.receive_at(&follower.own, take_send(&mut first), at + 6));
+            follower.receive_at(&host.own, refused, at + 7)
+        };
+        assert!(sends(&effects).is_empty(), "{effects:?}");
+        let messages: Vec<_> = effects.iter().filter_map(|effect| match effect {
+            LiveEffect::Say(words) => Some(words.as_str()),
+            LiveEffect::PressNotice(said) => Some(said.words.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(messages.len(), 1, "{mode:?}: {messages:?}");
+        assert!(messages[0].contains("changed") && messages[0].contains("3 presses"), "{messages:?}");
+        let mut failed: Vec<_> = effects.iter().chain(&follower.device.take_press_outcomes())
+            .filter_map(PressResult::from_effect)
+            .filter_map(|result| match result {
+                PressResult::Refused { nonce, announced: true, .. } => Some(nonce),
+                _ => None,
+            }).collect();
+        failed.sort();
+        assert_eq!(failed, [nonce(200), nonce(201), nonce(202)]);
+        assert_eq!(host.player.transport_cursor, Some(1));
+        assert!(host.player.applies.is_empty());
+    }
+}
+
+#[test]
+fn c50_third_queue_row_survives_refused_pause() {
+    for mode in [Mode::OneHost, Mode::Steer] {
+        let (mut host, mut follower, _) = chain_pair(mode, 0);
+        closing_read(&mut follower, &mut host, Want::Full, 199, NOW + 10);
+        let at = NOW + 20;
+        let view = follower.device.view(at, &|_, _| true).unwrap();
+        let mut pause = follower.turn(at, |device, turn|
+            device.press(Some(&view), Press::Play(false), nonce(200), turn));
+        follower.turn(at + 1, |device, turn| device.press(Some(&view), Press::Jump(1), nonce(201), turn));
+        host.player.refuse_stop = true;
+        let mut jump = closing_apply(&mut host, &mut follower, &mut pause, at + 4, Command::Pause);
+        assert!(follower.device.take_press_outcomes().is_empty(), "{mode:?}: independent row tap refused");
+        if sends(&jump).is_empty() {
+            jump = closing_read(&mut follower, &mut host, Want::Full, 202, at + 8);
+        }
+        closing_apply(&mut host, &mut follower, &mut jump, at + 11, Command::Jump { at: 1, id: "delta".into() });
+        assert_eq!(host.player.current_id, "delta");
+        assert!(follower.device.take_press_outcomes().is_empty());
+    }
+}
+
+#[test]
+fn c50_third_unanswered_next_stops_its_followers_with_one_message() {
+    for mode in [Mode::Steer, Mode::OneHost] {
+        let (mut host, mut follower, shown) = chain_pair(mode, 0);
+        let at = NOW + 20;
+        let aim = shown.aim();
+        let first = follower.turn(at, |device, turn| device.press_on_summary(&aim, Press::Next, nonce(200), turn));
+        follower.turn(at + 1, |device, turn| device.press_on_summary(&aim, Press::Next, nonce(201), turn));
+        if mode == Mode::OneHost {
+            assert_eq!(sends(&closing_read(&mut follower, &mut host, Want::Full, 202, at + 2)).len(), 1);
+        } else {
+            assert_eq!(sends(&first).len(), 1);
+        }
+        let effects = follower.turn(at + 10 + WAIT_MS, |device, turn| device.poll(None, turn));
+        let notices = effects.iter().filter(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))).count();
+        assert_eq!(notices, 1, "{effects:?}");
+        assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Unknown(id) if id.nonce == nonce(200))));
+        assert!(matches!(follower.device.take_press_outcomes().as_slice(),
+            [LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::Expired, announced: true, .. }]
+                if *key == nonce(201)));
+    }
+}
+
+#[test]
+fn c50_third_volume_replacement_keeps_an_acknowledged_predecessor() {
+    for mode in [Mode::Steer, Mode::OneHost] {
+        let (mut host, mut follower, _) = chain_pair(mode, 0);
+        closing_read(&mut follower, &mut host, Want::Full, 199, NOW + 10);
+        let at = NOW + 20;
+        let mut volume = follower.turn(at, |device, turn| device.press(None, Press::Volume(0.2), nonce(200), turn));
+        closing_apply(&mut host, &mut follower, &mut volume, at + 1, Command::Volume { to: 0.2 });
+        let shown = follower.device.view(at + 4, &|_, _| true).unwrap();
+        let aim = SummaryAim { peer: shown.peer, against: shown.against, entry: None, playing: shown.player.playing };
+        let mut pause = follower.turn(at + 4, |device, turn| device.press(None, Press::Play(false), nonce(201), turn));
+        follower.turn(at + 5, |device, turn| device.press(None, Press::Volume(0.4), nonce(202), turn));
+        follower.turn(at + 6, |device, turn| device.press_on_summary(&aim, Press::Next, nonce(203), turn));
+        let effects = closing_apply(&mut host, &mut follower, &mut pause, at + 7, Command::Pause);
+        assert!(sends(&effects).is_empty(), "the volume still has to wait for its pacing slot");
+        let mut next = follower.turn(at + 10, |device, turn| device.press(None, Press::Volume(0.7), nonce(204), turn));
+        assert!(matches!(follower.device.take_press_outcomes().as_slice(),
+            [LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::Superseded, .. }] if *key == nonce(202)));
+        closing_apply(&mut host, &mut follower, &mut next, at + 11, Command::Next);
+        assert_eq!(host.player.transport_cursor, Some(1));
+    }
+}
+
+#[test]
+fn c50_third_a_named_row_still_refuses_a_replaced_queue() {
+    for mode in [Mode::Steer, Mode::OneHost] {
+        let (mut host, mut follower, _) = chain_pair(mode, 0);
+        closing_read(&mut follower, &mut host, Want::Full, 199, NOW + 10);
+        let at = NOW + 20;
+        let view = follower.device.view(at, &|_, _| true).unwrap();
+        let mut pause = follower.turn(at, |device, turn| device.press(None, Press::Play(false), nonce(200), turn));
+        follower.turn(at + 1, |device, turn| device.press(Some(&view), Press::Jump(1), nonce(201), turn));
+        let (id, _) = work(&host.receive_at(&follower.own, take_send(&mut pause), at + 2));
+        host.player.facts.queue_number += 1;
+        let refused = take_send(&mut host.turn(at + 3, |device, turn| device.finish(id, &LibraryHere, &[], turn)));
+        assert!(sends(&follower.receive_at(&phone(), refused, at + 4)).is_empty());
+        let effects = closing_read(&mut follower, &mut host, Want::Full, 202, at + 5);
+        assert!(sends(&effects).is_empty(), "{effects:?}");
+        assert!(matches!(follower.device.take_press_outcomes().as_slice(),
+            [LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::OlderView, .. }] if *key == nonce(201)));
+        assert!(host.player.applies.is_empty());
+    }
+}

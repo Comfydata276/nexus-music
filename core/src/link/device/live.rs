@@ -578,6 +578,8 @@ enum PressChain {
 struct Pressed {
     action: PressAction,
     original: Option<Against>,
+    // An absolute volume press remembers its predecessor for supersession.
+    // The volume command itself still uses the ordinary volume path.
     chain: Option<PressChain>,
     pressed_ms: u64,
     nonce: Nonce,
@@ -682,10 +684,14 @@ impl PressAction {
     fn follows_playback(&self) -> bool {
         match self {
             Self::PaintedTransport { .. } => true,
-            Self::Command(command, _) => matches!(command, Command::Next | Command::Previous | Command::Play | Command::Pause | Command::Jump { .. }),
+            Self::Command(command, _) => matches!(command, Command::Next | Command::Previous | Command::Play | Command::Pause),
             Self::AfterFull(press) => press.follows_playback(),
             Self::PlayHere { .. } => false,
         }
+    }
+
+    fn names_a_start(&self) -> bool {
+        matches!(self.command(), Some(Command::Jump { .. } | Command::Adopt(_) | Command::PlayThis(_)))
     }
 
     fn is_volume(&self) -> bool {
@@ -795,8 +801,12 @@ struct QueueVersions {
 }
 
 impl Pressed {
+    fn playback_chain(&self) -> Option<PressChain> {
+        self.chain.filter(|_| self.action.follows_playback())
+    }
+
     fn chain_refusal(&self, latest: Option<(u64, u64)>) -> Option<PressRefusalReason> {
-        match self.chain {
+        match self.playback_chain() {
             // Only checked at the front with an empty command slot.
             Some(PressChain::After(_)) => Some(PressRefusalReason::EarlierRefused),
             Some(PressChain::Unconfirmed) => Some(PressRefusalReason::ViewUnavailable),
@@ -807,11 +817,13 @@ impl Pressed {
     }
 
     fn needs_state(&self, peer: &Peer, heard: &Heard, now_ms: u64) -> bool {
-        if let Some(PressChain::At(against)) = self.chain {
+        if let Some(PressChain::At(against)) = self.playback_chain() {
             return player_order(heard.state.against) < player_order(against)
-                || heard.view.is_none() && (matches!(self.action.command(), Some(Command::Jump { .. }))
-                    || matches!(self.action, PressAction::AfterFull(_)
-                        | PressAction::PaintedTransport { evidence: TransportEvidence::Full, .. }));
+                || heard.view.is_none() && matches!(self.action, PressAction::AfterFull(_)
+                    | PressAction::PaintedTransport { evidence: TransportEvidence::Full, .. });
+        }
+        if matches!(self.action.command(), Some(Command::Jump { .. })) {
+            return heard.view.is_none();
         }
         if let PressAction::PaintedTransport { song, evidence, .. } = &self.action {
             let version = heard.state.against;
@@ -1076,7 +1088,10 @@ impl LiveDevice {
     }
 
     fn say_pc_press_outcome(&self, id: AskId, name: &str, outcome: Outcome, phone_play: bool, out: &mut Vec<LiveEffect>) {
-        let words = words::pc_press_outcome(outcome, name, phone_play);
+        self.say_pc_press_notice(id, name, outcome, words::pc_press_outcome(outcome, name, phone_play), out);
+    }
+
+    fn say_pc_press_notice(&self, id: AskId, name: &str, outcome: Outcome, words: String, out: &mut Vec<LiveEffect>) {
         let mut said = crate::link::notice::Said {
             words, kind: crate::link::notice::NoticeKind::Happened,
             about: Some(id.peer.device), name: name.to_owned(), reason: refused_by(outcome), in_host_view: false,
@@ -1198,14 +1213,19 @@ impl LiveDevice {
         if peer.changed_press.take().is_some() {
             keep_changed_refusal(&mut self.retired_refusals, target.line, &peer, self.here);
         }
+        let followers = peer.outgoing.as_ref().map(|sent| sent.id.nonce).map_or(0, |nonce|
+            peer.refuse_followers(target, nonce, PressRefusalReason::SelectionChanged, &mut self.press_outcomes));
         Self::drop_waiting_for(&mut peer, Some(out), Reply::NotDelivered, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged);
         for (nonce, reply, tapped) in peer.unresolved.drain(..) {
             self.resolved_press(nonce, peer.device, reply, true, tapped);
         }
         // A PC losing the line or peer does not establish whether the command ran.
         let not_delivered = self.one_host_mode() && self.here != Here::Pc;
-        for sent in [peer.outgoing, peer.look].into_iter().flatten() {
-            self.unsent(sent, not_delivered, out);
+        if let Some(sent) = peer.outgoing {
+            self.unsent(sent, not_delivered, followers, out);
+        }
+        if let Some(look) = peer.look {
+            self.unsent(look, not_delivered, 0, out);
         }
     }
 
@@ -1213,16 +1233,17 @@ impl LiveDevice {
     /// resolved under its own press, with `reply` (one-host mode; steer mode forgets it).
     fn drop_waiting_for(peer: &mut Peer, out: Option<&mut Vec<LiveEffect>>, reply: Reply, outcomes: &mut PressOutcomes,
         target: LivePeer, reason: PressRefusalReason) {
-        let legacy = peer.pressed.iter().filter(|press| !press.action.is_guarded_transport()).count();
-        let announced = legacy > 0 && out.is_some();
+        let grouped = peer.pressed.iter().any(|press| press.playback_chain().is_some());
+        let count = peer.pressed.iter().filter(|press| grouped || !press.action.is_guarded_transport()).count();
+        let announced = count > 0 && out.is_some();
         if announced && let Some(out) = out {
-            out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, legacy)));
+            out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, count)));
         }
         for press in peer.pressed.drain(..) {
             // A guarded PC control still waiting on a Full never went out. Its
             // typed refusal supplies the cause and is its only terminal notice.
             let guarded = press.action.is_guarded_transport();
-            outcomes.push(peer_press_refused(target, press.nonce, reason, !guarded && announced));
+            outcomes.push(peer_press_refused(target, press.nonce, reason, announced && (grouped || !guarded)));
             if !guarded && press.action.starts() {
                 peer.unresolved.push((press.nonce, reply, press.action.tapped()));
             }
@@ -2224,8 +2245,9 @@ impl LiveDevice {
             self.record_press_refusal(Some(view.peer), nonce, PressRefusalReason::SelectionChanged, true);
             return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
         }
-        let follows = press.follows_playback() && self.peer(target).and_then(Peer::press_predecessor).is_some();
-        if starting && !follows && self.host_cannot_start(target, nonce, turn.now_ms) {
+        let after_press = (press.follows_playback() || matches!(press, Press::Jump(_)))
+            && self.peer(target).and_then(Peer::press_predecessor).is_some();
+        if starting && !after_press && self.host_cannot_start(target, nonce, turn.now_ms) {
             // The host's trouble line already tells the person why this Play cannot be sent.
             self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::RemoteStartUnavailable, true));
             return Vec::new();
@@ -2348,14 +2370,19 @@ impl LiveDevice {
             self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
             return out;
         };
-        if let Some(command) = action.command().filter(|command| command.latest_only()) {
-            peer.pressed.retain(|earlier| {
-                let keep = earlier.action.command().is_none_or(|earlier| earlier.name() != command.name());
-                if !keep {
-                    outcomes.push(peer_press_refused(target, earlier.nonce, PressRefusalReason::Superseded, false));
+        let latest_only = action.command().is_some_and(Command::latest_only);
+        if latest_only && let Some(at) = peer.pressed.iter().position(|press|
+            press.action.command().is_some_and(Command::latest_only))
+        {
+            let earlier = peer.pressed.remove(at).unwrap();
+            for follower in &mut peer.pressed {
+                if matches!(follower.chain, Some(PressChain::After(nonce)) if nonce == earlier.nonce) {
+                    // The replacement goes at the back. A press that was
+                    // ahead of it keeps its place and inherits the old aim.
+                    follower.chain = earlier.chain;
                 }
-                keep
-            });
+            }
+            outcomes.push(peer_press_refused(target, earlier.nonce, PressRefusalReason::Superseded, false));
         }
         if one_host && matches!(action.command(), Some(Command::Seek { .. }))
             && original.is_some() && peer.pressed.back().is_some_and(|earlier|
@@ -2376,7 +2403,7 @@ impl LiveDevice {
             out.push(LiveEffect::Say(full));
             return out;
         }
-        let chain = action.follows_playback().then(|| peer.press_predecessor()).flatten().map(PressChain::After);
+        let chain = (action.follows_playback() || latest_only).then(|| peer.press_predecessor()).flatten().map(PressChain::After);
         let await_volume = peer.applied.confirmed() && action.command().is_some_and(Command::is_volume);
         let stop = action.is_stop();
         peer.pressed.push_back(Pressed {
@@ -2452,13 +2479,16 @@ impl LiveDevice {
                 return;
             }
             let press = peer.pressed.pop_front().unwrap();
-            let chain = match press.chain {
+            let chain = match press.playback_chain() {
                 Some(PressChain::At(against)) => Some(against),
                 _ => None,
             };
-            if chain.is_none() && press.original.is_some_and(|old| player_order(old) != player_order(against)) {
-                out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
-                outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::OlderView, true));
+            let jump = matches!(press.action.command(), Some(Command::Jump { .. }));
+            if chain.is_none() && press.original.is_some_and(|old| old.queue_number != against.queue_number
+                || !jump && old.at.generation != against.at.generation)
+            {
+                peer.refuse_with_followers(target, press.nonce, PressRefusalReason::OlderView,
+                    words::STEERING_VIEW_CHANGED.into(), true, outcomes, out);
                 if press.action.starts() {
                     peer.unresolved.push((press.nonce, Reply::Refused, press.action.tapped()));
                 }
@@ -2476,8 +2506,8 @@ impl LiveDevice {
                 }
                 PressAction::AfterFull(input) => {
                     let Some(command) = heard.view.as_ref().and_then(|view| input.command(&view.player)) else {
-                        out.push(LiveEffect::Say(words::STEERING_VIEW_CHANGED.into()));
-                        outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::InvalidInput, true));
+                        peer.refuse_with_followers(target, press.nonce, PressRefusalReason::InvalidInput,
+                            words::STEERING_VIEW_CHANGED.into(), false, outcomes, out);
                         if starting {
                             peer.unresolved.push((press.nonce, Reply::Refused, tapped));
                         }
@@ -2506,10 +2536,10 @@ impl LiveDevice {
                             (command, Purpose::PaintedTransport(name.clone()), version)
                         }
                         Err(reason) => {
-                            outcomes.push(peer_press_refused(target, press.nonce, reason, true));
                             let words = if reason == PressRefusalReason::OlderView { words::press_song_changed(&name) }
                                 else { words::press_song_unknown(&name) };
-                            out.push(LiveEffect::Say(words));
+                            let changed = player_order(against) > player_order(song.against);
+                            peer.refuse_with_followers(target, press.nonce, reason, words, changed, outcomes, out);
                             continue;
                         }
                     }
@@ -2519,16 +2549,19 @@ impl LiveDevice {
                     return;
                 }
             };
-            if chain.is_some() && let Command::Jump { id, .. } = &command
-                && heard.view.as_ref().and_then(|view| view.player.full.now.as_ref()).is_some_and(|entry| entry.id == *id)
+            if let Command::Jump { id, .. } = &command
+                && press.original.is_some_and(|old| player_order(old) < player_order(against))
+                && let Some(view) = &heard.view
+                && view.player.full.now.as_ref().is_some_and(|entry| entry.id == *id)
+                && view.player.full.queue.iter().all(|entry| entry.id != *id)
             {
-                // The earlier command already reached the clicked song. Play
-                // there, with the same exact fence as a chained queue jump.
+                // The tapped entry is now playing or paused at the head of
+                // this same queue. An upcoming occurrence still takes priority.
                 command = Command::Play;
             }
             if matches!(command, Command::Volume { .. }) && !can_set_volume {
-                out.push(LiveEffect::Say(words::remote_volume_unavailable(&name)));
-                outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::NoVolumePermission, true));
+                peer.refuse_with_followers(target, press.nonce, PressRefusalReason::NoVolumePermission,
+                    words::remote_volume_unavailable(&name), false, outcomes, out);
                 continue;
             }
             let mut followers = Vec::new();
@@ -3117,15 +3150,19 @@ impl LiveDevice {
             let changed = matches!(sent.purpose, Purpose::Look(Want::Full))
                 && peer.changed_press.take().is_some();
             let name = changed.then(|| peer.name.clone());
-            if matches!(reply.delivery, line::Delivery::NotThere) {
-                Self::drop_waiting_for(peer, Some(&mut out), Reply::NotDelivered, &mut self.press_outcomes, sent.id.peer, PressRefusalReason::SelectionChanged);
+            let gone = matches!(reply.delivery, line::Delivery::NotThere);
+            let reason = if gone { PressRefusalReason::SelectionChanged } else { PressRefusalReason::EarlierRefused };
+            let followers = peer.refuse_followers(sent.id.peer, sent.id.nonce, reason, &mut self.press_outcomes);
+            if gone {
+                Self::drop_waiting_for(peer, Some(&mut out), Reply::NotDelivered, &mut self.press_outcomes, sent.id.peer, reason);
             } else if !sent.purpose.reads() || peer.outgoing.is_none() {
-                Self::drop_waiting_after_request(peer, &mut out, Reply::NotDelivered, &mut self.press_outcomes, sent.id.peer, PressRefusalReason::EarlierRefused);
+                Self::drop_waiting_after_request(peer, &mut out, Reply::NotDelivered, &mut self.press_outcomes, sent.id.peer,
+                    if sent.purpose.reads() { PressRefusalReason::ViewUnavailable } else { reason });
             }
             if let Some(name) = name {
                 self.say_changed_press(sent.id.peer, &name, &mut out);
             }
-            self.unsent(sent, true, &mut out);
+            self.unsent(sent, true, followers, &mut out);
         }
         self.resolve_dropped();
         out
@@ -3140,7 +3177,7 @@ impl LiveDevice {
         out
     }
 
-    fn unsent(&mut self, sent: Sent, not_delivered: bool, out: &mut Vec<LiveEffect>) {
+    fn unsent(&mut self, sent: Sent, not_delivered: bool, followers: usize, out: &mut Vec<LiveEffect>) {
         if sent.resend && sent.deferred_ask.is_some() {
             if let Purpose::Command(name) = &sent.purpose {
                 let refusal = changed_refusal(sent.id.peer.line, sent.id.peer.device, name, self.here);
@@ -3160,6 +3197,13 @@ impl LiveDevice {
             out.extend(sent.press_ids().map(LiveEffect::Unknown));
             Outcome::Unknown
         };
+        let with_followers = |mut message: String| {
+            if followers > 0 {
+                message.push(' ');
+                message.push_str(&words::press_chain_count(followers));
+            }
+            message
+        };
         let note = match sent.purpose {
             Purpose::Give { name, sent, left, .. } => Some((words::gave(
                 if not_delivered { Gave::NotReached } else { Gave::Unknown }, &name, left, sent, self.here,
@@ -3169,7 +3213,8 @@ impl LiveDevice {
             Purpose::Pause(name) | Purpose::Command(name) | Purpose::PaintedTransport(name) | Purpose::Add { name, .. }
             | Purpose::PlayThere { name, .. } => {
                 if self.here == Here::Pc && !sent.resend {
-                    self.say_pc_press_outcome(sent.id, &name, outcome, false, out);
+                    let message = with_followers(words::pc_press_outcome(outcome, &name, false));
+                    self.say_pc_press_notice(sent.id, &name, outcome, message, out);
                     return;
                 }
                 Some((words::outcome(outcome, &name), name))
@@ -3183,6 +3228,7 @@ impl LiveDevice {
             crate::link::notice::Reason::here("no-answer")
         };
         if let Some((note, name)) = note {
+            let note = with_followers(note);
             let target = sent.id.peer;
             if sent.resend {
                 let refusal = scoped_refusal(target.line, target.device, &name, &note, Some(reason));
@@ -3276,10 +3322,12 @@ impl LiveDevice {
                 let name = name.clone();
                 self.say_about(words, id.peer.device, &name, Some(reason), &mut out);
             } else {
+                let mut followers = 0;
                 if let Some((peer, outcomes)) = self.peer_with_outcomes(id.peer) && (!look || peer.outgoing.is_none()) {
+                    followers = peer.refuse_followers(id.peer, id.nonce, PressRefusalReason::Expired, outcomes);
                     Self::drop_waiting_after_request(peer, &mut out, Reply::NoAnswer, outcomes, id.peer, PressRefusalReason::Expired);
                 }
-                self.unsent(sent, false, &mut out);
+                self.unsent(sent, false, followers, &mut out);
                 self.send_waiting_step(id.peer, turn, &mut out);
             }
             return out;
@@ -3328,7 +3376,7 @@ impl LiveDevice {
                     self.retry_changed_press(id, false, turn, &mut out);
                 }
                 if let Some((peer, outcomes)) = self.peer_with_outcomes(id.peer) && peer.outgoing.is_none() {
-                    Self::drop_waiting_after_request(peer, &mut out, Reply::Refused, outcomes, id.peer, PressRefusalReason::EarlierRefused);
+                    Self::drop_waiting_after_request(peer, &mut out, Reply::Refused, outcomes, id.peer, PressRefusalReason::ViewUnavailable);
                 }
             }
             return out;
@@ -3404,6 +3452,7 @@ impl LiveDevice {
                 if let PressAction::PaintedTransport { song, .. } = &mut press.action {
                     song.advance(same_song_since);
                 } else if one_host
+                    && !matches!(press.action.command(), Some(Command::Jump { .. }))
                     && (!matches!(press.action.command(), Some(Command::Seek { .. })) || same_entry)
                     && press.original.is_some_and(|old| player_order(old) == player_order(before))
                 {
@@ -3507,30 +3556,43 @@ impl LiveDevice {
                 peer.prompt_discovery(one_host);
             }
         }
+        let mut stopped_chain = None;
         if let Some((peer, outcomes)) = self.peer_with_outcomes(id.peer) {
-            if outcome != Outcome::Done && one_host {
-                // One-host mode: a start waiting behind this refused command is its own press,
-                // not part of the refusal; it is kept, and sent on fresh state (review MUST 5).
+            if outcome != Outcome::Done {
                 let waiting = peer.pressed.len();
                 let mut kept = None;
+                let mut refused = id.nonce;
+                let mut stopped = false;
                 peer.pressed.retain(|press| {
-                    let keep = match press.chain {
-                        None => press.action.starts(),
+                    if press.is_volume_step() && !one_host {
+                        return true;
+                    }
+                    let keep = match press.playback_chain() {
+                        None => press.action.names_a_start() || one_host && press.action.starts(),
                         Some(PressChain::After(nonce)) => kept == Some(nonce),
                         _ => false,
                     };
                     if keep {
                         kept = Some(press.nonce);
                     } else {
-                        outcomes.push(peer_press_refused(id.peer, press.nonce, PressRefusalReason::EarlierRefused, true));
+                        let follows_refusal = matches!(press.chain, Some(PressChain::After(nonce)) if nonce == refused);
+                        stopped |= press.action.follows_playback() && follows_refusal;
+                        let reason = if press.action.follows_playback() && !follows_refusal {
+                            PressRefusalReason::ViewUnavailable
+                        } else {
+                            PressRefusalReason::EarlierRefused
+                        };
+                        outcomes.push(peer_press_refused(id.peer, press.nonce, reason, true));
+                        refused = press.nonce;
                     }
                     keep
                 });
-                if peer.pressed.len() < waiting {
-                    out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, waiting - peer.pressed.len())));
+                let dropped = waiting - peer.pressed.len();
+                if stopped {
+                    stopped_chain = Some((peer.name.clone(), dropped + 1));
+                } else if dropped > 0 {
+                    out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, dropped)));
                 }
-            } else if outcome != Outcome::Done {
-                Self::drop_waiting_after_request(peer, &mut out, Reply::NotDelivered, outcomes, id.peer, PressRefusalReason::EarlierRefused);
             } else if !peer.pressed.is_empty() && peer.state.as_ref().is_none_or(|heard| !heard.fresh(turn.now_ms)) {
                 // An ambient look may have been sampled before this command.
                 // Request newer evidence before sending the next press.
@@ -3538,6 +3600,22 @@ impl LiveDevice {
                 if !step {
                     peer.prompt_discovery(one_host);
                 }
+            }
+        }
+        let grouped = stopped_chain.is_some() && matches!(sent.purpose, Purpose::Pause(_) | Purpose::Command(_)
+            | Purpose::PaintedTransport(_) | Purpose::Add { .. } | Purpose::PlayThere { .. });
+        if grouped && let Some((name, count)) = stopped_chain {
+            let message = if outcome == Outcome::Refused(Why::Changed) {
+                words::press_chain_changed(&name, count)
+            } else {
+                let cause = if self.here == Here::Pc { words::pc_press_outcome(outcome, &name, phone_play_refused) }
+                    else { words::outcome(outcome, &name) };
+                format!("{cause} {}", words::press_chain_count(count))
+            };
+            if self.here == Here::Pc {
+                self.say_pc_press_notice(id, &name, outcome, message, &mut out);
+            } else {
+                self.say_about(message, id.peer.device, &name, refused_by(outcome), &mut out);
             }
         }
         match sent.purpose {
@@ -3570,7 +3648,7 @@ impl LiveDevice {
                     self.say_about(words, id.peer.device, &name, Some(reason), &mut out);
                 }
             }
-            Purpose::Pause(name) => {
+            Purpose::Pause(name) if !grouped => {
                 if self.here == Here::Pc && outcome != Outcome::Done {
                     self.say_pc_press_outcome(id, &name, outcome, false, &mut out);
                 } else {
@@ -3592,18 +3670,18 @@ impl LiveDevice {
             Purpose::PlayThere { name, sent, left } if left > 0 && outcome == Outcome::Done => {
                 out.push(LiveEffect::Say(words::sent_part_of_list(sent, sent + left, &name)));
             }
-            Purpose::PaintedTransport(name) if outcome == Outcome::Refused(Why::Changed) => {
+            Purpose::PaintedTransport(name) if !grouped && outcome == Outcome::Refused(Why::Changed) => {
                 // A receiving generation fence can race even a fresh sample.
                 // Its refusal does not identify the entry that won that race.
                 let note = self.say_move(words::press_song_unknown(&name), Some(id.peer.device), &name,
                     Some(crate::link::notice::Reason::device(Why::Changed)));
                 out.push(note);
             }
-            Purpose::Command(name) if !one_host && outcome == Outcome::Refused(Why::Changed) => {
+            Purpose::Command(name) if !grouped && !one_host && outcome == Outcome::Refused(Why::Changed) => {
                 self.say_changed_press(id.peer, &name, &mut out);
             }
             Purpose::Command(name) | Purpose::PaintedTransport(name) | Purpose::Add { name, .. }
-                | Purpose::PlayThere { name, .. } if outcome != Outcome::Done => {
+                | Purpose::PlayThere { name, .. } if !grouped && outcome != Outcome::Done => {
                 if self.here == Here::Pc {
                     self.say_pc_press_outcome(id, &name, outcome, phone_play_refused, &mut out);
                 } else {
@@ -4074,6 +4152,9 @@ impl LiveDevice {
                 {
                     declined.push((id, peer.name.clone()));
                 }
+                let reason = if live { PressRefusalReason::Expired } else { PressRefusalReason::SelectionChanged };
+                let followers = sent.as_ref().map_or(0, |sent|
+                    peer.refuse_followers(id, sent.id.nonce, reason, &mut self.press_outcomes));
                 if !live {
                     Self::drop_waiting_for(peer, Some(&mut out), Reply::NotDelivered, &mut self.press_outcomes, id, PressRefusalReason::SelectionChanged);
                 } else {
@@ -4087,13 +4168,13 @@ impl LiveDevice {
                         Self::drop_waiting_after_request(peer, &mut out, Reply::NoAnswer, &mut self.press_outcomes, id, PressRefusalReason::Expired);
                     }
                 }
-                expired.extend([sent, look].into_iter().flatten());
+                expired.extend(sent.map(|sent| (sent, followers)).into_iter().chain(look.map(|look| (look, 0))));
             }
             for (id, name) in declined {
                 self.say_changed_press(id, &name, &mut out);
             }
-            for sent in expired {
-                self.unsent(sent, false, &mut out);
+            for (sent, followers) in expired {
+                self.unsent(sent, false, followers, &mut out);
             }
             // Closing a line does not tell us whether this account has signed out.
             // Keep its bounded outcomes until Ready identifies the active account.
@@ -4538,14 +4619,41 @@ impl Peer {
         let latest = self.current_player_version();
         while let Some(reason) = self.pressed.front().and_then(|press| press.chain_refusal(latest)) {
             let press = self.pressed.pop_front().unwrap();
-            outcomes.push(peer_press_refused(target, press.nonce, reason, true));
-            let words = if reason == PressRefusalReason::EarlierRefused {
+            let message = if reason == PressRefusalReason::EarlierRefused {
                 words::steering_presses_dropped(&self.name, 1)
             } else {
                 words::press_song_unknown(&self.name)
             };
-            out.push(LiveEffect::Say(words));
+            let changed = matches!(press.playback_chain(), Some(PressChain::At(_)));
+            self.refuse_with_followers(target, press.nonce, reason, message, changed, outcomes, out);
         }
+    }
+
+    fn refuse_with_followers(&mut self, target: LivePeer, nonce: Nonce, reason: PressRefusalReason,
+        message: String, changed: bool, outcomes: &mut PressOutcomes, out: &mut Vec<LiveEffect>)
+    {
+        outcomes.push(peer_press_refused(target, nonce, reason, true));
+        let count = 1 + self.refuse_followers(target, nonce, PressRefusalReason::EarlierRefused, outcomes);
+        let message = match (count, changed) {
+            (1, _) => message,
+            (_, true) => words::press_chain_changed(&self.name, count),
+            _ => format!("{message} {}", words::press_chain_count(count)),
+        };
+        out.push(LiveEffect::Say(message));
+    }
+
+    fn refuse_followers(&mut self, target: LivePeer, mut failed: Nonce, reason: PressRefusalReason,
+        outcomes: &mut PressOutcomes) -> usize
+    {
+        let mut count = 0;
+        while self.pressed.front().is_some_and(|press|
+            matches!(press.chain, Some(PressChain::After(predecessor)) if predecessor == failed))
+        {
+            failed = self.pressed.pop_front().unwrap().nonce;
+            outcomes.push(peer_press_refused(target, failed, reason, true));
+            count += 1;
+        }
+        count
     }
 
     fn waiting_pull(&self) -> Option<&Sent> {

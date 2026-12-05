@@ -50,7 +50,7 @@ pub enum Press {
 
 impl Press {
     pub(super) fn follows_playback(self) -> bool {
-        matches!(self, Self::Toggle | Self::Play(_) | Self::Next | Self::Previous | Self::Jump(_))
+        matches!(self, Self::Toggle | Self::Play(_) | Self::Next | Self::Previous)
     }
 
     /// The command this press asks for, against what `view` shows. `None` for a press that

@@ -1419,8 +1419,15 @@ fn queued_presses_are_reported_when_device_leaves() {
     }
     let gone = PlaceList::new(vec![phone.own.clone()]).unwrap();
     let effects = phone.device.places(phone.line, gone, NOW + 1);
-    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(note) if note == "2 queued presses weren't sent to Den.")));
-    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Unknown(_))));
+    let notice = format!("{} 2 presses weren't carried out.", words::outcome(Outcome::Unknown, "Den"));
+    assert!(matches!(effects.as_slice(),
+        [LiveEffect::Unknown(id), LiveEffect::Say(note)] if id.nonce == nonce(51) && note == &notice));
+    let dropped = phone.device.take_press_outcomes();
+    assert_eq!(dropped.len(), 2);
+    for (effect, key) in dropped.iter().zip([nonce(52), nonce(53)]) {
+        assert!(matches!(effect, LiveEffect::PressRefused { nonce, reason: PressRefusalReason::SelectionChanged, announced: true, .. }
+            if *nonce == key));
+    }
     assert!(phone.poll(NOW + 2).is_empty());
     assert!(matches!(&phone.turn(NOW + 2, |device, turn| device.press(None, Press::Next, nonce(54), turn))[..],
         [LiveEffect::Say(note)] if note == words::NOT_HERE));
@@ -1472,8 +1479,12 @@ fn c12_not_delivered_stops_the_queued_sequence_without_replay() {
     let refused = phone.device.delivery(phone.line, line::Reply {
         to: target.place, nonce: first.nonce, delivery: line::Delivery::NotDelivered,
     });
-    assert!(refused.iter().any(|effect| matches!(effect, LiveEffect::NotDelivered(id) if id.nonce == first.nonce)));
-    assert!(refused.iter().any(|effect| matches!(effect, LiveEffect::Say(note) if note == "1 queued press wasn't sent to Den.")));
+    let notice = format!("{} 1 press wasn't carried out.", words::outcome(Outcome::NotReached, "Den"));
+    assert!(matches!(refused.as_slice(),
+        [LiveEffect::NotDelivered(id), LiveEffect::Say(note)] if id.nonce == first.nonce && note == &notice));
+    assert!(matches!(phone.device.take_press_outcomes().as_slice(),
+        [LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::EarlierRefused, announced: true, .. }]
+            if *key == nonce(52)));
     assert!(phone.poll(NOW + 1).is_empty());
     assert!(pc.player.applies.is_empty());
 }

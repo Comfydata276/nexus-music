@@ -352,6 +352,14 @@ struct Expect {
     give: Option<ExpectedGive>,
 }
 
+/// Evidence from the driver's press order and observed terminal outcomes.
+struct FollowerPress {
+    earlier: Option<Nonce>,
+    earlier_failed: bool,
+    depends: bool,
+    volume: bool,
+}
+
 pub(super) struct World {
     devs: Vec<Dev>,
     kept: Kept,
@@ -360,6 +368,8 @@ pub(super) struct World {
     peers: BTreeMap<(usize, usize), VecDeque<(LineId, line::Place, ToPeer)>>,
     nonces: u64,
     expected: Option<Expect>,
+    follower_presses: BTreeMap<Nonce, FollowerPress>,
+    press_fault: Option<String>,
     cancelled_paused_give: bool,
     /// The person's follower Pause, since their last start, and the host it went to: a move
     /// from that host made now may find the music paused when it lands, and is then paused.
@@ -398,7 +408,7 @@ impl World {
                 local_pause_at: None,
             }
         }).collect();
-        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false }
+        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, follower_presses: BTreeMap::new(), press_fault: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false }
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -468,6 +478,7 @@ impl World {
 
     fn effects(&mut self, i: usize, effects: Vec<LiveEffect>) {
         let mut not_there = Vec::new();
+        let mut failed_exchanges = Vec::new();
         for effect in effects {
             if trace() {
                 match &effect {
@@ -498,12 +509,20 @@ impl World {
                 // A move is resolved by its own answer, not by other words.
                 LiveEffect::Answered { id, answer } => {
                     let failed = !matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Changed | LiveAnswer::AlreadySo | LiveAnswer::Added(_)) | None);
+                    self.follower_receipt(id.nonce, failed);
                     if failed {
+                        failed_exchanges.push(id.peer);
                         self.press_failed(i, id.nonce);
                     }
                 }
-                LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => self.press_failed(i, id.nonce),
-                LiveEffect::PressRefused { nonce, .. } => self.press_failed(i, nonce),
+                LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => {
+                    self.follower_receipt(id.nonce, true);
+                    failed_exchanges.push(id.peer);
+                    self.press_failed(i, id.nonce);
+                }
+                LiveEffect::PressRefused { peer, nonce, reason, .. } => {
+                    self.follower_refusal(i, nonce, reason, peer.is_some_and(|peer| failed_exchanges.contains(&peer)));
+                }
                 LiveEffect::PressOutcomesLost => panic!("the harness did not drain press outcomes"),
                 LiveEffect::Say(words) => {
                     // The words of a move that gave up here: it did not start in time.
@@ -521,6 +540,62 @@ impl World {
         for (line, reply) in not_there {
             self.call(i, |device, _| device.delivery(line, reply));
         }
+    }
+
+    fn observe_follower_press(&mut self, i: usize, nonce: Nonce, depends: bool, volume: bool) {
+        let device = &self.devs[i].device;
+        let earlier = device.selected_peer().and_then(|target| device.peer(target)).and_then(|peer| {
+            if let Some(press) = peer.pressed.back() {
+                // A take pulls its own queue and does not produce a command reply.
+                return (!matches!(press.action, PressAction::PlayHere { .. })).then_some(press.nonce);
+            }
+            peer.outgoing.as_ref().filter(|sent| !sent.resend
+                && !matches!(sent.purpose, Purpose::StopGiver { .. })).map(|sent| sent.id.nonce)
+        });
+        self.follower_presses.insert(nonce, FollowerPress {
+            earlier, earlier_failed: false, depends, volume,
+        });
+    }
+
+    fn follower_receipt(&mut self, nonce: Nonce, failed: bool) {
+        self.follower_presses.remove(&nonce);
+        for later in self.follower_presses.values_mut().filter(|later| later.earlier == Some(nonce)) {
+            later.earlier_failed = failed;
+        }
+    }
+
+    fn follower_refusal(&mut self, i: usize, nonce: Nonce, reason: PressRefusalReason, exchange_failed: bool) {
+        let expected = self.expected.filter(|expected| expected.device == i && expected.press == Some(nonce));
+        match reason {
+            PressRefusalReason::Superseded => {
+                let replaced = self.follower_presses.remove(&nonce);
+                if expected.is_some() || replaced.as_ref().is_some_and(|press| !press.volume) {
+                    self.press_fault.get_or_insert_with(|| format!("C50: device {i} replaced a playback press {nonce:?}"));
+                }
+                if let Some(replaced) = replaced {
+                    for later in self.follower_presses.values_mut().filter(|later| later.earlier == Some(nonce)) {
+                        later.earlier = replaced.earlier;
+                        later.earlier_failed = replaced.earlier_failed;
+                    }
+                }
+                return;
+            }
+            PressRefusalReason::EarlierRefused => {
+                let press = self.follower_presses.get(&nonce);
+                // A take waits on the slot, so a failed exchange can end it.
+                // Relative playback instead needs failure of its own predecessor.
+                let justified = press.is_some_and(|press| press.depends && press.earlier_failed)
+                    || expected.is_some_and(|expected| expected.take && exchange_failed);
+                if (expected.is_some() || press.is_some_and(|press| press.depends)) && !justified {
+                    self.press_fault.get_or_insert_with(|| format!(
+                        "C50: device {i} refused {nonce:?} without a failed predecessor"));
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.follower_receipt(nonce, true);
+        self.press_failed(i, nonce);
     }
 
     /// What the app tells the device about its own player after anything that changed it, and
@@ -913,6 +988,9 @@ impl World {
 
     pub(super) fn apply(&mut self, action: Action) -> Result<(), String> {
         self.apply_one(action)?;
+        if let Some(fault) = &self.press_fault {
+            return Err(fault.clone());
+        }
         self.note_rule_owed();
         for (i, dev) in self.devs.iter().enumerate() {
             if let Some(at) = dev.player.stop_requested_at
@@ -1139,6 +1217,8 @@ impl World {
                 }
                 let authorized = self.authorized(i);
                 let view = self.devs[i].device.view(now, &authorized);
+                self.observe_follower_press(i, nonce, matches!(press, Key::Play(_) | Key::Next | Key::Previous | Key::Toggle),
+                    matches!(press, Key::Volume(_)));
                 self.call(i, |device, turn| device.press(view.as_ref(), press, nonce, turn));
             }
             FPlayThis(i) => {
@@ -1889,6 +1969,22 @@ fn search_runs(count: usize, seeds: std::ops::Range<u64>, steps: usize) -> Resul
 
 fn runs(default: u64) -> u64 {
     std::env::var("NEXUS_HARNESS_RUNS").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+#[test]
+fn c50_third_harness_rejects_an_orphan_after_volume_replacement() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [Press(1), Rest, FPause(0), FVolume(0), FPlay(0), FVolume(0),
+        DeliverPeer(0, 1), Finish(1), DeliverPeer(1, 0)]
+    {
+        world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
+    }
+    // The Pause has landed. The later Play must still sound once the
+    // follower's queue and the host's output have settled.
+    assert!(!world.devs[1].player.sounding);
+    world.apply(Rest).unwrap();
+    assert!(world.devs[1].player.sounding);
 }
 
 /// The gate: fixed seeds, two and three devices.

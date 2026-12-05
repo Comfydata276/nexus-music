@@ -181,6 +181,15 @@ pub(super) fn press_song_changed(name: &str) -> String {
     format!("The song on {name} changed. Check what is playing there and try again.")
 }
 
+pub(super) fn press_chain_changed(name: &str, count: usize) -> String {
+    format!("Something changed on {name}. {}", press_chain_count(count))
+}
+
+pub(super) fn press_chain_count(count: usize) -> String {
+    let noun = if count == 1 { "press wasn't" } else { "presses weren't" };
+    format!("{count} {noun} carried out.")
+}
+
 /// An answered PC press uses the reason it actually received. A phone Play
 /// that returned Cannot can be tried once the app is open on that phone.
 pub(super) fn pc_press_refused(why: Why, name: &str, phone_play: bool) -> String {
