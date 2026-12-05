@@ -799,7 +799,7 @@ impl LiveDevice {
             .map(|sent| sent.pressed_ms.saturating_add(NO_ANSWER_MS));
         let waiting = session.peers.values()
             .flat_map(|peer| peer.pressed.iter())
-            .filter(|press| !press.action.is_host_transport() && press.action.starts() && self.no_answer_due(press.nonce))
+            .filter(|press| !press.action.is_guarded_transport() && press.action.starts() && self.no_answer_due(press.nonce))
             .map(|press| press.pressed_ms.saturating_add(NO_ANSWER_MS));
         let words = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().and_then(|shown| shown.since_ms))
             .map(|since| since.saturating_add(TROUBLE_MS));
@@ -829,7 +829,7 @@ impl LiveDevice {
             {
                 self.resolved_press(sent.id.nonce, sent.id.peer.device, Reply::NoAnswer, true, sent.tapped.clone());
             }
-            for press in peer.pressed.iter().filter(|press| !press.action.is_host_transport() && press.action.starts()
+            for press in peer.pressed.iter().filter(|press| !press.action.is_guarded_transport() && press.action.starts()
                 && now_ms >= press.pressed_ms.saturating_add(NO_ANSWER_MS)) {
                 if self.no_answer_due(press.nonce) {
                     self.resolved_press(press.nonce, peer.device, Reply::NoAnswer, true, press.action.tapped());
@@ -992,7 +992,7 @@ impl LiveDevice {
                         && player_order(display.against) >= player_order(heard.state.against)))
                     .and_then(|display| peer.sound_about(display.against, now_ms, &display.summary.title));
                 let waiting = self.press_waiting(id, now_ms, authorized);
-                let about = if waiting.pending { waiting.words().to_owned() } else { sound_about.unwrap_or_else(|| fresh.map_or_else(String::new,
+                let about = if waiting.show_words { waiting.words().to_owned() } else { sound_about.unwrap_or_else(|| fresh.map_or_else(String::new,
                     |heard| words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000))) };
                 let moving = self.host.as_ref().and_then(|side| side.moving_to.get())
                     .is_some_and(|(device, _, until)| device == peer.device && now_ms < until);

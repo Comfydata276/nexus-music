@@ -174,11 +174,11 @@ pub fn outcome(outcome: Outcome, name: &str) -> String {
 }
 
 pub(super) fn press_song_unknown(name: &str) -> String {
-    format!("Couldn't confirm which song is on {name}. Wait for its song to appear and try again.")
+    format!("Couldn't confirm which song is on {name}. Nothing was done.")
 }
 
 pub(super) fn press_song_changed(name: &str) -> String {
-    format!("The song or queue on {name} changed. Check what is playing there and try again.")
+    format!("The song on {name} changed. Check what is playing there and try again.")
 }
 
 /// An answered PC press uses the reason it actually received. A phone Play

@@ -280,6 +280,17 @@ const MEMORY_PAGES: usize = 300;
 /// Cached pages bigger than this aren't written to disk.
 const DISK_PAGE_LIMIT: usize = 3 * 1024 * 1024;
 
+#[cfg(any(windows, test))]
+#[derive(Clone, PartialEq, Eq)]
+struct TrayState {
+    shown: bool,
+    playing: bool,
+    has_track: bool,
+    starred: bool,
+    title: slint::SharedString,
+    artist: slint::SharedString,
+}
+
 pub struct Controller {
     pub ui: ui::MainWindow,
     pub paths: Paths,
@@ -481,6 +492,10 @@ pub struct Controller {
     update_checker: crate::update::Checker,
     #[cfg(windows)]
     tray: RefCell<Option<ui::Tray>>,
+    #[cfg(any(windows, test))]
+    tray_state: RefCell<Option<TrayState>>,
+    #[cfg(test)]
+    pub(crate) tray_updates: Cell<usize>,
     /// The small player's window, once it's been opened, and whether it's showing.
     pub(crate) mini: RefCell<Option<ui::MiniPlayer>>,
     pub mini_open: Cell<bool>,
@@ -666,6 +681,10 @@ impl Controller {
             update_checker: Default::default(),
             #[cfg(windows)]
             tray: RefCell::new(None),
+            #[cfg(any(windows, test))]
+            tray_state: RefCell::new(None),
+            #[cfg(test)]
+            tray_updates: Cell::new(0),
             mini: RefCell::new(None),
             mini_open: Cell::new(false),
             paths,
@@ -1120,6 +1139,7 @@ impl Controller {
                 with(|ctl| ctl.quit());
             });
             *self.tray.borrow_mut() = Some(tray);
+            self.tray_state.borrow_mut().take();
             self.sync_tray();
         }
     }
@@ -1289,22 +1309,38 @@ impl Controller {
 
     /// Shows the tray icon only while it has a job: when closing hides the window to it.
     pub fn sync_tray(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         {
             let player = self.ui.global::<ui::Player>();
             let track = player.get_track();
-            let playing = player.get_playing();
             let has_track = player.get_has_track();
-            crate::taskbar::update(playing, has_track, track.starred);
-            if let Some(tray) = self.tray.borrow().as_ref() {
-                tray.set_shown(self.settings.borrow().close_to_tray);
-                tray.set_playing(playing);
-                tray.set_has_track(has_track);
-                tray.set_now(if has_track {
-                    format!("{} - {}", track.title, track.artist).into()
-                } else {
-                    "".into()
-                });
+            let state = TrayState {
+                shown: self.settings.borrow().close_to_tray,
+                playing: self.link_tray_playing().unwrap_or_else(|| player.get_playing()),
+                has_track,
+                starred: track.starred,
+                title: if has_track { track.title } else { "".into() },
+                artist: if has_track { track.artist } else { "".into() },
+            };
+            if self.tray_state.borrow().as_ref() == Some(&state) {
+                return;
+            }
+            self.tray_state.replace(Some(state.clone()));
+            #[cfg(test)]
+            self.tray_updates.set(self.tray_updates.get() + 1);
+            #[cfg(windows)]
+            {
+                crate::taskbar::update(state.playing, state.has_track, state.starred);
+                if let Some(tray) = self.tray.borrow().as_ref() {
+                    tray.set_shown(state.shown);
+                    tray.set_playing(state.playing);
+                    tray.set_has_track(state.has_track);
+                    tray.set_now(if state.has_track {
+                        format!("{} - {}", state.title, state.artist).into()
+                    } else {
+                        "".into()
+                    });
+                }
             }
         }
     }

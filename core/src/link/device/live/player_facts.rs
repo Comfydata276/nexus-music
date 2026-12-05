@@ -51,8 +51,20 @@ pub(super) struct PlayerFacts {
 
 impl Peer {
     pub(super) fn current_player_version(&self) -> Option<(u64, u64)> {
+        self.latest_player_version().map(player_order)
+    }
+
+    pub(super) fn latest_player_version(&self) -> Option<Against> {
         self.last_state().map(|last| last.against).into_iter()
-            .chain(self.display.as_ref().map(|display| display.against)).map(player_order).max()
+            .chain(self.display.as_ref().map(|display| display.against)).max_by_key(|&against| player_order(against))
+    }
+
+    pub(super) fn song_at(&self, version: Against, now_ms: u64) -> Option<&str> {
+        self.state.as_ref().filter(|heard| player_order(heard.state.against) == player_order(version))
+            .and_then(|heard| heard.state.full.as_ref().or_else(|| heard.view.as_ref()
+                .filter(|view| player_order(view.against) == player_order(version)).map(|view| &view.player.full)))
+            .and_then(|full| full.now.as_ref()).map(|entry| entry.id.as_str())
+            .or_else(|| self.observed_song(version, now_ms))
     }
 
     pub(super) fn observed_song(&self, version: Against, now_ms: u64) -> Option<&str> {

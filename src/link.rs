@@ -150,6 +150,7 @@ pub(crate) struct Link {
     shown: RefCell<Option<RemoteView>>,
     shown_summary: RefCell<Option<SteeringSummary>>,
     shown_play_projection: Cell<bool>,
+    tray_playing: Cell<Option<bool>>,
     shown_list: RefCell<Option<(LivePeer, Against, SourceList)>>,
     steering: Cell<bool>,
     devices: RefCell<Vec<DeviceRow>>,
@@ -246,6 +247,7 @@ impl Link {
             shown: RefCell::default(),
             shown_summary: RefCell::default(),
             shown_play_projection: Cell::new(false),
+            tray_playing: Cell::new(None),
             shown_list: RefCell::default(),
             steering: Cell::new(false),
             devices: RefCell::default(),
@@ -1264,14 +1266,15 @@ impl Controller {
         let now_ms = crate::nexus::link_now_ms();
         if one_host() {
             device.advance_host_view(now_ms);
-            let deadline = {
-                let device = device.borrow();
-                device.host_rule().and_then(HostRule::held_view_deadline).into_iter()
-                    .chain(device.bounded_take_deadline()).min()
-            };
-            self.link_arm_host_view(deadline, now_ms);
             self.link_show_press_outcomes();
         }
+        let deadline = {
+            let device = device.borrow();
+            device.host_rule().and_then(HostRule::held_view_deadline).into_iter()
+                .chain(device.bounded_take_deadline())
+                .chain(device.press_waiting_deadline_ms(now_ms)).min()
+        };
+        self.link_arm_host_view(deadline, now_ms);
         self.paint_link(now_ms, one_host(), &authorized);
     }
 
@@ -1332,7 +1335,7 @@ impl Controller {
         };
         self.link.shown_play_projection.set(steering && press_waiting.playing.is_some());
         let sound_words = facts.sound.and_then(|sound| sound.status.words()).unwrap_or_default();
-        let sound_words = if press_waiting.pending { press_waiting.words() } else { sound_words };
+        let sound_words = if press_waiting.show_words { press_waiting.words() } else { sound_words };
         global.set_remote_sound(sound_words.into());
         global.set_applied_sound_known(facts.sound.is_some());
         let device_name = selection.as_ref().map(|selection| {
@@ -1401,7 +1404,7 @@ impl Controller {
         global.set_stale(stale);
         global.set_awaiting_full(steering && summary.is_none() && view.is_none());
         global.set_partial(summary.is_some());
-        let summary_words = if press_waiting.pending {
+        let summary_words = if press_waiting.show_words {
             press_waiting.words().into()
         } else {
             match (summary.as_ref(), facts.sound) {
@@ -1457,6 +1460,7 @@ impl Controller {
         if steering {
             self.show_link_player(view, summary, volume, facts, now_ms, before);
         } else if before {
+            self.link.tray_playing.set(None);
             self.bump_link_queue_revision();
             self.link.shown.borrow_mut().take();
             self.link.shown_summary.borrow_mut().take();
@@ -1509,7 +1513,7 @@ impl Controller {
         let reported = summary.map(|brief| (brief.title.as_str(), brief.playing))
             .or_else(|| view.host_player.as_ref().filter(|full| !full.stale)
                 .map(|full| (full.player.full.now.as_ref().map_or("", |song| song.title.as_str()), full.confirmed_playing)));
-        playing_on.about = if !view.dim && view.press_waiting.pending {
+        playing_on.about = if !view.dim && view.press_waiting.show_words {
             words::WAITING_FOR_DEVICE.into()
         } else {
             match reported.filter(|_| !view.dim) {
@@ -1679,7 +1683,7 @@ impl Controller {
             )
         });
         let full = view.map(|view| &view.full);
-        let playing_changed = player.get_playing() != playing;
+        self.link.tray_playing.set(Some(playing));
         self.show_playing(playing);
         player.set_position(position as f32);
         player.set_buffering(false);
@@ -1718,9 +1722,7 @@ impl Controller {
         if track_changed || list_changed {
             self.sync_playing();
         }
-        if track_changed || playing_changed {
-            self.sync_tray();
-        }
+        self.sync_tray();
         #[cfg(windows)]
         self.media_playing(confirmed_playing, position);
     }
@@ -2961,89 +2963,236 @@ mod tests {
         });
     }
 
-    #[test]
-    fn c50_the_window_paints_pending_summary_pause_and_its_completion() {
-        use nexus_core::nexus::{account::Name, client::LineId, line, proto::Speaks};
-        with_player_window(|ctl| {
-            ctl.ui.window().set_size(slint::PhysicalSize::new(820, 560));
+    struct C50Window<'a> {
+        ctl: &'a Rc<Controller>,
+        device: &'a LinkDevice,
+        following: bool,
+        peer: LivePeer,
+        own: nexus_core::nexus::line::Place,
+        host: nexus_core::nexus::line::Place,
+    }
+
+    impl<'a> C50Window<'a> {
+        fn new(ctl: &'a Rc<Controller>, following: bool) -> Self {
+            use nexus_core::nexus::{account::Name, client::LineId, line, proto::Speaks};
+            ctl.ui.global::<ui::Linked>().set_one_host(following);
+            let core = if following { LiveDevice::one_host(Here::Pc, 5) } else { LiveDevice::new(Here::Pc) };
             let device = ctl.link.device.as_ref().unwrap();
-            for following in [true, false] {
-                ctl.ui.global::<ui::Linked>().set_one_host(following);
-                let core = if following { LiveDevice::one_host(Here::Pc, 5) } else { LiveDevice::new(Here::Pc) };
-                device.core.replace(core);
-                let line = LineId { account_generation: 1, line_generation: 1 };
-                let place = |id: u8, name, kind| line::Place {
-                    place: line::PlaceId::from_bytes([id; 16]),
-                    device: DeviceId::new(u64::from(id)).unwrap(),
-                    name: Name::new(name).unwrap(), kind, speaks: Speaks::new(1, 1).unwrap(),
-                };
-                let own = place(1, "This PC", DeviceKind::Pc);
-                let host = place(2, "Pocket", DeviceKind::Phone);
-                let peer = LivePeer { line, place: host.place, device: host.device };
-                let allow = |known, _| known == peer;
-                let songs = Songs::default();
-                let mut player = Player { ctl, songs: &songs, now_ms: 100 };
-                let mut turn = LiveTurn { now_ms: 100, authorized: &allow, player: &mut player };
-                let brief = |generation, playing| serde_json::json!({
-                    "speaks": device.borrow().speaks_now(), "at":[generation, 0], "queue_number":1,
-                    "can_set_volume":true, "busy":false, "playing":playing, "title":"North Arcade",
-                    "artist":"Pine Atlas", "steering":"", "can_start":true, "intends":playing,
-                });
-                device.borrow_mut().ready(line, line::Ready {
-                    place: own.place, places: PlaceList::new(vec![own.clone(), host.clone()]).unwrap(),
-                    revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+            device.core.replace(core);
+            let line = LineId { account_generation: 1, line_generation: 1 };
+            let place = |id: u8, name, kind| line::Place {
+                place: line::PlaceId::from_bytes([id; 16]), device: DeviceId::new(u64::from(id)).unwrap(),
+                name: Name::new(name).unwrap(), kind, speaks: Speaks::new(1, 1).unwrap(),
+            };
+            let own = place(1, "This PC", DeviceKind::Pc);
+            let host = place(2, "Pocket", DeviceKind::Phone);
+            let peer = LivePeer { line, place: host.place, device: host.device };
+            device.borrow_mut().ready(line, line::Ready {
+                place: own.place, places: PlaceList::new(vec![own.clone(), host.clone()]).unwrap(),
+                revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+            }, 100);
+            let rig = Self { ctl, device, following, peer, own, host };
+            if following {
+                device.borrow_mut().host_heard(Heard::Word { line, word: line::Word {
+                    n: 1, device: Some(rig.host.device), act: Act::new(1), away: false, car: false, seen: 0,
+                } }, 100);
+                rig.deliver(line::ToPeer { to: rig.own.place, nonce: Nonce::from_bytes([1;16]), kind: line::PeerKind::State,
+                    number: None, payload: line::Payload::read(rig.state(4, true).to_string().as_bytes()).unwrap(),
                 }, 100);
-                if following {
-                    device.borrow_mut().host_heard(Heard::Word { line, word: line::Word {
-                        n: 1, device: Some(host.device), act: Act::new(1), away: false, car: false, seen: 0,
-                    } }, 100);
-                } else {
-                    assert!(device.borrow_mut().steer(peer, &mut turn));
-                    // An ordinary Brief also supplies the evidence for the steer command.
-                    let look = device.borrow_mut().ask(peer, LiveAsk::Look(Want::Brief), Nonce::from_bytes([1;16]), &turn).unwrap();
-                    let LiveEffect::Send { peer: ask, .. } = look else { unreachable!() };
-                    let reply = line::ToPeer { to: own.place, nonce: ask.nonce, kind: line::PeerKind::Answer,
-                        number: ask.number, payload: line::Payload::read(brief(4, true).to_string().as_bytes()).unwrap(),
-                    };
-                    device.borrow_mut().receive(MarkedPeer::at_ingress(line, reply.forward(&host)), &mut turn);
-                }
-                if following {
-                    let notice = line::ToPeer { to: own.place, nonce: Nonce::from_bytes([1;16]), kind: line::PeerKind::State,
-                        number: None, payload: line::Payload::read(brief(4, true).to_string().as_bytes()).unwrap(),
-                    };
-                    device.borrow_mut().receive(MarkedPeer::at_ingress(line, notice.forward(&host)), &mut turn);
-                }
-                ctl.paint_link(100, following, &allow);
-                let aim = ctl.link.shown_summary.borrow().as_ref().unwrap().aim();
-                let effects = device.borrow_mut().press_on_summary(&aim, Press::Play(false), Nonce::from_bytes([2;16]), &turn);
-                let ask = effects.iter().find_map(|effect| match effect {
-                    LiveEffect::Send { peer, .. } => Some(peer.clone()),
+            } else {
+                assert!(rig.turn(100, |device, turn| device.steer(peer, turn)));
+                rig.read(Want::Brief, 1, 100);
+            }
+            rig.paint(100);
+            rig
+        }
+
+        fn state(&self, generation: u64, playing: bool) -> serde_json::Value {
+            serde_json::json!({
+                "speaks": self.device.borrow().speaks_now(), "at":[generation, 0], "queue_number":1,
+                "can_set_volume":true, "busy":false, "playing":playing, "title":"North Arcade",
+                "artist":"Pine Atlas", "steering":"", "can_start":true, "intends":playing,
+            })
+        }
+
+        fn turn<T>(&self, now_ms: u64, f: impl FnOnce(&mut LiveDevice, &LiveTurn<'_>) -> T) -> T {
+            let songs = Songs::default();
+            let mut player = Player { ctl: self.ctl, songs: &songs, now_ms };
+            let allow = |known, _| known == self.peer;
+            let turn = LiveTurn { now_ms, authorized: &allow, player: &mut player };
+            f(&mut self.device.borrow_mut(), &turn)
+        }
+
+        fn deliver(&self, reply: nexus_core::nexus::line::ToPeer, now_ms: u64) {
+            let songs = Songs::default();
+            let mut player = Player { ctl: self.ctl, songs: &songs, now_ms };
+            let allow = |known, _| known == self.peer;
+            let mut turn = LiveTurn { now_ms, authorized: &allow, player: &mut player };
+            self.device.borrow_mut().receive(MarkedPeer::at_ingress(self.peer.line, reply.forward(&self.host)), &mut turn);
+        }
+
+        fn reply(&self, ask: nexus_core::nexus::line::ToPeer, body: serde_json::Value, now_ms: u64) {
+            use nexus_core::nexus::line;
+            self.deliver(line::ToPeer { to: self.own.place, nonce: ask.nonce, kind: line::PeerKind::Answer,
+                number: ask.number, payload: line::Payload::read(body.to_string().as_bytes()).unwrap(),
+            }, now_ms);
+        }
+
+        fn read(&self, want: Want, key: u8, at: u64) {
+            let look = self.turn(at, |device, turn| device.ask(self.peer, LiveAsk::Look(want), Nonce::from_bytes([key;16]), turn)).unwrap();
+            let LiveEffect::Send { peer: ask, .. } = look else { unreachable!() };
+            let mut state = self.state(4, true);
+            if want == Want::Full {
+                state["full"] = serde_json::json!({
+                    "now":{"id":"hill","title":"North Arcade","artist":"Pine Atlas","duration":230},
+                    "position":12, "queue":[], "more":0, "context":"Evening", "shuffle":false, "repeat":0, "volume":0.75
+                });
+            }
+            self.reply(ask, state, at);
+        }
+
+        fn pause(&self, at: u64) -> nexus_core::nexus::line::ToPeer {
+            let aim = self.ctl.link.shown_summary.borrow().as_ref().unwrap().aim();
+            self.turn(at, |device, turn| device.press_on_summary(&aim, Press::Play(false), Nonce::from_bytes([2;16]), turn))
+                .into_iter().find_map(|effect| match effect {
+                    LiveEffect::Send { peer, .. } => Some(peer),
                     _ => None,
-                }).unwrap();
-                ctl.paint_link(101, following, &allow);
+                }).unwrap()
+        }
+
+        fn answer_pause(&self, ask: nexus_core::nexus::line::ToPeer, at: u64) {
+            let answer = if self.following { "done" } else { "changed" };
+            self.reply(ask, serde_json::json!({(answer): true, "state": self.state(5, false)}), at);
+            self.paint(at);
+        }
+
+        fn paint(&self, at: u64) {
+            self.ctl.paint_link(at, self.following, &|known, _| known == self.peer);
+        }
+    }
+
+    #[test]
+    fn c50_closing_waiting_cue_observes_the_full_grace_period() {
+        with_player_window(|ctl| {
+            for following in [true, false] {
                 let linked = ctl.ui.global::<ui::Linked>();
-                assert_eq!(linked.get_remote_sound(), words::WAITING_FOR_DEVICE);
-                let row_words = if following { linked.get_playing_on().about } else { linked.get_steering_summary() };
-                assert_eq!(row_words, words::WAITING_FOR_DEVICE);
-                assert!(!ctl.ui.global::<ui::Player>().get_playing());
-                let capture = |state: &str| {
-                    if let Some(folder) = std::env::var_os("NEXUS_C50_CAPTURES") {
-                        let image = ctl.ui.window().take_snapshot().unwrap();
-                        assert_eq!((image.width(), image.height()), (820, 560));
-                        let mode = if following { "host" } else { "steer" };
-                        image::save_buffer(PathBuf::from(folder).join(format!("{mode}-{state}.png")),
-                            image.as_bytes(), 820, 560, image::ColorType::Rgba8).unwrap();
-                    }
-                };
-                capture("waiting");
-                turn.now_ms = 102;
-                let result = line::ToPeer { to: own.place, nonce: ask.nonce, kind: line::PeerKind::Answer,
-                    number: ask.number, payload: line::Payload::read(serde_json::json!({"changed": true, "state": brief(5, false)}).to_string().as_bytes()).unwrap(),
-                };
-                device.borrow_mut().receive(MarkedPeer::at_ingress(line, result.forward(&host)), &mut turn);
-                ctl.paint_link(102, following, &allow);
+                let fast = C50Window::new(ctl, following);
+                let ask = fast.pause(101);
+                fast.paint(400);
+                assert!(!ctl.ui.global::<ui::Player>().get_playing(), "projection is immediate");
                 assert_ne!(linked.get_remote_sound(), words::WAITING_FOR_DEVICE);
-                capture("answered");
+                fast.answer_pause(ask, 400);
+                fast.paint(402);
+                assert_ne!(linked.get_remote_sound(), words::WAITING_FOR_DEVICE);
+
+                let slow = C50Window::new(ctl, following);
+                let ask = slow.pause(101);
+                slow.paint(401);
+                assert_eq!(linked.get_remote_sound(), words::WAITING_FOR_DEVICE);
+                let row = if following { linked.get_playing_on().about } else { linked.get_steering_summary() };
+                assert_eq!(row, words::WAITING_FOR_DEVICE);
+                slow.answer_pause(ask, 404);
+                assert_ne!(linked.get_remote_sound(), words::WAITING_FOR_DEVICE);
+            }
+        });
+    }
+
+    #[test]
+    fn c50_closing_the_slider_does_not_raise_waiting_words() {
+        with_player_window(|ctl| {
+            for following in [true, false] {
+                let rig = C50Window::new(ctl, following);
+                rig.read(Want::Full, 3, 120);
+                rig.paint(120);
+                for (key, volume, at) in [(10, 0.65, 121), (11, 0.55, 251), (12, 0.45, 380)] {
+                    let nonce = Nonce::from_bytes([key;16]);
+                    ctl.link.slider_press.set(Some((rig.peer, nonce)));
+                    let view = ctl.link.shown.borrow().clone();
+                    rig.turn(at, |device, turn| device.press_on_player(view.as_ref(), Press::Volume(volume), nonce, turn));
+                    rig.paint(at);
+                }
+                rig.paint(800);
+                let linked = ctl.ui.global::<ui::Linked>();
+                assert!((linked.get_slider_target() - 0.45).abs() < 0.001);
+                assert_ne!(linked.get_remote_sound(), words::WAITING_FOR_DEVICE);
+                assert_ne!(linked.get_steering_status(), words::WAITING_FOR_DEVICE);
+                let row = if following { linked.get_playing_on().about } else { linked.get_steering_summary() };
+                assert_ne!(row, words::WAITING_FOR_DEVICE);
+            }
+        });
+    }
+
+    #[test]
+    fn c50_closing_the_sound_line_does_not_move_the_player() {
+        with_player_window(|ctl| {
+            for following in [true, false] {
+                for (width, height) in [(820, 560), (1143, 746)] {
+                    ctl.ui.window().set_size(slint::PhysicalSize::new(width, height));
+                    let rig = C50Window::new(ctl, following);
+                    let ask = rig.pause(101);
+                    rig.paint(400);
+                    let before = ctl.ui.window().take_snapshot().unwrap();
+                    rig.paint(401);
+                    let waiting = ctl.ui.window().take_snapshot().unwrap();
+                    rig.answer_pause(ask, 402);
+                    let answered = ctl.ui.window().take_snapshot().unwrap();
+                    // Measure the white title's top and height, and compare the
+                    // centre controls and seek rail pixel for pixel.
+                    let title_rows = |image: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+                        (height - 93..height - 37).filter(|&y| (78..135).any(|x| {
+                            let p = image.as_slice()[(y * width + x) as usize];
+                            p.r > 175 && p.g > 175 && p.b > 175
+                        })).collect::<Vec<_>>()
+                    };
+                    let title = title_rows(&before);
+                    assert!(!title.is_empty());
+                    assert_eq!(title_rows(&waiting), title);
+                    assert_eq!(title_rows(&answered), title);
+                    let first = *title.first().unwrap();
+                    let height_px = title.iter().enumerate().take_while(|&(offset, y)| *y == first + offset as u32).count();
+                    for y in height - 93..height - 23 {
+                        let start = (y * width + width / 2 - 105) as usize;
+                        let end = start + 210;
+                        assert_eq!(&before.as_slice()[start..end], &waiting.as_slice()[start..end], "controls at y={y}");
+                        assert_eq!(&before.as_slice()[start..end], &answered.as_slice()[start..end], "controls at y={y}");
+                    }
+                    let bar_bottom = height - if following { 22 } else { 0 };
+                    let bar_height = |image: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+                        let pixel = |y| image.as_slice()[(y * width + width * 3 / 4) as usize];
+                        let backdrop = pixel(bar_bottom - 1);
+                        let panel_bottom = (height - 150..bar_bottom).rev()
+                            .find(|&y| pixel(y) != backdrop).unwrap() + 1;
+                        bar_bottom - panel_bottom
+                    };
+                    assert_eq!([bar_height(&before), bar_height(&waiting), bar_height(&answered)], [84; 3]);
+                    let mode = if following { "host" } else { "steer" };
+                    eprintln!("{mode} {width}x{height}: bar 84px, title y={first} and {height_px}px high throughout");
+                    if let Some(folder) = std::env::var_os("NEXUS_C50_CAPTURES") {
+                        for (label, image) in [("before", before), ("waiting", waiting), ("answered", answered)] {
+                            assert_eq!((image.width(), image.height()), (width, height));
+                            let path = PathBuf::from(&folder).join(format!("{mode}-{width}x{height}-{label}.png"));
+                            image::save_buffer(path, image.as_bytes(), width, height, image::ColorType::Rgba8).unwrap();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn c50_closing_ten_paints_during_a_projection_do_not_update_the_tray() {
+        with_player_window(|ctl| {
+            for following in [true, false] {
+                let rig = C50Window::new(ctl, following);
+                let ask = rig.pause(101);
+                rig.paint(101);
+                let count = ctl.tray_updates.get();
+                for now in 102..112 {
+                    rig.paint(now);
+                }
+                assert_eq!(ctl.tray_updates.get(), count);
+                rig.answer_pause(ask, 112);
+                assert_eq!(ctl.tray_updates.get(), count + 1);
             }
         });
     }
@@ -3481,6 +3630,11 @@ impl Controller {
         goes(self.link_host_route(pressed))
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn link_tray_playing(&self) -> Option<bool> {
+        self.link.tray_playing.get()
+    }
+
     fn link_arm_host_view(self: &Rc<Self>, deadline: Option<u64>, now_ms: u64) {
         if self.link.host_view_wake.replace(deadline) == deadline {
             return;
@@ -3492,6 +3646,10 @@ impl Controller {
                 std::time::Duration::from_millis(at.saturating_sub(now_ms).max(1)), move || {
                     if let Some(ctl) = weak.upgrade() {
                         ctl.link.host_view_wake.set(None);
+                        if !one_host() {
+                            ctl.show_link();
+                            return;
+                        }
                         ctl.link_turn(|device, turn| {
                             if device.bounded_take_deadline().is_some_and(|at| at <= turn.now_ms) {
                                 device.poll(nonce(), turn)

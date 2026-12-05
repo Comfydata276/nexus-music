@@ -2585,12 +2585,14 @@ fn c50_full_and_summary_pause_stay_waiting_until_their_one_receipt() {
             assert!(sends(&follower.turn(at, |device, turn|
                 device.press_on_host_player(Some(&view), None, Press::Play(false), key, turn))).is_empty());
             let waiting = follower.device.press_waiting(peer, at, &|_, _| true);
-            assert_eq!(waiting, PressWaiting { pending: true, playing: Some(false) });
+            assert_eq!(waiting, PressWaiting { pending: true, show_words: false, playing: Some(false) });
             look_at(&mut follower, &mut host, 203, at + 1)
         };
         let waiting = follower.device.press_waiting(peer, at + 2, &|_, _| true);
-        assert_eq!(waiting, PressWaiting { pending: true, playing: Some(false) });
+        assert_eq!(waiting, PressWaiting { pending: true, show_words: false, playing: Some(false) });
         let published = follower.device.host_view(at + 2, &|_, _| true).unwrap();
+        assert_ne!(published.playing_on.unwrap().about, words::WAITING_FOR_DEVICE);
+        let published = follower.device.host_view(at + 300, &|_, _| true).unwrap();
         assert_eq!(published.playing_on.unwrap().about, words::WAITING_FOR_DEVICE);
         let (id, command) = work(&host.receive_at(&pc(), take_send(&mut effects), at + 3));
         assert_eq!(command, Command::Pause);
@@ -2661,7 +2663,7 @@ fn c50_summary_next_uses_the_painted_aim_after_the_host_advances() {
         assert!(sends(&presses).is_empty());
         assert!(presses.iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "{mode:?} {presses:?}");
         assert!(matches!(follower.device.take_press_outcomes().iter().find_map(PressResult::from_effect),
-            Some(PressResult::Refused { reason: PressFailure::BeforeSend(PressRefusalReason::OlderView), .. })));
+            Some(PressResult::Refused { reason: PressFailure::BeforeSend(PressRefusalReason::ViewUnavailable), .. })));
         assert!(!follower.device.press_waiting(aim.peer, NOW + 2, &|_, _| true).pending);
         assert!(host.player.applies.is_empty());
     }
@@ -2686,4 +2688,197 @@ fn c50_waiting_seek_cannot_inherit_a_successful_nexts_version() {
     assert!(matches!(follower.device.take_press_outcomes().as_slice(),
         [LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::OlderView, .. }] if *key == nonce(202)));
     assert_eq!(host.player.applies.len(), 1);
+}
+
+fn closing_read(follower: &mut Node, host: &mut Node, want: Want, key: u8, at: u64) -> Vec<LiveEffect> {
+    let peer = follower.device.selected_peer().unwrap();
+    let ask = follower.turn(at, |device, turn| device.ask(peer, LiveAsk::Look(want), nonce(key), turn)).unwrap();
+    let reply = take_send(&mut host.receive_at(&follower.own, ask, at + 1));
+    follower.receive_at(&host.own, reply, at + 2)
+}
+
+fn closing_pair(mode: Mode, place: line::Place) -> (Node, Node, SteeringSummary) {
+    if mode == Mode::OneHost {
+        return s39_closing_brief_pair(place);
+    }
+    let mut host = Node::new(&place, vec![pc()], mode);
+    let mut follower = Node::new(&pc(), vec![place], mode);
+    host.player.sound();
+    let peer = follower.device.rows(NOW, &|_, _| true)[0].peer;
+    assert!(follower.turn(NOW, |device, turn| device.steer(peer, turn)));
+    closing_read(&mut follower, &mut host, Want::Brief, 199, NOW);
+    let summary = follower.device.steering_summary(NOW + 2, &|_, _| true).unwrap();
+    (host, follower, summary)
+}
+
+fn closing_apply(host: &mut Node, follower: &mut Node, effects: &mut Vec<LiveEffect>, at: u64, command: Command) -> Vec<LiveEffect> {
+    let (id, got) = work(&host.receive_at(&follower.own, take_send(effects), at));
+    assert_eq!(got, command);
+    let reply = take_send(&mut host.turn(at + 1, |device, turn| device.finish(id, &LibraryHere, &[], turn)));
+    follower.receive_at(&host.own, reply, at + 2)
+}
+
+fn closing_queued_transport(mode: Mode, second: Press, command: Command) {
+    let (mut host, mut follower, shown) = closing_pair(mode, phone());
+    let aim = shown.aim();
+    assert!(aim.entry.is_none(), "practice the proof from our own reply without song IDs");
+    let at = NOW + 20;
+    let mut first = follower.turn(at, |device, turn| device.press_on_summary(&aim, Press::Play(false), nonce(200), turn));
+    assert!(follower.turn(at + 1, |device, turn| device.press_on_summary(&aim, second, nonce(201), turn)).is_empty());
+    let mut next = closing_apply(&mut host, &mut follower, &mut first, at + 2, Command::Pause);
+    if mode == Mode::OneHost {
+        assert!(sends(&next).is_empty(), "the second press still needs a post-press Full");
+        next = closing_read(&mut follower, &mut host, Want::Full, 202, at + 5);
+    }
+    assert_eq!(sends(&next).len(), 1, "{mode:?}: {next:?}");
+    let end = closing_apply(&mut host, &mut follower, &mut next, at + 8, command.clone());
+    assert!(end.iter().any(|effect| matches!(PressResult::from_effect(effect),
+        Some(PressResult::CarriedOut { id, .. }) if id.nonce == nonce(201))));
+    assert_eq!(host.player.applies.iter().map(|(command, _)| command).collect::<Vec<_>>(), [&Command::Pause, &command]);
+    assert_eq!(host.player.facts.playing, command == Command::Play);
+    assert!(follower.device.take_press_outcomes().is_empty());
+}
+
+#[test]
+fn c50_closing_pause_then_play_ends_playing() {
+    for mode in [Mode::Steer, Mode::OneHost] {
+        closing_queued_transport(mode, Press::Play(true), Command::Play);
+    }
+}
+
+#[test]
+fn c50_closing_pause_then_next_skips_once_from_the_painted_song() {
+    for mode in [Mode::Steer, Mode::OneHost] {
+        closing_queued_transport(mode, Press::Next, Command::Next);
+    }
+}
+
+#[test]
+fn c50_closing_two_quick_pauses_both_receive_one_answer() {
+    for mode in [Mode::Steer, Mode::OneHost] {
+        closing_queued_transport(mode, Press::Play(false), Command::Pause);
+    }
+}
+
+#[test]
+fn c50_closing_same_id_survives_volume_and_a_different_id_does_not() {
+    for mode in [Mode::Steer, Mode::OneHost] {
+        for changed_song in [false, true] {
+            let (mut host, mut follower, _) = closing_pair(mode, phone());
+            host.device.enable_applied_song();
+            follower.device.enable_applied_song();
+            let peer = host.device.rows(NOW, &|_, _| true)[0].peer;
+            closing_read(&mut follower, &mut host, Want::Full, 205, NOW + 10);
+            host.device.rule.moved();
+            let at = NOW + 20;
+            let send_brief = |host: &mut Node, follower: &mut Node, now, key| {
+                let brief = host.turn(now, |device, turn| device.publish(peer, nonce(key), Want::Brief, turn)).unwrap();
+                follower.receive_at(&host.own, brief, now + 1);
+            };
+            send_brief(&mut host, &mut follower, at, 206);
+            let shown = match mode {
+                Mode::Steer => follower.device.steering_summary(at + 1, &|_, _| true),
+                Mode::OneHost => follower.device.host_summary(at + 1, &|_, _| true),
+            }.unwrap();
+            let aim = shown.aim();
+            assert_eq!(aim.entry.as_deref(), Some(host.player.current_id));
+            if changed_song {
+                host.player.current_id = "bay";
+            } else {
+                host.player.volume = 0.4;
+            }
+            host.device.rule.moved();
+            send_brief(&mut host, &mut follower, at + 2, 207);
+            let effects = follower.turn(at + 4, |device, turn|
+                device.press_on_summary(&aim, Press::Next, nonce(208), turn));
+            assert!(sends(&effects).is_empty());
+            if changed_song {
+                assert!(matches!(follower.device.take_press_outcomes().as_slice(),
+                    [LiveEffect::PressRefused { reason: PressRefusalReason::OlderView, announced: true, .. }]));
+                assert!(host.player.applies.is_empty());
+            } else {
+                let mut effects = closing_read(&mut follower, &mut host, Want::Full, 209, at + 5);
+                assert_eq!(sends(&effects).len(), 1, "the same ID after volume must send Next: {effects:?}");
+                closing_apply(&mut host, &mut follower, &mut effects, at + 8, Command::Next);
+                assert_eq!(host.player.applies.len(), 1);
+                assert!(follower.device.take_press_outcomes().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn c50_closing_steer_windows_next_waits_for_full_and_rejects_a_new_song() {
+    for changed_song in [false, true] {
+        let (mut host, mut follower, shown) = closing_pair(Mode::Steer, second_pc());
+        let mut aim = shown.aim();
+        // The display has the negotiated ID. The correlated Brief is enough
+        // for the old branch to stage a Next before it sees the first Full.
+        aim.entry = Some(host.player.current_id.into());
+        let at = NOW + 20;
+        let effects = follower.turn(at, |device, turn|
+            device.press_on_summary(&aim, Press::Next, nonce(201), turn));
+        assert!(sends(&effects).is_empty(), "a Windows target must wait for Full");
+        assert!(follower.device.looks_due(at).contains(&(aim.peer, Want::Full)));
+        if changed_song {
+            host.player.current_id = "bay";
+            host.device.rule.moved();
+        }
+        let mut effects = closing_read(&mut follower, &mut host, Want::Full, 202, at + 1);
+        if changed_song {
+            assert!(sends(&effects).is_empty());
+            assert!(matches!(follower.device.take_press_outcomes().as_slice(),
+                [LiveEffect::PressRefused { reason: PressRefusalReason::OlderView, .. }]));
+            assert!(host.player.applies.is_empty());
+        } else {
+            closing_apply(&mut host, &mut follower, &mut effects, at + 4, Command::Next);
+            assert_eq!(host.player.applies.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn c50_closing_a_gesture_uses_our_own_receipt_even_if_it_finished_before_dispatch() {
+    let (mut host, mut follower, shown) = closing_pair(Mode::Steer, phone());
+    let aim = shown.aim();
+    let at = NOW + 20;
+    let mut pause = follower.turn(at, |device, turn| device.press_on_summary(&aim, Press::Play(false), nonce(200), turn));
+    closing_apply(&mut host, &mut follower, &mut pause, at + 1, Command::Pause);
+    let mut play = follower.turn(at + 4, |device, turn| device.press_on_summary(&aim, Press::Play(true), nonce(201), turn));
+    closing_apply(&mut host, &mut follower, &mut play, at + 5, Command::Play);
+    assert!(host.player.facts.playing);
+    assert!(follower.device.take_press_outcomes().is_empty());
+}
+
+#[test]
+fn c50_closing_a_generation_refusal_without_song_evidence_does_not_claim_it_changed() {
+    let (mut host, mut follower, shown) = closing_pair(Mode::Steer, phone());
+    let at = NOW + 20;
+    let mut pause = follower.turn(at, |device, turn| device.press_on_summary(&shown.aim(), Press::Play(false), nonce(200), turn));
+    host.player.volume = 0.4;
+    host.device.rule.moved();
+    let reply = take_send(&mut host.receive_at(&pc(), take_send(&mut pause), at + 1));
+    let effects = follower.receive_at(&phone(), reply, at + 2);
+    assert!(effects.iter().any(|effect| matches!(PressResult::from_effect(effect),
+        Some(PressResult::Refused { reason: PressFailure::Remote(Why::Changed), .. }))));
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(said)
+        if said.contains("Couldn't confirm which song") && said.contains("Nothing was done"))));
+    assert!(host.player.applies.is_empty());
+}
+
+
+#[test]
+fn c50_closing_a_missing_steer_full_tells_the_person_next_was_not_sent() {
+    let (_, mut follower, shown) = closing_pair(Mode::Steer, second_pc());
+    let at = NOW + 20;
+    let key = nonce(201);
+    let queued = follower.turn(at, |device, turn|
+        device.press_on_summary(&shown.aim(), Press::Next, key, turn));
+    assert!(sends(&queued).is_empty());
+    follower.turn(at, |device, turn| device.ask(shown.peer, LiveAsk::Look(Want::Full), nonce(202), turn).unwrap());
+    let expired = follower.turn(at + WAIT_MS, |device, turn| device.poll(None, turn));
+    assert!(expired.iter().any(|effect| matches!(effect, LiveEffect::Say(words)
+        if words == &words::steering_presses_dropped("Desk", 1))), "{expired:?}");
+    assert!(matches!(follower.device.take_press_outcomes().as_slice(),
+        [LiveEffect::PressRefused { nonce, reason: PressRefusalReason::Expired, announced: true, .. }] if *nonce == key));
 }

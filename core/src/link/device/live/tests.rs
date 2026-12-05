@@ -1096,8 +1096,8 @@ fn selected_device_words_distinguish_a_refresh_from_departure() {
     assert_eq!(status(&node, NOW), "");
     let mut pending = node.view(NOW).unwrap();
     pending.pending = true;
-    assert_eq!(node.device.steering_words(Some(&pending), NOW, &|peer, now| node.authority(peer, now)).status,
-        "Waiting for the device…");
+    assert_eq!(node.device.steering_words(Some(&pending), NOW, &|peer, now| node.authority(peer, now)).status, "",
+        "a projected view by itself does not start the waiting cue");
 
     let refresh = node.turn(NOW + 1, |device, turn| device.ask(target, LiveAsk::Look(Want::Full), nonce(71), turn)).unwrap();
     // The peer changes locally while the next Full is in flight.
