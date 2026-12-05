@@ -933,7 +933,7 @@ impl LiveDevice {
                 if let Some(side) = self.host.as_ref() {
                     side.moving_to.set(Some((target.device, nonce, turn.now_ms.saturating_add(MOVE_MS))));
                 }
-                std::iter::once(send).chain(say).collect()
+                send.into_iter().chain(say).collect()
             }
             Err(reason) => {
                 self.record_press_refusal(Some(target), nonce, reason, true);

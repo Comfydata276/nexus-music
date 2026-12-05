@@ -168,8 +168,8 @@ fn exchange_command(
     };
     let ask = LiveAsk::Do { command: add_source(command), against };
     let (_, staged) = reader.turn(NOW + 10, |device, turn| device.stage(address(&target), ask, nonce(31), purpose, turn).unwrap());
-    let repeat = keep(capture, &format!("{name}/ask"), &staged);
-    let mut effects = target.receive_at(&reader.own, staged, NOW + 11);
+    let repeat = keep(capture, &format!("{name}/ask"), staged.as_ref().unwrap());
+    let mut effects = target.receive_at(&reader.own, staged.unwrap(), NOW + 11);
     if let Some(id) = effects.iter().find_map(|effect| match effect {
         LiveEffect::Work { id, .. } => Some(*id),
         _ => None,

@@ -2444,8 +2444,7 @@ export component PlayerBar inherits Rectangle {
                     label: "Volume";
                     moved(value) => { Player.set-volume(value); }
                     scrolled(delta) => {
-                        if Linked.one-host { Player.change-volume(delta > 0 ? 0.05 : -0.05); }
-                        else { Player.set-volume(clamp(Player.volume + (delta > 0 ? 0.05 : -0.05), 0, 1)); }
+                        Player.change-volume(delta > 0 ? 0.05 : -0.05);
                     }
                 }
             }

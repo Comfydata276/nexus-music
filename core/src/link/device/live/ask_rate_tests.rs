@@ -1,0 +1,261 @@
+use super::*;
+
+fn target(node: &Node) -> LivePeer {
+    LivePeer { line: LINE, place: node.own.place, device: node.me() }
+}
+
+fn peak(times: &[u64]) -> usize {
+    times.iter().enumerate().map(|(index, end)|
+        index + 1 - times.partition_point(|at| at.saturating_add(1_000) <= *end)
+    ).max().unwrap_or(0)
+}
+
+#[derive(Default)]
+struct InstantLine {
+    asks: Vec<u64>,
+    replies: Vec<u64>,
+    volumes: Vec<u64>,
+    fulls: usize,
+    applied: Vec<f64>,
+    answered: Vec<Nonce>,
+    next: u64,
+}
+
+impl InstantLine {
+    fn nonce(&mut self) -> Nonce {
+        self.next += 1;
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&self.next.to_be_bytes());
+        Nonce::from_bytes(bytes)
+    }
+
+    fn deliver(&mut self, controller: &mut Node, player: &mut Node, mut effects: Vec<LiveEffect>, at: u64) {
+        while let Some(effect) = effects.pop() {
+            let LiveEffect::Send { ref peer, .. } = effect else { continue };
+            match LiveAsk::read(&peer.payload) {
+                Some((LiveAsk::Look(Want::Full), _)) => self.fulls += 1,
+                Some((LiveAsk::Do { command: Command::Volume { .. }, .. }, _)) => self.volumes.push(at),
+                _ => {}
+            }
+            self.asks.push(at);
+            // Let the test report the offered load even if the old target's
+            // ingress limiter would already have stopped answering.
+            player.device.session.as_mut().unwrap().asks = Asks::default();
+            let mut replies = player.receive_at(&controller.own, effect, at);
+            if let Some(id) = replies.iter().find_map(|effect| match effect {
+                LiveEffect::Work { id, .. } => Some(*id),
+                _ => None,
+            }) {
+                let old = player.player.volume;
+                replies = player.turn(at, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+                if player.player.volume != old {
+                    self.applied.push(player.player.volume);
+                }
+            }
+            for reply in replies {
+                if let LiveEffect::Send { .. } = reply {
+                    self.replies.push(at);
+                    let next = controller.receive_at(&player.own, reply, at);
+                    self.answered.extend(next.iter().filter_map(|effect| match effect {
+                        LiveEffect::Answered { id, answer: Some(LiveAnswer::Changed | LiveAnswer::Done | LiveAnswer::AlreadySo) } => Some(id.nonce),
+                        _ => None,
+                    }));
+                    effects.extend(next);
+                }
+            }
+        }
+    }
+
+    fn looks(&mut self, controller: &mut Node, player: &mut Node, at: u64) {
+        for (peer, want) in controller.device.looks_due(at) {
+            let read = controller.turn(at, |device, turn| device.ask(peer, LiveAsk::Look(want), self.nonce(), turn));
+            self.deliver(controller, player, read.into_iter().collect(), at);
+        }
+    }
+}
+
+fn connect(mode: Mode, volume: f64) -> (Node, Node, InstantLine) {
+    let mut controller = Node::new(&pc(), vec![phone()], mode);
+    let mut player = Node::new(&phone(), vec![pc()], mode);
+    player.player.volume = volume;
+    for node in [&mut controller, &mut player] {
+        node.device.enable_applied_song();
+        node.device.enable_applied_sound();
+        if mode == Mode::Steer {
+            node.device.enable_volume_steps();
+        }
+    }
+    if mode == Mode::OneHost {
+        let act = player.host_here();
+        controller.word(Some((player.me(), act)), 0);
+    } else {
+        assert!(controller.turn(NOW, |device, turn| device.steer(target(&player), turn)));
+        player.player.sound();
+    }
+    let mut line = InstantLine::default();
+    line.looks(&mut controller, &mut player, NOW);
+    (controller, player, line)
+}
+
+#[test]
+fn c49_held_absolute_volume_has_a_line_budget_and_applies_the_last_target() {
+    for mode in [Mode::OneHost, Mode::Steer] {
+        for (start, direction) in [(1.0, -1.0_f64), (0.0, 1.0), (0.0, -1.0), (1.0, 1.0)] {
+            let (mut controller, mut player, mut line) = connect(mode, start);
+            let began = NOW + 1_100;
+            let mut last = None;
+            let mut state_frames = Vec::new();
+            for elapsed in (0..=6_250).step_by(25) {
+                let at = began + elapsed;
+                let player_changed = matches!(elapsed, 2_200 | 2_500 | 3_550);
+                if player_changed {
+                    // An ordinary player change. The target keeps its queue,
+                    // but needs to reveal a fresh generation and song.
+                    player.device.rule.moved();
+                    player.player.current_id = "bay";
+                    if elapsed != 2_500 {
+                        player.player.facts.sounding_queue = None;
+                    } else {
+                        player.player.sound();
+                    }
+                    let ordinary = player.turn(at, |device, turn|
+                        device.publish(target(&controller), line.nonce(), Want::Brief, turn));
+                    if let Some(ordinary) = ordinary {
+                        state_frames.push(at);
+                        controller.receive_at(&player.own, ordinary, at);
+                    }
+                }
+                let output = player.turn(at, |device, turn|
+                    device.publish_sound(|| Some(line.nonce()), &[], turn));
+                for notice in output {
+                    state_frames.push(at);
+                    controller.receive_at(&player.own, notice, at);
+                }
+                if elapsed < 5_000 && elapsed % 50 == 0 {
+                    let base = controller.device.volume_key_base(at, &|_, _| true)
+                        .expect("an absolute key uses either a pending target or the known volume");
+                    let level = (base + direction / 100.0).clamp(0.0, 1.0);
+                    let nonce = line.nonce();
+                    last = Some((nonce, level));
+                    let view = controller.device.view(at, &|_, _| true);
+                    let mut effects = controller.turn(at, |device, turn|
+                        device.press_on_player(view.as_ref(), crate::link::view::Press::Volume(level), nonce, turn));
+                    let poll = controller.turn(at, |device, turn| device.poll(Some(line.nonce()), turn));
+                    effects.extend(poll);
+                    line.deliver(&mut controller, &mut player, effects, at);
+                } else {
+                    let effects = controller.turn(at, |device, turn| device.poll(Some(line.nonce()), turn));
+                    line.deliver(&mut controller, &mut player, effects, at);
+                }
+                line.looks(&mut controller, &mut player, at);
+            }
+            let (nonce, end) = last.unwrap();
+            let ask_peak = peak(&line.asks);
+            let mut player_frames = line.replies;
+            player_frames.extend(state_frames);
+            player_frames.sort_unstable();
+            let player_peak = peak(&player_frames);
+            println!("{mode:?} start={start} direction={direction} asks={ask_peak} player={player_peak} fulls={} end={}", line.fulls, player.player.volume);
+            assert!(ask_peak <= if mode == Mode::OneHost { 5 } else { 7 });
+            assert!(player_peak <= if mode == Mode::OneHost { 8 } else { 10 });
+            assert!(line.fulls < 10, "the hold needs Fulls only for discovery and ordinary changes");
+            assert!(line.answered.contains(&nonce), "the last press must reach the target");
+            assert_eq!(player.player.volume, end);
+            if (start, direction) == (1.0, -1.0) || (start, direction) == (0.0, 1.0) {
+                assert!(line.applied.len() >= 3, "the level must move during the hold");
+            }
+        }
+    }
+}
+
+#[test]
+fn c49_one_host_repeats_at_both_limits_in_quarter_second_slots() {
+    for volume in [0.0, 1.0] {
+        let (mut controller, mut player, mut line) = connect(Mode::OneHost, volume);
+        let start = NOW + 1_000;
+        for elapsed in (0..5_000).step_by(50) {
+            let at = start + elapsed;
+            let effects = controller.turn(at, |device, turn|
+                device.press_on_player(None, crate::link::view::Press::Volume(volume), line.nonce(), turn));
+            line.deliver(&mut controller, &mut player, effects, at);
+            line.looks(&mut controller, &mut player, at);
+        }
+        assert_eq!(line.volumes, (0..20).map(|slot| start + slot * 250).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn c49_the_first_press_after_a_quiet_second_sends_on_that_turn() {
+    use crate::link::view::Press;
+
+    for mode in [Mode::OneHost, Mode::Steer] {
+        for (press, command) in [
+            (Press::Volume(0.5), Command::Volume { to: 0.5 }),
+            (Press::Play(false), Command::Pause),
+        ] {
+            let (mut controller, mut player, mut line) = connect(mode, 0.75);
+            let at = NOW + 1_000;
+            let nonce = line.nonce();
+            let effects = controller.turn(at, |device, turn| device.press_on_player(None, press, nonce, turn));
+            let [LiveEffect::Send { peer, .. }] = &effects[..] else { panic!("expected an immediate Ask: {effects:?}") };
+            assert_eq!(peer.nonce, nonce);
+            assert!(matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Do { command: sent, .. }, _)) if sent == command));
+            line.deliver(&mut controller, &mut player, effects, at);
+        }
+    }
+}
+
+#[test]
+fn c49_a_volume_reply_reuses_the_view_only_when_the_state_fits() {
+    for mode in [Mode::OneHost, Mode::Steer] {
+        for shape in ["exact", "generation gap", "new queue", "bare"] {
+            let (mut controller, mut player, mut line) = connect(mode, 0.3);
+            let at = NOW + 1_100;
+            let view = controller.device.view(at, &|_, _| true).unwrap();
+            let effects = controller.turn(at, |device, turn|
+                device.press_on_player(Some(&view), crate::link::view::Press::Volume(0.4), line.nonce(), turn));
+            let (id, _) = work(&player.receive_at(&controller.own, effects.into_iter().next().unwrap(), at));
+            let mut effects = player.turn(at, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+            let real = effects.remove(0);
+            let LiveEffect::Send { ref peer, .. } = real else { panic!("volume sends its result") };
+            let (answer, state) = LiveAnswer::read_with_state(&peer.payload).unwrap();
+            let mut state = state.unwrap();
+            match shape {
+                "generation gap" => state.against.at.generation += 1,
+                "new queue" => state.against.queue_number += 1,
+                _ => {}
+            }
+            let reply = answer_to(id, answer.encode((shape != "bare").then_some(&state)).unwrap());
+            controller.receive_at(&player.own, reply, at);
+            assert_eq!(controller.device.view(at, &|_, _| true).is_none_or(|view| view.stale),
+                shape != "exact", "{mode:?} {shape}");
+            assert_eq!(!controller.device.looks_due(at + 1_001).is_empty(), shape != "exact", "{mode:?} {shape}");
+        }
+    }
+}
+
+#[test]
+fn c49_a_ready_full_leaves_before_earlier_pending_work() {
+    for mode in [Mode::OneHost, Mode::Steer] {
+        let (mut controller, mut player, mut line) = connect(mode, 0.3);
+        let now = NOW + 1_100;
+        let view = controller.device.view(now, &|_, _| true).unwrap();
+        let command_nonce = line.nonce();
+        let command = controller.turn(now, |device, turn|
+            device.press_on_player(Some(&view), crate::link::view::Press::Volume(0.4), command_nonce, turn)).remove(0);
+        let (id, _) = work(&player.receive_at(&controller.own, command, now));
+        let look_nonce = line.nonce();
+        let look = controller.turn(now + 1, |device, turn|
+            device.ask(target(&player), LiveAsk::Look(Want::Full), look_nonce, turn)).unwrap();
+        let receive = |effect| match effect {
+            LiveEffect::Send { peer, .. } => peer,
+            other => panic!("expected a reply, got {other:?}"),
+        };
+        let first = receive(player.receive_at(&controller.own, look, now + 1).remove(0));
+        assert_eq!((first.kind, first.nonce), (PeerKind::Answer, look_nonce));
+        assert!(LiveState::read(&first.payload).unwrap().busy);
+        let second = receive(player.turn(now + 5, |device, turn| device.finish(id, &LibraryHere, &[], turn)).remove(0));
+        assert_eq!((second.kind, second.nonce), (PeerKind::Answer, command_nonce));
+        println!("{mode:?}: earlier Volume becomes Work at 0 ms, later Look sends its Busy Full at +1 ms, Volume replies at +5 ms");
+    }
+}

@@ -337,6 +337,128 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
 }
 
 #[test]
+fn ordinary_replies_pass_through_below_the_ceiling_and_keep_ready_order_when_queued() {
+    use crate::link::message::LiveAnswer;
+    use line::{Nonce, PeerKind};
+
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    let ClientFrame::Peer(ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let reply = |tag, answer: LiveAnswer| {
+        let mut frame = ask.clone();
+        frame.nonce = Nonce::from_bytes([tag; 16]);
+        frame.kind = PeerKind::Answer;
+        frame.payload = answer.payload().unwrap();
+        frame
+    };
+    let first_ready = reply(5, LiveAnswer::AlreadySo);
+    let second_ready = reply(4, LiveAnswer::Changed);
+    let input = |client: &mut Client, at, frame| drive(client, at, LineEvent::Peer { line: open.line, peer: frame });
+    let write = |client: &mut Client, at, permit, frame| {
+        let Some(LineSend::Text(body)) = client.waits_for_line(permit, at) else { panic!("peer write") };
+        assert_eq!(body.expose().as_bytes(), ClientFrame::Peer(frame).encode().unwrap().bytes());
+    };
+    for (at, frame) in [(2, first_ready.clone()), (3, second_ready.clone())] {
+        let effects = input(&mut client, at, frame.clone());
+        let [LineEffect::Send { permit }] = effects.effects[..] else { panic!("passes through on the same turn") };
+        write(&mut client, at, permit, frame);
+    }
+    for _ in 0..7 {
+        let effects = input(&mut client, 1_100, ask.clone());
+        let [LineEffect::Send { permit }] = effects.effects[..] else { panic!("seven ordinary places") };
+        write(&mut client, 1_100, permit, ask.clone());
+    }
+    for frame in [ask.clone(), first_ready.clone(), second_ready.clone()] {
+        let update = input(&mut client, 1_101, frame);
+        assert!(update.effects.is_empty());
+        assert_eq!(update.next_ms, Some(2_100));
+    }
+    let mut old_state = ask.clone();
+    old_state.kind = PeerKind::State;
+    old_state.number = None;
+    old_state.nonce = Nonce::from_bytes([6; 16]);
+    let mut new_state = old_state.clone();
+    new_state.nonce = Nonce::from_bytes([7; 16]);
+    for frame in [old_state, new_state.clone()] {
+        assert!(input(&mut client, 1_102, frame).effects.is_empty());
+    }
+    assert!(drive(&mut client, 2_099, LineEvent::Tick { scope }).effects.is_empty());
+    for (at, frame) in [2_100, 2_243, 2_386, 2_529].into_iter().zip([first_ready, second_ready, ask, new_state]) {
+        let released = drive(&mut client, at, LineEvent::Tick { scope });
+        let [LineEffect::Send { permit }] = released.effects[..] else { panic!("one paced send is due") };
+        write(&mut client, at, permit, frame);
+    }
+    assert!(drive(&mut client, 2_700, LineEvent::Tick { scope }).effects.is_empty());
+}
+
+#[test]
+fn the_paced_writer_answers_one_or_two_controllers_within_their_slot_timeout() {
+    use crate::link::message::LiveAnswer;
+    use crate::nexus::account::RequestId;
+    use line::{Nonce, PeerKind, PlaceId};
+    use std::collections::BTreeMap;
+
+    for controllers in 1..=2 {
+        let mut client = Client::default();
+        let scope = start(&mut client, 10, true);
+        let open = opening(&configure(&mut client, scope, false, u64::MAX));
+        upgrade(&mut client, open, 1);
+        let mut ready: Value = serde_json::from_slice(READY).unwrap();
+        ready["ready"]["places"].as_array_mut().unwrap().push(json!({
+            "place": PlaceId::from_bytes([8; 16]).to_hex(), "device": 8, "name": "Third PC",
+            "kind": "pc", "speaks": [1,1],
+        }));
+        text(&mut client, open.line, 1, ready.to_string().as_bytes());
+        let ClientFrame::Peer(ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+        for _ in 0..7 {
+            let update = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: ask.clone() });
+            let [LineEffect::Send { permit }] = update.effects[..] else { panic!("initial credit") };
+            client.waits_for_line(permit, 2).unwrap();
+        }
+        let mut expected = BTreeMap::new();
+        let mut serial = 0_u64;
+        let mut arrived = Vec::new();
+        let mut queued: Vec<_> = [ask.to, PlaceId::from_bytes([8; 16])][..controllers]
+            .iter().flat_map(|&place| [(place, false), (place, true)]).collect();
+        let mut delay = [0, 0];
+        for at in 3..=7_000 {
+            let mut events = drive(&mut client, at, LineEvent::Tick { scope }).effects;
+            for (place, is_look) in std::mem::take(&mut queued) {
+                serial += 1;
+                let mut bytes = [0; 16];
+                bytes[..8].copy_from_slice(&serial.to_be_bytes());
+                let nonce = Nonce::from_bytes(bytes);
+                let mut answer = ask.clone();
+                (answer.to, answer.kind, answer.nonce, answer.number) =
+                    (place, PeerKind::Answer, nonce, RequestId::new(serial));
+                answer.payload = LiveAnswer::AlreadySo.payload().unwrap();
+                expected.insert(nonce, (at, place, is_look));
+                arrived.push(nonce);
+                events.extend(drive(&mut client, at, LineEvent::Peer { line: open.line, peer: answer }).effects);
+            }
+            for event in events {
+                let LineEffect::Send { permit } = event else { panic!("no frame is refused: {event:?}") };
+                let Some(LineSend::Text(body)) = client.waits_for_line(permit, at) else { panic!("reserved reply writes") };
+                let ClientFrame::Peer(peer) = ClientFrame::read(body.expose().as_bytes()).unwrap() else { panic!("reply") };
+                let (since, place, is_look) = expected.remove(&peer.nonce).unwrap();
+                assert_eq!(Some(peer.nonce), arrived.first().copied());
+                arrived.remove(0);
+                let which = usize::from(is_look);
+                delay[which] = delay[which].max(at - since);
+                if at < 5_000 {
+                    queued.push((place, is_look));
+                }
+            }
+        }
+        assert!(expected.is_empty());
+        assert!(delay.iter().all(|delay| *delay < crate::link::WAIT_MS / 4), "{delay:?}");
+        eprintln!("C49 {controllers} saturated controller(s), worst command and Full ready-to-write delay {delay:?} ms");
+    }
+}
+
+#[test]
 fn stale_ready_close_and_force_out_cannot_cross_account_or_line_generations() {
     let mut client = Client::default();
     let a = start(&mut client, 10, true);

@@ -376,7 +376,7 @@ fn c48_a_negotiated_start_drops_the_list_before_dropping_songs() {
             let purpose = Purpose::PlayThere { name: phone.own.name.as_str().into(), sent: original.songs.len(), left };
             let (id, staged) = pc.turn(NOW, |device, turn|
                 device.stage(target, LiveAsk::Do { command, against }, nonce(62), purpose, turn).unwrap());
-            let (_, packet) = sent(staged);
+            let (_, packet) = sent(staged.unwrap());
             let reply = if mode { LiveAnswer::Done } else { LiveAnswer::Changed };
             let response = send(peer(pc.line, &pc.own), id.nonce, PeerKind::Answer, Some(id.number), reply.payload().unwrap());
             let effects = pc.receive(&phone.own, response, NOW + 1);

@@ -271,6 +271,35 @@ fn reports_heartbeats_and_peer_messages_are_three_kinds() {
 }
 
 #[test]
+fn the_ordinary_window_never_holds_a_report_and_resumes_after_it() {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+    let first = first_report(&mut client, open);
+    grant(&mut client, first, 3);
+    word(&mut client, open.line, 4, 2, 1);
+    let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    for _ in 0..7 {
+        let staged = drive(&mut client, 4, LineEvent::Peer { line: open.line, peer: peer.clone() });
+        assert!(matches!(client.waits_for_line(send(&staged), 4), Some(LineSend::Text(_))));
+    }
+    let waiting = drive(&mut client, 5, LineEvent::Peer { line: open.line, peer });
+    assert!(sends(&waiting).is_empty());
+    assert_eq!(waiting.next_ms, Some(1_004));
+    for seq in 2..=11 {
+        let at = 4 + (seq - 1) * 100;
+        let started = report(&mut client, scope, at, play(seq, at));
+        let permits = sends(&started);
+        assert_eq!(grant(&mut client, permits[0], at).0.seq, seq);
+        if seq == 11 {
+            assert_eq!(permits.len(), 2);
+            assert!(matches!(client.waits_for_line(permits[1], at), Some(LineSend::Text(_))));
+        } else {
+            assert_eq!(permits.len(), 1);
+        }
+        word(&mut client, open.line, at, seq + 1, seq);
+    }
+}
+
+#[test]
 fn no_first_word_by_five_seconds_leaves_sharing_available() {
     let mut client = Client::default();
     let scope = start(&mut client, 10, true);

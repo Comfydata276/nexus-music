@@ -1219,7 +1219,7 @@ fn choosing_a_peer_pauses_local_radio_or_stalled_music_without_claiming_the_queu
 }
 
 #[test]
-fn queued_volume_and_seek_presses_accumulate_then_await_full_state() {
+fn queued_volume_and_seek_presses_accumulate_with_independent_full_confirmation() {
     for seek in [false, true] {
         let (mut node, mut other) = pair();
         let target = peer(node.line, &other.own);
@@ -1242,20 +1242,28 @@ fn queued_volume_and_seek_presses_accumulate_then_await_full_state() {
         // generation, the next seek can inherit that exact acknowledged mark.
         assert_eq!(sends.len(), 1);
         let expected_receipts = if seek { 3 } else { 2 };
+        let interval = if seek { 1 } else { ABSOLUTE_VOLUME_SEND_MS };
         for n in 0..expected_receipts {
-            let effects = other.receive(&node.own, take_send(&mut sends), NOW + n);
-            let answer = take_send(&mut other.finish(work(&effects), NOW + n));
-            sends = node.receive(&other.own, answer, NOW + n);
-            let shown = node.view(NOW + n).unwrap();
-            assert!(shown.pending && !shown.stale);
+            let at = NOW + n * interval;
+            if !seek && n != 0 {
+                assert!(sends.iter().all(|effect| !matches!(effect, LiveEffect::Send { .. })));
+                sends = node.poll(at);
+            }
+            let effects = other.receive(&node.own, take_send(&mut sends), at);
+            let answer = take_send(&mut other.finish(work(&effects), at));
+            sends = node.receive(&other.own, answer, at);
+            let shown = node.view(at).unwrap();
+            assert_eq!(shown.pending, seek || n + 1 < expected_receipts);
+            assert!(!shown.stale);
             assert!((value(&shown) - (first + 3.0 * delta)).abs() < 0.0001);
         }
         assert_eq!(other.player.applies.len(), expected_receipts as usize);
         // Full can correct an optimistic value.
         other.player.position = 30.0;
         other.player.volume = 0.4;
-        node.hear_at(&mut other, Want::Full, NOW + expected_receipts);
-        let shown = node.view(NOW + expected_receipts).unwrap();
+        let at = NOW + (expected_receipts - 1) * interval + 1;
+        node.hear_at(&mut other, Want::Full, at);
+        let shown = node.view(at).unwrap();
         assert!(!shown.pending && !shown.stale);
         assert_eq!(value(&shown), if seek { 30.0 } else { 0.4 });
     }

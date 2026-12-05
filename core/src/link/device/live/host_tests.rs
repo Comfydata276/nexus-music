@@ -6,6 +6,9 @@ use super::*;
 
 #[path = "legacy_wire_cases.rs"]
 mod legacy_wire_cases;
+
+#[path = "ask_rate_tests.rs"]
+mod ask_rate_tests;
 use crate::{
     link::{
         host::{Heard, Judging, Shown},

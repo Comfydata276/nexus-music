@@ -393,6 +393,7 @@ impl Controller {
     /// notice's paint does not change when one-host mode can send its next Full look.
     fn link_receive(self: &Rc<Self>, marked: MarkedPeer) {
         let wake = Cell::new(None);
+        let paced = Cell::new(None);
         let steer = !one_host();
         let notice = marked.carries_state_notice();
         let ordinary_notice = marked.carries_ordinary_state_notice();
@@ -407,10 +408,16 @@ impl Controller {
                 wake.set(device.next_deadline_ms().filter(|due| *due > turn.now_ms)
                     .map(|due| if steer { due } else { due - turn.now_ms }));
             }
+            if !steer {
+                paced.set(device.next_paced_ask_ms(turn.now_ms).filter(|due| *due > turn.now_ms));
+            }
             out
         }) else { return };
         if steer && (ordinary_notice || effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }))) {
             self.link_arm_look_wake(wake.get());
+        }
+        if !steer {
+            self.link_arm_look_wake(paced.get());
         }
         let answered = effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }));
         self.link_effects(effects);
@@ -445,7 +452,14 @@ impl Controller {
                 if let Some(this) = weak.upgrade() {
                     this.link.look_wake.set(None);
                     this.link_account();
-                    this.link_turn(|_, _| Vec::new());
+                    this.link_turn(|device, turn| {
+                        if !one_host() {
+                            return Vec::new();
+                        }
+                        let mut effects = device.poll(nonce(), turn);
+                        effects.extend(due_looks(device, turn));
+                        effects
+                    });
                 }
             });
         }
@@ -459,12 +473,12 @@ impl Controller {
             if steer {
                 drive_steer_looks(device, turn, &mut effects);
                 wake = device.next_deadline_ms().filter(|at| *at > turn.now_ms);
+            } else {
+                wake = device.next_paced_ask_ms(turn.now_ms).filter(|at| *at > turn.now_ms);
             }
             effects
         }) {
-            if steer {
-                self.link_arm_look_wake(wake);
-            }
+            self.link_arm_look_wake(wake);
             self.link_effects(effects);
         }
     }
@@ -878,10 +892,26 @@ impl Controller {
         self.say_host_press("Seek wasn’t applied. This computer has no seekable track.".into());
     }
 
-    pub(crate) fn link_host_change_volume(self: &Rc<Self>, delta: f64) -> bool {
-        let Some(view) = self.link_host_details("Volume change") else { return false };
-        if let Some(view) = view {
-            self.link_press_view(Some(&view), Press::Volume(f64::from((view.player.full.volume as f32 + delta as f32).clamp(0.0, 1.0))));
+    pub(crate) fn link_change_volume(self: &Rc<Self>, delta: f32) -> bool {
+        if one_host() {
+            match self.link_host_goes(Pressed::Transport) {
+                Goes::Here => return false,
+                Goes::Nowhere => {
+                    self.link_host_blocked("Volume change");
+                    return true;
+                }
+                Goes::Host => {}
+            }
+        } else if !self.link_route_press() {
+            return false;
+        }
+        let base = self.link.device.as_ref().and_then(|device|
+            device.borrow().volume_key_base(crate::nexus::link_now_ms(), &authorized));
+        let base = base.or_else(|| (!one_host()).then(|| f64::from(self.ui.global::<ui::Player>().get_volume())));
+        if let Some(base) = base {
+            self.link_press_view(None, Press::Volume(f64::from((base as f32 + delta).clamp(0.0, 1.0))));
+        } else if one_host() {
+            self.say_host_press("Volume change wasn’t sent. The host’s player details were unavailable.".into());
         }
         true
     }

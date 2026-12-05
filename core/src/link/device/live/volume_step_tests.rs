@@ -133,11 +133,12 @@ fn c45_no_old_wait_survives_a_new_measured_slider_write() {
     body["state"].as_object_mut().unwrap().remove("applied");
     frame.payload = Payload::read(body.to_string().as_bytes()).unwrap();
     controller.receive(&target.own, LiveEffect::Send { line, peer: frame }, NOW + 13);
-    let slider = take_send(&mut controller.turn(NOW + 14, |device, turn| device.press(None, Press::Volume(0.40), nonce(42), turn)));
-    let reply = apply(&controller, &mut target, slider, NOW + 15);
-    controller.receive(&target.own, reply, NOW + 17);
-    let next = take_send(&mut key(&mut controller, 1, 43, NOW + 18));
-    apply(&controller, &mut target, next, NOW + 19);
+    let second = NOW + 10 + ABSOLUTE_VOLUME_SEND_MS;
+    let slider = take_send(&mut controller.turn(second, |device, turn| device.press(None, Press::Volume(0.40), nonce(42), turn)));
+    let reply = apply(&controller, &mut target, slider, second + 1);
+    controller.receive(&target.own, reply, second + 3);
+    let next = take_send(&mut key(&mut controller, 1, 43, second + 4));
+    apply(&controller, &mut target, next, second + 5);
     assert_volume(&target, 0.50);
 }
 
@@ -377,7 +378,7 @@ fn c45_seeded_live_pairs_keep_the_step_and_c42_ledgers() {
                     set_here(&mut target, if random & 8 == 0 { 0.4 } else { 0.75 });
                     Vec::new()
                 }
-                4 => {
+                4 if controller.device.ask_at(at) <= at => {
                     let read = look(&mut controller, &target, Want::Full, 140 + index, at);
                     let answer = take_send(&mut target.receive(&controller.own, read, at + 1));
                     controller.receive(&target.own, answer, at + 2)
