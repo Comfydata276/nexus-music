@@ -319,3 +319,115 @@ fn c49_unmeasured_absolute_hold_reads_the_applied_level_once_when_quiet() {
         }
     }
 }
+
+#[test]
+fn c49_pause_releases_the_next_ahead_of_it_at_the_ask_ceiling() {
+    use crate::link::view::Press;
+
+    let (mut follower, mut host, mut line) = connect(Mode::OneHost, 0.75);
+    let start = NOW + 1_100;
+    for offset in [0, 150, 300] {
+        let at = start + offset;
+        let effects = follower.turn(at, |device, turn|
+            device.press_on_player(None, Press::Next, line.nonce(), turn));
+        line.deliver(&mut follower, &mut host, effects, at);
+        line.looks(&mut follower, &mut host, at);
+    }
+    assert_eq!(&line.asks[1..], &[start, start, start + 150, start + 150, start + 300]);
+
+    // Both inputs arrive on the same turn. On the unpaced line the Next goes
+    // straight out and the Pause goes on its answer, 25 ms later.
+    let at = start + 450;
+    let next = line.nonce();
+    let pause = line.nonce();
+    assert!(follower.turn(at, |device, turn|
+        device.press_on_player(None, Press::Next, next, turn)).is_empty());
+    let mut effects = follower.turn(at, |device, turn|
+        device.press_on_player(None, Press::Play(false), pause, turn));
+    assert!(matches!(&effects[..], [LiveEffect::Send { peer, .. }] if peer.nonce == next),
+        "the Next ahead of Pause must leave on this turn: {effects:?}");
+    let (work_id, _) = work(&host.receive_at(&follower.own, effects.remove(0), at + 10));
+    let reply = host.turn(at + 12, |device, turn| device.finish(work_id, &LibraryHere, &[], turn)).remove(0);
+    line.replies.push(at + 12);
+    let effects = follower.receive_at(&host.own, reply, at + 25);
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Send { peer, .. } if peer.nonce == pause
+        && matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Do { command: Command::Pause, .. }, _))))), "{effects:?}");
+    line.asks.push(at);
+    line.deliver(&mut follower, &mut host, effects, at + 25);
+    assert_eq!(&host.player.applies.iter().map(|(command, _)| command.clone()).collect::<Vec<_>>(),
+        &[Command::Next, Command::Next, Command::Next, Command::Next, Command::Pause]);
+    assert!(line.answered.contains(&pause));
+    assert_eq!(peak(&line.asks), 7);
+    assert!(peak(&line.asks) + 10 <= 18, "allowing for every report on the follower's line");
+    assert!(peak(&line.replies) + 10 <= 18, "allowing for every report on the host's line");
+    println!("Next leaves at +450 ms, Pause on its answer at +475 ms. Peak {} follower asks, {} host replies.",
+        peak(&line.asks), peak(&line.replies));
+}
+
+#[test]
+fn c49_a_stop_releases_the_full_already_reserved_for_its_peer() {
+    use crate::link::view::Press;
+
+    let (mut follower, mut host, mut line) = connect(Mode::OneHost, 0.75);
+    let at = NOW + 1_100;
+    let view = follower.device.view(at, &|_, _| true).unwrap();
+    for _ in 0..5 {
+        follower.device.note_ask_sent(at, AskPace::Ordinary);
+    }
+    let look = line.nonce();
+    let peer = target(&host);
+    assert!(follower.turn(at, |device, turn|
+        device.ask(peer, LiveAsk::Look(Want::Full), look, turn)).is_none());
+    let pause = line.nonce();
+    let effects = follower.turn(at + 1, |device, turn|
+        device.press_on_host_player(Some(&view), None, Press::Play(false), pause, turn));
+    assert!(matches!(&effects[..], [LiveEffect::Send { peer, .. }] if peer.nonce == look));
+    line.deliver(&mut follower, &mut host, effects, at + 1);
+    assert!(line.answered.contains(&pause));
+    assert_eq!(host.player.applies, [(Command::Pause, Who::Elsewhere)]);
+}
+
+#[test]
+fn c49_the_trailing_volume_read_is_owed_until_a_full_answers() {
+    use crate::link::view::Press;
+
+    for (mode, busy) in [(Mode::OneHost, false), (Mode::Steer, false), (Mode::OneHost, true), (Mode::Steer, true)] {
+        let (mut controller, mut player, mut line) = connect(mode, 0.75);
+        player.player.quantize_volume = true;
+        if mode == Mode::Steer {
+            controller.device.peer_mut(target(&player)).unwrap().applied = AppliedVolume::default();
+            player.device.applied_serial = None;
+        }
+        let peer = target(&player);
+        let at = NOW + 1_200;
+        let press = controller.turn(at, |device, turn|
+            device.press_on_player(None, Press::Volume(0.32), line.nonce(), turn));
+        line.deliver(&mut controller, &mut player, press, at);
+        let first = at + ABSOLUTE_VOLUME_SEND_MS;
+        assert_eq!(controller.device.looks_due(first), vec![(peer, Want::Full)]);
+        let ask = controller.turn(first, |device, turn|
+            device.ask(peer, LiveAsk::Look(Want::Full), line.nonce(), turn)).unwrap();
+        let mut reply = player.receive_at(&controller.own, ask, first);
+        assert!(controller.device.peer(peer).unwrap().volume_read_at.is_some(), "{mode:?}: the send does not settle the level");
+        let due = if busy {
+            let mut reply = reply.remove(0);
+            let LiveEffect::Send { peer, .. } = &mut reply else { panic!("Full reply") };
+            let mut state = LiveState::read(&peer.payload).unwrap();
+            state.busy = true;
+            peer.payload = state.payload().unwrap();
+            controller.receive_at(&player.own, reply, first + 1);
+            first + LOOK_EVERY_MS
+        } else {
+            first + WAIT_MS
+        };
+        assert!(controller.device.looks_due(due - 1).is_empty());
+        controller.turn(due, |device, turn| device.poll(None, turn));
+        assert_eq!(controller.device.next_paced_ask_ms(due), Some(due));
+        assert_eq!(controller.device.looks_due(due), vec![(peer, Want::Full)]);
+        line.looks(&mut controller, &mut player, due);
+        assert_eq!(controller.device.view(due, &|_, _| true).unwrap().player.full.volume, 0.25);
+        assert_eq!(line.fulls, 2, "initial and successful retry");
+        assert!(controller.device.peer(peer).unwrap().volume_read_at.is_none());
+        assert!(controller.device.looks_due(due + ABSOLUTE_VOLUME_SEND_MS).is_empty());
+    }
+}
