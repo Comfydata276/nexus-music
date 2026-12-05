@@ -470,6 +470,8 @@ export global Linked {
     in property <bool> stale;
     in property <bool> awaiting-full;
     in property <bool> partial;
+    // The preceding Full's length, only while a partial view can still be the same seek target.
+    in property <float> pending-seek-duration;
     in property <string> steering-summary;
     in property <string> remote-sound;
     in property <bool> applied-sound-known;
@@ -539,6 +541,8 @@ export global Player {
     in property <bool> has-track;
     in property <Track> track;
     in property <string> track-id;
+    // Changes when the rail's painted playback target changes.
+    in property <int> seek-revision;
     in property <bool> playing;
     in property <bool> buffering;
     // The song's stream stopped arriving and is being asked for again.

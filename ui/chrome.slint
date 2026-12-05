@@ -2301,9 +2301,12 @@ export component PlayerBar inherits Rectangle {
                 spacing: 8px;
                 alignment: center;
 
+                property <float> seek-duration: Linked.partial ? Linked.pending-seek-duration : Player.duration;
+
                 position-clock := Text {
                     width: 44px;
-                    text: Player.has-track && !Linked.partial ? Player.clock(seek.dragging ? seek.drag-value * Player.duration : Player.position) : "";
+                    text: seek.dragging ? Player.clock(seek.drag-value * parent.seek-duration)
+                        : Player.has-track && !Linked.partial ? Player.clock(Player.position) : "";
                     color: Theme.muted;
                     font-size: 12px;
                     horizontal-alignment: right;
@@ -2313,13 +2316,13 @@ export component PlayerBar inherits Rectangle {
                 seek := Slider {
                     width: clamp(root.width - 2 * root.side - 140px, 120px, 640px);
                     value: root.progress;
-                    show-value: !Linked.partial;
+                    show-value: !Linked.partial || seek.dragging;
                     enabled: !Linked.partial && Player.has-track && Player.duration > 0 && !Linked.stale && !transport.held;
+                    continue-gesture: Linked.partial && parent.seek-duration > 0 && !Linked.stale && !transport.held;
                     accessible-enabled: !Linked.partial;
                     label: "Seek";
-                    released(value) => {
-                        if !Linked.partial { Player.seek(value * Player.duration); }
-                    }
+                    gesture-revision: Player.seek-revision;
+                    released(value) => { Player.seek(value * parent.seek-duration); }
                 }
 
                 duration-clock := Text {

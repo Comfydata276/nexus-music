@@ -519,8 +519,17 @@ export component Slider inherits Rectangle {
     in property <bool> show-value: true;
     in property <bool> enabled: true;
     in property <string> label;
-    out property <bool> dragging: touch.pressed;
+    // The target painted at pointer-down. Seek rails change this when their track changes.
+    in property <int> gesture-revision;
+    out property <bool> dragging: touch.pressed && root.valid-pointer;
     out property <float> drag-value;
+    property <bool> pointer-armed;
+    property <int> pressed-revision;
+    // A ready seek can keep tracking while the same song's fresh details are on their way.
+    in property <bool> continue-gesture;
+    property <bool> accepts-pointer: self.enabled || (self.continue-gesture && self.pointer-armed);
+    property <bool> valid-pointer: self.accepts-pointer && self.pointer-armed
+        && self.pressed-revision == self.gesture-revision;
     out property <bool> has-hover: touch.has-hover;
     callback moved(value: float);
     callback released(value: float);
@@ -600,20 +609,43 @@ export component Slider inherits Rectangle {
         radius: 8px;
     }
 
+    function cancel-pointer() {
+        root.pointer-armed = false;
+        root.drag-value = 0;
+    }
+
+    changed accepts-pointer => { if !self.accepts-pointer { self.cancel-pointer(); } }
+    changed gesture-revision => {
+        if self.pointer-armed && self.pressed-revision != self.gesture-revision {
+            self.cancel-pointer();
+        }
+    }
+
     touch := TouchArea {
-        enabled: root.enabled;
+        enabled: root.accepts-pointer;
         mouse-cursor: pointer;
         pointer-event(event) => {
+            if event.kind == PointerEventKind.cancel {
+                root.cancel-pointer();
+            }
             if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
-                root.drag-value = clamp(self.mouse-x / self.width, 0, 1);
-                root.moved(root.drag-value);
+                root.cancel-pointer();
+                if root.enabled {
+                    root.pressed-revision = root.gesture-revision;
+                    root.pointer-armed = true;
+                    root.drag-value = clamp(self.mouse-x / self.width, 0, 1);
+                    root.moved(root.drag-value);
+                }
             }
             if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
-                root.released(root.drag-value);
+                let valid = root.valid-pointer;
+                let fraction = root.drag-value;
+                root.cancel-pointer();
+                if valid { root.released(fraction); }
             }
         }
         moved => {
-            if self.pressed {
+            if self.pressed && root.valid-pointer {
                 root.drag-value = clamp(self.mouse-x / self.width, 0, 1);
                 root.moved(root.drag-value);
             }
