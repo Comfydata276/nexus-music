@@ -967,6 +967,7 @@ impl Controller {
             pb.autoplay_loading = false;
             pb.autoplay_resume = false;
         }
+        self.link_host_player_discarded();
         self.whole_queue();
         self.engine.set_playing(false);
         self.engine.stop();
@@ -2079,7 +2080,13 @@ impl Controller {
         self.show_local_track_details(current.as_ref());
     }
 
+    pub(crate) fn invalidate_seek_gesture(&self) {
+        let player = self.ui.global::<ui::Player>();
+        player.set_seek_revision(player.get_seek_revision().wrapping_add(1));
+    }
+
     fn show_local_track(&self, current: Option<&Song>) {
+        self.invalidate_seek_gesture();
         let player = self.ui.global::<ui::Player>();
         match current {
             Some(song) => {

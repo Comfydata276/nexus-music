@@ -1550,8 +1550,12 @@ impl Controller {
             let track_changed = track_changed || cover_changed || summary_track(old_summary.as_ref()) != summary_track(summary.as_ref());
             let old_view = shown.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
             let new_view = view.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
-            if old_view != new_view || track_changed || queue_changed {
+            let view_changed = old_view != new_view || track_changed || queue_changed;
+            if view_changed {
                 self.bump_link_queue_revision();
+            }
+            if !was_steering || view_changed {
+                self.invalidate_seek_gesture();
             }
             *shown = view;
             (!was_steering || track_changed, !was_steering || queue_changed)
@@ -2787,9 +2791,14 @@ impl HostDrive {
         self.fence.set(None);
         self.fenced.store(false, Ordering::Release);
         self.fence_committed.set(false);
+        self.player_discarded();
+    }
+
+    fn player_discarded(&self) {
         self.offer_start.set(None);
         self.pressed.set(None);
         self.seen.set(None);
+        self.output.set(None);
     }
 
     /// A press was sent to the host: an offer still loading here is cancelled.
@@ -3265,6 +3274,15 @@ impl Controller {
                 ctl.link_host_step();
             });
         });
+    }
+
+    /// The queue was discarded on this window turn. Its start belongs to that queue,
+    /// even if the account change has already cleared the last player observation.
+    pub(crate) fn link_host_player_discarded(&self) {
+        if one_host() && let Some(device) = &self.link.device {
+            self.link.host.player_discarded();
+            device.borrow_mut().host_ended();
+        }
     }
 
     /// Quit or sign-out (MUST 6): core's `leaving` state goes to the line, which writes it,

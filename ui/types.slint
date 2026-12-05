@@ -539,6 +539,8 @@ export global Player {
     in property <bool> has-track;
     in property <Track> track;
     in property <string> track-id;
+    // Changes when the rail's painted playback target changes.
+    in property <int> seek-revision;
     in property <bool> playing;
     in property <bool> buffering;
     // The song's stream stopped arriving and is being asked for again.

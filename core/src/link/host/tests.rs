@@ -707,3 +707,51 @@ fn a_recovery_owed_in_the_rule_waits_under_nobody_but_yields_to_a_rival() {
     hear(&mut rule, line(1), word(4, Some((PC, 8)), 3), 3_000);
     assert_eq!(rule.due(&latest).map(|stop| stop.act), Some(act(7)));
 }
+
+/// The signed-out player's empty-queue observation may arrive before the account reset,
+/// or be lost when the adapter clears its last observation.
+#[test]
+fn sign_out_with_either_observation_order_follows_on_the_next_sign_in() {
+    for observed_empty in [true, false] {
+        let mut rule = judged();
+        rule.activate(act(5), 1, false, false);
+        rule.sounding(true);
+        assert_eq!(rule.report(2).unwrap().act, Some(act(5)));
+        hear(&mut rule, line(1), word(2, Some((ME, 5)), 1), 3);
+
+        let leaving = rule.leave();
+        assert_eq!(leaving.act, Some(act(5)));
+        assert!(leaving.leaving);
+        if observed_empty {
+            rule.ended();
+        } else {
+            // A quiet sample alone does not end a previously started activation.
+            rule.sounding(false);
+        }
+        rule.heard(Heard::Closed(line(1)), 4);
+        let next = LineId { account_generation: 2, line_generation: 1 };
+        rule.heard(Heard::Ready(next), 5);
+        hear(&mut rule, next, word(3, Some((PC, 6)), 0), 6);
+        assert_eq!(rule.act(), None, "observed_empty={observed_empty}");
+        assert_eq!(rule.shown(), Shown::There { device: dev(PC), car: false });
+        assert_eq!(rule.route(Pressed::Transport), Route::Host(dev(PC)));
+    }
+}
+
+#[test]
+fn a_reconnect_keeps_the_player_and_leaving_retires_only_the_old_start() {
+    let mut rule = judged();
+    rule.activate(act(5), 1, false, false);
+    rule.sounding(true);
+    rule.heard(Heard::Closed(line(1)), 2);
+    rule.heard(Heard::Ready(line(2)), 3);
+    assert_eq!(rule.act(), Some(act(5)), "a transport failure keeps the queue's start");
+    assert!(rule.state().sounding);
+
+    assert_eq!(rule.leave().act, Some(act(5)));
+    rule.ended();
+    rule.activate(act(6), 4, false, false);
+    let next = LineId { account_generation: 2, line_generation: 1 };
+    rule.heard(Heard::Ready(next), 5);
+    assert_eq!(rule.act(), Some(act(6)), "the new queue's activation belongs to it");
+}

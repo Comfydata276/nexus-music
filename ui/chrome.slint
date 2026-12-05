@@ -2317,6 +2317,7 @@ export component PlayerBar inherits Rectangle {
                     enabled: !Linked.partial && Player.has-track && Player.duration > 0 && !Linked.stale && !transport.held;
                     accessible-enabled: !Linked.partial;
                     label: "Seek";
+                    gesture-revision: Player.seek-revision;
                     released(value) => {
                         if !Linked.partial { Player.seek(value * Player.duration); }
                     }
