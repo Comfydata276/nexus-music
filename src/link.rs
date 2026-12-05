@@ -12,10 +12,10 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use nexus_core::link::{
     bind::MarkedPeer,
-    command::Command,
+    command::{Command, SourceList},
     device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressRefusalReason, RemotePlayerFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
-    message::{Entry, Full, Handed, LiveAsk, SoundSample, Want},
+    message::{Against, Entry, Full, Handed, LiveAsk, SoundSample, Want},
     news::News,
     moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
     rule::Waiting,
@@ -149,6 +149,7 @@ pub(crate) struct Link {
     pub(crate) caught: Cell<u64>,
     shown: RefCell<Option<RemoteView>>,
     shown_summary: RefCell<Option<SteeringSummary>>,
+    shown_list: RefCell<Option<(LivePeer, Against, SourceList)>>,
     steering: Cell<bool>,
     devices: RefCell<Vec<DeviceRow>>,
     rows: RefCell<Vec<(String, LivePeer)>>,
@@ -235,11 +236,14 @@ impl Link {
                 };
                 device.enable_applied_song();
                 device.enable_applied_sound();
+                device.enable_applied_list();
+                device.enable_applied_mute();
                 LinkDevice::new(device)
             }),
             caught: Cell::new(0),
             shown: RefCell::default(),
             shown_summary: RefCell::default(),
+            shown_list: RefCell::default(),
             steering: Cell::new(false),
             devices: RefCell::default(),
             rows: RefCell::default(),
@@ -897,9 +901,9 @@ impl Controller {
         true
     }
 
-    pub(crate) fn link_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str) -> bool {
+    pub(crate) fn link_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str, list: Option<SourceList>) -> bool {
         if one_host() {
-            return self.link_host_play(songs, start, context);
+            return self.link_host_play(songs, start, context, list);
         }
         if !self.link_route_press() {
             return false;
@@ -909,7 +913,7 @@ impl Controller {
         }).collect();
         self.link_turn(|device, turn| nonce().map_or_else(
             || vec![LiveEffect::Say(words::no_random(Here::Pc))],
-            |nonce| device.play(&ids, start, context, nonce, turn).unwrap_or_default(),
+            |nonce| device.play_from(&ids, start, context, list, nonce, turn).unwrap_or_default(),
         ));
         true
     }
@@ -1108,6 +1112,7 @@ impl Controller {
                 post(|ctl| ctl.resume_shared_queue_if_running());
             }
             self.link.devices.borrow_mut().clear();
+            self.playback.borrow_mut().link_source = None;
             self.link.host_presses.borrow_mut().pending.clear();
             self.clear_host_press_notice();
             self.clear_link_note();
@@ -1338,6 +1343,36 @@ impl Controller {
         self.show_link_rest(view, summary, measured_volume.map(|(level, _)| level), facts, now_ms, steering, before);
     }
 
+    pub(crate) fn link_source_key(&self) -> Option<String> {
+        let shown = self.link.shown_list.borrow();
+        let (peer, version, list) = shown.as_ref()?;
+        let device = self.link.device.as_ref()?.try_borrow().ok()?;
+        if device.selected_peer() != Some(*peer) {
+            return None;
+        }
+        let known = device.remote_player_facts(*peer, *version, crate::nexus::link_now_ms(), &authorized);
+        (known.list.as_ref() == Some(list)).then(|| list.route_key())
+    }
+
+    /// A page or card's transport follows the exact list it painted, including its peer.
+    pub(crate) fn link_controls_list(self: &Rc<Self>, key: &str, playing: bool) -> bool {
+        if !self.link_steering() || SourceList::from_route_key(key).is_none() {
+            return false;
+        }
+        let shown = self.link.shown_list.borrow().clone();
+        let Some((peer, _, list)) = shown else { return !playing };
+        if list.route_key() != key {
+            return !playing;
+        }
+        if self.link_source_key().as_deref() == Some(key)
+            && self.link.shown_summary.borrow().as_ref().map(|summary| summary.peer)
+                .or_else(|| self.link.shown.borrow().as_ref().map(|view| view.peer)) == Some(peer)
+        {
+            self.set_playing(playing);
+        }
+        true
+    }
+
     fn show_link_rest(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, volume: Option<f64>, facts: RemotePlayerFacts, now_ms: u64, steering: bool, before: bool) {
         if steering {
             self.show_link_player(view, summary, volume, facts, now_ms, before);
@@ -1345,6 +1380,7 @@ impl Controller {
             self.bump_link_queue_revision();
             self.link.shown.borrow_mut().take();
             self.link.shown_summary.borrow_mut().take();
+            self.link.shown_list.borrow_mut().take();
             self.link.volume_before_mute.set(None);
             self.ui.global::<ui::Player>().set_queue_cursor(-1);
             self.show_local_player();
@@ -1521,6 +1557,15 @@ impl Controller {
             (!was_steering || track_changed, !was_steering || queue_changed)
         };
         let shown = self.link.shown.borrow();
+        let shown_source = facts.list.clone().and_then(|list| {
+            let (peer, version) = summary.as_ref().map(|summary| (summary.peer, summary.against))
+                .or_else(|| shown.as_ref().map(|view| (view.peer, view.against)))?;
+            Some((peer, version, list))
+        });
+        let list_changed = *self.link.shown_list.borrow() != shown_source;
+        if list_changed {
+            self.link.shown_list.replace(shown_source);
+        }
         let view = shown.as_ref().filter(|_| summary.is_none()).map(|view| &view.player);
         let player = self.ui.global::<ui::Player>();
         let legacy_playing = summary.as_ref().map_or_else(|| view.is_some_and(|view| view.playing), |summary| summary.playing);
@@ -1548,7 +1593,7 @@ impl Controller {
         player.set_shuffle(full.is_some_and(|full| full.shuffle));
         player.set_repeat(full.map_or(0, |full| i32::from(full.repeat)));
         player.set_volume(volume.unwrap_or_else(|| full.map_or(0.0, |full| full.volume)) as f32);
-        player.set_muted(false);
+        player.set_muted(facts.muted.unwrap_or(false));
         if track_changed {
             let song = full.and_then(|full| full.now.as_ref()).map(song_of);
             let track = match &summary {
@@ -1574,7 +1619,7 @@ impl Controller {
             self.show_queue(rows, queued);
         }
         drop(shown);
-        if track_changed {
+        if track_changed || list_changed {
             self.sync_playing();
         }
         if track_changed || playing_changed {
@@ -1847,6 +1892,16 @@ impl LivePlayer for Player<'_> {
         Some(self.ctl.playback.borrow().queue_revision)
     }
 
+    fn applied_list(&self) -> Option<SourceList> {
+        let player = self.ctl.playback.borrow();
+        player.current()?;
+        player.link_source.clone().or_else(|| SourceList::from_route_key(&player.source))
+    }
+
+    fn applied_muted(&self) -> Option<bool> {
+        Some(self.ctl.playback.borrow().muted)
+    }
+
     fn applied_volume(&self) -> Option<f64> {
         let player = self.ctl.playback.borrow();
         Some(f64::from(if player.muted { 0.0 } else { player.volume }))
@@ -1943,11 +1998,20 @@ impl LivePlayer for Player<'_> {
                 let queued = songs.iter().skip(begin + 1).take_while(|song| song.queued).count();
                 // A paused move is loaded and held, paused (one-host mode, 4.7).
                 let play = matches!(command, Command::Adopt(_));
-                ctl.link_adopt(songs, *begin, queued, adopt.position, &adopt.context, play);
+                let list = adopt.list.as_ref().filter(|list| remote_source_known(list, &songs, *begin, &ctl.playlists.borrow())).cloned();
+                ctl.link_adopt(songs, *begin, queued, adopt.position, &adopt.context, play, list);
             }
             _ => {}
         }
         if ctl.ways.taken() { Carried::Changed } else { Carried::Refused }
+    }
+}
+
+fn remote_source_known(list: &SourceList, songs: &[Song], start: usize, playlists: &[nexus_core::model::Playlist]) -> bool {
+    match list {
+        SourceList::Album { id } => songs.get(start).is_some_and(|song| song.album_id == *id),
+        SourceList::Playlist { id } => playlists.iter().any(|playlist| playlist.id == *id),
+        SourceList::Songs | SourceList::Downloads => true,
     }
 }
 
@@ -2115,6 +2179,18 @@ mod tests {
     use super::*;
     // W27's cases, unedited, now run against core's `Notes` (C36): the old and new agree.
     use nexus_core::link::notice::{MOVING_AT_MOST_MS, is_moving, reading_ms};
+
+    #[test]
+    fn c48_directory_sources_are_checked_against_the_target_library() {
+        use nexus_core::model::Playlist;
+        let song = Song { album_id: "ours".into(), ..Default::default() };
+        let songs = [song];
+        let playlists = [Playlist { id: "here".into(), ..Default::default() }];
+        assert!(remote_source_known(&SourceList::Album { id: "ours".into() }, &songs, 0, &playlists));
+        assert!(!remote_source_known(&SourceList::Album { id: "other".into() }, &songs, 0, &playlists));
+        assert!(remote_source_known(&SourceList::Playlist { id: "here".into() }, &songs, 0, &playlists));
+        assert!(!remote_source_known(&SourceList::Playlist { id: "away".into() }, &songs, 0, &playlists));
+    }
 
     #[test]
     fn host_press_presentation_retires_quiet_drops_and_keeps_the_newer_title() {
@@ -3044,7 +3120,7 @@ impl Controller {
     }
 
     /// A tapped song, album or list goes to the host or starts here under the held-view rule.
-    fn link_host_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str) -> bool {
+    fn link_host_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str, list: Option<SourceList>) -> bool {
         self.clear_host_press_notice();
         if self.link_host_goes(Pressed::Song) != Goes::Host {
             return false;
@@ -3053,7 +3129,7 @@ impl Controller {
         let ids: Vec<_> = songs.iter().map(|song| {
             if song.radio_url.is_empty() { song.id.clone() } else { String::new() }
         }).collect();
-        self.link_user_host_press("Play song", |device, turn, nonce| device.play(&ids, start, context, nonce, turn)
+        self.link_user_host_press("Play song", |device, turn, nonce| device.play_from(&ids, start, context, list, nonce, turn)
             .unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]));
         true
     }
@@ -3154,7 +3230,7 @@ impl Controller {
                 let begin = play.songs.get(play.index)
                     .and_then(|id| songs.iter().position(|song| &song.id == id)).unwrap_or(0);
                 ctl.link.host.here_once.set(true);
-                ctl.link_adopt(songs, begin, play.queued, play.position, &play.context, true);
+                ctl.link_adopt(songs, begin, play.queued, play.position, &play.context, true, None);
                 ctl.link.host.here_once.set(false);
                 ctl.link_host_step();
             });

@@ -62,6 +62,60 @@ pub fn id_ok(id: &str) -> bool {
     (1..=MOST_ID).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
 }
 
+/// A source list within the current account's library. Fixed pages need no ID.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceList {
+    Album { id: String },
+    Playlist { id: String },
+    Downloads,
+    Songs,
+}
+
+impl SourceList {
+    pub fn from_route_key(key: &str) -> Option<Self> {
+        match key {
+            "downloads" => Some(Self::Downloads),
+            "songs" => Some(Self::Songs),
+            _ => match key.split_once(':')? {
+                ("album", id) if id_ok(id) => Some(Self::Album { id: id.into() }),
+                ("playlist", id) if id_ok(id) => Some(Self::Playlist { id: id.into() }),
+                _ => None,
+            },
+        }
+    }
+
+    pub fn route_key(&self) -> String {
+        match self {
+            Self::Album { id } => format!("album:{id}"),
+            Self::Playlist { id } => format!("playlist:{id}"),
+            Self::Downloads => "downloads".into(),
+            Self::Songs => "songs".into(),
+        }
+    }
+
+    pub(super) fn valid(&self) -> bool {
+        match self {
+            Self::Album { id } | Self::Playlist { id } => id_ok(id),
+            Self::Downloads | Self::Songs => true,
+        }
+    }
+
+    pub(super) fn read(value: &Value) -> Option<Self> {
+        let fields = value.as_object()?;
+        match fields.get("kind")?.as_str()? {
+            "album" => Some(Self::Album { id: id(fields, "id")? }),
+            "playlist" => Some(Self::Playlist { id: id(fields, "id")? }),
+            "downloads" if !fields.contains_key("id") => Some(Self::Downloads),
+            "songs" if !fields.contains_key("id") => Some(Self::Songs),
+            _ => None,
+        }
+    }
+}
+
+/// The serialized list member, including its comma, with a longest playlist ID.
+pub(super) const LIST_MEMBER_BYTES: usize = 99;
+
 /// A queue to take and play: the songs in the order they would play, the one to start
 /// with, how many straight after it were queued by hand, and where in it to start.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +125,7 @@ pub struct Adopt {
     pub queued: usize,
     pub position: f64,
     pub context: String,
+    pub list: Option<SourceList>,
 }
 
 impl Adopt {
@@ -115,7 +170,7 @@ impl Adopt {
         // Those queued by hand are the ones straight after the song to start with: no more
         // of them than are still there.
         let queued = queued.min(kept.len() - at - 1);
-        Some((Adopt { songs: kept, index: at, queued, position, context }, left))
+        Some((Adopt { songs: kept, index: at, queued, position, context, list: None }, left))
     }
 }
 
@@ -173,7 +228,7 @@ fn adopt(with: &Map<String, Value>) -> Option<Adopt> {
     let songs = ids(with, "songs", MOST_MESSAGE / 4)?;
     let index = with.get("index")?.as_u64().filter(|index| (*index as usize) < songs.len())? as usize;
     let queued = with.get("queued")?.as_u64().filter(|queued| (*queued as usize) < songs.len() - index)? as usize;
-    Some(Adopt { songs, index, queued, position: number(with, "position", 86_400.0)?, context: text::cut(with.get("context")?.as_str()?, MOST_CONTEXT) })
+    Some(Adopt { songs, index, queued, position: number(with, "position", 86_400.0)?, context: text::cut(with.get("context")?.as_str()?, MOST_CONTEXT), list: None })
 }
 
 fn ids(with: &Map<String, Value>, name: &str, most: usize) -> Option<Vec<String>> {
@@ -398,7 +453,7 @@ mod tests {
             Command::Shuffle { on: true },
             Command::Repeat { mode: 2 },
             Command::Add { ids: vec!["a".into(), "b".into()], next: true },
-            Command::Adopt(Adopt { songs: vec!["a".into(), "b".into(), "c".into()], index: 1, queued: 1, position: 12.25, context: "Harbour Lights".into() }),
+            Command::Adopt(Adopt { songs: vec!["a".into(), "b".into(), "c".into()], index: 1, queued: 1, position: 12.25, context: "Harbour Lights".into(), list: None }),
         ]
     }
 

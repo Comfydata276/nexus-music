@@ -3,12 +3,15 @@
 
 use super::*;
 use crate::nexus::line::Payload;
+use crate::link::command::SourceList;
 
 const LIVE_OVERHEAD: usize = 64;
 pub(crate) const APPLIED_VOLUME: u64 = 1;
 pub(crate) const APPLIED_SONG: u64 = 1 << 1;
 pub(crate) const APPLIED_SOUND: u64 = 1 << 2;
 pub(crate) const APPLIED_STEPS: u64 = 1 << 4;
+pub(crate) const APPLIED_LIST: u64 = 1 << 5;
+pub(crate) const APPLIED_MUTE: u64 = 1 << 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct Against {
@@ -34,12 +37,23 @@ impl LiveAsk {
     }
 
     pub(crate) fn payload_with_offer(&self, speaks: u64, offer: u64) -> Option<Payload> {
+        self.payload_for_peer(speaks, offer, false)
+    }
+
+    pub(crate) fn payload_for_peer(&self, speaks: u64, offer: u64, with_list: bool) -> Option<Payload> {
         let mut value = match self {
             Self::Look(want) => json!({"t": "look", "want": want.text(), "speaks": speaks}),
             Self::Do { command, against } => {
                 let mut ask = Value::Object(fields(Ask::Do { command: command.clone(), at: against.at }.text().as_bytes())?);
                 ask["queue_number"] = json!(against.queue_number);
                 ask["speaks"] = json!(speaks);
+                let start = match (speaks, command) {
+                    (SPEAKS, Command::Adopt(adopt)) | (super::super::host::SPEAKS_ONE_HOST, Command::PlayThis(adopt)) => Some(adopt),
+                    _ => None,
+                };
+                if with_list && let Some(list) = start.and_then(|adopt| adopt.list.as_ref()).filter(|list| list.valid()) {
+                    ask["with"]["list"] = json!(list);
+                }
                 ask
             }
         };
@@ -72,12 +86,17 @@ impl LiveAsk {
                 if bytes.len() > Command::most(name) + LIVE_OVERHEAD {
                     return None;
                 }
+                let with = fields.get("with");
+                let mut command = if name == "volume_step" && speaks == SPEAKS {
+                    Command::read_volume_step(with)?
+                } else {
+                    Command::read_speaking(name, with, speaks)?
+                };
+                if let (SPEAKS, Command::Adopt(adopt)) | (super::super::host::SPEAKS_ONE_HOST, Command::PlayThis(adopt)) = (speaks, &mut command) {
+                    adopt.list = with.and_then(|with| with.get("list")).and_then(SourceList::read);
+                }
                 Self::Do {
-                    command: if name == "volume_step" && speaks == SPEAKS {
-                        Command::read_volume_step(fields.get("with"))?
-                    } else {
-                        Command::read_speaking(name, fields.get("with"), speaks)?
-                    },
+                    command,
                     against: Against {
                         at: at(fields.get("at")?)?,
                         queue_number: fields.get("queue_number")?.as_u64()?,
@@ -173,6 +192,10 @@ pub(crate) struct PlayerApplied {
     pub sound: Option<Option<SoundStatus>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list: Option<Option<SourceList>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub muted: Option<Option<bool>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sound_notice: bool,
 }
@@ -193,6 +216,16 @@ impl PlayerApplied {
         };
         Some(Self {
             state_sample, song, sound,
+            list: match fields.get("list") {
+                Some(Value::Null) => Some(None),
+                Some(value) => SourceList::read(value).map(Some),
+                None => None,
+            },
+            muted: match fields.get("muted") {
+                Some(Value::Null) => Some(None),
+                Some(value) => value.as_bool().map(Some),
+                None => None,
+            },
             mask: fields.get("mask").and_then(Value::as_u64),
             position_ms: fields.get("position_ms").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
             sound_notice: fields.get("sound_notice").and_then(Value::as_bool) == Some(true),

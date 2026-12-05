@@ -67,6 +67,8 @@ fn mixed_exchange(new_pc: bool, new_phone: bool) -> Vec<Vec<u8>> {
         if upgraded {
             node.device.enable_applied_song();
             node.device.enable_applied_sound();
+            node.device.enable_applied_list();
+            node.device.enable_applied_mute();
             node.player.applied_status = Some(SoundStatus::Paused);
         }
     }
@@ -219,4 +221,128 @@ fn c48_ordinary_notice_waiting_for_its_turn_carries_the_transition_once() {
     pc.receive(&phone.own, ordinary, NOW + 501);
     assert!(phone.turn(NOW + 502, |device, turn|
         device.publish_sound(|| Some(nonce(67)), &[], turn)).is_empty());
+}
+
+#[test]
+fn c48_the_remote_start_installs_the_list_only_between_confirmed_peers() {
+    let list = SourceList::Playlist { id: "evening-list".into() };
+    for (controller_on, target_on, injected) in [(true, true, false), (true, false, false), (false, true, true)] {
+        let (mut pc, mut phone) = pair();
+        if controller_on { pc.device.enable_applied_list(); }
+        if target_on { phone.device.enable_applied_list(); }
+        let target = peer(pc.line, &phone.own);
+        pc.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+        pc.hear(&mut phone, Want::Full);
+        let start = take_send(&mut pc.turn(NOW + 10, |device, turn|
+            device.play_from(&["hill".into(), "bay".into()], 0, "Evening", Some(list.clone()), nonce(57), turn).unwrap()));
+        let (line, mut frame) = sent(start);
+        let mut body: serde_json::Value = serde_json::from_slice(frame.payload.bytes()).unwrap();
+        let negotiated = controller_on && target_on;
+        assert_eq!(body["with"].get("list"), negotiated.then(|| serde_json::to_value(&list).unwrap()).as_ref());
+        if injected {
+            body["with"]["list"] = serde_json::to_value(&list).unwrap();
+            frame.payload = Payload::read(body.to_string().as_bytes()).unwrap();
+        }
+        let effects = phone.receive(&pc.own, LiveEffect::Send { line, peer: frame }, NOW + 11);
+        phone.finish(work(&effects), NOW + 12);
+        assert_eq!(phone.player.applied_source, negotiated.then_some(list.clone()));
+        phone.player.sound();
+        let answer = take_send(&mut phone.poll(NOW + 13));
+        pc.receive(&phone.own, answer, NOW + 14);
+        let view = pc.view(NOW + 14);
+        let summary = pc.device.steering_presentation(view.as_ref(), NOW + 14, &|_, _| true).0.unwrap();
+        assert_eq!(pc.device.remote_player_facts(target, summary.against, NOW + 14, &|_, _| true).list,
+            negotiated.then_some(list.clone()));
+    }
+}
+
+#[test]
+fn c48_mute_distinguishes_zero_before_and_after_an_applied_step() {
+    let (mut pc, mut phone) = pair();
+    for node in [&mut pc, &mut phone] {
+        node.device.enable_volume_steps();
+        node.device.enable_applied_mute();
+    }
+    phone.player.muted = true;
+    let target = peer(pc.line, &phone.own);
+    assert!(pc.turn(NOW, |device, turn| device.steer(target, turn)));
+    pc.hear(&mut phone, Want::Full);
+    let before = pc.view(NOW).unwrap().against;
+    assert_eq!(pc.device.steering_volume(NOW, &|_, _| true), Some((0.0, true)));
+    assert_eq!(pc.device.remote_player_facts(target, before, NOW, &|_, _| true).muted, Some(true));
+    let step = take_send(&mut pc.turn(NOW + 10, |device, turn| device.step_volume(-1, nonce(56), turn)));
+    let effects = phone.receive(&pc.own, step, NOW + 11);
+    let answer = take_send(&mut phone.finish(work(&effects), NOW + 12));
+    pc.receive(&phone.own, answer, NOW + 13);
+    let after = pc.view(NOW + 13).unwrap().against;
+    assert_eq!(pc.device.steering_volume(NOW + 13, &|_, _| true), Some((0.65, true)));
+    assert_eq!(pc.device.remote_player_facts(target, after, NOW + 13, &|_, _| true).muted, Some(false));
+}
+
+#[test]
+fn c48_a_mute_without_volume_still_distinguishes_an_unmuted_zero() {
+    let (mut pc, mut phone) = pair();
+    pc.device.enable_applied_mute();
+    phone.device.enable_applied_mute();
+    phone.player.volume = 0.0;
+    let target = peer(pc.line, &phone.own);
+    assert!(pc.turn(NOW, |device, turn| device.steer(target, turn)));
+    pc.hear(&mut phone, Want::Full);
+    let version = pc.view(NOW).unwrap().against;
+    assert_eq!(pc.device.remote_player_facts(target, version, NOW, &|_, _| true).muted, Some(false));
+    assert_eq!(pc.device.steering_volume(NOW, &|_, _| true), None);
+    phone.player.muted = true;
+    let watcher = peer(phone.line, &pc.own);
+    let notice = phone.turn(NOW + 1, |device, turn| device.publish(watcher, nonce(55), Want::Brief, turn)).unwrap();
+    pc.receive(&phone.own, notice, NOW + 2);
+    assert_eq!(pc.device.remote_player_facts(target, version, NOW + 2, &|_, _| true).muted, Some(true));
+}
+
+#[test]
+fn c48_list_and_mute_decode_independently() {
+    let player = serde_json::json!({
+        "state_sample": 1, "list": {"kind":"album","id":"not valid"}, "muted": true
+    });
+    let state = serde_json::json!({
+        "speaks": 2, "at": [1,2], "queue_number": 1, "busy": false, "playing": false,
+        "title": "Song", "artist": "Artist", "steering": "", "can_set_volume": true, "applied": player
+    });
+    let state = LiveState::read(&Payload::read(state.to_string().as_bytes()).unwrap()).unwrap().player_applied.unwrap();
+    assert_eq!(state.list, None);
+    assert_eq!(state.muted, Some(Some(true)));
+}
+
+#[test]
+fn c48_a_list_press_waiting_for_its_first_full_keeps_its_source() {
+    let (mut pc, mut phone) = pair();
+    pc.device.enable_applied_list();
+    phone.device.enable_applied_list();
+    let target = peer(pc.line, &phone.own);
+    pc.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    let list = SourceList::Downloads;
+    let waiting = pc.turn(NOW + 1, |device, turn|
+        device.play_from(&["hill".into()], 0, "Downloads", Some(list.clone()), nonce(58), turn).unwrap());
+    assert!(waiting.iter().all(|effect| !matches!(effect, LiveEffect::Send { .. })));
+    let look = pc.turn(NOW + 1, |device, turn| device.ask(target, LiveAsk::Look(Want::Full), nonce(59), turn)).unwrap();
+    let reply = take_send(&mut phone.receive(&pc.own, look, NOW + 2));
+    let (_, start) = sent(take_send(&mut pc.receive(&phone.own, reply, NOW + 3)));
+    assert!(matches!(LiveAsk::read(&start.payload), Some((LiveAsk::Do { command: Command::Adopt(adopt), .. }, SPEAKS))
+        if adopt.list == Some(list)));
+}
+
+#[test]
+fn c48_a_long_negotiated_start_fits_with_its_list_id() {
+    let (mut pc, mut phone) = pair();
+    pc.device.enable_applied_list();
+    phone.device.enable_applied_list();
+    let target = peer(pc.line, &phone.own);
+    pc.turn(NOW, |device, turn| assert!(device.steer(target, turn)));
+    pc.hear(&mut phone, Want::Full);
+    let songs: Vec<_> = (0..5_000).map(|i| format!("{i:064}")).collect();
+    let list = SourceList::Playlist { id: "p".repeat(64) };
+    let (_, packet) = sent(take_send(&mut pc.turn(NOW + 1, |device, turn|
+        device.play_from(&songs, 10, "Evening", Some(list.clone()), nonce(62), turn).unwrap())));
+    assert!(packet.payload.bytes().len() <= MOST_MESSAGE + 64);
+    assert!(matches!(LiveAsk::read(&packet.payload), Some((LiveAsk::Do { command: Command::Adopt(adopt), .. }, SPEAKS))
+        if adopt.list == Some(list) && adopt.songs[adopt.index] == songs[10] && adopt.songs.len() < songs.len()));
 }

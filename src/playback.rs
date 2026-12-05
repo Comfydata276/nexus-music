@@ -1,8 +1,7 @@
 //! The play queue and transport: what plays next, shuffle and repeat, seeking, play counts
 //! and lyrics. All on the UI thread; the audio itself is the engine's business.
 
-use nexus_core::link::sound::{SoundTick, SoundTracker};
-use nexus_core::link::view::Press as LinkPress;
+use nexus_core::link::{command::SourceList, sound::{SoundTick, SoundTracker}, view::Press as LinkPress};
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -51,6 +50,7 @@ pub struct Playback {
     /// its position in that page's song list. Used to mark the row that's playing: the
     /// same song in another list, or a second copy in this one, is a different row.
     pub source: String,
+    pub(crate) link_source: Option<SourceList>,
     pub origins: Vec<Option<usize>>,
     /// The ids of every song in that page's list, as last seen: how changes to it are noticed.
     pub source_list: Vec<String>,
@@ -116,6 +116,7 @@ impl Playback {
             revision_entry: None,
             context: String::new(),
             source: String::new(),
+            link_source: None,
             origins: Vec::new(),
             source_list: Vec::new(),
             shuffle: settings.shuffle,
@@ -395,7 +396,7 @@ impl Controller {
         } else {
             start
         };
-        if self.link_play(&songs, selected, context) {
+        if self.link_play(&songs, selected, context, SourceList::from_route_key(&source)) {
             return;
         }
         // Offline, only what's downloaded can play: skip the rest.
@@ -2508,12 +2509,15 @@ impl Controller {
 
     pub(crate) fn link_adopt(
         self: &Rc<Self>, songs: Vec<Song>, start: usize, queued: usize, position: f64, context: &str, play: bool,
+        list: Option<SourceList>,
     ) {
         if songs.is_empty() || self.client().is_none() {
             return;
         }
         let _choice = self.way_in(Who::Here, What::Playing);
         self.replace_queue_at(songs, start, position, queued, context);
+        self.playback.borrow_mut().link_source = list;
+        self.sync_playing();
         if play {
             self.set_playing_here(true);
         } else {
@@ -2574,6 +2578,7 @@ impl Controller {
     /// **A whole queue is in the player in place of what was there** (or the player has
     /// been emptied): it has a new number. The one place the number moves.
     fn whole_queue(&self) {
+        self.playback.borrow_mut().link_source = None;
         self.discard_queue_undo();
         self.link_clear_mark();
         self.queue_number.set(self.queue_number.get() + 1);
@@ -2919,10 +2924,18 @@ impl Controller {
             let pb = self.playback.borrow();
             let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
             // Play buttons for the list the queue came from pause and resume it.
-            let source = if !self.link_steering() && pb.current().is_some() { pb.source.as_str() } else { "" };
+            let remote = self.link_steering();
+            let source = if remote {
+                self.link_source_key().unwrap_or_default()
+            } else if pb.current().is_some() {
+                pb.link_source.as_ref().map_or_else(|| pb.source.clone(), SourceList::route_key)
+            } else {
+                String::new()
+            };
+            let this_list = !source.is_empty() && source == key;
             self.ui.global::<ui::App>().set_playing_source(source.into());
-            self.ui.global::<ui::View>().set_playing_here(!source.is_empty() && source == key);
-            if !source.is_empty() && source == key { pb.current_origin() } else { None }
+            self.ui.global::<ui::View>().set_playing_here(this_list);
+            if this_list && !remote { pb.current_origin() } else { None }
         };
         for row in 0..self.tracks_model.row_count() {
             let Some(mut track) = self.tracks_model.row_data(row) else { continue };
@@ -2981,10 +2994,11 @@ impl Controller {
     /// Whether the queue was started from the list with this route key.
     pub fn is_playing_from(&self, key: &str) -> bool {
         if self.link_steering() {
-            return false;
+            return self.link_source_key().as_deref() == Some(key);
         }
         let pb = self.playback.borrow();
-        !key.is_empty() && pb.source == key && pb.current().is_some()
+        !key.is_empty() && pb.current().is_some()
+            && pb.link_source.as_ref().map_or_else(|| pb.source == key, |list| list.route_key() == key)
     }
 
     /// The page's play button: plays its list from the top, or shuffled if the list is set
@@ -2992,6 +3006,9 @@ impl Controller {
     pub fn play_page(self: &Rc<Self>, playing: bool) {
         // If this page's list is what's playing, the button pauses and resumes it.
         let key = self.current_route().map(|route| route.cache_key()).unwrap_or_default();
+        if self.link_controls_list(&key, playing) {
+            return;
+        }
         if !playing || self.is_playing_from(&key) {
             return self.set_playing(playing);
         }

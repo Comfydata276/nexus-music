@@ -1612,6 +1612,9 @@ impl Controller {
             ui::CardKind::Mix => format!("mix:{id}"),
             _ => String::new(),
         };
+        if self.link_controls_list(&key, playing) {
+            return;
+        }
         if !playing || self.is_playing_from(&key) {
             return self.set_playing(playing);
         }

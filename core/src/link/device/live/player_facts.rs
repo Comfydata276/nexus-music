@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) const PLAYER_BITS: u64 = APPLIED_SONG | APPLIED_SOUND;
+pub(super) const PLAYER_BITS: u64 = APPLIED_SONG | APPLIED_SOUND | APPLIED_LIST | APPLIED_MUTE;
 pub(super) const LEGACY_BITS: u64 = APPLIED_VOLUME | APPLIED_STEPS;
 const SOUND_NOTICE_MS: u64 = 1_000;
 
@@ -10,6 +10,8 @@ const SOUND_NOTICE_MS: u64 = 1_000;
 pub struct RemotePlayerFacts {
     pub song: Option<String>,
     pub sound: Option<SoundSample>,
+    pub list: Option<SourceList>,
+    pub muted: Option<bool>,
     pub heard_ms: u64,
 }
 
@@ -41,16 +43,25 @@ impl<T> Fact<T> {
 pub(super) struct PlayerFacts {
     song: Option<Fact<String>>,
     sound: Option<Fact<SoundSample>>,
+    list: Option<Fact<SourceList>>,
+    muted: Option<Fact<bool>>,
     sent_sound: Option<SoundStatus>,
     last_sound_notice: Option<u64>,
 }
 
 impl Peer {
+    fn current_player_version(&self) -> Option<(u64, u64)> {
+        self.last_state().map(|last| last.against).into_iter()
+            .chain(self.display.as_ref().map(|display| display.against)).map(player_order).max()
+    }
+
     pub(super) fn observed_player_facts(&self, version: Against, now_ms: u64) -> RemotePlayerFacts {
         let sound = self.player_facts.sound.as_ref().filter(|fact| fact.at(version, now_ms));
         RemotePlayerFacts {
             song: self.player_facts.song.as_ref().filter(|fact| fact.at(version, now_ms)).and_then(|fact| fact.value.clone()),
             sound: sound.and_then(|fact| fact.value),
+            list: self.player_facts.list.as_ref().filter(|fact| fact.at(version, now_ms)).and_then(|fact| fact.value.clone()),
+            muted: self.player_facts.muted.as_ref().filter(|fact| fact.at(version, now_ms)).and_then(|fact| fact.value),
             heard_ms: sound.map_or(now_ms, |fact| fact.heard_ms),
         }
     }
@@ -91,6 +102,14 @@ impl LiveDevice {
         self.player_bits |= APPLIED_SOUND;
     }
 
+    pub fn enable_applied_list(&mut self) {
+        self.player_bits |= APPLIED_LIST;
+    }
+
+    pub fn enable_applied_mute(&mut self) {
+        self.player_bits |= APPLIED_MUTE;
+    }
+
     pub(super) fn enabled_player_bits(&self) -> u64 {
         self.player_bits
     }
@@ -105,17 +124,22 @@ impl LiveDevice {
         self.player_sample = self.player_sample.checked_add(1)?;
         Some(PlayerApplied {
             state_sample: self.player_sample, mask, song,
+            list: (bits & APPLIED_LIST != 0 && transition.is_none())
+                .then(|| turn.player.applied_list().filter(|list| list.valid())),
+            muted: (bits & APPLIED_MUTE != 0 && transition.is_none()).then(|| turn.player.applied_muted()),
             sound: sound.map(|sample| sample.map(|sample| sample.status)),
             position_ms: sound.flatten().and_then(|sample| sample.position_ms),
             sound_notice: transition.is_some(),
         })
     }
 
-    pub(super) fn serve_player_facts(&mut self, target: LivePeer, turn: &LiveTurn<'_>) -> Option<PlayerApplied> {
+    pub(super) fn serve_player_facts(&mut self, target: LivePeer, measure_mute: bool, turn: &LiveTurn<'_>) -> Option<PlayerApplied> {
         if !self.authorized(target, turn) {
             return None;
         }
-        self.make_player_facts(self.peer(target)?.applied.serving, None, None, turn)
+        let serving = self.peer(target)?.applied.serving;
+        let bits = if measure_mute { serving } else { serving & !APPLIED_MUTE };
+        self.make_player_facts(bits, None, None, turn)
     }
 
     /// Called on player turns after ordinary sends. The current sound replaces any queued
@@ -162,22 +186,31 @@ impl LiveDevice {
         if !authorized(id, now_ms) {
             return RemotePlayerFacts::default();
         }
-        self.peer(id).map_or_else(RemotePlayerFacts::default, |peer| peer.observed_player_facts(version, now_ms))
+        self.peer(id).filter(|peer| peer.current_player_version().is_none_or(|current| player_order(version) >= current))
+            .map_or_else(RemotePlayerFacts::default, |peer| peer.observed_player_facts(version, now_ms))
     }
 
-    pub(super) fn observe_player_facts(&mut self, id: LivePeer, state: &LiveState, turn: &LiveTurn<'_>) {
+    pub(super) fn observe_player_facts(&mut self, id: LivePeer, state: &LiveState, accept_mute: bool, turn: &LiveTurn<'_>) {
         if state.speaks != self.speaks() || !self.authorized(id, turn) {
             return;
         }
         let Some(extra) = &state.player_applied else { return };
+        let selected = self.selected_peer() == Some(id);
         let Some(peer) = self.peer_mut(id) else { return };
         let version = state.against;
-        let oldest = peer.last_state().map(|last| last.against).into_iter()
-            .chain(peer.display.as_ref().map(|display| display.against)).map(player_order).max();
+        let oldest = peer.current_player_version();
         if oldest.is_some_and(|latest| player_order(version) < latest) {
             return;
         }
         let serial = extra.state_sample;
+        if !extra.sound_notice {
+            if peer.applied.confirmed_bit(APPLIED_LIST) && let Some(list) = &extra.list {
+                Fact::accept(&mut peer.player_facts.list, version, serial, list.clone(), turn.now_ms);
+            }
+            if selected && accept_mute && peer.applied.confirmed_bit(APPLIED_MUTE) && let Some(muted) = extra.muted {
+                Fact::accept(&mut peer.player_facts.muted, version, serial, muted, turn.now_ms);
+            }
+        }
         if peer.applied.confirmed_bit(APPLIED_SONG) && let Some(song) = &extra.song {
             Fact::accept(&mut peer.player_facts.song, version, serial, song.clone(), turn.now_ms);
         }

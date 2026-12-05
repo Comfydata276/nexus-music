@@ -74,6 +74,7 @@ struct Player {
     muted: bool,
     quantize_volume: bool,
     applied_status: Option<SoundStatus>,
+    applied_source: Option<SourceList>,
     queued: Vec<String>,
     applies: Vec<(Command, Who)>,
 }
@@ -95,6 +96,7 @@ impl Player {
             muted: false,
             quantize_volume: false,
             applied_status: None,
+            applied_source: None,
             queued: vec!["bay".into(), "glen".into(), "bay".into()],
             applies: Vec::new(),
         }
@@ -128,6 +130,8 @@ impl LivePlayer for Player {
     fn applied_sound(&self) -> Option<SoundSample> {
         self.applied_status.map(|status| SoundSample { status, position_ms: Some((self.position * 1000.0) as u32) })
     }
+    fn applied_list(&self) -> Option<SourceList> { self.applied_source.clone() }
+    fn applied_muted(&self) -> Option<bool> { Some(self.muted) }
     fn applied_volume(&self) -> Option<f64> { Some(if self.muted { 0.0 } else { self.volume }) }
     fn apply_volume_step(&mut self, count: i8) -> Carried {
         let to = (self.volume + f64::from(count) * 0.1).clamp(0.0, 1.0);
@@ -160,8 +164,9 @@ impl LivePlayer for Player {
                 Carried::Changed
             }
             Command::Adopt(_) if !self.can_load => Carried::Refused,
-            Command::Adopt(_) => {
-                assert!(matches!(prepared, Ready::Queue(songs, 0) if songs == &[("hill".into(), false), ("bay".into(), true)]));
+            Command::Adopt(adopt) => {
+                self.applied_source = adopt.list.clone();
+                assert!(matches!(prepared, Ready::Queue(songs, 0) if songs == &[("hill".into(), false), ("bay".into(), adopt.queued > 0)]));
                 self.facts.queue_number += 1;
                 self.facts.playing = true;
                 self.facts.sounding_queue = None;

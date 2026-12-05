@@ -58,6 +58,7 @@ struct Player {
     current_id: &'static str,
     next_id: &'static str,
     queue_revision: u64,
+    applied_source: Option<SourceList>,
     applies: Vec<(Command, Who)>,
 }
 
@@ -74,6 +75,7 @@ impl Player {
             current_id: "hill",
             next_id: "bay",
             queue_revision: 0,
+            applied_source: None,
             applies: Vec::new(),
         }
     }
@@ -103,6 +105,7 @@ impl LivePlayer for Player {
         };
         Some(SoundSample { status, position_ms: None })
     }
+    fn applied_list(&self) -> Option<SourceList> { self.applied_source.clone() }
     fn queue_revision(&self) -> Option<u64> { Some(self.queue_revision) }
     fn handed(&self) -> Handed {
         Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
@@ -131,7 +134,8 @@ impl LivePlayer for Player {
                 self.facts.sounding_queue = None;
                 Carried::Changed
             }
-            Command::Adopt(_) => {
+            Command::Adopt(adopt) => {
+                self.applied_source = adopt.list.clone();
                 self.facts.queue_number += 1;
                 self.facts.playing = true;
                 self.facts.sounding_queue = None;
@@ -2215,4 +2219,79 @@ fn c48_one_host_sound_notice_is_presentation_only() {
     assert_eq!(follower.device.host_rule().unwrap().shown(), before);
     assert_eq!(follower.device.looks_due(NOW + 2), due);
     assert_eq!(follower.device.host_view(NOW + 2, &|_, _| true).unwrap().playing_on.unwrap().about, "Starting… · North Arcade");
+}
+
+#[test]
+fn c48_one_host_play_this_installs_the_remote_source() {
+    let (mut host, mut follower, id, _) = follower_with_host();
+    host.device.enable_applied_list();
+    follower.device.enable_applied_list();
+    let look = follower.turn(NOW, |device, turn| device.ask(id, LiveAsk::Look(Want::Full), nonce(92), turn)).unwrap();
+    let full = host.receive(&phone(), look).remove(0);
+    follower.receive(&pc(), full);
+
+    let list = SourceList::Album { id: "evening".into() };
+    let start = follower.turn(NOW + 1, |device, turn|
+        device.play_from(&["hill".into(), "bay".into()], 0, "Evening", Some(list.clone()), nonce(93), turn)).unwrap();
+    let frame = sends(&start).remove(0);
+    assert!(matches!(LiveAsk::read(&frame.payload), Some((LiveAsk::Do { command: Command::PlayThis(adopt), .. }, 3))
+        if adopt.list == Some(list.clone())));
+    let work_effects = host.receive_at(&phone(), start.into_iter().next().unwrap(), NOW + 2);
+    let (ask, _) = work(&work_effects);
+    let done = host.turn(NOW + 3, |device, turn| device.finish(ask, &LibraryHere, &[], turn));
+    assert_eq!(answer(&done), Some(LiveAnswer::Done));
+    let state = LiveAnswer::read_with_state(&sends(&done)[0].payload).unwrap().1.unwrap();
+    assert_eq!(state.player_applied.unwrap().list, Some(Some(list.clone())));
+    follower.receive_at(&pc(), done.into_iter().next().unwrap(), NOW + 4);
+    assert_eq!(follower.device.remote_player_facts(id, state.against, NOW + 4, &|_, _| true).list, Some(list));
+}
+
+#[test]
+fn c48_mixed_one_host_changes_only_the_first_probe() {
+    fn exchange(new_host: bool, new_follower: bool) -> Vec<Vec<u8>> {
+        let (mut host, mut follower, target, _) = follower_with_host();
+        for (node, upgraded) in [(&mut host, new_host), (&mut follower, new_follower)] {
+            if upgraded {
+                node.device.enable_applied_song();
+                node.device.enable_applied_sound();
+                node.device.enable_applied_list();
+                node.device.enable_applied_mute();
+            }
+        }
+        let as_bytes = |effect: &LiveEffect| {
+            let LiveEffect::Send { peer, .. } = effect else { panic!("expected a wire frame") };
+            serde_json::to_vec(peer).unwrap()
+        };
+        let watcher = LivePeer { line: LINE, place: phone().place, device: phone().device };
+        let mut frames = Vec::new();
+        for (ms, n) in [(0, 100), (1_000, 101)] {
+            let at = NOW + ms;
+            let look = follower.turn(at, |device, turn| device.ask(target, LiveAsk::Look(Want::Full), nonce(n), turn)).unwrap();
+            frames.push(as_bytes(&look));
+            let replies = host.receive_at(&phone(), look, at);
+            assert_eq!(replies.len(), 1);
+            let reply = replies.into_iter().next().unwrap();
+            frames.push(as_bytes(&reply));
+            follower.receive_at(&pc(), reply, at);
+        }
+        let at = NOW + 1_001;
+        let pause = follower.turn(at, |device, turn| device.press(None, Press::Play(false), nonce(102), turn)).remove(0);
+        frames.push(as_bytes(&pause));
+        let effects = host.receive_at(&phone(), pause, at);
+        let (id, command) = work(&effects);
+        assert_eq!(command, Command::Pause);
+        let reply = host.turn(at + 1, |device, turn| device.finish(id, &LibraryHere, &[], turn)).remove(0);
+        frames.push(as_bytes(&reply));
+        follower.receive_at(&pc(), reply, at + 2);
+        let notice = host.turn(at + 3, |device, turn| device.publish(watcher, nonce(103), Want::Brief, turn)).unwrap();
+        frames.push(as_bytes(&notice));
+        follower.receive_at(&pc(), notice, at + 4);
+        assert!(host.turn(at + 5, |device, turn| device.publish_sound(|| Some(nonce(104)), &[], turn)).is_empty());
+        frames
+    }
+    let old = exchange(false, false);
+    let upgraded_follower = exchange(false, true);
+    assert_ne!(upgraded_follower[0], old[0]);
+    assert_eq!(upgraded_follower[1..], old[1..]);
+    assert_eq!(exchange(true, false), old);
 }
