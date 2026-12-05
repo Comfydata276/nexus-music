@@ -1007,7 +1007,9 @@ fn a_followed_brief_paints_before_full_without_becoming_command_evidence() {
     // An old Full of the same version can finish the read without repainting the notice.
     b.turn(first + 10, |device, turn| {
         assert!(device.hear_state(peer, full.clone(), NOW, turn.now_ms, None));
-        assert!(!device.host_summary(turn.now_ms, turn.authorized).unwrap().playing);
+        assert!(device.host_summary(turn.now_ms, turn.authorized).is_none());
+        assert!(!device.host_view(turn.now_ms, turn.authorized).unwrap().host_player.unwrap().player.playing);
+        assert!(device.view(turn.now_ms, turn.authorized).unwrap().player.playing);
     });
     b.turn(first + 20, |device, turn| {
         let full = LiveState { playing: false, ..full };
@@ -2315,4 +2317,255 @@ fn c48_mixed_one_host_changes_only_the_first_probe() {
     assert_ne!(upgraded_follower[0], old[0]);
     assert_eq!(upgraded_follower[1..], old[1..]);
     assert_eq!(exchange(true, false), old);
+}
+
+#[test]
+fn s39_explicit_pause_does_not_wait_for_the_first_full() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    let target = follower.device.selected_peer().unwrap();
+    let peer = host.device.rows(NOW, &|_, _| true)[0].peer;
+    let brief = host.turn(NOW, |device, turn| device.publish(peer, nonce(200), Want::Brief, turn)).unwrap();
+    follower.receive(&phone(), brief);
+    let shown = follower.device.host_summary(NOW, &|_, _| true).unwrap();
+    assert!(shown.playing);
+    let _withheld = follower.turn(NOW, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(201), turn)).unwrap();
+
+    let mut sent = follower.turn(NOW + 250, |device, turn|
+        device.press_on_host_player(None, Some(&shown), Press::Play(false), nonce(202), turn));
+    assert_eq!(sends(&sent).len(), 1, "first Full must not block an explicit Pause: {sent:?}");
+    let (id, command) = work(&host.receive_at(&pc(), take_send(&mut sent), NOW + 250));
+    assert_eq!(command, Command::Pause);
+    let reply = host.turn(NOW + 251, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    assert_eq!(answer(&reply), Some(LiveAnswer::Done));
+    assert_eq!(host.player.applies.len(), 1);
+    assert_eq!(host.player.applies[0].0, Command::Pause);
+}
+
+#[test]
+fn s39_same_version_sounding_brief_keeps_full_details_and_seek_evidence() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    let peer = follower.device.selected_peer().unwrap();
+    let mut full = host.turn(NOW, |device, turn| device.state(Want::Full, turn));
+    let brief = LiveState { full: None, ..full.clone() };
+    full.playing = false; // The seek has been answered and the player is buffering.
+
+    follower.turn(NOW + 10, |device, turn| {
+        assert!(device.hear_state(peer, full, NOW, turn.now_ms, None));
+        device.notice_state(peer, &brief, turn.now_ms);
+        assert!(device.host_summary(turn.now_ms, turn.authorized).is_none(),
+            "the sounding Brief still has matching Full details for a new gesture");
+        let painted = device.host_view(turn.now_ms, turn.authorized).unwrap().host_player.unwrap();
+        let evidence = device.view(turn.now_ms, turn.authorized).unwrap();
+        assert!(painted.player.playing);
+        assert!(!evidence.player.playing);
+        assert_eq!(painted.against, evidence.against);
+        assert_eq!(painted.player.full.now, evidence.player.full.now);
+        assert_eq!(painted.player.full.queue, evidence.player.full.queue);
+    });
+
+    let painted = follower.device.host_view(NOW + 280, &|_, _| true).unwrap().host_player.unwrap();
+    let mut sent = follower.turn(NOW + 280, |device, turn|
+        device.press_on_player(Some(&painted), Press::Seek(42.0), nonce(201), turn));
+    let (id, command) = work(&host.receive_at(&pc(), take_send(&mut sent), NOW + 280));
+    assert_eq!(command, Command::Seek { to: 42.0 });
+    let reply = host.turn(NOW + 281, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    assert_eq!(answer(&reply), Some(LiveAnswer::Done));
+}
+
+#[test]
+fn s39_a_waiting_seek_uses_the_latest_gesture_on_that_same_view() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    look(&mut follower, &mut host, 200);
+    let view = follower.device.view(NOW, &|_, _| true).unwrap();
+
+    let mut first = follower.turn(NOW + 150, |device, turn|
+        device.press_on_player(Some(&view), Press::Seek(25.0), nonce(201), turn));
+    assert_eq!(sends(&first).len(), 1);
+    for (at, aim, key) in [(NOW + 151, 42.0, 202), (NOW + 152, 57.0, 203)] {
+        assert!(sends(&follower.turn(at, |device, turn|
+            device.press_on_player(Some(&view), Press::Seek(aim), nonce(key), turn))).is_empty());
+    }
+    assert!(matches!(&follower.device.take_press_outcomes()[..],
+        [LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::Superseded, .. }] if *key == nonce(202)));
+
+    let (id, command) = work(&host.receive_at(&pc(), take_send(&mut first), NOW + 153));
+    assert_eq!(command, Command::Seek { to: 25.0 });
+    let reply = host.turn(NOW + 154, |device, turn| device.finish(id, &LibraryHere, &[], turn)).remove(0);
+    let mut next = follower.receive_at(&phone(), reply, NOW + 320);
+    let send = take_send(&mut next);
+    let LiveEffect::Send { peer, .. } = &send else { unreachable!() };
+    assert_eq!(peer.nonce, nonce(203));
+    let (id, command) = work(&host.receive_at(&pc(), send, NOW + 321));
+    assert_eq!(command, Command::Seek { to: 57.0 });
+    let reply = host.turn(NOW + 322, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    assert_eq!(answer(&reply), Some(LiveAnswer::Done));
+}
+
+fn s39_closing_brief_pair(host_place: line::Place) -> (Node, Node, SteeringSummary) {
+    let mut host = Node::new(&host_place, vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![host_place], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    let peer = host.device.rows(NOW, &|_, _| true)[0].peer;
+    let brief = host.turn(NOW, |device, turn| device.publish(peer, nonce(200), Want::Brief, turn)).unwrap();
+    follower.receive(&host.own, brief);
+    let shown = follower.device.host_summary(NOW, &|_, _| true).unwrap();
+    assert!(shown.playing);
+    (host, follower, shown)
+}
+
+#[test]
+fn s39_closing_a_pc_pause_requires_first_full_and_cannot_stop_a_later_start() {
+    for restarted in [true, false] {
+        let (mut host, mut follower, shown) = s39_closing_brief_pair(second_pc());
+        if restarted {
+            // Pause and resume the same entry. A Windows receiver can normalize
+            // the earlier generation, so the follower must keep its own guard.
+            host.device.rule.moved();
+            host.device.rule.moved();
+        }
+        let at = NOW + 200;
+        let press = nonce(201);
+        let waiting = follower.turn(at, |device, turn|
+            device.press_on_host_player(None, Some(&shown), Press::Play(false), press, turn));
+        assert!(sends(&waiting).is_empty(), "Windows host must wait for a Full: {waiting:?}");
+
+        let mut result = look_at(&mut follower, &mut host, 202, at + 1);
+        if restarted {
+            assert!(sends(&result).is_empty(), "{result:?}");
+            assert!(result.iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "{result:?}");
+            assert!(follower.device.take_press_outcomes().iter().any(|effect|
+                matches!(effect, LiveEffect::PressRefused { nonce, .. } if *nonce == press)));
+            assert!(host.player.facts.playing && host.player.applies.is_empty());
+        } else {
+            let (id, command) = work(&host.receive_at(&pc(), take_send(&mut result), at + 2));
+            assert_eq!(command, Command::Pause);
+            let reply = host.turn(at + 3, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+            assert_eq!(answer(&reply), Some(LiveAnswer::Done));
+        }
+    }
+}
+
+#[test]
+fn s39_closing_a_phone_brief_can_admit_pause_only_while_fresh() {
+    for (age, sends_pause) in [(FRESH_MS - 1, true), (FRESH_MS, false), (FRESH_MS + 1, false)] {
+        let (_, mut follower, _) = s39_closing_brief_pair(phone());
+        let at = NOW + age;
+        // Use the summary painted at the press, even when its playing bit has aged out.
+        let shown = follower.device.host_summary(at, &|_, _| true).unwrap();
+        let effects = follower.turn(at, |device, turn|
+            device.press_on_host_player(None, Some(&shown), Press::Play(false), nonce(201), turn));
+        assert_eq!(!sends(&effects).is_empty(), sends_pause, "Brief age {age}: {effects:?}");
+    }
+}
+
+#[test]
+fn s39_closing_an_early_pause_has_one_terminal_outcome() {
+    for expected in [Some(LiveAnswer::Done), Some(LiveAnswer::Refused(Why::Cannot)), None] {
+        let (mut host, mut follower, shown) = s39_closing_brief_pair(phone());
+        let at = NOW + 200;
+        let key = nonce(201);
+        let mut sent = follower.turn(at, |device, turn|
+            device.press_on_host_player(None, Some(&shown), Press::Play(false), key, turn));
+        let (id, command) = work(&host.receive_at(&pc(), take_send(&mut sent), at + 1));
+        assert_eq!(command, Command::Pause);
+        host.player.refuse_stop = expected == Some(LiveAnswer::Refused(Why::Cannot));
+        let mut reply = host.turn(at + 2, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+        let LiveEffect::Send { peer: reply, .. } = take_send(&mut reply) else { unreachable!() };
+        let receive = |follower: &mut Node, at| follower.turn(at, |device, turn|
+            device.receive(MarkedPeer::at_ingress(LINE, reply.clone().forward(&phone())), turn));
+
+        let out = if expected.is_some() {
+            receive(&mut follower, at + 3)
+        } else {
+            follower.turn(at + WAIT_MS, |device, turn| device.poll(None, turn))
+        };
+        let terminals: Vec<_> = out.iter().filter(|effect| matches!(effect,
+            LiveEffect::Answered { id, .. } | LiveEffect::Unknown(id) | LiveEffect::NotDelivered(id) if id.nonce == key)).collect();
+        assert_eq!(terminals.len(), 1, "{out:?}");
+        match expected {
+            Some(expected) => assert!(matches!(terminals[0], LiveEffect::Answered { answer: Some(got), .. } if *got == expected)),
+            None => assert!(matches!(terminals[0], LiveEffect::Unknown(_))),
+        }
+        let notices: Vec<_> = out.iter().filter_map(|effect| match effect {
+            LiveEffect::PressNotice(said) => Some(&said.words),
+            _ => None,
+        }).collect();
+        let expected_notice = match expected {
+            Some(LiveAnswer::Done) => None,
+            Some(LiveAnswer::Refused(why)) => Some(Outcome::Refused(why)),
+            None => Some(Outcome::Unknown),
+            _ => unreachable!(),
+        }.map(|outcome| words::pc_press_outcome(outcome, "Pocket", false));
+        assert_eq!(notices, expected_notice.iter().collect::<Vec<_>>());
+        assert!(receive(&mut follower, at + WAIT_MS + 1).is_empty(), "duplicate or late reply");
+        assert!(follower.turn(at + WAIT_MS + 2, |device, turn| device.poll(None, turn)).iter().all(|effect|
+            !matches!(effect, LiveEffect::Answered { .. } | LiveEffect::Unknown(_) | LiveEffect::PressNotice(_))));
+        assert!(follower.device.take_press_outcomes().is_empty());
+    }
+}
+
+#[test]
+fn s39_closing_pause_releases_a_reserved_first_full_before_sending() {
+    let (_, mut follower, shown) = s39_closing_brief_pair(phone());
+    let target = shown.peer;
+    for _ in 0..5 {
+        follower.device.note_ask_sent(NOW, AskPace::Ordinary);
+    }
+    let look = nonce(201);
+    assert!(follower.turn(NOW, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), look, turn)).is_none());
+    let pause = nonce(202);
+    let effects = follower.turn(NOW + 1, |device, turn|
+        device.press_on_host_player(None, Some(&shown), Press::Play(false), pause, turn));
+    assert_eq!(sends(&effects).iter().map(|peer| peer.nonce).collect::<Vec<_>>(), [look, pause]);
+}
+
+#[test]
+fn s39_closing_incompatible_or_stale_full_keeps_the_rail_partial() {
+    for mismatch in ["title", "song id", "queue", "generation", "stale"] {
+        let (mut host, mut follower, shown) = s39_closing_brief_pair(phone());
+        host.device.enable_applied_song();
+        follower.device.enable_applied_song();
+        host.player.facts.sounding_queue = None;
+        look_at(&mut follower, &mut host, 201, NOW + 1);
+        let view = follower.device.view(NOW + 1, &|_, _| true).unwrap();
+        assert!(!view.stale && !view.player.playing);
+        host.player.sound();
+        let at = NOW + if mismatch == "stale" { FRESH_MS + 1 } else { 2 };
+        let peer = host.device.rows(at, &|_, _| true)[0].peer;
+        let mut brief = host.turn(at, |device, turn| device.state(Want::Brief, turn));
+        // Hold the stamp fixed so the stale case can only fail on age.
+        brief.against = view.against;
+        match mismatch {
+            "title" => brief.title = "Another song".into(),
+            "song id" => host.player.current_id = "different-id",
+            "queue" => brief.against.queue_number += 1,
+            "generation" => brief.against.at.generation += 1,
+            "stale" => {}
+            _ => unreachable!(),
+        }
+        brief.player_applied = host.turn(at, |device, turn| device.serve_player_facts(peer, APPLIED_SONG, turn));
+        let msg = ToPeer { to: pc().place, nonce: nonce(202), kind: PeerKind::State, number: None, payload: brief.payload().unwrap() };
+        follower.turn(at, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, msg.forward(&phone())), turn));
+        if mismatch == "song id" {
+            assert_eq!(follower.device.remote_player_facts(shown.peer, brief.against, at, &|_, _| true).song.as_deref(),
+                Some("different-id"), "the conflicting fact reached the presentation");
+        }
+        let summary = follower.device.host_summary(at, &|_, _| true).unwrap_or_else(|| panic!("{mismatch}: must remain partial"));
+        assert!(summary.playing);
+        assert_eq!(summary.against, brief.against);
+        let old = follower.device.host_view(at, &|_, _| true).unwrap().host_player;
+        assert!(old.is_none_or(|view| !view.player.playing), "{mismatch}: do not paint Brief sound on the old Full");
+    }
 }
