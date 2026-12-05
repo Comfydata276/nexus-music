@@ -15,6 +15,17 @@ pub fn nexus_latest_claim(client: &crate::nexus::client::Client) -> impl Fn(Line
     move |line, act, hold| client.line_claim_for_stop(line, act, hold)
 }
 
+impl DisplayState {
+    fn matches_full(&self, view: &RemoteView, observed_song: Option<&str>) -> bool {
+        self.summary.peer == view.peer && self.against == view.against
+            && view.player.full.now.as_ref().map_or_else(
+                || observed_song.is_none() && self.summary.title.is_empty() && self.summary.artist.is_empty(),
+                |song| observed_song.is_none_or(|id| song.id == id)
+                    && song.title == self.summary.title && song.artist == self.summary.artist,
+            )
+    }
+}
+
 /// The one-host side of a live device.
 #[derive(Debug)]
 pub(super) struct HostSide {
@@ -1006,6 +1017,20 @@ impl LiveDevice {
             }
             None => (String::new(), String::new(), None),
         };
+        let mut host_player = shown_host.and_then(|_| self.view(now_ms, authorized));
+        if let Some(view) = host_player.as_mut().filter(|view| !view.stale)
+            && let Some((peer, display)) = self.host_display(now_ms, authorized)
+            && display.matches_full(view, peer.observed_song(display.against, now_ms))
+            && display.summary.playing != view.confirmed_playing
+        {
+            // The Brief can paint sound without replacing the Full's seekable song or
+            // becoming the command state. Start the clock at the change in sound.
+            let at = display.since_ms.max(view.player.heard_ms);
+            view.player.full.position = view.player.position(at);
+            view.player.heard_ms = at;
+            view.confirmed_playing = display.summary.playing;
+            view.player.playing = display.summary.playing;
+        }
         Some(HostView {
             judging: rule.judging(),
             shown,
@@ -1029,22 +1054,27 @@ impl LiveDevice {
             } else {
                 String::new()
             },
-            host_player: shown_host.and_then(|_| self.view(now_ms, authorized)),
+            host_player,
         })
     }
 
-    /// The named, reachable host's display state while its Full view is catching up.
-    /// A brief never supplies command evidence or changes where a press goes.
-    pub fn host_summary(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<SteeringSummary> {
+    fn host_display(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<(&Peer, &DisplayState)> {
         let Shown::There { device, .. } = self.host_rule()?.shown() else { return None };
         let selected = self.selected_peer().filter(|peer| peer.device == device && authorized(*peer, now_ms))?;
-        let display = self.peer(selected)?.display.as_ref()?;
+        let peer = self.peer(selected)?;
+        Some((peer, peer.display.as_ref()?))
+    }
+
+    /// The named, reachable host's display state while its Full view is catching up.
+    /// Sound alone can be painted on matching Full details without changing the command state.
+    pub fn host_summary(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<SteeringSummary> {
+        let (peer, display) = self.host_display(now_ms, authorized)?;
         let full_covers = self.fresh_selected(now_ms, authorized).is_some_and(|heard| {
-            heard.view.is_some() && match state_order(heard.state.against).cmp(&state_order(display.against)) {
+            heard.view.as_ref().is_some_and(|view| match state_order(heard.state.against).cmp(&state_order(display.against)) {
                 std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => SteeringSummary::heard(selected, &heard.state) == display.summary,
+                std::cmp::Ordering::Equal => display.matches_full(view, peer.observed_song(display.against, now_ms)),
                 std::cmp::Ordering::Less => false,
-            }
+            })
         });
         (!full_covers).then(|| SteeringSummary {
             playing: display.summary.playing && now_ms.saturating_sub(display.since_ms) < FRESH_MS,

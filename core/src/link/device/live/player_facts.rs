@@ -55,10 +55,14 @@ impl Peer {
             .chain(self.display.as_ref().map(|display| display.against)).map(player_order).max()
     }
 
+    pub(super) fn observed_song(&self, version: Against, now_ms: u64) -> Option<&str> {
+        self.player_facts.song.as_ref().filter(|fact| fact.at(version, now_ms))?.value.as_deref()
+    }
+
     pub(super) fn observed_player_facts(&self, version: Against, now_ms: u64) -> RemotePlayerFacts {
         let sound = self.player_facts.sound.as_ref().filter(|fact| fact.at(version, now_ms));
         RemotePlayerFacts {
-            song: self.player_facts.song.as_ref().filter(|fact| fact.at(version, now_ms)).and_then(|fact| fact.value.clone()),
+            song: self.observed_song(version, now_ms).map(str::to_owned),
             sound: sound.and_then(|fact| fact.value),
             list: self.player_facts.list.as_ref().filter(|fact| fact.at(version, now_ms)).and_then(|fact| fact.value.clone()),
             muted: self.player_facts.muted.as_ref().filter(|fact| fact.at(version, now_ms)).and_then(|fact| fact.value),

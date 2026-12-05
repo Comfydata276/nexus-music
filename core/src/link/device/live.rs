@@ -1940,6 +1940,28 @@ impl LiveDevice {
             }
             _ => unreachable!("only guarded transport reaches here"),
         };
+        // A first Full can be in flight while the bar already has a versioned Brief.
+        // An explicit Pause needs only that version. The host still checks the queue
+        // and player fence, and no start or song-relative press uses this shortcut.
+        if press == Press::Play(false) && view.is_none()
+            && let Some(summary) = summary
+            && self.host_summary(turn.now_ms, turn.authorized).as_ref() == Some(summary)
+            && let Some(peer) = self.peer(target).filter(|peer| peer.outgoing.is_none() && peer.pressed.is_empty()
+                && peer.display.as_ref().is_some_and(|display| turn.now_ms.saturating_sub(display.since_ms) < FRESH_MS))
+        {
+            let purpose = Purpose::Command(peer.name.clone());
+            let ask = LiveAsk::Do { command, against: song.against };
+            return match self.stage(target, ask, nonce, purpose, turn) {
+                Ok((_, send)) => {
+                    self.note_press(nonce, false);
+                    send.into_iter().collect()
+                }
+                Err(reason) => {
+                    self.refuse_press(Some(target), nonce, reason);
+                    Vec::new()
+                }
+            };
+        }
         if command == Command::Play && self.host_cannot_start(target, nonce, turn.now_ms) {
             self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::RemoteStartUnavailable, true));
             return Vec::new();
@@ -2096,6 +2118,7 @@ impl LiveDevice {
             out.push(LiveEffect::Say(words::NOT_HERE.into()));
             return out;
         }
+        let one_host = self.one_host_mode();
         let Some((peer, outcomes)) = self.peer_with_outcomes(target) else {
             self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
             return out;
@@ -2108,6 +2131,13 @@ impl LiveDevice {
                 }
                 keep
             });
+        }
+        if one_host && matches!(action.command(), Some(Command::Seek { .. }))
+            && original.is_some() && peer.pressed.back().is_some_and(|earlier|
+                earlier.original == original && matches!(earlier.action.command(), Some(Command::Seek { .. })))
+        {
+            let earlier = peer.pressed.pop_back().unwrap();
+            outcomes.push(peer_press_refused(target, earlier.nonce, PressRefusalReason::Superseded, false));
         }
         let step = action.command().is_some_and(Command::is_volume_step);
         if step {

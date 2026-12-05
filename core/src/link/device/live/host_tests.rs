@@ -1007,7 +1007,9 @@ fn a_followed_brief_paints_before_full_without_becoming_command_evidence() {
     // An old Full of the same version can finish the read without repainting the notice.
     b.turn(first + 10, |device, turn| {
         assert!(device.hear_state(peer, full.clone(), NOW, turn.now_ms, None));
-        assert!(!device.host_summary(turn.now_ms, turn.authorized).unwrap().playing);
+        assert!(device.host_summary(turn.now_ms, turn.authorized).is_none());
+        assert!(!device.host_view(turn.now_ms, turn.authorized).unwrap().host_player.unwrap().player.playing);
+        assert!(device.view(turn.now_ms, turn.authorized).unwrap().player.playing);
     });
     b.turn(first + 20, |device, turn| {
         let full = LiveState { playing: false, ..full };
@@ -2315,4 +2317,96 @@ fn c48_mixed_one_host_changes_only_the_first_probe() {
     assert_ne!(upgraded_follower[0], old[0]);
     assert_eq!(upgraded_follower[1..], old[1..]);
     assert_eq!(exchange(true, false), old);
+}
+
+#[test]
+fn s39_explicit_pause_does_not_wait_for_the_first_full() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    let target = follower.device.selected_peer().unwrap();
+    let peer = host.device.rows(NOW, &|_, _| true)[0].peer;
+    let brief = host.turn(NOW, |device, turn| device.publish(peer, nonce(200), Want::Brief, turn)).unwrap();
+    follower.receive(&phone(), brief);
+    let shown = follower.device.host_summary(NOW, &|_, _| true).unwrap();
+    assert!(shown.playing);
+    let _withheld = follower.turn(NOW, |device, turn|
+        device.ask(target, LiveAsk::Look(Want::Full), nonce(201), turn)).unwrap();
+
+    let mut sent = follower.turn(NOW + 250, |device, turn|
+        device.press_on_host_player(None, Some(&shown), Press::Play(false), nonce(202), turn));
+    assert_eq!(sends(&sent).len(), 1, "first Full must not block an explicit Pause: {sent:?}");
+    let (id, command) = work(&host.receive_at(&pc(), take_send(&mut sent), NOW + 250));
+    assert_eq!(command, Command::Pause);
+    let reply = host.turn(NOW + 251, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    assert_eq!(answer(&reply), Some(LiveAnswer::Done));
+    assert_eq!(host.player.applies.len(), 1);
+    assert_eq!(host.player.applies[0].0, Command::Pause);
+}
+
+#[test]
+fn s39_same_version_sounding_brief_keeps_full_details_and_seek_evidence() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    let peer = follower.device.selected_peer().unwrap();
+    let mut full = host.turn(NOW, |device, turn| device.state(Want::Full, turn));
+    let brief = LiveState { full: None, ..full.clone() };
+    full.playing = false; // The seek has been answered and the player is buffering.
+
+    follower.turn(NOW + 10, |device, turn| {
+        assert!(device.hear_state(peer, full, NOW, turn.now_ms, None));
+        device.notice_state(peer, &brief, turn.now_ms);
+        assert!(device.host_summary(turn.now_ms, turn.authorized).is_none(),
+            "the sounding Brief still has matching Full details for a new gesture");
+        let painted = device.host_view(turn.now_ms, turn.authorized).unwrap().host_player.unwrap();
+        let evidence = device.view(turn.now_ms, turn.authorized).unwrap();
+        assert!(painted.player.playing);
+        assert!(!evidence.player.playing);
+        assert_eq!(painted.against, evidence.against);
+        assert_eq!(painted.player.full.now, evidence.player.full.now);
+        assert_eq!(painted.player.full.queue, evidence.player.full.queue);
+    });
+
+    let painted = follower.device.host_view(NOW + 280, &|_, _| true).unwrap().host_player.unwrap();
+    let mut sent = follower.turn(NOW + 280, |device, turn|
+        device.press_on_player(Some(&painted), Press::Seek(42.0), nonce(201), turn));
+    let (id, command) = work(&host.receive_at(&pc(), take_send(&mut sent), NOW + 280));
+    assert_eq!(command, Command::Seek { to: 42.0 });
+    let reply = host.turn(NOW + 281, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    assert_eq!(answer(&reply), Some(LiveAnswer::Done));
+}
+
+#[test]
+fn s39_a_waiting_seek_uses_the_latest_gesture_on_that_same_view() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    look(&mut follower, &mut host, 200);
+    let view = follower.device.view(NOW, &|_, _| true).unwrap();
+
+    let mut first = follower.turn(NOW + 150, |device, turn|
+        device.press_on_player(Some(&view), Press::Seek(25.0), nonce(201), turn));
+    assert_eq!(sends(&first).len(), 1);
+    for (at, aim, key) in [(NOW + 151, 42.0, 202), (NOW + 152, 57.0, 203)] {
+        assert!(sends(&follower.turn(at, |device, turn|
+            device.press_on_player(Some(&view), Press::Seek(aim), nonce(key), turn))).is_empty());
+    }
+    assert!(matches!(&follower.device.take_press_outcomes()[..],
+        [LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::Superseded, .. }] if *key == nonce(202)));
+
+    let (id, command) = work(&host.receive_at(&pc(), take_send(&mut first), NOW + 153));
+    assert_eq!(command, Command::Seek { to: 25.0 });
+    let reply = host.turn(NOW + 154, |device, turn| device.finish(id, &LibraryHere, &[], turn)).remove(0);
+    let mut next = follower.receive_at(&phone(), reply, NOW + 320);
+    let send = take_send(&mut next);
+    let LiveEffect::Send { peer, .. } = &send else { unreachable!() };
+    assert_eq!(peer.nonce, nonce(203));
+    let (id, command) = work(&host.receive_at(&pc(), send, NOW + 321));
+    assert_eq!(command, Command::Seek { to: 57.0 });
+    let reply = host.turn(NOW + 322, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    assert_eq!(answer(&reply), Some(LiveAnswer::Done));
 }
