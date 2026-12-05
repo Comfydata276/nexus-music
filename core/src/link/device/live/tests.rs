@@ -299,7 +299,7 @@ impl Node {
 
 fn sent(effect: LiveEffect) -> (LineId, ToPeer) {
     match effect {
-        LiveEffect::Send { line, peer } => (line, peer),
+        LiveEffect::Send { line, peer, .. } => (line, peer),
         _ => panic!("expected send, got {effect:?}"),
     }
 }
@@ -1178,7 +1178,7 @@ fn steered_replacement_reports_the_byte_limited_list() {
     assert_eq!(adopt.index, 0);
     let sent = adopt.songs.len();
     assert!(sent < ids.len() - 500);
-    let answer = LiveEffect::Send { line, peer: ToPeer {
+    let answer = LiveEffect::Send { line, until_ms: None, peer: ToPeer {
         to: controller.own.place, kind: PeerKind::Answer,
         payload: LiveAnswer::Changed.payload().unwrap(), ..ask
     }};
@@ -2922,4 +2922,50 @@ fn c39_seek_ack_releases_obsolete_read_before_its_reply() {
     let reply = take_send(&mut player.receive(&controller.own, full, NOW + 10));
     let next = take_send(&mut controller.receive(&player.own, reply, NOW + 11));
     assert_eq!(sent(next).1.nonce, nonce(83));
+}
+
+#[test]
+fn c49_a_sound_first_take_sends_the_stop_even_after_seven_asks() {
+    let (mut giver, mut taker) = pair();
+    let load = start_pull(&mut giver, &mut taker);
+    taker.turn(NOW + 2, |device, turn| device.finish_pull(load, &LibraryHere, turn));
+    // Drive the same Ask meter a burst of reads and commands fills.
+    for _ in 0..7 {
+        taker.device.note_ask_sent(NOW + 3, AskPace::Ordinary);
+    }
+    taker.player.sound();
+    assert!(taker.device.ask_at(NOW + 4) > NOW + 4);
+    let [LiveEffect::Send { peer, until_ms: Some(_), .. }] = &taker.poll(NOW + 4)[..] else {
+        panic!("the stop must leave on the turn the taker is first heard");
+    };
+    assert!(matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Do { command: Command::Moved, .. }, _))));
+}
+
+#[test]
+fn c49_a_new_press_replaces_a_deferred_resend_without_a_refusal() {
+    let (mut controller, mut player) = pair();
+    let target = peer(controller.line, &player.own);
+    assert!(controller.turn(NOW, |device, turn| device.steer(target, turn)));
+    controller.hear(&mut player, Want::Full);
+
+    let first = NOW + 1_000;
+    let play = controller.turn(first, |device, turn| device.press_on_player(None, Press::Play(true), nonce(20), turn));
+    player.device.rule.moved();
+    let mut refused = player.receive(&controller.own, play.into_iter().next().unwrap(), first + 1);
+    controller.receive(&player.own, take_send(&mut refused), first + 2);
+    let look = controller.turn(first + 3, |device, turn| device.ask(target, LiveAsk::Look(Want::Full), nonce(21), turn)).unwrap();
+    for _ in 0..7 {
+        controller.device.note_ask_sent(first + 4, AskPace::Ordinary);
+    }
+    let full = take_send(&mut player.receive(&controller.own, look, first + 5));
+    controller.receive(&player.own, full, first + 6);
+    assert!(controller.device.peer(target).unwrap().outgoing.as_ref()
+        .is_some_and(|sent| sent.resend && sent.deferred_ask.is_some()));
+
+    let replaced = controller.turn(first + 7, |device, turn|
+        device.press_on_player(None, Press::Play(false), nonce(22), turn));
+    assert!(replaced.iter().all(|effect| !matches!(effect, LiveEffect::ScopedRefusal(_) | LiveEffect::Say(_))), "{replaced:?}");
+    let pause = controller.device.peer(target).unwrap().outgoing.as_ref().unwrap();
+    assert_eq!(pause.id.nonce, nonce(22));
+    assert!(pause.deferred_ask.is_none(), "Pause is also a stop");
 }

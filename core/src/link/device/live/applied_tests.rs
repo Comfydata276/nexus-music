@@ -9,9 +9,9 @@ fn body(effect: &LiveEffect) -> Value {
 fn change_body(effect: LiveEffect, change: impl FnOnce(&mut Value)) -> LiveEffect {
     let mut value = body(&effect);
     change(&mut value);
-    let LiveEffect::Send { line, mut peer } = effect else { unreachable!() };
+    let LiveEffect::Send { line, mut peer, until_ms } = effect else { unreachable!() };
     peer.payload = Payload::read(value.to_string().as_bytes()).unwrap();
-    LiveEffect::Send { line, peer }
+    LiveEffect::Send { line, peer, until_ms }
 }
 
 fn selected_pair() -> (Node, Node) {
@@ -111,15 +111,15 @@ fn c44_duplicate_and_wrong_request_or_nonce_can_never_move_the_slider() {
     assert_eq!(serde_json::from_slice::<Value>(frame.payload.bytes()).unwrap()["state"]["applied"]["volume"], 0.3);
     let original = frame.clone();
     frame.number = Some(request(original.number.unwrap().get() + 1));
-    assert!(controller.receive(&target.own, LiveEffect::Send { line, peer: frame }, NOW + 12).is_empty());
+    assert!(controller.receive(&target.own, LiveEffect::Send { line, peer: frame, until_ms: None }, NOW + 12).is_empty());
     let mut frame = original.clone();
     frame.nonce = nonce(77);
-    assert!(controller.receive(&target.own, LiveEffect::Send { line, peer: frame }, NOW + 13).is_empty());
-    assert!(controller.receive(&other, LiveEffect::Send { line, peer: original.clone() }, NOW + 13).is_empty());
+    assert!(controller.receive(&target.own, LiveEffect::Send { line, peer: frame, until_ms: None }, NOW + 13).is_empty());
+    assert!(controller.receive(&other, LiveEffect::Send { line, peer: original.clone(), until_ms: None }, NOW + 13).is_empty());
     assert_eq!(volume(&controller, NOW + 13), 0.75);
-    controller.receive(&target.own, LiveEffect::Send { line, peer: original.clone() }, NOW + 14);
+    controller.receive(&target.own, LiveEffect::Send { line, peer: original.clone(), until_ms: None }, NOW + 14);
     assert_eq!(volume(&controller, NOW + 14), 0.3);
-    let duplicate = change_body(LiveEffect::Send { line, peer: original }, |value| value["state"]["applied"]["volume"] = json!(0.1));
+    let duplicate = change_body(LiveEffect::Send { line, peer: original, until_ms: None }, |value| value["state"]["applied"]["volume"] = json!(0.1));
     assert!(controller.receive(&target.own, duplicate, NOW + 15).is_empty());
     assert_eq!(volume(&controller, NOW + 15), 0.3);
 }
@@ -312,8 +312,8 @@ fn c44_released_frame_fixtures() {
     let full_look = full(&mut legacy, &target, NOW, 61);
     let full_reply = take_send(&mut target.receive(&legacy.own, full_look, NOW + 1));
     let (line, frame) = sent(full_reply);
-    legacy.receive(&target.own, LiveEffect::Send { line, peer: frame.clone() }, NOW + 2);
-    let full_reply = LiveEffect::Send { line, peer: frame };
+    legacy.receive(&target.own, LiveEffect::Send { line, peer: frame.clone(), until_ms: None }, NOW + 2);
+    let full_reply = LiveEffect::Send { line, peer: frame, until_ms: None };
     let brief_look = legacy.turn(NOW + 2, |device, turn| device.ask(selected, LiveAsk::Look(Want::Brief), nonce(62), turn)).unwrap();
     let brief_reply = take_send(&mut target.receive(&legacy.own, brief_look, NOW + 3));
     fn legacy_command(controller: &line::Place, target: &mut Node, number: u64, level: f64) -> LiveEffect {
@@ -363,21 +363,21 @@ fn c44_r2_cached_look_and_receipt_reuse_the_original_samples() {
     let (mut controller, mut target) = selected_pair();
     let look = full(&mut controller, &target, NOW, 41);
     let (line, look) = sent(look);
-    let original = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: look.clone() }, NOW + 1));
-    let cached = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: look }, NOW + 2));
+    let original = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: look.clone(), until_ms: None }, NOW + 1));
+    let cached = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: look, until_ms: None }, NOW + 2));
     assert_eq!(sent(cached).1.payload.bytes(), sent_bytes(&original));
     controller.receive(&target.own, original, NOW + 3);
     let press = take_send(&mut controller.turn(NOW + 10, |device, turn| device.press(None, Press::Volume(0.65), nonce(43), turn)));
     let (line, press) = sent(press);
-    let incoming = target.receive(&controller.own, LiveEffect::Send { line, peer: press.clone() }, NOW + 11);
+    let incoming = target.receive(&controller.own, LiveEffect::Send { line, peer: press.clone(), until_ms: None }, NOW + 11);
     let receipt = take_send(&mut target.finish(work(&incoming), NOW + 12));
     target.player.volume = 0.4;
-    let replay = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: press.clone() }, NOW + 13));
+    let replay = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: press.clone(), until_ms: None }, NOW + 13));
     assert_eq!(sent(replay).1.payload.bytes(), sent_bytes(&receipt));
     target.connected = false;
     target.poll(NOW + 14);
     target.connected = true;
-    let replay = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: press }, NOW + 15));
+    let replay = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: press, until_ms: None }, NOW + 15));
     assert_eq!(sent(replay).1.payload.bytes(), sent_bytes(&receipt));
 }
 

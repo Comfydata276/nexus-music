@@ -778,6 +778,13 @@ fn drive(wire: &mut Wire<'_>, url: &str, line: LineId, inbox: &Receiver<LinePerm
         if drain_inbox(inbox, |permit| {
             let (text, write_by, report) = match signin::line_grant(permit) {
                 Some(LineSend::Text(text)) => (text, now_ms().saturating_add(WRITE_WAIT_MS), false),
+                Some(LineSend::Ask { body, write_by_ms }) => {
+                    let now = now_ms();
+                    if now >= write_by_ms {
+                        return Ok(());
+                    }
+                    (body, write_by_ms.min(now.saturating_add(WRITE_WAIT_MS)), false)
+                }
                 // A report is written by its own deadline (C21), or handed back unwritten.
                 Some(LineSend::Report { body, write }) => {
                     if !report_may_start(now_ms(), write.write_by_ms) {

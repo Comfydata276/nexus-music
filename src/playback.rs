@@ -982,7 +982,7 @@ impl Controller {
     }
 
     pub fn set_volume(self: &Rc<Self>, volume: f32) {
-        if !self.link_press(LinkPress::Volume(f64::from(volume))) {
+        if !self.link_slider_volume(volume) {
             self.set_volume_here(volume);
         }
     }

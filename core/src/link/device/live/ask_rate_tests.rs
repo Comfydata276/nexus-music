@@ -229,9 +229,31 @@ fn c49_a_volume_reply_reuses_the_view_only_when_the_state_fits() {
             controller.receive_at(&player.own, reply, at);
             assert_eq!(controller.device.view(at, &|_, _| true).is_none_or(|view| view.stale),
                 shape != "exact", "{mode:?} {shape}");
-            assert_eq!(!controller.device.looks_due(at + 1_001).is_empty(), shape != "exact", "{mode:?} {shape}");
+            assert_eq!(!controller.device.looks_due(at + 249).is_empty(), shape != "exact", "{mode:?} {shape}");
+            if shape == "exact" {
+                assert_eq!(!controller.device.looks_due(at + 250).is_empty(), mode == Mode::OneHost, "{mode:?}");
+            }
         }
     }
+}
+
+#[test]
+fn c49_a_measured_ack_covered_by_a_newer_sample_owes_no_read() {
+    use crate::link::view::Press;
+
+    let (mut controller, mut player, mut line) = connect(Mode::Steer, 0.3);
+    let at = NOW + 1_100;
+    let ask = controller.turn(at, |device, turn|
+        device.press_on_player(None, Press::Volume(0.4), line.nonce(), turn)).remove(0);
+    let (id, _) = work(&player.receive_at(&controller.own, ask, at));
+    let reply = player.turn(at, |device, turn| device.finish(id, &LibraryHere, &[], turn)).remove(0);
+    let LiveEffect::Send { ref peer, .. } = reply else { panic!("reply") };
+    let (_, Some(state)) = LiveAnswer::read_with_state(&peer.payload).unwrap() else { panic!("state") };
+    let Some(AppliedState::Volume { sample, .. }) = state.applied else { panic!("measurement") };
+    assert!(controller.device.observe_volume(target(&player), &state, sample + 1, 0.35));
+    controller.receive_at(&player.own, reply, at + 1);
+    assert_eq!(controller.device.steering_volume(at + 1, &|_, _| true), Some((0.35, true)));
+    assert!(controller.device.looks_due(at + 251).is_empty());
 }
 
 #[test]
@@ -257,5 +279,43 @@ fn c49_a_ready_full_leaves_before_earlier_pending_work() {
         let second = receive(player.turn(now + 5, |device, turn| device.finish(id, &LibraryHere, &[], turn)).remove(0));
         assert_eq!((second.kind, second.nonce), (PeerKind::Answer, command_nonce));
         println!("{mode:?}: earlier Volume becomes Work at 0 ms, later Look sends its Busy Full at +1 ms, Volume replies at +5 ms");
+    }
+}
+
+#[test]
+fn c49_unmeasured_absolute_hold_reads_the_applied_level_once_when_quiet() {
+    use crate::link::view::Press;
+    for mode in [Mode::OneHost, Mode::Steer] {
+        // One-host uses the ordinary path. Make the steer target's tag as
+        // unmeasured as a released peer's before its first Full.
+        let (mut controller, mut player, mut line) = connect(mode, 0.75);
+        player.player.quantize_volume = true;
+        if mode == Mode::Steer {
+            let peer = controller.device.peer_mut(target(&player)).unwrap();
+            peer.applied = AppliedVolume::default();
+            player.device.applied_serial = None;
+        }
+        let start = NOW + 1_200;
+        let initial_reads = line.fulls;
+        for elapsed in (0..1_000).step_by(50) {
+            let at = start + elapsed;
+            let effects = controller.turn(at, |device, turn|
+                device.press_on_player(None, Press::Volume(0.38 - elapsed as f64 / 10_000.0), line.nonce(), turn));
+            line.deliver(&mut controller, &mut player, effects, at);
+            line.looks(&mut controller, &mut player, at);
+            assert_eq!(line.fulls, initial_reads, "{mode:?} at {elapsed}");
+        }
+        let last_sent = start + 1_000;
+        let effects = controller.turn(last_sent, |device, turn| device.poll(Some(line.nonce()), turn));
+        line.deliver(&mut controller, &mut player, effects, last_sent);
+        let due = last_sent + ABSOLUTE_VOLUME_SEND_MS;
+        assert_eq!(controller.device.next_paced_ask_ms(last_sent), Some(due));
+        assert!(controller.device.looks_due(due - 1).is_empty());
+        for at in [due, due + 249] {
+            line.looks(&mut controller, &mut player, at);
+            assert_eq!(line.fulls, initial_reads + 1, "{mode:?}");
+            assert_eq!(controller.device.view(at, &|_, _| true).unwrap().player.full.volume, 0.25);
+            assert_eq!(player.player.volume, 0.25);
+        }
     }
 }

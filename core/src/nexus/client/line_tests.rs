@@ -290,7 +290,7 @@ fn malformed_line_retires_a_peer_send_and_reopens_with_fresh_permits_only() {
     let first = opening(&configure(&mut client, scope, false, u64::MAX));
     ready(&mut client, first, 1);
     let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
-    let staged = drive(&mut client, 2, LineEvent::Peer { line: first.line, peer });
+    let staged = drive(&mut client, 2, LineEvent::Peer { line: first.line, peer, until_ms: None });
     let [LineEffect::Send { permit: frame }] = staged.effects[..] else { panic!("peer permit") };
     let drop = text(&mut client, first.line, 3, fixture!("malformed.json"));
     assert!(cancelled(&drop, first.line));
@@ -355,7 +355,7 @@ fn ordinary_replies_pass_through_below_the_ceiling_and_keep_ready_order_when_que
     };
     let first_ready = reply(5, LiveAnswer::AlreadySo);
     let second_ready = reply(4, LiveAnswer::Changed);
-    let input = |client: &mut Client, at, frame| drive(client, at, LineEvent::Peer { line: open.line, peer: frame });
+    let input = |client: &mut Client, at, frame| drive(client, at, LineEvent::Peer { line: open.line, peer: frame, until_ms: None });
     let write = |client: &mut Client, at, permit, frame| {
         let Some(LineSend::Text(body)) = client.waits_for_line(permit, at) else { panic!("peer write") };
         assert_eq!(body.expose().as_bytes(), ClientFrame::Peer(frame).encode().unwrap().bytes());
@@ -413,7 +413,7 @@ fn the_paced_writer_answers_one_or_two_controllers_within_their_slot_timeout() {
         text(&mut client, open.line, 1, ready.to_string().as_bytes());
         let ClientFrame::Peer(ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
         for _ in 0..7 {
-            let update = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: ask.clone() });
+            let update = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: ask.clone(), until_ms: None });
             let [LineEffect::Send { permit }] = update.effects[..] else { panic!("initial credit") };
             client.waits_for_line(permit, 2).unwrap();
         }
@@ -436,7 +436,7 @@ fn the_paced_writer_answers_one_or_two_controllers_within_their_slot_timeout() {
                 answer.payload = LiveAnswer::AlreadySo.payload().unwrap();
                 expected.insert(nonce, (at, place, is_look));
                 arrived.push(nonce);
-                events.extend(drive(&mut client, at, LineEvent::Peer { line: open.line, peer: answer }).effects);
+                events.extend(drive(&mut client, at, LineEvent::Peer { line: open.line, peer: answer, until_ms: None }).effects);
             }
             for event in events {
                 let LineEffect::Send { permit } = event else { panic!("no frame is refused: {event:?}") };
@@ -519,14 +519,14 @@ fn departed_peer_loses_its_staged_send_and_server_delivery_does_not_mean_executi
     let open = opening(&configure(&mut client, scope, false, u64::MAX));
     ready(&mut client, open, 1);
     let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
-    let staged = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    let staged = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: peer.clone(), until_ms: None });
     let [LineEffect::Send { permit }] = staged.effects[..] else { panic!("peer permit") };
     let Some(LineSend::Text(text_body)) = client.waits_for_line(permit, 2) else { panic!("peer text") };
     assert_eq!(text_body.expose().as_bytes(), fixture!("peer-out.json").trim_ascii_end());
     assert!(client.waits_for_line(permit, 2).is_none());
     let reply = text(&mut client, open.line, 3, fixture!("reply.json"));
     assert!(matches!(reply.effects.as_slice(), [LineEffect::Delivery { reply, .. }] if reply.delivery == line::Delivery::NotDelivered));
-    let staged = drive(&mut client, 4, LineEvent::Peer { line: open.line, peer });
+    let staged = drive(&mut client, 4, LineEvent::Peer { line: open.line, peer, until_ms: None });
     let [LineEffect::Send { permit }] = staged.effects[..] else { panic!("another peer permit") };
     assert!(matches!(text(&mut client, open.line, 5, fixture!("places.json")).effects.as_slice(),
         [LineEffect::Places { .. }, LineEffect::Delivery { reply, .. }] if reply.delivery == line::Delivery::NotDelivered));
@@ -724,7 +724,7 @@ fn every_unsent_peer_has_one_local_outcome_at_expiry_or_refusal() {
     let reports_drop = |effect: &LineEffect| matches!(effect, LineEffect::Delivery { line, reply }
         if *line == open.line && reply.to == peer.to && reply.nonce == peer.nonce && reply.delivery == line::Delivery::NotDelivered);
 
-    let first = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    let first = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: peer.clone(), until_ms: None });
     let [LineEffect::Send { permit }] = first.effects[..] else { panic!("peer permit") };
     let due = 2 + line::SEND_WITHIN_MS;
     assert_eq!(first.next_ms, Some(due));
@@ -734,7 +734,7 @@ fn every_unsent_peer_has_one_local_outcome_at_expiry_or_refusal() {
     assert!(client.waits_for_line(permit, due).is_none());
     assert!(client.take_line_deliveries().is_empty());
 
-    let second = drive(&mut client, due + 1, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    let second = drive(&mut client, due + 1, LineEvent::Peer { line: open.line, peer: peer.clone(), until_ms: None });
     let [LineEffect::Send { permit: refused }] = second.effects[..] else { panic!("peer permit") };
     let rejected_at = due + 1 + line::SEND_WITHIN_MS;
     assert!(client.waits_for_line(refused, rejected_at).is_none());
@@ -744,7 +744,7 @@ fn every_unsent_peer_has_one_local_outcome_at_expiry_or_refusal() {
     assert!(reports_drop(&rejected[0]));
 
     drive(&mut client, rejected_at, LineEvent::Closed { line: open.line });
-    let stale = drive(&mut client, rejected_at, LineEvent::Peer { line: open.line, peer: peer.clone() });
+    let stale = drive(&mut client, rejected_at, LineEvent::Peer { line: open.line, peer: peer.clone(), until_ms: None });
     assert_eq!(stale.effects.len(), 1);
     assert!(reports_drop(&stale.effects[0]));
 }
@@ -1297,4 +1297,69 @@ fn m3_after_a_sleep_the_first_press_waits_for_a_check() {
     let out = client.happened_with_line(Happened::Pressed(Press::OpenDevices), woke, &given());
     assert!(!out.things.iter().any(|thing| matches!(thing, Do::Ask(ask) if ask.authorization.is_some())), "no session before the check: {:?}", out.things);
     assert!(out.things.iter().any(|thing| matches!(thing, Do::Ask(ask) if ask.url.ends_with(proto::HELLO))), "{:?} {:?}", out.things, client.live.as_ref().unwrap().flight.iter().map(|f| (f.id, f.held.is_some())).collect::<Vec<_>>());
+}
+
+#[test]
+fn c49_an_ask_never_leaves_the_writer_after_its_request_deadline() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    let ClientFrame::Peer(mut ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let mut reply = ask.clone();
+    reply.kind = line::PeerKind::Answer;
+    for _ in 0..7 {
+        let update = drive(&mut client, 2, LineEvent::Peer { line: open.line, peer: reply.clone(), until_ms: None });
+        let [LineEffect::Send { permit }] = update.effects[..] else { panic!("ordinary credit") };
+        assert!(matches!(client.waits_for_line(permit, 2), Some(LineSend::Text(_))));
+    }
+    ask.nonce = line::Nonce::from_bytes([99; 16]);
+    let until = 12_003;
+    let pending = drive(&mut client, 3, LineEvent::Peer { line: open.line, peer: ask.clone(), until_ms: Some(until) });
+    assert!(pending.effects.is_empty());
+    let mut expired = 0;
+    for at in 4..=until + 500 {
+        let input = if at % 143 == 4 {
+            LineEvent::Peer { line: open.line, peer: reply.clone(), until_ms: None }
+        } else {
+            LineEvent::Tick { scope }
+        };
+        for effect in drive(&mut client, at, input).effects {
+            match effect {
+                LineEffect::Send { permit } => {
+                    let Some(LineSend::Text(body)) = client.waits_for_line(permit, at) else { panic!("writer grant") };
+                    let ClientFrame::Peer(frame) = ClientFrame::read(body.expose().as_bytes()).unwrap() else { panic!("peer") };
+                    assert_eq!(frame.kind, line::PeerKind::Answer, "the Ask stayed behind queued replies");
+                }
+                LineEffect::Delivery { reply, .. } if reply.nonce == ask.nonce => {
+                    assert_eq!(at, until);
+                    expired += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(expired, 1);
+    let accepted = drive(&mut client, until + 501, LineEvent::Peer {
+        line: open.line, peer: ask.clone(), until_ms: Some(until),
+    });
+    assert!(matches!(&accepted.effects[..], [LineEffect::Delivery { reply, .. }] if reply.nonce == ask.nonce));
+}
+
+#[test]
+fn c49_the_ask_grant_preserves_the_frame_and_its_local_write_deadline() {
+    let mut client = Client::default();
+    let scope = start(&mut client, 10, true);
+    let open = opening(&configure(&mut client, scope, false, u64::MAX));
+    ready(&mut client, open, 1);
+    let ClientFrame::Peer(ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+    let update = drive(&mut client, 4, LineEvent::Peer {
+        line: open.line, peer: ask.clone(), until_ms: Some(5),
+    });
+    let [LineEffect::Send { permit }] = update.effects[..] else { panic!("quiet line sends on the same turn"); };
+    let grant = client.waits_for_line(permit, 4).unwrap();
+    assert!(matches!(&grant, LineSend::Ask { write_by_ms: 5, .. }));
+    let json = serde_json::to_value(&grant).unwrap();
+    assert_eq!(json["text"], std::str::from_utf8(ClientFrame::Peer(ask).encode().unwrap().bytes()).unwrap());
+    assert_eq!(json["write_by_ms"], 5);
 }

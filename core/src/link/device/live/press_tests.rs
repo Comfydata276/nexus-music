@@ -173,7 +173,7 @@ impl PressLedger {
 
     pub(super) fn effect(&mut self, effect: &LiveEffect) {
         match effect {
-            LiveEffect::Send { line, peer } if peer.kind == PeerKind::Ask => {
+            LiveEffect::Send { line, peer, .. } if peer.kind == PeerKind::Ask => {
                 if let Some((expected, phase)) = self.presses.get_mut(&peer.nonce) {
                     assert!(*phase == PressPhase::Waiting, "second stage for {:?}", peer.nonce);
                     assert!(matches!(expected, ExpectedPress::Remote { peer: Some(target), refusal: None, .. }

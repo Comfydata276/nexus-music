@@ -258,7 +258,7 @@ fn reports_heartbeats_and_peer_messages_are_three_kinds() {
     word(&mut client, open.line, 4, 2, 1);
     let due = 3 + line::HEARTBEAT_MS;
     let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
-    let peer_send = send(&drive(&mut client, due - 2, LineEvent::Peer { line: open.line, peer }));
+    let peer_send = send(&drive(&mut client, due - 2, LineEvent::Peer { line: open.line, peer, until_ms: None }));
     let report_send = send(&report(&mut client, scope, due - 1, play(2, due - 1)));
     let heartbeat_send = send(&drive(&mut client, due, LineEvent::Tick { scope }));
     assert_ne!(heartbeat_send, report_send);
@@ -278,10 +278,10 @@ fn the_ordinary_window_never_holds_a_report_and_resumes_after_it() {
     word(&mut client, open.line, 4, 2, 1);
     let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
     for _ in 0..7 {
-        let staged = drive(&mut client, 4, LineEvent::Peer { line: open.line, peer: peer.clone() });
+        let staged = drive(&mut client, 4, LineEvent::Peer { line: open.line, peer: peer.clone(), until_ms: None });
         assert!(matches!(client.waits_for_line(send(&staged), 4), Some(LineSend::Text(_))));
     }
-    let waiting = drive(&mut client, 5, LineEvent::Peer { line: open.line, peer });
+    let waiting = drive(&mut client, 5, LineEvent::Peer { line: open.line, peer, until_ms: None });
     assert!(sends(&waiting).is_empty());
     assert_eq!(waiting.next_ms, Some(1_004));
     for seq in 2..=11 {
@@ -432,8 +432,11 @@ fn resuming_during_terminal_leave_keeps_or_reopens_the_line() {
     assert!(cancelled(&closed, open.line));
     let second = opening(&closed);
     ready(&mut client, second, 18_004);
-    let report = send(&word(&mut client, second.line, 18_005, 5, 0));
-    assert_eq!(grant(&mut client, report, 18_006).1.report, newer);
+    let judging = word(&mut client, second.line, 18_005, 5, 0);
+    assert!(sends(&judging).is_empty());
+    assert_eq!(judging.next_ms, Some(18_101), "the terminal report still occupies its write interval");
+    let report = send(&drive(&mut client, 18_101, LineEvent::Tick { scope }));
+    assert_eq!(grant(&mut client, report, 18_101).1.report, newer);
 }
 
 #[test]
@@ -1032,5 +1035,163 @@ fn omitting_written_allows_an_old_rival_word_to_stop_a_successfully_written_clai
         assert_eq!(stop.is_none(), forward_written, "a missing completion permits the older stop");
         word(&mut client, line, 3_001, 5, sound.seq);
         assert_eq!(client.line_latest_claim(line, act), Some(sound.seq), "acknowledgement also credits the write");
+    }
+}
+
+#[derive(Default)]
+struct DeviceGrants {
+    frames: std::collections::VecDeque<(u64, bool)>,
+    seen: u64,
+    word: u64,
+    ordinary_peak: usize,
+    report_peak: usize,
+    heartbeats: usize,
+}
+
+impl DeviceGrants {
+    fn take(&mut self, client: &mut Client, at: u64, update: LineUpdate) {
+        let mut ready: std::collections::VecDeque<_> = sends(&update).into();
+        while let Some(permit) = ready.pop_front() {
+            let judge = match client.waits_for_line(permit, at) {
+                Some(LineSend::Text(body) | LineSend::Ask { body, .. }) => {
+                    if matches!(ClientFrame::read(body.expose().as_bytes()).unwrap(), ClientFrame::Heartbeat {}) {
+                        self.heartbeats += 1;
+                    }
+                    false
+                }
+                Some(LineSend::Report { write, .. }) => {
+                    ready.extend(sends(&host_event(client, at, HostLineEvent::Written { permit })));
+                    self.seen = write.seq;
+                    self.word += 1;
+                    ready.extend(sends(&word(client, permit.line, at, self.word, self.seen)));
+                    true
+                }
+                Some(LineSend::Upgrade(_)) => panic!("upgrade is not a frame"),
+                None => continue,
+            };
+            while self.frames.front().is_some_and(|&(sent, _)| sent + 1_000 <= at) {
+                self.frames.pop_front();
+            }
+            self.frames.push_back((at, judge));
+            let reports = self.frames.iter().filter(|&&(_, judge)| judge).count();
+            let ordinary = self.frames.len() - reports;
+            assert!(self.frames.len() <= 18 && reports <= 10 && ordinary <= 7, "at {at}: {:?}", self.frames);
+            self.ordinary_peak = self.ordinary_peak.max(ordinary);
+            self.report_peak = self.report_peak.max(reports);
+        }
+    }
+
+    fn opened(&mut self, client: &mut Client, open: LinePermit, at: u64) {
+        let update = ready(client, open, at);
+        self.take(client, at, update);
+        self.seen = 0;
+        self.word = 1;
+        let update = word(client, open.line, at, self.word, 0);
+        self.take(client, at, update);
+    }
+
+    fn burst(&mut self, client: &mut Client, line: LineId, at: u64) {
+        let ClientFrame::Peer(mut peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+        for tag in 1..=9 {
+            peer.nonce = line::Nonce::from_bytes([tag; 16]);
+            let update = drive(client, at, LineEvent::Peer { line, peer: peer.clone(), until_ms: Some(at + 12_000) });
+            self.take(client, at, update);
+        }
+    }
+}
+
+#[test]
+fn c49_the_write_window_follows_the_device_across_line_and_account_changes() {
+    for downtime in [0, 750] {
+        for replacement in ["close", "offline", "switch", "account"] {
+            let (mut client, mut scope, open) = start_host(u64::MAX, LineReport::default());
+            let mut grants = DeviceGrants::default();
+            grants.opened(&mut client, open, 100);
+            for at in (200..=1_000).step_by(100) {
+                let update = report(&mut client, scope, at, play(at, at));
+                grants.take(&mut client, at, update);
+            }
+            grants.burst(&mut client, open.line, 1_000);
+            assert_eq!(grants.frames.len(), 17, "both meters are full");
+            let at = 1_000 + downtime;
+            if replacement == "account" {
+                scope = start(&mut client, 11, true);
+            } else if replacement == "switch" {
+                let update = drive(&mut client, 1_000, LineEvent::Configure {
+                    scope, steering: false, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default(),
+                });
+                grants.take(&mut client, 1_000, update);
+            } else if replacement == "offline" {
+                client.happened(Happened::Offline(true), &given());
+                let things = client.happened(Happened::Offline(false), &given());
+                confirm(&mut client, at, LineUpdate { things, ..LineUpdate::default() });
+            } else {
+                let update = drive(&mut client, 1_000, LineEvent::Closed { line: open.line });
+                grants.take(&mut client, 1_000, update);
+            }
+            let mut reopened = host_config(&mut client, scope, at, u64::MAX, LineReport::default());
+            if !opens(&reopened) {
+                reopened = drive(&mut client, at, LineEvent::Reconnect { scope });
+            }
+            let new = opening(&reopened);
+            assert_ne!(open.line, new.line);
+            grants.opened(&mut client, new, at);
+            grants.burst(&mut client, new.line, at);
+            let update = drive(&mut client, 2_100, LineEvent::Tick { scope });
+            grants.take(&mut client, 2_100, update);
+        }
+    }
+}
+
+#[test]
+fn c49_device_grants_under_seeded_ready_order_traffic_and_reconnects() {
+    for seed in [1_u64, 31, 49, 67, 101, 0x21a7_e591] {
+        let (mut client, scope, mut open) = start_host(u64::MAX, LineReport::default());
+        let mut grants = DeviceGrants::default();
+        grants.opened(&mut client, open, 1);
+        let mut rng = seed;
+        let mut at = 1;
+        let ClientFrame::Peer(peer) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
+        for step in 0..1_200 {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            at += 1 + ((rng >> 32) & 0x1f);
+            let update = match (rng >> 43) % 13 {
+                0..=3 => report(&mut client, scope, at, play(at, at)),
+                4..=9 => {
+                    let mut peer = peer.clone();
+                    peer.nonce = line::Nonce::from_bytes(rng.to_be_bytes().repeat(2).try_into().unwrap());
+                    match (rng >> 58) % 3 {
+                        0 => {}
+                        1 => peer.kind = line::PeerKind::Answer,
+                        _ => { peer.kind = line::PeerKind::State; peer.number = None; }
+                    }
+                    drive(&mut client, at, LineEvent::Peer { line: open.line, peer, until_ms: Some(at + 12_000) })
+                }
+                10 if step % 4 == 0 => {
+                    let closed = drive(&mut client, at, LineEvent::Closed { line: open.line });
+                    grants.take(&mut client, at, closed);
+                    let reopen = drive(&mut client, at, LineEvent::Reconnect { scope });
+                    if opens(&reopen) {
+                        open = opening(&reopen);
+                    } else {
+                        at = client.line_look().reopen_at.expect("retry after the line's backoff");
+                        open = opening(&drive(&mut client, at, LineEvent::Tick { scope }));
+                    }
+                    grants.opened(&mut client, open, at);
+                    continue;
+                }
+                _ => drive(&mut client, at, LineEvent::Tick { scope }),
+            };
+            grants.take(&mut client, at, update);
+        }
+        assert_eq!(grants.ordinary_peak, 7, "seed {seed}");
+        assert_eq!(grants.report_peak, 10, "seed {seed}");
+        // A reconnect's quiet stretch puts heartbeats through the same writer.
+        for offset in (100..=55_000).step_by(100) {
+            let update = drive(&mut client, at + offset, LineEvent::Tick { scope });
+            grants.take(&mut client, at + offset, update);
+        }
+        assert_ne!(grants.heartbeats, 0, "seed {seed}");
+        println!("seed {seed}: ordinary {}, reports {}, heartbeats {}", grants.ordinary_peak, grants.report_peak, grants.heartbeats);
     }
 }

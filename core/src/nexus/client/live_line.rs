@@ -166,7 +166,8 @@ pub enum LineEvent {
     Text { line: LineId, body: AnswerBody },
     /// A binary or oversized message, or a protocol error detected by the transport.
     Malformed { line: LineId },
-    Peer { line: LineId, peer: ToPeer },
+    /// A peer frame and, for an Ask, the device request's local deadline.
+    Peer { line: LineId, peer: ToPeer, until_ms: Option<u64> },
     /// Answer every Fetch, including a failure. Supply a page only after the
     /// typed HTTP ask, receipt, scope, and page were accepted.
     Fetched { scope: AppScope, fetch: u64, page: Option<LinePage> },
@@ -299,6 +300,9 @@ pub enum LineSend {
     Upgrade(LineOpening),
     Text(Hidden),
     Report { body: Hidden, write: LineReportWrite },
+    // The local JSON adapter retains its text field and gets a write deadline beside it.
+    #[serde(untagged)]
+    Ask { #[serde(rename = "text")] body: Hidden, write_by_ms: u64 },
 }
 
 #[derive(Debug, Default)]
@@ -373,7 +377,6 @@ struct HostSocket {
     pending: Option<ReportTicket>,
     unseen: VecDeque<UnseenReport>,
     seen_claims: HashMap<line::Act, u64>,
-    next_report_at: u64,
     closing: Option<(LinePermit, u64)>,
     /// When the first claim of this socket's unwritten stretch became owed: the owed claim's
     /// hold is measured from then (C32; no word restarts it, C34: nor a newer claim, a pause
@@ -392,7 +395,6 @@ impl HostSocket {
             pending: None,
             unseen: VecDeque::new(),
             seen_claims: HashMap::new(),
-            next_report_at: 0,
             closing: None,
             hold_from: None,
         }
@@ -493,11 +495,11 @@ impl HostSocket {
         self.owed_since.is_some() && self.pending.is_none() && self.unseen.len() < MAX_UNSEEN_REPORTS
     }
 
-    fn next_ms(&self, at_ms: u64) -> Option<u64> {
+    fn next_ms(&self, at_ms: u64, next_report_at: u64) -> Option<u64> {
         if let Some((_, deadline)) = self.closing {
             return Some(deadline);
         }
-        let pacing = (self.can_stage_report() && self.next_report_at > at_ms).then_some(self.next_report_at);
+        let pacing = (self.can_stage_report() && next_report_at > at_ms).then_some(next_report_at);
         [self.first_by, self.report_due(), self.pending.map(|ticket| ticket.expires), pacing]
             .into_iter().flatten().min()
     }
@@ -534,6 +536,7 @@ impl FrameKind {
 struct PendingFrame {
     permit: LinePermit,
     expires: u64,
+    ask_deadline: bool,
     kind: FrameKind,
     body: Hidden,
     offered: bool,
@@ -624,7 +627,9 @@ pub(super) struct LiveLine {
     connection: Option<Conn>,
     rival_retirements: RivalRetirements,
     frames: Vec<PendingFrame>,
+    // The relay's window follows the device across connection replacements.
     ordinary_writes: VecDeque<u64>,
+    next_report_at: u64,
     ordinary_waited: bool,
     deliveries: Vec<LineEffect>,
     reads: [Read; 3],
@@ -718,7 +723,6 @@ impl LiveLine {
             self.cancelled = Some(connection.id);
         }
         self.discard_frames(|_| true);
-        self.ordinary_writes.clear();
         self.ordinary_waited = false;
         self.attempt = false;
         self.reopen_at = None;
@@ -1200,7 +1204,7 @@ impl Client {
                 let text = std::str::from_utf8(body.bytes()).ok()?;
                 host.owed_since = None;
                 let hold_from = host.hold_from.take();
-                host.next_report_at = at_ms.saturating_add(REPORT_SPACING_MS);
+                self.line.next_report_at = at_ms.saturating_add(REPORT_SPACING_MS);
                 let claim = report.act.filter(|_| report.sounding || report.holding);
                 host.unseen.push_back(UnseenReport { ticket, owed_since, claim, hold_from, written: false });
                 host.closing = close_by_ms.map(|deadline| (permit, deadline));
@@ -1251,7 +1255,11 @@ impl Client {
                 }
                 *sent = at_ms;
                 self.line.note_ordinary_write(at_ms);
-                Some(LineSend::Text(frame.body))
+                Some(if frame.ask_deadline {
+                    LineSend::Ask { body: frame.body, write_by_ms: frame.expires }
+                } else {
+                    LineSend::Text(frame.body)
+                })
             }
         }
     }
@@ -1414,9 +1422,9 @@ impl Client {
                 LineEvent::Closed { line } if self.line.accepts(line) => self.line.lost(given, Lost::Failed, 0),
                 LineEvent::Malformed { line } if self.line.accepts(line) => self.line.lost(given, Lost::Failed, 0),
                 LineEvent::Text { line, body } if self.line.accepts(line) => self.line_text(body, given, &mut update),
-                LineEvent::Peer { line, peer } => {
+                LineEvent::Peer { line, peer, until_ms } => {
                     if self.line_is_live(line, at_ms) && self.peer_mode_ready() {
-                        self.stage_peer(peer, &mut update.effects);
+                        self.stage_peer(peer, until_ms, &mut update.effects);
                     } else {
                         update.effects.push(not_delivered(line, peer.to, peer.nonce));
                     }
@@ -1425,7 +1433,7 @@ impl Client {
             }
             self.fence_line();
             self.drive_line(given, &mut update.effects, &mut update.things);
-        } else if let LineEvent::Peer { line, peer } = event {
+        } else if let LineEvent::Peer { line, peer, .. } = event {
             update.effects.push(not_delivered(line, peer.to, peer.nonce));
         }
         let now = self.line.at_ms;
@@ -1686,7 +1694,7 @@ impl Client {
             .is_none_or(|host| host.status == LineJudging::Judging && host.closing.is_none())
     }
 
-    fn stage_peer(&mut self, peer: ToPeer, effects: &mut Vec<LineEffect>) {
+    fn stage_peer(&mut self, peer: ToPeer, until_ms: Option<u64>, effects: &mut Vec<LineEffect>) {
         let Some(Conn { id, state: ConnState::Ready { place, places, .. }, .. }) = &self.line.connection else { return };
         let (id, to, nonce) = (*id, peer.to, peer.nonce);
         let kind = match peer.kind {
@@ -1698,7 +1706,7 @@ impl Client {
         };
         let delivery = if to == *place || places.find(to).is_none() {
             line::Delivery::NotThere
-        } else if self.stage_frame(ClientFrame::Peer(peer), FrameKind::Peer(to, nonce, kind)) {
+        } else if self.stage_frame(ClientFrame::Peer(peer), FrameKind::Peer(to, nonce, kind), until_ms) {
             if !self.line.ordinary_waited {
                 self.line.offer_ordinary(effects);
             }
@@ -1709,7 +1717,11 @@ impl Client {
         effects.push(LineEffect::Delivery { line: id, reply: line::Reply { to, nonce, delivery } });
     }
 
-    fn stage_frame(&mut self, frame: ClientFrame, kind: FrameKind) -> bool {
+    fn stage_frame(&mut self, frame: ClientFrame, kind: FrameKind, until_ms: Option<u64>) -> bool {
+        let expires = self.line.at_ms.saturating_add(line::SEND_WITHIN_MS).min(until_ms.unwrap_or(u64::MAX));
+        if expires <= self.line.at_ms {
+            return false;
+        }
         let Some(conn) = &self.line.connection else { return false };
         let id = conn.id;
         let Ok(body) = frame.encode() else { return false };
@@ -1738,7 +1750,7 @@ impl Client {
         let permit = LinePermit { line: id, serial };
         self.line.frames.push(PendingFrame {
             permit, kind, offered: false,
-            expires: self.line.at_ms.saturating_add(line::SEND_WITHIN_MS),
+            expires, ask_deadline: until_ms.is_some() && matches!(kind, FrameKind::Peer(_, _, PeerSend::Ask)),
             body: Hidden(Zeroizing::new(text.to_owned())),
         });
         true
@@ -1780,7 +1792,7 @@ impl Client {
             && at >= sent.saturating_add(line::HEARTBEAT_MS)
             && !self.line.frames.iter().any(|frame| matches!(frame.kind, FrameKind::Heartbeat))
         {
-            self.stage_frame(ClientFrame::Heartbeat {}, FrameKind::Heartbeat);
+            self.stage_frame(ClientFrame::Heartbeat {}, FrameKind::Heartbeat, None);
         }
         self.line.offer_ordinary(effects);
 
@@ -1928,7 +1940,7 @@ impl Client {
         if leaving {
             host.owe(at);
         }
-        if !host.can_stage_report() || at < host.next_report_at {
+        if !host.can_stage_report() || at < self.line.next_report_at {
             return;
         }
         let line = *id;
@@ -2070,7 +2082,7 @@ impl Client {
         });
         let frame_expiry = self.line.frames.iter().map(|frame| frame.expires).min();
         let host = self.line.connection.as_ref().and_then(|conn| conn.host.as_ref());
-        let host_due = host.and_then(|host| host.next_ms(at));
+        let host_due = host.and_then(|host| host.next_ms(at, self.line.next_report_at));
         // The owed claim's hold ends: the device's turn is then told the written claim.
         let hold = host.and_then(|host| self.owed_hold(host));
         let leave = host.filter(|host| host.status == LineJudging::Judging && host.closing.is_none())

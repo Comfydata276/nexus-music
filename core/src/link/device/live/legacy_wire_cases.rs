@@ -57,7 +57,7 @@ fn keep(capture: &mut Vec<(String, String)>, case: &str, effect: &LiveEffect) ->
 }
 
 fn repeat_ask(receiver: &mut Node, from: &line::Place, ask: ToPeer, now: u64) -> Vec<LiveEffect> {
-    receiver.receive_at(from, LiveEffect::Send { line: LINE, peer: ask }, now)
+    receiver.receive_at(from, LiveEffect::Send { line: LINE, peer: ask, until_ms: None }, now)
 }
 
 fn exchange_look(

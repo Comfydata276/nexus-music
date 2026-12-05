@@ -7,8 +7,8 @@ fn body(effect: &LiveEffect) -> Value {
 }
 
 fn copy_frame(effect: &LiveEffect) -> LiveEffect {
-    let LiveEffect::Send { line, peer } = effect else { panic!("expected send") };
-    LiveEffect::Send { line: *line, peer: peer.clone() }
+    let LiveEffect::Send { line, peer, until_ms } = effect else { panic!("expected send") };
+    LiveEffect::Send { line: *line, peer: peer.clone(), until_ms: *until_ms }
 }
 
 fn look(controller: &mut Node, target: &Node, want: Want, key: u8, at: u64) -> LiveEffect {
@@ -132,7 +132,7 @@ fn c45_no_old_wait_survives_a_new_measured_slider_write() {
     let mut body: Value = serde_json::from_slice(frame.payload.bytes()).unwrap();
     body["state"].as_object_mut().unwrap().remove("applied");
     frame.payload = Payload::read(body.to_string().as_bytes()).unwrap();
-    controller.receive(&target.own, LiveEffect::Send { line, peer: frame }, NOW + 13);
+    controller.receive(&target.own, LiveEffect::Send { line, peer: frame, until_ms: None }, NOW + 13);
     let second = NOW + 10 + ABSOLUTE_VOLUME_SEND_MS;
     let slider = take_send(&mut controller.turn(second, |device, turn| device.press(None, Press::Volume(0.40), nonce(42), turn)));
     let reply = apply(&controller, &mut target, slider, second + 1);
@@ -188,7 +188,7 @@ fn c45_p46_three_fast_keys_each_apply_once_despite_a_delayed_full() {
         let at = NOW + 15 + index * 4;
         let (line, again) = sent(copy_frame(&step));
         let answer = apply(&controller, &mut target, step, at);
-        let replay = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: again }, at + 2));
+        let replay = take_send(&mut target.receive(&controller.own, LiveEffect::Send { line, peer: again, until_ms: None }, at + 2));
         assert_eq!(body(&answer), body(&replay));
         if index == 0 { controller.receive(&target.own, copy_frame(&delayed), at + 2); }
         let mut effects = controller.receive(&target.own, answer, at + 3);
@@ -479,7 +479,7 @@ fn c45_r2_each_capability_bit_is_independent() {
         let mut state: Value = serde_json::from_slice(frame.payload.bytes()).unwrap();
         state["applied"]["mask"] = json!(returned);
         frame.payload = Payload::read(state.to_string().as_bytes()).unwrap();
-        controller.receive(&target.own, LiveEffect::Send { line, peer: frame }, NOW + 2);
+        controller.receive(&target.own, LiveEffect::Send { line, peer: frame, until_ms: None }, NOW + 2);
         assert_eq!(capable(&controller, NOW + 2), expected_steps);
         assert_eq!(controller.device.steering_volume(NOW + 2, &|id, at| controller.authority(id, at)).is_some(), expected_volume);
         assert!(refresh(&mut controller, &mut target, Want::Full, 32, NOW + 3).get("applied_v1").is_none());
@@ -523,7 +523,7 @@ fn c45_r2_boundary_answer_without_readback_cannot_spend_the_next_key() {
         let mut state: Value = serde_json::from_slice(frame.payload.bytes()).unwrap();
         state["state"].as_object_mut().unwrap().remove("applied");
         frame.payload = Payload::read(state.to_string().as_bytes()).unwrap();
-        let reverse = take_send(&mut controller.receive(&target.own, LiveEffect::Send { line, peer: frame }, NOW + 14));
+        let reverse = take_send(&mut controller.receive(&target.own, LiveEffect::Send { line, peer: frame, until_ms: None }, NOW + 14));
         target.player.quantize_volume = false;
         apply(&controller, &mut target, reverse, NOW + 15);
         assert_volume(&target, start - f64::from(outward) * 0.10);
