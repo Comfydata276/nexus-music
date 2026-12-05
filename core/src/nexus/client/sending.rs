@@ -41,6 +41,8 @@ pub(super) struct Sending {
     held_now: bool,
     // An empty legacy read can leave a stale count while the recap round starts.
     drained: bool,
+    deferred: Option<u64>,
+    rewound: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +106,8 @@ impl Sending {
         self.held_now = false;
         self.fresh = false;
         self.drained = false;
+        self.deferred = None;
+        self.rewound = false;
     }
 
     pub(super) fn legacy_drained(&self, account: JournalAccount, life: u64) -> bool {
@@ -223,6 +227,8 @@ impl Client {
         let pending = live.sending.waiting.filter(|waiting| (waiting.account, waiting.life) == scope).map_or(u64::MAX, |waiting| waiting.pending);
         let until_ms = seconds.map(|seconds| given.now_ms.saturating_add(seconds.saturating_mul(1000)));
         live.sending.round = None;
+        live.sending.deferred = None;
+        live.sending.rewound = false;
         live.sending.held = Some(Held { pending, until_ms });
         live.sending.held_now = true;
     }
@@ -255,15 +261,24 @@ impl Client {
         let cursor = live.sending.round;
         let ours = live.journal() == Some((account, life));
         if !ours || found.is_empty() || !self.may_send() {
-            if let Some(live) = self.live.as_mut() {
-                live.sending.round = None;
-                live.sending.drained = ours && found.is_empty() && !fresh;
-            }
-            // A flush was reported after this read's snapshot: read once more, from the same
-            // place. Once: a second empty read with nothing new ends the round.
-            if ours && found.is_empty() && fresh && self.may_send()
-                && let Some(from) = cursor
-            {
+            let retry = {
+                let sending = &mut self.live.as_mut().unwrap().sending;
+                sending.round = None;
+                sending.drained = ours && found.is_empty() && !fresh;
+                if !sending.drained {
+                    cursor.filter(|_| fresh)
+                } else if let Some(from) = sending.deferred.take() {
+                    sending.drained = false;
+                    sending.rewound = true;
+                    Some(from)
+                } else {
+                    sending.rewound = false;
+                    None
+                }
+            };
+            // A stale snapshot gets one reread. A deferred row gets one rewind
+            // after the forward pass, without starving the recap lane.
+            if ours && found.is_empty() && self.may_send() && let Some(from) = retry {
                 self.read_events(account, life, from, out);
             }
             return;
@@ -334,12 +349,16 @@ impl Client {
         };
         let mut taken = Vec::new();
         let mut refused = Vec::new();
+        let mut deferred = None;
         for event in batch.events() {
             let id = event.record().id();
             match answer.outcome(id) {
                 events::Outcome::Taken => taken.push(id),
                 events::Outcome::Refused => refused.push(id),
-                events::Outcome::NotDealtWith => {}
+                events::Outcome::NotDealtWith => {
+                    let from = event.sequence();
+                    deferred = Some(deferred.map_or(from, |lowest: u64| lowest.min(from)));
+                }
             }
         }
         let life = batch.life();
@@ -353,6 +372,12 @@ impl Client {
         if !progress {
             // Nothing taken and nothing refused: the backend is full (13.4). Wait.
             return self.hold(scope, None, given);
+        }
+        if let Some(live) = self.live.as_mut()
+            && live.recap.enabled && !live.sending.rewound
+            && let Some(from) = deferred
+        {
+            live.sending.deferred = Some(live.sending.deferred.map_or(from, |lowest| lowest.min(from)));
         }
         // More may wait: read on from after what was sent, in this same round.
         let next = batch.events().iter().map(Placed::sequence).max().unwrap_or(0).saturating_add(1);

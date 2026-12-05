@@ -2115,12 +2115,18 @@ fn recap_five_hundred_rows_at_the_batch_cap_and_a_row_at_eight_kib() {
 #[test]
 fn recap_history_erase_removes_raw_rows_and_device_labels_and_clears_charge() {
     let mut fixture = Fixture::new("recap-erase");
+    fixture.recap_allowance = Some(1024);
     let code = fixture.set_up();
     fixture.start();
     let (who, stamp) = fixture.sign_in(with_code(code), 1);
     assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
     assert_eq!(recap_upload(&fixture, &who, &stamp, &[future_event(1, 200)]).0, 200);
     assert_eq!(count(&fixture, "listening_device_labels"), 1);
+
+    let (_, full) = recap_upload(&fixture, &who, &stamp, &[future_event(2, 700)]);
+    assert_eq!(json::<String>(&full, "$.done.result.kind"), "account_full");
+    let (_, full) = recap_notice(&fixture, &who, &stamp, None);
+    assert_eq!(json::<i64>(&full, "$.done.result.account_full"), 1);
 
     let revision = json::<i64>(&fixture.stats(&who, &stamp, None), "$.done.result.account_revision") as u64;
     let id = RequestId::new(17).unwrap();
@@ -2142,6 +2148,17 @@ fn recap_history_erase_removes_raw_rows_and_device_labels_and_clears_charge() {
     let state: (i64, i64) = fixture.db().query_row("SELECT recap_bytes, recap_notice_version FROM accounts", [],
         |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
     assert_eq!(state, (0, 4));
+    let (_, open) = recap_notice(&fixture, &who, &stamp, None);
+    assert_eq!(json::<i64>(&open, "$.done.result.account_full"), 0);
+
+    use events::recap::ResultOfUpload;
+    let (status, reply) = recap_upload(&fixture, &who, &stamp, &[future_event(2, 700)]);
+    let Reply::RefusedWithReceipt(refused) = account::read_reply::<ResultOfUpload>(status, &reply).unwrap()
+        else { panic!("the old life must get a stamped refusal"); };
+    assert_eq!(refused.receipt().stamp.life, stamp.life + 1);
+    assert_eq!(count(&fixture, "listening_events"), 0);
+    let accepted = recap_upload(&fixture, &who, &refused.receipt().stamp, &[future_event(2, 700)]);
+    assert_recap_outcomes(accepted, &["taken"]);
 }
 
 #[test]
@@ -2184,4 +2201,113 @@ fn recap_form_nine_is_atomic_at_each_schema_step_and_refused_by_the_form_eight_o
     let error = Data::open_with(&root, 10000, old).err().unwrap();
     assert!(error.contains("newer Nexus server"));
     assert_eq!(std::fs::read(root.join("nexus.db")).unwrap(), before);
+}
+
+fn assert_recap_outcomes(reply: (u16, Vec<u8>), expected: &[&str]) {
+    let (status, body) = reply;
+    assert_eq!(status, 200);
+    assert_eq!(json::<String>(&body, "$.done.result.kind"), "events");
+    for (index, outcome) in expected.iter().enumerate() {
+        assert_eq!(json::<String>(&body, &format!("$.done.result.result.answers[{index}].outcome")), *outcome);
+    }
+}
+
+#[test]
+fn recap_does_not_accept_a_notice_the_server_does_not_hold() {
+    let mut fixture = Fixture::new("recap-future-notice");
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(5)).0, 400);
+    let (_, body) = recap_notice(&fixture, &who, &stamp, None);
+    assert_eq!(json::<i64>(&body, "$.done.result.version"), 0);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+}
+
+#[test]
+fn recap_keeps_future_values_and_rejects_wrong_types() {
+    let mut fixture = Fixture::new("recap-future-values");
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+    let start_row = |n| String::from_utf8(start(n, 100, 0).line().unwrap()).unwrap().trim_end().to_owned();
+    let repeat = start_row(1).replacen(r#""event":{"#, r#""event":{"repeat":"until_dawn","#, 1);
+    let source = start_row(2).replacen(r#""kind":"album""#, r#""kind":"future_source""#, 1);
+    let stop = format!(r#"{{"id":"{}","at_ms":200,"sequence":3,"event":{{"kind":"stop","start":"{}","position_ms":50,"duration_ms":500,"heard_ms":50,"why":{{"kind":"new_reason"}}}}}}"#,
+        id(3).to_hex(), id(1).to_hex());
+    let wrong = start_row(4).replacen(r#""event":{"#, r#""event":{"repeat":true,"#, 1);
+    assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[repeat.clone(), source.clone(), stop.clone(), wrong]),
+        &["taken", "taken", "taken", "refused"]);
+    let db = fixture.db();
+    let mut query = db.prepare("SELECT raw_event, line, is_start FROM listening_events ORDER BY row_id").unwrap();
+    let rows: Vec<(String, String, i64)> = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(), [repeat, source, stop]);
+    assert_eq!(rows[0].2, 1);
+    assert!(!rows[0].1.contains("until_dawn"));
+    assert_eq!((rows[1].1.as_str(), rows[1].2), ("{}", 0));
+    assert_eq!(json::<String>(rows[2].1.as_bytes(), "$.event.why.kind"), "unknown");
+    assert_eq!(json::<i64>(rows[2].1.as_bytes(), "$.event.heard_ms"), 50);
+}
+
+fn recap_row_storage(fixture: &Fixture) -> (String, i64, i64) {
+    fixture.db().query_row(
+        "SELECT raw_event, received_ms, recap_bytes FROM listening_events JOIN accounts ON accounts.number = listening_events.account WHERE raw_event IS NOT NULL",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap()
+}
+
+#[test]
+fn recap_retry_keeps_the_original_bytes_time_and_charge_and_refuses_id_collisions() {
+    let mut fixture = Fixture::new("recap-retry");
+    let code = fixture.set_up();
+    let clock = fixture.start_with_clock();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    let (other, other_stamp) = fixture.sign_in(with_password(), 2);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+
+    let raw = future_event(1, 200);
+    assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, std::slice::from_ref(&raw)), &["taken"]);
+    let initial = recap_row_storage(&fixture);
+    assert_eq!(initial.0, raw);
+    clock.fetch_add(5000, Ordering::SeqCst);
+    let modified = future_event(1, 300);
+    assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[modified]), &["taken"]);
+    assert_eq!(recap_row_storage(&fixture), initial);
+    assert_recap_outcomes(recap_upload(&fixture, &other, &other_stamp, &[raw]), &["refused"]);
+
+    let legacy = batch(&other_stamp, &[start(2, 200, 0)]);
+    assert_outcomes(send(&fixture, &other, &legacy), &legacy, &[Outcome::Taken]);
+    let stored: (Option<String>, Option<i64>) = fixture.db().query_row(
+        "SELECT raw_event, received_ms FROM listening_events WHERE raw_event IS NULL",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(stored, (None, None));
+    assert_eq!(count(&fixture, "listening_device_labels"), 1);
+    assert_recap_outcomes(recap_upload(&fixture, &other, &other_stamp, &[future_event(2, 200)]), &["refused"]);
+    assert_eq!(count(&fixture, "listening_events"), 2);
+    assert_eq!(recap_row_storage(&fixture), initial);
+}
+
+#[test]
+fn recap_history_held_keeps_rows_labels_and_charge_when_the_life_moves() {
+    let mut fixture = Fixture::new("recap-history-held");
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+    assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[future_event(1, 200)]), &["taken"]);
+    let initial = recap_row_storage(&fixture);
+    let label = |fixture: &Fixture| fixture.db().query_row(
+        "SELECT device, name, kind FROM listening_device_labels",
+        [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+    ).unwrap();
+    let initial_label = label(&fixture);
+    fixture.stop();
+    // Exercise the same stored-state transition the restore fence writes.
+    // An explicit owner erase clears history_held and is tested separately.
+    fixture.db().execute("UPDATE accounts SET life = life + 1, history_held = 1", []).unwrap();
+    assert_eq!(recap_row_storage(&fixture), initial);
+    assert_eq!(label(&fixture), initial_label);
 }

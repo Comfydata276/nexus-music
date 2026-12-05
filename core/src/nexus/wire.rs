@@ -77,11 +77,15 @@ pub(crate) fn read_value<T: Value>(body: &[u8], maximum: usize) -> Result<T, Bad
 
 /// A complete, structurally checked JSON value, borrowed from the original body.
 pub(crate) fn read_raw(body: &[u8], maximum: usize) -> Result<&RawValue, BadMessage> {
+    read_raw_at_depth(body, maximum, HELLO_MAX_DEPTH)
+}
+
+pub(crate) fn read_raw_at_depth(body: &[u8], maximum: usize, depth: usize) -> Result<&RawValue, BadMessage> {
     if body.len() > maximum.min(BODY_MAX_BYTES) {
         return Err(BadMessage::TooLarge);
     }
     let text = std::str::from_utf8(body).map_err(|_| BadMessage::Form)?;
-    let mut walk = JsonWalk(text);
+    let mut walk = JsonWalk(text, depth);
     walk.value(0)?;
     if !walk.rest().is_empty() {
         return Err(BadMessage::Form);
@@ -123,7 +127,7 @@ pub fn encode<T: Message>(value: &T) -> Result<WireBody, BadMessage> {
 
 /// A structural pass checks the whole tree, including fields typed readers skip.
 /// serde_json reads unescaped raw slices; strings are decoded in wiping buffers.
-struct JsonWalk<'a>(&'a str);
+struct JsonWalk<'a>(&'a str, usize);
 
 impl<'a> JsonWalk<'a> {
     fn rest(&mut self) -> &'a str {
@@ -151,7 +155,7 @@ impl<'a> JsonWalk<'a> {
 
     fn value(&mut self, inside: usize) -> Result<(), BadMessage> {
         if self.take('{') {
-            if inside == HELLO_MAX_DEPTH {
+            if inside == self.1 {
                 return Err(BadMessage::Form);
             }
             if self.take('}') {
@@ -176,7 +180,7 @@ impl<'a> JsonWalk<'a> {
             }
         }
         if self.take('[') {
-            if inside == HELLO_MAX_DEPTH {
+            if inside == self.1 {
                 return Err(BadMessage::Form);
             }
             if self.take(']') {

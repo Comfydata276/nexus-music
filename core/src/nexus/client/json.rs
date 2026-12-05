@@ -691,8 +691,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
         }),
         EventIn::RecapRead { read, account, life, rows } => Happened::Recap(RecapInput::Read {
             read, account: journal_account(account)?, life,
-            rows: rows.iter().map(|row| events::recap::Row::read(row.get().as_bytes()).map_err(|_| ()))
-                .collect::<Result<_, _>>()?,
+            rows: rows.iter().filter_map(|row| events::recap::Row::read(row.get().as_bytes()).ok()).collect(),
         }),
         EventIn::DiagnosticsRead { read, text } => Happened::DiagnosticsRead { read, text },
         EventIn::DiagnosticsSwitch(choice) => Happened::DiagnosticsSwitch(choice),
@@ -814,5 +813,21 @@ impl Client {
             sign_in_is_error, recording_notice_acknowledged,
             recap_status: self.recap_status(), recap_journal: self.take_recap_journal(),
         }).unwrap_or_else(|_| error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recap_read_bridge_skips_unreadable_rows_without_losing_the_read() {
+        let row = r#"{ "id":"00000000000000000000000000000001","sequence":3,"at_ms":10,"event":{"kind":"future"}}"#;
+        let input = format!(r#"{{"recap_read":{{"read":7,"account":{{"backend_id":"00000000000000000000000000000001","account":1}},"life":2,"rows":[{{"bad":true}},{row}]}}}}"#);
+        let input = serde_json::from_str::<EventIn>(&input).unwrap();
+        let Ok(Happened::Recap(RecapInput::Read { read: 7, life: 2, rows, .. })) = event(input)
+            else { panic!("the readable row and its read id must survive"); };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].original(), row);
     }
 }

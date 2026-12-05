@@ -4163,7 +4163,9 @@ fn recap_restore_reopens_notice_and_retries_unchanged_rows_after_acceptance() {
     let upload = send_recap_row(&mut rig);
     let actions = rig.reply(upload, refused(Refusal::NotSignedIn(NotSignedIn::DataPutBack)));
     assert!(journal(&actions).iter().any(|command| matches!(command, JournalDo::ResendAll { .. })));
-    assert!(rig.client.take_recap_journal().is_empty());
+    let restored = rig.client.take_recap_journal();
+    let [RecapJournalDo::ResendAll { after, .. }] = restored.as_slice() else { panic!("expected paired resend"); };
+    assert!(matches!(actions[*after - 1], Do::Journal(JournalDo::ResendAll { .. })));
     let out = rig.sign_in_press();
     let verify = ask_to(&out, proto::HELLO).id;
     let out = rig.reply(verify, recap_hello());
@@ -4174,6 +4176,10 @@ fn recap_restore_reopens_notice_and_retries_unchanged_rows_after_acceptance() {
         music: MusicLoginResult::Login(login(4)), notice: Notice::recording_at(3),
     }, receipt_full(backend(), account(), 2, 1, 4));
     let out = rig.reply(sign_in, reply);
+    for effect in rig.client.take_recap_journal() {
+        let RecapJournalDo::LifeMoved { after, .. } = effect else { panic!("unexpected journal effect"); };
+        assert!(matches!(out[after - 1], Do::Journal(JournalDo::LifeMoved { .. })));
+    }
     let notice = ask_to(&out, ev::recap::NOTICE_PATH).id;
     rig.reply(notice, recap_notice(0, 2));
     rig.waiting(1, 0, 1);
@@ -4233,4 +4239,107 @@ fn recap_capability_loss_holds_only_recap_and_leaves_the_switch_in_place() {
     let (read, _, _) = read_asked(&out).unwrap();
     let out = rig.events_read(read, 1, vec![placed(3)]);
     assert!(ask_to(&out, ev::SEND_PATH).body.is_some());
+}
+
+#[test]
+fn recap_read_waits_when_the_flight_table_fills() {
+    let (mut rig, notice) = recap_client();
+    rig.reply(notice, recap_notice(4, 1));
+    rig.waiting(1, 0, 1);
+    rig.happen(recap_waiting());
+    let effects = rig.client.take_recap_journal();
+    let [RecapJournalDo::Read { read, .. }] = effects.as_slice() else {
+        panic!("expected exactly one recap read");
+    };
+
+    let mut asks = Vec::new();
+    let session = rig.client.session().unwrap();
+    while rig.client.live.as_ref().unwrap().flight.len() < FLIGHT_MAX {
+        let device = 100 + rig.client.live.as_ref().unwrap().flight.len() as u64;
+        assert!(rig.client.ask(Purpose::ForceOut { device, session: device },
+            account::FORCE_OUT, Some(&session), Some(Hidden(Zeroizing::new("{}".to_owned()))), &mut asks));
+    }
+    let finished = ask_to(&asks, account::FORCE_OUT).id;
+    rig.happen(Happened::Recap(RecapInput::Read {
+        read: *read, account: ours(), life: 1, rows: vec![recap_row()],
+    }));
+    assert!(rig.client.take_recap_journal().is_empty());
+    rig.happen(Happened::Wake);
+    assert!(rig.client.take_recap_journal().is_empty());
+
+    rig.reply(finished, refused(Refusal::NotAllowed(NotAllowed::Denied)));
+    assert!(matches!(rig.client.take_recap_journal().as_slice(), [RecapJournalDo::Read { .. }]));
+}
+
+#[test]
+fn recap_storage_holds_do_not_retry_with_the_clock() {
+    for full in [ev::recap::ResultOfUpload::AccountFull, ev::recap::ResultOfUpload::DataFull] {
+        let (mut rig, notice) = recap_client();
+        rig.reply(notice, recap_notice(4, 1));
+        rig.waiting(1, 0, 1);
+        rig.happen(recap_waiting());
+        let upload = send_recap_row(&mut rig);
+        rig.reply(upload, done(full, receipt(4)));
+        assert!(rig.client.take_recap_journal().is_empty());
+        for advance in 1..=4 {
+            let given = Given { now_ms: rig.now + advance * 30_000, ..rig.given() };
+            rig.client.recap_due(&given, &mut Vec::new());
+            assert!(rig.client.take_recap_journal().is_empty());
+        }
+
+        rig.happen(Happened::Recap(RecapInput::Waiting { account: ours(), life: 1, pending: 2, from_sequence: 1 }));
+        assert!(matches!(rig.client.take_recap_journal().as_slice(), [RecapJournalDo::Read { from_sequence: 1, .. }]));
+    }
+}
+
+#[test]
+fn recap_life_move_retires_the_old_upload_and_sends_only_the_new_life() {
+    let (mut rig, notice) = recap_client();
+    rig.reply(notice, recap_notice(4, 1));
+    rig.waiting(1, 0, 1);
+    rig.happen(recap_waiting());
+    let old = send_recap_row(&mut rig);
+    let out = rig.reply(old, refused_stamped(Refusal::NotAllowed(NotAllowed::Denied),
+        receipt_full(backend(), account(), 1, 2, 4)));
+    let effects = rig.client.take_recap_journal();
+    let [RecapJournalDo::LifeMoved { account, life: 2, after }] = effects.as_slice()
+        else { panic!("expected one recap life move, got {effects:?}"); };
+    assert_eq!(*account, ours());
+    assert!(matches!(out[*after - 1], Do::Journal(JournalDo::LifeMoved { life: 2, .. })));
+    let query = ask_to(&out, ev::recap::NOTICE_PATH).id;
+    rig.reply(query, done(ev::recap::NoticeStatus { version: 4, account_full: false },
+        receipt_full(backend(), self::account(), 1, 2, 4)));
+    rig.happen(recap_waiting());
+    assert!(rig.client.take_recap_journal().is_empty());
+    rig.waiting(2, 0, 1);
+    rig.happen(Happened::Recap(RecapInput::Waiting { account: ours(), life: 2, pending: 1, from_sequence: 1 }));
+    let effects = rig.client.take_recap_journal();
+    let [RecapJournalDo::Read { read, life: 2, .. }] = effects.as_slice()
+        else { panic!("expected a recap read for the new life"); };
+    let out = rig.happen(Happened::Recap(RecapInput::Read {
+        read: *read, account: ours(), life: 2, rows: vec![recap_row()],
+    }));
+    let body = ask_to(&out, ev::recap::PATH).body.as_ref().unwrap();
+    assert_eq!(ev::recap::Incoming::read(body.0.as_bytes()).unwrap().life, 2);
+}
+
+#[test]
+fn recap_enabled_legacy_lane_retries_a_deferred_row_before_marking_drained() {
+    let (mut rig, notice) = recap_client();
+    rig.reply(notice, recap_notice(4, 1));
+    let out = rig.waiting(1, 2, 1);
+    let (read, _, _) = read_asked(&out).unwrap();
+    let out = rig.events_read(read, 1, vec![placed(1), placed(2)]);
+    let ask = ask_to(&out, ev::SEND_PATH).id;
+    let out = rig.reply(ask, batch_done(&[(1, ev::Outcome::NotDealtWith), (2, ev::Outcome::Taken)], 1));
+    let (read, _, _) = read_asked(&out).unwrap();
+    let out = rig.events_read(read, 1, vec![]);
+    let (read, from, _) = read_asked(&out).expect("rewind before the lane is marked drained");
+    assert_eq!(from, 1);
+    let out = rig.events_read(read, 1, vec![placed(1)]);
+    let ask = ask_to(&out, ev::SEND_PATH).id;
+    let out = rig.reply(ask, batch_done(&[(1, ev::Outcome::Taken)], 1));
+    let (read, _, _) = read_asked(&out).unwrap();
+    let out = rig.events_read(read, 1, vec![]);
+    assert!(read_asked(&out).is_none());
 }

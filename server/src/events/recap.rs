@@ -5,7 +5,7 @@ pub(super) async fn notice(State(calls): State<Calls>, headers: HeaderMap, body:
     let outcome = async {
         let hash = bearer(&calls, &headers)?;
         let request = account::read::<NoticeRequest>(&body).map_err(|_| Refusal::Malformed)?;
-        if request.version.is_some_and(|version| !(events::recap::NOTICE_VERSION..=u32::MAX.into()).contains(&version)) {
+        if request.version.is_some_and(|version| version != events::recap::NOTICE_VERSION) {
             return Err(Refusal::Malformed);
         }
         let accounts = calls.accounts.clone();

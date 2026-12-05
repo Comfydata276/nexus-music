@@ -1054,6 +1054,7 @@ pub struct Append {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
 pub struct KeptFile {
     pub life: u64,
     pub bytes: u64,

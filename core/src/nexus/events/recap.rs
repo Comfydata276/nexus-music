@@ -1,8 +1,13 @@
 //! The separately negotiated recap journal and upload protocol.
 
 use super::*;
+use super::continuation::Continuation;
+use std::collections::BTreeMap;
 use wire::Value as _;
 use serde_json::value::to_raw_value;
+
+mod start;
+pub use start::{Credit, LocalTime, StartFacts};
 
 pub const CAPABILITY: &str = "recap_events_v1";
 pub const NOTICE_CAPABILITY: &str = "recording_notice_4";
@@ -24,6 +29,7 @@ pub struct Row {
     at_ms: u64,
     sequence: u64,
     ordinary: Option<Placed>,
+    play: Option<PlayMark>,
 }
 
 impl fmt::Debug for Row {
@@ -46,13 +52,8 @@ impl Row {
         if at_ms > TIME_MAX_MS || sequence == 0 { return Err(Wrong::Field); }
         if let Some(local) = fields.0.get("local") {
             let fields = Fields::read(local)?;
-            if let Some(raw) = fields.0.get("offset_min") {
-                let offset: i16 = wire::plain_json(raw.get())?;
-                if !(-840..=840).contains(&offset) { return Err(Wrong::Field); }
-            }
-            if let Some(raw) = fields.0.get("zone") {
-                bounded(&wire::plain_json::<String>(raw.get())?, 128)?;
-            }
+            optional(&fields, "offset_min", |raw| wire::plain_json::<i64>(raw.get()).map(|_| ()).map_err(Into::into))?;
+            optional(&fields, "zone", string)?;
         }
         let payload = Fields::read(raw_field(&fields, "event")?)?;
         let kind = text(&payload, "kind")?;
@@ -61,45 +62,32 @@ impl Row {
         {
             return Err(Wrong::Field);
         }
-        let ordinary = match kind.as_str() {
+        let (ordinary, play) = match kind.as_str() {
             "start" | "stop" | "pause" | "resume" | "seek" | "search" | "open" | "fault" => {
-                validate_play(kind.as_str(), &payload)?;
-                let mut ordinary_fields = payload.0;
-                let queue = RawValue::from_string(r#"{"kind":"queue"}"#.to_owned()).map_err(|_| Wrong::Form)?;
-                let unknown = RawValue::from_string(r#"{"kind":"unknown"}"#.to_owned()).map_err(|_| Wrong::Form)?;
-                if kind == "start" {
-                    let from = Fields::read(ordinary_fields.get("from").ok_or(Wrong::Field)?)?;
-                    if text(&from, "kind")? == "downloads" {
-                        ordinary_fields.insert("from".to_owned(), &queue);
-                    }
-                }
-                if kind == "stop" && ordinary_fields.get("duration_ms").is_some_and(|raw| raw.get() == "null") {
-                    let why = ordinary_fields.get("why").ok_or(Wrong::Field)?;
-                    if !matches!(Stopped::read(why)?, Stopped::Unknown) {
-                        for key in ["position_ms", "heard_ms"] {
-                            number(ordinary_fields.get(key).ok_or(Wrong::Field)?, 0, u64::from(PLAY_MAX_MS))?;
-                        }
-                        ordinary_fields.insert("why".to_owned(), &unknown);
-                    }
-                }
-                let mut kind = Kind::read(&to_raw_value(&ordinary_fields).map_err(|_| Wrong::Form)?)?;
+                let (mut kind, usable, ended) = project(&kind, payload)?;
+                let play = PlayMark::of(id, &kind).map(|mark| match mark {
+                    PlayMark::Stop(start, _) => PlayMark::Stop(start, ended),
+                    mark => mark,
+                });
                 kind.clean_display(clean_display_text);
                 let mut placed = Placed { record: Record { id, at_ms, kind }, sequence };
-                placed.record.check()?;
-                let over = placed.encoded_len()?.saturating_sub(EVENT_BYTES);
-                if over > 0 { trim_start(&mut placed.record.kind, over)?; }
-                placed.check()?;
-                Some(placed)
+                let ordinary = if usable && placed.record.check().is_ok() {
+                    let over = placed.encoded_len()?.saturating_sub(EVENT_BYTES);
+                    (over == 0 || trim_start(&mut placed.record.kind, over).is_ok()).then_some(placed)
+                } else {
+                    None
+                };
+                (ordinary, play)
             }
             "like" | "unlike" | "playlist_created" | "playlist_renamed" | "playlist_deleted"
             | "playlist_songs_added" | "playlist_songs_removed" | "download_added" | "download_removed"
             | "offline_switched" => {
                 validate_action(kind.as_str(), &payload)?;
-                None
+                (None, None)
             }
-            _ => None,
+            _ => (None, None),
         };
-        Ok(Self { original: raw.to_owned(), id, at_ms, sequence, ordinary })
+        Ok(Self { original: raw.to_owned(), id, at_ms, sequence, ordinary, play })
     }
 
     pub fn id(&self) -> EventId { self.id }
@@ -115,92 +103,147 @@ impl wire::Value for Row {
     }
 }
 
-fn bounded(s: &str, max: usize) -> Result<(), Wrong> {
-    if s.is_empty() || s.len() > max || s.chars().any(char::is_control) { Err(Wrong::Field) } else { Ok(()) }
+// Only the projection is normalized. A new string in a closed field is a
+// well-typed fact. Keep its raw bytes even when form 1 cannot express it.
+fn project(kind: &str, mut event: Fields<'_>) -> Result<(Kind, bool, bool), Wrong> {
+    let mut changes = Vec::new();
+    let mut usable = true;
+    let mut ended = false;
+    match kind {
+        "start" => {
+            validate_play(&event)?;
+            let from = Fields::read(raw_field(&event, "from")?)?;
+            match text(&from, "kind")?.as_str() {
+                "album" | "playlist" | "artist" | "radio" | "mix" => string(raw_field(&from, "id")?)?,
+                "search" => string(raw_field(&from, "words")?)?,
+                "downloads" => {
+                    optional(&from, "id", string)?;
+                    changes.push(("from", r#"{"kind":"queue"}"#));
+                }
+                "queue" | "liked_songs" => {}
+                _ => {
+                    usable = false;
+                    changes.push(("from", r#"{"kind":"queue"}"#));
+                }
+            }
+            if !recognized::<Began>(raw_field(&event, "began")?)? {
+                usable = false;
+                changes.push(("began", r#""pressed_here""#));
+            }
+            if !recognized::<Sound>(raw_field(&event, "sound")?)? {
+                usable = false;
+                changes.push(("sound", r#""streamed""#));
+            }
+        }
+        "stop" => {
+            let why = Fields::read(raw_field(&event, "why")?)?;
+            let reason = text(&why, "kind")?;
+            let known = match reason.as_str() {
+                "finished" | "next" | "previous" | "another_choice" | "stopped" | "unknown" => true,
+                "error" => known_fault(raw_field(&why, "fault")?)?,
+                _ => false,
+            };
+            ended = known && reason != "unknown";
+            if !known || raw_field(&event, "duration_ms")?.get() == "null" {
+                changes.push(("why", r#"{"kind":"unknown"}"#));
+            }
+        }
+        "search" if !recognized::<SearchedIn>(raw_field(&event, "where")?)? => {
+            usable = false;
+            changes.push(("where", r#""library""#));
+        }
+        "open" if !matches!(text(&event, "device")?.as_str(), "pc" | "phone") => {
+            usable = false;
+            changes.push(("device", r#""pc""#));
+        }
+        "fault" if !known_fault(raw_field(&event, "fault")?)? => {
+            usable = false;
+            changes.push(("fault", r#"{"place":"app","shape":"other"}"#));
+        }
+        _ => {}
+    }
+    for (key, replacement) in changes {
+        event.0.insert(key.to_owned(), wire::plain_json(replacement)?);
+    }
+    let kind = Kind::read(&to_raw_value(&event.0).map_err(|_| Wrong::Form)?)?;
+    Ok((kind, usable, ended))
 }
 
-fn string(raw: &RawValue, max: usize) -> Result<(), Wrong> {
-    bounded(&wire::json_string(raw)?, max)
+fn recognized<T: serde::de::DeserializeOwned>(raw: &RawValue) -> Result<bool, Wrong> {
+    string(raw)?;
+    Ok(wire::plain_json::<T>(raw.get()).is_ok())
 }
 
-fn number(raw: &RawValue, min: u64, max: u64) -> Result<(), Wrong> {
-    if (min..=max).contains(&u64::read(raw)?) { Ok(()) } else { Err(Wrong::Field) }
+fn known_fault(raw: &RawValue) -> Result<bool, Wrong> {
+    let fault = Fields::read(raw)?;
+    let place = recognized::<FaultPlace>(raw_field(&fault, "place")?)?;
+    let shape = recognized::<FaultShape>(raw_field(&fault, "shape")?)?;
+    Ok(place && shape)
 }
 
-fn uuid(raw: &RawValue) -> Result<(), Wrong> {
-    let s = wire::json_string(raw)?;
-    if s.len() == 36 && s.bytes().enumerate().all(|(i, b)| {
-        if [8, 13, 18, 23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() }
-    }) { Ok(()) } else { Err(Wrong::Field) }
+fn string(raw: &RawValue) -> Result<(), Wrong> {
+    wire::json_string(raw).map(|_| ()).map_err(Into::into)
+}
+
+fn number(raw: &RawValue) -> Result<(), Wrong> {
+    u64::read(raw).map(|_| ()).map_err(Into::into)
 }
 
 fn optional(fields: &Fields<'_>, key: &str, check: impl FnOnce(&RawValue) -> Result<(), Wrong>) -> Result<(), Wrong> {
     fields.0.get(key).copied().map_or(Ok(()), check)
 }
 
-fn word(raw: &RawValue, words: &[&str]) -> Result<(), Wrong> {
-    if words.contains(&wire::json_string(raw)?.as_str()) { Ok(()) } else { Err(Wrong::Field) }
-}
-
 fn boolean(raw: &RawValue) -> Result<(), Wrong> {
     bool::read(raw).map(|_| ()).map_err(Into::into)
 }
 
-fn validate_play(kind: &str, value: &Fields<'_>) -> Result<(), Wrong> {
-    if kind != "start" { return Ok(()); }
-    for (key, max, count) in [("artists", 32, "artists_total"), ("album_artists", 16, "album_artists_total")] {
-        let mut len = 0;
+fn strings(raw: &RawValue) -> Result<(), Wrong> {
+    for value in wire::plain_json::<Vec<&RawValue>>(raw.get())? {
+        string(value)?;
+    }
+    Ok(())
+}
+
+fn validate_play(value: &Fields<'_>) -> Result<(), Wrong> {
+    for key in ["artists", "album_artists"] {
         optional(value, key, |raw| {
-            let credits: Vec<&RawValue> = wire::plain_json(raw.get())?;
-            len = credits.len();
-            if len > max { return Err(Wrong::Field); }
-            for credit in credits {
-                let credit = Fields::read(credit)?;
-                string(raw_field(&credit, "id")?, 200)?;
-                string(raw_field(&credit, "name")?, 200)?;
-                optional(&credit, "mbid", uuid)?;
+            for raw in wire::plain_json::<Vec<&RawValue>>(raw.get())? {
+                let credit = Fields::read(raw)?;
+                for field in ["id", "name", "mbid"] {
+                    optional(&credit, field, string)?;
+                }
             }
             Ok(())
         })?;
-        optional(value, count, |n| number(n, len as u64, u32::MAX.into()))?;
     }
-    for key in ["recording_mbid", "album_mbid"] { optional(value, key, uuid)?; }
-    optional(value, "album_id", |id| string(id, 200))?;
-    optional(value, "release_year", |n| number(n, 1, 9999))?;
-    optional(value, "track_length_ms", |n| number(n, 1, u64::from(PLAY_MAX_MS)))?;
-    for key in ["track_number", "disc_number"] { optional(value, key, |n| number(n, 1, 65_535))?; }
+    for key in ["recording_mbid", "album_mbid", "album_id", "repeat"] { optional(value, key, string)?; }
+    for key in ["artists_total", "album_artists_total", "release_year", "track_length_ms", "track_number", "disc_number"] {
+        optional(value, key, number)?;
+    }
     for key in ["car_connected", "offline_mode", "shuffle"] { optional(value, key, boolean)?; }
-    optional(value, "repeat", |s| word(s, &["off", "all", "one"]))?;
+    optional(value, "genres", strings)?;
     let from = Fields::read(raw_field(value, "from")?)?;
-    optional(&from, "name", |s| string(s, 200))?;
-    if text(&from, "kind")? == "downloads" { optional(&from, "id", |s| string(s, 200))?; }
+    optional(&from, "name", string)?;
     Ok(())
 }
 
 fn validate_action(kind: &str, value: &Fields<'_>) -> Result<(), Wrong> {
     match kind {
         "like" | "unlike" => {
-            word(raw_field(value, "target_kind")?, &["song", "album"])?;
-            string(raw_field(value, "target_id")?, 200)
+            string(raw_field(value, "target_kind")?)?;
+            string(raw_field(value, "target_id")?)
         }
-        "download_added" | "download_removed" => string(raw_field(value, "song_id")?, 200),
+        "download_added" | "download_removed" => string(raw_field(value, "song_id")?),
         "offline_switched" => boolean(raw_field(value, "offline_mode")?),
         _ => {
-            string(raw_field(value, "playlist_id")?, 200)?;
-            string(raw_field(value, "playlist_name")?, 200)?;
-            optional(value, "previous_name", |name| string(name, 200))?;
+            string(raw_field(value, "playlist_id")?)?;
+            string(raw_field(value, "playlist_name")?)?;
+            optional(value, "previous_name", string)?;
             if matches!(kind, "playlist_songs_added" | "playlist_songs_removed") {
-                let ids: Vec<&RawValue> = wire::plain_json(raw_field(value, "song_ids")?.get())?;
-                if !(1..=24).contains(&ids.len()) { return Err(Wrong::Field); }
-                for id in ids { string(id, 200)?; }
-                if let Some(action) = value.0.get("action_id") {
-                    EventId::read(action)?;
-                    let count: u64 = value.get("part_count")?;
-                    if !(1..=u64::from(u32::MAX)).contains(&count) { return Err(Wrong::Field); }
-                    number(raw_field(value, "part")?, 1, count)?;
-                } else if value.0.contains_key("part") || value.0.contains_key("part_count") {
-                    return Err(Wrong::Field);
-                }
+                strings(raw_field(value, "song_ids")?)?;
+                optional(value, "action_id", string)?;
+                optional(value, "part_count", number)?;
+                optional(value, "part", number)?;
             }
             Ok(())
         }
@@ -216,7 +259,8 @@ pub struct Incoming {
 
 impl Incoming {
     pub fn read(bytes: &[u8]) -> Result<Self, Wrong> {
-        wire::read_value(bytes, BATCH_BYTES).map_err(Into::into)
+        // An enclosed row needs room for the batch object and events array.
+        Self::parse(wire::read_raw_at_depth(bytes, BATCH_BYTES, super::super::proto::HELLO_MAX_DEPTH + 2)?)
     }
 
     fn parse(raw: &RawValue) -> Result<Self, Wrong> {
@@ -232,7 +276,7 @@ impl Incoming {
         for raw in rows {
             let id = Fields::read(raw)?.get("id")?;
             if !seen.insert(id) { return Err(Wrong::RepeatedId); }
-            events.push((id, Row::parse(raw)));
+            events.push((id, Row::read(raw.get().as_bytes())));
         }
         Ok(Self { head, life, notice_version, events })
     }
@@ -364,6 +408,95 @@ pub fn next_journal_sequence(old: Option<u64>, recap: Option<u64>) -> Option<u64
     super::next_sequence(old.into_iter().chain(recap).max().unwrap_or(0))
 }
 
+/// A file's oldest row and the information used by the journal's retention rule.
+pub struct JournalSegment {
+    pub oldest_at_ms: u64,
+    pub file: KeptFile,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Retention {
+    /// Indices into the legacy and recap input slices.
+    pub legacy: Vec<usize>,
+    pub recap: Vec<usize>,
+    pub dropped: u64,
+}
+
+/// Plan both journals together, with one unsent and one settled allowance.
+/// For equal timestamps, preserve input order within a journal.
+pub fn retention(legacy: &[JournalSegment], recap: &[JournalSegment], life: u64, now_ms: u64) -> Retention {
+    let mut segments: Vec<_> = [legacy, recap].into_iter().enumerate()
+        .flat_map(|(lane, files)| files.iter().enumerate().map(move |(index, file)| (lane, index, file)))
+        .collect();
+    segments.sort_by_key(|(_, _, segment)| segment.oldest_at_ms);
+    let files: Vec<_> = segments.iter().map(|(_, _, segment)| segment.file).collect();
+    let plan = remove_files(&files, life, now_ms);
+    let mut retained = Retention { legacy: Vec::new(), recap: Vec::new(), dropped: plan.dropped };
+    for index in plan.remove {
+        let (lane, index, _) = segments[index];
+        if lane == 0 { retained.legacy.push(index); } else { retained.recap.push(index); }
+    }
+    retained
+}
+
+#[derive(Clone, Copy)]
+enum PlayMark {
+    Start(EventId),
+    Resume(EventId),
+    Stop(EventId, bool),
+}
+
+impl PlayMark {
+    fn of(id: EventId, kind: &Kind) -> Option<Self> {
+        match kind {
+            Kind::Start { .. } => Some(Self::Start(id)),
+            Kind::Resume { start, .. } => Some(Self::Resume(*start)),
+            Kind::Stop { start, why, .. } => Some(Self::Stop(*start, !matches!(why, Stopped::Unknown))),
+            _ => None,
+        }
+    }
+}
+
+/// Find starts to close at launch from retained rows of both formats in the same
+/// account life. The saved continuation can supply a pruned start, but cannot
+/// reopen a start that either journal has already stopped. A Resume after an
+/// interrupted run opens that start again.
+pub fn open_starts<'a>(
+    legacy: impl IntoIterator<Item = &'a Placed>,
+    recap: impl IntoIterator<Item = &'a Row>,
+    saved: Option<&Continuation>,
+) -> Vec<EventId> {
+    let legacy = legacy.into_iter().filter_map(|row| {
+        let record = row.record();
+        Some((row.sequence(), record.at_ms(), record.id(), PlayMark::of(record.id(), record.kind())?))
+    });
+    let recap = recap.into_iter().filter_map(|row| Some((row.sequence, row.at_ms, row.id, row.play?)));
+    let mut plays = BTreeMap::new();
+    if let Some(saved) = saved && let Some(start) = saved.latest() {
+        let open = saved.open().is_some();
+        let ended = saved.resumable().is_none();
+        // An open snapshot supplies identity only. An observed Stop in
+        // either journal outranks it even if the snapshot came from a later
+        // legacy turn that could not see the recap Stop.
+        let sequence = if open { 0 } else { saved.through() };
+        plays.insert(start, ((sequence, u64::MAX, !open, start), open, ended));
+    }
+    for (sequence, at, row, mark) in legacy.chain(recap) {
+        let (id, open, ended) = match mark {
+            PlayMark::Start(id) | PlayMark::Resume(id) => (id, true, false),
+            PlayMark::Stop(id, ended) => (id, false, ended),
+        };
+        let order = (sequence, at, !open, row);
+        let state = plays.entry(id).or_insert((order, open, ended));
+        if !state.2 && (ended || order > state.0) {
+            *state = (order, open, ended);
+        }
+    }
+    let mut open: Vec<_> = plays.into_iter().filter_map(|(id, (order, open, _))| open.then_some((order, id))).collect();
+    open.sort_unstable();
+    open.into_iter().map(|(_, id)| id).collect()
+}
+
 /// A recovery measurement is for one open interval, never for a Stop already committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
@@ -456,5 +589,115 @@ mod tests {
         assert!(matches!(recovery.kind(), Kind::Stop { position_ms: Some(30), heard_ms: Some(25), .. }));
         let next = recovered_stop(start, 1, 9, Some(checkpoint), stop, 100).unwrap();
         assert!(matches!(next.kind(), Kind::Stop { heard_ms: None, .. }));
+    }
+
+    #[test]
+    fn a_row_at_the_journal_depth_limit_fits_inside_an_upload() {
+        let nesting = super::super::super::proto::HELLO_MAX_DEPTH - 1;
+        let raw = format!(r#"{{"id":"00000000000000000000000000000001","at_ms":10,"sequence":1,"extra":{}0{},"event":{{"kind":"future"}}}}"#,
+            "[".repeat(nesting), "]".repeat(nesting));
+        let row = Row::read(raw.as_bytes()).unwrap();
+        let head = RequestHead { speaks: super::super::super::proto::SPEAKS, restore: 1 };
+        let upload = Upload::prefix(head, 1, &[row]).unwrap().write().unwrap();
+        let incoming = Incoming::read(upload.bytes()).unwrap();
+        assert_eq!(incoming.events[0].1.as_ref().unwrap().original(), raw);
+    }
+
+    fn base_start() -> Placed {
+        Record::new(EventId::from_bytes([1; 16]), 100, Kind::Start {
+            song_id: "song-1".into(), title: "First song".into(), artist: "An artist".into(),
+            album: "An album".into(), genres: vec!["Rock".into()],
+            from: PlayedFrom::Playlist { id: "list-1".into() },
+            began: Began::NextInQueue, sound: Sound::KeptCopy, position_ms: 0,
+        }).unwrap().place(1).unwrap()
+    }
+
+    #[test]
+    fn a_start_still_appends_when_library_facts_are_dirty_or_over_the_cap() {
+        let base = base_start();
+        let mut artists = vec![
+            Credit { id: None, name: "Missing id".into(), mbid: None },
+            Credit { id: Some("long".into()), name: "x".repeat(201), mbid: None },
+            Credit { id: Some("first".into()), name: "First\tcredit".into(), mbid: Some("not a UUID".into()) },
+        ];
+        artists.extend((0..40).map(|i| Credit {
+            id: Some(i.to_string()), name: i.to_string(), mbid: None,
+        }));
+        let album_artists = (0..30).map(|i| Credit {
+            id: Some(i.to_string()), name: "é".repeat(100), mbid: None,
+        }).collect();
+        let row = Row::start(&base, StartFacts {
+            local: LocalTime { offset_min: Some(900), zone: Some("Australia/Brisbane".into()) },
+            artists, album_artists, source_name: Some("x".repeat(201)),
+            album_id: Some("bad\nID".into()), track_number: Some(0), car_connected: Some(false),
+            ..StartFacts::default()
+        }).unwrap();
+        assert!(append_journal(1, None, &row).is_ok());
+        assert_eq!(row.ordinary(), Some(&base));
+        let value: serde_json::Value = serde_json::from_str(row.original()).unwrap();
+        let event = &value["event"];
+        let kept = event["artists"].as_array().unwrap();
+        assert_eq!(kept.len(), 32);
+        assert_eq!(event["artists_total"], 43);
+        assert_eq!(kept[0], serde_json::json!({"id":"first","name":"First credit"}));
+        assert_eq!(kept[31]["id"], "30");
+        assert_eq!(event["album_artists_total"], 30);
+        assert_eq!(event["album_artists"].as_array().unwrap().len(), 16);
+        assert_eq!(event["car_connected"], false);
+        assert!(event["from"].get("name").is_none() && event.get("album_id").is_none());
+        assert!(event.get("track_number").is_none() && value["local"].get("offset_min").is_none());
+
+        let album_artists = (0..16).map(|i| Credit {
+            id: Some(format!("{i}{}", "x".repeat(190))), name: "é".repeat(100), mbid: None,
+        }).collect();
+        let artists = (0..32).map(|i| Credit {
+            id: Some(format!("{i}{}", "x".repeat(190))), name: "é".repeat(100), mbid: None,
+        }).collect();
+        let big = Row::start(&base, StartFacts { artists, album_artists, ..StartFacts::default() }).unwrap();
+        let event = &serde_json::from_str::<serde_json::Value>(big.original()).unwrap()["event"];
+        assert!(big.original().len() <= EVENT_LIMIT && big.ordinary() == Some(&base));
+        assert_eq!(event["artists_total"], 32);
+        assert_eq!(event["album_artists_total"], 16);
+    }
+
+    #[test]
+    fn journal_retention_removes_the_oldest_pending_file_across_both_formats() {
+        let segment = |life, oldest_at_ms, bytes, pending| JournalSegment {
+            oldest_at_ms, file: KeptFile { life, bytes, events: 2, pending, final_at_ms: Some(oldest_at_ms) },
+        };
+        let legacy = [segment(2, 20, WAITING_BYTES / 2, 2), segment(1, 40, 10, 2)];
+        let recap = [segment(2, 10, WAITING_BYTES / 2, 2), segment(2, 30, 1, 1)];
+        assert_eq!(retention(&legacy, &recap, 2, 40), Retention {
+            legacy: vec![1], recap: vec![0], dropped: 2,
+        });
+    }
+
+    #[test]
+    fn a_recap_stop_closes_a_legacy_start_even_with_a_stale_restore_snapshot() {
+        let start = base_start();
+        let id = start.record().id();
+        let mut saved = Continuation::default();
+        saved.observe(&start);
+        assert_eq!(open_starts([&start], [], Some(&saved)), [id]);
+        let stop = recovered_stop(id, 1, 1, None, EventId::from_bytes([2; 16]), 200)
+            .unwrap().place(1).unwrap();
+        let stop = Row::read(&stop.line().unwrap()).unwrap();
+        assert!(open_starts([&start], [&stop], Some(&saved)).is_empty());
+        assert!(open_starts([], [&stop], Some(&saved)).is_empty());
+
+        let resume = Record::new(EventId::from_bytes([3; 16]), 300, Kind::Resume { start: id, position_ms: 50 })
+            .unwrap().place(2).unwrap();
+        let resume = Row::read(&resume.line().unwrap()).unwrap();
+        assert_eq!(open_starts([&start], [&stop, &resume], Some(&saved)), [id]);
+        let closed = recovered_stop(id, 1, 1, None, EventId::from_bytes([4; 16]), 400)
+            .unwrap().place(3).unwrap();
+        saved.observe(&closed);
+        assert!(open_starts([&start], [], Some(&saved)).is_empty());
+
+        // A real end with length unknown still ends playback even though
+        // the compact record must say the reason is Unknown.
+        let raw = stop.original().replace(r#""kind":"unknown""#, r#""kind":"next""#);
+        let terminal = Row::read(raw.as_bytes()).unwrap();
+        assert!(open_starts([&start], [&terminal, &resume], None).is_empty());
     }
 }

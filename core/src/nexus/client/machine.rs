@@ -419,6 +419,7 @@ impl Client {
         // The sending half: a hold is lifted by the backend being reachable again, never by
         // the answer that made it.
         self.lift_hold(Some(why), given);
+        if let Some(live) = &mut self.live { live.recap.reached(); }
         self.events_due(out);
     }
 
@@ -1009,7 +1010,8 @@ impl Client {
         // The account has a new life (12.5): the journal is told only now that the new life
         // is kept, so that nothing is removed before what replaces it is in place.
         if moved && let Some(backend_id) = BackendId::from_hex(&saved.backend_id) {
-            out.push(Do::Journal(JournalDo::LifeMoved { account: JournalAccount { backend_id, account: saved.account }, life }));
+            let account = JournalAccount { backend_id, account: saved.account };
+            live.journals_life_moved(account, life, out);
         }
 
         if seen.music_count > live.music_seen {
@@ -1049,7 +1051,7 @@ impl Client {
         // account once that account is signed in. Told before the session is dropped, so
         // that a death between the two leaves the next answer to say it again.
         if let Some(backend_id) = live.saved.as_ref().and_then(|saved| BackendId::from_hex(&saved.backend_id)) {
-            out.push(Do::Journal(JournalDo::ResendAll { backend_id }));
+            live.journals_resend_all(backend_id, out);
         }
         if let Some(saved) = live.saved.as_mut() {
             saved.session = None;
@@ -1248,10 +1250,11 @@ impl Client {
         let id = backend.to_hex();
         let Some(live) = self.live.as_mut() else { return };
         let Some(note) = live.notes.iter().find(|note| note.key() == (id.as_str(), session)) else { return };
+        let forget = note.forget();
         if put_back {
-            out.push(Do::Journal(JournalDo::ResendAll { backend_id: backend }));
+            live.journals_resend_all(backend, out);
         }
-        out.push(Do::Forget(note.forget()));
+        out.push(Do::Forget(forget));
         retire(live, &id, session);
     }
 
@@ -1531,7 +1534,7 @@ impl Client {
         out.push(Do::Keep(Keep::Saved(saved.copy())));
         // The journal of this account writes under the life the backend has now, and what it
         // wrote under an earlier one is removed unsent (12.5), only now that it is kept.
-        out.push(Do::Journal(JournalDo::LifeMoved { account: JournalAccount { backend_id, account: saved.account }, life: saved.life }));
+        live.journals_life_moved(JournalAccount { backend_id, account: saved.account }, saved.life, out);
         live.music_blocked = false;
         match &saved.music {
             Some(login) => out.push(Do::Hand(Hand::Login { login: copy(login), generation })),
