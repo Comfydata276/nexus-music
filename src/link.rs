@@ -2308,6 +2308,23 @@ mod tests {
     }
 
     #[test]
+    fn s39_closing_a_replaced_seek_settles_silently_but_a_refusal_still_speaks() {
+        let mut presses = HostPresses::default();
+        let replaced = Nonce::from_bytes([4; 16]);
+        let refused = Nonce::from_bytes([5; 16]);
+        for nonce in [replaced, refused] {
+            presses.pending.insert(nonce, ("Seek", Some("Pocket".into())));
+        }
+        let outcome = |nonce, reason| LiveEffect::PressRefused { peer: None, line: None, nonce, reason, announced: false };
+        let said = presses.settle(vec![
+            outcome(replaced, PressRefusalReason::Superseded),
+            outcome(refused, PressRefusalReason::SelectionChanged),
+        ]);
+        assert_eq!(said, ["Seek wasn’t sent to Pocket. The host or its connection changed. Check Connect and try again."]);
+        assert!(presses.pending.is_empty());
+    }
+
+    #[test]
     fn host_press_presentation_retires_quiet_drops_and_keeps_the_newer_title() {
         use nexus_core::nexus::{client::LineId, line::PlaceId};
         let target = LivePeer {
@@ -3193,11 +3210,10 @@ impl HostPresses {
             match outcome {
                 LiveEffect::PressRefused { nonce, reason, announced, .. } => {
                     if let Some((name, target)) = self.pending.remove(&nonce)
-                        && !announced
+                        && !announced && reason != PressRefusalReason::Superseded
                     {
                         let why = match reason {
                             PressRefusalReason::SelectionChanged => "The host or its connection changed.",
-                            PressRefusalReason::Superseded => "A newer press replaced it.",
                             PressRefusalReason::Expired => "The request timed out.",
                             PressRefusalReason::ViewUnavailable => "The player information wasn’t available.",
                             _ => "",

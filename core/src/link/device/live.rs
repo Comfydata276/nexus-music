@@ -1940,27 +1940,27 @@ impl LiveDevice {
             }
             _ => unreachable!("only guarded transport reaches here"),
         };
-        // A first Full can be in flight while the bar already has a versioned Brief.
-        // An explicit Pause needs only that version. The host still checks the queue
-        // and player fence, and no start or song-relative press uses this shortcut.
+        // A phone checks the exact generation. A PC can accept an older generation
+        // for the same entry, so it needs the Full guard even for an explicit Pause.
         if press == Press::Play(false) && view.is_none()
             && let Some(summary) = summary
             && self.host_summary(turn.now_ms, turn.authorized).as_ref() == Some(summary)
-            && let Some(peer) = self.peer(target).filter(|peer| peer.outgoing.is_none() && peer.pressed.is_empty()
+            && let Some(peer) = self.peer(target).filter(|peer| peer.kind == DeviceKind::Phone
+                && peer.outgoing.is_none() && peer.pressed.is_empty()
                 && peer.display.as_ref().is_some_and(|display| turn.now_ms.saturating_sub(display.since_ms) < FRESH_MS))
         {
             let purpose = Purpose::Command(peer.name.clone());
             let ask = LiveAsk::Do { command, against: song.against };
-            return match self.stage(target, ask, nonce, purpose, turn) {
+            let mut out = Vec::new();
+            self.send_staged_asks(Some(target), turn, &mut out);
+            match self.stage(target, ask, nonce, purpose, turn) {
                 Ok((_, send)) => {
                     self.note_press(nonce, false);
-                    send.into_iter().collect()
+                    out.extend(send);
                 }
-                Err(reason) => {
-                    self.refuse_press(Some(target), nonce, reason);
-                    Vec::new()
-                }
-            };
+                Err(reason) => self.refuse_press(Some(target), nonce, reason),
+            }
+            return out;
         }
         if command == Command::Play && self.host_cannot_start(target, nonce, turn.now_ms) {
             self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::RemoteStartUnavailable, true));
@@ -3959,15 +3959,16 @@ impl LiveDevice {
         }
     }
 
-    fn send_staged_asks(&mut self, only: Option<LivePeer>, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
+    /// A stop releases only its own peer's staged prefix before sending.
+    fn send_staged_asks(&mut self, stop_for: Option<LivePeer>, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         loop {
             let now = turn.now_ms;
-            let ask_at = self.ask_at(now);
+            let ask_at = if stop_for.is_some() { now } else { self.ask_at(now) };
             let Some(session) = &self.session else { return };
             let staged = session.peers.values()
                 .filter(|peer| peer.ask_floor(now, ask_at) <= now)
                 .flat_map(|peer| [&peer.outgoing, &peer.look].into_iter().flatten())
-                .filter(|sent| only.is_none_or(|target| sent.id.peer == target)
+                .filter(|sent| stop_for.is_none_or(|target| sent.id.peer == target)
                     && sent.deferred_ask.is_some() && now < sent.until_ms
                     && self.authorized(sent.id.peer, turn) && now >= self.ask_type_at(sent.pace()))
                 .min_by_key(|sent| sent.sent_ms).map(|sent| sent.id);
