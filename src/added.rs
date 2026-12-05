@@ -218,8 +218,8 @@ pub fn date_label(at: i64) -> String {
     if at <= 0 {
         return String::new();
     }
-    let Some(then) = chrono::Local.timestamp_opt(at, 0).single() else { return String::new() };
-    match (chrono::Local::now().date_naive() - then.date_naive()).num_days() {
+    let Some(then) = crate::local_time::Here.timestamp_opt(at, 0).single() else { return String::new() };
+    match (crate::local_time::now().date_naive() - then.date_naive()).num_days() {
         0 => "Today".into(),
         1 => "Yesterday".into(),
         _ => then.format("%-d %b %Y").to_string(),
@@ -233,11 +233,11 @@ pub fn day_start(at: i64) -> i64 {
     if at <= 0 {
         return 0;
     }
-    chrono::Local
+    crate::local_time::Here
         .timestamp_opt(at, 0)
         .single()
         .and_then(|then| then.date_naive().and_hms_opt(0, 0, 0))
-        .and_then(|midnight| chrono::Local.from_local_datetime(&midnight).earliest())
+        .and_then(|midnight| crate::local_time::Here.from_local_datetime(&midnight).earliest())
         .map(|midnight| midnight.timestamp())
         .unwrap_or(at)
 }

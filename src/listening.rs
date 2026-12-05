@@ -158,7 +158,7 @@ fn read_is_current(key: ReadKey, current: Option<Context>) -> bool {
 }
 
 fn key(context: Context, period: usize) -> ReadKey {
-    ReadKey { context, period, span: stats::span(period, &chrono::Local::now()) }
+    ReadKey { context, period, span: stats::span(period, &crate::local_time::now()) }
 }
 
 pub(crate) fn session_changed() {
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn an_overview_is_fenced_by_account_session_backend_restore_and_life() {
         let session = context();
-        let key = ReadKey { context: session, period: 0, span: stats::span(0, &chrono::Local::now()) };
+        let key = ReadKey { context: session, period: 0, span: stats::span(0, &crate::local_time::now()) };
         let accepts = |now| read_is_current(key, Some(now));
         assert!(accepts(session));
         assert!(!accepts(Context { offline: true, ..session }));

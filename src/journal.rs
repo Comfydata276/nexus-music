@@ -427,35 +427,7 @@ fn observed_local_time(at: u64) -> events::recap::LocalTime {
     if let Some(time) = tests::LOCAL.with_borrow(Clone::clone) {
         return time;
     }
-    local_time(at)
-}
-
-#[cfg(windows)]
-fn local_time(_: u64) -> events::recap::LocalTime {
-    use windows_sys::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation};
-    let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
-    let status = unsafe { GetDynamicTimeZoneInformation(&mut zone) };
-    if status == u32::MAX { return events::recap::LocalTime::default(); }
-    let bias = match status {
-        1 => zone.StandardBias,
-        2 => zone.DaylightBias,
-        _ => 0,
-    };
-    let offset_min = zone.Bias.checked_add(bias).and_then(i32::checked_neg)
-        .and_then(|offset| i16::try_from(offset).ok()).filter(|offset| (-840..=840).contains(offset));
-    let name: &[u16] = if zone.TimeZoneKeyName[0] != 0 { &zone.TimeZoneKeyName } else { &zone.StandardName };
-    let end = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
-    let zone = String::from_utf16(&name[..end]).ok()
-        .filter(|name| !name.is_empty()).map(|name| format!("Windows: {name}"));
-    events::recap::LocalTime { offset_min, zone }
-}
-
-#[cfg(not(windows))]
-fn local_time(at: u64) -> events::recap::LocalTime {
-    use chrono::TimeZone;
-    let offset_min = chrono::Local.timestamp_millis_opt(at as i64).single()
-        .and_then(|time| i16::try_from(time.offset().local_minus_utc() / 60).ok());
-    events::recap::LocalTime { offset_min, zone: None }
+    crate::local_time::for_recap(at)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

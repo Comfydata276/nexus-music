@@ -340,7 +340,7 @@ pub fn enrich(client: &Client, route: &Route, page: &PageData, publish: &mut dyn
 
 fn greeting() -> &'static str {
     use chrono::Timelike;
-    match chrono::Local::now().hour() {
+    match crate::local_time::now().hour() {
         5..=11 => "Good morning",
         12..=17 => "Good afternoon",
         _ => "Good evening",

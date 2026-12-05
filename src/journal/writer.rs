@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::config::clear_leftovers;
 
-use super::{Account, ActionRows, Counters, Message, Observed, RecapObservation, Scope, events, local_time, new_id, now_ms, reader::{ChangeRequest, Update, Waiting}};
+use super::{Account, ActionRows, Counters, Message, Observed, RecapObservation, Scope, events, new_id, now_ms, reader::{ChangeRequest, Update, Waiting}};
 use events::{EventId, FileTail, JournalFile, KeptFile, Kind, Loss, LossCounts, Record, Stopped, continuation::Continuation};
 
 pub(super) mod recap_lane;
@@ -535,7 +535,7 @@ impl Writer {
                     // stale, including one found in the shipped checkpoint.
                     let stop = events::recap::recovered_stop(start, scope.life, opened.unwrap_or_default(),
                         measured.filter(|_| opened.is_some()), id, at).map_err(invalid)?;
-                    self.append_recap(&mut current, stop, Some(RecapObservation { local: local_time(at), start: None }))
+                    self.append_recap(&mut current, stop, Some(RecapObservation { local: crate::local_time::for_recap(at), start: None }))
                 } else {
                     let stop = events::end_open_start(start, position, id, at).map_err(invalid)?;
                     self.append(&mut current, stop)

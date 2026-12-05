@@ -7,7 +7,7 @@ use crate::search::Library;
 use crate::subsonic::{Playlist, Song};
 
 pub(in crate::pages) fn blank(period: usize, first: Option<u64>) -> PageData {
-    let filters = if period >= stats::ALL { stats::filters(first, &chrono::Local::now()) } else { Vec::new() };
+    let filters = if period >= stats::ALL { stats::filters(first, &crate::local_time::now()) } else { Vec::new() };
     let filter = filters.iter().position(|(_, code)| *code == period).unwrap_or(0);
     PageData { title: stats::TITLE.into(), filters, filter, local: true, ..Default::default() }
 }

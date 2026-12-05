@@ -28,6 +28,7 @@ mod lyrics;
 mod listenbrainz;
 mod listening;
 mod link;
+mod local_time;
 mod mixes;
 mod musicbrainz;
 // The Nexus server's component, which signs in: installed here, after the controller, and

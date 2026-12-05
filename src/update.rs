@@ -238,7 +238,7 @@ pub fn local_rate_limit_message(limit: update::RateLimit) -> String {
 
 fn local_time(unix_seconds: i64, format: &str) -> String {
     chrono::DateTime::from_timestamp(unix_seconds, 0)
-        .map(|at| at.with_timezone(&chrono::Local).format(format).to_string())
+        .map(|at| at.with_timezone(&crate::local_time::Here).format(format).to_string())
         .unwrap_or_default()
 }
 

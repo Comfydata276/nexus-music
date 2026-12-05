@@ -999,7 +999,7 @@ impl Controller {
     fn note_refusal(&self, said: &Said) {
         let Some(line) = said.refusal_line() else { return };
         crate::nexus::trace(format_args!("linking: {line}"));
-        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        let at = crate::local_time::now().format("%Y-%m-%d %H:%M:%S");
         self.keep_refusal(format!("{at} {line}"));
     }
 
@@ -1031,7 +1031,7 @@ impl Controller {
         }) {
             return;
         }
-        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let at = crate::local_time::now().format("%Y-%m-%d %H:%M:%S").to_string();
         self.keep_refusal(line_refusal_line(&at, refusal));
     }
 

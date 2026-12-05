@@ -501,8 +501,9 @@ pub fn offline_is(on: bool) {
 }
 
 fn given() -> Given {
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_millis() as u64).unwrap_or_default();
-    let local_offset_minutes = chrono::Local::now().offset().local_minus_utc() / 60;
+    let now = crate::local_time::now();
+    let now_ms = now.timestamp_millis().try_into().unwrap_or_default();
+    let local_offset_minutes = now.offset().local_minus_utc() / 60;
     let mut bytes = Zeroizing::new([0u8; 32]);
     let random = getrandom::fill(&mut *bytes).ok().map(|()| Random::new(*bytes));
     Given { now_ms, local_offset_minutes, random }
