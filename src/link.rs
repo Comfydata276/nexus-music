@@ -1334,9 +1334,11 @@ impl Controller {
             steering_words.press_waiting
         };
         self.link.shown_play_projection.set(steering && press_waiting.playing.is_some());
-        let sound_words = facts.sound.and_then(|sound| sound.status.words()).unwrap_or_default();
-        let sound_words = if press_waiting.show_words { press_waiting.words() } else { sound_words };
+        let ordinary_sound = facts.sound.and_then(|sound| sound.status.words()).unwrap_or_default();
+        let sound_words = if press_waiting.show_words { press_waiting.words() } else { ordinary_sound };
         global.set_remote_sound(sound_words.into());
+        global.set_ordinary_remote_sound(ordinary_sound.into());
+        global.set_press_waiting(press_waiting.show_words);
         global.set_applied_sound_known(facts.sound.is_some());
         let device_name = selection.as_ref().map(|selection| {
             let device = selected.or_else(|| view.as_ref().map(|view| view.peer));
@@ -2974,6 +2976,10 @@ mod tests {
 
     impl<'a> C50Window<'a> {
         fn new(ctl: &'a Rc<Controller>, following: bool) -> Self {
+            Self::named(ctl, following, "Pocket")
+        }
+
+        fn named(ctl: &'a Rc<Controller>, following: bool, host_name: &str) -> Self {
             use nexus_core::nexus::{account::Name, client::LineId, line, proto::Speaks};
             ctl.ui.global::<ui::Linked>().set_one_host(following);
             let core = if following { LiveDevice::one_host(Here::Pc, 5) } else { LiveDevice::new(Here::Pc) };
@@ -2985,7 +2991,7 @@ mod tests {
                 name: Name::new(name).unwrap(), kind, speaks: Speaks::new(1, 1).unwrap(),
             };
             let own = place(1, "This PC", DeviceKind::Pc);
-            let host = place(2, "Pocket", DeviceKind::Phone);
+            let host = place(2, host_name, DeviceKind::Phone);
             let peer = LivePeer { line, place: host.place, device: host.device };
             device.borrow_mut().ready(line, line::Ready {
                 place: own.place, places: PlaceList::new(vec![own.clone(), host.clone()]).unwrap(),
@@ -3176,6 +3182,48 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    #[test]
+    fn c50_second_long_steer_text_wraps_and_the_cue_keeps_its_space() {
+        with_player_window(|ctl| {
+            ctl.ui.window().set_size(slint::PhysicalSize::new(820, 560));
+            let rig = C50Window::named(ctl, false, "Hallway Speaker");
+            let ask = rig.pause(101);
+            rig.paint(400);
+            let ordinary = ctl.ui.window().take_snapshot().unwrap();
+            rig.paint(401);
+            let waiting = ctl.ui.window().take_snapshot().unwrap();
+            rig.answer_pause(ask, 402);
+            let answered = ctl.ui.window().take_snapshot().unwrap();
+
+            let title_top = |image: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+                (478..517).find(|&y| (78..135).any(|x| {
+                    let p = image.as_slice()[y * 820 + x];
+                    p.r > 175 && p.g > 175 && p.b > 175
+                })).unwrap()
+            };
+            let top = title_top(&ordinary);
+            let lines = |image: &slint::SharedPixelBuffer<slint::Rgba8Pixel>| {
+                let rows: Vec<_> = (top + 31..560).filter(|&y| (78..184).any(|x| {
+                    image.as_slice()[y * 820 + x] != image.as_slice()[y * 820 + 74]
+                })).collect();
+                rows.iter().enumerate().filter(|&(i, &y)| i == 0 || rows[i - 1] + 1 != y).count()
+            };
+            if let Some(folder) = std::env::var_os("NEXUS_C50_CAPTURES") {
+                for (name, image) in [("steer-820x560-wrapped", &ordinary), ("steer-820x560-waiting-over-wrap", &waiting)] {
+                    let path = PathBuf::from(&folder).join(format!("{name}.png"));
+                    image::save_buffer(path, image.as_bytes(), 820, 560, image::ColorType::Rgba8).unwrap();
+                }
+            }
+            assert_eq!(lines(&ordinary), 2);
+            assert_eq!(lines(&waiting), 1);
+            assert_eq!(lines(&answered), 2);
+            assert_eq!([title_top(&waiting), title_top(&answered)], [top, top]);
+            assert_eq!(ordinary.as_bytes(), answered.as_bytes());
+            eprintln!("steer 820x560: two ordinary lines, one waiting line, title y={top} throughout");
+
         });
     }
 

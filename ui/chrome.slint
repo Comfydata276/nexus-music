@@ -2080,20 +2080,33 @@ export component PlayerBar inherits Rectangle {
                     // Keep the wait visible here while the strip is showing the press outcome.
                     property <bool> elsewhere: Linked.one-host && Linked.host-name != "";
                     property <bool> show-link-line: Linked.no-strip || (Linked.held-reason != "" && Linked.trouble != "");
+                    property <bool> steer-cue: !Linked.one-host && Linked.steering != "" && Linked.press-waiting;
+                    property <color> ink: self.elsewhere ? Theme.accent-bright : self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
                     text: self.elsewhere && Linked.held-reason != "" ? (self.show-link-line ? Linked.held-reason : "")
-                        : Linked.remote-sound != "" && Linked.transport-waiting != "" ? Linked.transport-waiting
+                        : Linked.ordinary-remote-sound != "" && Linked.transport-waiting != "" ? Linked.transport-waiting
                         : self.elsewhere ? (self.show-link-line || Linked.remote-sound != "" ? Linked.device-line : "")
-                        : Linked.remote-sound != "" ? Linked.remote-sound
+                        : Linked.ordinary-remote-sound != "" ? Linked.ordinary-remote-sound
                         : Linked.steering != "" ? (Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status) : self.waiting != "" ? self.waiting : Player.format;
-                    color: self.elsewhere ? Theme.accent-bright : self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
+                    color: self.steer-cue ? transparent : self.ink;
                     opacity: self.elsewhere && Linked.dimmed ? 0.5 : 1;
                     font-size: 11px;
                     font-weight: 600;
-                    min-height: self.elsewhere || Linked.steering != "" ? 14px : 0px;
-                    max-height: self.elsewhere || Linked.steering != "" ? 14px : 26px;
-                    wrap: no-wrap;
+                    max-height: self.elsewhere ? 14px : 26px;
+                    wrap: Linked.steering != "" ? word-wrap : no-wrap;
                     overflow: elide;
-                    accessible-label: self.elsewhere || Linked.steering != "" ? self.text : self.waiting != "" ? self.waiting : "Audio format: " + Player.format;
+                    accessible-label: self.steer-cue ? Linked.remote-sound : self.elsewhere || Linked.steering != "" ? self.text : self.waiting != "" ? self.waiting : "Audio format: " + Player.format;
+
+                    // The normal text still sizes the bar. Lay the one-line
+                    // cue over its space without changing its wrapping.
+                    if now-format.steer-cue: Text {
+                        width: parent.width;
+                        height: parent.height;
+                        text: Linked.remote-sound;
+                        color: now-format.ink;
+                        font-size: now-format.font-size;
+                        font-weight: now-format.font-weight;
+                        overflow: elide;
+                    }
 
                     // The fallback's device line opens Connect, as the strip does.
                     if self.elsewhere && Linked.no-strip: TouchArea {

@@ -444,7 +444,10 @@ impl World {
         let now = self.now;
         let dev = &mut self.devs[i];
         let mut result = f(&mut dev.device, &mut LiveTurn { now_ms: now, authorized: &authorized, player: &mut dev.player });
-        let effects = result.take();
+        let mut effects = result.take();
+        // A dependent press can now end before it ever gets a request number.
+        // Read the same terminal drain as the player adapters on each turn.
+        effects.extend(dev.device.take_press_outcomes());
         self.effects(i, effects);
         // A pause carried out on the host clears what was expected there (as the judge's model
         // has it), and ends a winner that was paused.
@@ -500,6 +503,8 @@ impl World {
                     }
                 }
                 LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) => self.press_failed(i, id.nonce),
+                LiveEffect::PressRefused { nonce, .. } => self.press_failed(i, nonce),
+                LiveEffect::PressOutcomesLost => panic!("the harness did not drain press outcomes"),
                 LiveEffect::Say(words) => {
                     // The words of a move that gave up here: it did not start in time.
                     if words.contains("didn't start in time") || words.contains("couldn't load") || words.contains("queue never came")
