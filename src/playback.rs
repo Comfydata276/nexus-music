@@ -3,6 +3,7 @@
 
 use nexus_core::link::view::Press as LinkPress;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -86,6 +87,9 @@ pub struct Playback {
     /// a second) it hasn't moved although it's meant to be playing.
     seen_at: Option<f64>,
     stuck_ticks: u32,
+    /// Distinguish the parked output position from new sound after resuming.
+    link_resume_from: Option<(u64, f64)>,
+    link_audible_token: Cell<u64>,
     /// Similar songs are being fetched to continue after the queue.
     /// Songs whose kept copy was thrown away because it wouldn't play.
     dropped_kept: HashSet<String>,
@@ -138,6 +142,8 @@ impl Playback {
             opened_with: (0, 0),
             seen_at: None,
             stuck_ticks: 0,
+            link_resume_from: None,
+            link_audible_token: Cell::new(0),
             dropped_kept: HashSet::new(),
             bad_downloads: HashSet::new(),
             autoplay_loading: false,
@@ -775,6 +781,8 @@ impl Controller {
                 return;
             }
             pb.playing = !pb.playing;
+            pb.link_resume_from = if pb.playing { self.engine.sounding() } else { None };
+            pb.link_audible_token.set(0);
             journal::pause(!pb.playing);
             if pb.playing && pb.current_token == 0 {
                 journal::beginning(began.unwrap_or_else(|| self.journal_choice()));
@@ -2430,6 +2438,33 @@ impl Controller {
             can_set_volume: true,
             accepts_control: self.client().is_some(),
         }
+    }
+
+    pub(crate) fn link_sound(&self) -> Option<nexus_core::link::message::SoundSample> {
+        use nexus_core::link::message::{SoundSample, SoundStatus};
+        let pb = self.playback.borrow();
+        pb.current()?;
+        let output = self.engine.output_sample();
+        let audible = output.flatten().filter(|(token, _)| *token != 0 && *token == pb.current_token);
+        let advanced = audible.is_some() && audible != pb.link_resume_from;
+        if advanced && pb.playing {
+            pb.link_audible_token.set(pb.current_token);
+        }
+        let status = if !pb.playing {
+            SoundStatus::Paused
+        } else if pb.waiting_for_server || pb.stuck_ticks >= 6 {
+            SoundStatus::Stalled
+        } else if advanced {
+            SoundStatus::Playing
+        } else if pb.current_token != 0 && pb.link_audible_token.get() == pb.current_token {
+            if output.is_some() { SoundStatus::Buffering } else { SoundStatus::Playing }
+        } else {
+            SoundStatus::Starting
+        };
+        Some(SoundSample {
+            status,
+            position_ms: audible.map(|(_, seconds)| (seconds * 1000.0) as u32),
+        })
     }
 
     /// One-host mode's view of the output: whether the player means to play, the tracks it

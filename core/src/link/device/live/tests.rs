@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "player_facts_tests.rs"]
+mod player_facts_tests;
+
 #[path = "applied_tests.rs"]
 mod applied_tests;
 #[path = "volume_step_tests.rs"]
@@ -70,6 +73,7 @@ struct Player {
     volume: f64,
     muted: bool,
     quantize_volume: bool,
+    applied_status: Option<SoundStatus>,
     queued: Vec<String>,
     applies: Vec<(Command, Who)>,
 }
@@ -90,6 +94,7 @@ impl Player {
             volume: 0.75,
             muted: false,
             quantize_volume: false,
+            applied_status: None,
             queued: vec!["bay".into(), "glen".into(), "bay".into()],
             applies: Vec::new(),
         }
@@ -118,6 +123,10 @@ impl LivePlayer for Player {
             self.queued.iter().map(|id| song(id)), self.queued.len(), "Evening",
             false, 0, self.applied_volume().unwrap(),
         )
+    }
+    fn applied_song(&self) -> Option<String> { self.has_song.then(|| self.current.into()) }
+    fn applied_sound(&self) -> Option<SoundSample> {
+        self.applied_status.map(|status| SoundSample { status, position_ms: Some((self.position * 1000.0) as u32) })
     }
     fn applied_volume(&self) -> Option<f64> { Some(if self.muted { 0.0 } else { self.volume }) }
     fn apply_volume_step(&mut self, count: i8) -> Carried {

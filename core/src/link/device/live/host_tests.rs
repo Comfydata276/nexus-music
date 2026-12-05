@@ -93,6 +93,16 @@ impl LivePlayer for Player {
     fn full(&self) -> Full {
         Full::fitted(12.0, Some(song(self.current_id)), [song(self.next_id)].into_iter(), 1, "Evening", false, 0, 0.75)
     }
+    fn applied_sound(&self) -> Option<SoundSample> {
+        let status = if self.facts.sounding_queue == Some(self.facts.queue_number) {
+            SoundStatus::Playing
+        } else if self.facts.playing {
+            SoundStatus::Starting
+        } else {
+            SoundStatus::Paused
+        };
+        Some(SoundSample { status, position_ms: None })
+    }
     fn queue_revision(&self) -> Option<u64> { Some(self.queue_revision) }
     fn handed(&self) -> Handed {
         Handed::fitted(&["hill".into(), "bay".into()], 1, 12.0, "Evening")
@@ -2178,4 +2188,31 @@ fn s37_review_next_waiting_for_a_full_names_the_changed_connection() {
     assert_eq!(outcomes.iter().filter(|effect| matches!(effect,
         LiveEffect::PressRefused { nonce: press, reason: PressRefusalReason::SelectionChanged, announced: false, .. }
         if *press == nonce(201))).count(), 1);
+}
+
+#[test]
+fn c48_one_host_sound_notice_is_presentation_only() {
+    let (mut host, mut follower, id, _) = follower_with_host();
+    host.device.enable_applied_sound();
+    follower.device.enable_applied_sound();
+    follower.device.enable_applied_song();
+    let look = follower.turn(NOW, |device, turn| device.ask(id, LiveAsk::Look(Want::Full), nonce(90), turn)).unwrap();
+    assert_eq!(sends(std::slice::from_ref(&look))[0].payload.bytes(),
+        br#"{"applied_v1":6,"speaks":3,"t":"look","want":"full"}"#);
+    let replies = host.receive(&phone(), look);
+    let state = LiveState::read(&sends(&replies)[0].payload).unwrap();
+    assert_eq!(state.player_applied.unwrap().mask, Some(APPLIED_SOUND));
+    follower.receive(&pc(), replies.into_iter().next().unwrap());
+    let against = follower.device.view(NOW, &|_, _| true).unwrap().against;
+    let before = follower.device.host_rule().unwrap().shown();
+    let due = follower.device.looks_due(NOW + 2);
+    host.player.facts.sounding_queue = None;
+    let notice = host.turn(NOW + 1, |device, turn| device.publish_sound(|| Some(nonce(91)), turn)).remove(0);
+    follower.receive_at(&pc(), notice, NOW + 2);
+    let facts = follower.device.remote_player_facts(id, against, NOW + 2, &|_, _| true);
+    assert!(facts.song.is_none());
+    assert_eq!(facts.sound.unwrap().status, SoundStatus::Starting);
+    assert_eq!(follower.device.host_rule().unwrap().shown(), before);
+    assert_eq!(follower.device.looks_due(NOW + 2), due);
+    assert_eq!(follower.device.host_view(NOW + 2, &|_, _| true).unwrap().playing_on.unwrap().about, "Starting… · North Arcade");
 }

@@ -1968,4 +1968,4 @@ impl Device {
 mod tests;
 
 mod live;
-pub use live::{AskId, HostRow, HostView, OfferPlay, OfferTaken, nexus_latest_claim, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, ScopedRefusal, SteeringFullDelay, SteeringSummary, nexus_peer_authority};
+pub use live::{AskId, HostRow, HostView, OfferPlay, OfferTaken, nexus_latest_claim, LiveDevice, LiveEffect, LiveFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, PressRefusalReason, RemotePlayerFacts, ScopedRefusal, SteeringFullDelay, SteeringSummary, nexus_peer_authority};

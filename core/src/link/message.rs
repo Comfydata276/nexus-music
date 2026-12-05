@@ -919,7 +919,7 @@ mod tests {
     }
 }
 
-pub use live::{Against, AppliedState, LiveAnswer, LiveAsk, LiveState};
-pub(crate) use live::{APPLIED_STEPS, APPLIED_VOLUME};
+pub use live::{Against, AppliedState, LiveAnswer, LiveAsk, LiveState, SoundSample, SoundStatus};
+pub(crate) use live::{APPLIED_SONG, APPLIED_SOUND, APPLIED_STEPS, APPLIED_VOLUME, PlayerApplied};
 
 mod live;

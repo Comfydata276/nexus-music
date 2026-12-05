@@ -611,7 +611,17 @@ fn worst_second(frames: &[u64]) -> usize {
 }
 
 fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, answer_ms: u64, run_ms: u64) {
-    let (mut controller, mut target) = stepped_pair();
+    let sound = label == "held keys and sound";
+    let (mut controller, mut target) = if sound {
+        let (mut controller, mut target) = selected_pair(true, true);
+        controller.device.enable_applied_sound();
+        target.device.enable_applied_sound();
+        target.player.applied_status = Some(SoundStatus::Starting);
+        assert_eq!(refresh(&mut controller, &mut target, Want::Full, 31, NOW)["applied_v1"], 21);
+        (controller, target)
+    } else {
+        stepped_pair()
+    };
     let from = controller.own.clone();
     let selected = peer(controller.line, &target.own);
     let watcher = peer(target.line, &controller.own);
@@ -620,6 +630,7 @@ fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, answer_
     let mut target_frames = Vec::new();
     let mut step_frames = Vec::new();
     let mut reads = 0;
+    let mut sound_frames = Vec::new();
     let mut replies = BTreeMap::<u64, Vec<LiveEffect>>::new();
     let mut keys = keys.iter().copied().enumerate().peekable();
     let expected: Vec<_> = keys.clone().map(|(index, (_, count))| (nonce(41 + index as u8), count)).collect();
@@ -698,6 +709,14 @@ fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, answer_
             target_frames.push(at);
             replies.entry(at + 10).or_default().push(notice);
         }
+        if sound && matches!(elapsed, 15 | 1_015) {
+            target.player.applied_status = if elapsed == 15 { Some(SoundStatus::Playing) } else { Some(SoundStatus::Stalled) };
+            for notice in target.turn(at, |device, turn| device.publish_sound(|| Some(nonce(253)), turn)) {
+                target_frames.push(at);
+                sound_frames.push(at);
+                replies.entry(at + 10).or_default().push(notice);
+            }
+        }
     }
     let peak = worst_second(&frames);
     let target_peak = worst_second(&target_frames);
@@ -711,6 +730,12 @@ fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, answer_
     let (controller_volume, _) = controller.device.steering_volume(at, &|id, at| controller.authority(id, at)).unwrap();
     assert!((controller_volume - volume).abs() < 1e-7, "{label}: {controller_volume} != {volume}");
     assert!(controller.view(at).is_some_and(|view| view.peer == selected && !view.stale));
+    if sound {
+        assert_eq!(sound_frames.len(), 2);
+        assert_eq!(worst_second(&sound_frames), 1);
+        assert!(peak <= 9 && target_peak <= 14, "held keys plus sound: controller {peak}, target {target_peak}");
+        assert_eq!(reads, 0);
+    }
     if label == "two-second hold" {
         assert!(peak <= 9 && target_peak <= 13, "held-key rolling-second peak: controller {peak}, target {target_peak}");
         assert_eq!(step_peak, 7);
@@ -723,6 +748,11 @@ fn c46_drive_keys(label: &str, keys: &[(u64, i8)], first_answer_ms: u64, answer_
 #[test]
 fn c46_two_second_hold_uses_the_receipts_without_fulls() {
     c46_drive_keys("two-second hold", &(0..40).map(|index| (index * 50, -1)).collect::<Vec<_>>(), 10, 10, 2_500);
+}
+
+#[test]
+fn c48_sound_notices_alongside_a_held_key_fit_the_relay_limit() {
+    c46_drive_keys("held keys and sound", &(0..40).map(|index| (index * 50, -1)).collect::<Vec<_>>(), 10, 10, 2_500);
 }
 
 #[test]

@@ -1,0 +1,192 @@
+//! Optional player facts are display evidence, outside command and judge state.
+
+use super::*;
+
+pub(super) const PLAYER_BITS: u64 = APPLIED_SONG | APPLIED_SOUND;
+pub(super) const LEGACY_BITS: u64 = APPLIED_VOLUME | APPLIED_STEPS;
+const SOUND_NOTICE_MS: u64 = 1_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemotePlayerFacts {
+    pub song: Option<String>,
+    pub sound: Option<SoundSample>,
+    pub heard_ms: u64,
+}
+
+#[derive(Debug)]
+struct Fact<T> {
+    version: Against,
+    serial: u64,
+    value: Option<T>,
+    heard_ms: u64,
+}
+
+impl<T> Fact<T> {
+    fn accept(slot: &mut Option<Self>, version: Against, serial: u64, value: Option<T>, heard_ms: u64) -> bool {
+        if slot.as_ref().is_some_and(|previous| {
+            serial <= previous.serial || player_order(version) < player_order(previous.version)
+        }) {
+            return false;
+        }
+        *slot = Some(Self { version, serial, value, heard_ms });
+        true
+    }
+
+    fn at(&self, version: Against, now_ms: u64) -> bool {
+        player_order(self.version) == player_order(version) && now_ms.saturating_sub(self.heard_ms) < FRESH_MS
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct PlayerFacts {
+    song: Option<Fact<String>>,
+    sound: Option<Fact<SoundSample>>,
+    sent_sound: Option<SoundStatus>,
+    last_sound_notice: Option<u64>,
+}
+
+impl Peer {
+    pub(super) fn observed_player_facts(&self, version: Against, now_ms: u64) -> RemotePlayerFacts {
+        let sound = self.player_facts.sound.as_ref().filter(|fact| fact.at(version, now_ms));
+        RemotePlayerFacts {
+            song: self.player_facts.song.as_ref().filter(|fact| fact.at(version, now_ms)).and_then(|fact| fact.value.clone()),
+            sound: sound.and_then(|fact| fact.value),
+            heard_ms: sound.map_or(now_ms, |fact| fact.heard_ms),
+        }
+    }
+
+    pub(super) fn sound_about(&self, version: Against, now_ms: u64, title: &str) -> Option<String> {
+        Some(self.observed_sound(version, now_ms)?.status.about(title))
+    }
+
+    pub(super) fn observed_sound(&self, version: Against, now_ms: u64) -> Option<SoundSample> {
+        self.player_facts.sound.as_ref().filter(|fact| fact.at(version, now_ms))?.value
+    }
+
+    pub(super) fn sent_player_facts(&mut self, player: Option<&PlayerApplied>, now_ms: u64) {
+        let Some(player) = player else { return };
+        if let Some(sound) = player.sound {
+            self.player_facts.sent_sound = sound;
+        }
+        if player.sound_notice {
+            self.player_facts.last_sound_notice = Some(now_ms);
+        }
+    }
+
+    fn sound_due(&self, sound: SoundStatus, now_ms: u64) -> bool {
+        self.applied.serving & APPLIED_SOUND != 0
+            && self.player_facts.sent_sound != Some(sound)
+            && self.player_facts.last_sound_notice.is_none_or(|last| now_ms >= last.saturating_add(SOUND_NOTICE_MS))
+    }
+}
+
+impl LiveDevice {
+    /// Enable after the adapter can supply the current song ID and use it for art.
+    pub fn enable_applied_song(&mut self) {
+        self.player_bits |= APPLIED_SONG;
+    }
+
+    /// Enable after the adapter can supply and render actual output status.
+    pub fn enable_applied_sound(&mut self) {
+        self.player_bits |= APPLIED_SOUND;
+    }
+
+    pub(super) fn enabled_player_bits(&self) -> u64 {
+        self.player_bits
+    }
+
+    pub(super) fn make_player_facts(&mut self, bits: u64, mask: Option<u64>, transition: Option<SoundSample>, turn: &LiveTurn<'_>) -> Option<PlayerApplied> {
+        let bits = bits & PLAYER_BITS;
+        if bits == 0 {
+            return None;
+        }
+        let song = (bits & APPLIED_SONG != 0).then(|| turn.player.applied_song().filter(|id| id_ok(id)));
+        let sound = (bits & APPLIED_SOUND != 0).then(|| transition.or_else(|| turn.player.applied_sound()));
+        self.player_sample = self.player_sample.checked_add(1)?;
+        Some(PlayerApplied {
+            state_sample: self.player_sample, mask, song,
+            sound: sound.map(|sample| sample.map(|sample| sample.status)),
+            position_ms: sound.flatten().and_then(|sample| sample.position_ms),
+            sound_notice: transition.is_some(),
+        })
+    }
+
+    pub(super) fn serve_player_facts(&mut self, target: LivePeer, turn: &LiveTurn<'_>) -> Option<PlayerApplied> {
+        if !self.authorized(target, turn) {
+            return None;
+        }
+        self.make_player_facts(self.peer(target)?.applied.serving, None, None, turn)
+    }
+
+    /// Called on player turns after ordinary sends. The current sound replaces any queued
+    /// transition. A Full, result or ordinary notice already sent with it satisfies the update.
+    pub fn publish_sound(&mut self, nonce: impl FnMut() -> Option<Nonce>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        let mut nonce = nonce;
+        if self.enabled_player_bits() & APPLIED_SOUND == 0 {
+            return Vec::new();
+        }
+        if !self.session.as_ref().is_some_and(|session| session.peers.iter().any(|(place, peer)|
+            peer.applied.serving & APPLIED_SOUND != 0 && (turn.authorized)(LivePeer {
+                line: session.line, place: *place, device: peer.device,
+            }, turn.now_ms)
+        )) {
+            return Vec::new();
+        }
+        let Some(sound) = turn.player.applied_sound() else { return Vec::new() };
+        let Some(session) = &self.session else { return Vec::new() };
+        let targets: Vec<_> = session.peers.iter().filter_map(|(place, peer)| {
+            peer.sound_due(sound.status, turn.now_ms).then_some(LivePeer {
+                line: session.line, place: *place, device: peer.device,
+            })
+        }).collect();
+        targets.into_iter().filter_map(|target| {
+            if !self.authorized(target, turn) {
+                return None;
+            }
+            let serving = self.peer(target)?.applied.serving;
+            let mut state = self.state(Want::Brief, turn);
+            state.player_applied = Some(self.make_player_facts(serving, None, Some(sound), turn)?);
+            let packet = send(target, nonce()?, PeerKind::State, None, state.payload()?);
+            self.peer_mut(target)?.sent_player_facts(state.player_applied.as_ref(), turn.now_ms);
+            Some(packet)
+        }).collect()
+    }
+
+    /// Render only facts for the currently displayed player version at an authorized place.
+    pub fn remote_player_facts(&self, id: LivePeer, version: Against, now_ms: u64,
+        authorized: &dyn Fn(LivePeer, u64) -> bool) -> RemotePlayerFacts
+    {
+        if !authorized(id, now_ms) {
+            return RemotePlayerFacts::default();
+        }
+        self.peer(id).map_or_else(RemotePlayerFacts::default, |peer| peer.observed_player_facts(version, now_ms))
+    }
+
+    pub(super) fn observe_player_facts(&mut self, id: LivePeer, state: &LiveState, turn: &LiveTurn<'_>) {
+        if state.speaks != self.speaks() || !self.authorized(id, turn) {
+            return;
+        }
+        let Some(extra) = &state.player_applied else { return };
+        let Some(peer) = self.peer_mut(id) else { return };
+        let version = state.against;
+        let oldest = peer.last_state().map(|last| last.against).into_iter()
+            .chain(peer.display.as_ref().map(|display| display.against)).map(player_order).max();
+        if oldest.is_some_and(|latest| player_order(version) < latest) {
+            return;
+        }
+        let serial = extra.state_sample;
+        if peer.applied.confirmed_bit(APPLIED_SONG) && let Some(song) = &extra.song {
+            Fact::accept(&mut peer.player_facts.song, version, serial, song.clone(), turn.now_ms);
+        }
+        if peer.applied.confirmed_bit(APPLIED_SOUND) && let Some(sound) = extra.sound {
+            let sample = sound.map(|status| SoundSample { status, position_ms: extra.position_ms });
+            let accepted = Fact::accept(&mut peer.player_facts.sound, version, serial, sample, turn.now_ms);
+            if accepted && extra.sound_notice && sample.is_some()
+                && oldest.is_none_or(|prior| player_order(version) > prior)
+            {
+                // Display the newer song without treating the transition as command evidence.
+                peer.remember_display(id, state, turn.now_ms, state.speaks, true);
+            }
+        }
+    }
+}

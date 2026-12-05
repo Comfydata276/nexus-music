@@ -6,6 +6,8 @@ use crate::nexus::line::Payload;
 
 const LIVE_OVERHEAD: usize = 64;
 pub(crate) const APPLIED_VOLUME: u64 = 1;
+pub(crate) const APPLIED_SONG: u64 = 1 << 1;
+pub(crate) const APPLIED_SOUND: u64 = 1 << 2;
 pub(crate) const APPLIED_STEPS: u64 = 1 << 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -113,6 +115,91 @@ impl AppliedState {
     }
 }
 
+/// What the target's audio is doing for its current start or resume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundStatus {
+    Paused,
+    Starting,
+    Buffering,
+    Playing,
+    Stalled,
+}
+
+impl SoundStatus {
+    pub fn play_wanted(self, legacy: bool) -> bool {
+        match self {
+            Self::Starting | Self::Buffering | Self::Playing => true,
+            Self::Paused => false,
+            Self::Stalled => legacy,
+        }
+    }
+
+    pub fn about(self, title: &str) -> String {
+        match self.words() {
+            Some(words) if !title.is_empty() => format!("{words} · {title}"),
+            Some(words) => words.into(),
+            None if title.is_empty() => "Nothing playing".into(),
+            None if self == Self::Playing => format!("Playing {title}"),
+            None => format!("Paused on {title}"),
+        }
+    }
+
+    pub fn words(self) -> Option<&'static str> {
+        match self {
+            Self::Starting => Some("Starting…"),
+            Self::Buffering => Some("Buffering…"),
+            Self::Stalled => Some("Playback stalled"),
+            Self::Paused | Self::Playing => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoundSample {
+    pub status: SoundStatus,
+    pub position_ms: Option<u32>,
+}
+
+/// Independent of the legacy volume serial and its reader.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct PlayerApplied {
+    pub state_sample: u64,
+    #[serde(skip)]
+    pub mask: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub song: Option<Option<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<Option<SoundStatus>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sound_notice: bool,
+}
+
+impl PlayerApplied {
+    fn read(value: &Value) -> Option<Self> {
+        let fields = value.as_object()?;
+        let state_sample = fields.get("state_sample")?.as_u64().filter(|n| *n != 0)?;
+        let song = match fields.get("song") {
+            Some(Value::Null) => Some(None),
+            Some(Value::String(id)) if id_ok(id) => Some(Some(id.clone())),
+            _ => None,
+        };
+        let sound = match fields.get("sound") {
+            Some(Value::Null) => Some(None),
+            Some(value) => serde_json::from_value::<SoundStatus>(value.clone()).ok().map(Some),
+            None => None,
+        };
+        Some(Self {
+            state_sample, song, sound,
+            mask: fields.get("mask").and_then(Value::as_u64),
+            position_ms: fields.get("position_ms").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()),
+            sound_notice: fields.get("sound_notice").and_then(Value::as_bool) == Some(true),
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct LiveState {
     pub speaks: u64,
@@ -134,6 +221,8 @@ pub struct LiveState {
     pub intends: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied: Option<AppliedState>,
+    #[serde(skip)]
+    pub(crate) player_applied: Option<PlayerApplied>,
 }
 
 impl LiveState {
@@ -163,6 +252,16 @@ impl LiveState {
         }
         if let Some(applied) = self.applied {
             value["applied"] = json!(applied);
+        }
+        if let Some(player) = &self.player_applied {
+            let mut extension = value.get("applied").and_then(Value::as_object).cloned().unwrap_or_default();
+            if let Some(mask) = player.mask {
+                extension.insert("mask".into(), json!(mask));
+            }
+            if let Value::Object(facts) = json!(player) {
+                extension.extend(facts);
+            }
+            value["applied"] = Value::Object(extension);
         }
         value
     }
@@ -217,6 +316,7 @@ impl LiveState {
             can_start: fields.get("can_start").and_then(Value::as_bool),
             intends: fields.get("intends").and_then(Value::as_bool),
             applied: fields.get("applied").map(|value| AppliedState::read(value).unwrap_or(AppliedState::Invalid)),
+            player_applied: fields.get("applied").and_then(PlayerApplied::read),
         })
     }
 }

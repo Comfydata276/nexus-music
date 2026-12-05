@@ -975,7 +975,12 @@ impl LiveDevice {
                 let same = fresh.is_some_and(|heard| heard.state.speaks == self.speaks());
                 let update = fresh.filter(|_| !same)
                     .map_or_else(String::new, |heard| words::update_to_control(&peer.name, heard.state.speaks, self.here, false));
-                let about = fresh.map_or_else(String::new, |heard| words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000));
+                let sound_about = peer.display.as_ref().filter(|display|
+                    live && fresh.is_none_or(|heard| !heard.state.busy
+                        && player_order(display.against) >= player_order(heard.state.against)))
+                    .and_then(|display| peer.sound_about(display.against, now_ms, &display.summary.title));
+                let about = sound_about.unwrap_or_else(|| fresh.map_or_else(String::new,
+                    |heard| words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000)));
                 let moving = self.host.as_ref().and_then(|side| side.moving_to.get())
                     .is_some_and(|(device, _, until)| device == peer.device && now_ms < until);
                 let row = HostRow { peer: id, name: peer.device_name.clone(), about, tappable: false, moving, update };

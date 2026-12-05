@@ -13,9 +13,9 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::Command,
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressRefusalReason, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressRefusalReason, RemotePlayerFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
-    message::{Entry, Full, Handed, LiveAsk, Want},
+    message::{Entry, Full, Handed, LiveAsk, SoundSample, SoundStatus, Want},
     news::News,
     moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
     rule::Waiting,
@@ -225,13 +225,18 @@ use nexus_core::link::notice::{NoteDo, Notes, Said};
 impl Link {
     pub(crate) fn new() -> Self {
         Self {
-            device: enabled().then(|| LinkDevice::new(if one_host() {
-                LiveDevice::one_host(Here::Pc, seed())
-            } else {
-                let mut device = LiveDevice::new(Here::Pc);
-                device.enable_volume_steps();
-                device
-            })),
+            device: enabled().then(|| {
+                let mut device = if one_host() {
+                    LiveDevice::one_host(Here::Pc, seed())
+                } else {
+                    let mut device = LiveDevice::new(Here::Pc);
+                    device.enable_volume_steps();
+                    device
+                };
+                device.enable_applied_song();
+                device.enable_applied_sound();
+                LinkDevice::new(device)
+            }),
             caught: Cell::new(0),
             shown: RefCell::default(),
             shown_summary: RefCell::default(),
@@ -472,9 +477,11 @@ impl Controller {
             let mut effects = device.poll(nonce(), turn);
             let looks = due_looks(device, turn);
             if looks.is_empty() && effects.is_empty() {
-                return self.link_news(device, turn);
+                effects.extend(self.link_news(device, turn));
+            } else {
+                effects.extend(looks);
             }
-            effects.extend(looks);
+            effects.extend(device.publish_sound(nonce, turn));
             effects
         });
         if one_host() {
@@ -686,6 +693,12 @@ impl Controller {
     }
 
     fn link_press_view(self: &Rc<Self>, view: Option<&RemoteView>, press: Press) {
+        let linked = self.ui.global::<ui::Linked>();
+        let press = match press {
+            Press::Toggle if linked.get_applied_sound_known() =>
+                Press::Play(!self.ui.global::<ui::Player>().get_playing()),
+            press => press,
+        };
         if one_host() {
             let summary = self.link.shown_summary.borrow().clone();
             return self.link_user_host_press(host_press_name(press), |device, turn, nonce| {
@@ -1219,6 +1232,18 @@ impl Controller {
             let steering = selected.is_some_and(|peer| authorized(peer, now_ms));
             (view, summary, steering)
         };
+        let facts = if steering && !host_view.as_ref().is_some_and(|host| host.dim) {
+            let painted = summary.as_ref().map(|summary| (summary.peer, summary.against))
+                .or_else(|| view.as_ref().filter(|view| !view.stale).map(|view| (view.peer, view.against)));
+            painted.filter(|(peer, _)| Some(*peer) == selected)
+                .map_or_else(RemotePlayerFacts::default, |(peer, version)|
+                    device.borrow().remote_player_facts(peer, version, now_ms, &authorized))
+        } else {
+            RemotePlayerFacts::default()
+        };
+        let sound_words = facts.sound.and_then(|sound| sound.status.words()).unwrap_or_default();
+        global.set_remote_sound(sound_words.into());
+        global.set_applied_sound_known(facts.sound.is_some());
         let device_name = selection.as_ref().map(|selection| {
             let device = selected.or_else(|| view.as_ref().map(|view| view.peer));
             let duplicate = device.map(|peer| detail(peer.device.get(), selection))
@@ -1270,7 +1295,10 @@ impl Controller {
             global.set_transport_waiting("".into());
             global.set_steering_status("".into());
             global.set_can_set_volume(!steering || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume));
-            self.show_link_rest(view, summary, None, now_ms, steering, before);
+            if !sound_words.is_empty() && let Some(name) = host_view.as_ref().and_then(|host| host.host_name.as_deref()) {
+                global.set_device_line(format!("{name} · {sound_words}").into());
+            }
+            self.show_link_rest(view, summary, None, facts, now_ms, steering, before);
             self.sync_mini_link();
             return;
         }
@@ -1281,7 +1309,12 @@ impl Controller {
         global.set_stale(stale);
         global.set_awaiting_full(steering && summary.is_none() && view.is_none());
         global.set_partial(summary.is_some());
-        global.set_steering_summary(summary.as_ref().map_or_else(String::new, SteeringSummary::about).into());
+        let summary_words = match (summary.as_ref(), facts.sound) {
+            (Some(summary), Some(sound)) => sound.status.about(&summary.title),
+            (Some(summary), None) => summary.about(),
+            (None, _) => sound_words.into(),
+        };
+        global.set_steering_summary(summary_words.into());
         global.set_play_here_waiting(steering_words.play_here.into());
         global.set_transport_waiting(steering_words.transport.into());
         global.set_steering_status(steering_words.status.into());
@@ -1289,12 +1322,12 @@ impl Controller {
             || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume),
             |(_, can_set)| can_set,
         ));
-        self.show_link_rest(view, summary, measured_volume.map(|(level, _)| level), now_ms, steering, before);
+        self.show_link_rest(view, summary, measured_volume.map(|(level, _)| level), facts, now_ms, steering, before);
     }
 
-    fn show_link_rest(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, volume: Option<f64>, now_ms: u64, steering: bool, before: bool) {
+    fn show_link_rest(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, volume: Option<f64>, facts: RemotePlayerFacts, now_ms: u64, steering: bool, before: bool) {
         if steering {
-            self.show_link_player(view, summary, volume, now_ms, before);
+            self.show_link_player(view, summary, volume, facts, now_ms, before);
         } else if before {
             self.bump_link_queue_revision();
             self.link.shown.borrow_mut().take();
@@ -1450,7 +1483,7 @@ impl Controller {
         }
     }
 
-    fn show_link_player(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, volume: Option<f64>, now_ms: u64, was_steering: bool) {
+    fn show_link_player(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, volume: Option<f64>, facts: RemotePlayerFacts, now_ms: u64, was_steering: bool) {
         let (track_changed, queue_changed) = {
             let mut shown = self.link.shown.borrow_mut();
             let previous = shown.as_ref().map(|view| (view.peer, view.against.queue_number));
@@ -1463,7 +1496,9 @@ impl Controller {
             let old_full = shown.as_ref().filter(|_| old_summary.is_none()).map(|view| &view.player.full);
             let new_full = view.as_ref().filter(|_| summary.is_none()).map(|view| &view.player.full);
             let (track_changed, queue_changed) = changed_link_rows(old_full, new_full);
-            let track_changed = track_changed || summary_track(old_summary.as_ref()) != summary_track(summary.as_ref());
+            let cover_changed = summary.is_some()
+                && self.ui.global::<ui::Player>().get_track().cover.as_str() != facts.song.as_deref().unwrap_or_default();
+            let track_changed = track_changed || cover_changed || summary_track(old_summary.as_ref()) != summary_track(summary.as_ref());
             let old_view = shown.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
             let new_view = view.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
             if old_view != new_view || track_changed || queue_changed {
@@ -1475,12 +1510,22 @@ impl Controller {
         let shown = self.link.shown.borrow();
         let view = shown.as_ref().filter(|_| summary.is_none()).map(|view| &view.player);
         let player = self.ui.global::<ui::Player>();
-        let playing = summary.as_ref().map_or_else(|| view.is_some_and(|view| view.playing), |summary| summary.playing);
+        let legacy_playing = summary.as_ref().map_or_else(|| view.is_some_and(|view| view.playing), |summary| summary.playing);
+        let playing = facts.sound.map_or(legacy_playing, |sample| sample.status.play_wanted(legacy_playing));
         #[cfg(windows)]
-        let confirmed_playing = summary.as_ref().map_or_else(
+        let confirmed_playing = facts.sound.map_or_else(|| summary.as_ref().map_or_else(
             || shown.as_ref().is_some_and(|view| view.confirmed_playing), |summary| summary.playing,
-        );
-        let position = view.map_or(0.0, |view| view.position(now_ms));
+        ), |sound| sound.status == SoundStatus::Playing);
+        let position = view.map_or(0.0, |view| {
+            let Some(sound) = facts.sound else { return view.position(now_ms) };
+            let sampled = sound.position_ms.map_or_else(|| view.position(facts.heard_ms), |ms| f64::from(ms) / 1000.0);
+            let advance = if sound.status == SoundStatus::Playing {
+                now_ms.saturating_sub(facts.heard_ms) as f64 / 1000.0
+            } else {
+                0.0
+            };
+            (sampled + advance).min(view.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration)))
+        });
         let full = view.map(|view| &view.full);
         let playing_changed = player.get_playing() != playing;
         self.show_playing(playing);
@@ -1496,7 +1541,10 @@ impl Controller {
         if track_changed {
             let song = full.and_then(|full| full.now.as_ref()).map(song_of);
             let track = match &summary {
-                Some(summary) => ui::Track { title: summary.title.as_str().into(), artist: summary.artist.as_str().into(), ..Default::default() },
+                Some(summary) => ui::Track {
+                    title: summary.title.as_str().into(), artist: summary.artist.as_str().into(),
+                    cover: facts.song.as_deref().unwrap_or_default().into(), ..Default::default()
+                },
                 None => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
             };
             player.set_has_track(song.is_some() || summary.as_ref().is_some_and(|summary| !summary.title.is_empty()));
@@ -1764,6 +1812,14 @@ impl LivePlayer for Player<'_> {
             title: pb.current().map_or_else(String::new, |song| song.title.clone()),
             artist: pb.current().map_or_else(String::new, |song| song.artist_label().to_owned()),
         }
+    }
+
+    fn applied_song(&self) -> Option<String> {
+        self.ctl.playback.borrow().current().map(|song| song.id.clone())
+    }
+
+    fn applied_sound(&self) -> Option<SoundSample> {
+        self.ctl.link_sound()
     }
 
     fn full(&self) -> Full {

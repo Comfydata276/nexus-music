@@ -1184,6 +1184,7 @@ impl Controller {
         mini.set_steering(if following { linked.get_steering() } else { "".into() });
         mini.set_awaiting_full(following && linked.get_awaiting_full());
         mini.set_transport_waiting(if following { linked.get_transport_waiting() } else { "".into() });
+        mini.set_remote_sound(if following { linked.get_remote_sound() } else { "".into() });
         mini.set_following_host(following && linked.get_following_host());
         mini.set_held_reason(if following { linked.get_held_reason() } else { "".into() });
         mini.set_host_trouble(if following { linked.get_trouble() } else { "".into() });

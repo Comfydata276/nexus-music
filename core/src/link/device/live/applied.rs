@@ -1,7 +1,7 @@
 //! Steer capabilities and volume evidence for the life of a peer place.
 
 use super::{AskId, player_order};
-use crate::link::message::{APPLIED_STEPS, APPLIED_VOLUME, AppliedState, Against};
+use crate::link::message::{APPLIED_STEPS, APPLIED_VOLUME, Against};
 
 #[derive(Debug, Default)]
 enum Support {
@@ -21,9 +21,9 @@ pub(super) struct AppliedVolume {
 }
 
 impl AppliedVolume {
-    pub fn offer_mask(&self, steps: bool) -> u64 {
+    pub fn offer_mask(&self, enabled: u64) -> u64 {
         if matches!(self.support, Support::Unclassified) {
-            APPLIED_VOLUME | if steps { APPLIED_STEPS } else { 0 }
+            enabled
         } else {
             0
         }
@@ -38,19 +38,20 @@ impl AppliedVolume {
     }
 
     pub fn confirmed(&self) -> bool {
-        matches!(self.support, Support::Classified(mask) if mask & APPLIED_VOLUME != 0)
+        self.confirmed_bit(APPLIED_VOLUME)
+    }
+
+    pub fn confirmed_bit(&self, bit: u64) -> bool {
+        matches!(self.support, Support::Classified(mask) if mask & bit != 0)
     }
 
     /// An otherwise valid answer classifies the place even after its read slot expires.
-    pub fn classify(&mut self, id: AskId, applied: Option<AppliedState>) -> bool {
+    pub fn classify(&mut self, id: AskId, answer: u64) -> bool {
         let Support::Offered { id: offered, mask } = self.support else { return false };
         if id != offered {
             return false;
         }
-        let accepted = match applied {
-            Some(AppliedState::Confirmed { mask: answer, .. }) => answer & mask,
-            _ => 0,
-        };
+        let accepted = answer & mask;
         self.support = Support::Classified(accepted);
         accepted & APPLIED_VOLUME != 0
     }

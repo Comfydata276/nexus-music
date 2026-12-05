@@ -10,7 +10,7 @@ use crate::{
         bind::{MarkedPeer, PeerPayload},
         command::{Adopt, Command, MOST_ADDED, MOST_STEP_NOTCHES, id_ok},
         host::{Mode, Pressed as HostPress, Reply, Route},
-        message::{APPLIED_STEPS, APPLIED_VOLUME, Against, AppliedState, At, Full, Handed, LiveAnswer, LiveAsk, LiveState, SPEAKS, Want, Why},
+        message::{APPLIED_SONG, APPLIED_SOUND, APPLIED_STEPS, APPLIED_VOLUME, Against, AppliedState, At, Full, Handed, LiveAnswer, LiveAsk, LiveState, PlayerApplied, SPEAKS, SoundSample, SoundStatus, Want, Why},
         moving::{Adopted, Adopting, Gave, Giving, MOVE_MS, MarkKey, MarkRequest, MarkResult, PlayerVersion, START_MS, Taking, Took},
         rule::{AskWindow, OPEN_MS, Reservation, Rule, SeenAsk, Waiting},
         steer::{MOST_PRESSED, Outcome, Wait},
@@ -28,6 +28,9 @@ use crate::{
 
 mod applied;
 use applied::AppliedVolume;
+mod player_facts;
+use player_facts::{LEGACY_BITS, PLAYER_BITS, PlayerFacts};
+pub use player_facts::RemotePlayerFacts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct LivePeer {
@@ -74,6 +77,8 @@ pub trait LivePlayer {
     fn queue_revision(&self) -> Option<u64> { None }
     /// Effective output level after applying a volume command on the player turn.
     fn applied_volume(&self) -> Option<f64> { None }
+    fn applied_song(&self) -> Option<String> { None }
+    fn applied_sound(&self) -> Option<SoundSample> { None }
     /// Apply the same signed notches as the target’s own volume keys.
     fn apply_volume_step(&mut self, _count: i8) -> Carried { Carried::Refused }
     fn handed(&self) -> Handed;
@@ -272,6 +277,7 @@ struct Peer {
     device_name: String,
     name: String,
     applied: AppliedVolume,
+    player_facts: PlayerFacts,
     incoming: AskWindow,
     incoming_reads: AskWindow,
     last_sent: u64,
@@ -709,6 +715,8 @@ pub struct LiveDevice {
     press_outcomes: PressOutcomes,
     look_clock_ms: u64,
     applied_serial: Option<u64>,
+    player_sample: u64,
+    player_bits: u64,
     volume_steps: bool,
     step_credit_ms: u64,
 }
@@ -792,7 +800,7 @@ impl LiveDevice {
             here, rule: Rule::default(), session: None, newest_line: None,
             selection: None, pending: None, adoption: None, pull: None,
             loaded_pull: None, mark: None, last_mark: 0,
-            mode: Mode::Steer, host: None, said: Default::default(), retired_refusals: VecDeque::new(), press_outcomes: PressOutcomes::default(), look_clock_ms: 0, applied_serial: None,
+            mode: Mode::Steer, host: None, said: Default::default(), retired_refusals: VecDeque::new(), press_outcomes: PressOutcomes::default(), look_clock_ms: 0, applied_serial: None, player_sample: 0, player_bits: 0,
             volume_steps: false, step_credit_ms: 0, queue_versions: None,
         }
     }
@@ -1242,20 +1250,27 @@ impl LiveDevice {
                 let (known_generation, known_queue, _) = state_order(display.against);
                 (generation, queue) >= (known_generation, known_queue)
             }));
+            let described = fresh.map(|heard| (heard.state.against, heard.state.playing))
+                .or_else(|| summary.map(|summary| (summary.against, summary.playing)));
+            let playing = described.is_some_and(|(version, playing)|
+                peer.observed_sound(version, now_ms).map_or(playing, |sound| sound.status.play_wanted(playing)));
             LiveRow {
                 peer: id,
                 name: peer.device_name.clone(),
                 about: if let Some(heard) = fresh {
-                    words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000)
+                    let state = &heard.state;
+                    (!state.busy && state.steering.is_empty()).then(||
+                        peer.sound_about(state.against, now_ms, &state.title)).flatten()
+                        .unwrap_or_else(|| words::live_about(state, now_ms.saturating_sub(heard.since_ms) / 1_000))
                 } else if let Some(summary) = summary {
-                    summary.about()
+                    peer.sound_about(summary.against, now_ms, &summary.title).unwrap_or_else(|| summary.about())
                 } else if live {
                     words::LOOKING_FOR_IT.into()
                 } else {
                     words::NOT_HERE.into()
                 },
                 ready: fresh.is_some_and(|heard| heard.state.speaks == self.speaks()),
-                playing: fresh.map_or_else(|| summary.is_some_and(|summary| summary.playing), |heard| heard.state.playing),
+                playing,
                 update,
             }
         }).collect()
@@ -1376,6 +1391,7 @@ impl LiveDevice {
             can_start: self.one_host_mode().then(|| turn.player.can_start()),
             intends: self.one_host_mode().then_some(facts.playing),
             applied: None,
+            player_applied: None,
         }
     }
 
@@ -1387,8 +1403,15 @@ impl LiveDevice {
         let mut state = self.state(want, turn);
         if want == Want::Brief {
             state.applied = self.served_volume(target, turn);
+            state.player_applied = self.serve_player_facts(target, turn);
         }
-        Some(send(target, nonce, PeerKind::State, None, state.payload()?))
+        let payload = state.payload().or_else(|| {
+            state.player_applied.take()?;
+            state.payload()
+        })?;
+        let packet = send(target, nonce, PeerKind::State, None, payload);
+        self.peer_mut(target)?.sent_player_facts(state.player_applied.as_ref(), turn.now_ms);
+        Some(packet)
     }
 
     pub fn receive(&mut self, marked: MarkedPeer, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
@@ -1421,7 +1444,14 @@ impl LiveDevice {
             }
             (PeerPayload::State(state), None) => {
                 if let Some(state) = state.filter(|state| state.queue.is_none()) {
-                    self.notice_state(peer, &state, turn.now_ms);
+                    if state.full.is_none() {
+                        self.observe_player_facts(peer, &state, turn);
+                    }
+                    let sound_only = state.player_applied.as_ref().is_some_and(|sample| sample.sound_notice)
+                        && self.peer(peer).is_some_and(|peer| peer.applied.confirmed_bit(APPLIED_SOUND));
+                    if !sound_only {
+                        self.notice_state(peer, &state, turn.now_ms);
+                    }
                 }
                 Vec::new()
             }
@@ -1469,28 +1499,54 @@ impl LiveDevice {
                 self.catch_up(turn);
                 let want = if want == Want::Queue && (speaks != self.speaks() || self.selection.is_some()) { Want::Brief } else { want };
                 let mut state = self.state(want, turn);
-                if want == Want::Full && speaks == SPEAKS && offer != 0 && self.applied_serial.is_some() {
-                    let volume = turn.player.applied_volume().is_some_and(|volume| (0.0..=1.0).contains(&volume));
-                    let supported = (if volume { APPLIED_VOLUME } else { 0 })
-                        | (if self.volume_steps { APPLIED_STEPS } else { 0 });
-                    let mask = offer & supported;
-                    if mask != 0 {
-                        state.applied = self.applied_sample().map(|sample| AppliedState::Confirmed { mask, sample });
+                let mut serving = 0;
+                if want == Want::Full && speaks == self.speaks() && offer != 0 && self.authorized(id.peer, turn) {
+                    let mut legacy = 0;
+                    if speaks == SPEAKS && self.applied_serial.is_some() {
+                        if turn.player.applied_volume().is_some_and(|volume| (0.0..=1.0).contains(&volume)) {
+                            legacy |= APPLIED_VOLUME;
+                        }
+                        if self.volume_steps {
+                            legacy |= APPLIED_STEPS;
+                        }
+                    }
+                    let player = offer & self.enabled_player_bits();
+                    legacy &= offer;
+                    if legacy != 0 && let Some(sample) = self.applied_sample() {
+                        state.applied = Some(AppliedState::Confirmed { mask: legacy | player, sample });
+                        serving |= legacy;
+                    }
+                    if player != 0 {
+                        state.player_applied = self.make_player_facts(player, Some(serving | player), None, turn);
+                        if state.player_applied.is_some() {
+                            serving |= player;
+                        } else if let Some(AppliedState::Confirmed { mask, .. }) = &mut state.applied {
+                            *mask = serving;
+                        }
                     }
                 }
-                if want == Want::Full && state.applied.is_none() {
+                if want == Want::Full && state.applied.is_none() && state.player_applied.is_none() {
                     state.applied = self.served_volume(id.peer, turn);
                 }
-                let payload = state.payload();
-                let confirmed = payload.is_some().then_some(state.applied).flatten();
+                if want == Want::Full && serving == 0 {
+                    state.player_applied = self.serve_player_facts(id.peer, turn);
+                }
+                let mut payload = state.payload();
+                if payload.is_none() && state.player_applied.take().is_some() {
+                    serving &= LEGACY_BITS;
+                    if let Some(AppliedState::Confirmed { mask, .. }) = &mut state.applied {
+                        *mask = serving;
+                    }
+                    payload = state.payload();
+                }
+                let confirmed = if payload.is_some() { serving } else { 0 };
                 let answer = payload.or_else(|| LiveAnswer::Refused(Why::Cannot).payload());
                 if let Some(answer) = answer
                     && let Some(peer) = self.peer_mut(id.peer)
                     && peer.incoming_reads.answer(id.number, id.nonce, answer.clone())
                 {
-                    if let Some(AppliedState::Confirmed { mask, .. }) = confirmed {
-                        peer.applied.serving |= mask;
-                    }
+                    peer.applied.serving |= confirmed;
+                    peer.sent_player_facts(state.player_applied.as_ref(), turn.now_ms);
                     out.push(answer_to(id, answer));
                 }
             }
@@ -1555,10 +1611,12 @@ impl LiveDevice {
         }
     }
 
-    fn cache_reply(&mut self, id: AskId, answer: Payload, out: &mut Vec<LiveEffect>) {
+    fn cache_reply(&mut self, id: AskId, answer: Payload, out: &mut Vec<LiveEffect>) -> bool {
         if self.peer_mut(id.peer).is_some_and(|peer| peer.incoming.answer(id.number, id.nonce, answer.clone())) {
             out.push(answer_to(id, answer));
+            return true;
         }
+        false
     }
 
     fn reply(&mut self, id: AskId, answer: LiveAnswer, out: &mut Vec<LiveEffect>) {
@@ -1568,8 +1626,25 @@ impl LiveDevice {
     }
 
     fn reply_with_state(&mut self, id: AskId, answer: LiveAnswer, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
-        if let Some(payload) = answer.encode(Some(&self.state(Want::Brief, turn))) {
-            self.cache_reply(id, payload, out);
+        let mut state = self.state(Want::Brief, turn);
+        if matches!(answer, LiveAnswer::Changed | LiveAnswer::Done | LiveAnswer::AlreadySo | LiveAnswer::Added(_)) {
+            state.player_applied = self.serve_player_facts(id.peer, turn);
+        }
+        self.reply_sample(id, answer, state, turn.now_ms, out);
+    }
+
+    fn reply_sample(&mut self, id: AskId, answer: LiveAnswer, mut state: LiveState, now_ms: u64, out: &mut Vec<LiveEffect>) {
+        let mut payload = answer.encode(Some(&state));
+        if state.player_applied.is_some() && payload.as_ref().is_none_or(|payload|
+            payload.bytes().len() > crate::link::message::MOST_BRIEF)
+        {
+            state.player_applied = None;
+            payload = answer.encode(Some(&state));
+        }
+        if let Some(payload) = payload && self.cache_reply(id, payload, out)
+            && let Some(peer) = self.peer_mut(id.peer)
+        {
+            peer.sent_player_facts(state.player_applied.as_ref(), now_ms);
         }
     }
 
@@ -1668,9 +1743,8 @@ impl LiveDevice {
             if command.is_volume() && matches!(result, LiveAnswer::Changed | LiveAnswer::AlreadySo) {
                 let mut state = self.state(Want::Brief, turn);
                 state.applied = self.served_volume(id.peer, turn);
-                if let Some(payload) = result.encode(Some(&state)) {
-                    self.cache_reply(id, payload, &mut out);
-                }
+                state.player_applied = self.serve_player_facts(id.peer, turn);
+                self.reply_sample(id, result, state, turn.now_ms, &mut out);
             } else {
                 self.reply_with_state(id, result, turn, &mut out);
             }
@@ -2329,9 +2403,10 @@ impl LiveDevice {
         }
         let speaks = self.speaks();
         let steer = !self.one_host_mode();
-        let offer = self.applied_serial.is_some() && self.selected_peer() == Some(target)
-            && matches!(ask, LiveAsk::Look(Want::Full));
-        let steps = self.volume_steps;
+        let offer = self.selected_peer() == Some(target) && matches!(ask, LiveAsk::Look(Want::Full));
+        let enabled = self.enabled_player_bits()
+            | if self.applied_serial.is_some() { APPLIED_VOLUME } else { 0 }
+            | if self.volume_steps { APPLIED_STEPS } else { 0 };
         let step = matches!(&ask, LiveAsk::Do { command, .. } if command.is_volume_step());
         let step_send_at = self.step_send_at();
         let selected = self.selected_peer() == Some(target);
@@ -2339,7 +2414,7 @@ impl LiveDevice {
         if step && (!selected || !peer.applied.steps_confirmed() || turn.now_ms < step_send_at) {
             return Err(PressRefusalReason::RouteUnavailable);
         }
-        let offered_applied = if offer { peer.applied.offer_mask(steps) } else { 0 };
+        let offered_applied = if offer { peer.applied.offer_mask(enabled) } else { 0 };
         let await_volume = peer.applied.confirmed()
             && matches!(&ask, LiveAsk::Do { command, .. } if command.is_volume());
         let fills_press = steer && peer.outgoing.is_none() && peer.pressed.front().is_some_and(|press| {
@@ -2698,11 +2773,18 @@ impl LiveDevice {
     }
 
     fn receive_answer(&mut self, id: AskId, answer: Option<LiveAnswer>, state: Option<LiveState>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+        let speaks = self.speaks();
         let confirmed_offer = if answer.is_none()
             && let Some(state) = state.as_ref().filter(|state| state.full.is_some() && state.queue.is_none())
             && let Some(peer) = self.peer_mut(id.peer)
         {
-            peer.applied.classify(id, state.applied.filter(|_| state.speaks == SPEAKS))
+            let legacy = match state.applied {
+                Some(AppliedState::Confirmed { mask, .. }) if state.speaks == SPEAKS => mask & LEGACY_BITS,
+                _ => 0,
+            };
+            let player = state.player_applied.as_ref().and_then(|sample| sample.mask)
+                .filter(|_| state.speaks == speaks).unwrap_or(0) & PLAYER_BITS;
+            peer.applied.classify(id, legacy | player)
         } else {
             false
         };
@@ -2757,6 +2839,9 @@ impl LiveDevice {
                 (Want::Brief, None, None) | (Want::Full, Some(_), None)))
             {
                 if *want == Want::Full {
+                    if state.player_applied.as_ref().is_some_and(|facts| !facts.sound_notice) {
+                        self.observe_player_facts(id.peer, &state, turn);
+                    }
                     match state.applied {
                         Some(AppliedState::Confirmed { sample, .. }) if confirmed_offer => {
                             self.observe_volume(id.peer, &state, sample, state.full.as_ref().unwrap().volume);
@@ -2849,6 +2934,9 @@ impl LiveDevice {
         let step = sent.projection.as_ref().is_some_and(|(command, _)| command.is_volume_step());
         let steered = self.selected_peer() == Some(id.peer);
         if let Some(state) = state.filter(|_| !refresh) {
+            if outcome == Outcome::Done && state.player_applied.as_ref().is_some_and(|facts| !facts.sound_notice && facts.mask.is_none()) {
+                self.observe_player_facts(id.peer, &state, turn);
+            }
             let sample = state.applied;
             // An intervening player change still fences the details. Relative
             // volume receipts can supply measurements even over that fence.
@@ -3938,7 +4026,7 @@ impl Peer {
 
     fn new(place: &line::Place) -> Self {
         Self {
-            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(),
+            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(), player_facts: PlayerFacts::default(),
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, discovery_prompted: false, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
             display: None, full_wait: None, full_delays: VecDeque::new(), unresolved: Vec::new(),

@@ -82,6 +82,7 @@ export component MiniPlayer inherits Window {
     in property <string> song;
     in property <string> artist;
     in property <string> steering;
+    in property <string> remote-sound;
     in property <bool> awaiting-full;
     in property <string> transport-waiting;
     // One-host mode: `Linked.device-line` and `Linked.dimmed`, copied in as `steering` is.
@@ -183,6 +184,7 @@ export component MiniPlayer inherits Window {
                 Text {
                     // One-host mode: the host's name in accent in place of the artist.
                     text: root.held-reason != "" ? root.held-reason : root.transport-waiting != "" ? root.transport-waiting
+                        : root.remote-sound != "" ? root.remote-sound
                         : root.device-line != "" ? root.device-line
                         : root.steering != "" ? "Steering " + root.steering : root.artist;
                     color: root.transport-waiting == "" && root.device-line != "" ? Theme.accent-bright : Theme.muted;
