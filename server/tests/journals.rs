@@ -2344,3 +2344,38 @@ fn recap_starts_with_future_facts_count_in_totals_and_overview() {
         assert_eq!(result.recent.len(), number as usize);
     }
 }
+
+#[test]
+fn a_shipped_apps_unmeasured_stop_does_not_change_the_measured_play() {
+    let mut fixture = Fixture::new("recap-downgrade-extra-stop");
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    let legacy = batch(&stamp, &[start(1, 100, 0)]);
+    assert_outcomes(send(&fixture, &who, &legacy), &legacy, &[Outcome::Taken]);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+
+    let measured = events::recap::Checkpoint {
+        start: id(1), life: stamp.life, opened: 1, position_ms: 70_000, heard_ms: Some(70_000),
+    };
+    let stop = events::recap::recovered_stop(id(1), stamp.life, 1, Some(measured), id(2), 70_100)
+        .unwrap().place(2).unwrap();
+    let raw = String::from_utf8(stop.line().unwrap()).unwrap();
+    assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[raw]), &["taken"]);
+    let before = overview(&fixture, &who, &stamp, 0, 100_000).0;
+    assert_eq!((before.starts, before.heard_ms), (1, 70_000));
+    let read_totals = || {
+        let body = fixture.stats(&who, &stamp, None);
+        let Reply::Done { result, .. } = account::read_reply::<events::StatsPage>(200, &body).unwrap()
+            else { panic!("expected listening totals"); };
+        result
+    };
+    let totals = read_totals();
+
+    // A shipped writer can see the legacy Start but cannot see its recap Stop.
+    let stop = events::end_open_start(id(1), None, id(3), 70_200).unwrap().place(3).unwrap();
+    let legacy = batch(&stamp, &[stop]);
+    assert_outcomes(send(&fixture, &who, &legacy), &legacy, &[Outcome::Taken]);
+    assert_eq!(overview(&fixture, &who, &stamp, 0, 100_000).0, before);
+    assert_eq!(read_totals(), totals);
+}
