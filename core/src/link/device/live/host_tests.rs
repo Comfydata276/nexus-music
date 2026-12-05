@@ -2101,7 +2101,7 @@ fn s37_review_pause_before_first_full_cannot_start_the_replacement_song() {
     assert!(shown.playing);
 
     assert!(sends(&follower.turn(NOW, |device, turn|
-        device.press_on_host_player(None, Some(&shown), Press::Toggle, nonce(201), turn))).is_empty());
+        device.press_on_host_player(None, Some(&shown.aim()), Press::Toggle, nonce(201), turn))).is_empty());
     host.player.current_id = "replacement";
     host.player.facts.playing = false;
     host.player.facts.sounding_queue = None;
@@ -2335,7 +2335,7 @@ fn s39_explicit_pause_does_not_wait_for_the_first_full() {
         device.ask(target, LiveAsk::Look(Want::Full), nonce(201), turn)).unwrap();
 
     let mut sent = follower.turn(NOW + 250, |device, turn|
-        device.press_on_host_player(None, Some(&shown), Press::Play(false), nonce(202), turn));
+        device.press_on_host_player(None, Some(&shown.aim()), Press::Play(false), nonce(202), turn));
     assert_eq!(sends(&sent).len(), 1, "first Full must not block an explicit Pause: {sent:?}");
     let (id, command) = work(&host.receive_at(&pc(), take_send(&mut sent), NOW + 250));
     assert_eq!(command, Command::Pause);
@@ -2437,7 +2437,7 @@ fn s39_closing_a_pc_pause_requires_first_full_and_cannot_stop_a_later_start() {
         let at = NOW + 200;
         let press = nonce(201);
         let waiting = follower.turn(at, |device, turn|
-            device.press_on_host_player(None, Some(&shown), Press::Play(false), press, turn));
+            device.press_on_host_player(None, Some(&shown.aim()), Press::Play(false), press, turn));
         assert!(sends(&waiting).is_empty(), "Windows host must wait for a Full: {waiting:?}");
 
         let mut result = look_at(&mut follower, &mut host, 202, at + 1);
@@ -2464,7 +2464,7 @@ fn s39_closing_a_phone_brief_can_admit_pause_only_while_fresh() {
         // Use the summary painted at the press, even when its playing bit has aged out.
         let shown = follower.device.host_summary(at, &|_, _| true).unwrap();
         let effects = follower.turn(at, |device, turn|
-            device.press_on_host_player(None, Some(&shown), Press::Play(false), nonce(201), turn));
+            device.press_on_host_player(None, Some(&shown.aim()), Press::Play(false), nonce(201), turn));
         assert_eq!(!sends(&effects).is_empty(), sends_pause, "Brief age {age}: {effects:?}");
     }
 }
@@ -2476,7 +2476,7 @@ fn s39_closing_an_early_pause_has_one_terminal_outcome() {
         let at = NOW + 200;
         let key = nonce(201);
         let mut sent = follower.turn(at, |device, turn|
-            device.press_on_host_player(None, Some(&shown), Press::Play(false), key, turn));
+            device.press_on_host_player(None, Some(&shown.aim()), Press::Play(false), key, turn));
         let (id, command) = work(&host.receive_at(&pc(), take_send(&mut sent), at + 1));
         assert_eq!(command, Command::Pause);
         host.player.refuse_stop = expected == Some(LiveAnswer::Refused(Why::Cannot));
@@ -2527,7 +2527,7 @@ fn s39_closing_pause_releases_a_reserved_first_full_before_sending() {
         device.ask(target, LiveAsk::Look(Want::Full), look, turn)).is_none());
     let pause = nonce(202);
     let effects = follower.turn(NOW + 1, |device, turn|
-        device.press_on_host_player(None, Some(&shown), Press::Play(false), pause, turn));
+        device.press_on_host_player(None, Some(&shown.aim()), Press::Play(false), pause, turn));
     assert_eq!(sends(&effects).iter().map(|peer| peer.nonce).collect::<Vec<_>>(), [look, pause]);
 }
 
@@ -2568,4 +2568,122 @@ fn s39_closing_incompatible_or_stale_full_keeps_the_rail_partial() {
         let old = follower.device.host_view(at, &|_, _| true).unwrap().host_player;
         assert!(old.is_none_or(|view| !view.player.playing), "{mismatch}: do not paint Brief sound on the old Full");
     }
+}
+
+#[test]
+fn c50_full_and_summary_pause_stay_waiting_until_their_one_receipt() {
+    for summary in [false, true] {
+        let (mut host, mut follower, shown) = s39_closing_brief_pair(phone());
+        let peer = follower.device.selected_peer().unwrap();
+        let key = nonce(201);
+        let at = NOW + 20;
+        let mut effects = if summary {
+            follower.turn(at, |device, turn| device.press_on_summary(&shown.aim(), Press::Play(false), key, turn))
+        } else {
+            look_at(&mut follower, &mut host, 202, at - 1);
+            let view = follower.device.view(at, &|_, _| true).unwrap();
+            assert!(sends(&follower.turn(at, |device, turn|
+                device.press_on_host_player(Some(&view), None, Press::Play(false), key, turn))).is_empty());
+            let waiting = follower.device.press_waiting(peer, at, &|_, _| true);
+            assert_eq!(waiting, PressWaiting { pending: true, playing: Some(false) });
+            look_at(&mut follower, &mut host, 203, at + 1)
+        };
+        let waiting = follower.device.press_waiting(peer, at + 2, &|_, _| true);
+        assert_eq!(waiting, PressWaiting { pending: true, playing: Some(false) });
+        let published = follower.device.host_view(at + 2, &|_, _| true).unwrap();
+        assert_eq!(published.playing_on.unwrap().about, words::WAITING_FOR_DEVICE);
+        let (id, command) = work(&host.receive_at(&pc(), take_send(&mut effects), at + 3));
+        assert_eq!(command, Command::Pause);
+        let reply = take_send(&mut host.turn(at + 4, |device, turn| device.finish(id, &LibraryHere, &[], turn)));
+        let LiveEffect::Send { peer: reply, .. } = reply else { unreachable!() };
+        let receive = |follower: &mut Node, at| follower.turn(at, |device, turn|
+            device.receive(MarkedPeer::at_ingress(LINE, reply.clone().forward(&phone())), turn));
+        let effects = receive(&mut follower, at + 5);
+        assert_eq!(effects.iter().filter_map(PressResult::from_effect).collect::<Vec<_>>(),
+            [PressResult::CarriedOut { id: AskId { peer, ..id }, answer: LiveAnswer::Done }]);
+        assert_eq!(follower.device.press_waiting(peer, at + 5, &|_, _| true), PressWaiting::default());
+        assert!(receive(&mut follower, at + 6).iter().all(|effect| PressResult::from_effect(effect).is_none()));
+        assert!(follower.device.take_press_outcomes().is_empty());
+    }
+}
+
+#[test]
+fn c50_summary_next_without_its_full_completes_once_with_a_typed_cause() {
+    let (mut host, mut follower, shown) = s39_closing_brief_pair(phone());
+    let peer = shown.peer;
+    let press = nonce(201);
+    let look = nonce(202);
+    let at = NOW + 20;
+    follower.turn(at, |device, turn| {
+        assert!(device.press_on_summary(&shown.aim(), Press::Next, press, turn).is_empty());
+        device.ask(peer, LiveAsk::Look(Want::Full), look, turn).unwrap()
+    });
+    assert!(follower.device.press_waiting(peer, at + 1, &|_, _| true).pending);
+    let check = |effects: Vec<LiveEffect>| effects.iter().filter_map(PressResult::from_effect)
+        .filter(|result| matches!(result, PressResult::Refused { nonce, .. } if *nonce == press)).collect::<Vec<_>>();
+    follower.turn(at + WAIT_MS, |device, turn| device.poll(None, turn));
+    let outcomes = check(follower.device.take_press_outcomes());
+    assert_eq!(outcomes, [PressResult::Refused { peer: Some(peer), line: Some(peer.line), nonce: press,
+        reason: PressFailure::BeforeSend(PressRefusalReason::Expired), announced: false }]);
+    assert_eq!(serde_json::to_value(outcomes[0]).unwrap()["announced"], false);
+    assert!(!follower.device.press_waiting(peer, at + WAIT_MS, &|_, _| true).pending);
+    let mut late = look_at(&mut follower, &mut host, 203, at + WAIT_MS + 1);
+    late.extend(follower.device.take_press_outcomes());
+    assert!(check(late).is_empty());
+    assert!(host.player.applies.is_empty());
+}
+
+#[test]
+fn c50_summary_next_uses_the_painted_aim_after_the_host_advances() {
+    for mode in [Mode::OneHost, Mode::Steer] {
+        let (mut host, mut follower, shown) = match mode {
+            Mode::OneHost => s39_closing_brief_pair(phone()),
+            Mode::Steer => {
+                let mut host = Node::new(&phone(), vec![pc()], mode);
+                let mut follower = Node::new(&pc(), vec![phone()], mode);
+                host.player.sound();
+                let peer = follower.device.rows(NOW, &|_, _| true)[0].peer;
+                assert!(follower.turn(NOW, |device, turn| device.steer(peer, turn)));
+                let other = host.device.rows(NOW, &|_, _| true)[0].peer;
+                let brief = host.turn(NOW, |device, turn| device.publish(other, nonce(200), Want::Brief, turn)).unwrap();
+                follower.receive(&phone(), brief);
+                let shown = follower.device.steering_summary(NOW, &|_, _| true).unwrap();
+                (host, follower, shown)
+            }
+        };
+        let aim = shown.aim();
+        host.player.current_id = "third";
+        host.device.rule.moved();
+        let other = host.device.rows(NOW, &|_, _| true)[0].peer;
+        let brief = host.turn(NOW + 1, |device, turn| device.publish(other, nonce(200), Want::Brief, turn)).unwrap();
+        follower.receive_at(&phone(), brief, NOW + 1);
+        let presses = follower.turn(NOW + 2, |device, turn| device.press_on_summary(&aim, Press::Next, nonce(201), turn));
+        assert!(sends(&presses).is_empty());
+        assert!(presses.iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "{mode:?} {presses:?}");
+        assert!(matches!(follower.device.take_press_outcomes().iter().find_map(PressResult::from_effect),
+            Some(PressResult::Refused { reason: PressFailure::BeforeSend(PressRefusalReason::OlderView), .. })));
+        assert!(!follower.device.press_waiting(aim.peer, NOW + 2, &|_, _| true).pending);
+        assert!(host.player.applies.is_empty());
+    }
+}
+
+#[test]
+fn c50_waiting_seek_cannot_inherit_a_successful_nexts_version() {
+    let (mut host, mut follower, _) = s39_closing_brief_pair(phone());
+    look_at(&mut follower, &mut host, 200, NOW + 1);
+    let at = NOW + 20;
+    let view = follower.device.view(at, &|_, _| true).unwrap();
+    let mut first = follower.turn(at, |device, turn| device.press(Some(&view), Press::Next, nonce(201), turn));
+    let (id, command) = work(&host.receive_at(&pc(), take_send(&mut first), at + 1));
+    assert_eq!(command, Command::Next);
+    assert!(follower.turn(at + 2, |device, turn|
+        device.press_on_player(Some(&view), Press::Seek(75.0), nonce(202), turn)).is_empty());
+    // Even when the next entry happens to have the old song's ID, Next did not
+    // establish that the absolute position is still meant for this entry.
+    let ack = take_send(&mut host.turn(at + 3, |device, turn| device.finish(id, &LibraryHere, &[], turn)));
+    let effects = follower.receive_at(&phone(), ack, at + 4);
+    assert!(sends(&effects).is_empty(), "{effects:?}");
+    assert!(matches!(follower.device.take_press_outcomes().as_slice(),
+        [LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::OlderView, .. }] if *key == nonce(202)));
+    assert_eq!(host.player.applies.len(), 1);
 }

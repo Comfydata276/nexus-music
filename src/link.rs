@@ -13,7 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::{Command, SourceList},
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressRefusalReason, RemotePlayerFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressFailure, PressRefusalReason, PressResult, RemotePlayerFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Against, Entry, Full, Handed, LiveAsk, SoundSample, Want},
     news::News,
@@ -149,6 +149,7 @@ pub(crate) struct Link {
     pub(crate) caught: Cell<u64>,
     shown: RefCell<Option<RemoteView>>,
     shown_summary: RefCell<Option<SteeringSummary>>,
+    shown_play_projection: Cell<bool>,
     shown_list: RefCell<Option<(LivePeer, Against, SourceList)>>,
     steering: Cell<bool>,
     devices: RefCell<Vec<DeviceRow>>,
@@ -244,6 +245,7 @@ impl Link {
             caught: Cell::new(0),
             shown: RefCell::default(),
             shown_summary: RefCell::default(),
+            shown_play_projection: Cell::new(false),
             shown_list: RefCell::default(),
             steering: Cell::new(false),
             devices: RefCell::default(),
@@ -745,16 +747,16 @@ impl Controller {
         };
         let linked = self.ui.global::<ui::Linked>();
         let press = match press {
-            Press::Toggle if linked.get_applied_sound_known() =>
+            Press::Toggle if linked.get_applied_sound_known() || self.link.shown_play_projection.get() =>
                 Press::Play(!self.ui.global::<ui::Player>().get_playing()),
             press => press,
         };
         if one_host() {
-            let summary = self.link.shown_summary.borrow().clone();
+            let aim = self.link.shown_summary.borrow().as_ref().map(SteeringSummary::aim);
             return self.link_user_host_press(host_press_name(press), |device, turn, nonce| {
                 remember_slider(device, nonce);
-                if matches!(press, Press::Next | Press::Play(_) | Press::Toggle) {
-                    let mut effects = device.press_on_host_player(view, summary.as_ref(), press, nonce, turn);
+                if matches!(press, Press::Next | Press::Play(_) | Press::Toggle) || aim.is_some() && press == Press::Previous {
+                    let mut effects = device.press_on_host_player(view, aim.as_ref(), press, nonce, turn);
                     effects.extend(due_looks(device, turn));
                     effects
                 } else {
@@ -762,17 +764,17 @@ impl Controller {
                 }
             });
         }
-        let summary = self.link.shown_summary.borrow().clone();
+        let aim = self.link.shown_summary.borrow().as_ref().map(SteeringSummary::aim);
         self.link_turn(|device, turn| {
-            let press = match (&summary, press) {
-                (Some(summary), Press::Toggle) if device.selected_peer() == Some(summary.peer) => Press::Play(!summary.playing),
-                _ => press,
-            };
             nonce().map_or_else(
                 || vec![LiveEffect::Say(words::no_random(Here::Pc))],
                 |nonce| {
                     remember_slider(device, nonce);
-                    device.press_on_player(view, press, nonce, turn)
+                    if let Some(aim) = aim.as_ref().filter(|_| matches!(press, Press::Next | Press::Previous | Press::Play(_) | Press::Toggle)) {
+                        device.press_on_summary(aim, press, nonce, turn)
+                    } else {
+                        device.press_on_player(view, press, nonce, turn)
+                    }
                 },
             )
         });
@@ -1259,7 +1261,6 @@ impl Controller {
 
     fn show_link(self: &Rc<Self>) {
         let Some(device) = &self.link.device else { return };
-        let global = self.ui.global::<ui::Linked>();
         let now_ms = crate::nexus::link_now_ms();
         if one_host() {
             device.advance_host_view(now_ms);
@@ -1271,18 +1272,24 @@ impl Controller {
             self.link_arm_host_view(deadline, now_ms);
             self.link_show_press_outcomes();
         }
+        self.paint_link(now_ms, one_host(), &authorized);
+    }
+
+    fn paint_link(self: &Rc<Self>, now_ms: u64, following_mode: bool, authorized: &dyn Fn(LivePeer, u64) -> bool) {
+        let Some(device) = &self.link.device else { return };
+        let global = self.ui.global::<ui::Linked>();
         let (rows, selection, selected, view, summary, steering_words, measured_volume) = {
             let device = device.borrow();
             let pending_slider = self.link.slider_press.get()
-                .and_then(|(peer, nonce)| device.pending_absolute_volume(peer, nonce, now_ms, &authorized));
+                .and_then(|(peer, nonce)| device.pending_absolute_volume(peer, nonce, now_ms, authorized));
             if pending_slider.is_none() {
                 self.link.slider_press.set(None);
             }
             global.set_slider_target(pending_slider.unwrap_or(-1.0) as f32);
-            let view = device.view(now_ms, &authorized);
-            let (summary, steering_words) = device.steering_presentation(view.as_ref(), now_ms, &authorized);
-            (device.rows(now_ms, &authorized), device.steering().map(str::to_owned),
-                device.selected_peer(), view, summary, steering_words, device.steering_volume(now_ms, &authorized))
+            let view = device.view(now_ms, authorized);
+            let (summary, steering_words) = device.steering_presentation(view.as_ref(), now_ms, authorized);
+            (device.rows(now_ms, authorized), device.steering().map(str::to_owned),
+                device.selected_peer(), view, summary, steering_words, device.steering_volume(now_ms, authorized))
         };
         // Copies: the one-host view below reads the link while these are in use.
         let roster = self.link.devices.borrow().clone();
@@ -1293,11 +1300,11 @@ impl Controller {
             let kind = kinds.get(&id).copied().or_else(|| roster.iter().find(|row| row.id == id).map(|row| row.kind));
             if duplicates { words::device_detail(kind.unwrap_or(DeviceKind::Pc), id) } else { String::new() }
         };
-        let host_view = if one_host() { device.borrow().host_view(now_ms, &authorized) } else { None };
-        let (view, summary, steering) = if one_host() {
+        let host_view = if following_mode { device.borrow().host_view(now_ms, authorized) } else { None };
+        let (view, summary, steering) = if following_mode {
             let host = host_view.as_ref();
             let player = host.and_then(|view| view.host_player.clone());
-            let current = device.borrow().host_summary(now_ms, &authorized);
+            let current = device.borrow().host_summary(now_ms, authorized);
             let retained = self.link.shown_summary.borrow();
             let prior = retained.as_ref().filter(|item| self.link.account.get() == Some(item.peer.line.account_generation));
             let shown = host.map(|view| view.shown);
@@ -1314,11 +1321,18 @@ impl Controller {
                 .or_else(|| view.as_ref().filter(|view| !view.stale).map(|view| (view.peer, view.against)));
             painted.filter(|(peer, _)| Some(*peer) == selected)
                 .map_or_else(RemotePlayerFacts::default, |(peer, version)|
-                    device.borrow().remote_player_facts(peer, version, now_ms, &authorized))
+                    device.borrow().remote_player_facts(peer, version, now_ms, authorized))
         } else {
             RemotePlayerFacts::default()
         };
+        let press_waiting = if following_mode {
+            host_view.as_ref().map_or_else(Default::default, |host| host.press_waiting)
+        } else {
+            steering_words.press_waiting
+        };
+        self.link.shown_play_projection.set(steering && press_waiting.playing.is_some());
         let sound_words = facts.sound.and_then(|sound| sound.status.words()).unwrap_or_default();
+        let sound_words = if press_waiting.pending { press_waiting.words() } else { sound_words };
         global.set_remote_sound(sound_words.into());
         global.set_applied_sound_known(facts.sound.is_some());
         let device_name = selection.as_ref().map(|selection| {
@@ -1345,7 +1359,7 @@ impl Controller {
                 about: words::NOT_HERE.into(), ..Default::default()
             }));
         self.check_link_note(&rows, now_ms);
-        if one_host() {
+        if following_mode {
             let taking = device.borrow().take_under_way();
             let host_keys = self.show_host(host_view.as_ref(), summary.as_ref(), taking, &roster, &kinds, &detail);
             *self.link.rows.borrow_mut() = host_keys;
@@ -1360,7 +1374,7 @@ impl Controller {
         if before != steering {
             self.discard_queue_undo();
         }
-        if one_host() {
+        if following_mode {
             global.set_chosen_device("".into());
             global.set_steering("".into());
             global.set_stale(false);
@@ -1376,6 +1390,7 @@ impl Controller {
                 global.set_device_line(format!("{name} · {sound_words}").into());
             }
             self.show_link_rest(view, summary, None, facts, now_ms, steering, before);
+            if steering && let Some(playing) = press_waiting.playing { self.show_playing(playing); }
             self.sync_mini_link();
             return;
         }
@@ -1386,10 +1401,14 @@ impl Controller {
         global.set_stale(stale);
         global.set_awaiting_full(steering && summary.is_none() && view.is_none());
         global.set_partial(summary.is_some());
-        let summary_words = match (summary.as_ref(), facts.sound) {
-            (Some(summary), Some(sound)) => sound.status.about(&summary.title),
-            (Some(summary), None) => summary.about(),
-            (None, _) => sound_words.into(),
+        let summary_words = if press_waiting.pending {
+            press_waiting.words().into()
+        } else {
+            match (summary.as_ref(), facts.sound) {
+                (Some(summary), Some(sound)) => sound.status.about(&summary.title),
+                (Some(summary), None) => summary.about(),
+                (None, _) => sound_words.into(),
+            }
         };
         global.set_steering_summary(summary_words.into());
         global.set_play_here_waiting(steering_words.play_here.into());
@@ -1400,6 +1419,8 @@ impl Controller {
             |(_, can_set)| can_set,
         ));
         self.show_link_rest(view, summary, measured_volume.map(|(level, _)| level), facts, now_ms, steering, before);
+        if steering && let Some(playing) = press_waiting.playing { self.show_playing(playing); }
+        self.sync_mini_link();
     }
 
     pub(crate) fn link_source_key(&self) -> Option<String> {
@@ -1488,11 +1509,15 @@ impl Controller {
         let reported = summary.map(|brief| (brief.title.as_str(), brief.playing))
             .or_else(|| view.host_player.as_ref().filter(|full| !full.stale)
                 .map(|full| (full.player.full.now.as_ref().map_or("", |song| song.title.as_str()), full.confirmed_playing)));
-        playing_on.about = match reported.filter(|_| !view.dim) {
-            Some(("", _)) => "No song reported".into(),
-            Some((title, true)) => format!("Playing {title}").into(),
-            Some((title, false)) => format!("Selected {title}").into(),
-            None => "".into(),
+        playing_on.about = if !view.dim && view.press_waiting.pending {
+            words::WAITING_FOR_DEVICE.into()
+        } else {
+            match reported.filter(|_| !view.dim) {
+                Some(("", _)) => "No song reported".into(),
+                Some((title, true)) => format!("Playing {title}").into(),
+                Some((title, false)) => format!("Selected {title}").into(),
+                None => "".into(),
+            }
         };
         let at_top = |id| matches!(view.shown, Shown::There { device, .. } | Shown::Held { device } if device.get() == id);
         let play_on: Vec<_> = view.play_on.iter().filter(|row| !at_top(row.peer.device.get())).map(&mut row).collect();
@@ -2344,7 +2369,7 @@ mod tests {
         let against = nexus_core::link::message::Against {
             at: nexus_core::link::message::At { generation: 1, minute: 1 }, queue_number: 1,
         };
-        let old = SteeringSummary { peer: target, against, title: "New song".into(), artist: "Atlas".into(), playing: true };
+        let old = SteeringSummary { peer: target, against, title: "New song".into(), artist: "Atlas".into(), playing: true, entry: None };
         let showing = Some(Shown::There { device: target.device, car: false });
         let retained = followed_summary(showing, None, Some(&old), false).unwrap();
         assert_eq!(retained.title, "New song");
@@ -2654,7 +2679,7 @@ mod tests {
             judging: nexus_core::link::host::Judging::Yes, shown, host_name: Some("Study PC".into()), line: line.into(), dim,
             playing_on: Some(core_row("Study PC", 2, false)), nothing_playing: String::new(), plays_here: String::new(),
             play_on: vec![core_row("Tablet", 3, true)], not_here: Vec::new(), trouble: "Study PC isn't answering.".into(),
-            offer: "Play on this computer".into(), offer_play: None, settings: String::new(), host_player: None,
+            offer: "Play on this computer".into(), offer_play: None, settings: String::new(), host_player: None, press_waiting: Default::default(),
         }
     }
 
@@ -2936,6 +2961,93 @@ mod tests {
         });
     }
 
+    #[test]
+    fn c50_the_window_paints_pending_summary_pause_and_its_completion() {
+        use nexus_core::nexus::{account::Name, client::LineId, line, proto::Speaks};
+        with_player_window(|ctl| {
+            ctl.ui.window().set_size(slint::PhysicalSize::new(820, 560));
+            let device = ctl.link.device.as_ref().unwrap();
+            for following in [true, false] {
+                ctl.ui.global::<ui::Linked>().set_one_host(following);
+                let core = if following { LiveDevice::one_host(Here::Pc, 5) } else { LiveDevice::new(Here::Pc) };
+                device.core.replace(core);
+                let line = LineId { account_generation: 1, line_generation: 1 };
+                let place = |id: u8, name, kind| line::Place {
+                    place: line::PlaceId::from_bytes([id; 16]),
+                    device: DeviceId::new(u64::from(id)).unwrap(),
+                    name: Name::new(name).unwrap(), kind, speaks: Speaks::new(1, 1).unwrap(),
+                };
+                let own = place(1, "This PC", DeviceKind::Pc);
+                let host = place(2, "Pocket", DeviceKind::Phone);
+                let peer = LivePeer { line, place: host.place, device: host.device };
+                let allow = |known, _| known == peer;
+                let songs = Songs::default();
+                let mut player = Player { ctl, songs: &songs, now_ms: 100 };
+                let mut turn = LiveTurn { now_ms: 100, authorized: &allow, player: &mut player };
+                let brief = |generation, playing| serde_json::json!({
+                    "speaks": device.borrow().speaks_now(), "at":[generation, 0], "queue_number":1,
+                    "can_set_volume":true, "busy":false, "playing":playing, "title":"North Arcade",
+                    "artist":"Pine Atlas", "steering":"", "can_start":true, "intends":playing,
+                });
+                device.borrow_mut().ready(line, line::Ready {
+                    place: own.place, places: PlaceList::new(vec![own.clone(), host.clone()]).unwrap(),
+                    revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+                }, 100);
+                if following {
+                    device.borrow_mut().host_heard(Heard::Word { line, word: line::Word {
+                        n: 1, device: Some(host.device), act: Act::new(1), away: false, car: false, seen: 0,
+                    } }, 100);
+                } else {
+                    assert!(device.borrow_mut().steer(peer, &mut turn));
+                    // An ordinary Brief also supplies the evidence for the steer command.
+                    let look = device.borrow_mut().ask(peer, LiveAsk::Look(Want::Brief), Nonce::from_bytes([1;16]), &turn).unwrap();
+                    let LiveEffect::Send { peer: ask, .. } = look else { unreachable!() };
+                    let reply = line::ToPeer { to: own.place, nonce: ask.nonce, kind: line::PeerKind::Answer,
+                        number: ask.number, payload: line::Payload::read(brief(4, true).to_string().as_bytes()).unwrap(),
+                    };
+                    device.borrow_mut().receive(MarkedPeer::at_ingress(line, reply.forward(&host)), &mut turn);
+                }
+                if following {
+                    let notice = line::ToPeer { to: own.place, nonce: Nonce::from_bytes([1;16]), kind: line::PeerKind::State,
+                        number: None, payload: line::Payload::read(brief(4, true).to_string().as_bytes()).unwrap(),
+                    };
+                    device.borrow_mut().receive(MarkedPeer::at_ingress(line, notice.forward(&host)), &mut turn);
+                }
+                ctl.paint_link(100, following, &allow);
+                let aim = ctl.link.shown_summary.borrow().as_ref().unwrap().aim();
+                let effects = device.borrow_mut().press_on_summary(&aim, Press::Play(false), Nonce::from_bytes([2;16]), &turn);
+                let ask = effects.iter().find_map(|effect| match effect {
+                    LiveEffect::Send { peer, .. } => Some(peer.clone()),
+                    _ => None,
+                }).unwrap();
+                ctl.paint_link(101, following, &allow);
+                let linked = ctl.ui.global::<ui::Linked>();
+                assert_eq!(linked.get_remote_sound(), words::WAITING_FOR_DEVICE);
+                let row_words = if following { linked.get_playing_on().about } else { linked.get_steering_summary() };
+                assert_eq!(row_words, words::WAITING_FOR_DEVICE);
+                assert!(!ctl.ui.global::<ui::Player>().get_playing());
+                let capture = |state: &str| {
+                    if let Some(folder) = std::env::var_os("NEXUS_C50_CAPTURES") {
+                        let image = ctl.ui.window().take_snapshot().unwrap();
+                        assert_eq!((image.width(), image.height()), (820, 560));
+                        let mode = if following { "host" } else { "steer" };
+                        image::save_buffer(PathBuf::from(folder).join(format!("{mode}-{state}.png")),
+                            image.as_bytes(), 820, 560, image::ColorType::Rgba8).unwrap();
+                    }
+                };
+                capture("waiting");
+                turn.now_ms = 102;
+                let result = line::ToPeer { to: own.place, nonce: ask.nonce, kind: line::PeerKind::Answer,
+                    number: ask.number, payload: line::Payload::read(serde_json::json!({"changed": true, "state": brief(5, false)}).to_string().as_bytes()).unwrap(),
+                };
+                device.borrow_mut().receive(MarkedPeer::at_ingress(line, result.forward(&host)), &mut turn);
+                ctl.paint_link(102, following, &allow);
+                assert_ne!(linked.get_remote_sound(), words::WAITING_FOR_DEVICE);
+                capture("answered");
+            }
+        });
+    }
+
     struct SeekWindow<'a> {
         ctl: &'a Rc<Controller>,
         seeks: Rc<RefCell<Vec<f32>>>,
@@ -2996,7 +3108,7 @@ mod tests {
             let mut against = view.against;
             against.at.generation += 1;
             let summary = SteeringSummary {
-                peer: view.peer, against, title: entry.title.clone(), artist: entry.artist.clone(), playing: false,
+                peer: view.peer, against, title: entry.title.clone(), artist: entry.artist.clone(), playing: false, entry: song.map(str::to_owned),
             };
             view.stale = true;
             self.ctl.ui.global::<ui::Linked>().set_partial(true);
@@ -3198,8 +3310,15 @@ struct HostPresses {
 impl HostPresses {
     fn receipts(&mut self, effects: &[LiveEffect]) {
         for effect in effects {
-            if let LiveEffect::Answered { id, .. } | LiveEffect::NotDelivered(id) | LiveEffect::Unknown(id) = effect {
-                self.pending.remove(&id.nonce);
+            match PressResult::from_effect(effect) {
+                Some(PressResult::CarriedOut { id, .. } | PressResult::ReadAnswered { id }
+                    | PressResult::NotDelivered { id } | PressResult::Unknown { id }) => {
+                    self.pending.remove(&id.nonce);
+                }
+                Some(PressResult::Refused { nonce, reason: PressFailure::Remote(_), .. }) => {
+                    self.pending.remove(&nonce);
+                }
+                _ => {}
             }
         }
     }
@@ -3207,11 +3326,9 @@ impl HostPresses {
     fn settle(&mut self, outgoing: Vec<LiveEffect>) -> Vec<String> {
         let mut words = Vec::new();
         for outcome in outgoing {
-            match outcome {
-                LiveEffect::PressRefused { nonce, reason, announced, .. } => {
-                    if let Some((name, target)) = self.pending.remove(&nonce)
-                        && !announced && reason != PressRefusalReason::Superseded
-                    {
+            match PressResult::from_effect(&outcome) {
+                Some(PressResult::Refused { nonce, reason: PressFailure::BeforeSend(reason), announced, .. }) => {
+                    if let Some((name, target)) = self.pending.remove(&nonce) && !announced {
                         let why = match reason {
                             PressRefusalReason::SelectionChanged => "The host or its connection changed.",
                             PressRefusalReason::Expired => "The request timed out.",
@@ -3223,18 +3340,18 @@ impl HostPresses {
                             else { format!("{name} wasn’t sent{to}. {why} Check Connect and try again.") });
                     }
                 }
-                LiveEffect::PressRoutedHere { nonce } => { self.pending.remove(&nonce); }
-                LiveEffect::NotDelivered(id) => {
+                Some(PressResult::RoutedHere { nonce } | PressResult::Replaced { nonce }) => { self.pending.remove(&nonce); }
+                Some(PressResult::NotDelivered { id }) => {
                     if let Some((name, _)) = self.pending.remove(&id.nonce) {
                         words.push(format!("{name} wasn’t delivered."));
                     }
                 }
-                LiveEffect::Unknown(id) => {
+                Some(PressResult::Unknown { id }) => {
                     if let Some((name, _)) = self.pending.remove(&id.nonce) {
                         words.push(format!("{name} couldn’t be confirmed."));
                     }
                 }
-                LiveEffect::PressOutcomesLost => {
+                Some(PressResult::OutcomesLost) => {
                     words.extend(self.pending.drain().map(|(_, (name, _))| format!("{name} couldn’t be confirmed.")));
                 }
                 _ => {}

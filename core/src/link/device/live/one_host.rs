@@ -160,6 +160,7 @@ pub struct HostView {
     /// The host's player as last seen (song, place, queue), to show behind the controls: kept
     /// while the view is held, after the host's place has left the roster (W20 walk 2).
     pub host_player: Option<RemoteView>,
+    pub press_waiting: PressWaiting,
 }
 
 /// A fixed mixing function: a new number from the run's random seed for each activation.
@@ -990,8 +991,9 @@ impl LiveDevice {
                     live && host == Some(peer.device) && fresh.is_none_or(|heard| !heard.state.busy
                         && player_order(display.against) >= player_order(heard.state.against)))
                     .and_then(|display| peer.sound_about(display.against, now_ms, &display.summary.title));
-                let about = sound_about.unwrap_or_else(|| fresh.map_or_else(String::new,
-                    |heard| words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000)));
+                let waiting = self.press_waiting(id, now_ms, authorized);
+                let about = if waiting.pending { waiting.words().to_owned() } else { sound_about.unwrap_or_else(|| fresh.map_or_else(String::new,
+                    |heard| words::live_about(&heard.state, now_ms.saturating_sub(heard.since_ms) / 1_000))) };
                 let moving = self.host.as_ref().and_then(|side| side.moving_to.get())
                     .is_some_and(|(device, _, until)| device == peer.device && now_ms < until);
                 let row = HostRow { peer: id, name: peer.device_name.clone(), about, tappable: false, moving, update };
@@ -1031,6 +1033,8 @@ impl LiveDevice {
             view.confirmed_playing = display.summary.playing;
             view.player.playing = display.summary.playing;
         }
+        let press_waiting = self.selected_peer().filter(|peer| matches!(shown, Shown::There { device, .. } if device == peer.device))
+            .map_or_else(PressWaiting::default, |peer| self.press_waiting(peer, now_ms, authorized));
         Some(HostView {
             judging: rule.judging(),
             shown,
@@ -1055,6 +1059,7 @@ impl LiveDevice {
                 String::new()
             },
             host_player,
+            press_waiting,
         })
     }
 
@@ -1078,6 +1083,7 @@ impl LiveDevice {
         });
         (!full_covers).then(|| SteeringSummary {
             playing: display.summary.playing && now_ms.saturating_sub(display.since_ms) < FRESH_MS,
+            entry: peer.observed_song(display.against, now_ms).map(str::to_owned),
             ..display.summary.clone()
         })
     }

@@ -50,7 +50,7 @@ pub(super) struct PlayerFacts {
 }
 
 impl Peer {
-    fn current_player_version(&self) -> Option<(u64, u64)> {
+    pub(super) fn current_player_version(&self) -> Option<(u64, u64)> {
         self.last_state().map(|last| last.against).into_iter()
             .chain(self.display.as_ref().map(|display| display.against)).map(player_order).max()
     }
