@@ -1879,6 +1879,19 @@ fn a_deletion_failing_in_the_data_leaves_the_history_held_as_before_s22() {
     // kept, until a later deletion succeeds. Failed at the data step's commit, as a full disk
     // would.
     let (setup, ids) = world_with_plays("failed-delete-held", 300);
+    let mut keeper = opened(&setup, T0 + 10 * MINUTE);
+    keeper.write_data(T0 + 10 * MINUTE, |tx| {
+        assert_eq!(tx.execute(
+            "UPDATE listening_events SET raw_event = line, received_ms = ?1
+             WHERE row_id = (SELECT min(row_id) FROM listening_events WHERE account = ?2)",
+            rusqlite::params![(T0 + 10 * MINUTE) as i64, ALICE as i64],
+        )?, 1);
+        tx.execute("UPDATE accounts SET recap_bytes = 500, recap_notice_version = 4 WHERE number = ?1", [ALICE as i64])?;
+        tx.execute("INSERT INTO listening_device_labels VALUES (?1, ?2, 'Fixture PC', 'pc')",
+            rusqlite::params![ALICE as i64, ids.a1 as i64])?;
+        Ok(((), true))
+    }).unwrap();
+    keeper.close();
     let scenario = "listening data deleted and looked at";
     let dry = setup.copied("failed-delete-held-dry");
     let (points, _) = child(scenario, &dry, 0, 0, None);
@@ -1891,12 +1904,17 @@ fn a_deletion_failing_in_the_data_leaves_the_history_held_as_before_s22() {
     let (mut keeper, _) = settled(&root, T0 + 20 * MINUTE);
     let alice = state(&mut keeper, ALICE).unwrap();
     assert_eq!((alice.history_held, alice.life, events(&keeper, ALICE)), (true, 1, 300), "held after a start, as before S22");
+    let raw_count = |keeper: &Keeper| count(keeper, "SELECT count(*) FROM listening_events WHERE account = ?1 AND raw_event IS NOT NULL", ALICE);
+    let label_count = |keeper: &Keeper| count(keeper, "SELECT count(*) FROM listening_device_labels WHERE account = ?1", ALICE);
+    let charge = |keeper: &Keeper| count(keeper, "SELECT recap_bytes FROM accounts WHERE number = ?1", ALICE);
+    assert_eq!((raw_count(&keeper), label_count(&keeper), charge(&keeper)), (1, 1, 500));
     // A later deletion frees it.
     leave(&mut keeper, ALICE, ids.a1, 1, 12, LeaveFor::DeleteHistory, T0 + 20 * MINUTE).unwrap();
     let held = fp(1);
     decide(&mut keeper, ALICE, T0 + 20 * MINUTE, &[], |turn| turn.delete_history(bearer(ids.a1, &held))).unwrap().unwrap();
     let alice = state(&mut keeper, ALICE).unwrap();
     assert_eq!((alice.history_held, alice.life, events(&keeper, ALICE)), (false, 2, 0));
+    assert_eq!((raw_count(&keeper), label_count(&keeper), charge(&keeper)), (0, 0, 0));
     keeper.close();
 }
 

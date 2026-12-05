@@ -177,7 +177,7 @@ fn read(db: &Connection, account: u64, span: stats::Span, deadline: Instant) -> 
             return Err(busy());
         }
         let line: String = row.get(0).map_err(unavailable)?;
-        let event = events::Placed::read(line.as_bytes()).map_err(unavailable)?;
+        let event = events::Placed::read_stored(line.as_bytes()).map_err(unavailable)?;
         let heard_ms = row.get::<_, Option<u32>>(1).map_err(unavailable)?;
         tally.observe(event.record(), heard_ms);
     }

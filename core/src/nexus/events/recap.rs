@@ -95,6 +95,15 @@ impl Row {
     pub fn sequence(&self) -> u64 { self.sequence }
     pub fn original(&self) -> &str { self.original.get() }
     pub fn ordinary(&self) -> Option<&Placed> { self.ordinary.as_ref() }
+
+    /// Keep the shipped continuation closed when a legacy Start ends after
+    /// the switch. Recap Starts and Resumes never enter that continuation.
+    pub fn close_legacy_play(&self, legacy: &mut Continuation) -> bool {
+        match self.play {
+            Some(PlayMark::Stop(start, ended)) => legacy.close(start, ended),
+            _ => false,
+        }
+    }
 }
 
 impl wire::Value for Row {
@@ -108,6 +117,7 @@ impl wire::Value for Row {
 fn project(kind: &str, mut event: Fields<'_>) -> Result<(Kind, bool, bool), Wrong> {
     let mut changes = Vec::new();
     let mut usable = true;
+    let mut omit = Vec::new();
     let mut ended = false;
     match kind {
         "start" => {
@@ -121,18 +131,13 @@ fn project(kind: &str, mut event: Fields<'_>) -> Result<(Kind, bool, bool), Wron
                     changes.push(("from", r#"{"kind":"queue"}"#));
                 }
                 "queue" | "liked_songs" => {}
-                _ => {
-                    usable = false;
-                    changes.push(("from", r#"{"kind":"queue"}"#));
-                }
+                _ => omit.push("from"),
             }
             if !recognized::<Began>(raw_field(&event, "began")?)? {
-                usable = false;
-                changes.push(("began", r#""pressed_here""#));
+                omit.push("began");
             }
             if !recognized::<Sound>(raw_field(&event, "sound")?)? {
-                usable = false;
-                changes.push(("sound", r#""streamed""#));
+                omit.push("sound");
             }
         }
         "stop" => {
@@ -165,7 +170,10 @@ fn project(kind: &str, mut event: Fields<'_>) -> Result<(Kind, bool, bool), Wron
     for (key, replacement) in changes {
         event.0.insert(key.to_owned(), wire::plain_json(replacement)?);
     }
-    let kind = Kind::read(&to_raw_value(&event.0).map_err(|_| Wrong::Form)?)?;
+    for key in omit {
+        event.0.remove(key);
+    }
+    let kind = Kind::read_kind(&to_raw_value(&event.0).map_err(|_| Wrong::Form)?, true)?;
     Ok((kind, usable, ended))
 }
 
@@ -466,29 +474,41 @@ pub fn open_starts<'a>(
     recap: impl IntoIterator<Item = &'a Row>,
     saved: Option<&Continuation>,
 ) -> Vec<EventId> {
-    let legacy = legacy.into_iter().filter_map(|row| {
+    let mut legacy: Vec<_> = legacy.into_iter().filter_map(|row| {
         let record = row.record();
         Some((row.sequence(), record.at_ms(), record.id(), PlayMark::of(record.id(), record.kind())?))
-    });
-    let recap = recap.into_iter().filter_map(|row| Some((row.sequence, row.at_ms, row.id, row.play?)));
+    }).collect();
+    let mut recap: Vec<_> = recap.into_iter().filter_map(|row|
+        Some((row.sequence, row.at_ms, row.id, row.play?))
+    ).collect();
+    legacy.sort_by_key(|(sequence, _, id, _)| (*sequence, *id));
+    recap.sort_by_key(|(sequence, _, id, _)| (*sequence, *id));
+    let mut legacy = legacy.into_iter().peekable();
+    let mut recap = recap.into_iter().peekable();
+
     let mut plays = BTreeMap::new();
     if let Some(saved) = saved && let Some(start) = saved.latest() {
-        let open = saved.open().is_some();
-        let ended = saved.resumable().is_none();
-        // An open snapshot supplies identity only. An observed Stop in
-        // either journal outranks it even if the snapshot came from a later
-        // legacy turn that could not see the recap Stop.
-        let sequence = if open { 0 } else { saved.through() };
-        plays.insert(start, ((sequence, u64::MAX, !open, start), open, ended));
+        plays.insert(start, (0, saved.open().is_some(), saved.resumable().is_none()));
     }
-    for (sequence, at, row, mark) in legacy.chain(recap) {
+    // Each journal has its own device order. At the boundary use the event
+    // time because the shipped writer may have reused numbers while downgraded.
+    let mut order = 0;
+    while legacy.peek().is_some() || recap.peek().is_some() {
+        let take_legacy = match (legacy.peek(), recap.peek()) {
+            (Some((legacy_sequence, legacy_at, ..)), Some((recap_sequence, recap_at, ..))) =>
+                (legacy_at, legacy_sequence) <= (recap_at, recap_sequence),
+            (None, _) => false,
+            (_, None) => true,
+        };
+        let (_, _, _, mark) = if take_legacy { legacy.next() } else { recap.next() }.unwrap();
         let (id, open, ended) = match mark {
             PlayMark::Start(id) | PlayMark::Resume(id) => (id, true, false),
             PlayMark::Stop(id, ended) => (id, false, ended),
         };
-        let order = (sequence, at, !open, row);
+        order += 1;
         let state = plays.entry(id).or_insert((order, open, ended));
-        if !state.2 && (ended || order > state.0) {
+        let saved_start = matches!(mark, PlayMark::Start(_)) && saved.is_some_and(|s| s.latest() == Some(id));
+        if !state.2 && !saved_start {
             *state = (order, open, ended);
         }
     }
@@ -700,4 +720,45 @@ mod tests {
         let terminal = Row::read(raw.as_bytes()).unwrap();
         assert!(open_starts([&start], [&terminal, &resume], None).is_empty());
     }
+    #[test]
+    fn cross_journal_recovery_uses_time_despite_reused_and_lower_sequences() {
+        let start = base_start();
+        let id = start.record().id();
+        let legacy_resume = Record::new(EventId::from_bytes([2; 16]), 400,
+            Kind::Resume { start: id, position_ms: 40 }).unwrap().place(2).unwrap();
+        let recap_start = Row::read(&start.line().unwrap()).unwrap();
+        let recap_stop = recovered_stop(id, 1, 1, None, EventId::from_bytes([3; 16]), 300)
+            .unwrap().place(50).unwrap();
+        let recap_stop = Row::read(&recap_stop.line().unwrap()).unwrap();
+        assert_eq!(open_starts([&legacy_resume], [&recap_start, &recap_stop], None), [id]);
+
+        let start = start.record().clone().place(50).unwrap();
+        let old_snapshot = {
+            let mut continuation = Continuation::default();
+            continuation.observe(&start);
+            continuation
+        };
+        let lower_stop = recovered_stop(id, 1, 1, None, EventId::from_bytes([4; 16]), 500)
+            .unwrap().place(3).unwrap();
+        let lower_stop = Row::read(&lower_stop.line().unwrap()).unwrap();
+        assert!(open_starts([&start], [&lower_stop], None).is_empty());
+        assert!(open_starts([&start], [&lower_stop], Some(&old_snapshot)).is_empty());
+    }
+
+    #[test]
+    fn a_recap_stop_can_close_the_legacy_continuation_but_a_start_cannot_enter_it() {
+        let legacy = base_start();
+        let mut continuation = Continuation::default();
+        continuation.observe(&legacy);
+        let row = Row::start(&legacy, StartFacts::default()).unwrap();
+        assert!(!row.close_legacy_play(&mut continuation));
+        let id = legacy.record().id();
+        let stop = recovered_stop(id, 1, 1, None, EventId::from_bytes([2; 16]), 300)
+            .unwrap().place(2).unwrap();
+        let stop = Row::read(&stop.line().unwrap()).unwrap();
+        assert!(stop.close_legacy_play(&mut continuation));
+        assert_eq!(continuation.open(), None);
+        assert_eq!(continuation.through(), 1);
+    }
+
 }

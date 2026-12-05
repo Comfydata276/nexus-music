@@ -330,6 +330,8 @@ pub enum PlayedFrom {
     Search { words: String },
     Queue,
     LikedSongs,
+    /// Absent from a compact recap record when the source is unfamiliar.
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +343,7 @@ pub enum Began {
     AnotherDevice,
     Car,
     Jam,
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +352,19 @@ pub enum Sound {
     Streamed,
     KeptCopy,
     Download,
+    Unknown,
+}
+
+impl PlayedFrom {
+    fn unknown(&self) -> bool { matches!(self, Self::Unknown) }
+}
+
+impl Began {
+    fn unknown(&self) -> bool { *self == Self::Unknown }
+}
+
+impl Sound {
+    fn unknown(&self) -> bool { *self == Self::Unknown }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -380,8 +396,11 @@ pub enum Kind {
         album: String,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         genres: Vec<String>,
+        #[serde(skip_serializing_if = "PlayedFrom::unknown")]
         from: PlayedFrom,
+        #[serde(skip_serializing_if = "Began::unknown")]
         began: Began,
+        #[serde(skip_serializing_if = "Sound::unknown")]
         sound: Sound,
         position_ms: u32,
     },
@@ -471,21 +490,43 @@ fn read_genres(raw: Option<&RawValue>) -> Vec<String> {
 
 impl wire::Value for Kind {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        Self::read_kind(raw, false)
+    }
+}
+
+impl Kind {
+    fn read_kind(raw: &RawValue, compact: bool) -> Result<Self, BadMessage> {
         let fields = Fields::read(raw)?;
         let tag = wire::json_string(raw_field(&fields, "kind")?)?;
         match tag.as_str() {
             "start" => {
-                let from = raw_field(&fields, "from")?;
-                Fields::read(from)?;
+                let from: PlayedFrom = if compact && !fields.0.contains_key("from") {
+                    PlayedFrom::Unknown
+                } else {
+                    let from = raw_field(&fields, "from")?;
+                    Fields::read(from)?;
+                    wire::plain_json(from.get())?
+                };
+                let began: Began = if compact && !fields.0.contains_key("began") {
+                    Began::Unknown
+                } else {
+                    typed(&fields, "began")?
+                };
+                let sound: Sound = if compact && !fields.0.contains_key("sound") {
+                    Sound::Unknown
+                } else {
+                    typed(&fields, "sound")?
+                };
+                if !compact && (from.unknown() || began.unknown() || sound.unknown()) {
+                    return Err(BadMessage::Form);
+                }
                 Ok(Self::Start {
                     song_id: text(&fields, "song_id")?,
                     title: text(&fields, "title")?,
                     artist: text(&fields, "artist")?,
                     album: text(&fields, "album")?,
                     genres: read_genres(fields.0.get("genres").copied()),
-                    from: wire::plain_json(from.get())?,
-                    began: typed(&fields, "began")?,
-                    sound: typed(&fields, "sound")?,
+                    from, began, sound,
                     position_ms: typed(&fields, "position_ms")?,
                 })
             }
@@ -781,7 +822,7 @@ impl Record {
                     | PlayedFrom::Radio { id }
                     | PlayedFrom::Mix { id } => nonempty(id),
                     PlayedFrom::Search { words } => words_ok(words),
-                    PlayedFrom::Queue | PlayedFrom::LikedSongs => true,
+                    PlayedFrom::Queue | PlayedFrom::LikedSongs | PlayedFrom::Unknown => true,
                 };
                 nonempty(song_id)
                     && [title, artist, album].iter().all(|s| text_ok(s))
@@ -860,7 +901,7 @@ impl Placed {
         self.check_size()
     }
 
-    fn parse_raw(raw: &RawValue, upload: bool) -> Result<Self, Wrong> {
+    fn parse_raw(raw: &RawValue, upload: bool, compact: bool) -> Result<Self, Wrong> {
         let fields = Fields::read(raw)?;
         if raw.get().len() > EVENT_BYTES {
             // Keep the raw size fence for the rest of the event. Only the
@@ -875,20 +916,20 @@ impl Placed {
             record: Record {
                 id: fields.get("id")?,
                 at_ms: fields.get("at_ms")?,
-                kind: fields.get("event")?,
+                kind: Kind::read_kind(raw_field(&fields, "event")?, compact)?,
             },
             sequence: fields.get("sequence")?,
         })
     }
 
     fn from_raw(raw: &RawValue) -> Result<Self, Wrong> {
-        let event = Self::parse_raw(raw, false)?;
+        let event = Self::parse_raw(raw, false, false)?;
         event.check()?;
         Ok(event)
     }
 
     fn from_upload(raw: &RawValue) -> Result<Self, Wrong> {
-        let mut event = Self::parse_raw(raw, true)?;
+        let mut event = Self::parse_raw(raw, true, false)?;
         event.record.kind.clean_display(clean_display_text);
         if raw.get().len() > EVENT_BYTES && event.record.check().is_ok() {
             let over = event.encoded_len()?.saturating_sub(EVENT_BYTES);
@@ -905,6 +946,27 @@ impl Placed {
             return Err(Wrong::Size);
         }
         wire::read(bytes).map_err(Into::into)
+    }
+
+    /// The compact server copy can omit facts an older journal required.
+    pub fn read_stored(bytes: &[u8]) -> Result<Self, Wrong> {
+        let row = Self::parse_raw(wire::read_raw(bytes, EVENT_BYTES)?, false, true)?;
+        row.check()?;
+        Ok(row)
+    }
+
+    /// The historical stats endpoint returns the released Start shape. It
+    /// displays song names and counts, so the required fill values are only
+    /// for its strict decoder. They never enter storage or the stats tally.
+    pub fn for_legacy_stats(mut self) -> Result<Self, Wrong> {
+        if let Kind::Start { from, began, sound, .. } = &mut self.record.kind {
+            if from.unknown() { *from = PlayedFrom::Queue; }
+            if began.unknown() { *began = Began::PressedHere; }
+            if sound.unknown() { *sound = Sound::KeptCopy; }
+        }
+        let over = self.encoded_len()?.saturating_sub(EVENT_BYTES);
+        if over != 0 { trim_start(&mut self.record.kind, over)?; }
+        Ok(self)
     }
 
     /// A JSON object followed by LF. A file can hold whole lines only.

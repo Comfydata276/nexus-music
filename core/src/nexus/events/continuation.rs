@@ -86,6 +86,13 @@ impl Continuation {
         }
     }
 
+    pub(super) fn close(&mut self, start: EventId, ended: bool) -> bool {
+        let Some(play) = self.last.as_mut().filter(|play| play.start == start && play.state != State::Ended)
+            else { return false; };
+        play.state = if ended { State::Ended } else { State::Interrupted };
+        true
+    }
+
     /// Match only the last play, regardless of the saved playback position.
     /// A process-death Stop ends that run and keeps the play eligible to resume.
     pub fn for_song(&self, song: &str) -> Option<EventId> {

@@ -586,7 +586,8 @@ fn stats_page(
             let device = u64::try_from(row.get::<_, i64>(1)?).ok().and_then(DeviceId::new)
                 .ok_or(rusqlite::Error::InvalidQuery)?;
             let line: String = row.get(2)?;
-            let event = events::Placed::read(line.trim_end().as_bytes()).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let event = events::Placed::read_stored(line.trim_end().as_bytes())
+                .and_then(events::Placed::for_legacy_stats).map_err(|_| rusqlite::Error::InvalidQuery)?;
             recent.push(events::RecentPlay { device, event });
             if index + 1 == STATS_PAGE && rows.next()?.is_some() {
                 next = Some(events::StatsCursor::new(id as u64).ok_or(rusqlite::Error::InvalidQuery)?);

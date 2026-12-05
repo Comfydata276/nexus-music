@@ -2246,7 +2246,8 @@ fn recap_keeps_future_values_and_rejects_wrong_types() {
     assert_eq!(rows.iter().map(|row| row.0.as_str()).collect::<Vec<_>>(), [repeat, source, stop]);
     assert_eq!(rows[0].2, 1);
     assert!(!rows[0].1.contains("until_dawn"));
-    assert_eq!((rows[1].1.as_str(), rows[1].2), ("{}", 0));
+    assert_eq!(rows[1].2, 1);
+    assert!(serde_json::from_str::<serde_json::Value>(&rows[1].1).unwrap()["event"].get("from").is_none());
     assert_eq!(json::<String>(rows[2].1.as_bytes(), "$.event.why.kind"), "unknown");
     assert_eq!(json::<i64>(rows[2].1.as_bytes(), "$.event.heard_ms"), 50);
 }
@@ -2310,4 +2311,36 @@ fn recap_history_held_keeps_rows_labels_and_charge_when_the_life_moves() {
     fixture.db().execute("UPDATE accounts SET life = life + 1, history_held = 1", []).unwrap();
     assert_eq!(recap_row_storage(&fixture), initial);
     assert_eq!(label(&fixture), initial_label);
+}
+
+#[test]
+fn recap_starts_with_future_facts_count_in_totals_and_overview() {
+    let mut fixture = Fixture::new("recap-future-starts");
+    let code = fixture.set_up();
+    fixture.start();
+    let (who, stamp) = fixture.sign_in(with_code(code), 1);
+    assert_eq!(recap_notice(&fixture, &who, &stamp, Some(4)).0, 200);
+    let examples = [
+        ("from", r#""kind":"album""#, r#""kind":"unrecognised_source""#),
+        ("began", r#""pressed_here""#, r#""unrecognised_trigger""#),
+        ("sound", r#""streamed""#, r#""unrecognised_sound""#),
+    ];
+    for (index, (field, old, new)) in examples.into_iter().enumerate() {
+        let number = (index + 1) as u64;
+        let original = String::from_utf8(start(number, 100 + number, 0).line().unwrap()).unwrap();
+        let future = original.trim_end().replacen(old, new, 1);
+        assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, std::slice::from_ref(&future)), &["taken"]);
+        let (raw, line): (String, String) = fixture.db().query_row(
+            "SELECT raw_event, line FROM listening_events WHERE event_id = ?1 AND is_start = 1",
+            [id(number).to_hex()], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(raw, future);
+        assert!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["event"].get(field).is_none());
+        assert_eq!(overview(&fixture, &who, &stamp, 0, 1000).0.starts, number);
+        let stats = fixture.stats(&who, &stamp, None);
+        assert_eq!(json::<i64>(&stats, "$.done.result.starts"), number as i64);
+        let Reply::Done { result, .. } = account::read_reply::<events::StatsPage>(200, &stats).unwrap()
+            else { panic!("the released stats shape must still be readable"); };
+        assert_eq!(result.recent.len(), number as usize);
+    }
 }
