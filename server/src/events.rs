@@ -28,6 +28,7 @@ use crate::accounts::session::{Accounts, Answer, refused};
 use crate::store::keeper::Keeper;
 
 mod overview;
+pub(crate) mod recap;
 
 pub use events::{STATS_PAGE, STATS_PATH};
 
@@ -39,10 +40,11 @@ pub(crate) struct Calls {
     report_slots: Arc<Mutex<HashSet<u64>>>,
     overview_slots: Arc<overview::Slots>,
     pub budget: u64,
+    recap_allowance: u64,
 }
 
 pub(crate) fn router(
-    base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<str>>, budget: u64, sharing: bool,
+    base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<str>>, budget: u64, recap_allowance: u64, sharing: bool,
 ) -> Router {
     let calls = Calls {
         accounts,
@@ -51,9 +53,12 @@ pub(crate) fn router(
         report_slots: Arc::default(),
         overview_slots: Arc::default(),
         budget,
+        recap_allowance,
     };
     let routes = Router::new()
         .route(events::SEND_PATH, post(send))
+        .route(events::recap::PATH, post(recap::send))
+        .route(events::recap::NOTICE_PATH, post(recap::notice))
         .route(events::DELETE_PATH, post(delete))
         .route(account::DELETE_LISTENING_DATA, post(delete))
         .route(account::GRANT, post(grant))

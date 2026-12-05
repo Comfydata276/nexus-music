@@ -14,6 +14,7 @@ use super::account::{self, AccountId, DeviceId, Reply, ReplyResult, RequestHead}
 use super::proto::{BackendId, Version};
 use super::wire::{self, BadMessage, Fields, WireBody};
 pub mod continuation;
+pub mod recap;
 pub mod stats;
 
 pub const FILE_BYTES: usize = 1024 * 1024;
@@ -1053,6 +1054,7 @@ pub struct Append {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
 pub struct KeptFile {
     pub life: u64,
     pub bytes: u64,

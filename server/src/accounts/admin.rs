@@ -25,19 +25,19 @@ fn unsigned(value: i64) -> Result<u64, Refusal> {
     value.try_into().map_err(not_dealt_with)
 }
 
-fn list_accounts(keeper: &mut Keeper, after: Option<AccountId>, internal: &str) -> Result<AccountPage, Refusal> {
+fn list_accounts(keeper: &mut Keeper, after: Option<AccountId>, internal: &str, admission: &super::admit::Admission) -> Result<AccountPage, Refusal> {
     let mut rows = {
         let mut query = keeper.data().connection().prepare(
-            "SELECT number, email, shown FROM accounts WHERE number > ?1 ORDER BY number LIMIT ?2",
+            "SELECT number, email, shown, recap_bytes FROM accounts WHERE number > ?1 ORDER BY number LIMIT ?2",
         ).map_err(not_dealt_with)?;
         let rows = query.query_map(params![cursor(after.map_or(0, AccountId::get)), (admin::ACCOUNTS_PER_PAGE + 1) as i64], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
         }).map_err(not_dealt_with)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(not_dealt_with)?
     };
     let more = rows.len() > admin::ACCOUNTS_PER_PAGE;
     rows.truncate(admin::ACCOUNTS_PER_PAGE);
-    let rows = rows.into_iter().map(|(number, email, shown)| {
+    let rows = rows.into_iter().map(|(number, email, shown, bytes)| {
         let number = unsigned(number)?;
         let decoded = keeper.load(number).map_err(not_dealt_with)?;
         let state = decoded.state();
@@ -49,6 +49,10 @@ fn list_accounts(keeper: &mut Keeper, after: Option<AccountId>, internal: &str) 
             enabled: state.status == Status::On,
             requests_enabled: keeper.requests_switch(number).map_err(not_dealt_with)?.enabled,
             music: music_state(keeper, number, state, internal),
+            recap_full: unsigned(bytes)? >= admission.recap_allowance.get().copied()
+                .unwrap_or(nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT)
+                || admission.recap_blocked.lock().unwrap_or_else(|error| error.into_inner())
+                    .get(&number).is_some_and(|&life| life == state.life),
         })
     }).collect::<Result<_, _>>()?;
     AccountPage::new(rows, more).ok_or(Refusal::NotDealtWith)
@@ -233,7 +237,8 @@ impl Accounts {
 
     pub async fn admin_accounts_as(&self, session: account::Session, request: ListAccounts, passive: bool) -> Answer {
         let internal = self.music.internal.clone();
-        self.read_admin_as(session, request.head, passive, move |keeper| list_accounts(keeper, request.after, &internal)).await
+        let admission = self.admission.clone();
+        self.read_admin_as(session, request.head, passive, move |keeper| list_accounts(keeper, request.after, &internal, &admission)).await
     }
 
     pub async fn admin_devices(&self, session: account::Session, request: ListDevices) -> Answer {

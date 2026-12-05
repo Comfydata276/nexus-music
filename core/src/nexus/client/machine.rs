@@ -177,7 +177,7 @@ impl Client {
             Purpose::Hello(_) | Purpose::Verify { .. } => (Method::Get, HELLO_WITHIN_MS, HELLO_MAX_BYTES),
             Purpose::SignIn { .. } => (Method::Post, SIGN_IN_WITHIN_MS, account::SIGN_IN_REPLY_MAX_BYTES),
             Purpose::Devices { .. } => (Method::Post, CALL_WITHIN_MS, account::LIST_REPLY_MAX_BYTES),
-            Purpose::Events { .. } => (Method::Post, CALL_WITHIN_MS, events::BATCH_REPLY_BYTES),
+            Purpose::Events { .. } | Purpose::RecapEvents { .. } => (Method::Post, CALL_WITHIN_MS, events::BATCH_REPLY_BYTES),
             Purpose::App { endpoint, .. } => {
                 let (within, max) = endpoint.limits();
                 (Method::Post, within, max)
@@ -419,6 +419,7 @@ impl Client {
         // The sending half: a hold is lifted by the backend being reachable again, never by
         // the answer that made it.
         self.lift_hold(Some(why), given);
+        if let Some(live) = &mut self.live { live.recap.reached(); }
         self.events_due(out);
     }
 
@@ -702,6 +703,7 @@ impl Client {
             live.stranger = false;
             live.backend_blocked = false;
             live.sending.reset();
+            live.recap.clear_scope();
             live.diagnostics.drop_read();
         }
         self.set_form(state, 0);
@@ -1008,7 +1010,8 @@ impl Client {
         // The account has a new life (12.5): the journal is told only now that the new life
         // is kept, so that nothing is removed before what replaces it is in place.
         if moved && let Some(backend_id) = BackendId::from_hex(&saved.backend_id) {
-            out.push(Do::Journal(JournalDo::LifeMoved { account: JournalAccount { backend_id, account: saved.account }, life }));
+            let account = JournalAccount { backend_id, account: saved.account };
+            live.journals_life_moved(account, life, out);
         }
 
         if seen.music_count > live.music_seen {
@@ -1048,7 +1051,7 @@ impl Client {
         // account once that account is signed in. Told before the session is dropped, so
         // that a death between the two leaves the next answer to say it again.
         if let Some(backend_id) = live.saved.as_ref().and_then(|saved| BackendId::from_hex(&saved.backend_id)) {
-            out.push(Do::Journal(JournalDo::ResendAll { backend_id }));
+            live.journals_resend_all(backend_id, out);
         }
         if let Some(saved) = live.saved.as_mut() {
             saved.session = None;
@@ -1135,6 +1138,8 @@ impl Client {
                 self.answered_tell(backend, session, origin, outcome, body.1, out);
             }
             Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, from, given, out),
+            Purpose::RecapNotice { scope, .. } => self.answered_recap_notice(scope, status, bytes, from, given, out),
+            Purpose::RecapEvents { scope, batch } => self.answered_recap_events(scope, batch, status, bytes, from, given, out),
             Purpose::Diagnostics => self.answered_diagnostics(status, bytes, from, given, out),
             Purpose::App { request, endpoint, scope, write } => {
                 let result = self.answer_for_app(endpoint, scope, write, status, bytes, from, given, out);
@@ -1245,10 +1250,11 @@ impl Client {
         let id = backend.to_hex();
         let Some(live) = self.live.as_mut() else { return };
         let Some(note) = live.notes.iter().find(|note| note.key() == (id.as_str(), session)) else { return };
+        let forget = note.forget();
         if put_back {
-            out.push(Do::Journal(JournalDo::ResendAll { backend_id: backend }));
+            live.journals_resend_all(backend, out);
         }
-        out.push(Do::Forget(note.forget()));
+        out.push(Do::Forget(forget));
         retire(live, &id, session);
     }
 
@@ -1290,6 +1296,7 @@ impl Client {
         self.observed_hello(&origin, hello.id);
         self.heard_line_hello(&origin, &hello);
         self.heard_overview_hello(&origin, &hello);
+        if active { self.heard_recap_hello(&origin, &hello); }
         self.heard_default(&origin, hello.diagnostics_default());
         self.fence_diagnostics();
         let Some(live) = self.live.as_mut() else { return };
@@ -1412,6 +1419,7 @@ impl Client {
         }
         self.heard_line_hello(&at, &hello);
         self.heard_overview_hello(&at, &hello);
+        self.heard_recap_hello(&at, &hello);
         self.heard_default(&at, hello.diagnostics_default());
         self.fence_diagnostics();
         let ours: Speaks = SPEAKS;
@@ -1473,6 +1481,7 @@ impl Client {
         live.check_due = false;
         live.account_generation = generation;
         live.sending.reset();
+        live.recap.clear_scope();
         live.diagnostics.drop_read();
         // "Too old" was another backend's, if it was said elsewhere.
         if live.too_old.as_deref().is_some_and(|said| *said != origin.origin().to_string()) {
@@ -1525,7 +1534,7 @@ impl Client {
         out.push(Do::Keep(Keep::Saved(saved.copy())));
         // The journal of this account writes under the life the backend has now, and what it
         // wrote under an earlier one is removed unsent (12.5), only now that it is kept.
-        out.push(Do::Journal(JournalDo::LifeMoved { account: JournalAccount { backend_id, account: saved.account }, life: saved.life }));
+        live.journals_life_moved(JournalAccount { backend_id, account: saved.account }, saved.life, out);
         live.music_blocked = false;
         match &saved.music {
             Some(login) => out.push(Do::Hand(Hand::Login { login: copy(login), generation })),
@@ -1775,7 +1784,7 @@ impl Client {
             Purpose::Tell { .. } => {}
             Purpose::Events { account, batch } => self.failed_events((account, batch.life()), given),
             // That attempt is spent; the next is the schedule's.
-            Purpose::Diagnostics | Purpose::App { .. } => self.unreached(given),
+            Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. } => self.unreached(given),
         }
     }
 
@@ -1828,10 +1837,11 @@ impl Client {
                 Purpose::Tell { .. } => {}
                 Purpose::App { request, .. } => out.push(Do::AppResult { request, result: AppResult::Stopped }),
                 Purpose::Verify { .. } => live.flight.push(flight),
-                Purpose::Events { .. } | Purpose::Diagnostics => {}
+                Purpose::Events { .. } | Purpose::Diagnostics | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. } => {}
             }
         }
         live.sending.reset();
+        live.recap.pause();
         live.diagnostics.drop_read();
         if live.renewal.refused.is_some() && live.renewal.owed.is_some() {
             live.music_state = Some(words::Music::WhenOnline);

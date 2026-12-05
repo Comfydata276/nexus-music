@@ -290,7 +290,28 @@ pub const MIGRATIONS: &[Migration] = &[
     // The JSON column already holds the payload and earlier rows need no rewrite.
     Migration { form: 7, sql: "" },
     Migration { form: 8, sql: FORM_8 },
+    Migration { form: 9, sql: FORM_9 },
 ];
+
+const FORM_9: &str = "
+ALTER TABLE listening_events ADD COLUMN raw_event TEXT;
+ALTER TABLE listening_events ADD COLUMN received_ms INTEGER;
+ALTER TABLE accounts ADD COLUMN recap_notice_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE accounts ADD COLUMN recap_notice_accepted_ms INTEGER;
+ALTER TABLE accounts ADD COLUMN recap_bytes INTEGER NOT NULL DEFAULT 0 CHECK (recap_bytes >= 0);
+CREATE TABLE listening_device_labels (
+    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    device INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('pc', 'phone')),
+    PRIMARY KEY (account, device)
+) STRICT;
+CREATE TRIGGER recap_erase_life AFTER UPDATE OF life ON accounts
+WHEN NEW.life > OLD.life AND NEW.history_held = 0 BEGIN
+    DELETE FROM listening_device_labels WHERE account = NEW.number;
+    UPDATE accounts SET recap_bytes = 0 WHERE number = NEW.number;
+END;
+";
 
 // Archived plays have no foreign key or other mapping to the account that made them.
 const FORM_8: &str = "
@@ -1135,7 +1156,10 @@ impl Change<'_> {
                 }
             }
             Change::Describe { device, name, kind, version } => {
-                step.execute("UPDATE devices SET name = ?2, kind = ?3, version = ?4 WHERE id = ?1", params![number(device)?, name, kind, version])?;
+                let device = number(device)?;
+                step.execute("UPDATE devices SET name = ?2, kind = ?3, version = ?4 WHERE id = ?1", params![device, name, kind, version])?;
+                step.execute("UPDATE listening_device_labels SET name = ?2, kind = ?3
+                    WHERE device = ?1 AND account = (SELECT account FROM devices WHERE id = ?1)", params![device, name, kind])?;
             }
             Change::Heard { device, at } => {
                 step.execute("UPDATE devices SET last_heard = max(coalesce(last_heard, 0), ?2) WHERE id = ?1", params![number(device)?, number(at)?])?;

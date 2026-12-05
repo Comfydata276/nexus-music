@@ -439,6 +439,11 @@ enum EventIn {
         at_ms: u64,
     },
     InUse(bool),
+    RecapEnable {},
+    RecapRefresh {},
+    RecapAccept {},
+    RecapWaiting { account: AccountIn, life: u64, pending: u64, from_sequence: u64 },
+    RecapRead { read: u64, account: AccountIn, life: u64, rows: Vec<Box<RawValue>> },
 }
 
 #[derive(Deserialize)]
@@ -678,6 +683,16 @@ fn event(event: EventIn) -> Result<Happened, ()> {
             life,
             events: events.iter().filter_map(|line| Placed::read(line.get().as_bytes()).ok()).collect(),
         },
+        EventIn::RecapEnable {} => Happened::Recap(RecapInput::Enable),
+        EventIn::RecapRefresh {} => Happened::Recap(RecapInput::Refresh),
+        EventIn::RecapAccept {} => Happened::Recap(RecapInput::Accept),
+        EventIn::RecapWaiting { account, life, pending, from_sequence } => Happened::Recap(RecapInput::Waiting {
+            account: journal_account(account)?, life, pending, from_sequence,
+        }),
+        EventIn::RecapRead { read, account, life, rows } => Happened::Recap(RecapInput::Read {
+            read, account: journal_account(account)?, life,
+            rows: rows.iter().filter_map(|row| events::recap::Row::read(row.get().as_bytes()).ok()).collect(),
+        }),
         EventIn::DiagnosticsRead { read, text } => Happened::DiagnosticsRead { read, text },
         EventIn::DiagnosticsSwitch(choice) => Happened::DiagnosticsSwitch(choice),
         EventIn::DiagnosticsFault { at_ms } => Happened::DiagnosticsFault { at_ms },
@@ -706,6 +721,10 @@ struct Out<'a> {
     sign_in_is_error: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recording_notice_acknowledged: Option<NoticeSeen>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recap_status: Option<RecapStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    recap_journal: Vec<RecapJournalDo>,
 }
 
 #[derive(Serialize)]
@@ -774,7 +793,7 @@ impl Client {
                 };
                 return serde_json::to_vec(&Out {
                     generation: self.generation, things: &[], waits: Some(waits), app_session: None, line, line_send, live_supported: None,
-                    is_signing_in: None, sign_in_is_error: None, recording_notice_acknowledged: None,
+                    is_signing_in: None, sign_in_is_error: None, recording_notice_acknowledged: None, recap_status: None, recap_journal: Vec::new(),
                 }).unwrap_or_else(|_| error());
             }
         };
@@ -792,6 +811,23 @@ impl Client {
             generation: self.generation, things: &things, waits: None, app_session: self.app_session(), line, line_send: None,
             live_supported: self.line_supported().then_some(true), is_signing_in: Some(self.is_signing_in()),
             sign_in_is_error, recording_notice_acknowledged,
+            recap_status: self.recap_status(), recap_journal: self.take_recap_journal(),
         }).unwrap_or_else(|_| error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recap_read_bridge_skips_unreadable_rows_without_losing_the_read() {
+        let row = r#"{ "id":"00000000000000000000000000000001","sequence":3,"at_ms":10,"event":{"kind":"future"}}"#;
+        let input = format!(r#"{{"recap_read":{{"read":7,"account":{{"backend_id":"00000000000000000000000000000001","account":1}},"life":2,"rows":[{{"bad":true}},{row}]}}}}"#);
+        let input = serde_json::from_str::<EventIn>(&input).unwrap();
+        let Ok(Happened::Recap(RecapInput::Read { read: 7, life: 2, rows, .. })) = event(input)
+            else { panic!("the readable row and its read id must survive"); };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].original(), row);
     }
 }

@@ -657,6 +657,13 @@ pub const NOTICE_MAX_BYTES: usize = 2048;
 pub struct Notice(String);
 
 impl Notice {
+    pub const RECAP_TEXT: &str = concat!(
+        "What this server records\n\n",
+        "This server records what you play, how long you listen, and whether you skipped, paused or moved within a song. It records your local time zone, which device played, song and artist details and genres, and the name of the list or page you started from. It records whether your phone was connected to the car and whether Offline mode, shuffle or repeat was on. It also records likes and unlikes, playlist changes, downloads you add or remove, and changes to Offline mode. It records when your plays reach the server and can remember a device’s name and type after you remove it.",
+        "\n\n",
+        "It also records the words you type into search, including searches that find nothing, when you open the app, and when it goes wrong. Whoever runs the server can see the records and keep a copy. You can delete your history in Settings. That does not remove copies already taken or the server’s seven nights of backups. When your account is removed the server keeps only the time, title, artist, album and genres of your plays, without your name. Delete your history first if you want those gone too. Diagnostics is separate and can be turned off on its own page.",
+    );
+
     pub const INITIAL_VERSION: u32 = 1;
     pub const GENRES_VERSION: u32 = 2;
     pub const GENRES_CAPABILITY: &str = "recording_notice_2";
@@ -683,6 +690,9 @@ impl Notice {
     /// Sign-in keeps sending the v2 text for old apps. A v3-aware app selects
     /// the new text after verifying the backend's hello.
     pub fn recording_at(version: u32) -> Self {
+        if u64::from(version) == crate::nexus::events::recap::NOTICE_VERSION {
+            return Self(Self::RECAP_TEXT.to_owned());
+        }
         let mut text = String::from(concat!(
             "What this server records\n\n",
             "Every song you start, when, from which device, and what you were playing it from. ",

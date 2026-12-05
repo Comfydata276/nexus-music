@@ -303,6 +303,8 @@ pub const ROUTES: &[Route] = &[
     Route::new(account::FORCE_OUT, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(account::MUSIC_LOGIN, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(events::SEND_PATH, "POST", events::BATCH_BYTES),
+    Route::new(events::recap::PATH, "POST", events::BATCH_BYTES),
+    Route::new(events::recap::NOTICE_PATH, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(events::DELETE_PATH, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(account::DELETE_LISTENING_DATA, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(account::GRANT, "POST", account::PASSWORD_REQUEST_MAX_BYTES),

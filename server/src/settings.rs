@@ -28,6 +28,8 @@ pub struct Settings {
     /// How large the data may grow, in bytes, before new events wait (`NEXUS_DATA_BUDGET`,
     /// design 19.2; S12's intake). 4 GB unless given.
     pub data_budget: u64,
+    /// Recap bytes charged to one account, from NEXUS_RECAP_ALLOWANCE.
+    pub recap_allowance: u64,
     /// Advertise and serve device linking and its sharing routes (`NEXUS_LINKING`). Off
     /// pauses server-backed settings and saved queue sync for devices that have switched to it.
     pub linking: bool,
@@ -102,6 +104,14 @@ impl Settings {
                 format!("NEXUS_DATA_BUDGET is wrong: give how large the data may grow, as a whole number of bytes or with MB, GB or TB after it, at least 1 MB, for example 4GB (the default is {DATA_BUDGET_DEFAULT} bytes)")
             })?,
         };
+        let recap_allowance = match setting("NEXUS_RECAP_ALLOWANCE") {
+            None => nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT,
+            Some(value) => size_bytes(&value).filter(|&bytes| bytes > 0)
+                .ok_or_else(|| "NEXUS_RECAP_ALLOWANCE is wrong: give a positive byte size".to_string())?,
+        };
+        if recap_allowance > data_budget {
+            return Err("NEXUS_RECAP_ALLOWANCE must be at or below NEXUS_DATA_BUDGET".into());
+        }
         let lidarr = match setting("NEXUS_LIDARR") {
             None => None,
             Some(value) => Some(lidarr(&value).ok_or_else(|| {
@@ -119,7 +129,7 @@ impl Settings {
                 .filter(|cap| (1..=nexus_core::nexus::line::MAX_LINES).contains(cap))
                 .ok_or_else(|| "NEXUS_LIVE_LINES is wrong: give a whole number from 1 to 256".to_string())?,
         };
-        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, linking, live_lines, lidarr })
+        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, recap_allowance, linking, live_lines, lidarr })
     }
 
     /// Whether both folders are there, and apart on the disk as well as in their names: not
@@ -165,6 +175,10 @@ fn public_origin(value: &str) -> Option<String> {
 /// A size: a whole number of bytes, or of MB, GB or TB (a thousand to the next; the unit in any
 /// case, a space before it or not), at least [`DATA_BUDGET_LEAST`].
 fn data_budget(value: &str) -> Option<u64> {
+    size_bytes(value).filter(|bytes| *bytes >= DATA_BUDGET_LEAST)
+}
+
+fn size_bytes(value: &str) -> Option<u64> {
     let digits = value.find(|c: char| !c.is_ascii_digit()).unwrap_or(value.len());
     let (number, unit) = value.split_at(digits);
     let number: u64 = number.parse().ok()?;
@@ -175,7 +189,7 @@ fn data_budget(value: &str) -> Option<u64> {
         "TB" => 1_000_000_000_000,
         _ => return None,
     };
-    number.checked_mul(times).filter(|bytes| *bytes >= DATA_BUDGET_LEAST)
+    number.checked_mul(times)
 }
 
 /// Whether two paths are one folder on the disk (two mounts of it, say).
@@ -255,6 +269,7 @@ mod tests {
             listen: "0.0.0.0:8080".parse().unwrap(),
             public_origin: None,
             data_budget: DATA_BUDGET_DEFAULT,
+            recap_allowance: nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT,
             linking: true,
             live_lines: crate::bounds::LIVE_LINES_DEFAULT,
             lidarr: None,
@@ -432,6 +447,7 @@ mod tests {
         let with_budget = |value: &'static str| {
             let mut pairs = base.to_vec();
             pairs.push(("NEXUS_DATA_BUDGET", value));
+            pairs.push(("NEXUS_RECAP_ALLOWANCE", "1MB"));
             read(&pairs)
         };
         assert_eq!(read(&base).unwrap().data_budget, 4_000_000_000);
