@@ -42,9 +42,9 @@ impl Pending {
 }
 
 impl Pending {
-    pub(crate) fn record(&self) {
+    pub(crate) fn record(&self, held: bool) {
         if let Self::Star { kind, id, starred, recap: Some(action) } = self {
-            action.record(kind, id, *starred);
+            action.record(kind, id, *starred, held);
         }
     }
 
@@ -71,7 +71,7 @@ fn write_pending(path: &std::path::Path, held: &[&Pending], asked: Durable) -> b
         crate::config::write_whole(path, &json, durable, &crate::config::REPLACING).is_ok()
     );
     if saved {
-        for change in held { change.record(); }
+        for change in held { change.record(true); }
     }
     saved
 }
@@ -104,7 +104,7 @@ fn send_all(waiting: &[Pending], mut send: impl FnMut(&Pending) -> ApiResult<()>
         }
         match send(change) {
             Ok(()) => {
-                change.record();
+                change.record(true);
                 (sent.done, strange) = (sent.done + 1, 0);
             }
             // The server is there and said no (the song has gone, say): asking again won't help.
@@ -172,7 +172,7 @@ impl Controller {
         self.request(
             move |client| {
                 sent.send(client)?;
-                sent.record();
+                sent.record(false);
                 Ok(())
             },
             move |ctl, result| match result {
@@ -419,6 +419,29 @@ mod tests {
             page()
         });
         assert_eq!((sent.done, ids(&sent.kept), sent.lost_touch, calls), (0, vec!["a", "b", "c", "d"], true, 3));
+    }
+
+    #[test]
+    fn only_a_like_with_a_held_copy_needs_a_durable_claim() {
+        let probe = crate::journal::tests::JournalProbe::active();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-like-claims")));
+        let root = folder.join("listening-journal");
+        let online = Pending::star("id", "online".into(), true);
+        online.record(false);
+        probe.write(&root);
+        assert_eq!(probe.stored_actions(&root).len(), 1);
+        assert!(!probe.claims(&root).exists());
+
+        let held = Pending::star("id", "held".into(), true);
+        let pending = folder.join("pending.json");
+        assert!(write_pending(&pending, &[&held], Durable::Flushed));
+        probe.write(&root);
+        assert_eq!(probe.stored_actions(&root).len(), 2);
+        assert_eq!(std::fs::read_dir(probe.claims(&root)).unwrap().count(), 1);
+        assert_eq!(send_all(&load_pending(&pending), |_| Ok(())).done, 1);
+        probe.write(&root);
+        assert_eq!(probe.stored_actions(&root).len(), 2);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

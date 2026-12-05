@@ -10,6 +10,11 @@ pub(in crate::journal) fn directory(legacy: &Path, account: Account) -> JournalD
     JournalDirectory::new(&root_at(legacy), account)
 }
 
+#[cfg(test)]
+pub(in crate::journal) fn claims(root: &Path, scope: Scope) -> PathBuf {
+    directory(root, scope.account).0.join("action-claims").join(scope.life.to_string())
+}
+
 pub(in crate::journal) fn has_switch(legacy: &Path, scope: Scope) -> bool {
     let dir = directory(legacy, scope.account);
     read_json::<Switch>(&dir.0.join("switch.json")).ok().flatten().is_some_and(|marker| marker.life == scope.life)
@@ -167,6 +172,15 @@ impl Lane {
         Ok(true)
     }
 
+    pub(super) fn clear_leftovers(&self, life: u64) {
+        self.dir.clear_leftovers();
+        clear_leftovers(&self.claims(life), |name| EventId::from_hex(name).is_some(), &[]);
+    }
+
+    fn claims(&self, life: u64) -> PathBuf {
+        self.dir.0.join("action-claims").join(life.to_string())
+    }
+
     pub(super) fn contains_action(&self, id: EventId) -> bool {
         self.actions.contains(&id)
     }
@@ -174,7 +188,7 @@ impl Lane {
     /// A queued action may be replayed after its original segment has been
     /// pruned. Keep the claim for the journal life, independently of retention.
     pub(super) fn claim_action(&self, life: u64, id: EventId) -> io::Result<bool> {
-        let claims = self.dir.0.join("action-claims").join(life.to_string());
+        let claims = self.claims(life);
         fs::create_dir_all(&claims)?;
         match crate::config::write_whole(&claims.join(id.to_hex()), &[], crate::config::Durable::Flushed, &crate::config::ONCE) {
             Ok(_) => Ok(true),

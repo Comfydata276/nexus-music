@@ -86,7 +86,20 @@ struct Counters {
     closing: AtomicBool,
 }
 
+// Like all and pending replay can offer thousands of rows at once. Only the
+// writer transfers them into its action work, behind playback observations.
+type Likes = Arc<Mutex<VecDeque<(Scope, ActionRows)>>>;
+
+fn queue_like(line: &SyncSender<Message>, likes: &Likes, scope: Scope, rows: ActionRows) {
+    let mut likes = likes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    likes.push_back((scope, rows));
+    if likes.len() == 1 {
+        let _ = line.try_send(Message::Wake);
+    }
+}
+
 struct Service {
+    likes: Likes,
     send: SyncSender<Message>,
     finished: Mutex<Receiver<()>>,
     read: SyncSender<reader::ReadJob>,
@@ -142,6 +155,8 @@ pub(crate) fn install(root: PathBuf) {
     let (update, updates) = mpsc::channel();
     let waiting = Arc::new(Mutex::new(VecDeque::new()));
     let writer_waiting = waiting.clone();
+    let likes = Likes::default();
+    let writer_likes = likes.clone();
     let reader_root = root.clone();
     if std::thread::Builder::new().name("listening-reader".into()).spawn(move || {
         while let Ok(read) = reads.recv() {
@@ -151,10 +166,10 @@ pub(crate) fn install(root: PathBuf) {
         return;
     }
     if std::thread::Builder::new().name("listening-journal".into()).spawn(move || {
-        writer::run(root, receive, updates, writer_waiting, &COUNTERS);
+        writer::run(root, receive, writer_likes, updates, writer_waiting, &COUNTERS);
         let _ = done.send(());
     }).is_ok() {
-        let _ = SERVICE.set(Service { send, finished: Mutex::new(finished), read, update, waiting });
+        let _ = SERVICE.set(Service { send, likes, finished: Mutex::new(finished), read, update, waiting });
     }
 }
 
@@ -456,14 +471,26 @@ impl StarAction {
         Some(Self { time: ActionTime::now()?, state: Arc::default() })
     }
 
-    pub(crate) fn record(&self, kind: &str, id: &str, starred: bool) {
+    pub(crate) fn record(&self, kind: &str, id: &str, starred: bool, held: bool) {
         let target_kind = match kind { "id" => "song", "albumId" => "album", _ => return };
         if self.state.compare_exchange(STAR_PENDING, STAR_OFFERED, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
-        if !self.time.offer(VecDeque::from([(self.time.id, serde_json::json!({
-            "kind": if starred { "like" } else { "unlike" }, "target_kind": target_kind, "target_id": id,
-        }))]), true) {
+        let scope = self.time.scope;
+        let rows = ActionRows {
+            at: self.time.at, local: self.time.local.clone(), claim_before_writing: held,
+            parts: VecDeque::from([(self.time.id, serde_json::json!({
+                "kind": if starred { "like" } else { "unlike" }, "target_kind": target_kind, "target_id": id,
+            }))]),
+        };
+        #[cfg(test)]
+        if let Some((line, likes)) = tests::mailbox(scope) {
+            return queue_like(&line, &likes, scope, rows);
+        }
+        if let Some(service) = SERVICE.get() {
+            queue_like(&service.send, &service.likes, scope, rows);
+        } else {
+            COUNTERS.drop_event();
             let _ = self.state.compare_exchange(STAR_OFFERED, STAR_PENDING, Ordering::AcqRel, Ordering::Acquire);
         }
     }
@@ -532,7 +559,7 @@ impl ActionTime {
     fn record_actions(&self, actions: Vec<serde_json::Value>) {
         if actions.is_empty() { return; }
         let parts = actions.into_iter().map(|action| (self.row_id(&action), action)).collect();
-        self.offer(parts, false);
+        self.offer(parts);
     }
 
     /// Allocate a stable row within the press. Imports and bulk edits can
@@ -546,9 +573,9 @@ impl ActionTime {
         EventId::from_bytes(bytes[..16].try_into().unwrap())
     }
 
-    fn offer(&self, parts: VecDeque<(EventId, serde_json::Value)>, claim_before_writing: bool) -> bool {
+    fn offer(&self, parts: VecDeque<(EventId, serde_json::Value)>) -> bool {
         let message = Message::Action(self.scope, ActionRows {
-            at: self.at, local: self.local.clone(), parts, claim_before_writing,
+            at: self.at, local: self.local.clone(), parts, claim_before_writing: false,
         });
         #[cfg(test)]
         if let Some(line) = tests::line(self.scope) {
@@ -935,18 +962,24 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use std::path::Path;
 
-    static LINES: Mutex<Option<HashMap<Scope, SyncSender<Message>>>> = Mutex::new(None);
+    type Mailbox = (SyncSender<Message>, Likes);
+    static LINES: Mutex<Option<HashMap<Scope, Mailbox>>> = Mutex::new(None);
     thread_local! {
         pub(super) static LOCAL: RefCell<Option<events::recap::LocalTime>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn line(scope: Scope) -> Option<SyncSender<Message>> {
+    pub(super) fn mailbox(scope: Scope) -> Option<Mailbox> {
         LINES.lock().unwrap().as_ref()?.get(&scope).cloned()
+    }
+
+    pub(super) fn line(scope: Scope) -> Option<SyncSender<Message>> {
+        mailbox(scope).map(|(line, _)| line)
     }
 
     pub(crate) struct JournalProbe {
         scope: Scope,
         receive: Receiver<Message>,
+        likes: Likes,
     }
 
     impl JournalProbe {
@@ -966,8 +999,9 @@ pub(crate) mod tests {
 
         fn for_scope(scope: Scope) -> Self {
             let (send, receive) = mpsc::sync_channel(QUEUE_LENGTH);
-            LINES.lock().unwrap().get_or_insert_default().insert(scope, send);
-            Self { scope, receive }
+            let likes = Likes::default();
+            LINES.lock().unwrap().get_or_insert_default().insert(scope, (send, likes.clone()));
+            Self { scope, receive, likes }
         }
 
         fn confirm(&self, confirmed: bool) {
@@ -979,14 +1013,33 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn write(&self, root: &Path) {
-            writer::write_probe(root, self.receive.try_iter());
+            writer::write_probe(root, self.messages());
         }
 
         pub(crate) fn actions(&self) -> Vec<serde_json::Value> {
-            self.receive.try_iter().filter_map(|message| match message {
+            self.messages().filter_map(|message| match message {
                 Message::Action(_, rows) => Some(rows.parts.into_iter().map(|(_, row)| row)),
                 _ => None,
             }).flatten().collect()
+        }
+
+        pub(crate) fn claims(&self, root: &Path) -> std::path::PathBuf {
+            writer::recap_lane::claims(root, self.scope)
+        }
+
+        fn write_backlog(&mut self, root: &Path) -> LossCounts {
+            let (_, empty) = mpsc::sync_channel(0);
+            let receive = std::mem::replace(&mut self.receive, empty);
+            let (_, updates) = mpsc::channel();
+            let counters = Counters::default();
+            counters.closing.store(true, Ordering::Release);
+            writer::run(root.to_path_buf(), receive, self.likes.clone(), updates, Default::default(), &counters);
+            counters.losses()
+        }
+
+        fn messages(&self) -> impl Iterator<Item = Message> + '_ {
+            let likes = std::mem::take(&mut *self.likes.lock().unwrap());
+            self.receive.try_iter().chain(likes.into_iter().map(|(scope, rows)| Message::Action(scope, rows)))
         }
 
         pub(crate) fn stored_actions(&self, root: &Path) -> Vec<serde_json::Value> {
@@ -1003,6 +1056,57 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             LINES.lock().unwrap().as_mut().unwrap().remove(&self.scope);
         }
+    }
+
+    fn a_large_like_offer_leaves_room_for_playback(held: bool) {
+        let folder = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-many-likes")));
+        std::fs::create_dir_all(&folder).unwrap();
+        let root = folder.join("listening-journal");
+        let mut probe = JournalProbe::active();
+        let items = (0..2_000).map(|i| crate::offline::Pending::star("id", format!("song-{i}"), true));
+        let items = if held {
+            let path = folder.join("pending.json");
+            std::fs::write(&path, serde_json::to_vec(&items.collect::<Vec<_>>()).unwrap()).unwrap();
+            crate::offline::load_pending(&path)
+        } else {
+            items.collect()
+        };
+        let song = crate::subsonic::Song { id: "interleaved".into(), title: "Interleaved".into(), duration: 120, ..Default::default() };
+        // Hold the writer until the entire burst has been offered. This is the
+        // same offer used by a successful request or by loading pending likes.
+        for (i, item) in items.iter().enumerate() {
+            if i == 1_000 { started(17, &song, "", None, 0., 0., None); }
+            if i == 1_500 {
+                sample(2.5, 2.5);
+                stop(Stopped::Stopped);
+            }
+            item.record(held);
+        }
+        let losses = probe.write_backlog(&root);
+        let directory = writer::recap_lane::directory(&root, probe.scope.account);
+        let rows: Vec<_> = directory.numbers().unwrap().into_iter()
+            .flat_map(|number| writer::recap_lane::read(&directory, number).unwrap().1.unwrap().rows)
+            .collect();
+        let play: Vec<_> = rows.iter().filter_map(|row| row.ordinary())
+            .map(|row| row.record()).collect();
+        let [start, stop] = play.as_slice() else { panic!("expected Start and Stop during like backlog"); };
+        assert!(matches!(start.kind(), Kind::Start { song_id, .. } if song_id == "interleaved"));
+        assert!(matches!(stop.kind(), Kind::Stop { start: id, heard_ms: Some(2500), .. } if *id == start.id()));
+        assert_eq!(rows.len(), 2_002);
+        assert_eq!(losses.line_full, 0);
+        let claims = std::fs::read_dir(probe.claims(&root)).map_or(0, Iterator::count);
+        assert_eq!(claims, if held { 2_000 } else { 0 });
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_start_and_stop_survive_two_thousand_online_like_successes() {
+        a_large_like_offer_leaves_room_for_playback(false);
+    }
+
+    #[test]
+    fn a_start_and_stop_survive_loading_two_thousand_held_likes() {
+        a_large_like_offer_leaves_room_for_playback(true);
     }
 
     #[test]

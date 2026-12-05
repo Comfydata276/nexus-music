@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::config::clear_leftovers;
 
-use super::{Account, ActionRows, Counters, Message, Observed, RecapObservation, Scope, events, new_id, now_ms, reader::{ChangeRequest, Update, Waiting}};
+use super::{Account, ActionRows, Counters, Likes, Message, Observed, RecapObservation, Scope, events, new_id, now_ms, reader::{ChangeRequest, Update, Waiting}};
 use events::{EventId, FileTail, JournalFile, KeptFile, Kind, Loss, LossCounts, Record, Stopped, continuation::Continuation};
 
 pub(super) mod recap_lane;
@@ -474,6 +474,7 @@ impl Writer {
         };
         if recover {
             current.directory.clear_leftovers();
+            current.recap.clear_leftovers(scope.life);
         }
         let mut recover_files = Vec::new();
         for number in current.directory.numbers()? {
@@ -1065,6 +1066,7 @@ fn retry_recording(recording: &mut Option<(Scope, Retry)>, scope: Scope) -> &mut
 pub(super) fn run(
     root: PathBuf,
     line: Receiver<Message>,
+    likes: Likes,
     updates: Receiver<ChangeRequest>,
     current_waiting: Arc<Mutex<VecDeque<Waiting>>>,
     counters: &Counters,
@@ -1122,6 +1124,7 @@ pub(super) fn run(
             }
         }
 
+        let mut tried_action = false;
         if let Some(writer) = &mut writer {
             if writer.recovery_pending() && recover.ready(now) {
                 if writer.complete_change().and_then(|_| writer.complete_resend()).is_ok() {
@@ -1141,11 +1144,12 @@ pub(super) fn run(
             let mut blocked_actions = HashSet::new();
             for _ in 0..actions.len() {
                 let Some(mut action) = actions.pop_front() else { break };
-                if writer.recovery_pending() || blocked_actions.contains(&action.scope) || !action.retry.ready(now) {
+                if tried_action || writer.recovery_pending() || blocked_actions.contains(&action.scope) || !action.retry.ready(now) {
                     blocked_actions.insert(action.scope);
                     actions.push_back(action);
                     continue;
                 }
+                tried_action = true;
                 match writer.write_action(action.scope, &mut action.rows) {
                     Ok(()) => dirty = true,
                     Err(_) => {
@@ -1237,6 +1241,23 @@ pub(super) fn run(
             counters.drop_event();
         }
 
+        if let Ok(next) = line.try_recv() {
+            message = Ok(next);
+            continue;
+        }
+        // Check the observation line again between attempts, including when
+        // backoff releases a batch of likes after a disk failure.
+        if tried_action && !actions.is_empty() {
+            message = Ok(Message::Wake);
+            continue;
+        }
+        if actions.len() < super::QUEUE_LENGTH && !writer.as_ref().is_some_and(Writer::recovery_pending)
+            && let Some((scope, rows)) = likes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop_front()
+        {
+            actions.push_back(QueuedAction { scope, rows, retry: Retry::default() });
+            message = Ok(Message::Wake);
+            continue;
+        }
         if done {
             break;
         }
@@ -1367,7 +1388,7 @@ mod tests {
             assert!(try_observe(&send, &counters, scope(7, 1, 1), open(id)));
         }
         drop(send);
-        run(root, line, updates, Arc::default(), &counters);
+        run(root, line, Likes::default(), updates, Arc::default(), &counters);
         counters.losses()
     }
 
@@ -1523,7 +1544,7 @@ mod tests {
         update.send(ChangeRequest {
             update: Update::ResendAll(scope.account.backend), finished: Some(finished),
         }).unwrap();
-        let thread = std::thread::spawn(move || run(root, line, updates, waiting, &worker));
+        let thread = std::thread::spawn(move || run(root, line, Likes::default(), updates, waiting, &worker));
         let result = receipt.recv_timeout(Duration::from_secs(5));
         let rows = read(&folder.0, scope, 0, 1, usize::MAX);
         drop(sender);
@@ -1925,6 +1946,53 @@ mod tests {
         assert!(matches!(rows[0].ordinary().unwrap().record().kind(), Kind::Stop {
             position_ms: Some(330), heard_ms: Some(300), ..
         }));
+    }
+
+    #[test]
+    fn recovery_removes_only_its_temporary_checkpoints_and_claims() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(47, 1, 1);
+        let mut writer = Writer::open(root.clone()).unwrap();
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        let first = start(1);
+        let id = first.id;
+        writer.handle(Message::Event(scope, first)).unwrap();
+        let current = writer.current.as_ref().unwrap();
+        let checkpoint = current.recap.checkpoint();
+        let temporary = |path: &Path| path.with_file_name(crate::config::temp_for(path));
+        let temp_point = temporary(&checkpoint);
+        let contents = events::recap::Checkpoint { life: scope.life, start: id, opened: 1, position_ms: 800, heard_ms: Some(700) };
+        fs::write(&temp_point, serde_json::to_vec(&contents).unwrap()).unwrap();
+
+        let claims = recap_lane::claims(&root, scope);
+        fs::create_dir_all(&claims).unwrap();
+        let next_id = EventId::from_bytes([3; 16]);
+        let next_claim = claims.join(next_id.to_hex());
+        let temp_claim = temporary(&next_claim);
+        fs::write(&temp_claim, []).unwrap();
+        let prior_claim = claims.join(EventId::from_bytes([4; 16]).to_hex());
+        fs::write(&prior_claim, []).unwrap();
+        let other = claims.join("unrelated.1.1.tmp");
+        fs::write(&other, []).unwrap();
+        drop(writer);
+
+        let mut writer = Writer::open(root.clone()).unwrap();
+        writer.activate_current_life(scope).unwrap();
+        assert!(!temp_point.exists());
+        assert!(!temp_claim.exists());
+        assert!(prior_claim.exists() && other.exists());
+        let mut action = ActionRows { at: now_ms(), local: Default::default(), claim_before_writing: true,
+            parts: VecDeque::from([(next_id, serde_json::json!({"kind":"like","target_kind":"song","target_id":"late"}))]),
+        };
+        writer.write_action(scope, &mut action).unwrap();
+        assert!(next_claim.exists());
+        let rows = recap_rows(&root, scope);
+        assert_eq!(rows.len(), 3);
+        assert!(matches!(rows[1].ordinary().unwrap().record().kind(), Kind::Stop {
+            position_ms: None, heard_ms: None, ..
+        }));
+        assert_eq!(rows[2].id(), next_id);
     }
 
     #[test]

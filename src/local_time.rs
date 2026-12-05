@@ -13,6 +13,12 @@ enum At {
     Wall(NaiveDateTime),
 }
 
+impl At {
+    fn date(self) -> NaiveDateTime {
+        match self { Self::Utc(date) | Self::Wall(date) => date }
+    }
+}
+
 struct Found {
     offset: MappedLocalTime<FixedOffset>,
     name: Option<String>,
@@ -21,6 +27,11 @@ struct Found {
 static WARNED: Once = Once::new();
 
 fn find(at: At, name: bool) -> Option<Found> {
+    // An unrepresentable date says nothing about the availability of the zone.
+    #[cfg(any(windows, test))]
+    if !(1601..=30827).contains(&chrono::Datelike::year(&at.date())) {
+        return None;
+    }
     #[cfg(test)]
     if let Some(found) = tests::ZONE_FAILURE.with_borrow(|injected| injected.as_ref().map(|probe|
         warn_if_missing(None, &probe.warned, || probe.lines.set(probe.lines.get() + 1))
@@ -162,10 +173,25 @@ mod platform {
         if unsafe { GetDynamicTimeZoneInformation(&mut zone) } == u32::MAX {
             return None;
         }
-        let date = match at { At::Utc(date) | At::Wall(date) => date };
+        from_zone(at, with_name, &zone, |year, rules| {
+            // The current zone and caller's rule structure remain live through the call.
+            unsafe { GetTimeZoneInformationForYear(year, &zone, rules) != 0 }
+        })
+    }
+
+    fn from_zone(
+        at: At, with_name: bool, zone: &DYNAMIC_TIME_ZONE_INFORMATION,
+        yearly: impl FnOnce(u16, &mut TIME_ZONE_INFORMATION) -> bool,
+    ) -> Option<Found> {
         let mut rules = TIME_ZONE_INFORMATION::default();
-        // A valid rule lookup is required even when Windows supplied a current bias.
-        if unsafe { GetTimeZoneInformationForYear(date.year().try_into().ok()?, &zone, &mut rules) } == 0 {
+        if zone.TimeZoneKeyName[0] == 0 {
+            // A custom zone has no history table. Windows still supplies its active rules.
+            rules.Bias = zone.Bias;
+            rules.StandardBias = zone.StandardBias;
+            rules.StandardDate = zone.StandardDate;
+            rules.DaylightBias = zone.DaylightBias;
+            rules.DaylightDate = zone.DaylightDate;
+        } else if !yearly(at.date().year().try_into().ok()?, &mut rules) {
             return None;
         }
         if zone.DynamicDaylightTimeDisabled {
@@ -181,7 +207,7 @@ mod platform {
             }
         };
         let name = if with_name {
-            let name: &[u16] = if zone.TimeZoneKeyName[0] != 0 { &zone.TimeZoneKeyName } else { &zone.StandardName };
+            let name = &zone.TimeZoneKeyName;
             let end = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
             String::from_utf16(&name[..end]).ok().filter(|name| !name.is_empty())
                 .map(|name| format!("Windows: {name}"))
@@ -190,6 +216,19 @@ mod platform {
         };
         Some(Found { offset, name })
     }
+
+    #[cfg(test)]
+    #[test]
+    fn a_custom_windows_zone_has_an_offset_without_a_name_or_yearly_table() {
+        let mut zone = DYNAMIC_TIME_ZONE_INFORMATION { Bias: -570, ..Default::default() };
+        zone.StandardName[0] = u16::from(b'C');
+        let utc = DateTime::from_timestamp(1_799_000_123, 0).unwrap().naive_utc();
+        for query in [At::Utc(utc), At::Wall(utc)] {
+            let found = from_zone(query, true, &zone, |_, _| false).unwrap();
+            assert_eq!(found.offset.single().unwrap().local_minus_utc(), 570 * 60);
+            assert_eq!(found.name, None);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -197,7 +236,7 @@ mod platform {
     use super::*;
 
     pub(super) fn find(at: At, _: bool) -> Option<Found> {
-        let date = match at { At::Utc(date) | At::Wall(date) => date };
+        let date = at.date();
         let stamp: libc::time_t = date.and_utc().timestamp().try_into().ok()?;
         let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
         // localtime_r returns null without initializing the caller's result on failure.
@@ -245,6 +284,16 @@ mod tests {
         let fields = for_recap(utc.timestamp_millis() as u64);
         assert_eq!((fields.offset_min, fields.zone), (None, None));
         assert_eq!(ZONE_FAILURE.take().unwrap().lines.get(), 1);
+    }
+
+    #[test]
+    fn a_date_outside_the_windows_table_does_not_claim_the_zone_is_missing() {
+        ZONE_FAILURE.set(Some(MissingZone::default()));
+        for year in [1600, 30828] {
+            let utc = NaiveDate::from_ymd_opt(year, 6, 1).unwrap().and_hms_opt(0, 0, 0).unwrap();
+            assert_eq!(Here.offset_from_utc_datetime(&utc), Utc.fix());
+        }
+        assert_eq!(ZONE_FAILURE.take().unwrap().lines.get(), 0);
     }
 
     #[test]

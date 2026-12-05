@@ -1834,7 +1834,7 @@ impl Controller {
             crate::offline::load_pending(&path)
         });
         let held = held.unwrap_or_default();
-        for change in &held { change.record(); }
+        for change in &held { change.record(true); }
         *self.pending.borrow_mut() = held;
     }
 
