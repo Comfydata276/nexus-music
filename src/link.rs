@@ -156,6 +156,7 @@ pub(crate) struct Link {
     kinds: RefCell<HashMap<u64, DeviceKind>>,
     queue_menu: RefCell<Option<RemoteView>>,
     volume_before_mute: Cell<Option<f64>>,
+    slider_press: Cell<Option<(LivePeer, Nonce)>>,
     account: Cell<Option<u64>>,
     mark: RefCell<Option<MarkAttempt>>,
     lookup: Cell<bool>,
@@ -250,6 +251,7 @@ impl Link {
             kinds: RefCell::default(),
             queue_menu: RefCell::default(),
             volume_before_mute: Cell::new(None),
+            slider_press: Cell::new(None),
             account: Cell::new(None),
             mark: RefCell::default(),
             lookup: Cell::new(false),
@@ -393,6 +395,7 @@ impl Controller {
     /// notice's paint does not change when one-host mode can send its next Full look.
     fn link_receive(self: &Rc<Self>, marked: MarkedPeer) {
         let wake = Cell::new(None);
+        let paced = Cell::new(None);
         let steer = !one_host();
         let notice = marked.carries_state_notice();
         let ordinary_notice = marked.carries_ordinary_state_notice();
@@ -407,10 +410,16 @@ impl Controller {
                 wake.set(device.next_deadline_ms().filter(|due| *due > turn.now_ms)
                     .map(|due| if steer { due } else { due - turn.now_ms }));
             }
+            if !steer {
+                paced.set(device.next_paced_ask_ms(turn.now_ms).filter(|due| *due > turn.now_ms));
+            }
             out
         }) else { return };
         if steer && (ordinary_notice || effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }))) {
             self.link_arm_look_wake(wake.get());
+        }
+        if !steer {
+            self.link_arm_look_wake(paced.get());
         }
         let answered = effects.iter().any(|effect| matches!(effect, LiveEffect::Answered { .. }));
         self.link_effects(effects);
@@ -445,7 +454,14 @@ impl Controller {
                 if let Some(this) = weak.upgrade() {
                     this.link.look_wake.set(None);
                     this.link_account();
-                    this.link_turn(|_, _| Vec::new());
+                    this.link_turn(|device, turn| {
+                        if !one_host() {
+                            return Vec::new();
+                        }
+                        let mut effects = device.poll(nonce(), turn);
+                        effects.extend(due_looks(device, turn));
+                        effects
+                    });
                 }
             });
         }
@@ -459,12 +475,12 @@ impl Controller {
             if steer {
                 drive_steer_looks(device, turn, &mut effects);
                 wake = device.next_deadline_ms().filter(|at| *at > turn.now_ms);
+            } else {
+                wake = device.next_paced_ask_ms(turn.now_ms).filter(|at| *at > turn.now_ms);
             }
             effects
         }) {
-            if steer {
-                self.link_arm_look_wake(wake);
-            }
+            self.link_arm_look_wake(wake);
             self.link_effects(effects);
         }
     }
@@ -538,7 +554,7 @@ impl Controller {
         }
         for effect in effects {
             match effect {
-                LiveEffect::Send { line, peer } => crate::nexus::send_link(LineEvent::Peer { line, peer }),
+                LiveEffect::Send { line, peer, until_ms } => crate::nexus::send_link(LineEvent::Peer { line, peer, until_ms }),
                 LiveEffect::Work { id, command: Command::Add { ids, .. } } => self.link_find(id, ids, Find::Add),
                 LiveEffect::Work { id, command: Command::Adopt(adopt) } => self.link_find(id, adopt.songs, Find::Adopt),
                 LiveEffect::Work { id, .. } => self.link_finish(id, Find::Add, Songs::default()),
@@ -697,19 +713,36 @@ impl Controller {
     }
 
     pub(crate) fn link_press(self: &Rc<Self>, press: Press) -> bool {
+        self.link_press_from(press, false)
+    }
+
+    pub(crate) fn link_slider_volume(self: &Rc<Self>, volume: f32) -> bool {
+        self.link_press_from(Press::Volume(f64::from(volume)), true)
+    }
+
+    fn link_press_from(self: &Rc<Self>, press: Press, slider: bool) -> bool {
         if one_host() {
-            return self.link_host_press(press);
+            return self.link_host_press(press, slider);
         }
         // Programmatic local actions run with an explicit outer Ways origin.
         if !self.link_route_press() {
             return false;
         }
         let view = self.link.shown.borrow().clone();
-        self.link_press_view(view.as_ref(), press);
+        self.link_press_view_from(view.as_ref(), press, slider);
         true
     }
 
     fn link_press_view(self: &Rc<Self>, view: Option<&RemoteView>, press: Press) {
+        self.link_press_view_from(view, press, false);
+    }
+
+    fn link_press_view_from(self: &Rc<Self>, view: Option<&RemoteView>, press: Press, slider: bool) {
+        let remember_slider = |device: &LiveDevice, nonce| {
+            if slider {
+                self.link.slider_press.set(device.selected_peer().map(|peer| (peer, nonce)));
+            }
+        };
         let linked = self.ui.global::<ui::Linked>();
         let press = match press {
             Press::Toggle if linked.get_applied_sound_known() =>
@@ -719,6 +752,7 @@ impl Controller {
         if one_host() {
             let summary = self.link.shown_summary.borrow().clone();
             return self.link_user_host_press(host_press_name(press), |device, turn, nonce| {
+                remember_slider(device, nonce);
                 if matches!(press, Press::Next | Press::Play(_) | Press::Toggle) {
                     let mut effects = device.press_on_host_player(view, summary.as_ref(), press, nonce, turn);
                     effects.extend(due_looks(device, turn));
@@ -736,7 +770,10 @@ impl Controller {
             };
             nonce().map_or_else(
                 || vec![LiveEffect::Say(words::no_random(Here::Pc))],
-                |nonce| device.press_on_player(view, press, nonce, turn),
+                |nonce| {
+                    remember_slider(device, nonce);
+                    device.press_on_player(view, press, nonce, turn)
+                },
             )
         });
     }
@@ -878,10 +915,26 @@ impl Controller {
         self.say_host_press("Seek wasn’t applied. This computer has no seekable track.".into());
     }
 
-    pub(crate) fn link_host_change_volume(self: &Rc<Self>, delta: f64) -> bool {
-        let Some(view) = self.link_host_details("Volume change") else { return false };
-        if let Some(view) = view {
-            self.link_press_view(Some(&view), Press::Volume(f64::from((view.player.full.volume as f32 + delta as f32).clamp(0.0, 1.0))));
+    pub(crate) fn link_change_volume(self: &Rc<Self>, delta: f32) -> bool {
+        if one_host() {
+            match self.link_host_goes(Pressed::Transport) {
+                Goes::Here => return false,
+                Goes::Nowhere => {
+                    self.link_host_blocked("Volume change");
+                    return true;
+                }
+                Goes::Host => {}
+            }
+        } else if !self.link_route_press() {
+            return false;
+        }
+        let base = self.link.device.as_ref().and_then(|device|
+            device.borrow().volume_key_base(crate::nexus::link_now_ms(), &authorized));
+        let base = base.or_else(|| (!one_host()).then(|| f64::from(self.ui.global::<ui::Player>().get_volume())));
+        if let Some(base) = base {
+            self.link_press_view(None, Press::Volume(f64::from((base as f32 + delta).clamp(0.0, 1.0))));
+        } else if one_host() {
+            self.say_host_press("Volume change wasn’t sent. The host’s player details were unavailable.".into());
         }
         true
     }
@@ -1220,6 +1273,12 @@ impl Controller {
         }
         let (rows, selection, selected, view, summary, steering_words, measured_volume) = {
             let device = device.borrow();
+            let pending_slider = self.link.slider_press.get()
+                .and_then(|(peer, nonce)| device.pending_absolute_volume(peer, nonce, now_ms, &authorized));
+            if pending_slider.is_none() {
+                self.link.slider_press.set(None);
+            }
+            global.set_slider_target(pending_slider.unwrap_or(-1.0) as f32);
             let view = device.view(now_ms, &authorized);
             let (summary, steering_words) = device.steering_presentation(view.as_ref(), now_ms, &authorized);
             (device.rows(now_ms, &authorized), device.steering().map(str::to_owned),
@@ -3385,7 +3444,7 @@ impl Controller {
 
     /// The judged route chooses the player. The full command evidence in core chooses
     /// what to send, even while the bar has a newer Brief.
-    fn link_host_press(self: &Rc<Self>, press: Press) -> bool {
+    fn link_host_press(self: &Rc<Self>, press: Press, slider: bool) -> bool {
         self.clear_host_press_notice();
         match self.link_host_goes(Pressed::Transport) {
             Goes::Here => {
@@ -3408,7 +3467,7 @@ impl Controller {
             Goes::Host => {
                 self.link.host.sent_to_host();
                 let view = self.link.shown.borrow().clone();
-                self.link_press_view(view.as_ref(), press);
+                self.link_press_view_from(view.as_ref(), press, slider);
                 true
             }
         }

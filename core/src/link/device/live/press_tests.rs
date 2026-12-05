@@ -173,7 +173,7 @@ impl PressLedger {
 
     pub(super) fn effect(&mut self, effect: &LiveEffect) {
         match effect {
-            LiveEffect::Send { line, peer } if peer.kind == PeerKind::Ask => {
+            LiveEffect::Send { line, peer, .. } if peer.kind == PeerKind::Ask => {
                 if let Some((expected, phase)) = self.presses.get_mut(&peer.nonce) {
                     assert!(*phase == PressPhase::Waiting, "second stage for {:?}", peer.nonce);
                     assert!(matches!(expected, ExpectedPress::Remote { peer: Some(target), refusal: None, .. }
@@ -395,12 +395,15 @@ fn c42_r2_close_of_a_full_roster_keeps_every_queued_outcome() {
     let mut controller = Node::new(&own, others.clone());
     let mut ledger = PressLedger::default();
     let mut next = 0;
-    for place in &others {
+    for (index, place) in others.iter().enumerate() {
         let target = peer(controller.line, place);
         let key = nonce(next);
         next += 1;
         ledger.pressed(key, Some(target), None, None);
-        let effects = controller.turn(NOW, |device, turn| device.choose(target, false, key, turn));
+        // Keep all selection reads outstanding while letting the line's
+        // Ask window turn over between the two groups.
+        let at = NOW + if index < 7 { 0 } else { 1_000 };
+        let effects = controller.turn(at, |device, turn| device.choose(target, false, key, turn));
         assert!(matches!(&effects[..], [LiveEffect::Send { .. }]));
         ledger.effect(&effects[0]);
         assert!(controller.device.take_press_outcomes().is_empty());
@@ -411,11 +414,11 @@ fn c42_r2_close_of_a_full_roster_keeps_every_queued_outcome() {
             let key = nonce(next);
             next += 1;
             ledger.pressed(key, Some(target), None, Some(PressRefusalReason::SelectionChanged));
-            assert!(controller.turn(NOW + 1, |device, turn| device.pause_row(target, key, turn)).is_empty());
+            assert!(controller.turn(NOW + 1_001, |device, turn| device.pause_row(target, key, turn)).is_empty());
             assert!(controller.device.take_press_outcomes().is_empty());
         }
     }
-    for effect in controller.device.close(controller.line, NOW + 2) {
+    for effect in controller.device.close(controller.line, NOW + 1_002) {
         ledger.effect(&effect);
     }
     let outcomes = controller.device.take_press_outcomes();

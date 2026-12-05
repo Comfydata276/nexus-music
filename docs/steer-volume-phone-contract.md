@@ -83,3 +83,13 @@ If the first send is at 0 and the last key arrives at time `S` before the first 
 - Fresh keys after the first timeout can refill the queue. These timers and slots give no cumulative count bound for a continuing stream on an open line.
 
 A Ready line closes after 75 seconds without valid incoming text. Heartbeats run every 30 seconds. The server has a separate two-second blocked-write timeout. The line can still deliver a held step after the sender's 12-second timeout. A frame from a closed line generation cannot apply. The target's request-minute and Work checks still apply.
+
+### Local deadline when forwarding an Ask
+
+Forward the optional `until_ms` from the device's `send` effect to the local
+line `peer` event alongside its `line` and `frame`, on the same monotonic
+clock. Send the encoded relay frame unchanged. A writer grant for such an Ask
+still has `text` and also has `write_by_ms` alongside it. The socket must
+start and finish the write before that deadline, or retire a partially written
+frame with the line. An expired Ask gets no writer grant. Replies, notices
+and heartbeats keep their ordinary text grants.

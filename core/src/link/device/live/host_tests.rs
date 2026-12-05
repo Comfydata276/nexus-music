@@ -6,6 +6,9 @@ use super::*;
 
 #[path = "legacy_wire_cases.rs"]
 mod legacy_wire_cases;
+
+#[path = "ask_rate_tests.rs"]
+mod ask_rate_tests;
 use crate::{
     link::{
         host::{Heard, Judging, Shown},
@@ -62,6 +65,7 @@ struct Player {
     next_id: &'static str,
     queue_revision: u64,
     volume: f64,
+    quantize_volume: bool,
     applied_source: Option<SourceList>,
     applies: Vec<(Command, Who)>,
 }
@@ -80,6 +84,7 @@ impl Player {
             next_id: "bay",
             queue_revision: 0,
             volume: 0.75,
+            quantize_volume: false,
             applied_source: None,
             applies: Vec::new(),
         }
@@ -130,10 +135,9 @@ impl LivePlayer for Player {
     fn carry_out(&mut self, command: &Command, _: &Ready, who: Who) -> Carried {
         self.applies.push((command.clone(), who));
         match command {
-            Command::Volume { to } if self.volume == *to => Carried::AlreadySo,
             Command::Volume { to } => {
-                self.volume = *to;
-                Carried::Changed
+                let applied = if self.quantize_volume { (to * 4.0).round() / 4.0 } else { *to };
+                if std::mem::replace(&mut self.volume, applied) == applied { Carried::AlreadySo } else { Carried::Changed }
             }
             Command::Play if self.facts.playing => Carried::AlreadySo,
             Command::Play => {

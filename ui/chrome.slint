@@ -2442,13 +2442,12 @@ export component PlayerBar inherits Rectangle {
                 alignment: center;
                 Slider {
                     width: clamp(root.side - (Linked.has-connect ? 252px : 218px), 60px, 110px);
-                    value: Player.muted ? 0 : Player.volume;
+                    value: Linked.slider-target >= 0 ? Linked.slider-target : Player.muted ? 0 : Player.volume;
                     enabled: !transport.held;
                     label: "Volume";
                     moved(value) => { Player.set-volume(value); }
                     scrolled(delta) => {
-                        if Linked.one-host { Player.change-volume(delta > 0 ? 0.05 : -0.05); }
-                        else { Player.set-volume(clamp(Player.volume + (delta > 0 ? 0.05 : -0.05), 0, 1)); }
+                        Player.change-volume(delta > 0 ? 0.05 : -0.05);
                     }
                 }
             }

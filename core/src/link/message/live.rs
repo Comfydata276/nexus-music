@@ -331,7 +331,7 @@ impl LiveState {
         Self::from_fields(&fields, notice)
     }
 
-    pub(in crate::link) fn is_sound_notice(&self) -> bool {
+    pub(crate) fn is_sound_notice(&self) -> bool {
         self.player_applied.as_ref().is_some_and(|sample| sample.sound_notice)
     }
 

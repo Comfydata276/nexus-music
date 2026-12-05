@@ -243,7 +243,7 @@ fn c48_the_remote_start_installs_the_list_only_between_confirmed_peers() {
             body["with"]["list"] = serde_json::to_value(&list).unwrap();
             frame.payload = Payload::read(body.to_string().as_bytes()).unwrap();
         }
-        let effects = phone.receive(&pc.own, LiveEffect::Send { line, peer: frame }, NOW + 11);
+        let effects = phone.receive(&pc.own, LiveEffect::Send { line, peer: frame, until_ms: None }, NOW + 11);
         phone.finish(work(&effects), NOW + 12);
         assert_eq!(phone.player.applied_source, negotiated.then_some(list.clone()));
         phone.player.sound();
@@ -376,7 +376,7 @@ fn c48_a_negotiated_start_drops_the_list_before_dropping_songs() {
             let purpose = Purpose::PlayThere { name: phone.own.name.as_str().into(), sent: original.songs.len(), left };
             let (id, staged) = pc.turn(NOW, |device, turn|
                 device.stage(target, LiveAsk::Do { command, against }, nonce(62), purpose, turn).unwrap());
-            let (_, packet) = sent(staged);
+            let (_, packet) = sent(staged.unwrap());
             let reply = if mode { LiveAnswer::Done } else { LiveAnswer::Changed };
             let response = send(peer(pc.line, &pc.own), id.nonce, PeerKind::Answer, Some(id.number), reply.payload().unwrap());
             let effects = pc.receive(&phone.own, response, NOW + 1);
@@ -464,7 +464,7 @@ fn c48_only_an_unnumbered_notice_is_lost_for_a_malformed_sound_sample() {
             value["applied"] = extra.clone();
         }
         packet.payload = Payload::read(value.to_string().as_bytes()).unwrap();
-        LiveEffect::Send { line, peer: packet }
+        LiveEffect::Send { line, peer: packet, until_ms: None }
     };
 
     phone.player.current = "new-track";

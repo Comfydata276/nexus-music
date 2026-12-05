@@ -982,7 +982,7 @@ impl Controller {
     }
 
     pub fn set_volume(self: &Rc<Self>, volume: f32) {
-        if !self.link_press(LinkPress::Volume(f64::from(volume))) {
+        if !self.link_slider_volume(volume) {
             self.set_volume_here(volume);
         }
     }
@@ -2784,8 +2784,12 @@ impl Controller {
         });
         player.on_change_volume(|delta| {
             with(|ctl| {
-                if !ctl.link_host_change_volume(f64::from(delta)) {
-                    let volume = ctl.playback.borrow().volume;
+                if !ctl.link_change_volume(delta) {
+                    let volume = if crate::link::one_host() {
+                        ctl.playback.borrow().volume
+                    } else {
+                        ctl.ui.global::<ui::Player>().get_volume()
+                    };
                     ctl.set_volume((volume + delta).clamp(0.0, 1.0));
                 }
             });

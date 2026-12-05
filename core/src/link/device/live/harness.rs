@@ -473,7 +473,7 @@ impl World {
                 }
             }
             match effect {
-                LiveEffect::Send { line, peer } => {
+                LiveEffect::Send { line, peer, .. } => {
                     let from = self.current_place(i).filter(|_| self.devs[i].sock.as_ref().is_some_and(|sock| sock.id == line));
                     let to = self.devs.iter().position(|dev| dev.sock.as_ref().is_some_and(|sock| sock.place == peer.to));
                     match (from, to) {
@@ -2535,7 +2535,7 @@ fn early_brief_does_not_change_the_command_bytes_for_a_waiting_toggle() {
         };
         let effects = follower.receive(MarkedPeer::at_ingress(line, answer), &mut turn);
         let (line, sent) = effects.into_iter().find_map(|effect| match effect {
-            LiveEffect::Send { line, peer } if peer.kind == PeerKind::Ask => Some((line, peer)),
+            LiveEffect::Send { line, peer, .. } if peer.kind == PeerKind::Ask => Some((line, peer)),
             _ => None,
         }).expect("the Full releases the queued Toggle");
         let (ask, _) = LiveAsk::read(&sent.payload).unwrap();

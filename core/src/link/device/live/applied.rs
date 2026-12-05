@@ -56,6 +56,16 @@ impl AppliedVolume {
         accepted & APPLIED_VOLUME != 0
     }
 
+    pub fn knows_level_at(&self, against: Against) -> bool {
+        self.level.is_some() && self.latest.is_some_and(|(_, measured)| player_order(measured) >= player_order(against))
+    }
+
+    pub fn saw_full(&mut self, against: Against) {
+        if self.latest.is_some_and(|(_, measured)| player_order(measured) < player_order(against)) {
+            self.level = None;
+        }
+    }
+
     pub fn heard(&mut self, sample: u64, against: Against, level: f64, can_set: bool) -> bool {
         if self.latest.is_some_and(|(last, prior)| sample <= last || player_order(against) < player_order(prior)) {
             return false;

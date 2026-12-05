@@ -191,7 +191,7 @@ enum LineIn {
     Closed { line: LineId },
     Text { line: LineId, body: BodyText },
     Malformed { line: LineId },
-    Peer { line: LineId, frame: BodyText },
+    Peer { line: LineId, frame: BodyText, until_ms: Option<u64> },
     Fetched { scope: AppScopeIn, fetch: u64, page: Option<LinePage> },
 }
 
@@ -248,10 +248,10 @@ impl LineIn {
             Self::Closed { line } => LineEvent::Closed { line },
             Self::Text { line, body: text } => LineEvent::Text { line, body: body(text) },
             Self::Malformed { line } => LineEvent::Malformed { line },
-            Self::Peer { line, frame } => {
+            Self::Peer { line, frame, until_ms } => {
                 let crate::nexus::line::ClientFrame::Peer(peer) =
                     crate::nexus::line::ClientFrame::read(frame.0.as_bytes()).ok()? else { return None };
-                LineEvent::Peer { line, peer }
+                LineEvent::Peer { line, peer, until_ms }
             }
             Self::Fetched { scope, fetch, page } => LineEvent::Fetched { scope: scope.checked()?, fetch, page },
         })
