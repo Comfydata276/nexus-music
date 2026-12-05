@@ -2463,14 +2463,15 @@ impl Controller {
 
     pub(crate) fn link_sound(&self, now_ms: u64) -> Option<nexus_core::link::message::SoundSample> {
         let mut pb = self.playback.borrow_mut();
+        let output = self.engine.link_output_sample(pb.current_token);
         let tick = SoundTick {
             now_ms,
             has_entry: pb.current().is_some(),
             playing: pb.playing,
             current: pb.current_token,
             next: pb.next_token,
-            duration: pb.current().map_or(0.0, |song| f64::from(song.duration)),
-            output: self.engine.output_sample(),
+            decoder_finished: output.as_ref().is_some_and(|sample| sample.decoder_finished),
+            output: output.map(|sample| sample.position),
             server_wait: pb.waiting_for_server,
         };
         let current = tick.current;

@@ -868,7 +868,7 @@ impl LiveDevice {
             (Carried::AlreadySo, _) => LiveAnswer::AlreadySo,
             (Carried::Refused, _) => LiveAnswer::Refused(Why::Cannot),
         };
-        self.reply_with_command_state(id, answer, work.command.is_volume(), turn, &mut out);
+        self.reply_with_state(id, answer, turn, &mut out);
         out
     }
 

@@ -2242,7 +2242,8 @@ impl MarkedPeer {
                     None => PeerPayload::Answer(None, LiveState::read(&frame.payload)),
                 }
             }
-            PeerKind::State => PeerPayload::State(LiveState::read(&frame.payload)),
+            PeerKind::State if frame.number.is_none() => PeerPayload::State(LiveState::read_notice(&frame.payload)),
+            PeerKind::State => PeerPayload::State(None),
         };
         Self { line, frame, decoded }
     }

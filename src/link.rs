@@ -1356,21 +1356,21 @@ impl Controller {
 
     /// A page or card's transport follows the exact list it painted, including its peer.
     pub(crate) fn link_controls_list(self: &Rc<Self>, key: &str, playing: bool) -> bool {
-        if !self.link_steering() || SourceList::from_route_key(key).is_none() {
+        if !self.link_steering() {
             return false;
         }
-        let shown = self.link.shown_list.borrow().clone();
-        let Some((peer, _, list)) = shown else { return !playing };
-        if list.route_key() != key {
-            return !playing;
-        }
-        if self.link_source_key().as_deref() == Some(key)
-            && self.link.shown_summary.borrow().as_ref().map(|summary| summary.peer)
-                .or_else(|| self.link.shown.borrow().as_ref().map(|view| view.peer)) == Some(peer)
-        {
+        let shown = self.link.shown_list.borrow();
+        let controls = controls_shown_list(shown.as_ref(), key, || {
+            let source_key = self.link_source_key()?;
+            let peer = self.link.shown_summary.borrow().as_ref().map(|summary| summary.peer)
+                .or_else(|| self.link.shown.borrow().as_ref().map(|view| view.peer))?;
+            Some((peer, source_key))
+        });
+        drop(shown);
+        if controls {
             self.set_playing(playing);
         }
-        true
+        controls
     }
 
     fn show_link_rest(self: &Rc<Self>, view: Option<RemoteView>, summary: Option<SteeringSummary>, volume: Option<f64>, facts: RemotePlayerFacts, now_ms: u64, steering: bool, before: bool) {
@@ -2007,6 +2007,13 @@ impl LivePlayer for Player<'_> {
     }
 }
 
+fn controls_shown_list(shown: Option<&(LivePeer, Against, SourceList)>, key: &str,
+    current: impl FnOnce() -> Option<(LivePeer, String)>,
+) -> bool {
+    shown.is_some_and(|(peer, _, list)| list.route_key() == key
+        && current().is_some_and(|(current_peer, current_key)| current_peer == *peer && current_key == key))
+}
+
 fn remote_source_known(list: &SourceList, songs: &[Song], start: usize, playlists: &[nexus_core::model::Playlist]) -> bool {
     match list {
         SourceList::Album { id } => songs.get(start).is_some_and(|song| song.album_id == *id),
@@ -2179,6 +2186,29 @@ mod tests {
     use super::*;
     // W27's cases, unedited, now run against core's `Notes` (C36): the old and new agree.
     use nexus_core::link::notice::{MOVING_AT_MOST_MS, is_moving, reading_ms};
+
+    #[test]
+    fn c48_a_matching_list_press_falls_through_if_the_source_or_peer_is_gone() {
+        use nexus_core::nexus::{client::LineId, line::PlaceId};
+        let peer = LivePeer {
+            line: LineId { account_generation: 1, line_generation: 1 },
+            device: DeviceId::new(2).unwrap(), place: PlaceId::from_bytes([2; 16]),
+        };
+        let against = Against { at: nexus_core::link::message::At { generation: 1, minute: 1 }, queue_number: 1 };
+        let list = SourceList::Playlist { id: "evening".into() };
+        let key = list.route_key();
+        let shown = (peer, against, list);
+        let other = LivePeer { place: PlaceId::from_bytes([3; 16]), ..peer };
+        assert!(!controls_shown_list(Some(&shown), &key, || None));
+        assert!(!controls_shown_list(Some(&shown), &key, || Some((other, key.clone()))));
+        assert!(controls_shown_list(Some(&shown), &key, || Some((peer, key.clone()))));
+    }
+
+    #[test]
+    fn c48_a_pause_without_list_facts_falls_through_to_transport() {
+        let key = SourceList::Songs.route_key();
+        assert!(!controls_shown_list(None, &key, || panic!("there is no painted list")));
+    }
 
     #[test]
     fn c48_directory_sources_are_checked_against_the_target_library() {

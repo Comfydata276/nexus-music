@@ -113,9 +113,6 @@ impl SourceList {
     }
 }
 
-/// The serialized list member, including its comma, with a longest playlist ID.
-pub(super) const LIST_MEMBER_BYTES: usize = 99;
-
 /// A queue to take and play: the songs in the order they would play, the one to start
 /// with, how many straight after it were queued by hand, and where in it to start.
 #[derive(Debug, Clone, PartialEq)]

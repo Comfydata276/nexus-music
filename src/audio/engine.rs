@@ -91,6 +91,12 @@ struct Segment {
     start_frame: u64,
     /// Track time at `start_frame`.
     offset: f64,
+    decoder_finished: bool,
+}
+
+pub(crate) struct OutputReading {
+    pub position: Option<(u64, f64)>,
+    pub decoder_finished: bool,
 }
 
 /// The segment audible once `played` frames have gone out, discarding the ones left behind.
@@ -244,13 +250,25 @@ impl Shared {
     /// As [`Shared::sounding`], but `None` when the segments could not be read just now
     /// (another thread holds them), which says nothing about the output.
     fn output_sample(&self) -> Option<Option<(u64, f64)>> {
+        self.link_output_sample(0).map(|reading| reading.position)
+    }
+
+    fn link_output_sample(&self, current: u64) -> Option<OutputReading> {
         let segments = self.segments.try_lock().ok()?;
         let read = self.ring.read.load(Ordering::Acquire) / 2;
         let discarded = self.ring.void_before.load(Ordering::Acquire) / 2;
-        let Some(segment) = segments.iter().rev().find(|segment| segment.start_frame <= read) else { return Some(None) };
         let rate = self.out_rate.load(Ordering::Relaxed).max(1) as f64;
-        Some((read > discarded && read > segment.start_frame)
-            .then(|| (segment.token, segment.offset + (read - segment.start_frame) as f64 / rate)))
+        let position = segments.iter().rev().find(|segment| segment.start_frame <= read)
+            .filter(|segment| read > discarded && read > segment.start_frame)
+            .map(|segment| (segment.token, segment.offset + (read - segment.start_frame) as f64 / rate));
+        let decoder_finished = current != 0 && segments.iter().any(|segment| segment.token == current && segment.decoder_finished);
+        Some(OutputReading { position, decoder_finished })
+    }
+
+    fn finish_decoding(&self, token: u64) {
+        if let Some(segment) = self.segments.lock().unwrap().back_mut().filter(|segment| segment.token == token) {
+            segment.decoder_finished = true;
+        }
     }
 
     /// Throws away what's waiting to be played and starts counting a track from here.
@@ -258,7 +276,7 @@ impl Shared {
         self.ring.clear();
         let mut segments = self.segments.lock().unwrap();
         segments.clear();
-        segments.push_back(Segment { token, start_frame: self.ring.written_frames(), offset });
+        segments.push_back(Segment { token, start_frame: self.ring.written_frames(), offset, decoder_finished: false });
     }
 }
 
@@ -457,6 +475,11 @@ impl Engine {
     /// when nothing of a track has gone out.
     pub(crate) fn output_sample(&self) -> Option<Option<(u64, f64)>> {
         self.shared.output_sample()
+    }
+
+    /// Output and clean decoder EOF for the current entry, sampled under the same lock.
+    pub(crate) fn link_output_sample(&self, current: u64) -> Option<OutputReading> {
+        self.shared.link_output_sample(current)
     }
 
     /// Token of the track the decoder has reached, which runs ahead of the audible one near
@@ -1101,6 +1124,9 @@ impl Worker {
     }
 
     fn end_of_deck(&mut self) {
+        if !self.failed && let Some(deck) = &self.current {
+            self.shared.finish_decoding(deck.token);
+        }
         let switch = self.exclusive_wanted() && self.next.as_ref().is_some_and(|deck| self.wrong_rate_for(deck));
         if switch {
             self.drain_resampler();
@@ -1160,6 +1186,7 @@ impl Worker {
             token: deck.token,
             start_frame,
             offset: deck.base + deck.start,
+            decoder_finished: false,
         });
         self.shared.in_place.store(if deck.in_place() { deck.token } else { 0 }, Ordering::Relaxed);
         self.shared.decoding.store(deck.token, Ordering::Relaxed);
@@ -2008,4 +2035,22 @@ fn link_sound_requires_a_consumed_frame_of_the_current_segment() {
     shared.ring.push([0.2; 2].into_iter());
     shared.ring.pop(&mut Vec::new(), 1);
     assert!(shared.sounding().is_some_and(|(token, at)| token == 2 && at > 0.0));
+}
+
+
+#[cfg(test)]
+#[test]
+fn decoder_end_is_for_that_entry_and_is_cleared_on_seek() {
+    let shared = Shared::new();
+    shared.restart_at(1, 0.0);
+    shared.ring.push([0.1; 4].into_iter());
+    shared.ring.pop(&mut Vec::new(), 1);
+    assert!(!shared.link_output_sample(1).unwrap().decoder_finished);
+    shared.finish_decoding(1);
+    assert!(shared.link_output_sample(1).unwrap().decoder_finished);
+    assert!(!shared.link_output_sample(2).unwrap().decoder_finished);
+    shared.restart_at(1, 42.0);
+    let after_seek = shared.link_output_sample(1).unwrap();
+    assert!(after_seek.position.is_none());
+    assert!(!after_seek.decoder_finished);
 }

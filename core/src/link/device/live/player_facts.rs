@@ -133,13 +133,12 @@ impl LiveDevice {
         })
     }
 
-    pub(super) fn serve_player_facts(&mut self, target: LivePeer, measure_mute: bool, turn: &LiveTurn<'_>) -> Option<PlayerApplied> {
+    pub(super) fn serve_player_facts(&mut self, target: LivePeer, bits: u64, turn: &LiveTurn<'_>) -> Option<PlayerApplied> {
         if !self.authorized(target, turn) {
             return None;
         }
         let serving = self.peer(target)?.applied.serving;
-        let bits = if measure_mute { serving } else { serving & !APPLIED_MUTE };
-        self.make_player_facts(bits, None, None, turn)
+        self.make_player_facts(serving & bits, None, None, turn)
     }
 
     /// Called on player turns after ordinary sends. The current sound replaces any queued

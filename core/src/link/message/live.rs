@@ -306,6 +306,14 @@ impl LiveState {
     }
 
     pub fn read(payload: &Payload) -> Option<Self> {
+        Self::read_state(payload, false)
+    }
+
+    pub(in crate::link) fn read_notice(payload: &Payload) -> Option<Self> {
+        Self::read_state(payload, true)
+    }
+
+    fn read_state(payload: &Payload, notice: bool) -> Option<Self> {
         let bytes = payload.bytes();
         if bytes.len() > MOST_MESSAGE {
             return None;
@@ -320,17 +328,17 @@ impl LiveState {
         if bytes.len() > most {
             return None;
         }
-        Self::from_fields(&fields)
+        Self::from_fields(&fields, notice)
     }
 
     pub(in crate::link) fn is_sound_notice(&self) -> bool {
         self.player_applied.as_ref().is_some_and(|sample| sample.sound_notice)
     }
 
-    fn from_fields(fields: &Map<String, Value>) -> Option<Self> {
+    fn from_fields(fields: &Map<String, Value>, notice: bool) -> Option<Self> {
         let applied = fields.get("applied");
         let player_applied = applied.and_then(PlayerApplied::read);
-        if player_applied.is_none() && applied.and_then(|extra| extra.get("sound_notice")).and_then(Value::as_bool) == Some(true) {
+        if notice && player_applied.is_none() && applied.and_then(|extra| extra.get("sound_notice")).and_then(Value::as_bool) == Some(true) {
             return None;
         }
         Some(Self {
@@ -404,7 +412,7 @@ impl LiveAnswer {
         }
         let mut fields = fields(payload.bytes())?;
         let state = if let Some(value) = fields.remove("state") {
-            let state = LiveState::from_fields(value.as_object()?)?;
+            let state = LiveState::from_fields(value.as_object()?, false)?;
             if state.full.is_some() || state.queue.is_some() {
                 return None;
             }

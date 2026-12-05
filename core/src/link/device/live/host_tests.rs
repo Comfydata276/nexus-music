@@ -3,6 +3,9 @@
 //! untouched.
 
 use super::*;
+
+#[path = "legacy_wire_cases.rs"]
+mod legacy_wire_cases;
 use crate::{
     link::{
         host::{Heard, Judging, Shown},
@@ -58,6 +61,7 @@ struct Player {
     current_id: &'static str,
     next_id: &'static str,
     queue_revision: u64,
+    volume: f64,
     applied_source: Option<SourceList>,
     applies: Vec<(Command, Who)>,
 }
@@ -75,6 +79,7 @@ impl Player {
             current_id: "hill",
             next_id: "bay",
             queue_revision: 0,
+            volume: 0.75,
             applied_source: None,
             applies: Vec::new(),
         }
@@ -93,8 +98,15 @@ impl LivePlayer for Player {
         Brief { playing: self.facts.playing, title: "North Arcade".into(), artist: "Pine Atlas".into() }
     }
     fn full(&self) -> Full {
-        Full::fitted(12.0, Some(song(self.current_id)), [song(self.next_id)].into_iter(), 1, "Evening", false, 0, 0.75)
+        Full::fitted(12.0, Some(song(self.current_id)), [song(self.next_id)].into_iter(), 1, "Evening", false, 0, self.volume)
     }
+    fn applied_volume(&self) -> Option<f64> { Some(self.volume) }
+    fn apply_volume_step(&mut self, count: i8) -> Carried {
+        let to = (self.volume + f64::from(count) * 0.05).clamp(0.0, 1.0);
+        self.carry_out(&Command::Volume { to }, &Ready::Nothing, Who::Elsewhere)
+    }
+    fn applied_muted(&self) -> Option<bool> { Some(false) }
+    fn applied_song(&self) -> Option<String> { Some(self.current_id.into()) }
     fn applied_sound(&self) -> Option<SoundSample> {
         let status = if self.facts.sounding_queue == Some(self.facts.queue_number) {
             SoundStatus::Playing
@@ -118,6 +130,11 @@ impl LivePlayer for Player {
     fn carry_out(&mut self, command: &Command, _: &Ready, who: Who) -> Carried {
         self.applies.push((command.clone(), who));
         match command {
+            Command::Volume { to } if self.volume == *to => Carried::AlreadySo,
+            Command::Volume { to } => {
+                self.volume = *to;
+                Carried::Changed
+            }
             Command::Play if self.facts.playing => Carried::AlreadySo,
             Command::Play => {
                 self.facts.playing = true;

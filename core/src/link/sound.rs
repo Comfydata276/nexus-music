@@ -4,7 +4,6 @@ use super::message::{SoundSample, SoundStatus};
 
 const BUFFERING_MS: u64 = 250;
 const STALLED_MS: u64 = 1_500;
-const GAPLESS_TAIL_SECONDS: f64 = 0.75;
 
 /// The outer output option is absent when the sample could not be read. A readable
 /// observation without a position says there is no output from an entry.
@@ -14,8 +13,8 @@ pub struct SoundTick {
     pub playing: bool,
     pub current: u64,
     pub next: u64,
-    /// Length of the current entry in seconds. Zero means unknown.
-    pub duration: f64,
+    /// The audio engine reached the current entry's end of stream.
+    pub decoder_finished: bool,
     pub output: Option<Option<(u64, f64)>>,
     pub server_wait: bool,
 }
@@ -106,8 +105,7 @@ impl SoundTracker {
 
         // The ring can be between tokens while the next entry is already armed. Give
         // that boundary the existing stall window without calling the old title buffering.
-        let handing_off = token == tick.current && tick.next != 0 && tick.duration > 0.0
-            && self.position.is_some_and(|at| (tick.duration - at).abs() <= GAPLESS_TAIL_SECONDS)
+        let handing_off = token == tick.current && tick.next != 0 && tick.decoder_finished && self.position.is_some()
             && self.sample.is_some_and(|sample| sample.status == SoundStatus::Playing);
         let status = if self.failed {
             SoundStatus::Stalled
@@ -131,12 +129,10 @@ impl SoundTracker {
                 SoundStatus::Starting
             } else {
                 let elapsed = tick.now_ms.saturating_sub(*self.advance_ms.get_or_insert(tick.now_ms));
-                if tick.server_wait {
+                if tick.server_wait || elapsed >= STALLED_MS {
                     SoundStatus::Stalled
                 } else if tick.output.is_none() && self.position.is_some() {
                     self.sample.map_or(SoundStatus::Playing, |sample| sample.status)
-                } else if elapsed >= STALLED_MS {
-                    SoundStatus::Stalled
                 } else if handing_off {
                     SoundStatus::Playing
                 } else if elapsed >= BUFFERING_MS || self.position.is_none() {
@@ -171,7 +167,7 @@ mod tests {
     use super::*;
 
     fn tick(tracker: &mut SoundTracker, now_ms: u64, playing: bool, current: u64, output: Option<(u64, f64)>) -> SoundStatus {
-        tracker.observe(SoundTick { now_ms, has_entry: true, playing, current, next: 0, duration: 0.0, output: Some(output), server_wait: false });
+        tracker.observe(SoundTick { now_ms, has_entry: true, playing, current, next: 0, decoder_finished: false, output: Some(output), server_wait: false });
         tracker.sample(current).unwrap().status
     }
 
@@ -216,7 +212,7 @@ mod tests {
         let mut tracker = SoundTracker::default();
         tick(&mut tracker, 0, true, 1, Some((1, 12.0)));
         tracker.observe(SoundTick {
-            now_ms: 250, has_entry: true, playing: true, current: 1, next: 2, duration: 20.0,
+            now_ms: 250, has_entry: true, playing: true, current: 1, next: 2, decoder_finished: true,
             output: Some(Some((2, 0.2))), server_wait: false,
         });
         assert!(tracker.sample(1).is_none());
@@ -227,27 +223,50 @@ mod tests {
     #[test]
     fn a_sample_at_the_end_of_the_old_track_does_not_flash_buffering_at_a_gapless_boundary() {
         let mut tracker = SoundTracker::default();
-        tick(&mut tracker, 10, true, 1, Some((1, 19.74)));
+        // The position is well clear of rounded library durations. EOF is the evidence.
+        tick(&mut tracker, 10, true, 1, Some((1, 26.3)));
         tracker.observe(SoundTick {
-            now_ms: 260, has_entry: true, playing: true, current: 1, next: 2, duration: 20.0,
+            now_ms: 260, has_entry: true, playing: true, current: 1, next: 2, decoder_finished: true,
             output: Some(None), server_wait: false,
         });
         assert_eq!(tracker.sample(1).unwrap().status, SoundStatus::Playing);
         tracker.observe(SoundTick {
-            now_ms: 510, has_entry: true, playing: true, current: 1, next: 2, duration: 20.0,
+            now_ms: 510, has_entry: true, playing: true, current: 1, next: 2, decoder_finished: true,
             output: Some(Some((2, 0.23))), server_wait: false,
         });
         assert!(tracker.sample(1).is_none());
         assert_eq!(tracker.sample(2).unwrap().status, SoundStatus::Playing);
 
+        // An armed successor alone is no evidence of a handoff.
+        tracker.start(1);
+        tick(&mut tracker, 0, true, 1, Some((1, 19.74)));
+        tracker.observe(SoundTick {
+            now_ms: 250, has_entry: true, playing: true, current: 1, next: 2, decoder_finished: false,
+            output: Some(None), server_wait: false,
+        });
+        assert_eq!(tracker.sample(1).unwrap().status, SoundStatus::Buffering);
+
         // If the next entry never begins, the usual stall deadline still applies.
         tracker.start(1);
         tick(&mut tracker, 0, true, 1, Some((1, 19.74)));
         tracker.observe(SoundTick {
-            now_ms: STALLED_MS, has_entry: true, playing: true, current: 1, next: 2, duration: 20.0,
+            now_ms: STALLED_MS, has_entry: true, playing: true, current: 1, next: 2, decoder_finished: true,
             output: Some(None), server_wait: false,
         });
         assert_eq!(tracker.sample(1).unwrap().status, SoundStatus::Stalled);
+    }
+
+    #[test]
+    fn unreadable_output_stalls_after_the_same_deadline_as_an_unchanged_sample() {
+        let mut tracker = SoundTracker::default();
+        assert_eq!(tick(&mut tracker, 0, true, 1, Some((1, 19.74))), SoundStatus::Playing);
+        for (now_ms, status) in [(400, SoundStatus::Playing), (1_500, SoundStatus::Stalled), (10_000, SoundStatus::Stalled)] {
+            tracker.observe(SoundTick {
+                now_ms, has_entry: true, playing: true, current: 1, next: 0, decoder_finished: false,
+                output: None, server_wait: false,
+            });
+            assert_eq!(tracker.sample(1).unwrap().status, status, "{now_ms} ms");
+        }
     }
 
     #[test]
@@ -261,7 +280,7 @@ mod tests {
         tracker.play_press(false, None);
         assert_eq!(tick(&mut tracker, 6_001, false, 0, None), SoundStatus::Paused);
         tracker.failed();
-        tracker.observe(SoundTick { now_ms: 6_002, has_entry: false, playing: false, current: 0, next: 0, duration: 0.0, output: Some(None), server_wait: false });
+        tracker.observe(SoundTick { now_ms: 6_002, has_entry: false, playing: false, current: 0, next: 0, decoder_finished: false, output: Some(None), server_wait: false });
         assert!(tracker.sample(0).is_none());
     }
 
