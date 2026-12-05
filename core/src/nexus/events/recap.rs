@@ -485,6 +485,17 @@ pub fn open_starts_with_snapshots<'a>(
     recap: impl IntoIterator<Item = &'a Row>,
     saved: [Option<&Continuation>; 2],
 ) -> Vec<EventId> {
+    open_intervals(legacy, recap, saved).into_iter().map(|(start, _)| start).collect()
+}
+
+/// Open intervals in device order. The opening sequence fences a position
+/// checkpoint from a prior run of the same Start. An old snapshot may only
+/// know the identity of its Start.
+pub fn open_intervals<'a>(
+    legacy: impl IntoIterator<Item = &'a Placed>,
+    recap: impl IntoIterator<Item = &'a Row>,
+    saved: [Option<&Continuation>; 2],
+) -> Vec<(EventId, Option<u64>)> {
     let mut legacy: Vec<_> = legacy.into_iter().filter_map(|row| {
         let record = row.record();
         Some((row.sequence(), record.at_ms(), record.id(), PlayMark::of(record.id(), record.kind())?))
@@ -500,7 +511,7 @@ pub fn open_starts_with_snapshots<'a>(
     let mut plays = BTreeMap::new();
     for snapshot in saved.into_iter().flatten() {
         if let Some(start) = snapshot.latest() {
-            plays.insert(start, (0, snapshot.open().is_some(), snapshot.resumable().is_none()));
+            plays.insert(start, (0, snapshot.open().is_some(), snapshot.resumable().is_none(), snapshot.opened_at()));
         }
     }
     // Each journal has its own device order. At the boundary use the event
@@ -513,22 +524,28 @@ pub fn open_starts_with_snapshots<'a>(
             (None, _) => false,
             (_, None) => true,
         };
-        let (_, _, _, mark) = if take_legacy { legacy.next() } else { recap.next() }.unwrap();
+        let (sequence, _, _, mark) = if take_legacy { legacy.next() } else { recap.next() }.unwrap();
         let (id, open, ended) = match mark {
             PlayMark::Start(id) | PlayMark::Resume(id) => (id, true, false),
             PlayMark::Stop(id, ended) => (id, false, ended),
         };
         order += 1;
-        let state = plays.entry(id).or_insert((order, open, ended));
+        let opened_at = open.then_some(sequence);
+        let state = plays.entry(id).or_insert((order, open, ended, opened_at));
         let saved_start = matches!(mark, PlayMark::Start(_))
             && saved.into_iter().flatten().any(|snapshot| snapshot.latest() == Some(id));
-        if !state.2 && !saved_start {
-            *state = (order, open, ended);
+        if saved_start {
+            if state.1 && state.3.is_none() {
+                state.3 = opened_at;
+            }
+        } else if !state.2 {
+            *state = (order, open, ended, opened_at);
         }
     }
-    let mut open: Vec<_> = plays.into_iter().filter_map(|(id, (order, open, _))| open.then_some((order, id))).collect();
+    let mut open: Vec<_> = plays.into_iter().filter_map(|(id, (order, open, _, sequence))|
+        open.then_some((order, id, sequence))).collect();
     open.sort_unstable();
-    open.into_iter().map(|(_, id)| id).collect()
+    open.into_iter().map(|(_, id, sequence)| (id, sequence)).collect()
 }
 
 /// A recovery measurement is for one open interval, never for a Stop already committed.
@@ -541,11 +558,24 @@ pub struct Checkpoint {
     pub heard_ms: Option<u32>,
 }
 
+impl Checkpoint {
+    /// A missing or torn checkpoint has no measurement to contribute.
+    pub fn read(bytes: &[u8]) -> Option<Self> {
+        let saved: Self = serde_json::from_slice(bytes).ok()?;
+        saved.valid().then_some(saved)
+    }
+
+    fn valid(&self) -> bool {
+        self.opened != 0 && self.position_ms <= super::PLAY_MAX_MS
+            && self.heard_ms.is_none_or(|heard| heard <= super::PLAY_MAX_MS)
+    }
+}
+
 pub fn recovered_stop(
     start: EventId, life: u64, opened: u64, checkpoint: Option<Checkpoint>,
     id: EventId, at_ms: u64,
 ) -> Result<Record, Wrong> {
-    let matching = checkpoint.filter(|saved| (saved.start, saved.life, saved.opened) == (start, life, opened));
+    let matching = checkpoint.filter(|saved| saved.valid() && (saved.start, saved.life, saved.opened) == (start, life, opened));
     Record::new(id, at_ms, Kind::Stop {
         start, position_ms: matching.map(|saved| saved.position_ms), duration_ms: None,
         heard_ms: matching.and_then(|saved| saved.heard_ms), why: Stopped::Unknown,

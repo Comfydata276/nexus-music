@@ -15,6 +15,8 @@ struct Play {
     start: EventId,
     song: String,
     state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opened: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -64,7 +66,10 @@ impl Continuation {
         self.through = row.sequence();
         match row.record().kind() {
             Kind::Start { song_id, .. } => {
-                self.last = Some(Play { start: row.record().id(), song: song_id.clone(), state: State::Open });
+                self.last = Some(Play {
+                    start: row.record().id(), song: song_id.clone(), state: State::Open,
+                    opened: Some(row.sequence()),
+                });
             }
             Kind::Stop { start, why, .. } => {
                 if let Some(play) = self.last.as_mut().filter(|play| play.start == *start) {
@@ -80,6 +85,7 @@ impl Continuation {
             Kind::Resume { start, .. } => {
                 if let Some(play) = self.last.as_mut().filter(|play| play.start == *start && play.state != State::Ended) {
                     play.state = State::Open;
+                    play.opened = Some(row.sequence());
                 }
             }
             _ => {}
@@ -109,6 +115,10 @@ impl Continuation {
 
     pub fn open(&self) -> Option<EventId> {
         self.last.as_ref().filter(|play| play.state == State::Open).map(|play| play.start)
+    }
+
+    pub(super) fn opened_at(&self) -> Option<u64> {
+        self.last.as_ref().filter(|play| play.state == State::Open).and_then(|play| play.opened)
     }
 }
 

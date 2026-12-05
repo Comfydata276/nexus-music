@@ -1324,13 +1324,16 @@ impl Controller {
                 let label = name.clone();
                 let observed = crate::journal::ActionTime::now();
                 self.request(
-                    move |client| client.create_playlist(&name, &ids).map(|playlist| (playlist, ids)),
+                    move |client| {
+                        let playlist = client.create_playlist(&name, &ids)?;
+                        if let Some(observed) = &observed {
+                            observed.playlist("playlist_created", &playlist.id, Some(&name), None);
+                            observed.playlist_songs("playlist_songs_added", &playlist.id, Some(&name), ids.iter().map(String::as_str));
+                        }
+                        Ok((playlist, ids))
+                    },
                     move |ctl, result| match result {
                         Ok((playlist, ids)) => {
-                            if let Some(observed) = &observed {
-                                observed.playlist("playlist_created", &playlist.id, Some(&label), None);
-                                observed.playlist_songs("playlist_songs_added", &playlist.id, Some(&label), ids.iter().map(String::as_str));
-                            }
                             let at = chrono::Utc::now().timestamp();
                             ctl.change_added(move |added| {
                                 added.create(&playlist.id, &ids, at);
@@ -1356,12 +1359,15 @@ impl Controller {
                 let prior_name = self.listening_playlist_name(&id);
                 let observed = crate::journal::ActionTime::now();
                 self.request(
-                    move |client| client.rename_playlist(&id, &name).map(|()| (id, name)),
+                    move |client| {
+                        client.rename_playlist(&id, &name)?;
+                        if let Some(observed) = &observed {
+                            observed.playlist("playlist_renamed", &id, Some(&name), prior_name.as_deref());
+                        }
+                        Ok(())
+                    },
                     move |ctl, result| match result {
-                        Ok((id, name)) => {
-                            if let Some(observed) = &observed {
-                                observed.playlist("playlist_renamed", &id, Some(&name), prior_name.as_deref());
-                            }
+                        Ok(()) => {
                             ctl.invalidate(&key);
                             ctl.reload_playlists();
                             if ctl.current_route() == Some(page) {
@@ -1381,12 +1387,15 @@ impl Controller {
         let name = self.listening_playlist_name(&id);
         let observed = crate::journal::ActionTime::now();
         self.request(
-            move |client| client.delete_playlist(&id).map(|()| id),
+            move |client| {
+                client.delete_playlist(&id)?;
+                if let Some(observed) = &observed {
+                    observed.playlist("playlist_deleted", &id, name.as_deref(), None);
+                }
+                Ok(())
+            },
             move |ctl, result| match result {
-                Ok(id) => {
-                    if let Some(observed) = &observed {
-                        observed.playlist("playlist_deleted", &id, name.as_deref(), None);
-                    }
+                Ok(()) => {
                     ctl.invalidate(&key);
                     // (Back to the usual choices, on every device.)
                     ctl.choose(nexus_core::step::Change::Usual { key: key.clone() });
@@ -1454,12 +1463,15 @@ impl Controller {
         let key = format!("playlist:{playlist_id}");
         let page = Route::Playlist(playlist_id.clone());
         self.request(
-            move |client| client.add_to_playlist(&playlist_id, &ids).map(|()| (playlist_id, ids)),
+            move |client| {
+                client.add_to_playlist(&playlist_id, &ids)?;
+                if let Some(observed) = &observed {
+                    observed.playlist_songs("playlist_songs_added", &playlist_id, known_name.as_deref(), ids.iter().map(String::as_str));
+                }
+                Ok((playlist_id, ids))
+            },
             move |ctl, result| match result {
                 Ok((playlist_id, ids)) => {
-                    if let Some(observed) = &observed {
-                        observed.playlist_songs("playlist_songs_added", &playlist_id, known_name.as_deref(), ids.iter().map(String::as_str));
-                    }
                     let at = chrono::Utc::now().timestamp();
                     ctl.change_added(move |added| {
                         added.record(&playlist_id, &ids, at);
@@ -1700,15 +1712,12 @@ impl Controller {
     /// Likes or unlikes these songs. Unliked songs leave the Liked songs page if it's showing.
     fn set_song_stars(self: &Rc<Self>, ids: Vec<String>, starred: bool) {
         let offline = self.is_offline();
-        let observed = offline.then(crate::journal::ActionTime::now).flatten();
         for id in &ids {
             self.star_saving("id", id.clone(), starred, false);
         }
         // Offline, what "Like all" holds is written down once for the press, not once a song.
-        if offline && !ids.is_empty() && self.save_pending_for_press()
-            && let Some(observed) = observed
-        {
-            for id in &ids { observed.star("id", id, starred); }
+        if offline && !ids.is_empty() {
+            self.save_pending_for_press();
         }
         if starred || ids.is_empty() || !self.page.borrow().liked_songs {
             return;
@@ -1756,7 +1765,7 @@ impl Controller {
         // Lists of liked things are now out of date.
         self.invalidate("liked");
         self.invalidate("albums:");
-        let change = crate::offline::Pending::Star { kind: kind.to_string(), id: id.clone(), starred };
+        let change = crate::offline::Pending::star(kind, id.clone(), starred);
         self.submit_saving(change, move |ctl, reason| {
             ctl.apply_star(kind, &id, !starred);
             ctl.toast(format!("That didn't save. {reason}"));
@@ -1809,5 +1818,145 @@ impl Controller {
                 ctl.dismiss_prompt();
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod recap_tests {
+    use super::*;
+    use crate::journal::tests::JournalProbe;
+    use crate::subsonic::{Client, fake};
+    use std::io::Write as _;
+    use std::sync::mpsc::{channel, Sender};
+    use std::time::{Duration, Instant};
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    #[derive(Clone)]
+    struct Window(Sender<Job>);
+
+    impl slint::platform::Platform for Window {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError> {
+            use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+
+        fn new_event_loop_proxy(&self) -> Option<Box<dyn slint::platform::EventLoopProxy>> {
+            Some(Box::new(self.clone()))
+        }
+    }
+
+    impl slint::platform::EventLoopProxy for Window {
+        fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> { Ok(()) }
+
+        fn invoke_from_event_loop(&self, job: Job) -> Result<(), slint::EventLoopError> {
+            self.0.send(job).map_err(|_| slint::EventLoopError::EventLoopTerminated)
+        }
+    }
+
+    #[test]
+    fn recap_records_the_actions_that_the_windows_adapter_carries_out() {
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-recap-ui")));
+        let paths = crate::config::Paths::in_dir(&folder);
+        let (jobs, callbacks) = channel();
+        slint::platform::set_platform(Box::new(Window(jobs))).unwrap();
+        let ctl = Controller::test_window(paths);
+        let probe = JournalProbe::active();
+        let address = fake::server(|target, _, stream| {
+            let path = target.split_once('?').unwrap_or((target, "")).0;
+            if target.contains("id=refused") {
+                let body = r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"gone"}}}"#;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            } else if target.contains("id=queued") {
+                let body = "not a Subsonic response";
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            } else {
+                fake::ok(stream, match path {
+                    "/rest/createPlaylist" => r#""playlist":{"id":"made","name":"Made"}"#,
+                    "/rest/getPlaylists" => r#""playlists":{"playlist":[{"id":"p","name":"List","songCount":1}]}"#,
+                    "/rest/getPlaylist" => r#""playlist":{"id":"p","name":"List","songCount":1,"entry":[{"id":"present","title":"Present"}]}"#,
+                    _ => "",
+                });
+            }
+        });
+        let client = Client::new(&address, "fixture", "fixture");
+        ctl.set_test_client(client.clone());
+
+        let take = |count: usize| {
+            let mut found = Vec::new();
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                found.extend(probe.actions());
+                if found.len() >= count { break; }
+                assert!(Instant::now() < until, "only recorded {found:?}");
+                if let Ok(job) = callbacks.recv_timeout(Duration::from_millis(20)) { job(); }
+            }
+            assert_eq!(found.len(), count, "{found:?}");
+            found
+        };
+        let kinds = |rows: Vec<serde_json::Value>| rows.into_iter().map(|row| row["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let song = |id: &str| Song { id: id.into(), title: "Present".into(), artist: "Fictional Artist".into(), ..Default::default() };
+
+        ctl.toggle_song_star(&song("online"));
+        assert_eq!(take(1)[0]["target_id"], "online");
+        ctl.toggle_song_star(&song("refused"));
+        let until = Instant::now() + Duration::from_secs(5);
+        while ctl.stars.borrow().get("refused") != Some(&false) {
+            callbacks.recv_timeout(until.saturating_duration_since(Instant::now())).unwrap()();
+        }
+        assert!(probe.actions().is_empty());
+
+        ctl.prompt_new_playlist(vec![song("present")]);
+        ctl.prompt_confirmed("Made");
+        assert_eq!(kinds(take(2)), ["playlist_created", "playlist_songs_added"]);
+        *ctl.prompt.borrow_mut() = Some(PromptAction::RenamePlaylist("p".into()));
+        ctl.prompt_confirmed("Renamed");
+        assert_eq!(kinds(take(1)), ["playlist_renamed"]);
+        ctl.add_songs_to_playlist("p".into(), vec![song("added")]);
+        assert_eq!(take(1)[0]["song_ids"], serde_json::json!(["added"]));
+        let expected = vec!["present".into()];
+        ctl.edit_playlist("p".into(), expected.clone(),
+            crate::playlists::Edit::Remove(vec![crate::playlists::spot(&expected, 0).unwrap()]));
+        let removed = take(1);
+        assert_eq!(removed[0]["kind"], "playlist_songs_removed");
+        assert_eq!(removed[0]["song_ids"], serde_json::json!(["present"]));
+        ctl.open_menu(Target::Playlist { id: "p".into(), name: "List".into() }, "List", Vec::new(), 0., 0.);
+        ctl.menu_activated("delete");
+        assert!(probe.actions().is_empty());
+        ctl.prompt_confirmed("");
+        assert_eq!(kinds(take(1)), ["playlist_deleted"]);
+
+        let csv = folder.join("Imported.csv");
+        std::fs::write(&csv, "Track Name,Artist Name\nPresent,Fictional Artist\n").unwrap();
+        let index = crate::search::Index::new(crate::search::Library {
+            songs: vec![song("present")], ..Default::default()
+        });
+        let observation = crate::journal::ActionTime::now().unwrap();
+        let imported = crate::import::run(&client, &index, &[csv], Some(&observation)).unwrap();
+        assert_eq!(imported[0].added, 1);
+        assert_eq!(kinds(take(2)), ["playlist_created", "playlist_songs_added"]);
+
+        crate::downloads::recap_test_complete_download(&ctl);
+        assert_eq!(kinds(take(1)), ["download_added"]);
+        ctl.confirm_remove_downloads(vec!["downloaded".into(), "downloaded".into()], None);
+        assert!(probe.actions().is_empty());
+        ctl.prompt_confirmed("");
+        assert_eq!(kinds(take(1)), ["download_removed"]);
+        ctl.confirm_remove_downloads(vec!["downloaded".into()], None);
+        assert!(probe.actions().is_empty());
+
+        ctl.toggle_song_star(&song("queued"));
+        assert_eq!(take(1)[0]["target_id"], "queued");
+        ctl.set_offline_mode(true);
+        ctl.set_offline_mode(true);
+        assert_eq!(kinds(take(1)), ["offline_switched"]);
+        ctl.toggle_song_star(&song("offline"));
+        assert_eq!(take(1)[0]["target_id"], "offline");
+        ctl.set_song_stars(vec!["all-a".into(), "all-b".into()], true);
+        assert_eq!(take(2).iter().map(|row| row["target_id"].as_str().unwrap()).collect::<Vec<_>>(), ["all-a", "all-b"]);
+        ctl.set_offline_mode(false);
+        assert_eq!(take(1)[0]["offline_mode"], false);
+        ctl.release_test_window();
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

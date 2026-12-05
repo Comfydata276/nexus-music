@@ -49,6 +49,7 @@ pub(super) struct Lane {
     switched: Option<Switch>,
     files: Vec<Segment>,
     append_to: Option<u64>,
+    actions: HashSet<EventId>,
     pub(super) continuation: Continuation,
     pub(super) latest_start_at: Option<u64>,
 }
@@ -61,14 +62,23 @@ struct Segment {
 }
 
 impl Lane {
-    pub(super) fn scan(root: &Path, scope: Scope, recovering: bool) -> io::Result<(Self, Vec<Row>)> {
+    pub(super) fn scan(root: &Path, scope: Scope, collect_rows: bool) -> io::Result<(Self, Vec<Row>)> {
         let dir = directory(root, scope.account);
+        for entry in list(&dir.0.join("action-claims"))? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && entry.file_name().to_str().and_then(|name| name.parse::<u64>().ok()).is_some_and(|life| life < scope.life)
+            {
+                fs::remove_dir_all(entry.path())?;
+            }
+        }
         let mut switched: Option<Switch> = read_json(&dir.0.join("switch.json"))?;
         let mut files = Vec::new();
         let mut rows = Vec::new();
         let mut continuation = dir.read_continuation().filter(|kept| kept.life == scope.life)
             .map(|kept| kept.play).unwrap_or_default();
         let mut latest_start_at = None;
+        let mut actions = HashSet::new();
         for number in dir.numbers()? {
             let (mut bytes, file) = read(&dir, number)?;
             let Some(file) = file else {
@@ -96,13 +106,15 @@ impl Lane {
                             latest_start_at = Some(row.at_ms());
                         }
                         continuation.observe(placed);
+                    } else {
+                        actions.insert(row.id());
                     }
                 }
-                if recovering { rows.extend(file.rows); }
+                if collect_rows { rows.extend(file.rows); }
             }
             files.push(segment);
         }
-        Ok((Self { dir, switched, files, append_to: None, continuation, latest_start_at }, rows))
+        Ok((Self { dir, switched, files, append_to: None, actions, continuation, latest_start_at }, rows))
     }
 
     pub(super) fn switched(&self, life: u64) -> bool {
@@ -149,8 +161,26 @@ impl Lane {
         if let Some(placed) = row.ordinary() {
             if matches!(placed.record().kind(), Kind::Start { .. }) { self.latest_start_at = Some(row.at_ms()); }
             self.continuation.observe(placed);
+        } else {
+            self.actions.insert(row.id());
         }
         Ok(true)
+    }
+
+    pub(super) fn contains_action(&self, id: EventId) -> bool {
+        self.actions.contains(&id)
+    }
+
+    /// A queued action may be replayed after its original segment has been
+    /// pruned. Keep the claim for the journal life, independently of retention.
+    pub(super) fn claim_action(&self, life: u64, id: EventId) -> io::Result<bool> {
+        let claims = self.dir.0.join("action-claims").join(life.to_string());
+        fs::create_dir_all(&claims)?;
+        match crate::config::write_whole(&claims.join(id.to_hex()), &[], crate::config::Durable::Flushed, &crate::config::ONCE) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn waiting(&self, scope: Scope) -> Waiting {

@@ -725,6 +725,20 @@ impl Controller {
         self.client.replace(Some(client));
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_window(paths: Paths) -> Rc<Self> {
+        let ui = ui::MainWindow::new().unwrap();
+        let ctl = Rc::new(Self::assemble(ui, paths, None));
+        ctl.folder.replace("recap-fixture".into());
+        CONTROLLER.with(|slot| slot.replace(Some(ctl.clone())));
+        ctl
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_test_window(&self) {
+        CONTROLLER.with(|slot| slot.take());
+    }
+
     /// Runs a server call on the worker pool and hands the result back on the UI thread.
     pub fn request<T: Send + 'static>(
         &self,
@@ -832,6 +846,19 @@ impl Controller {
         let observed = crate::journal::ActionTime::now();
         self.playlist_pool.spawn(move || {
             let result = carry_out(&client, &id, &expected, &edit);
+            if let (Ok(Outcome::Done { before, .. }), Some(observed)) = (&result, &observed) {
+                use crate::playlists::Edit;
+                match &edit {
+                    Edit::Remove(spots) => {
+                        let rows = crate::playlists::positions(before, spots);
+                        observed.playlist_songs("playlist_songs_removed", &id, name.as_deref(),
+                            rows.into_iter().map(|index| before[index].as_str()));
+                    }
+                    Edit::Insert(songs) => observed.playlist_songs("playlist_songs_added", &id, name.as_deref(),
+                        songs.iter().map(|(song, _)| song.as_str())),
+                    Edit::Move { .. } => {}
+                }
+            }
             post(move |ctl| {
                 if ctl.turn.get() != turn {
                     return;
@@ -842,19 +869,6 @@ impl Controller {
                 // what it took out is told to the other devices. (Only what the change itself
                 // did: whatever else the playlist gained meanwhile is not this PC's to date.)
                 if let Ok(Outcome::Done { before, .. }) = &result {
-                    if let Some(observed) = &observed {
-                        use crate::playlists::Edit;
-                        match &edit {
-                            Edit::Remove(spots) => {
-                                let rows = crate::playlists::positions(before, spots);
-                                observed.playlist_songs("playlist_songs_removed", &id, name.as_deref(),
-                                    rows.into_iter().map(|index| before[index].as_str()));
-                            }
-                            Edit::Insert(songs) => observed.playlist_songs("playlist_songs_added", &id, name.as_deref(),
-                                songs.iter().map(|(song, _)| song.as_str())),
-                            Edit::Move { .. } => {}
-                        }
-                    }
                     let (id, before) = (id.clone(), before.clone());
                     let at = chrono::Utc::now().timestamp();
                     ctl.change_added(move |added| match dates {
@@ -1819,7 +1833,9 @@ impl Controller {
             }
             crate::offline::load_pending(&path)
         });
-        *self.pending.borrow_mut() = held.unwrap_or_default();
+        let held = held.unwrap_or_default();
+        for change in &held { change.record(); }
+        *self.pending.borrow_mut() = held;
     }
 
     /// After a renewed music login: what the refusal held is tried once under it (design 6.3).

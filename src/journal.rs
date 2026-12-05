@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -25,13 +25,13 @@ mod writer;
 
 const QUEUE_LENGTH: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct Account {
     backend: [u8; 16],
     number: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 struct Scope {
     account: Account,
     life: u64,
@@ -54,7 +54,13 @@ enum Observed {
     Event(Kind),
     RestoredStart(Kind),
     EndRestored(RestorePlace),
-    Actions(Vec<serde_json::Value>),
+}
+
+struct ActionRows {
+    at: u64,
+    local: events::recap::LocalTime,
+    parts: VecDeque<(EventId, serde_json::Value)>,
+    claim_before_writing: bool,
 }
 
 struct RestorePlace {
@@ -65,6 +71,7 @@ struct RestorePlace {
 
 enum Message {
     Event(Scope, Observation),
+    Action(Scope, ActionRows),
     Checkpoint(Scope, EventId, u32),
     RecapCheckpoint(Scope, Option<(EventId, u32, u32)>),
     Wake,
@@ -367,6 +374,10 @@ fn new_id() -> Option<EventId> {
 }
 
 fn enqueue(scope: Scope, observation: Observation) -> bool {
+    #[cfg(test)]
+    if let Some(line) = tests::line(scope) {
+        return try_observe(&line, &COUNTERS, scope, observation);
+    }
     let Some(service) = SERVICE.get() else {
         COUNTERS.drop_event();
         return false;
@@ -377,7 +388,11 @@ fn enqueue(scope: Scope, observation: Observation) -> bool {
 fn try_observe(
     line: &SyncSender<Message>, counters: &Counters, scope: Scope, observation: Observation,
 ) -> bool {
-    match line.try_send(Message::Event(scope, observation)) {
+    try_record(line, counters, Message::Event(scope, observation))
+}
+
+fn try_record(line: &SyncSender<Message>, counters: &Counters, message: Message) -> bool {
+    match line.try_send(message) {
         Ok(()) => true,
         Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
             counters.drop_event();
@@ -402,9 +417,17 @@ fn observe(scope: Scope, kind: Observed) -> Option<EventId> {
 fn observe_at(scope: Scope, id: EventId, kind: Observed, start: Option<events::recap::StartFacts>) -> bool {
     let at = now_ms();
     let recap = recording_recap().then(|| RecapObservation {
-        local: local_time(at), start: start.map(Box::new),
+        local: observed_local_time(at), start: start.map(Box::new),
     });
     enqueue(scope, Observation { id, at, kind, recap })
+}
+
+fn observed_local_time(at: u64) -> events::recap::LocalTime {
+    #[cfg(test)]
+    if let Some(time) = tests::LOCAL.with_borrow(Clone::clone) {
+        return time;
+    }
+    local_time(at)
 }
 
 #[cfg(windows)]
@@ -435,24 +458,62 @@ fn local_time(at: u64) -> events::recap::LocalTime {
     events::recap::LocalTime { offset_min, zone: None }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ActionTime {
+    id: EventId,
     scope: Scope,
     at: u64,
     local: events::recap::LocalTime,
+}
+
+/// Kept with a pending like. Clones share the offer in this process. The
+/// journal's durable claim survives a restart of the pending queue.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct StarAction {
+    time: ActionTime,
+    #[serde(skip)]
+    state: Arc<AtomicU8>,
+}
+
+const STAR_PENDING: u8 = 0;
+const STAR_OFFERED: u8 = 1;
+const STAR_REFUSED: u8 = 2;
+
+impl StarAction {
+    pub(crate) fn now() -> Option<Self> {
+        Some(Self { time: ActionTime::now()?, state: Arc::default() })
+    }
+
+    pub(crate) fn record(&self, kind: &str, id: &str, starred: bool) {
+        let target_kind = match kind { "id" => "song", "albumId" => "album", _ => return };
+        if self.state.compare_exchange(STAR_PENDING, STAR_OFFERED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        if !self.time.offer(VecDeque::from([(self.time.id, serde_json::json!({
+            "kind": if starred { "like" } else { "unlike" }, "target_kind": target_kind, "target_id": id,
+        }))]), true) {
+            let _ = self.state.compare_exchange(STAR_OFFERED, STAR_PENDING, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
+    pub(crate) fn skip_pending_copy(action: &Option<Self>) -> bool {
+        action.as_ref().is_none_or(|action| action.state.load(Ordering::Acquire) == STAR_REFUSED)
+    }
+
+    /// A refusal leaves no observation of its own. A copy still in the
+    /// in-flight queue must not be offered by a later pending-file save.
+    pub(crate) fn refused(&self) {
+        self.state.store(STAR_REFUSED, Ordering::Release);
+    }
 }
 
 impl ActionTime {
     pub(crate) fn now() -> Option<Self> {
         let scope = SCOPE.get().filter(|_| recording_recap())?;
         let at = now_ms();
-        Some(Self { scope, at, local: local_time(at) })
-    }
-
-    pub(crate) fn star(&self, kind: &str, id: &str, starred: bool) {
-        let target_kind = match kind { "id" => "song", "albumId" => "album", _ => return };
-        self.record(serde_json::json!({
-            "kind": if starred { "like" } else { "unlike" }, "target_kind": target_kind, "target_id": id,
-        }));
+        let local = observed_local_time(at);
+        let Some(id) = new_id() else { COUNTERS.drop_event(); return None; };
+        Some(Self { id, scope, at, local })
     }
 
     pub(crate) fn playlist(&self, kind: &str, id: &str, name: Option<&str>, previous: Option<&str>) {
@@ -463,7 +524,7 @@ impl ActionTime {
     }
 
     pub(crate) fn playlist_songs<'a>(&self, kind: &str, id: &str, name: Option<&str>, songs: impl IntoIterator<Item = &'a str>) {
-        let Some(action_id) = new_id() else { COUNTERS.drop_event(); return; };
+        let action_id = self.row_id(&serde_json::json!([kind, id]));
         let mut chunks = Vec::new();
         let mut chunk = Vec::new();
         let mut bytes = 0;
@@ -498,14 +559,31 @@ impl ActionTime {
 
     fn record_actions(&self, actions: Vec<serde_json::Value>) {
         if actions.is_empty() { return; }
-        let Some(id) = new_id() else { COUNTERS.drop_event(); return; };
-        enqueue(self.scope, Observation {
-            id, at: self.at, kind: Observed::Actions(actions),
-            recap: Some(RecapObservation {
-                local: events::recap::LocalTime { offset_min: self.local.offset_min, zone: self.local.zone.clone() },
-                start: None,
-            }),
+        let parts = actions.into_iter().map(|action| (self.row_id(&action), action)).collect();
+        self.offer(parts, false);
+    }
+
+    /// Allocate a stable row within the press. Imports and bulk edits can
+    /// produce several different facts under the same observation.
+    fn row_id(&self, row: &serde_json::Value) -> EventId {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.id.to_hex());
+        hash.update(row.to_string());
+        let bytes = hash.finalize();
+        EventId::from_bytes(bytes[..16].try_into().unwrap())
+    }
+
+    fn offer(&self, parts: VecDeque<(EventId, serde_json::Value)>, claim_before_writing: bool) -> bool {
+        let message = Message::Action(self.scope, ActionRows {
+            at: self.at, local: self.local.clone(), parts, claim_before_writing,
         });
+        #[cfg(test)]
+        if let Some(line) = tests::line(self.scope) {
+            return try_record(&line, &COUNTERS, message);
+        }
+        let Some(service) = SERVICE.get() else { COUNTERS.drop_event(); return false; };
+        try_record(&service.send, &COUNTERS, message)
     }
 }
 
@@ -557,7 +635,7 @@ pub(crate) fn begin_search(words: &str, requests: bool) {
         id
     }).flatten();
     let at = now_ms();
-    let recap = recording_recap().then(|| RecapObservation { local: local_time(at), start: None });
+    let recap = recording_recap().then(|| RecapObservation { local: observed_local_time(at), start: None });
     let search = Search { key, words, id, at, requests: requests_id, recap };
     SEARCH.with_borrow_mut(|pending| {
         if pending.len() == QUEUE_LENGTH {
@@ -799,13 +877,20 @@ pub(crate) fn sample(position: f64, heard: f64) {
 }
 
 pub(crate) fn checkpoint() {
-    let (Some(scope), Some(service)) = (SCOPE.get(), SERVICE.get()) else { return; };
+    let Some(scope) = SCOPE.get() else { return; };
+    #[cfg(test)]
+    let test_line = tests::line(scope);
+    #[cfg(test)]
+    let line = test_line.as_ref().or_else(|| SERVICE.get().map(|service| &service.send));
+    #[cfg(not(test))]
+    let line = SERVICE.get().map(|service| &service.send);
+    let Some(line) = line else { return; };
     let active = PLAY.with_borrow(|play| play.active.as_ref()
         .map(|active| (active.start, active.position_ms, active.heard_ms)));
     if recording_recap() {
-        let _ = service.send.try_send(Message::RecapCheckpoint(scope, active));
+        let _ = line.try_send(Message::RecapCheckpoint(scope, active));
     } else if let Some((id, position, _)) = active {
-        let _ = service.send.try_send(Message::Checkpoint(scope, id, position));
+        let _ = line.try_send(Message::Checkpoint(scope, id, position));
     }
 }
 
@@ -873,8 +958,142 @@ pub(crate) fn test_account() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::collections::HashMap;
+    use std::path::Path;
+
+    static LINES: Mutex<Option<HashMap<Scope, SyncSender<Message>>>> = Mutex::new(None);
+    thread_local! {
+        pub(super) static LOCAL: RefCell<Option<events::recap::LocalTime>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn line(scope: Scope) -> Option<SyncSender<Message>> {
+        LINES.lock().unwrap().as_ref()?.get(&scope).cloned()
+    }
+
+    pub(crate) struct JournalProbe {
+        scope: Scope,
+        receive: Receiver<Message>,
+    }
+
+    impl JournalProbe {
+        pub(crate) fn active() -> Self {
+            let probe = Self::new(1);
+            change_scope(Some(probe.scope), Stopped::Stopped, false);
+            probe.confirm(true);
+            probe
+        }
+
+        fn new(life: u64) -> Self {
+            let mut backend = [0; 16];
+            getrandom::fill(&mut backend).unwrap();
+            let scope = Scope { account: Account { backend, number: 1 }, life };
+            Self::for_scope(scope)
+        }
+
+        fn for_scope(scope: Scope) -> Self {
+            let (send, receive) = mpsc::sync_channel(QUEUE_LENGTH);
+            LINES.lock().unwrap().get_or_insert_default().insert(scope, send);
+            Self { scope, receive }
+        }
+
+        fn confirm(&self, confirmed: bool) {
+            let status = RecapStatus {
+                account: self.scope.owner().unwrap(), life: self.scope.life, confirmed,
+                notice: None, accepting: !confirmed, account_full: false,
+            };
+            recap_confirmed(Some(&status));
+        }
+
+        pub(crate) fn write(&self, root: &Path) {
+            writer::write_probe(root, self.receive.try_iter());
+        }
+
+        pub(crate) fn actions(&self) -> Vec<serde_json::Value> {
+            self.receive.try_iter().filter_map(|message| match message {
+                Message::Action(_, rows) => Some(rows.parts.into_iter().map(|(_, row)| row)),
+                _ => None,
+            }).flatten().collect()
+        }
+
+        pub(crate) fn stored_actions(&self, root: &Path) -> Vec<serde_json::Value> {
+            let directory = writer::recap_lane::directory(root, self.scope.account);
+            directory.numbers().unwrap().into_iter()
+                .flat_map(|number| writer::recap_lane::read(&directory, number).unwrap().1.unwrap().rows)
+                .filter(|row| row.ordinary().is_none())
+                .map(|row| serde_json::from_str(row.original()).unwrap())
+                .collect()
+        }
+    }
+
+    impl Drop for JournalProbe {
+        fn drop(&mut self) {
+            LINES.lock().unwrap().as_mut().unwrap().remove(&self.scope);
+        }
+    }
+
+    #[test]
+    fn confirmation_scope_switch_sound_and_local_time_are_observed_on_the_window() {
+        let folder = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-recap-wiring")));
+        let paths = crate::config::Paths::in_dir(&folder);
+        let root = paths.crash_log.with_file_name("listening-journal");
+        let first = JournalProbe::new(1);
+        let other = JournalProbe::new(1);
+        let next_life = JournalProbe::for_scope(Scope { life: 2, ..first.scope });
+        let song = |id: &str| crate::subsonic::Song { id: id.into(), title: id.into(), duration: 120, ..Default::default() };
+        let start = |id| started(42, &song(id), "", None, 0., 0., None);
+
+        change_scope(Some(first.scope), Stopped::Stopped, false);
+        first.confirm(false);
+        assert!(ActionTime::now().is_none());
+        start("before-confirmed");
+        stop(Stopped::Stopped);
+        first.confirm(true);
+        LOCAL.set(Some(events::recap::LocalTime { offset_min: Some(600), zone: Some("zone at observation".into()) }));
+        start("after-confirmed");
+        LOCAL.set(Some(events::recap::LocalTime { offset_min: Some(0), zone: Some("later zone".into()) }));
+        stop(Stopped::Stopped);
+        first.write(&root);
+
+        let directory = writer::JournalDirectory::new(&root, first.scope.account);
+        let legacy: Vec<_> = directory.numbers().unwrap().into_iter()
+            .flat_map(|number| directory.read(number).unwrap().1.unwrap().events)
+            .filter(|row| matches!(row.record().kind(), Kind::Start { .. })).collect();
+        assert_eq!(legacy.len(), 1);
+        assert!(matches!(legacy[0].record().kind(), Kind::Start { song_id, sound: Sound::Streamed, .. } if song_id == "before-confirmed"));
+
+        let directory = writer::recap_lane::directory(&root, first.scope.account);
+        let recap: Vec<serde_json::Value> = directory.numbers().unwrap().into_iter()
+            .flat_map(|number| writer::recap_lane::read(&directory, number).unwrap().1.unwrap().rows)
+            .map(|row| serde_json::from_str(row.original()).unwrap()).collect();
+        assert_eq!(recap.len(), 2);
+        assert_eq!(recap[0]["event"]["song_id"], "after-confirmed");
+        assert!(recap[0]["event"].get("sound").is_none());
+        assert_eq!(recap[0]["local"]["offset_min"], 600);
+        assert_eq!(recap[0]["local"]["zone"], "zone at observation");
+        assert_eq!(recap[1]["local"]["offset_min"], 0);
+
+        let saved = |scope: Scope| Saved {
+            nexus: "https://example.invalid".into(), backend_id: BackendId::from_bytes(scope.account.backend).to_hex(),
+            account: scope.owner().unwrap().account, email: "fixture@example.invalid".into(), name: "Fixture".into(),
+            device: 1, restore: 1, life: scope.life, change: 1, notice: None, notice_version: 3,
+            prior_notice_version: 3, session: None, sign_out: None, music: None,
+        };
+        change_scope(Some(other.scope), Stopped::Stopped, false);
+        assert!(!recording_recap());
+        assert_eq!((RECAP_CONFIRMED.get(), RECAP_SWITCHED.get()), (None, None));
+        let kept = kept_recap_switch(&paths, Some(&saved(first.scope)));
+        assert!(kept);
+        change_scope(Some(first.scope), Stopped::Stopped, kept);
+        assert!(ActionTime::now().is_some(), "the kept switch must be visible on the first turn back");
+        assert_eq!((RECAP_CONFIRMED.get(), RECAP_SWITCHED.get()), (None, Some(first.scope)));
+        first.confirm(true);
+        change_scope(Some(next_life.scope), Stopped::Stopped, kept_recap_switch(&paths, Some(&saved(next_life.scope))));
+        assert!(!recording_recap());
+        assert_eq!((RECAP_CONFIRMED.get(), RECAP_SWITCHED.get()), (None, None));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn overlapping_searches_keep_their_own_result_counts_and_owner() {
@@ -907,6 +1126,25 @@ mod tests {
             ("fictional second".into(), 2, events::SearchedIn::Requests),
             ("fictional first".into(), 3, events::SearchedIn::Library),
         ]);
+    }
+
+    #[test]
+    fn a_press_keeps_its_row_ids_when_the_same_facts_are_offered_again() {
+        let probe = JournalProbe::active();
+        let observed = ActionTime::now().unwrap();
+        let songs: Vec<String> = (0..26).map(|number| format!("song-{number}")).collect();
+        let add = || observed.playlist_songs("playlist_songs_added", "fictional-playlist", None, songs.iter().map(String::as_str));
+        add();
+        add();
+        let actions: Vec<_> = probe.receive.try_iter().filter_map(|message| match message {
+            Message::Action(_, action) => Some(action.parts),
+            _ => None,
+        }).collect();
+        assert_eq!(actions.len(), 2);
+        assert_eq!(actions[0], actions[1]);
+        assert_eq!(actions[0].len(), 2);
+        assert_ne!(actions[0][0].0, actions[0][1].0);
+        assert_eq!(actions[0][0].1["action_id"], actions[0][1].1["action_id"]);
     }
 
     #[test]

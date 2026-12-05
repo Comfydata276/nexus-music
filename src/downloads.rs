@@ -1405,6 +1405,22 @@ impl Controller {
 }
 
 #[cfg(test)]
+pub(crate) fn recap_test_complete_download(ctl: &Rc<Controller>) {
+    let song = Song { id: "downloaded".into(), title: "Downloaded".into(), ..Default::default() };
+    let fetched = || Ok(Fetched {
+        entry: Entry { song: song.clone(), file: "downloaded.flac".into(), bytes: 1, at: 5 },
+        created: false,
+    });
+    for attempt in [1, 2] {
+        ctl.downloads.borrow_mut().jobs.push(Job {
+            song: song.clone(), attempt, progress: Arc::default(), cancel: Arc::default(), login: (0, 0),
+        });
+        ctl.download_finished(&song.id, attempt, fetched());
+    }
+    ctl.download_finished(&song.id, 3, fetched()); // A cancelled attempt.
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

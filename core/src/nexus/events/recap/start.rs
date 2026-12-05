@@ -13,7 +13,7 @@ pub struct Credit {
     pub mbid: Option<String>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct LocalTime {
     pub offset_min: Option<i16>,
     pub zone: Option<String>,

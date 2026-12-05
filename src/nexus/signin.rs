@@ -1236,21 +1236,51 @@ fn on_window_settled(epoch: u64, job: impl FnOnce() -> Option<Receiver<bool>> + 
     }
 }
 
+/// Life changes belong to a position in this core turn. Reads and outcomes
+/// come after the ordinary effects of this turn.
+fn recording_effects(dos: Vec<Do>, recap: Vec<RecapJournalDo>) -> impl Iterator<Item = TurnEffect> {
+    let (lifecycle, recap): (Vec<_>, _) = recap.into_iter().partition(|effect|
+        matches!(effect, RecapJournalDo::LifeMoved { .. } | RecapJournalDo::ResendAll { .. }));
+    let mut lifecycle = lifecycle.into_iter().peekable();
+    let mut ordered = Vec::with_capacity(dos.len() + lifecycle.len() + recap.len());
+    for (index, ordinary) in dos.into_iter().enumerate() {
+        ordered.push(TurnEffect::Ordinary(ordinary));
+        while lifecycle.peek().is_some_and(|effect| match effect {
+            RecapJournalDo::LifeMoved { after, .. } | RecapJournalDo::ResendAll { after, .. } => *after == index + 1,
+            _ => false,
+        }) {
+            ordered.push(TurnEffect::Recap(lifecycle.next().unwrap()));
+        }
+    }
+    debug_assert!(lifecycle.next().is_none());
+    ordered.extend(recap.into_iter().map(TurnEffect::Recap));
+    ordered.into_iter()
+}
+
+enum TurnEffect {
+    Ordinary(Do),
+    Recap(RecapJournalDo),
+}
+
 /// Does each thing, in the order given. Says how it went: if a keep or forget did not hold,
 /// or a write it waits for did not finish, nothing after it was done.
 fn perform(paths: &config::Paths, batch: Batch) -> Done {
     let Batch { epoch, dos, cause, recap, .. } = batch;
-    let (lifecycle, recap): (Vec<_>, _) = recap.into_iter().partition(|effect|
-        matches!(effect, RecapJournalDo::LifeMoved { .. } | RecapJournalDo::ResendAll { .. }));
-    let mut lifecycle = lifecycle.into_iter().peekable();
     if ends_session(&dos, &view().record) {
         // Before any credential is touched: nothing more is recorded or sent for it.
         on_window(epoch, || crate::journal::publish_account(None, false));
     }
-    for (index, thing) in dos.into_iter().enumerate() {
+    for effect in recording_effects(dos, recap) {
         if epoch != epoch_now() || QUITTING.load(Ordering::SeqCst) {
             return Done::Stopped;
         }
+        let thing = match effect {
+            TurnEffect::Ordinary(thing) => thing,
+            TurnEffect::Recap(effect) => {
+                if do_recap_journal(epoch, effect) != Done::All { return Done::Stopped; }
+                continue;
+            }
+        };
         let held = match thing {
             Do::Keep(Keep::DeviceSecret(key)) => {
                 let text = Zeroizing::new(serde_json::json!({"secret": key.secret.expose_hex().as_str(), "backend_id": key.backend_id}).to_string());
@@ -1341,16 +1371,6 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
             note(format_args!("a keep or forget did not hold: nothing after it is done"));
             return Done::NotKept;
         }
-        while lifecycle.peek().is_some_and(|effect| match effect {
-            RecapJournalDo::LifeMoved { after, .. } | RecapJournalDo::ResendAll { after, .. } => *after == index + 1,
-            _ => false,
-        }) {
-            if do_recap_journal(epoch, lifecycle.next().unwrap()) != Done::All { return Done::Stopped; }
-        }
-    }
-    debug_assert!(lifecycle.next().is_none());
-    for effect in recap {
-        if do_recap_journal(epoch, effect) != Done::All { return Done::Stopped; }
     }
     Done::All
 }
@@ -2011,6 +2031,31 @@ fn show(shown: Shown) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recap_lifecycle_counts_are_relative_to_the_turn_that_made_them() {
+        let backend = proto::BackendId::from_bytes([42; 16]);
+        let owner = JournalAccount { backend_id: backend, account: nexus_core::nexus::account::AccountId::new(3).unwrap() };
+        let before = || Do::Journal(JournalDo::ResendAll { backend_id: backend });
+        let after = || Do::Forget(Forget::Saved);
+        let turn_one = recording_effects(vec![before(), after()], vec![
+            RecapJournalDo::Refused { account: owner, life: 1, ids: Vec::new() },
+            RecapJournalDo::ResendAll { backend_id: backend, after: 1 },
+        ]);
+        let turn_two = recording_effects(vec![before(), after()], vec![
+            RecapJournalDo::LifeMoved { account: owner, life: 2, after: 1 },
+        ]);
+        let observed: Vec<_> = turn_one.chain(turn_two).map(|effect| match effect {
+            TurnEffect::Ordinary(Do::Journal(..)) => "legacy",
+            TurnEffect::Ordinary(Do::Forget(..)) => "forget",
+            TurnEffect::Recap(RecapJournalDo::ResendAll { .. }) => "resend",
+            TurnEffect::Recap(RecapJournalDo::LifeMoved { .. }) => "life",
+            TurnEffect::Recap(RecapJournalDo::Refused { .. }) => "refused",
+            _ => panic!("unexpected effect"),
+        }).collect();
+        assert_eq!(observed, ["legacy", "resend", "forget", "refused", "legacy", "life", "forget"]);
+    }
+
 
     /// C34, the walk's second fault: a line tick that changed only the app session (core's
     /// "checking" turning by time) gave no list, so nothing was published and Stats kept

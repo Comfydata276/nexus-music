@@ -15,16 +15,26 @@ use crate::ui;
 /// Something to tell the server once it can be reached.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Pending {
-    Star { kind: String, id: String, starred: bool },
+    Star {
+        kind: String,
+        id: String,
+        starred: bool,
+        #[serde(default, skip_serializing_if = "crate::journal::StarAction::skip_pending_copy")]
+        recap: Option<crate::journal::StarAction>,
+    },
     Rating { id: String, rating: u8 },
     /// A song that was played, and when (milliseconds since 1970).
     Played { id: String, at: i64 },
 }
 
 impl Pending {
+    pub(crate) fn star(kind: &str, id: String, starred: bool) -> Self {
+        Self::Star { kind: kind.into(), id, starred, recap: crate::journal::StarAction::now() }
+    }
+
     fn send(&self, client: &Client) -> ApiResult<()> {
         match self {
-            Pending::Star { kind, id, starred } => client.set_starred(kind, id, *starred),
+            Pending::Star { kind, id, starred, .. } => client.set_starred(kind, id, *starred),
             Pending::Rating { id, rating } => client.set_rating(id, *rating),
             Pending::Played { id, at } => client.scrobble_at(id, *at),
         }
@@ -32,8 +42,16 @@ impl Pending {
 }
 
 impl Pending {
-    fn record(&self, at: Option<&crate::journal::ActionTime>) {
-        if let (Some(at), Self::Star { kind, id, starred }) = (at, self) { at.star(kind, id, *starred); }
+    pub(crate) fn record(&self) {
+        if let Self::Star { kind, id, starred, recap: Some(action) } = self {
+            action.record(kind, id, *starred);
+        }
+    }
+
+    fn refused(&self) {
+        if let Self::Star { recap: Some(action), .. } = self {
+            action.refused();
+        }
     }
 
     /// What the change is about. Changes to the same thing have to reach the server in order.
@@ -49,9 +67,13 @@ impl Pending {
 /// from the network, writes the person's press again too. Only plays: as `asked`.
 fn write_pending(path: &std::path::Path, held: &[&Pending], asked: Durable) -> bool {
     let durable = if held.iter().any(|change| !matches!(change, Pending::Played { .. })) { Durable::Flushed } else { asked };
-    serde_json::to_vec(held).ok().is_some_and(|json|
+    let saved = serde_json::to_vec(held).ok().is_some_and(|json|
         crate::config::write_whole(path, &json, durable, &crate::config::REPLACING).is_ok()
-    )
+    );
+    if saved {
+        for change in held { change.record(); }
+    }
+    saved
 }
 
 pub fn load_pending(path: &std::path::Path) -> Vec<Pending> {
@@ -81,9 +103,15 @@ fn send_all(waiting: &[Pending], mut send: impl FnMut(&Pending) -> ApiResult<()>
             continue;
         }
         match send(change) {
-            Ok(()) => (sent.done, strange) = (sent.done + 1, 0),
+            Ok(()) => {
+                change.record();
+                (sent.done, strange) = (sent.done + 1, 0);
+            }
             // The server is there and said no (the song has gone, say): asking again won't help.
-            Err(error @ ApiError::Server { .. }) if !error.sign_in_refused() => (sent.done, strange) = (sent.done + 1, 0),
+            Err(error @ ApiError::Server { .. }) if !error.sign_in_refused() => {
+                change.refused();
+                (sent.done, strange) = (sent.done + 1, 0);
+            }
             // Something in front of the server answered in its place (a proxy's error page):
             // keep the change and carry on, unless that's all that comes back.
             Err(ApiError::NotSubsonic(_)) if strange < 2 => {
@@ -119,8 +147,8 @@ impl Controller {
     }
 
     /// "Like all" offline: the changes it held, written down once for the press.
-    pub(crate) fn save_pending_for_press(&self) -> bool {
-        self.save_pending(Durable::Flushed)
+    pub(crate) fn save_pending_for_press(&self) {
+        self.save_pending(Durable::Flushed);
     }
 
     /// Sends a change to the server, or keeps it for later when that isn't possible.
@@ -132,29 +160,30 @@ impl Controller {
     /// `submit`; offline, `save` false leaves writing it down to the caller, once for many
     /// (`save_pending_for_press`).
     pub(crate) fn submit_saving(self: &Rc<Self>, change: Pending, refused: impl FnOnce(&Rc<Controller>, String) + Send + 'static, save: bool) {
-        let observed = matches!(&change, Pending::Star { .. }).then(crate::journal::ActionTime::now).flatten();
         if self.is_offline() {
             // A like or a rating is the person's press, and waits for the disk; a play counted
             // is playback moving on, and doesn't (unless a like is waiting too: `write_pending`).
             let durable = if matches!(change, Pending::Played { .. }) { Durable::InPassing } else { Durable::Flushed };
-            self.pending.borrow_mut().push(change.clone());
-            if save && self.save_pending(durable) {
-                change.record(observed.as_ref());
-            }
+            self.pending.borrow_mut().push(change);
+            if save { self.save_pending(durable); }
             return;
         }
         let sent = change.clone();
         self.request(
-            move |client| sent.send(client),
+            move |client| {
+                sent.send(client)?;
+                sent.record();
+                Ok(())
+            },
             move |ctl, result| match result {
-                Ok(()) => change.record(observed.as_ref()),
+                Ok(()) => {}
                 // The server said no.
                 Err(error @ ApiError::Server { .. }) if !error.sign_in_refused() => refused(ctl, error.to_string()),
                 // It couldn't be asked: no connection, or a proxy answering in its place.
                 // (An answer from the network: in passing.)
                 Err(_) => {
-                    ctl.pending.borrow_mut().push(change.clone());
-                    if ctl.save_pending(Durable::InPassing) { change.record(observed.as_ref()); }
+                    ctl.pending.borrow_mut().push(change);
+                    ctl.save_pending(Durable::InPassing);
                     ctl.set_unreachable(true);
                 }
             },
@@ -345,7 +374,7 @@ mod tests {
     use super::*;
 
     fn star(id: &str, starred: bool) -> Pending {
-        Pending::Star { kind: "song".into(), id: id.into(), starred }
+        Pending::Star { kind: "song".into(), id: id.into(), starred, recap: None }
     }
 
     fn ids(changes: &[Pending]) -> Vec<&str> {
@@ -393,6 +422,60 @@ mod tests {
     }
 
     #[test]
+    fn pending_likes_enter_the_journal_once_on_durable_save_or_success() {
+        use crate::journal::tests::JournalProbe;
+        let probe = JournalProbe::active();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-recap-pending")));
+        let root = folder.join("listening-journal");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("pending.json");
+
+        // The failed save leaves the press in memory. Its successful send
+        // keeps the original id, even when another save races the success.
+        let offline = Pending::star("id", "failed-save".into(), true);
+        assert!(!write_pending(&folder, &[&offline], Durable::Flushed));
+        assert!(probe.actions().is_empty());
+        let sent = send_all(std::slice::from_ref(&offline), |_| Ok(()));
+        assert_eq!((sent.done, sent.kept.len()), (1, 0));
+        probe.write(&root);
+        let first = probe.stored_actions(&root);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["event"]["target_id"], "failed-save");
+        // A later successful pending-file write cannot account for that row
+        // or cause it to be offered again.
+        assert!(write_pending(&path, &[&offline], Durable::Flushed));
+        assert!(probe.actions().is_empty());
+
+        // This is a new process' pending copy, including a new volatile
+        // ticket state. Disk, not that state, recognizes the duplicate.
+        let loaded = load_pending(&path);
+        assert_eq!(send_all(&loaded, |_| Ok(())).done, 1);
+        probe.write(&root);
+        assert_eq!(probe.stored_actions(&root), first);
+
+        // An ordinary offline "Like all" keep and a retry after lost touch.
+        let changes = [Pending::star("id", "first".into(), true), Pending::star("id", "second".into(), false)];
+        assert_eq!(send_all(&changes, |_| Err(ApiError::Network("offline".into()))).kept.len(), 2);
+        assert!(write_pending(&path, &changes.iter().collect::<Vec<_>>(), Durable::Flushed));
+        probe.write(&root);
+        let queued = probe.stored_actions(&root);
+        assert_eq!(queued.iter().map(|row| row["event"]["kind"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["like", "like", "unlike"]);
+        assert_eq!(send_all(&load_pending(&path), |_| Ok(())).done, 2);
+        probe.write(&root);
+        assert_eq!(probe.stored_actions(&root), queued);
+
+        // A definite refusal before a durable save never enters the journal.
+        let refused = Pending::star("id", "refused".into(), true);
+        assert_eq!(send_all(std::slice::from_ref(&refused), |_| Err(ApiError::Server { code: 70, message: "gone".into() })).done, 1);
+        assert!(write_pending(&path, &[&refused], Durable::Flushed));
+        assert_eq!(send_all(&load_pending(&path), |_| Ok(())).done, 1);
+        probe.write(&root);
+        assert_eq!(probe.stored_actions(&root), queued);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn while_a_like_waits_every_write_of_the_file_waits_for_the_disk() {
         let dir = std::env::temp_dir().join(format!("nexus-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -401,7 +484,7 @@ mod tests {
         crate::config::mark_window_thread();
         let flushes = crate::config::window_flushes;
         let played = |id: &str| Pending::Played { id: id.into(), at: 1 };
-        let liked = Pending::Star { kind: "id".into(), id: "b".into(), starred: true };
+        let liked = Pending::Star { kind: "id".into(), id: "b".into(), starred: true, recap: None };
         let rated = Pending::Rating { id: "c".into(), rating: 4 };
         let before = flushes();
         // Only plays: in passing, as asked.
