@@ -101,10 +101,12 @@ pub(crate) struct OutputReading {
 
 /// The segment audible once `played` frames have gone out, discarding the ones left behind.
 fn audible(segments: &mut VecDeque<Segment>, played: u64) -> Option<&Segment> {
-    while segments.len() > 1 && segments[1].start_frame <= played {
+    // The position can report the successor at its first frame, before any of
+    // its samples have gone out. Keep the old segment's EOF through that point.
+    while segments.len() > 1 && segments[1].start_frame < played {
         segments.pop_front();
     }
-    segments.front().filter(|s| s.start_frame <= played)
+    segments.iter().rev().find(|segment| segment.start_frame <= played)
 }
 
 /// Room for a second of stereo at any sample rate a device will take (a power of two).
@@ -2053,4 +2055,33 @@ fn decoder_end_is_for_that_entry_and_is_cleared_on_seek() {
     let after_seek = shared.link_output_sample(1).unwrap();
     assert!(after_seek.position.is_none());
     assert!(!after_seek.decoder_finished);
+}
+
+
+#[cfg(test)]
+#[test]
+fn reading_the_handoff_position_keeps_the_old_eof_until_the_successor_sounds() {
+    let shared = Shared::new();
+    shared.restart_at(1, 0.0);
+    shared.ring.push([0.1; 8].into_iter());
+    shared.finish_decoding(1);
+    shared.segments.lock().unwrap().push_back(Segment {
+        token: 2,
+        start_frame: shared.ring.written_frames(),
+        offset: 0.0,
+        decoder_finished: false,
+    });
+    shared.ring.pop(&mut Vec::new(), 4);
+
+    assert_eq!(shared.position(), Some((2, 0.0)));
+    let boundary = shared.link_output_sample(1).unwrap();
+    assert!(boundary.position.is_none());
+    assert!(boundary.decoder_finished);
+
+    shared.ring.push([0.2; 2].into_iter());
+    shared.ring.pop(&mut Vec::new(), 1);
+    assert!(shared.position().is_some_and(|(token, position)| token == 2 && position > 0.0));
+    let after = shared.link_output_sample(1).unwrap();
+    assert!(after.position.is_some_and(|(token, _)| token == 2));
+    assert!(!after.decoder_finished);
 }
