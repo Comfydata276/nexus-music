@@ -46,6 +46,7 @@ pub(super) struct RecapSending {
     // A notice answer is scoped to the exact session and its life.
     status: Option<(AppScope, NoticeStatus)>,
     checked: Option<(AppScope, u64)>,
+    accept_after_check: Option<AppScope>,
     waiting: Option<Waiting>,
     reading: Option<(u64, u64)>,
     next: Option<u64>,
@@ -83,6 +84,7 @@ impl RecapSending {
 
     pub(super) fn pause(&mut self) {
         self.checked = None;
+        self.accept_after_check = None;
         self.reading = None;
         self.next = None;
         self.held = false;
@@ -137,7 +139,8 @@ impl Client {
             confirmed: current.is_some_and(|status| status.version >= recap::NOTICE_VERSION),
             notice: current.filter(|status| status.version < recap::NOTICE_VERSION)
                 .map(|_| account::Notice::RECAP_TEXT),
-            accepting: live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { accept: true, .. })),
+            accepting: live.recap.accept_after_check == Some(scope)
+                || live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { accept: true, .. })),
             account_full: current.is_some_and(|status| status.account_full),
         })
     }
@@ -177,7 +180,7 @@ impl Client {
             RecapInput::Refresh => live.recap.checked = None,
             RecapInput::Accept => {
                 if self.recap_status().is_some_and(|view| view.notice.is_some()) {
-                    self.ask_recap_notice(true, out);
+                    self.accept_recap_notice(out);
                 }
             }
             RecapInput::Waiting { account, life, pending, from_sequence } => {
@@ -198,6 +201,11 @@ impl Client {
     pub(super) fn recap_due(&mut self, given: &Given, out: &mut Vec<Do>) {
         if let Some(live) = &mut self.live {
             live.recap.storage_held_now = false;
+            if let Some(scope) = live.recap.accept_after_check
+                && !live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: checking, accept: false } if *checking == scope))
+            {
+                live.recap.accept_after_check = None;
+            }
         }
         let Some((scope, epoch)) = self.recap_authority() else { return; };
         let Some(live) = self.live.as_mut() else { return; };
@@ -236,6 +244,16 @@ impl Client {
                 read, account, life: scope.life, from_sequence,
                 max_events: events::BATCH_EVENTS, max_bytes: events::BATCH_BYTES,
             });
+        }
+    }
+
+    fn accept_recap_notice(&mut self, out: &mut Vec<Do>) {
+        let Some((scope, _)) = self.recap_authority() else { return; };
+        let Some(live) = &mut self.live else { return; };
+        if live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: checking, accept: false } if *checking == scope)) {
+            live.recap.accept_after_check = Some(scope);
+        } else {
+            self.ask_recap_notice(true, out);
         }
     }
 
@@ -292,6 +310,11 @@ impl Client {
     }
 
     pub(super) fn answered_recap_notice(&mut self, scope: AppScope, status: u16, body: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
+        let accept = self.live.as_mut().is_some_and(|live| {
+            if live.recap.accept_after_check != Some(scope) { return false; }
+            live.recap.accept_after_check = None;
+            true
+        });
         let reply = outcome(account::read_reply::<NoticeStatus>(status, body));
         let Some(Outcome::Done(status, seen)) = self.common(reply, from, given, out) else { return; };
         if !from.current || self.recap_authority().is_none_or(|(current, _)| current != scope)
@@ -313,6 +336,9 @@ impl Client {
                 }
                 out.push(Do::Keep(Keep::Saved(saved.copy())));
             }
+        }
+        if accept && !accepted {
+            self.ask_recap_notice(true, out);
         }
     }
 

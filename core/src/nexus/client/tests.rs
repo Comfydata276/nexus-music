@@ -4139,6 +4139,29 @@ fn send_recap_row(rig: &mut Rig) -> u64 {
 }
 
 #[test]
+fn recap_accept_pressed_during_a_notice_refresh_waits_for_that_reply() {
+    let (mut rig, notice) = recap_client();
+    rig.reply(notice, recap_notice(0, 1));
+    let refresh = rig.happen(Happened::Recap(RecapInput::Refresh));
+    let notice = ask_to(&refresh, ev::recap::NOTICE_PATH).id;
+
+    let pressed = rig.happen(Happened::Recap(RecapInput::Accept));
+    assert!(!pressed.iter().any(|action| matches!(action, Do::Ask(_))));
+    let state = rig.client.recap_status().unwrap();
+    assert!(state.accepting && !state.confirmed);
+
+    let refreshed = rig.reply(notice, recap_notice(0, 1));
+    let acceptance = ask_to(&refreshed, ev::recap::NOTICE_PATH);
+    let request: ev::recap::NoticeRequest = account::read(acceptance.body.as_ref().unwrap().expose().as_bytes()).unwrap();
+    assert_eq!(request.version, Some(ev::recap::NOTICE_VERSION));
+    assert!(!rig.client.recap_status().unwrap().confirmed);
+
+    rig.fail(acceptance.id, How::Timeout);
+    let state = rig.client.recap_status().unwrap();
+    assert!(!state.accepting && !state.confirmed);
+}
+
+#[test]
 fn recap_tap_is_not_acceptance_when_the_ask_fails() {
     let (mut rig, notice) = recap_client();
     rig.reply(notice, recap_notice(0, 1));
