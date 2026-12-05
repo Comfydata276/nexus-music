@@ -470,6 +470,8 @@ export global Linked {
     in property <bool> stale;
     in property <bool> awaiting-full;
     in property <bool> partial;
+    // The preceding Full's length, only while a partial view can still be the same seek target.
+    in property <float> pending-seek-duration;
     in property <string> steering-summary;
     in property <string> remote-sound;
     in property <bool> applied-sound-known;

@@ -366,8 +366,6 @@ pub struct Rule {
     /// The app is closing the line on purpose (quit, sign-out): every state handed over says
     /// `leaving` until the next socket's Ready.
     leave: bool,
-    /// The activation being left, if the adapter has not already discarded its player.
-    leaving_act: Option<Act>,
     /// The stop handed to the player and not finished yet (round 3, MUST 1): reports no longer
     /// claim its activation, and it is committed when the player has stopped, whatever arrives
     /// meanwhile. (A cell: handing a stop over is a question asked of the rule.)
@@ -392,7 +390,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, leaving_act: None, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0 }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0 }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -424,9 +422,6 @@ impl Rule {
                     }
                     self.line = Some(Current { id: line, judging: Judging::Waiting, newest: None });
                     self.leave = false;
-                    if self.leaving_act.take().is_some_and(|act| self.act() == Some(act)) {
-                        self.ended();
-                    }
                 }
             }
             Heard::NotJudging(line) => {
@@ -658,9 +653,6 @@ impl Rule {
     /// now until the next socket's Ready, the state handed over says `leaving`. Safe to call
     /// twice: the same state again.
     pub fn leave(&mut self) -> State {
-        if !self.leave {
-            self.leaving_act = self.act();
-        }
         self.leave = true;
         self.owe();
         self.leaving()

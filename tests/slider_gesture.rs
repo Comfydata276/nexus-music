@@ -95,6 +95,12 @@ fn slider_releases_only_the_armed_gesture_on_the_same_target() {
     release(100.0);
     assert_eq!(*seeks.borrow(), [0.5, 0.75]);
 
+    // A fresh up after the pointer exits cannot finish the cancelled drag.
+    press(100.0);
+    rail.window().dispatch_event(WindowEvent::PointerExited);
+    release(100.0);
+    assert_eq!(*seeks.borrow(), [0.5, 0.75]);
+
     press(0.0);
     release(0.0);
     assert_eq!(*seeks.borrow(), [0.5, 0.75, 0.0]);

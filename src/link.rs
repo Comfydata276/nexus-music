@@ -1381,6 +1381,7 @@ impl Controller {
             self.link.shown.borrow_mut().take();
             self.link.shown_summary.borrow_mut().take();
             self.link.shown_list.borrow_mut().take();
+            self.ui.global::<ui::Linked>().set_pending_seek_duration(0.0);
             self.link.volume_before_mute.set(None);
             self.ui.global::<ui::Player>().set_queue_cursor(-1);
             self.show_local_player();
@@ -1554,9 +1555,16 @@ impl Controller {
             if view_changed {
                 self.bump_link_queue_revision();
             }
-            if !was_steering || view_changed {
+            let linked = self.ui.global::<ui::Linked>();
+            let old_seek = shown.as_ref().filter(|_| old_summary.is_none() || linked.get_pending_seek_duration() > 0.0)
+                .and_then(|view| view.player.full.now.as_ref());
+            let new_seek = seek_entry(view.as_ref(), summary.as_ref(), facts.song.as_deref());
+            // Keep an existing drag through a same-song update, including the brief interval
+            // before the Full. Only the existing RemoteView goes to core as command evidence.
+            if !was_steering || previous != next || old_seek.map(|entry| &entry.id) != new_seek.map(|entry| &entry.id) {
                 self.invalidate_seek_gesture();
             }
+            linked.set_pending_seek_duration(if summary.is_some() { new_seek.map_or(0.0, |entry| entry.duration as f32) } else { 0.0 });
             *shown = view;
             (!was_steering || track_changed, !was_steering || queue_changed)
         };
@@ -1795,6 +1803,20 @@ fn changed_link_rows(old: Option<&Full>, new: Option<&Full>) -> (bool, bool) {
         (None, None) => (false, false),
         _ => (true, true),
     }
+}
+
+fn seek_entry<'a>(view: Option<&'a RemoteView>, summary: Option<&SteeringSummary>, song: Option<&str>) -> Option<&'a Entry> {
+    let view = view?;
+    let entry = view.player.full.now.as_ref()?;
+    if let Some(summary) = summary
+        && (view.peer != summary.peer || view.against.queue_number != summary.against.queue_number
+            || song.map_or_else(|| entry.title != summary.title || entry.artist != summary.artist, |song| entry.id != song))
+    {
+        return None;
+    }
+    // A Brief from an older peer can rule a different song out by its title and artist.
+    // It cannot start a gesture or change the Full's identity, generation or queue.
+    Some(entry)
 }
 
 fn summary_track(summary: Option<&SteeringSummary>) -> Option<(&str, &str)> {
@@ -2754,6 +2776,240 @@ mod tests {
         after.queue.push(Entry::default());
         assert_eq!(changed_link_rows(Some(&before), Some(&after)), (false, true));
     }
+
+    struct WindowTestPlatform;
+
+    impl slint::platform::Platform for WindowTestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError> {
+            use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    fn with_player_window(run: impl FnOnce(&Rc<Controller>)) {
+        slint::platform::set_platform(Box::new(WindowTestPlatform)).unwrap();
+        let dir = std::env::temp_dir().join(format!("nexus-player-window-{}", fastrand::u64(..)));
+        let paths = config::Paths::in_dir(&dir);
+        let ui = ui::MainWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1143.0, 746.0));
+        ui.show().unwrap();
+        ui.global::<ui::App>().set_signed_in(true);
+        let mut ctl = Controller::assemble(ui, paths, None);
+        ctl.link.device = Some(LinkDevice::new(LiveDevice::one_host(Here::Pc, 1)));
+        let ctl = Rc::new(ctl);
+        run(&ctl);
+        drop(ctl);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn discarding_a_player_in_either_account_reset_order_follows_the_new_host() {
+        use nexus_core::nexus::{account::Name, client::LineId, line, proto::Speaks};
+
+        with_player_window(|ctl| {
+            let place = |id, name| line::Place {
+                place: line::PlaceId::from_bytes([id; 16]),
+                device: DeviceId::new(u64::from(id)).unwrap(),
+                name: Name::new(name).unwrap(),
+                kind: DeviceKind::Pc,
+                speaks: Speaks::new(1, 1).unwrap(),
+            };
+            let own = place(1, "Cove");
+            let rival = place(2, "Fern");
+            let ready = || line::Ready {
+                place: own.place,
+                places: PlaceList::new(vec![own.clone(), rival.clone()]).unwrap(),
+                revisions: line::Revisions { record: 0, queue: 0, recent: 0 },
+            };
+            let device = ctl.link.device.as_ref().unwrap();
+            for (generation, reset_first) in [(1, true), (3, false)] {
+                let old = LineId { account_generation: generation, line_generation: 1 };
+                let next = LineId { account_generation: generation + 1, line_generation: 1 };
+                ctl.replace_queue_at(vec![Song { id: "one".into(), duration: 240, ..Song::default() }], 0, 0.0, 0, "");
+                ctl.playback.borrow_mut().playing = true;
+                let act = {
+                    let mut live = device.borrow_mut();
+                    live.ready(old, ready(), 1);
+                    let act = live.activated(false, false, 2).unwrap();
+                    live.host_sounding(true);
+                    live.host_heard(Heard::Word { line: old, word: line::Word {
+                        n: 1, device: Some(own.device), act: Some(act), away: false, car: false, seen: 1,
+                    } }, 3);
+                    live.close(old, 4);
+                    act
+                };
+                ctl.link.host.seen.set(Some(Seen { has: true, playing: true, queue: 1, act: Some(act) }));
+                // The reset takes away the sample that would identify the transition to empty.
+                // Forced sign-out and a server change have no intentional leave report.
+                if reset_first {
+                    ctl.link.host.account_changed();
+                    assert!(ctl.link.host.seen.get().is_none());
+                }
+                ctl.stop_playback();
+                if !reset_first {
+                    ctl.link.host.account_changed();
+                }
+                let mut live = device.borrow_mut();
+                live.ready(next, ready(), 5);
+                live.host_heard(Heard::Word { line: next, word: line::Word {
+                    n: 2, device: Some(rival.device), act: Act::new(2), away: false, car: false, seen: 0,
+                } }, 6);
+                assert_eq!(live.host_rule().unwrap().shown(), Shown::There { device: rival.device, car: false }, "account reset first: {reset_first}");
+                assert_eq!(live.selected_peer(), Some(LivePeer { line: next, place: rival.place, device: rival.device }));
+            }
+        });
+    }
+
+    struct SeekWindow<'a> {
+        ctl: &'a Rc<Controller>,
+        seeks: Rc<RefCell<Vec<f32>>>,
+    }
+
+    impl<'a> SeekWindow<'a> {
+        fn new(ctl: &'a Rc<Controller>) -> Self {
+            let seeks = Rc::new(RefCell::new(Vec::new()));
+            let observed = seeks.clone();
+            ctl.ui.global::<ui::Player>().on_seek(move |seconds| observed.borrow_mut().push(seconds));
+            Self { ctl, seeks }
+        }
+
+        fn pointer(&self, down: bool) {
+            use slint::platform::{PointerEventButton, WindowEvent};
+            slint::platform::update_timers_and_animations();
+            // Midpoint of the main bar's seek rail, in window coordinates at 1143 x 746.
+            let position = slint::LogicalPosition::new(570.0, 724.0);
+            let button = PointerEventButton::Left;
+            self.ctl.ui.window().dispatch_event(if down {
+                WindowEvent::PointerPressed { position, button }
+            } else {
+                WindowEvent::PointerReleased { position, button }
+            });
+        }
+
+        fn expect_one_seek(&self, step: &str) {
+            let seeks = std::mem::take(&mut *self.seeks.borrow_mut());
+            assert_eq!(seeks.len(), 1, "{step}: expected a midpoint seek, got {seeks:?}");
+            assert!((115.0..125.0).contains(&seeks[0]), "seeked to {}", seeks[0]);
+        }
+
+        fn paint_remote(&self, id: &str, generation: u64, was_steering: bool) {
+            use nexus_core::{link::{message::At, view::View}, nexus::{client::LineId, line::PlaceId}};
+            let view = RemoteView {
+                peer: LivePeer {
+                    line: LineId { account_generation: 1, line_generation: 1 },
+                    device: DeviceId::new(2).unwrap(),
+                    place: PlaceId::from_bytes([2; 16]),
+                },
+                against: Against { at: At { generation, minute: 0 }, queue_number: 1 },
+                can_set_volume: true, stale: false, confirmed_playing: generation < 3, pending: false,
+                player: View {
+                    full: Full {
+                        now: Some(Entry { id: id.into(), title: id.into(), duration: 240, ..Entry::default() }),
+                        ..Full::default()
+                    },
+                    playing: generation < 3, heard_ms: 0,
+                },
+            };
+            self.ctl.ui.global::<ui::Linked>().set_partial(false);
+            self.ctl.show_link_player(Some(view), None, None, RemotePlayerFacts::default(), 0, was_steering);
+        }
+
+        fn paint_pause_brief(&self, song: Option<&str>) {
+            let mut view = self.ctl.link.shown.borrow().clone().unwrap();
+            let entry = view.player.full.now.as_ref().unwrap();
+            let mut against = view.against;
+            against.at.generation += 1;
+            let summary = SteeringSummary {
+                peer: view.peer, against, title: entry.title.clone(), artist: entry.artist.clone(), playing: false,
+            };
+            view.stale = true;
+            self.ctl.ui.global::<ui::Linked>().set_partial(true);
+            let facts = RemotePlayerFacts { song: song.map(str::to_owned), ..RemotePlayerFacts::default() };
+            self.ctl.show_link_player(Some(view), Some(summary), None, facts, 0, true);
+        }
+    }
+
+    #[test]
+    fn main_seek_rail_obeys_the_players_revision_and_the_painted_remote_song() {
+        with_player_window(|ctl| {
+            let rail = SeekWindow::new(ctl);
+            rail.paint_remote("One", 1, false);
+            rail.pointer(true);
+            rail.pointer(false);
+            rail.expect_one_seek("remote control");
+
+            ctl.ui.global::<ui::Player>().set_seek_revision(10);
+            rail.pointer(true);
+            ctl.invalidate_seek_gesture();
+            rail.pointer(false);
+            assert!(rail.seeks.borrow().is_empty(), "the real rail ignored Player.seek-revision");
+
+            rail.pointer(true);
+            rail.paint_remote("Two", 2, true);
+            rail.pointer(false);
+            assert!(rail.seeks.borrow().is_empty(), "the new song did not disarm the old gesture");
+
+            rail.pointer(true);
+            rail.paint_remote("Two", 3, true);
+            rail.pointer(false);
+            rail.expect_one_seek("same song after Pause");
+
+            rail.pointer(true);
+            rail.paint_pause_brief(Some("Two"));
+            rail.pointer(false);
+            rail.expect_one_seek("same song in the Pause notice, before its Full");
+
+            rail.pointer(true);
+            rail.pointer(false);
+            assert!(rail.seeks.borrow().is_empty(), "a fresh drag needs Full details");
+
+            rail.paint_remote("Two", 4, true);
+            rail.pointer(true);
+            rail.paint_pause_brief(None);
+            rail.paint_remote("Two", 5, true);
+            rail.pointer(false);
+            rail.expect_one_seek("same song after a legacy Pause notice and Full");
+
+            rail.pointer(true);
+            rail.paint_pause_brief(Some("three"));
+            rail.pointer(false);
+            assert!(rail.seeks.borrow().is_empty(), "a new song id disarms the drag even with the old title");
+        });
+    }
+
+    #[test]
+    fn main_seek_rail_keeps_a_local_drag_through_a_same_entry_reload() {
+        with_player_window(|ctl| {
+            let rail = SeekWindow::new(ctl);
+            let song = Song { id: "one".into(), title: "One".into(), duration: 240, ..Song::default() };
+            ctl.replace_queue_at(vec![song.clone(), song.clone()], 0, 0.0, 0, "");
+            ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:1", "cove", ""));
+            ctl.set_playing_here(true);
+            let player = ctl.ui.global::<ui::Player>();
+            assert!(player.get_buffering(), "the local entry was loaded");
+            rail.pointer(true);
+            rail.pointer(false);
+            rail.expect_one_seek("local control");
+
+            rail.pointer(true);
+            player.set_buffering(false);
+            ctl.reload_current();
+            assert!(player.get_buffering(), "the decoder was asked to reload the same entry");
+            rail.pointer(false);
+            rail.expect_one_seek("same local entry after reload");
+
+            rail.pointer(true);
+            ctl.playback.borrow_mut().cursor = 1;
+            ctl.track_changed();
+            rail.pointer(false);
+            assert!(rail.seeks.borrow().is_empty(), "a second occurrence is a different entry");
+
+            rail.pointer(true);
+            ctl.replace_queue_at(vec![song], 0, 0.0, 0, "");
+            rail.pointer(false);
+            assert!(rail.seeks.borrow().is_empty(), "the same song on a replacement queue is a new entry");
+        });
+    }
 }
 
 /// One-host mode's side of the player (design D2, 4.1 to 4.8; slice W20): what the player
@@ -3279,7 +3535,7 @@ impl Controller {
     /// The queue was discarded on this window turn. Its start belongs to that queue,
     /// even if the account change has already cleared the last player observation.
     pub(crate) fn link_host_player_discarded(&self) {
-        if one_host() && let Some(device) = &self.link.device {
+        if let Some(device) = &self.link.device && device.follows {
             self.link.host.player_discarded();
             device.borrow_mut().host_ended();
         }

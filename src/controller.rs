@@ -497,12 +497,27 @@ fn note_search_results(ticket: Option<crate::journal::SearchTicket>, page: &Page
 
 impl Controller {
     pub fn install(ui: ui::MainWindow, paths: Paths, requests_upgrade: std::io::Result<Option<String>>) -> Rc<Controller> {
-        // Files flushed on this thread are counted and, with NEXUS_TRACE, printed.
-        config::mark_window_thread();
         let (upgrade_notice, upgrade_note) = match requests_upgrade {
             Ok(notice) => (notice, None),
             Err(_) => (None, Some(crate::requests::wire::APP_REMOVAL_RETRY.to_owned())),
         };
+        let ctl = Rc::new(Self::assemble(ui, paths, upgrade_note));
+        crate::discover::set_place(ctl.paths.discover.clone());
+        // Lyrics the app once fetched for itself; the server provides them now.
+        let _ = std::fs::remove_dir_all(&ctl.paths.old_lyrics);
+        CONTROLLER.with(|slot| *slot.borrow_mut() = Some(ctl.clone()));
+        ctl.wire();
+        ctl.start();
+        ctl.say_startup_notes();
+        if let Some(notice) = upgrade_notice {
+            ctl.ui.global::<ui::App>().set_requests_upgrade(notice.into());
+        }
+        ctl
+    }
+
+    pub(crate) fn assemble(ui: ui::MainWindow, paths: Paths, upgrade_note: Option<String>) -> Self {
+        // Files flushed on this thread are counted and, with NEXUS_TRACE, printed.
+        config::mark_window_thread();
         let (settings, settings_note) = Settings::load_checked(&paths.settings);
         crate::requests::set_singles(settings.request_singles);
         // What writes killed part-way left beside the app's files: cleared now, once, before
@@ -523,7 +538,7 @@ impl Controller {
         let engine = Engine::new(paths.buffers.clone(), |event| {
             post(move |ctl| ctl.on_engine_event(event));
         });
-        let ctl = Rc::new(Controller {
+        Self {
             covers: Covers::new(paths.covers.clone()),
             api_pool: Pool::new("api", 4, false),
             requests_pool: Pool::new("requests", 2, false),
@@ -655,18 +670,7 @@ impl Controller {
             mini_open: Cell::new(false),
             paths,
             ui,
-        });
-        crate::discover::set_place(ctl.paths.discover.clone());
-        // Lyrics the app once fetched for itself; the server provides them now.
-        let _ = std::fs::remove_dir_all(&ctl.paths.old_lyrics);
-        CONTROLLER.with(|slot| *slot.borrow_mut() = Some(ctl.clone()));
-        ctl.wire();
-        ctl.start();
-        ctl.say_startup_notes();
-        if let Some(notice) = upgrade_notice {
-            ctl.ui.global::<ui::App>().set_requests_upgrade(notice.into());
         }
-        ctl
     }
 
     /// Says, once the window has had a moment to appear, anything that needs saying about
@@ -714,6 +718,11 @@ impl Controller {
 
     pub fn client(&self) -> Option<Client> {
         self.client.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_client(&self, client: Client) {
+        self.client.replace(Some(client));
     }
 
     /// Runs a server call on the worker pool and hands the result back on the UI thread.

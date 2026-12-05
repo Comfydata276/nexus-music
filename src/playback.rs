@@ -45,6 +45,8 @@ pub struct Playback {
     /// Changes with queue edits and moves between entries, even between copies of one song.
     pub(crate) queue_revision: u64,
     revision_entry: Option<(usize, usize)>,
+    /// The queue number and entry last painted in the local seek rail.
+    seek_entry: Option<(u64, usize)>,
     pub context: String,
     /// The page the queue was started from (its route key), and for each entry of `queue`
     /// its position in that page's song list. Used to mark the row that's playing: the
@@ -114,6 +116,7 @@ impl Playback {
             cursor: 0,
             queue_revision: 0,
             revision_entry: None,
+            seek_entry: None,
             context: String::new(),
             source: String::new(),
             link_source: None,
@@ -739,9 +742,13 @@ impl Controller {
     /// Call after anything that changes what should play next.
     fn next_changed(self: &Rc<Self>) {
         self.discard_queue_undo();
-        self.playback.borrow_mut().queue_revision += 1;
         let (armed, next_token, position) = {
-            let pb = self.playback.borrow();
+            let mut pb = self.playback.borrow_mut();
+            pb.queue_revision += 1;
+            // Editing what follows can renumber the current entry without replacing it.
+            if let Some((queue, _)) = pb.seek_entry.filter(|(queue, _)| *queue == self.queue_number.get()) {
+                pb.seek_entry = pb.order.get(pb.cursor).map(|&index| (queue, index));
+            }
             (pb.next_token != 0, pb.next_token, pb.position)
         };
         if armed {
@@ -2059,7 +2066,7 @@ impl Controller {
         }
         let current = self.playback.borrow().current().cloned();
         if !self.link_steering() {
-            self.show_local_track(current.as_ref());
+            self.show_local_track(current.as_ref(), false);
         }
         self.sync_transport();
         self.sync_queue();
@@ -2073,7 +2080,7 @@ impl Controller {
 
     pub(crate) fn show_local_player(self: &Rc<Self>) {
         let current = self.playback.borrow().current().cloned();
-        self.show_local_track(current.as_ref());
+        self.show_local_track(current.as_ref(), true);
         self.sync_transport();
         self.sync_queue();
         self.sync_playing();
@@ -2085,9 +2092,18 @@ impl Controller {
         player.set_seek_revision(player.get_seek_revision().wrapping_add(1));
     }
 
-    fn show_local_track(&self, current: Option<&Song>) {
-        self.invalidate_seek_gesture();
+    fn show_local_track(&self, current: Option<&Song>, returning_from_link: bool) {
         let player = self.ui.global::<ui::Player>();
+        let mut pb = self.playback.borrow_mut();
+        let entry = current.and_then(|_| pb.order.get(pb.cursor))
+            .map(|&index| (self.queue_number.get(), index));
+        let entry_changed = std::mem::replace(&mut pb.seek_entry, entry) != entry;
+        drop(pb);
+        if returning_from_link || entry_changed
+            || player.get_track_id().as_str() != current.map_or("", |song| song.id.as_str())
+        {
+            self.invalidate_seek_gesture();
+        }
         match current {
             Some(song) => {
                 player.set_track(self.track_row(song));
