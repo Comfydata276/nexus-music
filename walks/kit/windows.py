@@ -262,8 +262,9 @@ class Windows:
             time.sleep(.3)
 
     # Where the side bar's "Nexus Music" sits (its middle) in the layout every position in the
-    # kit was taken from. Builds differ: the same window has drawn its content 30 px lower
-    # (0.41.21 as released cut its top 30 px off under Wine; the line at 40e09f0 drew it all).
+    # kit was taken from. Now and then (the line's build in two of four starts; not yet seen
+    # with 0.41.21 as released) the same window draws its content 30 px lower, all of its top
+    # bar showing.
     # Words read are moved by the difference, and clicks moved back, so the kit's positions
     # hold for both.
     LANDMARK_Y = 93
@@ -273,7 +274,7 @@ class Windows:
         for (x, y, w, h, word), nxt in zip(found, found[1:]):
             if word == "Nexus" and nxt[4] == "Music" and 40 <= x <= 120 and 40 <= y <= 220:
                 dy = round(y + h / 2 - 0.5) - self.LANDMARK_Y
-                if dy != self.dy:
+                if abs(dy - self.dy) >= 3:          # (a pixel or two is the reading's own jitter)
                     self.note(f"(this build draws its content {dy} px from where the kit's positions were taken: "
                               f"positions moved by {dy})")
                     self.dy = dy

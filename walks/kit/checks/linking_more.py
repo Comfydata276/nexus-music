@@ -134,10 +134,15 @@ def linking_more_checks(w):
     def pc_takes_back():
         song = phone_hosting()
         pc.connect("This computer")
+        time.sleep(1.5)
+        pc.shot(evidence("pc-connect.png"))      # what Connect showed just after the click
         heard = until(pc.song, 10)
+        if not heard:
+            pc.shot(evidence("pc-connect-after.png"))
         pc.close_connect()
         if not heard:
-            raise Fail("the PC stayed quiet 10 s after This computer in Windows' Connect")
+            raise Fail("the PC stayed quiet 11.5 s after This computer in Windows' Connect "
+                       "(pictures: pc-connect.png, pc-connect-after.png)")
         if not until(lambda: not ph.sounding(), 6, .5):
             raise Fail(f"the PC plays {heard}, and the phone's player is still started 6 s later")
         if heard != song:
@@ -332,11 +337,21 @@ def linking_more_checks(w):
         finally:
             subprocess.run(["docker", "unpause", pc.name], capture_output=True)
             w.frozen = False
-        if not staying(lambda: ph.sounding() and not pc.sounding(), 8, .5):
-            raise Fail("after the PC thawed, " + ("the PC sounds" if pc.sounding() else "the phone stopped"))
+        # The PC playing again is sound held for 2 s. As it thaws, Wine writes out the sound it
+        # had buffered before the freeze in one go (0.2 s of its old song was seen): a blip a
+        # person hears, written in what was seen, but not playback taken back.
+        blip = []
+
+        def only_phone():
+            if pc.sounding():
+                blip.append(True)
+            return ph.sounding() and not pc.sounding(2)
+        if not staying(only_phone, 8, .5):
+            raise Fail("after the PC thawed, " + ("the PC plays again" if pc.sounding(2) else "the phone stopped"))
         if title != "Copper Two":
             raise Fail(f"the phone took over with {title}, not the song chosen (Copper Two)")
-        return "with the PC frozen the phone took over with the song chosen (Copper Two); after the thaw only the phone plays"
+        return ("with the PC frozen the phone took over with the song chosen (Copper Two); after the thaw only the "
+                "phone plays" + (" (the PC gave a blip of its old song as it thawed)" if blip else ""))
 
     # -- L31, L30, L29 -----------------------------------------------------------------------
     def links_while_playing():
