@@ -546,6 +546,12 @@ class Windows:
             row = again or row
         self.click(row, f"Connect: {name}")
 
+    def connect_text(self):
+        """The words in the open Connect panel, row by row, as one line ("" if it is closed)."""
+        x0, y0, x1, y1 = self.CONNECT
+        rows = [[w for w in row if x0 <= w[0] <= x1 and y0 <= w[1] <= y1] for row in self.ocr()]
+        return " / ".join(" ".join(w[4] for w in row) for row in rows if row)
+
     def close_connect(self):
         if self.words("Connect", box=self.CONNECT):
             self.key("ctrl+shift+d", "close Connect")

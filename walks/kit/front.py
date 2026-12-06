@@ -28,8 +28,17 @@ def certificate(run: Run):
     return pem
 
 
-def config(run: Run) -> str:
+def config(run: Run, whole_frames: bool = False) -> str:
+    """`whole_frames`: the live line's frames reach Wine as whole TLS records, as before F16
+    (the `wine-whole-frames` break): a frame over about 1 KB is then held by Wine's Schannel
+    until more data comes."""
     b = run
+    # nginx writes an upgraded (websocket) connection's bytes as it reads them from upstream,
+    # one TLS record per read: ssl_buffer_size does not apply there. Reading at most 512 bytes
+    # at a time keeps every live-line record small enough for any read the Wine copy makes;
+    # without it a frame over about 1 KB (a Full with five songs) was held back by Wine until
+    # the next large one, 12 s later (F16: the false L16 fault).
+    live_records = "" if whole_frames else "\n            proxy_buffer_size 512;"
     nexus = f"""
         proxy_http_version 1.1;
         proxy_set_header Host $http_host;
@@ -78,7 +87,7 @@ http {{
             proxy_set_header Connection $connection_upgrade;
             proxy_set_header Host $http_host;
             proxy_read_timeout 85s;
-            proxy_buffering off;
+            proxy_buffering off;{live_records}
         }}
         location / {{{nexus}
             proxy_pass http://127.0.0.1:{b.backend};

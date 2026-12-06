@@ -66,7 +66,7 @@ class Walk:
         folder = self.out / "evidence" / id
         folder.mkdir(parents=True, exist_ok=True)
         result.evidence = str(folder.relative_to(self.out))
-        started = time.monotonic()
+        started, begun = time.monotonic(), time.time()
         marks = {"pc": len(self.pc.steps) if self.pc else 0, "phone": len(self.phone.steps) if self.phone else 0}
         blocked = [f"{gate}: {self.gates.get(gate, 'not reached')}" for gate in needs if self.gates.get(gate, "not reached")]
         if blocked:
@@ -93,6 +93,11 @@ class Walk:
                         fault.undo(self, self.args)
                     except Exception as error:  # noqa: BLE001 - said on the page, the run goes on
                         result.seen += f" (fault {name} could not be taken out: {error})"
+            if result.status == "FAIL" and (held := self.wine_held(begun)):
+                # Not the app's verdict: what the app was waiting for may never have reached it.
+                result.status = "NOT RUN"
+                result.seen = (f"rig: {held} reached the Wine copy during the check, and Wine's Schannel "
+                               f"holds such a record until more data comes; it would have said: {result.seen}")
             if put:
                 result.seen += " [broken on purpose: " + ", ".join(name for name, _ in put) + "]"
             if self._pending:
@@ -104,6 +109,21 @@ class Walk:
         self.results.append(result)
         self.log("checks", f"{id} {result.status} {result.seconds:.1f}s {result.seen}")
         return result
+
+    def wine_held(self, since):
+        """The live-line or HTTPS records over 1000 bytes the pacer handed the Wine copy since
+        `since` (wall time), as words, or "" (memory "wine-github-download-stall": Wine holds
+        such a record until the next large one; the fronts keep every record smaller, so one
+        here is the rig gone wrong, or broken on purpose)."""
+        log = self.out / "evidence" / "pacer-big.log"
+        try:
+            rows = [line.split() for line in log.read_text().splitlines()]
+        except OSError:
+            return ""
+        big = [int(size) for at, _port, size in rows if float(at) >= since]
+        if not big:
+            return ""
+        return f"{len(big)} TLS record{'s' if len(big) > 1 else ''} of up to {max(big)} bytes"
 
     def _put_in(self, name, fault):
         fault.apply(self, self.args)

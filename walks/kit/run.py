@@ -40,7 +40,10 @@ def main(argv=None):
                         help="the phone repository (its walks/ drives the phone); or NEXUS_PHONE_REPO")
     parser.add_argument("--no-phone", action="store_true", help="local set: Windows only")
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end (for looking)")
+    parser.add_argument("--only", default="", help="only these checks of the set, in the set's order (L13,L14,L16)")
+    parser.add_argument("--repeat", type=int, default=1, help="run the chosen checks this many times (rows #2, #3...)")
     args = parser.parse_args(argv)
+    only = {c.strip() for c in args.only.split(",") if c.strip()}
 
     run = Run(server_image=args.server_image)
     use_phone = args.which in ("linking", "all") or not args.no_phone
@@ -90,10 +93,17 @@ def main(argv=None):
         if args.which in ("linking", "all"):
             sets.append(linking_checks(w) + linking_more_checks(w))
         for checks in sets:
-            for id, name, needs, body in checks:
-                result = w.check(id, name, needs, body)
-                say(f"  {id:4} {result.status:7} {result.seen[:110]}")
-        if use_phone and args.which in ("local", "all"):
+            checks = [c for c in checks if not only or c[0] in only]
+            for turn in range(1, max(1, args.repeat) + 1):
+                for id, name, needs, body in checks:
+                    if turn > 1:
+                        # A repeat is its own row and evidence folder; a fault scoped to the
+                        # check stays in force for each of its turns.
+                        w.faults.setdefault(f"{id}#{turn}", w.faults.get(id, []))
+                        id = f"{id}#{turn}"
+                    result = w.check(id, name, needs, body)
+                    say(f"  {id:4} {result.status:7} {result.seen[:110]}")
+        if use_phone and args.which in ("local", "all") and not only:
             # The phone alone: the PC closed as a person would close it.
             lap("checks")
             if w.pc:
@@ -122,7 +132,8 @@ def main(argv=None):
     not_run = sum(r.status == "NOT RUN" for r in w.results)
     summary = (f"{passed} passed, {failed} failed, {not_run} not run, of {len(w.results)} checks"
                f" — {args.which} set, Windows {args.windows.name}" + (f", phone {args.apk.name}" if use_phone else "")
-               + (f"; broken on purpose: {', '.join(args.breaks)}" if args.breaks else ""))
+               + (f"; broken on purpose: {', '.join(args.breaks)}" if args.breaks else "")
+               + (f"; only {args.only}" if only else "") + (f", {args.repeat} times" if args.repeat > 1 else ""))
     gates = [f"Readiness: " + "; ".join(f"{k} {'ready' if v is None else 'NOT ready: ' + v}"
                                        for k, v in w.gates.items() if not k.endswith("-seen"))]
     faults = [f"Broken on purpose: {name}: {BREAKS[name].what}" for name in args.breaks]

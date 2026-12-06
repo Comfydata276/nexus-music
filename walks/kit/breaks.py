@@ -96,6 +96,18 @@ def stop_tap(w, args):
     rig.stop_unit(w.run, "tap")
 
 
+def front_frames(whole):
+    """The live line's frames to Wine as whole TLS records (F16's false L16 fault on demand), or
+    back in small ones: the front's configuration rewritten and nginx told to read it again."""
+    def change(w, args):
+        import front
+        (w.run.state / "front.conf").write_text(front.config(w.run, whole_frames=whole))
+        subprocess.run(["docker", "exec", w.run.name("front"), "nginx", "-s", "reload", "-c", "/state/front.conf"],
+                       capture_output=True, check=True)
+        time.sleep(1)
+    return change
+
+
 def missing_song(w, args):
     control(f"refuse-{w.song_ids['Hour One']}")[0](w, args)
 
@@ -115,6 +127,10 @@ BREAKS = {
                                 "start", {"P1": "FAIL"}, *control("hold-search3-phone")),
     "exe-broken": Break("Windows is given half of its exe, as a download cut short would leave it", "start",
                         {"W1": "FAIL"}, broken_exe),
+    "wine-whole-frames": Break("from the start, the live line's frames reach Wine as whole TLS records: one over "
+                               "about 1 KB is held by Wine until more data comes (F16); the kit must say NOT RUN "
+                               "(rig), never FAIL, for a check it touches", "start",
+                               {"L16": "not PASS"}, front_frames(True), front_frames(False)),
     "no-wait": Break("readiness is not waited for: checks start as soon as each app has signed in", "start", {}),
     # -- faults for one check --------------------------------------------------------------
     "pause-lost": Break("W4: Windows' Space never arrives", ("W4",), {"W4": "FAIL"}, *press("pc", "key", "space")),

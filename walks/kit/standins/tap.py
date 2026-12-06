@@ -49,7 +49,7 @@ async def frames(reader, writer, number, side, lane):
                 whole = json.loads(clear)
             except ValueError:
                 whole = {}
-            note(whole, number, side, lane)
+            note(whole, number, side, lane, size)
         if held.exists():
             log("held", line=number, side=side, lane=lane, size=size)
             while held.exists():
@@ -59,7 +59,7 @@ async def frames(reader, writer, number, side, lane):
         await writer.drain()
 
 
-def note(whole, number, side, lane):
+def note(whole, number, side, lane, size=None):
     if "sound" in whole:
         log("sound", line=number, side=side, lane=lane, **whole["sound"])
     elif "host" in whole:
@@ -80,7 +80,7 @@ def note(whole, number, side, lane):
                 payload = {}
         verb = payload.get("do") or payload.get("want") or ("answer" if peer.get("kind") == "answer" else "state")
         log("peer", line=number, side=side, lane=lane, verb=verb, kind=peer.get("kind"),
-            nonce=peer.get("nonce"), payload=payload)
+            nonce=peer.get("nonce"), size=size, payload=payload)
 
 
 async def connection(reader, writer):

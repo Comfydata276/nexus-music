@@ -143,15 +143,30 @@ def linking_more_checks(w):
     def pc_takes_back():
         song = phone_hosting()
         pc.connect("This computer")
+        clicked = time.time()
         time.sleep(1.5)
         pc.shot(evidence("pc-connect.png"))      # what Connect showed just after the click
-        heard = until(pc.song, 10)
+        # What Connect says while the PC is quiet, each time it changes (F16: whether a press
+        # that does not go says why, and for how long the words stay).
+        said, heard = [], None
+        while time.time() - clicked < 11.5 and not (heard := pc.song()):
+            words = pc.connect_text()
+            if not said or words != said[-1][1]:
+                said.append((time.time() - clicked, words))
+                pc.note(f"(Connect at +{said[-1][0]:.1f} s: {words})")
         if not heard:
             pc.shot(evidence("pc-connect-after.png"))
+            # Whether what Connect says about it stays to be read (a notice is read for 8 s).
+            while time.time() - clicked < 15.5:
+                words = pc.connect_text()
+                if words != said[-1][1]:
+                    said.append((time.time() - clicked, words))
+                    pc.note(f"(Connect at +{said[-1][0]:.1f} s: {words})")
         pc.close_connect()
         if not heard:
-            raise Fail("the PC stayed quiet 11.5 s after This computer in Windows' Connect "
-                       "(pictures: pc-connect.png, pc-connect-after.png)")
+            raise Fail("the PC stayed quiet 11.5 s after This computer in Windows' Connect; Connect said (to +15 s): "
+                       + " | ".join(f"+{at:.0f} s {words[-90:]}" for at, words in said)
+                       + " (pictures: pc-connect.png, pc-connect-after.png)")
         if not until(lambda: not ph.sounding(), 6, .5):
             raise Fail(f"the PC plays {heard}, and the phone's player is still started 6 s later")
         if heard != song:
