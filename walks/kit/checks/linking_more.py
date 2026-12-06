@@ -223,7 +223,9 @@ def linking_more_checks(w):
 
     def kept_then_play_here():
         """(a) The kept words, then the phone leaves (its app stopped) so the PC's own player is
-        its own, then Play (Space) on the PC: the words go and the PC plays."""
+        its own, then Play (Space) on the PC: the words go and the PC plays. Space is a press, and
+        a press reads the kept words first: this shows a press reads them. L16c is the
+        check of the typed signal (the PC's player starting, with no press on the PC)."""
         kept_take()
         try:
             ph.stop_app()
@@ -600,7 +602,7 @@ def linking_more_checks(w):
         ("L14", "Previous from the phone", NEEDS, previous),
         ("L15", "Windows' Connect hands playback to the phone", NEEDS, pc_hands_to_phone),
         ("L16", "Windows' Connect takes it back (This computer)", NEEDS, pc_takes_back),
-        ("L16a", "A kept 'nothing was moved' goes when the PC's own Play starts it", NEEDS, kept_then_play_here),
+        ("L16a", "A kept 'nothing was moved' is read by Play on the PC (a press reads it)", NEEDS, kept_then_play_here),
         ("L16b", "A kept 'nothing was moved' is read when the offer is pressed", NEEDS, kept_then_offer),
         ("L16c", "A kept 'nothing was moved' goes when the phone moves the music onto the PC", NEEDS,
          kept_then_phone_moves),

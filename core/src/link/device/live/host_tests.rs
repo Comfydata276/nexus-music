@@ -3547,3 +3547,71 @@ fn f16_following_a_new_host() -> (Node, Node, LivePeer) {
     assert!(pc_node.turn(NOW, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(171), turn)).is_some());
     (host, pc_node, peer)
 }
+
+/// F16 fourth closing round (M7): a take refused at the press itself ends with nothing moved,
+/// and its notice is typed a take's end like every other (so it goes when this computer plays).
+fn f16_take_refused_at_the_press(node: &mut Node, effects: &[LiveEffect]) -> crate::link::notice::Said {
+    let [LiveEffect::Say(words)] = effects else { panic!("one notice: {effects:?}") };
+    node.device.said(words)
+}
+
+#[test]
+fn f16_a_take_refused_at_the_press_for_its_host_not_live_is_a_take_end() {
+    let (_host, mut pc_node, _peer) = f16_following_a_new_host();
+    let effects = pc_node.device.play_here_with_bounded_wait(nonce(170),
+        &mut LiveTurn { now_ms: NOW + 10, player: &mut pc_node.player, authorized: &|_, _| false });
+    let said = f16_take_refused_at_the_press(&mut pc_node, &effects);
+    assert_eq!(said.words, words::cannot_be_reached_to_move("Pocket"));
+    assert!(said.take_end && said.reason.is_some(), "{said:?}");
+}
+
+#[test]
+fn f16_a_take_refused_at_the_press_with_no_host_selected_is_a_take_end() {
+    let (_host, mut pc_node, _peer) = f16_following_a_new_host();
+    pc_node.device.places(LINE, PlaceList::new(vec![pc()]).unwrap(), NOW + 5);
+    let effects = pc_node.turn(NOW + 10, |device, turn| device.play_here_with_bounded_wait(nonce(170), turn));
+    let said = f16_take_refused_at_the_press(&mut pc_node, &effects);
+    assert!(said.take_end && said.reason.is_some(), "{said:?}");
+}
+
+#[test]
+fn f16_a_take_refused_at_the_press_for_a_full_queue_is_a_take_end() {
+    let (_host, mut pc_node, peer) = f16_following_a_new_host();
+    for n in 0..crate::link::steer::MOST_PRESSED {
+        let out = pc_node.turn(NOW + 10, |device, turn| device.pause_row(peer, nonce(180 + n as u8), turn));
+        assert!(out.is_empty(), "press {n} waits: {out:?}");
+    }
+    let effects = pc_node.turn(NOW + 20, |device, turn| device.play_here_with_bounded_wait(nonce(170), turn));
+    let said = f16_take_refused_at_the_press(&mut pc_node, &effects);
+    assert_eq!(said.words, words::steering_presses_full("Pocket"));
+    assert!(said.take_end && said.reason.is_some(), "{said:?}");
+}
+
+/// F16 fourth closing round (M7, point 4): a take's end that comes while this computer already
+/// plays what the take was for (its host moved the music here meanwhile) is not said: "nothing
+/// was moved" would contradict what it plays. (Already so: the move makes this computer the
+/// host, and the waiting take ends as replaced by that, without words.)
+#[test]
+fn f16_a_take_end_after_its_host_moved_the_music_here_is_not_said() {
+    let (mut host, mut pc_node, peer) = f16_following_a_new_host();
+    let pressed = NOW + 6_600;
+    pc_node.turn(pressed, |device, turn| device.play_here_with_bounded_wait(nonce(170), turn));
+    // The phone moves its music onto the PC (Play on the PC, one-host: PlayThis).
+    let adopt = Adopt::fitted(&["t1".to_string(), "t2".to_string()], 0, 0, 0.0, "Tapped").unwrap().0;
+    let payload = LiveAsk::Do { command: Command::Adopt(adopt), against: pc_node.against() }.payload_speaking(3).unwrap();
+    let message = ToPeer { to: pc().place, nonce: nonce(175), kind: PeerKind::Ask, number: Some(RequestId::new(40).unwrap()), payload };
+    let marked = MarkedPeer::at_ingress(LINE, message.forward(&phone()));
+    let effects = pc_node.turn(pressed + 150, |device, turn| device.receive(marked, turn));
+    let (id, _) = work(&effects);
+    pc_node.turn(pressed + 160, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    assert!(pc_node.player.facts.playing, "the PC plays what the phone moved");
+    // The take reaches its deadline: nothing is said.
+    let effects = pc_node.turn(pressed + crate::link::host::HELD_MS, |device, turn| device.poll(None, turn));
+    assert!(!effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("nothing was moved"))),
+        "{effects:?}");
+    // Replaced by this computer being the host (TakeEnd::HostHere), without words.
+    let outcomes = pc_node.device.take_press_outcomes();
+    assert!(outcomes.iter().any(|effect| matches!(effect, LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::Superseded, .. }
+        if *key == nonce(170))), "{outcomes:?}");
+    let _ = (peer, &mut host);
+}
