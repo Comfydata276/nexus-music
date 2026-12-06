@@ -3,7 +3,8 @@ front and from the Wine copy's. It logs each (when, who, which method, which id:
 login's token) to `music.log`, and takes two faults from the control folder:
 
 - `refuse-<id>`: a request naming that song or album id is answered 404, as a server that does
-  not have it would ("give Windows a song the server does not have");
+  not have it would ("give Windows a song the server does not have"); `refuse-<method>` or
+  `refuse-<method>-<lane>` (for example `refuse-stream-phone`) answers every such request so;
 - `hold-<method>` or `hold-<method>-<lane>` (for example `hold-search3-pc`, Windows' fetch of
   the whole library): such requests wait until the file goes.
 
@@ -50,7 +51,9 @@ async def relay(reader, writer):
                  if row.lower().startswith(b"x-walk-lane:")), "?")
     came = time.time()
     outcome = "passed"
-    if ident and (CONTROLS / f"refuse-{ident}").exists():
+    refusals = [CONTROLS / f"refuse-{ident}"] if ident else []
+    refusals += [CONTROLS / f"refuse-{method}", CONTROLS / f"refuse-{method}-{lane}"]
+    if any(r.exists() for r in refusals):
         outcome = "refused"
         writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         await writer.drain()

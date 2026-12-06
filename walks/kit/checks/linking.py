@@ -14,11 +14,12 @@ from walk import Fail, NotRun, staying, until
 NEEDS = ["pc", "phone", "linked"]
 
 
-def linking_checks(w):
+def start_pc_playing(w):
+    """The starting point of every check: the PC sounding, the phone quiet and following."""
     pc, ph = w.pc, w.phone
-
-    def pc_playing():
-        """The starting point of every check: the PC sounding, the phone quiet and following."""
+    for _ in range(3):
+        if pc.sounding(1) and not ph.sounding():
+            break
         if ph.sounding():
             # Left playing by an earlier check (it handed playback to the phone): back to the PC.
             try:
@@ -26,15 +27,33 @@ def linking_checks(w):
             except Exception:  # noqa: BLE001 - judged just below
                 pass
             until(lambda: pc.sounding(1) and not ph.sounding(), 12, .5)
+            continue
         # A PC that has only just started is not yet a second into its sound: Space then
-        # would pause it. Give it time first, and press only on a PC that is quiet.
+        # would pause it. Give it time first, and press only on a PC that is quiet. (If the
+        # phone was left as the host, paused, this plays the phone: the next turn moves it.)
         if not until(lambda: pc.sounding(1), 3) and not pc.sounding(0.3):
             pc.key("space", "set-up: play")
-        song = until(lambda: pc.sounding(1) and pc.song(), 6)
-        if not song or ph.sounding():
-            raise NotRun(f"could not first have the PC playing and the phone quiet (PC: {song or 'quiet'}, "
-                         f"phone {'sounding' if ph.sounding() else 'quiet'})")
-        return song
+            until(lambda: pc.sounding(1) or ph.sounding(), 6, .5)
+    song = until(lambda: pc.sounding(1) and pc.song(), 6)
+    queue = pc.queue()
+    if song and queue and queue[1] >= len(queue[0]) - 2:
+        # Fewer than two songs after this one (an earlier check left a short queue): Next
+        # would end in quiet, rightly, and the checks would judge that. Long Hours instead.
+        pc.open_album("Long Hours")
+        pc.play_row("Hour One")
+        song = until(lambda: pc.sounding(1) and pc.song() == "Hour One" and "Hour One", 12)
+        pc.key("Escape")
+    if not song or ph.sounding():
+        raise NotRun(f"could not first have the PC playing and the phone quiet (PC: {song or 'quiet'}, "
+                     f"phone {'sounding' if ph.sounding() else 'quiet'})")
+    return song
+
+
+def linking_checks(w):
+    pc, ph = w.pc, w.phone
+
+    def pc_playing():
+        return start_pc_playing(w)
 
     def follows():
         song = pc_playing()

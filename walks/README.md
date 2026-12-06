@@ -7,6 +7,8 @@ It replaces the per-experiment copies (X13 to X16) that each walk used to make a
 ```
 walks/run --windows <exe> [--apk <apk>] [--set local|linking|all] [--break <fault>]...
 walks/run --down          # tear down anything a --keep run left behind
+walks/line [--windows <commit>] [--phone <commit>]   # build both lines' heads as a beta, run all
+walks/faults --windows <exe> --apk <apk>             # every fault case; a table of what each did
 ```
 
 Nothing here talks to a real server: the music server, the Nexus backend, the live line and
@@ -64,7 +66,13 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
 - **linking**: L1 to L10, the first ten of X14 section C: the phone follows the PC; pause, play
   and next from the phone; the PC's own pause, play and next shown on the phone; a song chosen
   on the phone; an album's Play from the phone; handing playback to the phone and back from the
-  phone's Devices list; volume from the phone's keys.
+  phone's Devices list; volume from the phone's keys. Then L11 to L31 (`checks/linking_more.py`,
+  the rest of section C): add to queue, seek, play next and previous from the phone; Windows'
+  Connect handing to the phone and taking back; the PC steering a phone host, also with its
+  screen off and from an album page; moves while paused; no offer when nothing plays; the
+  phone's Songs page; remove from queue; seek after next; an offline phone; a frozen PC and
+  what the phone offers; the phone linking while the PC already plays ("Playing on Porch" within
+  15 s, screenshot kept); sign out and in; the PC closed.
 
 Verdicts come from what an app cannot fake by drawing: Windows' **sound** (Wine's ALSA output
 is written to a file; each walk song's tone names it, its level gives the volume), its saved
@@ -75,13 +83,33 @@ point says NOT RUN with why, never PASS.
 
 ## Breaking things on purpose
 
-| `--break` | What it does | What should say so |
-|---|---|---|
-| `relay` | stops the live-line tap after readiness | L1, L5, L6 FAIL ("Reconnecting to Porch"); the rest NOT RUN |
-| `phone-held` | holds every frame the phone sends after readiness | L2, L4 to L8, L10 FAIL; L3, L9 NOT RUN; L1 still passes (following needs only frames to the phone) |
-| `missing-song` | the music server answers 404 for Hour One | W3 FAIL |
-| `library-held` | holds Windows' whole-library fetch from the start | readiness `pc` NOT ready: W2 to W8 NOT RUN |
-| `no-wait` | checks start without waiting for readiness | with `library-held` on the linking set: the PC cannot find the album to start, so L1 to L10 NOT RUN |
+`--break <name>` puts in one of the faults in `kit/breaks.py`; each names what it breaks, when
+(from the start, from the end of readiness, or only while its own checks run) and the result
+each check should give. Two kinds: the world the apps live in (a stopped live-line tap, frames
+held one way, a song the music server lacks, a library fetch held, the backend paused, half an
+exe) and presses that never arrive or arrive changed (the drivers' `hook`: a dropped key or
+tap, garbled typing, or a press let through while the sender's frames are held). The second
+kind shows a check judges what the app did, not what the kit pressed. Every fault in force is
+written into the evidence of each check it touched and on the page.
+
+`walks/faults` runs every case (seven runs, faults grouped so they do not meet) and writes
+`<walks dir>/faults/<time>/faults.md`: check, fault, result, expected, as expected?. Exit 0
+only if every row is as expected.
+
+## Running it on the line
+
+`walks/line` fetches both repositories into bare mirrors under `NEXUS_LINE_DIR` (default
+`~/.cache/nexus-music-android/walks`), takes the heads of `t3/nexus-step4` and `nexus-step4`
+(or the commits given), builds them as a beta is built with one-host linking on (Windows
+`scripts/package-windows --one-host`; the APK `assembleRelease -PnexusChannel=beta
+-PnexusOneHost=true`, signed with a throwaway debug key it makes itself, never the release key),
+builds the backend image from the Windows commit, runs the full set with each commit's own kit
+(`--own-kit` uses this checkout's), writes `<windows8>-<phone8>.md` there and appends one line
+to the build board. Builds go through `build-turn` (slice `walks`) and are kept per commit; a
+second run on the same commits builds nothing. Safe with no one watching: one run at a time (a
+lock), all waiting inside, a free emulator slot waited for up to `--slot-wait` minutes (then
+"NOT RUN: no emulator slot", never a fail), less than 25 GB free refused, everything torn down
+on any exit. Exit 0 all passed; 1 a check failed or did not run; 4 nothing ran.
 
 A run killed outright (SIGKILL) cannot tear down: `walks/run --down` clears what it left.
 
@@ -104,6 +132,10 @@ walks/kit/
   walk.py                  results, gates, evidence, the page
   checks/local.py          W1-W8, P1-P7
   checks/linking.py        L1-L10
+  checks/linking_more.py   L11-L31
+  breaks.py                the faults --break can put in
+  live.py                  what the live line's frames say (positions, ready)
+  line.py, faults.py       walks/line and walks/faults
   standins/tap.py          live-line tap, holds and refusals         (X15 live-tap.py)
   standins/gate.py         music gate, holds and 404s                (X15 hold-relay.py, hold-lookup.py)
   standins/pacer.py        TLS records one at a time to Wine         (new; X16's finding)
@@ -111,7 +143,7 @@ walks/kit/
 
 The phone driver and the emulator bring-up live in the phone repository's `walks/`.
 
-## Two Wine quirks the kit handles
+## Wine quirks the kit handles
 
 - **HTTPS answers over about 1 KB held back.** Wine's Schannel keeps a large answer until the
   next one comes. Without help, Windows never gets its whole-library answer and its stats page
@@ -123,11 +155,17 @@ The phone driver and the emulator bring-up live in the phone repository's `walks
   template home once per Wine image (`wineboot -i`, then `wineserver -w`, then checks the
   registry is written) under `<walks dir>/cache/`, and copies it for every run.
 
+- **The window now and then sits 30 px lower than where Wine put it.** Every position the kit
+  clicks assumes (4,30), so the driver moves it back before each screen read (and says so).
+
+After every run Windows' own logs (`wine.log`, the profile's `data/` logs) are copied into
+`evidence/windows/`.
+
 ## Not covered (still a walk by an agent)
 
 Real Windows (not Wine), a real phone and Android Auto, sound quality, two PCs, offline and
-downloads, requests (Lidarr), jams, first-run screens, the remaining twenty linking checks,
-small window sizes, and anything that needs looking at a picture to judge.
+downloads, requests (Lidarr), jams, first-run screens, small window sizes, and anything that
+needs looking at a picture to judge.
 
 ## House rules it keeps
 

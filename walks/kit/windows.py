@@ -221,6 +221,7 @@ class Windows:
     def ocr(self):
         """The words on screen, grouped into rows by where they sit (tesseract's own lines
         split on this theme): a list of rows, each a list of (x, y, w, h, word), left to right."""
+        self.pin()
         # Light words on the dark theme: tesseract reads them far better grey and negated.
         img = self.cmd("import", "-window", "root", "-colorspace", "Gray", "-negate", "png:-", check=False).stdout
         if not img:
@@ -233,6 +234,8 @@ class Windows:
             word = (item.get("text") or "").strip()
             if word:
                 found.append((int(item["left"]), int(item["top"]), int(item["width"]), int(item["height"]), word))
+        self.measure(found)
+        found = [(x, y - self.dy, w, h, word) for x, y, w, h, word in found]
         rows = []
         for word in sorted(found, key=lambda w: w[1] + w[3] / 2):
             middle = word[1] + word[3] / 2
@@ -242,17 +245,65 @@ class Windows:
                 rows.append([middle, [word]])
         return [sorted(row, key=lambda w: w[0]) for _, row in rows]
 
+    PLACE = (4, 30)      # where Wine puts the window at start; every position the kit uses assumes it
+
+    def pin(self):
+        """Puts the window back where it starts if it has moved (once seen 30 px lower, which
+        made every click miss), and says so in the steps."""
+        said = self.cmd("bash", "-c", "xdotool search --name '^Nexus Music$' getwindowgeometry --shell %1",
+                        check=False).stdout.decode()
+        place = dict(line.split("=", 1) for line in said.split() if "=" in line)
+        if not place.get("X"):
+            return
+        at = (int(place["X"]), int(place["Y"]))
+        if at != self.PLACE:
+            self.note(f"(the window had moved to {at[0]},{at[1]}: put back at {self.PLACE[0]},{self.PLACE[1]})")
+            self.cmd("xdotool", "windowmove", place["WINDOW"], *self.PLACE, check=False)
+            time.sleep(.3)
+
+    # Where the side bar's "Nexus Music" sits (its middle) in the layout every position in the
+    # kit was taken from. Now and then (the line's build in two of four starts; not yet seen
+    # with 0.41.21 as released) the same window draws its content 30 px lower, all of its top
+    # bar showing.
+    # Words read are moved by the difference, and clicks moved back, so the kit's positions
+    # hold for both.
+    LANDMARK_Y = 93
+    dy = 0
+
+    def measure(self, found):
+        for (x, y, w, h, word), nxt in zip(found, found[1:]):
+            if word == "Nexus" and nxt[4] == "Music" and 40 <= x <= 120 and 40 <= y <= 220:
+                dy = round(y + h / 2 - 0.5) - self.LANDMARK_Y
+                if abs(dy - self.dy) >= 3:          # (a pixel or two is the reading's own jitter)
+                    self.note(f"(this build draws its content {dy} px from where the kit's positions were taken: "
+                              f"positions moved by {dy})")
+                    self.dy = dy
+                return
+
+    def at(self, point):
+        """A position in the kit's layout, on this screen."""
+        return point[0], point[1] + self.dy
+
     def words(self, text, *, box=(0, 0, 1280, 850), lines=None):
         """Where the words `text` are on screen (their middle), or None. Words must follow
         one another on one row, less than 40 px apart."""
         match = text.casefold().split()
-        for row in lines if lines is not None else self.ocr():
+        rows = lines if lines is not None else self.ocr()
+        # A large heading can be split between two rows (its words' middles lie more than
+        # 8 px apart, and a smaller word beside it pulls one of them into its row): neighbouring
+        # rows are tried together too, with words that overlap top to bottom.
+        tries = list(rows)
+        if len(match) > 1:
+            tries += [sorted(a + b, key=lambda w: w[0]) for a, b in zip(rows, rows[1:])]
+        for row in tries:
             words = [w[4].casefold().strip(":,.;‘’'\"“”|") for w in row]
             for n in range(len(words) - len(match) + 1):
                 if words[n:n + len(match)] != match:
                     continue
                 run = row[n:n + len(match)]
                 if any(b[0] - (a[0] + a[2]) > 40 for a, b in zip(run, run[1:])):
+                    continue
+                if any(b[1] >= a[1] + a[3] or a[1] >= b[1] + b[3] for a, b in zip(run, run[1:])):
                     continue
                 x = (run[0][0] + run[-1][0] + run[-1][2]) // 2
                 y = run[0][1] + run[0][3] // 2
@@ -267,15 +318,33 @@ class Windows:
     def note(self, what):
         self.steps.append((time.time(), what))
 
+    # The kit's faults (walks/run --break): asked before every press, hook(kind, what) returns
+    # None (press it), "drop" (a press that never arrives) or, for typing, other text.
+    hook = None
+
+    def hooked(self, kind, what):
+        said = self.hook(kind, what) if self.hook else None
+        if said is not None:
+            self.note(f"(fault) {kind} {what!r}: " + ("dropped" if said == "drop" else f"typed as {said!r}"))
+        return said
+
     def click(self, point, what=""):
+        if self.hooked("click", what) == "drop":
+            return
         self.note(f"click {point} {what}")
-        self.cmd("xdotool", "mousemove", *point, "click", "1")
+        self.cmd("xdotool", "mousemove", *self.at(point), "click", "1")
 
     def key(self, keys, what=""):
+        if self.hooked("key", keys) == "drop":
+            return
         self.note(f"key {keys} {what}")
         self.cmd("xdotool", "key", "--clearmodifiers", keys, check=False)
 
     def type(self, value, secret=False):
+        said = self.hooked("type", "(a fixture password)" if secret else value)
+        if said == "drop":
+            return
+        value = value if said is None else said
         self.note("type " + ("(a fixture password)" if secret else repr(value)))
         self.cmd("xdotool", "type", "--clearmodifiers", "--delay", "20", value)
 
@@ -393,17 +462,36 @@ class Windows:
         return wait_for(lambda: self.words(words, box=box or self.PAGE), seconds, 0.5)
 
     def open_album(self, album):
-        """Finds the album by search and opens its page."""
+        """Finds the album by search and opens its page. If it cannot, it leaves the search
+        field (Escape) before saying so: a Space pressed by a later check must reach the
+        player, not be typed into the search."""
+        try:
+            self._open_album(album)
+        except WindowsError:
+            self.key("Escape", "leave the search")
+            raise
+
+    def _open_album(self, album):
         self.search(album)
         chip = self.find_on_page("Albums", box=(480, 80, 590, 125))   # the results' Albums filter
         if chip:
             self.click(chip, "Albums filter")
             time.sleep(1)
         card = self.find_on_page(album, box=(280, 130, 830, 690))
+        if not card and not chip:
+            # No Albums filter (after Your stats the search page has shown the stats page's
+            # Today / This week chips instead) and the album card's name below the panel's
+            # edge: scroll the results down, as a person would.
+            self.note("(no Albums filter on the search page: scrolling the results)")
+            self.cmd("xdotool", "mousemove", *self.at((550, 400)), "click", "--repeat", "5", "--delay", "60", "5",
+                     check=False)
+            time.sleep(1)
+            card = self.find_on_page(album, 4, box=(280, 130, 830, 690))
         if not card:
             raise WindowsError(f"no album {album!r} among the search results")
         self.click(card, f"album {album}")
-        if not wait_for(lambda: self.words(album, box=(440, 140, 830, 220)), 8, 0.5):
+        # (Up to 15 s: the page waits for the server's answer, slow through Wine.)
+        if not wait_for(lambda: self.words(album, box=(440, 140, 830, 220)), 15, 0.5):
             raise WindowsError(f"the album page of {album} did not open")
 
     def play_row(self, title):
@@ -412,7 +500,7 @@ class Windows:
         if not row:
             raise WindowsError(f"no row {title!r} on the page")
         self.note(f"double-click {row} row {title}")
-        self.cmd("xdotool", "mousemove", *row, "click", "--repeat", "2", "--delay", "90", "1")
+        self.cmd("xdotool", "mousemove", *self.at(row), "click", "--repeat", "2", "--delay", "90", "1")
 
     def row_menu(self, title, item):
         """Right-clicks a song's row on the page shown, then picks a menu item."""
@@ -424,7 +512,7 @@ class Windows:
             # Under Wine the menu now and then draws late (or the first click is lost): a
             # second right-click after 6 s, never a pick from where it ought to be.
             self.note(f"right-click {row} row {title}" + (" (again)" if attempt else ""))
-            self.cmd("xdotool", "mousemove", *row, "click", "3")
+            self.cmd("xdotool", "mousemove", *self.at(row), "click", "3")
             entry = wait_for(lambda: self.words(item), 6, 0.5)
             if entry:
                 break
@@ -432,6 +520,36 @@ class Windows:
         if not entry:
             raise WindowsError(f"no {item!r} in the row's menu")
         self.click(entry, item)
+
+    def play_album(self, album):
+        """The album page's own Play button (left of shuffle, under the heading)."""
+        self.open_album(album)
+        self.click((322, 296), f"Play {album}")
+
+    CONNECT = (842, 60, 1140, 690)      # the Connect panel, at the right when open
+
+    def connect(self, name):
+        """Opens Connect (Ctrl+Shift+D) and clicks a device row: "This computer" or a device."""
+        if not self.words("Connect", box=self.CONNECT):
+            self.key("ctrl+shift+d", "Connect")
+        row = wait_for(lambda: self.words(name, box=self.CONNECT), 8, 0.5)
+        if not row:
+            raise WindowsError(f"no {name!r} in Connect")
+        # Click only once the panel has settled (the row read in the same place twice, as a
+        # person sees it before clicking): a click 0.4 s after it opened was twice lost.
+        for _ in range(6):
+            time.sleep(0.5)
+            again = self.words(name, box=self.CONNECT)
+            if again and abs(again[0] - row[0]) <= 4 and abs(again[1] - row[1]) <= 4:
+                break
+            self.note(f"(Connect's {name!r} row moved: {row} then {again})")
+            row = again or row
+        self.click(row, f"Connect: {name}")
+
+    def close_connect(self):
+        if self.words("Connect", box=self.CONNECT):
+            self.key("ctrl+shift+d", "close Connect")
+            wait_for(lambda: not self.words("Connect", box=self.CONNECT), 3, 0.3)
 
     def open_stats(self):
         entry = self.words("Your stats", box=(0, 380, 260, 500))
