@@ -158,10 +158,14 @@ The phone driver and the emulator bring-up live in the phone repository's `walks
   phone's Full with five songs) reached Wine as one record and was held until the next large
   one, 12 s later. L16 failed with Hour One for that alone. The live location now reads at most
   512 bytes at a time (`proxy_buffer_size 512`). The pacer writes every application record over
-  1000 bytes it hands the Wine copy to `evidence/pacer-big.log`, and a check that FAILs while
-  one went is reported NOT RUN ("rig: ..."), with what it would have said: a stall of the rig
-  never reads as the app's fault. `--break wine-whole-frames` puts the whole records back, to
-  make the stall on demand.
+  1000 bytes it hands the Wine copy to `evidence/pacer-big.log`, counted per connection only
+  after its handshake (once the copy has sent its first application record; the certificate
+  before that is not counted, however slow the start). A Windows or linking check that PASSes
+  or FAILs while one went has no verdict: it is reported NOT RUN (rig), "rig: ...", with what
+  it would have said, and counted on its own in the summary line ("N rig"), so a rig stall never
+  reads as the app's fault nor quietly lowers the count of passes. The phone-alone checks are
+  not judged by it. `--break wine-whole-frames` puts the whole records back, to make the stall
+  on demand: L16 must then say NOT RUN (rig); `walks/faults` case 8 checks that.
 - **A new Wine home saves its registry only 30 to 40 s after its first start.** The kit makes a
   template home once per Wine image (`wineboot -i`, then `wineserver -w`, then checks the
   registry is written) under `<walks dir>/cache/`, and copies it for every run.

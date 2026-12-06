@@ -6,7 +6,7 @@ pair and writes a table: check, fault, result, as expected?
 A case is one walks/run with a few faults that do not get in each other's way (most live only
 while their own check runs). What each fault should do is in breaks.py (its `targets`): FAIL,
 or "not PASS" where a FAIL or a NOT RUN are both true, or PASS where a check must be untouched
-by it. Exit 0 only if every row is as expected. Slow on purpose: about seven runs."""
+by it. Exit 0 only if every row is as expected. Slow on purpose: about eight runs."""
 import argparse
 import json
 import os
@@ -31,6 +31,9 @@ CASES = [
     (["--set", "linking"], ["play-held", "handback-held", "phone-menu-lost", "play-next-lost", "seek-held",
                             "previous-held", "connect-held", "takeback-held", "pc-up-held", "phone-move-held",
                             "songs-row-held", "remove-lost", "link-down-held", "close-unheard"]),
+    # F16: the rig's own fault on demand reads as the rig's (L16 NOT RUN, rig), never the app's.
+    # L13 to L15 put the phone's music where L16 takes it from.
+    (["--set", "linking", "--only", "L13,L14,L15,L16"], ["wine-whole-frames"]),
 ]
 
 

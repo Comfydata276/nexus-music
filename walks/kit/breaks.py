@@ -129,8 +129,9 @@ BREAKS = {
                         {"W1": "FAIL"}, broken_exe),
     "wine-whole-frames": Break("from the start, the live line's frames reach Wine as whole TLS records: one over "
                                "about 1 KB is held by Wine until more data comes (F16); the kit must say NOT RUN "
-                               "(rig), never FAIL, for a check it touches", "start",
-                               {"L16": "not PASS"}, front_frames(True), front_frames(False)),
+                               "(rig), never PASS or FAIL, for a check it touches (L16: Hour One's Full is over "
+                               "1 KB)", "start",
+                               {"L16": "NOT RUN"}, front_frames(True), front_frames(False)),
     "no-wait": Break("readiness is not waited for: checks start as soon as each app has signed in", "start", {}),
     # -- faults for one check --------------------------------------------------------------
     "pause-lost": Break("W4: Windows' Space never arrives", ("W4",), {"W4": "FAIL"}, *press("pc", "key", "space")),

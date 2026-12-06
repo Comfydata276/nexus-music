@@ -114,6 +114,7 @@ def main(argv=None):
                 except Exception:  # noqa: BLE001 - P1 to P7 judge the phone as they find it
                     pass
             lap("bring-up")
+            w.wine_in = False
             for id, name, needs, body in phone_checks(w):
                 result = w.check(id, name, needs, body)
                 say(f"  {id:4} {result.status:7} {result.seen[:110]}")
@@ -129,8 +130,9 @@ def main(argv=None):
         lap("tear-down")
     passed = sum(r.status == "PASS" for r in w.results)
     failed = sum(r.status == "FAIL" for r in w.results)
-    not_run = sum(r.status == "NOT RUN" for r in w.results)
-    summary = (f"{passed} passed, {failed} failed, {not_run} not run, of {len(w.results)} checks"
+    rig = sum(r.rig for r in w.results)
+    not_run = sum(r.status == "NOT RUN" and not r.rig for r in w.results)
+    summary = (f"{passed} passed, {failed} failed, {not_run} not run, {rig} rig, of {len(w.results)} checks"
                f" — {args.which} set, Windows {args.windows.name}" + (f", phone {args.apk.name}" if use_phone else "")
                + (f"; broken on purpose: {', '.join(args.breaks)}" if args.breaks else "")
                + (f"; only {args.only}" if only else "") + (f", {args.repeat} times" if args.repeat > 1 else ""))

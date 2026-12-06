@@ -28,6 +28,7 @@ class Result:
     seen: str = ""
     evidence: str = ""
     seconds: float = 0.0
+    rig: bool = False               # no verdict: the rig handed the Wine copy a record it may hold
 
 
 @dataclass
@@ -41,6 +42,7 @@ class Walk:
     breaks: tuple = ()
     faults: dict = field(default_factory=dict)  # check id -> [(name, breaks.Break)] in force while it runs
     args: object = None
+    wine_in: bool = True            # the Wine copy takes part in the checks now (not the phone alone)
 
     def gate(self, name, test):
         """Runs a readiness test; it returns None when ready, or why not."""
@@ -93,11 +95,13 @@ class Walk:
                         fault.undo(self, self.args)
                     except Exception as error:  # noqa: BLE001 - said on the page, the run goes on
                         result.seen += f" (fault {name} could not be taken out: {error})"
-            if result.status == "FAIL" and (held := self.wine_held(begun)):
-                # Not the app's verdict: what the app was waiting for may never have reached it.
-                result.status = "NOT RUN"
+            if result.status in ("PASS", "FAIL") and self.wine_in and (held := self.wine_held(begun)):
+                # Not the app's verdict, either way: what the app was waiting for may never have
+                # reached it, or reached it late. Counted as a rig row of its own (run.py).
+                said = result.status
+                result.status, result.rig = "NOT RUN", True
                 result.seen = (f"rig: {held} reached the Wine copy during the check, and Wine's Schannel "
-                               f"holds such a record until more data comes; it would have said: {result.seen}")
+                               f"holds such a record until more data comes; it would have said {said}: {result.seen}")
             if put:
                 result.seen += " [broken on purpose: " + ", ".join(name for name, _ in put) + "]"
             if self._pending:
@@ -112,9 +116,10 @@ class Walk:
 
     def wine_held(self, since):
         """The live-line or HTTPS records over 1000 bytes the pacer handed the Wine copy since
-        `since` (wall time), as words, or "" (memory "wine-github-download-stall": Wine holds
-        such a record until the next large one; the fronts keep every record smaller, so one
-        here is the rig gone wrong, or broken on purpose)."""
+        `since` (wall time), after their connection's handshake, as words, or "" (memory
+        "wine-github-download-stall": Wine holds such a record until the next large one; the
+        fronts keep every record smaller, so one here is the rig gone wrong, or broken on
+        purpose)."""
         log = self.out / "evidence" / "pacer-big.log"
         try:
             rows = [line.split() for line in log.read_text().splitlines()]
@@ -190,7 +195,7 @@ def page(out: Path, results, title, summary, times, notes=()):
     rows = ["| # | Check | Result | What was seen | Evidence |", "|---|---|---|---|---|"]
     for r in results:
         seen = r.seen.replace("|", "/").replace("\n", " ")
-        rows.append(f"| {r.id} | {r.name} | {r.status} | {seen} | `{r.evidence}` |")
+        rows.append(f"| {r.id} | {r.name} | {r.status}{' (rig)' if r.rig else ''} | {seen} | `{r.evidence}` |")
     body = [f"# {title}", "", f"**{summary}**", "", *rows, "",
             "Times: " + ", ".join(f"{k} {v:.0f} s" for k, v in times.items()), *notes, ""]
     (out / "report.md").write_text("\n".join(body))
