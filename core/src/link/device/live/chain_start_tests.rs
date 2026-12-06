@@ -807,3 +807,24 @@ fn c52_ab_a_run_does_not_continue_past_a_press_refused_as_it_came_in() {
         assert!(rig.refused.iter().any(|(key, _)| *key == nonce(201)), "{label}: {:?}", rig.refused);
     }
 }
+
+#[test]
+fn c52_ab_a_press_on_an_old_view_does_not_ride_behind_another_command() {
+    // C50 keeps a press in order behind this device's other press (a volume here), but only
+    // when its view is what this device last heard: another device skipped and this device
+    // heard it, so a Next made on the view from before must not follow the volume onto the
+    // new song.
+    for (mode, controller, route) in painted_routes() {
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        let mut rig = Rig::new(mode, controller.clone(), route);
+        let older = rig.shown();
+        rig.another_device_skips(true);
+        let volume = rig.follower.turn(rig.now, |device, turn| device.press(None, Press::Volume(0.5), nonce(200), turn));
+        let mut held = rig.note(volume);
+        held.extend(rig.press(&older, Press::Next, 201));
+        rig.settle(held);
+        assert_eq!(rig.song(), "bay", "{label}: {:?} {:?}", rig.refused, rig.said);
+        assert!(rig.carried.iter().all(|(id, _)| *id != nonce(201)), "{label}");
+        assert!(rig.refused.iter().any(|(key, _)| *key == nonce(201)), "{label}: {:?} {:?}", rig.refused, rig.remote_refused);
+    }
+}

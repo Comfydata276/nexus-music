@@ -372,6 +372,10 @@ struct Peer {
     confirmed: Option<ConfirmedPress>,
     /// This device's run of presses on the peer's player (C52).
     run: Option<PressRun>,
+    /// This device's latest press taken in for the peer, of any kind but relative volume; a
+    /// take or a press refused as it came in clears it. Only this press can be continued: one
+    /// dropped or refused since ends the chain there (C52).
+    last_press: Option<Nonce>,
     incoming: AskWindow,
     incoming_reads: AskWindow,
     last_sent: u64,
@@ -2266,6 +2270,7 @@ impl LiveDevice {
     fn refused_at_intake(&mut self, target: LivePeer) {
         if let Some(peer) = self.peer_mut(target) {
             peer.end_run();
+            peer.last_press = None;
         }
     }
 
@@ -2311,6 +2316,7 @@ impl LiveDevice {
                 Ok((_, send)) => {
                     if let Some(peer) = self.peer_mut(target) {
                         peer.run = Some(PressRun::start(nonce, Some(song.shown)));
+                        peer.last_press = Some(nonce);
                     }
                     self.note_press(nonce, false);
                     out.extend(send);
@@ -2533,6 +2539,7 @@ impl LiveDevice {
         if peer.pressed.iter().filter(|press| press.is_volume_step() == step).count() >= capacity {
             let full = words::steering_presses_full(&peer.name);
             peer.end_run();
+            peer.last_press = None;
             self.unsendable(nonce, Reply::Refused, starting);
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::QueueFull, true);
             out.push(LiveEffect::Say(full));
@@ -2552,6 +2559,9 @@ impl LiveDevice {
         } else if !step {
             // C52: a take or any other command ends the run.
             peer.end_run();
+        }
+        if !step {
+            peer.last_press = (!matches!(action, PressAction::PlayHere { .. })).then_some(nonce);
         }
         peer.pressed.push_back(Pressed {
             action, original, chain, pressed_ms: turn.now_ms, nonce, until_ms: turn.now_ms.saturating_add(MOVE_MS),
@@ -4781,8 +4791,9 @@ impl Peer {
     /// produced and this press reaching core at most `CONFIRMED_CHAIN_MS` after core took it.
     /// A press quoting any other view goes on its own and is checked against the player as
     /// it is. The chained press acts on what the run produced and nothing else, so nothing
-    /// goes on the strength of a view nobody saw. (As before C52, a press right behind a
-    /// start this device asked for, a tapped song, continues that start: C50.)
+    /// goes on the strength of a view nobody saw. (As before C52, a press right behind another
+    /// press of this device follows it in order (C50): behind a start always, behind anything
+    /// else when its view is what this device last heard.)
     fn painted_chain(&self, quoted: Option<Against>, now_ms: u64) -> Option<PressChain> {
         if let Some(earlier) = self.press_predecessor() {
             if c52_broken(C52Broken::AnyEarlier) {
@@ -4791,7 +4802,12 @@ impl Peer {
             return match &self.run {
                 Some(run) if run.members.contains(&earlier) =>
                     (run.open && run.latest == earlier && run.quotes(quoted)).then_some(PressChain::After(earlier)),
-                _ => self.starts_from(earlier).then_some(PressChain::After(earlier)),
+                // C50: this device's latest press, waiting or outstanding (a start, a Pause, a
+                // volume), is followed in order, when this press's view is what this device last
+                // heard or the press before asks the player to start something.
+                _ => (self.last_press == Some(earlier)
+                    && (self.starts_from(earlier) || quoted.map(player_order).is_some_and(|quoted| self.current_player_version() == Some(quoted))))
+                    .then_some(PressChain::After(earlier)),
             };
         }
         let run = self.run.as_ref().filter(|run| run.open)?;
@@ -5058,7 +5074,7 @@ impl Peer {
 
     fn new(place: &line::Place) -> Self {
         Self {
-            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(), player_facts: PlayerFacts::default(), same_song_since: None, confirmed: None, run: None,
+            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(), player_facts: PlayerFacts::default(), same_song_since: None, confirmed: None, run: None, last_press: None,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, discovery_prompted: false, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, volume_read_at: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
             display: None, full_wait: None, full_delays: VecDeque::new(), last_volume: None, unresolved: Vec::new(),
