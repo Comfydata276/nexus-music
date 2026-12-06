@@ -800,10 +800,9 @@ impl World {
         device.selected_peer().and_then(|peer| device.peer(peer)).and_then(|peer| peer.run.as_ref()).map(|run| (run.latest, run.open))
     }
 
-    /// Whether core took the press in (a painted press by core's own record of its run): a
-    /// press refused at once leaves the model's run as it was, or ended when core ended its
-    /// own there (a press on the player refused as it came in).
-    fn c52_taken(&mut self, i: usize, nonce: Nonce, previous: Option<ModelRun>, core_before: Option<(Nonce, bool)>) {
+    /// Whether core took the press in (a painted press by core's own record of its run): any
+    /// press refused as it came in ends the model's run on the device it was aimed at (the rule).
+    fn c52_taken(&mut self, i: usize, nonce: Nonce, previous: Option<ModelRun>) {
         let core_after = self.core_run(i);
         let Some(press) = self.c52.presses.get(&nonce) else { return };
         // A painted press joins core's run or starts one; another press counts once it was
@@ -816,10 +815,9 @@ impl World {
         let runs = &mut self.devs[i].runs;
         let at = runs.iter().position(|(peer, _)| *peer == to);
         match (previous, at) {
+            // Any press refused as it came in ends the run on the device it was aimed at.
             (Some(mut previous), Some(at)) => {
-                if core_after != core_before {
-                    previous.open = false;
-                }
+                previous.open = false;
                 runs[at].1 = previous;
             }
             (None, Some(at)) => {
@@ -1543,14 +1541,13 @@ impl World {
                 let view = if painted { self.devs[i].painted.clone() } else { self.devs[i].device.view(now, &authorized) };
                 self.observe_follower_press(i, nonce, matches!(press, Key::Play(_) | Key::Next | Key::Previous | Key::Toggle),
                     matches!(press, Key::Volume(_)));
-                let core_before = self.core_run(i);
                 let earlier = self.c52_pressed(i, nonce, view.as_ref(), host, painted);
                 if painted {
                     self.call(i, |device, turn| device.press_on_host_player(view.as_ref(), None, press, nonce, turn));
                 } else {
                     self.call(i, |device, turn| device.press(view.as_ref(), press, nonce, turn));
                 }
-                self.c52_taken(i, nonce, earlier, core_before);
+                self.c52_taken(i, nonce, earlier);
             }
             FPlayThis(i) => {
                 let nonce = self.nonce();
@@ -1568,13 +1565,12 @@ impl World {
                 }
                 let ids = ["t1".to_string(), "t2".to_string()];
                 // A tapped song is a start a relative press may follow (C50); it quotes no view.
-                let core_before = self.core_run(i);
                 let earlier = self.c52_pressed(i, nonce, None, host, false);
                 // None: the app plays it here, as a start of its own.
                 if self.call(i, |device, turn| device.play(&ids, 0, "Tapped", nonce, turn)).is_none() {
                     self.start_here(i, false);
                 }
-                self.c52_taken(i, nonce, earlier, core_before);
+                self.c52_taken(i, nonce, earlier);
             }
             Take(i) => {
                 let nonce = self.nonce();
@@ -3028,5 +3024,24 @@ fn c52_harness_catches_the_rule_broken_on_purpose() {
         let failure = caught.expect_err(&format!("{broken:?} went unnoticed over seeds {seeds:?}"));
         eprintln!("{broken:?}: {failure}");
         assert!(failure.starts_with("C52:"), "{broken:?}: {failure}");
+    }
+}
+
+/// C52: only the person's latest press continues. Device 0's Next goes to device 1 and is on
+/// its way; a Pause on the painted view follows it (C50) and waits; device 0 adopts the music
+/// given to it, which drops the Pause but not the Next; then a Play on the same old view must
+/// not follow the Next, as the Pause, not the Next, was the latest press. (Found by the long
+/// run: 3 devices, seed 505534; the rig of `chain_start_tests` cannot drop a waiting press and
+/// keep the one on its way.)
+#[test]
+fn c52_only_the_latest_press_continues_after_a_drop() {
+    use Action::*;
+    let mut world = World::new(3);
+    for action in [TryStart(2), Take(1), Rest, Give(1, 0), FNext(0), DeliverPeer(1, 0), Paint(0), PPause(0, 30), Finish(0), Pause(0),
+        PPlay(0, 60), Rest]
+    {
+        if let Err(fault) = world.apply(action) {
+            panic!("{action:?}: {fault}");
+        }
     }
 }

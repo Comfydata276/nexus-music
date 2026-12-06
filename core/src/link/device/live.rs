@@ -644,8 +644,6 @@ enum C52Broken {
     NoBound,
     /// (c) chains whatever view the press quotes.
     AnyView,
-    /// (c) chains whatever the player's version now.
-    NoVersion,
     /// (a) and (b) chain behind any earlier press, whatever it quoted: the rule before C52.
     AnyEarlier,
 }
@@ -1109,9 +1107,17 @@ impl LiveDevice {
     }
 
     fn record_press_refusal(&mut self, peer: Option<LivePeer>, nonce: Nonce, reason: PressRefusalReason, announced: bool) {
-        // C52: a run never continues past one of its own presses refused.
-        if let Some(peer) = peer.and_then(|peer| self.peer_mut(peer)) {
-            peer.end_run_at(nonce);
+        // C52: any press of this person's that is refused ends their run on the device it was
+        // aimed at (the selected one, when it names none). A press still queued or sent is the
+        // run's own business (`end_run_at`); any other was refused as it came in, wherever that
+        // was decided, and ends the run there and then.
+        if let Some(peer) = peer.or_else(|| self.selected_peer()).and_then(|peer| self.peer_mut(peer)) {
+            if peer.holds_press(nonce) {
+                peer.end_run_at(nonce);
+            } else {
+                peer.end_run();
+                peer.last_press = None;
+            }
         }
         let line = peer.map(|peer| peer.line).or_else(|| self.selection.as_ref().map(|selection| selection.line));
         self.press_outcomes.push(LiveEffect::PressRefused { peer, line, nonce, reason, announced });
@@ -4813,7 +4819,7 @@ impl Peer {
         let run = self.run.as_ref().filter(|run| run.open)?;
         let confirmed = self.confirmed.filter(|confirmed| !c52_broken(C52Broken::NoConfirmedChain) && run.latest == confirmed.nonce)?;
         (run.quotes(quoted)
-            && (c52_broken(C52Broken::NoVersion) || self.current_player_version() == Some(player_order(confirmed.produced)))
+            && self.current_player_version() == Some(player_order(confirmed.produced))
             && now_ms >= confirmed.at_ms
             && (c52_broken(C52Broken::NoBound) || now_ms - confirmed.at_ms <= CONFIRMED_CHAIN_MS))
             .then_some(PressChain::At(confirmed.produced))
@@ -4834,6 +4840,12 @@ impl Peer {
             (Some(run), Some(PressChain::At(_))) if run.open => run.add(nonce),
             _ => self.run = Some(PressRun::start(nonce, quoted)),
         }
+    }
+
+    /// Whether this press is still queued here or sent and unanswered.
+    fn holds_press(&self, nonce: Nonce) -> bool {
+        self.pressed.iter().any(|press| press.nonce == nonce)
+            || [self.outgoing.as_ref(), self.look.as_ref()].into_iter().flatten().any(|sent| sent.id.nonce == nonce)
     }
 
     fn end_run(&mut self) {

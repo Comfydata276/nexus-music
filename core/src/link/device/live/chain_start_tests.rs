@@ -828,3 +828,82 @@ fn c52_ab_a_press_on_an_old_view_does_not_ride_behind_another_command() {
         assert!(rig.refused.iter().any(|(key, _)| *key == nonce(201)), "{label}: {:?} {:?}", rig.refused, rig.remote_refused);
     }
 }
+
+/// A press of this person's refused as it comes in, aimed at the host: an add with nothing
+/// that can be added (a radio item has no library ID), refused with `NOT_RADIO`.
+fn refused_add(rig: &mut Rig, key: u8, label: &str) {
+    let add = rig.follower.turn(rig.now, |device, turn| device.add(&[], false, nonce(key), turn));
+    let add = add.unwrap_or_else(|| panic!("{label}: the add was not steered"));
+    let sends = rig.note(add);
+    assert!(sends.is_empty(), "{label}: {sends:?}");
+    assert_eq!(rig.said, [words::NOT_RADIO], "{label}");
+    assert_eq!(rig.refused, [(nonce(key), PressRefusalReason::InvalidInput)], "{label}");
+    rig.said.clear();
+    rig.refused.clear();
+}
+
+#[test]
+fn c52_c_a_press_refused_as_it_comes_in_ends_the_run() {
+    // MUST 1 of the replay: Next 1 on V0 confirmed; 300 ms later an add of a radio item is
+    // refused; 600 ms later Next 2 on V0 does not continue the run: refused once, in core's
+    // words, and one press reached the player.
+    for (mode, controller, route) in painted_routes() {
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        let mut rig = Rig::new(mode, controller.clone(), route);
+        let shown = rig.shown();
+        let first = rig.press(&shown, Press::Next, 200);
+        let (confirmed, rest) = rig.until_confirmed(first, 200);
+        rig.settle(rest);
+        rig.now = rig.now.max(confirmed + 300);
+        refused_add(&mut rig, 198, &label);
+        rig.now = rig.now.max(confirmed + 600);
+        let second = rig.press(&shown, Press::Next, 201);
+        rig.settle(second);
+        assert_song_changed(&rig, "bay", &label);
+        assert_eq!(rig.ours(), 1, "{label}");
+    }
+}
+
+#[test]
+fn c52_c_a_jump_to_a_row_the_view_no_longer_has_ends_the_run() {
+    // The same with a tapped row the view no longer has in place of the add.
+    for (mode, controller, route) in painted_routes().into_iter().filter(|(_, _, route)| *route == Route::HostView) {
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        let mut rig = Rig::new(mode, controller.clone(), route);
+        let shown = rig.shown();
+        let first = rig.press(&shown, Press::Next, 200);
+        let (confirmed, rest) = rig.until_confirmed(first, 200);
+        rig.settle(rest);
+        rig.now = rig.now.max(confirmed + 300);
+        let jump = rig.follower.turn(rig.now, |device, turn| device.press_on_player(shown.view.as_ref(), Press::Jump(99), nonce(198), turn));
+        let jump = rig.note(jump);
+        assert!(jump.is_empty(), "{label}: {jump:?}");
+        assert!(matches!(rig.refused.as_slice(), [(key, _)] if *key == nonce(198)), "{label}: {:?}", rig.refused);
+        rig.said.clear();
+        rig.refused.clear();
+        rig.now = rig.now.max(confirmed + 600);
+        let second = rig.press(&shown, Press::Next, 201);
+        rig.settle(second);
+        assert_song_changed(&rig, "bay", &label);
+        assert_eq!(rig.ours(), 1, "{label}");
+    }
+}
+
+#[test]
+fn c52_ab_a_press_refused_as_it_comes_in_ends_the_run() {
+    // (a)/(b): the same with Next 1 still on its way: Next 2 does not follow it.
+    for (mode, controller, route) in painted_routes() {
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        let mut rig = Rig::new(mode, controller.clone(), route);
+        let shown = rig.shown();
+        let held = rig.press(&shown, Press::Next, 200);
+        refused_add(&mut rig, 198, &label);
+        let mut held = held;
+        held.extend(rig.press(&shown, Press::Next, 201));
+        rig.settle(held);
+        assert_eq!(rig.song(), "bay", "{label}: {:?} {:?}", rig.refused, rig.said);
+        assert_eq!(rig.ours(), 1, "{label}");
+        assert!(rig.carried.iter().all(|(id, _)| *id != nonce(201)), "{label}");
+        assert!(rig.refused.iter().any(|(key, _)| *key == nonce(201)), "{label}: {:?} {:?}", rig.refused, rig.remote_refused);
+    }
+}
