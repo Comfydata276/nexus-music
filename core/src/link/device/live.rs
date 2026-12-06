@@ -2421,10 +2421,34 @@ impl LiveDevice {
 
     fn drop_waiting_after_request(peer: &mut Peer, out: &mut Vec<LiveEffect>, reply: Reply, outcomes: &mut PressOutcomes,
         target: LivePeer, reason: PressRefusalReason) {
-        let (steps, others) = std::mem::take(&mut peer.pressed).into_iter().partition(Pressed::is_volume_step);
+        // F16: a bounded take keeps to its own deadline when a request before it ends with no
+        // answer (a look out when it was pressed, say). It goes on the next answer, or its own
+        // deadline ends it with words that say why (`expire_bounded_takes`); swept up here it
+        // ended as "1 queued press wasn't sent", a plain notice the next repaint took away.
+        let keep_takes = matches!(reply, Reply::NoAnswer) && reason == PressRefusalReason::Expired;
+        let (kept, others) = std::mem::take(&mut peer.pressed).into_iter()
+            .partition(|press| press.is_volume_step() || keep_takes && press.action.take_wait_until().is_some());
         peer.pressed = others;
         Self::drop_waiting_for(peer, Some(out), reply, outcomes, target, reason);
-        peer.pressed = steps;
+        peer.pressed = kept;
+    }
+
+    /// F16: a bounded take ("This computer" on a one-host PC) that has not gone by its own
+    /// deadline ends, and core says why, with its reason recorded: the host did not answer in
+    /// time, so nothing was moved. (A recorded reason keeps the notice until it is read; the
+    /// app's own words for an expired press were plain, and went at the next repaint.)
+    fn expire_bounded_takes(&mut self, target: LivePeer, now: u64, out: &mut Vec<LiveEffect>) {
+        let Some(peer) = self.peer_mut(target) else { return };
+        let expired = peer.expire_waiting_takes(now);
+        if expired.is_empty() {
+            return;
+        }
+        let name = peer.name.clone();
+        for nonce in expired {
+            self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::Expired, true));
+        }
+        self.say_about(words::queue_never_came(&name), target.device, &name,
+            Some(crate::link::notice::Reason::here("no-answer")), out);
     }
 
     fn send_waiting_step(&mut self, target: LivePeer, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
@@ -2442,15 +2466,15 @@ impl LiveDevice {
         let absolute_at = self.ask_type_at(AskPace::AbsoluteVolume);
         let step_at = self.ask_type_at(AskPace::VolumeStep);
         let read_due = self.look_schedule(turn.now_ms).any(|(peer, _, at)| peer == target && at <= turn.now_ms);
+        if live && !steer {
+            self.expire_bounded_takes(target, turn.now_ms, out);
+        }
         let Some((peer, outcomes)) = self.peer_with_outcomes(target) else { return };
         if !live {
             Self::drop_waiting_for(peer, Some(out), Reply::NotDelivered, outcomes, target, PressRefusalReason::SelectionChanged);
             return;
         }
         peer.expire_steps(outcomes, target, turn.now_ms);
-        if !steer {
-            peer.expire_waiting_takes(outcomes, target, turn.now_ms);
-        }
         if peer.pressed.front().is_some_and(|press| turn.now_ms >= press.until_ms) {
             Self::drop_waiting_after_request(peer, out, Reply::NoAnswer, outcomes, target, PressRefusalReason::Expired);
         }
@@ -4137,6 +4161,7 @@ impl LiveDevice {
         if let Some(session) = self.session.as_mut() {
             let mut expired = Vec::new();
             let mut declined = Vec::new();
+            let mut takes = Vec::new();
             for (place, peer) in &mut session.peers {
                 let id = LivePeer { line: session.line, place: *place, device: peer.device };
                 let live = (turn.authorized)(id, now);
@@ -4160,7 +4185,7 @@ impl LiveDevice {
                 } else {
                     peer.expire_steps(&mut self.press_outcomes, id, now);
                     if one_host {
-                        peer.expire_waiting_takes(&mut self.press_outcomes, id, now);
+                        takes.push(id);
                     }
                     if sent.is_some() || (look.is_some() && peer.outgoing.is_none())
                         || peer.pressed.front().is_some_and(|press| now >= press.until_ms)
@@ -4175,6 +4200,9 @@ impl LiveDevice {
             }
             for (sent, followers) in expired {
                 self.unsent(sent, false, followers, &mut out);
+            }
+            for id in takes {
+                self.expire_bounded_takes(id, now, &mut out);
             }
             // Closing a line does not tell us whether this account has signed out.
             // Keep its bounded outcomes until Ready identifies the active account.
@@ -4736,14 +4764,17 @@ impl Peer {
         self.pressed.iter().filter_map(|press| press.action.take_wait_until()).min()
     }
 
-    fn expire_waiting_takes(&mut self, outcomes: &mut PressOutcomes, target: LivePeer, now: u64) {
+    /// The bounded takes past their deadline, taken out: their nonces.
+    fn expire_waiting_takes(&mut self, now: u64) -> Vec<Nonce> {
+        let mut expired = Vec::new();
         self.pressed.retain(|press| {
             if press.action.take_wait_until().is_some_and(|at| now >= at) {
-                outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::Expired, false));
+                expired.push(press.nonce);
                 return false;
             }
             true
         });
+        expired
     }
 
     fn expire_steps(&mut self, outcomes: &mut PressOutcomes, target: LivePeer, now: u64) {

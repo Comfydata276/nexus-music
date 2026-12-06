@@ -3295,3 +3295,78 @@ fn c50_third_a_named_row_still_refuses_a_replaced_queue() {
         assert!(host.player.applies.is_empty());
     }
 }
+
+/// F16 (the walk kit's L16): the PC follows a phone host it has just handed the music to, and
+/// its first Full of that host is out with no answer (under Wine the answer was held 12 s; on a
+/// real network, a host slow to answer). "This computer" pressed then waits for a Full; when
+/// that look ends unanswered, the take must not be swept away with "1 queued press wasn't
+/// sent" (a plain notice the next repaint took away): it goes on the next Full, within its
+/// own deadline.
+#[test]
+fn f16_a_take_behind_an_unanswered_full_goes_on_the_next_full() {
+    let (mut host, mut pc_node, peer) = f16_following_a_new_host();
+    let pressed = NOW + 6_600;
+    let take = nonce(170);
+    assert!(pc_node.turn(pressed, |device, turn| device.play_here_with_bounded_wait(take, turn)).is_empty());
+    assert!(pc_node.device.play_here_pending(), "the take waits for the host's Full");
+
+    let expired = NOW + crate::link::WAIT_MS;
+    let effects = pc_node.turn(expired, |device, turn| device.poll(None, turn));
+    assert!(!effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("queued press"))),
+        "the take is not swept away with the look: {effects:?}");
+    assert!(pc_node.device.take_press_outcomes().iter().all(|effect| !matches!(effect,
+        LiveEffect::PressRefused { nonce, .. } if *nonce == take)));
+    assert!(pc_node.device.play_here_pending(), "still waiting, within its own deadline");
+    assert_eq!(pc_node.device.bounded_take_deadline(), Some(pressed + crate::link::host::HELD_MS));
+
+    // The next Full goes at once and is answered: the take asks for the queue.
+    assert!(pc_node.device.looks_due(expired).contains(&(peer, Want::Full)));
+    let LiveEffect::Send { peer: look, .. } = pc_node.turn(expired, |device, turn|
+        device.ask(peer, LiveAsk::Look(Want::Full), nonce(172), turn)).unwrap() else { unreachable!() };
+    let mut full = host.turn(expired, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, look.forward(&pc())), turn));
+    let LiveEffect::Send { peer: full, .. } = take_send(&mut full) else { unreachable!() };
+    let effects = pc_node.turn(expired + 50, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, full.forward(&phone())), turn));
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Send { peer, .. } if peer.nonce == take
+        && matches!(LiveAsk::read(&peer.payload), Some((LiveAsk::Look(Want::Queue), _))))), "the queue is asked for: {effects:?}");
+    assert!(!pc_node.device.play_here_pending());
+}
+
+/// F16: the same take, and the host never answers: at the take's own deadline core says why,
+/// with the reason recorded (so the notice stays until it is read), and nothing is left waiting.
+#[test]
+fn f16_a_take_whose_host_never_answers_says_why_with_its_reason() {
+    let (_host, mut pc_node, peer) = f16_following_a_new_host();
+    let pressed = NOW + 6_600;
+    let take = nonce(170);
+    pc_node.turn(pressed, |device, turn| device.play_here_with_bounded_wait(take, turn));
+    let expired = NOW + crate::link::WAIT_MS;
+    pc_node.turn(expired, |device, turn| device.poll(None, turn));
+    assert!(pc_node.turn(expired, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(172), turn)).is_some());
+
+    let deadline = pressed + crate::link::host::HELD_MS;
+    assert!(pc_node.turn(deadline - 1, |device, turn| device.poll(None, turn)).is_empty());
+    let effects = pc_node.turn(deadline, |device, turn| device.poll(None, turn));
+    let words = words::queue_never_came("Pocket");
+    assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if *said == words)), "{effects:?}");
+    let said = pc_node.device.said(&words);
+    assert_eq!(said.reason, Some(crate::link::notice::Reason::here("no-answer")));
+    assert_eq!(said.about, Some(phone().device));
+    assert!(matches!(&pc_node.device.take_press_outcomes()[..], [LiveEffect::PressRefused {
+        nonce, reason: PressRefusalReason::Expired, announced: true, .. }] if *nonce == take));
+    assert!(!pc_node.device.play_here_pending());
+    assert_eq!(pc_node.device.bounded_take_deadline(), None);
+    assert!(!pc_node.turn(deadline + 1, |device, turn| device.poll(None, turn))
+        .iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "said once");
+}
+
+/// A PC following a phone host whose music it has just been given, with its first Full of that
+/// host out at `NOW` and unanswered.
+fn f16_following_a_new_host() -> (Node, Node, LivePeer) {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    pc_node.word(Some((host.me(), act)), 0);
+    let peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    assert!(pc_node.turn(NOW, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(171), turn)).is_some());
+    (host, pc_node, peer)
+}

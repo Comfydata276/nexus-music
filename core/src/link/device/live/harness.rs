@@ -378,6 +378,8 @@ pub(super) struct World {
     stalled_out: Option<usize>,
     /// Device 0's report is being handed over now (its own action, C31 round 2).
     handing: bool,
+    /// F16: the takes made with a bounded wait, as the Windows app makes "This computer".
+    bounded_takes: std::collections::BTreeSet<Nonce>,
 }
 
 fn place(i: usize) -> line::Place {
@@ -408,7 +410,7 @@ impl World {
                 local_pause_at: None,
             }
         }).collect();
-        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, follower_presses: BTreeMap::new(), press_fault: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false }
+        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, follower_presses: BTreeMap::new(), press_fault: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false, bounded_takes: Default::default() }
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -479,6 +481,7 @@ impl World {
     fn effects(&mut self, i: usize, effects: Vec<LiveEffect>) {
         let mut not_there = Vec::new();
         let mut failed_exchanges = Vec::new();
+        self.told_of_bounded_takes(i, &effects);
         for effect in effects {
             if trace() {
                 match &effect {
@@ -539,6 +542,30 @@ impl World {
         }
         for (line, reply) in not_there {
             self.call(i, |device, _| device.delivery(line, reply));
+        }
+    }
+
+    /// F16, on every batch of effects: a bounded take that ends by time (its own deadline, or a
+    /// request before it that was never answered) ends with words that say why, with their
+    /// reason recorded, so that the notice stays until read; never as a quiet refusal, nor in a
+    /// plain notice that the next repaint takes away.
+    fn told_of_bounded_takes(&mut self, i: usize, effects: &[LiveEffect]) {
+        let ended: Vec<bool> = effects.iter().filter_map(|effect| match effect {
+            LiveEffect::PressRefused { nonce, reason: PressRefusalReason::Expired, announced, .. }
+                if self.bounded_takes.contains(nonce) => Some(*announced),
+            _ => None,
+        }).collect();
+        if ended.is_empty() {
+            return;
+        }
+        let reasoned = effects.iter().any(|effect| match effect {
+            LiveEffect::Say(words) => self.devs[i].device.said(words).reason.is_some(),
+            LiveEffect::PressNotice(said) => said.reason.is_some(),
+            _ => false,
+        });
+        if ended.iter().any(|announced| !announced) || !reasoned {
+            self.press_fault.get_or_insert_with(|| format!(
+                "F16: device {i}'s bounded take ended by time without words that keep their reason: {effects:?}"));
         }
     }
 
@@ -1258,7 +1285,13 @@ impl World {
                     // A later act of the person's: what an earlier press expected is replaced.
                     self.cancel();
                 }
-                self.call(i, |device, turn| device.play_here(nonce, turn));
+                // The PC takes as the Windows app does, with one bounded wait (F16).
+                if self.devs[i].place.kind == DeviceKind::Pc {
+                    self.bounded_takes.insert(nonce);
+                    self.call(i, |device, turn| device.play_here_with_bounded_wait(nonce, turn));
+                } else {
+                    self.call(i, |device, turn| device.play_here(nonce, turn));
+                }
                 // A take not made at all ("Not here just now") is resolved by those words.
                 if !self.devs[i].device.take_under_way() {
                     self.press_failed(i, nonce);
