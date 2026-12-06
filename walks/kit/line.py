@@ -322,6 +322,29 @@ def board(line):
         pass
 
 
+KEEP_BUILDS = 6          # per kind (Windows exe, APK, backend image): the newest kept, older removed
+KEEP_RUNS = 30           # run folders under <line dir>/run/runs (pages <win8>-<phone8>.md are all kept)
+
+
+def tidy(keep_commits):
+    """Removes all but the newest builds, backend images and run folders, so a nightly run
+    does not fill the disk. Builds of the commits just run are always kept."""
+    for kind in ("windows", "phone"):
+        folders = sorted((ROOT / "builds").glob(f"{kind}-*"), key=lambda f: f.stat().st_mtime, reverse=True)
+        for folder in folders[KEEP_BUILDS:]:
+            if folder.name.split("-", 1)[1] not in {c[:12] for c in keep_commits}:
+                shutil.rmtree(folder, ignore_errors=True)
+    said = subprocess.run(["docker", "images", "--filter", "label=nexus.walks.line=1",
+                           "--format", "{{.CreatedAt}}\t{{.Repository}}:{{.Tag}}"], capture_output=True, text=True).stdout
+    images = sorted((line.split("\t") for line in said.splitlines() if "\t" in line), reverse=True)
+    for _, image in images[KEEP_BUILDS:]:
+        if not any(image.endswith(f"build-{c[:7]}") for c in keep_commits):
+            subprocess.run(["docker", "rmi", image], capture_output=True)
+    runs = sorted((ROOT / "run" / "runs").glob("*"), reverse=True)
+    for folder in runs[KEEP_RUNS:]:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/line", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", default=LINES["windows"], help="Windows commit or branch (default: the line)")
@@ -387,6 +410,10 @@ def main(argv=None):
         return 4
     finally:
         tear_down(kit, phone_repo)
+        try:
+            tidy([c for c in (win, phone) if c])
+        except Exception as why:  # noqa: BLE001 - tidying never changes the result
+            log(f"tidying failed: {why}")
         lock.close()
 
 

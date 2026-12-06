@@ -234,6 +234,8 @@ class Windows:
             word = (item.get("text") or "").strip()
             if word:
                 found.append((int(item["left"]), int(item["top"]), int(item["width"]), int(item["height"]), word))
+        self.measure(found)
+        found = [(x, y - self.dy, w, h, word) for x, y, w, h, word in found]
         rows = []
         for word in sorted(found, key=lambda w: w[1] + w[3] / 2):
             middle = word[1] + word[3] / 2
@@ -258,6 +260,28 @@ class Windows:
             self.note(f"(the window had moved to {at[0]},{at[1]}: put back at {self.PLACE[0]},{self.PLACE[1]})")
             self.cmd("xdotool", "windowmove", place["WINDOW"], *self.PLACE, check=False)
             time.sleep(.3)
+
+    # Where the side bar's "Nexus Music" sits (its middle) in the layout every position in the
+    # kit was taken from. Builds differ: the same window has drawn its content 30 px lower
+    # (0.41.21 as released cut its top 30 px off under Wine; the line at 40e09f0 drew it all).
+    # Words read are moved by the difference, and clicks moved back, so the kit's positions
+    # hold for both.
+    LANDMARK_Y = 93
+    dy = 0
+
+    def measure(self, found):
+        for (x, y, w, h, word), nxt in zip(found, found[1:]):
+            if word == "Nexus" and nxt[4] == "Music" and 40 <= x <= 120 and 40 <= y <= 220:
+                dy = round(y + h / 2 - 0.5) - self.LANDMARK_Y
+                if dy != self.dy:
+                    self.note(f"(this build draws its content {dy} px from where the kit's positions were taken: "
+                              f"positions moved by {dy})")
+                    self.dy = dy
+                return
+
+    def at(self, point):
+        """A position in the kit's layout, on this screen."""
+        return point[0], point[1] + self.dy
 
     def words(self, text, *, box=(0, 0, 1280, 850), lines=None):
         """Where the words `text` are on screen (their middle), or None. Words must follow
@@ -307,7 +331,7 @@ class Windows:
         if self.hooked("click", what) == "drop":
             return
         self.note(f"click {point} {what}")
-        self.cmd("xdotool", "mousemove", *point, "click", "1")
+        self.cmd("xdotool", "mousemove", *self.at(point), "click", "1")
 
     def key(self, keys, what=""):
         if self.hooked("key", keys) == "drop":
@@ -437,7 +461,16 @@ class Windows:
         return wait_for(lambda: self.words(words, box=box or self.PAGE), seconds, 0.5)
 
     def open_album(self, album):
-        """Finds the album by search and opens its page."""
+        """Finds the album by search and opens its page. If it cannot, it leaves the search
+        field (Escape) before saying so: a Space pressed by a later check must reach the
+        player, not be typed into the search."""
+        try:
+            self._open_album(album)
+        except WindowsError:
+            self.key("Escape", "leave the search")
+            raise
+
+    def _open_album(self, album):
         self.search(album)
         chip = self.find_on_page("Albums", box=(480, 80, 590, 125))   # the results' Albums filter
         if chip:
@@ -457,7 +490,7 @@ class Windows:
         if not row:
             raise WindowsError(f"no row {title!r} on the page")
         self.note(f"double-click {row} row {title}")
-        self.cmd("xdotool", "mousemove", *row, "click", "--repeat", "2", "--delay", "90", "1")
+        self.cmd("xdotool", "mousemove", *self.at(row), "click", "--repeat", "2", "--delay", "90", "1")
 
     def row_menu(self, title, item):
         """Right-clicks a song's row on the page shown, then picks a menu item."""
@@ -469,7 +502,7 @@ class Windows:
             # Under Wine the menu now and then draws late (or the first click is lost): a
             # second right-click after 6 s, never a pick from where it ought to be.
             self.note(f"right-click {row} row {title}" + (" (again)" if attempt else ""))
-            self.cmd("xdotool", "mousemove", *row, "click", "3")
+            self.cmd("xdotool", "mousemove", *self.at(row), "click", "3")
             entry = wait_for(lambda: self.words(item), 6, 0.5)
             if entry:
                 break
@@ -492,6 +525,15 @@ class Windows:
         row = wait_for(lambda: self.words(name, box=self.CONNECT), 8, 0.5)
         if not row:
             raise WindowsError(f"no {name!r} in Connect")
+        # Click only once the panel has settled (the row read in the same place twice, as a
+        # person sees it before clicking): a click 0.4 s after it opened was twice lost.
+        for _ in range(6):
+            time.sleep(0.5)
+            again = self.words(name, box=self.CONNECT)
+            if again and abs(again[0] - row[0]) <= 4 and abs(again[1] - row[1]) <= 4:
+                break
+            self.note(f"(Connect's {name!r} row moved: {row} then {again})")
+            row = again or row
         self.click(row, f"Connect: {name}")
 
     def close_connect(self):

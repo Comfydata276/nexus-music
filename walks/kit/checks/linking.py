@@ -29,6 +29,14 @@ def start_pc_playing(w):
     if not until(lambda: pc.sounding(1), 3) and not pc.sounding(0.3):
         pc.key("space", "set-up: play")
     song = until(lambda: pc.sounding(1) and pc.song(), 6)
+    queue = pc.queue()
+    if song and queue and queue[1] >= len(queue[0]) - 2:
+        # Fewer than two songs after this one (an earlier check left a short queue): Next
+        # would end in quiet, rightly, and the checks would judge that. Long Hours instead.
+        pc.open_album("Long Hours")
+        pc.play_row("Hour One")
+        song = until(lambda: pc.sounding(1) and pc.song() == "Hour One" and "Hour One", 12)
+        pc.key("Escape")
     if not song or ph.sounding():
         raise NotRun(f"could not first have the PC playing and the phone quiet (PC: {song or 'quiet'}, "
                      f"phone {'sounding' if ph.sounding() else 'quiet'})")

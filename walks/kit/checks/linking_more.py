@@ -70,7 +70,7 @@ def linking_more_checks(w):
         return f"the PC's saved queue: {queue_titles()[0]}"
 
     def seek():
-        song = pc_playing()
+        song = long_hours()          # ten minutes: 80% is 480 s, well past the 300 s judged
         since = time.time()
         ph.seek(0.8)
         got = until(lambda: (p := live.position(run, "pc", since + 0.5)) and p[2] > 300 and p, 10, .5)
