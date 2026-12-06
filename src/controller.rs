@@ -3270,20 +3270,14 @@ impl Controller {
                 }
                 let shown = pages::search_view(&data, self.search_filter.get());
                 self.search_whole.replace(Some(data));
-                if view.get_kinds().row_count() == 0 {
-                    view.set_kinds(ModelRc::new(VecModel::from(
-                        pages::SEARCH_FILTERS.iter().map(|name| SharedString::from(*name)).collect::<Vec<_>>(),
-                    )));
-                }
+                show_chips(&view, &pages::SEARCH_FILTERS);
                 view.set_kind(self.search_filter.get() as i32);
                 shown
             }
             Some(Route::Stats(period)) => {
                 // The chips choose how far back the figures go.
                 self.search_whole.replace(None);
-                if view.get_kinds().row_count() != pages::STATS_PERIODS.len() {
-                    view.set_kinds(ModelRc::new(VecModel::from(pages::STATS_PERIODS.iter().map(|name| SharedString::from(*name)).collect::<Vec<_>>())));
-                }
+                show_chips(&view, &pages::STATS_PERIODS);
                 view.set_kind(period.min(pages::STATS_PERIODS.len() - 1) as i32);
                 data
             }
@@ -4996,8 +4990,39 @@ impl Controller {
     }
 }
 
+/// The chips above the page (the search page's kinds, the stats page's periods): one model the
+/// two pages share, set afresh only when it is not already these names. The search page set
+/// its own only when there were none, so arriving from Your stats it kept the stats page's
+/// four (F16, seen on 0e8fafa).
+fn show_chips(view: &ui::View<'_>, names: &[&str]) {
+    if chips_differ(&view.get_kinds(), names) {
+        view.set_kinds(ModelRc::new(VecModel::from(names.iter().map(|name| SharedString::from(*name)).collect::<Vec<_>>())));
+    }
+}
+
+fn chips_differ(shown: &ModelRc<SharedString>, names: &[&str]) -> bool {
+    shown.row_count() != names.len() || shown.iter().zip(names).any(|(shown, name)| shown.as_str() != *name)
+}
+
 #[cfg(test)]
 mod tests {
+    /// F16 (ii): from Your stats to a search, the stats page's chips are replaced by the
+    /// search's, and either page's own chips are left as they are.
+    #[test]
+    fn the_chips_are_replaced_when_they_are_another_page_s() {
+        use slint::{ModelRc, SharedString, VecModel};
+        let model = |names: &[&str]| ModelRc::new(VecModel::from(names.iter().map(|n| SharedString::from(*n)).collect::<Vec<_>>()));
+        let stats = model(&crate::pages::STATS_PERIODS);
+        let search = model(&crate::pages::SEARCH_FILTERS);
+        assert!(super::chips_differ(&stats, &crate::pages::SEARCH_FILTERS));
+        assert!(super::chips_differ(&search, &crate::pages::STATS_PERIODS));
+        assert!(super::chips_differ(&ModelRc::default(), &crate::pages::SEARCH_FILTERS));
+        assert!(!super::chips_differ(&search, &crate::pages::SEARCH_FILTERS));
+        assert!(!super::chips_differ(&stats, &crate::pages::STATS_PERIODS));
+        // The same count is not the same chips.
+        assert!(super::chips_differ(&model(&["All", "Songs", "Artists", "Albums", "Lists"]), &crate::pages::SEARCH_FILTERS));
+    }
+
     #[test]
     fn a_page_cut_short_is_not_there_and_is_fetched_again() {
         let path = std::env::temp_dir().join(format!("nexus-page-{}.json", std::process::id()));
