@@ -2530,7 +2530,9 @@ impl LiveDevice {
                     Some((words::update_to_move(&take.name, theirs, self.here), Reason::here("incompatible")))),
             };
             self.press_outcomes.push(peer_press_refused(take.target, take.nonce, reason, true));
-            if let Some((words, why)) = said {
+            // Said once: the same words already said in this batch (an earlier take of the same
+            // host, sent and ended with it) speak for this press too.
+            if let Some((words, why)) = said.filter(|(words, _)| !out.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if said == words))) {
                 self.say_about(words, take.target.device, &take.name, Some(why), out);
             }
         }

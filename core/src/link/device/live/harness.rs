@@ -2087,6 +2087,17 @@ fn c50_third_harness_rejects_an_orphan_after_volume_replacement() {
     assert!(world.devs[1].player.sounding);
 }
 
+/// F16 closing round (gate seed 100295): a take sent, a second "This computer" waiting behind
+/// it, and the host closes: both end, and "can't be reached" is said once for them.
+#[test]
+fn f16_two_takes_ended_by_the_host_leaving_say_it_once() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [TryStart(1), Take(0), FNext(0), Take(0), Close(1), Rest] {
+        world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
+    }
+}
+
 /// The gate: fixed seeds, two and three devices.
 #[test]
 fn the_live_device_in_one_host_mode_at_random() {
