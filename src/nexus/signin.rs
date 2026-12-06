@@ -746,10 +746,17 @@ pub fn install(ui: &ui::MainWindow) {
         }
         press_on(&weak, Press::NoticeSeen);
     });
-    app_global.on_recap_accept(|| tell(Happened::Recap(RecapInput::Accept)));
+    // Accept needs the server: the person is waiting for it (C32), told first so that core asks
+    // at once if the session's confirmation was lost; core holds the press until it can be
+    // sent, and the dialog shows core's words meanwhile (C53).
+    app_global.on_recap_accept(|| {
+        person_waiting();
+        tell(Happened::Recap(RecapInput::Accept));
+    });
     let weak = ui.as_weak();
     app_global.on_recap_later(move || {
         if let Some(ui) = weak.upgrade() { ui.global::<ui::App>().set_recap_open(false); }
+        tell(Happened::Recap(RecapInput::Later));
     });
     let weak = ui.as_weak();
     ui.global::<ui::Settings>().on_read_recap_notice(move || {
@@ -1496,6 +1503,7 @@ fn show_recap(status: Option<RecapStatus>) {
             app.set_recap_title(heading.into());
             app.set_recap_text(body.into());
             app.set_recap_accepting(status.accepting);
+            app.set_recap_words(status.words.unwrap_or_default().into());
             let account = (status.account, status.life);
             if crate::journal::recording() && RECAP_OFFERED.get() != Some(account) {
                 RECAP_OFFERED.set(Some(account));

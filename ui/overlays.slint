@@ -275,6 +275,9 @@ export component NoticeOverlay inherits Rectangle {
     in property <string> message;
     in property <bool> deferrable;
     in property <bool> accepting;
+    // Words beside the buttons (core's: "Accepting…", or that the server couldn't be reached).
+    // One line, cut short if it must be: the buttons never move or change size (C53).
+    in property <string> status;
     callback seen();
     callback later();
     background: #000000a6;
@@ -323,16 +326,27 @@ export component NoticeOverlay inherits Rectangle {
             }
 
             HorizontalLayout {
-                alignment: end;
                 spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.status;
+                    color: Theme.muted;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                    overflow: elide;
+                }
                 if root.deferrable: TextButton {
+                    horizontal-stretch: 0;
                     keyboard: true;
                     text: "Later";
                     clicked => { root.later(); }
                 }
                 TextButton {
+                    horizontal-stretch: 0;
                     keyboard: root.deferrable;
-                    text: root.deferrable ? (root.accepting ? "Accepting…" : "Accept") : "OK";
+                    text: root.deferrable ? "Accept" : "OK";
                     enabled: !root.accepting;
                     primary: true;
                     clicked => { root.seen(); }

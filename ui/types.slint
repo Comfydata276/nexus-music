@@ -195,6 +195,9 @@ export global App {
     in property <string> recap-title;
     in property <string> recap-text;
     in property <bool> recap-accepting;
+    // Core's words beside the dialog's buttons: "Accepting…", or that the server couldn't be
+    // reached (C53). Empty: none.
+    in property <string> recap-words;
     callback recap-accept();
     callback recap-later();
     in property <string> requests-upgrade;

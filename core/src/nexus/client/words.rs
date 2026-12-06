@@ -4,6 +4,12 @@
 
 use super::{DeviceKind, PasswordState, SignInState};
 
+/// The recap notice's dialog, beside its buttons, while an Accept is out or held (C53).
+pub const RECAP_ACCEPTING: &str = "Accepting…";
+/// The recap notice's dialog, beside its buttons, when the last Accept could not reach the
+/// server and nothing is held: the next press tries again (C53).
+pub const RECAP_UNREACHED: &str = "Couldn't reach your Nexus server. Try again.";
+
 /// The live feedback and submit decision shared by both password-choosing forms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PasswordConfirmation {

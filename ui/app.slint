@@ -772,6 +772,7 @@ export component MainWindow inherits Window {
             message: App.recap-text;
             deferrable: true;
             accepting: App.recap-accepting;
+            status: App.recap-words;
             seen => { App.recap-accept(); }
             later => { App.recap-later(); }
         }

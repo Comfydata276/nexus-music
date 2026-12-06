@@ -1699,6 +1699,12 @@ impl Client {
         if let Purpose::App { request, .. } = flight.what {
             out.push(Do::AppResult { request, result: AppResult::Unreachable });
         }
+        // C53: an Accept that did not reach the server says so; the next press asks again.
+        if let Purpose::RecapNotice { scope, accept: true } = flight.what
+            && let Some(live) = self.live.as_mut()
+        {
+            live.recap.note_unreached(scope);
+        }
         if flight.epoch != self.epoch(&flight.origin) {
             self.stale_purpose(flight.what);
             return;

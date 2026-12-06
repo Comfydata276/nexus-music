@@ -11,7 +11,11 @@ pub enum RecapInput {
     Enable,
     /// Ask for the account's current choice again when the notice is opened.
     Refresh,
+    /// The person pressed Accept on the notice `recap_status` offers. Held for that session
+    /// (account, sign-in and life) and the notice status on screen until it can be sent (C53).
     Accept,
+    /// The person put the notice off (Later, or the dialog closed): a held Accept is dropped.
+    Later,
     Waiting { account: JournalAccount, life: u64, pending: u64, from_sequence: u64 },
     Read { read: u64, account: JournalAccount, life: u64, rows: Vec<Row> },
 }
@@ -35,8 +39,28 @@ pub struct RecapStatus {
     /// When true, an adapter may durably switch this journal life to recap.
     pub confirmed: bool,
     pub notice: Option<&'static str>,
+    /// An Accept is out or held: the dialog shows [`RecapStatus::words`] and does not take
+    /// another press.
     pub accepting: bool,
     pub account_full: bool,
+    /// The last Accept could not reach the server, and nothing is held: the next press tries
+    /// again (C53).
+    pub unreachable: bool,
+    /// What the dialog shows beside its buttons while the notice is offered, in core's words:
+    /// [`words::RECAP_ACCEPTING`] or [`words::RECAP_UNREACHED`]; `None` for nothing.
+    pub words: Option<&'static str>,
+}
+
+/// C53: an Accept pressed while the server's yes cannot be asked yet. It is sent only for
+/// this exact session (account, sign-in, life) and only while the account's notice status is
+/// the one that was on screen at the press; it is dropped on any change of them, on Later,
+/// on Offline, and when the check it waits for fails; it is taken (never sent twice) when the
+/// Accept is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldAccept {
+    scope: AppScope,
+    /// The account's notice status version the person saw the notice under.
+    shown: u64,
 }
 
 #[derive(Default)]
@@ -46,7 +70,9 @@ pub(super) struct RecapSending {
     // A notice answer is scoped to the exact session and its life.
     status: Option<(AppScope, NoticeStatus)>,
     checked: Option<(AppScope, u64)>,
-    accept_after_check: Option<AppScope>,
+    accept_held: Option<HeldAccept>,
+    /// The last Accept for this session could not reach the server (C53).
+    unreached: Option<AppScope>,
     waiting: Option<Waiting>,
     reading: Option<(u64, u64)>,
     next: Option<u64>,
@@ -84,7 +110,8 @@ impl RecapSending {
 
     pub(super) fn pause(&mut self) {
         self.checked = None;
-        self.accept_after_check = None;
+        self.accept_held = None;
+        self.unreached = None;
         self.reading = None;
         self.next = None;
         self.held = false;
@@ -92,6 +119,10 @@ impl RecapSending {
         self.storage_held_now = false;
         self.blocked_read = None;
         self.retry_at = None;
+    }
+
+    pub(super) fn note_unreached(&mut self, scope: AppScope) {
+        self.unreached = Some(scope);
     }
 
     pub(super) fn reached(&mut self) {
@@ -133,15 +164,23 @@ impl Client {
         let (at, backend, _) = live.recap.offer.as_ref()?;
         if at != origin || *backend != scope.backend { return None; }
         let current = live.recap.status.as_ref().filter(|(owner, _)| *owner == scope).map(|(_, status)| status);
+        let notice = current.filter(|status| status.version < recap::NOTICE_VERSION).map(|_| account::Notice::RECAP_TEXT);
+        let accepting = live.recap.accept_held.is_some_and(|held| held.scope == scope)
+            || live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, accept: true } if *asked == scope));
+        let unreachable = !accepting && live.recap.unreached == Some(scope);
         Some(RecapStatus {
             account: JournalAccount { backend_id: scope.backend, account: scope.account },
             life: scope.life,
             confirmed: current.is_some_and(|status| status.version >= recap::NOTICE_VERSION),
-            notice: current.filter(|status| status.version < recap::NOTICE_VERSION)
-                .map(|_| account::Notice::RECAP_TEXT),
-            accepting: live.recap.accept_after_check == Some(scope)
-                || live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { accept: true, .. })),
+            notice,
+            accepting,
             account_full: current.is_some_and(|status| status.account_full),
+            unreachable: notice.is_some() && unreachable,
+            words: notice.and_then(|_| match () {
+                _ if accepting => Some(words::RECAP_ACCEPTING),
+                _ if unreachable => Some(words::RECAP_UNREACHED),
+                _ => None,
+            }),
         })
     }
 
@@ -183,6 +222,10 @@ impl Client {
                     self.accept_recap_notice(out);
                 }
             }
+            RecapInput::Later => {
+                live.recap.accept_held = None;
+                live.recap.unreached = None;
+            }
             RecapInput::Waiting { account, life, pending, from_sequence } => {
                 if live.journal() != Some((account, life)) { return; }
                 let more = live.recap.waiting.is_none_or(|waiting| waiting.pending < pending || waiting.from_sequence != from_sequence);
@@ -201,12 +244,8 @@ impl Client {
     pub(super) fn recap_due(&mut self, given: &Given, out: &mut Vec<Do>) {
         if let Some(live) = &mut self.live {
             live.recap.storage_held_now = false;
-            if let Some(scope) = live.recap.accept_after_check
-                && !live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: checking, accept: false } if *checking == scope))
-            {
-                live.recap.accept_after_check = None;
-            }
         }
+        self.keep_held_accept(out);
         let Some((scope, epoch)) = self.recap_authority() else { return; };
         let Some(live) = self.live.as_mut() else { return; };
         if live.recap.retry_at.is_some_and(|at| given.now_ms >= at) {
@@ -247,29 +286,85 @@ impl Client {
         }
     }
 
+    /// C53: the press is held for this session and the status on screen; `keep_held_accept`
+    /// (this same step, and every step after) sends it once the server's yes can be asked,
+    /// after a check of the account's status in the current epoch. Without authority the
+    /// person is waiting for the server (C32): its check is asked at once.
     fn accept_recap_notice(&mut self, out: &mut Vec<Do>) {
-        let Some((scope, _)) = self.recap_authority() else { return; };
+        let Some(scope) = self.app_session().map(|session| session.scope) else { return; };
         let Some(live) = &mut self.live else { return; };
-        if live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: checking, accept: false } if *checking == scope)) {
-            live.recap.accept_after_check = Some(scope);
-        } else {
-            self.ask_recap_notice(true, out);
+        let Some(shown) = live.recap.status.as_ref().filter(|(owner, _)| *owner == scope).map(|(_, status)| status.version) else { return; };
+        live.recap.unreached = None;
+        if live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, accept: true } if *asked == scope)) {
+            return;
+        }
+        live.recap.accept_held = Some(HeldAccept { scope, shown });
+        if self.recap_authority().is_none() {
+            self.person_waiting(out);
         }
     }
 
-    fn ask_recap_notice(&mut self, accept: bool, out: &mut Vec<Do>) {
-        let Some((scope, epoch)) = self.recap_authority() else { return; };
-        if self.live.as_ref().is_some_and(|live| live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { .. }))) {
+    /// C53: a held Accept is sent when, and only when, the server's yes can be asked for the
+    /// session it was pressed in, with the account's status still the one on screen, checked
+    /// in the current epoch. It is dropped when any of that changes, and when nothing will
+    /// ask the server for it (the check failed, Offline, no network): the dialog then says the
+    /// server could not be reached, and the next press asks again.
+    fn keep_held_accept(&mut self, out: &mut Vec<Do>) {
+        let Some(held) = self.live.as_ref().and_then(|live| live.recap.accept_held) else { return; };
+        let offered = self.recap_status().is_some_and(|view| view.notice.is_some() && view.account.account == held.scope.account);
+        let Some(live) = self.live.as_mut() else { return; };
+        let shown = live.recap.status.as_ref().filter(|(owner, _)| *owner == held.scope).map(|(_, status)| status.version);
+        if !offered || self.app_session().map(|session| session.scope) != Some(held.scope) || shown != Some(held.shown) {
+            if let Some(live) = self.live.as_mut() { live.recap.accept_held = None; }
             return;
         }
-        let (Some(session), Some(head)) = (self.session(), self.head()) else { return; };
+        let Some(live) = self.live.as_ref() else { return; };
+        // A check of the status is out: its answer sends the Accept or drops it.
+        if live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope, .. } if *scope == held.scope)) {
+            return;
+        }
+        let checked = live.recap.checked;
+        match self.recap_authority() {
+            Some((scope, epoch)) => {
+                // Not yet checked in this epoch: `recap_due` asks the check, and its answer decides.
+                if scope == held.scope && checked == Some((scope, epoch)) && self.ask_recap_notice(true, out)
+                    && let Some(live) = self.live.as_mut()
+                {
+                    live.recap.accept_held = None;
+                }
+            }
+            None if self.server_check_coming() => {}
+            None => {
+                if let Some(live) = self.live.as_mut() {
+                    live.recap.accept_held = None;
+                    live.recap.unreached = Some(held.scope);
+                }
+            }
+        }
+    }
+
+    /// A `hello` at the session's address is out or due: the server's yes may be asked when it
+    /// answers.
+    fn server_check_coming(&self) -> bool {
+        let Some(live) = self.live.as_ref() else { return false; };
+        let Some(origin) = live.saved.as_ref().map(|saved| saved.nexus.as_str()) else { return false; };
+        live.waiting(|purpose| matches!(purpose, Purpose::Verify { origin: asked } if asked == origin))
+            || self.origin_state(origin).is_some_and(|state| state.hello.is_some() || state.verify_due.is_some())
+    }
+
+    fn ask_recap_notice(&mut self, accept: bool, out: &mut Vec<Do>) -> bool {
+        let Some((scope, epoch)) = self.recap_authority() else { return false; };
+        if self.live.as_ref().is_some_and(|live| live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { .. }))) {
+            return false;
+        }
+        let (Some(session), Some(head)) = (self.session(), self.head()) else { return false; };
         let request = NoticeRequest { head, version: accept.then_some(recap::NOTICE_VERSION) };
-        let Some(body) = hidden(account::encode(&request)) else { return; };
-        if self.ask(Purpose::RecapNotice { scope, accept }, recap::NOTICE_PATH, Some(&session), Some(body), out)
-            && let Some(live) = &mut self.live
-        {
+        let Some(body) = hidden(account::encode(&request)) else { return false; };
+        let asked = self.ask(Purpose::RecapNotice { scope, accept }, recap::NOTICE_PATH, Some(&session), Some(body), out);
+        if asked && let Some(live) = &mut self.live {
             live.recap.checked = Some((scope, epoch));
         }
+        asked
     }
 
     fn recap_read(&mut self, read: u64, account: JournalAccount, life: u64, rows: Vec<Row>, out: &mut Vec<Do>) {
@@ -310,17 +405,14 @@ impl Client {
     }
 
     pub(super) fn answered_recap_notice(&mut self, scope: AppScope, status: u16, body: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
-        let accept = self.live.as_mut().is_some_and(|live| {
-            if live.recap.accept_after_check != Some(scope) { return false; }
-            live.recap.accept_after_check = None;
-            true
-        });
+        // A held Accept waits for this answer only: taken here, whatever it says.
+        let held = self.live.as_mut().and_then(|live| live.recap.accept_held.take_if(|held| held.scope == scope));
         let reply = outcome(account::read_reply::<NoticeStatus>(status, body));
         let Some(Outcome::Done(status, seen)) = self.common(reply, from, given, out) else { return; };
         if !from.current || self.recap_authority().is_none_or(|(current, _)| current != scope)
             || (seen.restore, seen.life) != (scope.restore, scope.life) { return; }
         let Some(live) = &mut self.live else { return; };
-        let accepted = status.version >= recap::NOTICE_VERSION;
+        let (accepted, version) = (status.version >= recap::NOTICE_VERSION, status.version);
         live.recap.status = Some((scope, status));
         live.recap.held = false;
         live.recap.storage_held = false;
@@ -337,8 +429,12 @@ impl Client {
                 out.push(Do::Keep(Keep::Saved(saved.copy())));
             }
         }
-        if accept && !accepted {
-            self.ask_recap_notice(true, out);
+        // Sent only while the account's status is the one the person saw the notice under; a
+        // different one is offered again (C53).
+        if let Some(held) = held && !accepted && version == held.shown && !self.ask_recap_notice(true, out)
+            && let Some(live) = &mut self.live
+        {
+            live.recap.accept_held = Some(held);
         }
     }
 
