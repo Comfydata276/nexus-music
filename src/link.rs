@@ -3203,6 +3203,28 @@ mod tests {
         });
     }
 
+    /// F16 fourth closing round (M7), the reader's sequence: the phone not live, "This computer"
+    /// pressed, "Pocket can't be reached, so nothing was moved." kept; the phone comes back and
+    /// moves the music onto this computer: its player starts (`host_observe` posts
+    /// `link_plays_here`) and the message goes.
+    #[test]
+    fn f16_a_take_refused_at_the_press_goes_when_this_computer_plays() {
+        with_player_window(|ctl| {
+            let rig = C50Window::new(ctl, true);
+            let toast = ctl.ui.global::<ui::Toast>();
+            ctl.ui.global::<ui::Linked>().set_open(false);
+            let songs = Songs::default();
+            let mut player = Player { ctl, songs: &songs, now_ms: 200 };
+            let mut turn = LiveTurn { now_ms: 200, authorized: &|_, _| false, player: &mut player };
+            let effects = rig.device.borrow_mut().play_here_with_bounded_wait(Nonce::from_bytes([9; 16]), &mut turn);
+            ctl.link_effects(effects);
+            assert_eq!(toast.get_text().as_str(), words::cannot_be_reached_to_move("Pocket"));
+            assert!(ctl.link_toast_kept());
+            ctl.link_plays_here();
+            assert!(!toast.get_visible() && ctl.link.kept.borrow().kept().is_none(), "the message stayed while this computer plays");
+        });
+    }
+
     #[test]
     fn c50_closing_waiting_cue_observes_the_full_grace_period() {
         with_player_window(|ctl| {

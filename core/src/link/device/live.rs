@@ -2577,10 +2577,10 @@ impl LiveDevice {
             self.refused_at_intake(target);
             self.unsendable(nonce, Reply::NotDelivered, starting);
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::SelectionChanged, true);
-            // F16: a bounded take says why, about its host, and keeps the reason.
+            // F16: a bounded take says why, about its host, and keeps the reason; a take's end (M7).
             match self.peer(target).map(|peer| peer.name.clone()).filter(|_| bounded) {
-                Some(name) => self.say_about(words::cannot_be_reached_to_move(&name), target.device, &name,
-                    Some(crate::link::notice::Reason::here("not-live")), &mut out),
+                Some(name) => self.say_take_end(Some(nonce), None, words::cannot_be_reached_to_move(&name), target.device, &name,
+                    crate::link::notice::Reason::here("not-live"), &mut out),
                 None => out.push(LiveEffect::Say(words::NOT_HERE.into())),
             }
             return out;
@@ -2634,7 +2634,7 @@ impl LiveDevice {
             self.unsendable(nonce, Reply::Refused, starting);
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::QueueFull, true);
             if bounded {
-                self.say_about(full, target.device, &name, Some(crate::link::notice::Reason::here("queue-full")), &mut out);
+                self.say_take_end(Some(nonce), None, full, target.device, &name, crate::link::notice::Reason::here("queue-full"), &mut out);
             } else {
                 out.push(LiveEffect::Say(full));
             }
@@ -3492,8 +3492,8 @@ impl LiveDevice {
                 return vec![LiveEffect::Say(words::NOT_HERE.into())];
             };
             let mut out = Vec::new();
-            self.say_about(words::cannot_be_reached_to_move(&name), device, &name,
-                Some(crate::link::notice::Reason::here("not-live")), &mut out);
+            self.say_take_end(Some(nonce), None, words::cannot_be_reached_to_move(&name), device, &name,
+                crate::link::notice::Reason::here("not-live"), &mut out);
             return out;
         };
         // F16 rule 5: one take at a time, so one notice per take. Pressed again while the take

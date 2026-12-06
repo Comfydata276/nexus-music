@@ -158,8 +158,11 @@ impl Said {
 /// reason is never the one that goes. After a press, that press's outcome is shown first.
 #[derive(Debug, Default)]
 pub struct KeptNotice {
-    shown: Option<Said>,
-    waiting: Vec<(u64, Said)>,
+    /// The notice kept until read, and the notices it is made of (each keeps its own marks:
+    /// a take's end goes by its part when this device starts playing).
+    shown: Option<(Said, Vec<Said>)>,
+    /// What waits, each with when it came, as its parts (two may have been joined at the cap).
+    waiting: Vec<(u64, Vec<Said>)>,
     /// A press read the kept notice: what waited is held back for that press's outcome, which
     /// is shown first, with them after it (or shown alone by `flush`).
     after_press: bool,
@@ -174,7 +177,7 @@ impl KeptNotice {
     /// `said` arrives at `now_ms`. Some(notice): show it now (it is `said`, or `said` with those
     /// that were waiting). None: it waits behind the kept one.
     pub fn arrive(&mut self, said: &Said, now_ms: u64) -> Option<Said> {
-        if let Some(kept) = &self.shown {
+        if let Some((kept, _)) = &self.shown {
             let same_device = said.reason.is_some() && said.about.is_some() && said.about == kept.about;
             if !same_device && !said.plays_here {
                 self.wait(said, now_ms);
@@ -215,18 +218,28 @@ impl KeptNotice {
         (!waiting.is_empty()).then(|| self.show(waiting))
     }
 
-    /// This device started playing (the player's own start, a typed signal: M6). A kept take's
-    /// end ("nothing was moved") is no longer true: it goes. Some(next): it went, and `next` is
-    /// what waited, to show now (None: nothing waited). None: nothing changed.
+    /// This device started playing (the player's own start, a typed signal: M6). A take's end
+    /// ("nothing was moved") is no longer true: every take's end goes, shown, waiting or joined
+    /// with others (M7), by its part. Some(next): what is shown changed, and `next` is to show
+    /// now: the rest of the kept notice (kept still if it has a reason), or else what waited
+    /// (None: nothing). None: what is shown did not change.
     pub fn plays_here(&mut self, now_ms: u64) -> Option<Option<Said>> {
-        self.shown.take_if(|kept| kept.take_end)?;
-        let waiting = self.take_waiting(now_ms);
-        Some((!waiting.is_empty()).then(|| self.show(waiting)))
+        for (_, parts) in &mut self.waiting {
+            parts.retain(|part| !part.take_end);
+        }
+        self.waiting.retain(|(_, parts)| !parts.is_empty());
+        let (_, parts) = self.shown.take_if(|(_, parts)| parts.iter().any(|part| part.take_end))?;
+        let rest: Vec<_> = parts.into_iter().filter(|part| !part.take_end).collect();
+        if rest.iter().any(|part| part.reason.is_some()) {
+            return Some(Some(self.show(rest)));
+        }
+        let all: Vec<_> = rest.into_iter().chain(self.take_waiting(now_ms)).collect();
+        Some((!all.is_empty()).then(|| self.show(all)))
     }
 
     /// The notice kept until read, if one is shown.
     pub fn kept(&self) -> Option<&Said> {
-        self.shown.as_ref()
+        self.shown.as_ref().map(|(kept, _)| kept)
     }
 
     /// A change of account: nothing said under the last one is shown under the next.
@@ -235,31 +248,32 @@ impl KeptNotice {
     }
 
     fn show(&mut self, all: Vec<Said>) -> Said {
-        let show = joined(all);
-        self.shown = show.reason.is_some().then(|| show.clone());
+        let show = joined(all.clone());
+        self.shown = show.reason.is_some().then(|| (show.clone(), all));
         show
     }
 
     fn wait(&mut self, said: &Said, now_ms: u64) {
         if self.waiting.len() == MOST_WAITING {
-            match self.waiting.iter().position(|(_, said)| said.reason.is_none()) {
+            match self.waiting.iter().position(|(_, parts)| parts.iter().all(|said| said.reason.is_none())) {
                 Some(oldest_plain) => { self.waiting.remove(oldest_plain); }
                 None => {
                     // Eight with reasons: the oldest two become one message; none is lost.
-                    let (at, first) = self.waiting.remove(0);
+                    let (at, mut first) = self.waiting.remove(0);
                     let (_, second) = self.waiting.remove(0);
-                    self.waiting.insert(0, (at, joined(vec![first, second])));
+                    first.extend(second);
+                    self.waiting.insert(0, (at, first));
                 }
             }
         }
-        self.waiting.push((now_ms, said.clone()));
+        self.waiting.push((now_ms, vec![said.clone()]));
     }
 
     /// What waited, in order, without plain notices that have become old news.
     fn take_waiting(&mut self, now_ms: u64) -> Vec<Said> {
         std::mem::take(&mut self.waiting).into_iter()
-            .filter(|(at, said)| said.reason.is_some() || now_ms.saturating_sub(*at) <= PLAIN_WAITS_MS)
-            .map(|(_, said)| said).collect()
+            .filter(|(at, parts)| parts.iter().any(|said| said.reason.is_some()) || now_ms.saturating_sub(*at) <= PLAIN_WAITS_MS)
+            .flat_map(|(_, parts)| parts).collect()
     }
 }
 
@@ -577,10 +591,12 @@ mod tests {
             "the plain one made room; then the oldest two joined");
     }
 
-    /// F16 third closing round (S2): after a press, its outcome is shown first; what waited
-    /// follows it in the same message. With no outcome, `flush` shows what waited.
+    /// F16 third closing round (S2): after a press, its outcome is shown first when it arrives
+    /// in the same event-loop turn as the press (before `flush`); what waited follows it in the
+    /// same message. With no outcome, `flush` shows what waited. (An outcome arriving later is
+    /// not yet first: see the ignored test below.)
     #[test]
-    fn after_a_press_its_outcome_comes_first() {
+    fn after_a_press_an_outcome_in_the_same_turn_comes_first() {
         let mut kept = Said::plain("Pocket can't be reached, so nothing was moved.");
         kept.reason = Some(Reason::here("not-live"));
         let mut older = Said::plain("Study PC can't be reached, so nothing was moved.");
@@ -599,6 +615,70 @@ mod tests {
         notices.arrive(&older, 0);
         notices.read_by_press();
         assert_eq!(notices.flush(100).map(|said| said.words), Some(older.words.clone()), "no outcome: what waited");
+    }
+
+    /// F16 fourth closing round (M8, not done): a press's outcome that arrives after `flush`
+    /// (a later turn: a host's answer, a take's end) should still come first.
+    #[test]
+    #[ignore = "the lead's later list: the general 'stays until read' work designs the order of a later outcome"]
+    fn after_a_press_an_outcome_in_a_later_turn_comes_first() {
+        let mut kept = Said::plain("Pocket can't be reached, so nothing was moved.");
+        kept.reason = Some(Reason::here("not-live"));
+        let mut older = Said::plain("Study PC can't be reached, so nothing was moved.");
+        older.reason = Some(Reason::here("not-live"));
+        older.about = DeviceId::new(3);
+        let fresh = Said::plain("Next wasn't delivered.");
+        let mut notices = KeptNotice::default();
+        notices.arrive(&kept, 0);
+        notices.arrive(&older, 0);
+        notices.read_by_press();
+        assert_eq!(notices.flush(10), None, "held for the press's outcome");
+        let shown = notices.arrive(&fresh, 100).expect("the press's outcome");
+        assert!(shown.words.starts_with("Next wasn't delivered."), "{shown:?}");
+    }
+
+    /// F16 fourth closing round (M7): this device starting to play takes a take's end from what
+    /// waits too, not only from what is shown.
+    #[test]
+    fn a_waiting_take_end_goes_when_this_device_starts_playing() {
+        let mut study = Said::plain("Study PC refused Next.");
+        study.reason = Some(Reason::device(Why::Invalid));
+        study.about = DeviceId::new(3);
+        let mut take = Said::plain("Pocket can't be reached, so nothing was moved.");
+        take.reason = Some(Reason::here("not-live"));
+        take.about = DeviceId::new(2);
+        take.take_end = true;
+        let mut notices = KeptNotice::default();
+        assert_eq!(notices.arrive(&study, 0).as_ref(), Some(&study));
+        assert_eq!(notices.arrive(&take, 100), None, "another device: it waits");
+        notices.plays_here(200);
+        assert_eq!(notices.kept(), Some(&study), "not a take's end: it stays");
+        assert_eq!(notices.read(300), None, "read: the take's end is gone, not shown");
+    }
+
+    /// F16 fourth closing round (M7): a take's end joined with another notice is marked by part:
+    /// when this device starts playing the take's part goes, and the other stays, kept.
+    #[test]
+    fn a_joined_take_end_goes_by_its_part_and_the_rest_stays() {
+        let mut first = Said::plain("Slate can't be reached, so nothing was moved.");
+        first.reason = Some(Reason::here("not-live"));
+        first.about = DeviceId::new(4);
+        let mut study = Said::plain("Study PC refused Next.");
+        study.reason = Some(Reason::device(Why::Invalid));
+        study.about = DeviceId::new(3);
+        let mut take = Said::plain("Pocket can't be reached, so nothing was moved.");
+        take.reason = Some(Reason::here("not-live"));
+        take.about = DeviceId::new(2);
+        take.take_end = true;
+        let mut notices = KeptNotice::default();
+        notices.arrive(&first, 0);
+        notices.arrive(&take, 0);
+        notices.arrive(&study, 0);
+        let joined = notices.read(0).expect("what waited, as one");
+        assert_eq!(joined.words, "Pocket can't be reached, so nothing was moved. Study PC refused Next.");
+        let rest = notices.plays_here(100).expect("its take's part went").expect("the rest is shown");
+        assert_eq!(rest.words, "Study PC refused Next.");
+        assert_eq!(notices.kept(), Some(&rest), "the rest has a reason: kept");
     }
 
     /// F16 second closing round (M2): Connect closed after it showed a kept notice: read.
