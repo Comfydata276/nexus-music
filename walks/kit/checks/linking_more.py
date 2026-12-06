@@ -252,13 +252,17 @@ def linking_more_checks(w):
             ph.home()
 
     def offer_point():
-        """Where the offer is: its small pill is not read by OCR on the strip, so it is found
-        just right of the strip's "… isn't answering." words that it always follows."""
-        for row in pc.ocr():
-            for x, y, wd, h, word in row:
-                if y > 735 and "answering" in word.casefold():
-                    return x + wd + 70, y + h // 2
-        return pc.words("Play on this computer")
+        """Where the offer is, or None. Its small pill is not read by OCR of the whole screen,
+        so the strip alone is read, enlarged; the pill is the strip's last item, at its right
+        end (measured on the walk's window: x 996 to 1130, y 757 to 773 of the screen)."""
+        pc.pin()
+        img = pc.cmd("import", "-window", "root", "-crop", f"560x34+590+{748 + pc.dy}", "+repage", "-resize", "300%",
+                     "-colorspace", "Gray", "-negate", "png:-", check=False).stdout
+        if not img:
+            return None
+        out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7"], input=img, capture_output=True)
+        words = out.stdout.decode(errors="replace").casefold()
+        return (1063, 765 - pc.dy) if "this computer" in words or "play on" in words else None
 
     def kept_then_offer():
         """(b) The offer shows only for a press the host did not answer, for 15 s, and a press
