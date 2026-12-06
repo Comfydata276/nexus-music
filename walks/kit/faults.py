@@ -70,6 +70,8 @@ def main(argv=None):
         for name in names:
             for check, want in BREAKS[name].targets.items():
                 got = results.get(check)
+                if got is None and results:
+                    continue            # not in this case's set (a fault listed in two cases)
                 status = got["status"] if got else "absent"
                 rows.append((check, name, status, want, expected(status, want), (got or {}).get("seen", "")))
         print(f"faults: case {number}: {summary[-1] if summary else 'no page'}", flush=True)

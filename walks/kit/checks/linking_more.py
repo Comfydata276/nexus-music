@@ -41,6 +41,15 @@ def linking_more_checks(w):
         """The phone playing as the host, the PC quiet, and the move settled: held for 3 s (a
         check that begins in the middle of the last one's hand-over would test that, not
         itself; L16 once took back 1.7 s after L15 handed over, and the PC stayed quiet)."""
+        if not (ph.sounding() or pc.sounding()) and ph.session()["state"] == "paused":
+            # Both quiet with the phone's player paused (the last check's held presses can
+            # arrive late and pause a phone host): Play on the phone first.
+            try:
+                ph.open_now_playing()
+                ph.tap("Play")
+            except Exception:  # noqa: BLE001 - judged just below
+                pass
+            until(lambda: ph.sounding() or pc.sounding(), 6, .5)
         if not (ph.sounding() and not pc.sounding()):
             pc_playing()
             ph.play_on("This phone")
@@ -151,6 +160,7 @@ def linking_more_checks(w):
 
     def pc_steers_phone():
         song = phone_hosting()
+        w.arm()
         pc.key("space", "pause the phone")
         if not until(lambda: not ph.sounding(), 8, .5):
             raise Fail("the phone still plays 8 s after Space on the PC")
@@ -167,6 +177,7 @@ def linking_more_checks(w):
 
     def screen_off_host():
         phone_hosting()
+        w.arm()
         ph.screen_off()
         try:
             time.sleep(2)
@@ -184,6 +195,7 @@ def linking_more_checks(w):
 
     def pc_page_play():
         phone_hosting()
+        w.arm()
         pc.play_album("Copper Rooms")
         got = until(lambda: ph.sounding() and ph.session()["title"] == "Copper One", 10, .5)
         pc.key("Escape")
@@ -356,6 +368,7 @@ def linking_more_checks(w):
     # -- L31, L30, L29 -----------------------------------------------------------------------
     def links_while_playing():
         pc_playing()
+        w.arm()
         ph.stop_app()
         since = time.time()
         ph.launch()

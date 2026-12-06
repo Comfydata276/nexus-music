@@ -17,17 +17,23 @@ NEEDS = ["pc", "phone", "linked"]
 def start_pc_playing(w):
     """The starting point of every check: the PC sounding, the phone quiet and following."""
     pc, ph = w.pc, w.phone
-    if ph.sounding():
-        # Left playing by an earlier check (it handed playback to the phone): back to the PC.
-        try:
-            ph.play_on(PC_NAME)
-        except Exception:  # noqa: BLE001 - judged just below
-            pass
-        until(lambda: pc.sounding(1) and not ph.sounding(), 12, .5)
-    # A PC that has only just started is not yet a second into its sound: Space then
-    # would pause it. Give it time first, and press only on a PC that is quiet.
-    if not until(lambda: pc.sounding(1), 3) and not pc.sounding(0.3):
-        pc.key("space", "set-up: play")
+    for _ in range(3):
+        if pc.sounding(1) and not ph.sounding():
+            break
+        if ph.sounding():
+            # Left playing by an earlier check (it handed playback to the phone): back to the PC.
+            try:
+                ph.play_on(PC_NAME)
+            except Exception:  # noqa: BLE001 - judged just below
+                pass
+            until(lambda: pc.sounding(1) and not ph.sounding(), 12, .5)
+            continue
+        # A PC that has only just started is not yet a second into its sound: Space then
+        # would pause it. Give it time first, and press only on a PC that is quiet. (If the
+        # phone was left as the host, paused, this plays the phone: the next turn moves it.)
+        if not until(lambda: pc.sounding(1), 3) and not pc.sounding(0.3):
+            pc.key("space", "set-up: play")
+            until(lambda: pc.sounding(1) or ph.sounding(), 6, .5)
     song = until(lambda: pc.sounding(1) and pc.song(), 6)
     queue = pc.queue()
     if song and queue and queue[1] >= len(queue[0]) - 2:

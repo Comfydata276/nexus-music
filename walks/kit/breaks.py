@@ -4,8 +4,9 @@ fail: each says what it breaks, when, and which checks it is meant to make fail.
 When a fault is in force:
 - "start": from before bring-up, for the whole run;
 - "late": from the end of readiness, for the whole run;
-- a tuple of check ids: only while those checks run, put in as the check begins and taken out
-  as it ends, so the checks before and after meet a sound rig.
+- a tuple of check ids: only while those checks run, put in as the check begins (or, if
+  `armed`, once the check has reached its starting point) and taken out as it ends, so the
+  checks before and after meet a sound rig.
 
 Two kinds of fault. Faults of the world the apps live in: a stand-in that stops, holds or
 refuses (the live line, the music server, the backend, a broken exe). And presses that never
@@ -13,7 +14,10 @@ arrive, or arrive changed (the drivers' `hook`): these show that a check judges 
 did, never what the kit pressed. Every fault is written in the evidence of each check it
 touched."""
 import subprocess
+import time
 from dataclasses import dataclass
+
+SETTLE = 4      # seconds after a hold is taken out: what it held back arrives late, before the next check
 
 
 @dataclass
@@ -23,6 +27,7 @@ class Break:
     targets: dict               # check id -> the result it should give: "FAIL", "NOT RUN", "not PASS" or "PASS"
     apply: object = None        # (walk, args) -> None
     undo: object = None         # (walk, args) -> None
+    armed: bool = False         # scoped: put in only when the check reaches its starting point (w.arm())
 
 
 def control(name):
@@ -31,7 +36,10 @@ def control(name):
         (w.run.controls / name).touch()
 
     def undo(w, args):
+        held = (w.run.controls / name).exists() and name.startswith("hold-")
         (w.run.controls / name).unlink(missing_ok=True)
+        if held:
+            time.sleep(SETTLE)
     return apply, undo
 
 
@@ -58,7 +66,10 @@ def press(device, kind, label, action="drop", exact=True):
 
     def undo(w, args):
         getattr(w, device).hook = None
-        (w.run.controls / f"hold-{device}-up").unlink(missing_ok=True)
+        held = w.run.controls / f"hold-{device}-up"
+        if held.exists():
+            held.unlink()
+            time.sleep(SETTLE)
     return apply, undo
 
 
@@ -140,7 +151,7 @@ BREAKS = {
     "takeback-held": Break("L16: Windows' This computer is clicked, and its message to the phone held back", ("L16",),
                            {"L16": "FAIL"}, *press("pc", "click", "Connect: This computer", "hold")),
     "pc-up-held": Break("L17 to L19: everything the PC sends on the live line is held back", ("L17", "L18", "L19"),
-                        {"L17": "FAIL", "L18": "FAIL", "L19": "FAIL"}, *control("hold-pc-up")),
+                        {"L17": "FAIL", "L18": "FAIL", "L19": "FAIL"}, *control("hold-pc-up"), armed=True),
     "phone-move-held": Break("L20: the phone's pick of This phone is pressed, and its message held back", ("L20",),
                              {"L20": "FAIL"}, *press("phone", "tap", "device row This phone", "hold")),
     "songs-row-held": Break("L23: the tap on a row of the phone's Songs is pressed, and its message held back",
@@ -148,7 +159,7 @@ BREAKS = {
     "remove-lost": Break("L24: the tap on Remove from queue never arrives", ("L24",), {"L24": "FAIL"},
                          *press("phone", "tap", "Remove from queue")),
     "link-down-held": Break("L31: what the PC tells the phone is held back while the phone links", ("L31",),
-                            {"L31": "FAIL"}, *control("hold-phone-down")),
+                            {"L31": "FAIL"}, *control("hold-phone-down"), armed=True),
     "close-unheard": Break("L29: what reaches the phone is held back while the PC closes", ("L29",), {"L29": "FAIL"},
                            *control("hold-phone-down")),
 }
