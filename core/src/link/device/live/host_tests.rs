@@ -3331,7 +3331,8 @@ fn f16_a_take_behind_an_unanswered_full_goes_on_the_next_full() {
     assert!(!pc_node.device.play_here_pending());
 }
 
-/// F16: the same take, and the host never answers: at the take's own deadline core says why,
+/// F16: the same take, and the host never answers: at the take's own deadline core says why
+/// (in words true also when the host answered busy or an earlier command was out),
 /// with the reason recorded (so the notice stays until it is read), and nothing is left waiting.
 #[test]
 fn f16_a_take_whose_host_never_answers_says_why_with_its_reason() {
@@ -3346,10 +3347,11 @@ fn f16_a_take_whose_host_never_answers_says_why_with_its_reason() {
     let deadline = pressed + crate::link::host::HELD_MS;
     assert!(pc_node.turn(deadline - 1, |device, turn| device.poll(None, turn)).is_empty());
     let effects = pc_node.turn(deadline, |device, turn| device.poll(None, turn));
-    let words = words::queue_never_came("Pocket");
+    let words = words::take_timed_out("Pocket");
+    assert_eq!(words, "Couldn't get the queue from Pocket in time, so nothing was moved. It may still be playing.");
     assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if *said == words)), "{effects:?}");
     let said = pc_node.device.said(&words);
-    assert_eq!(said.reason, Some(crate::link::notice::Reason::here("no-answer")));
+    assert_eq!(said.reason, Some(crate::link::notice::Reason::here("timed-out")));
     assert_eq!(said.about, Some(phone().device));
     assert!(matches!(&pc_node.device.take_press_outcomes()[..], [LiveEffect::PressRefused {
         nonce, reason: PressRefusalReason::Expired, announced: true, .. }] if *nonce == take));
@@ -3357,6 +3359,40 @@ fn f16_a_take_whose_host_never_answers_says_why_with_its_reason() {
     assert_eq!(pc_node.device.bounded_take_deadline(), None);
     assert!(!pc_node.turn(deadline + 1, |device, turn| device.poll(None, turn))
         .iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "said once");
+}
+
+/// F16 closing round (M1): while the host is live, nothing but the take's own deadline ends it.
+/// The Full before it ends "not delivered" (the relay's word, a reconnect): the take is not
+/// swept with the plain count, keeps waiting, and at its deadline says why once, with a reason.
+#[test]
+fn f16_a_take_behind_an_undelivered_full_keeps_to_its_own_deadline() {
+    let (_host, mut pc_node, peer) = f16_following_a_new_host();
+    let pressed = NOW + 6_600;
+    let take = nonce(170);
+    assert!(pc_node.turn(pressed, |device, turn| device.play_here_with_bounded_wait(take, turn)).is_empty());
+    let effects = pc_node.turn(pressed + 100, |device, turn| device.delivery_on_turn(LINE, line::Reply {
+        to: peer.place, nonce: nonce(171), delivery: line::Delivery::NotDelivered,
+    }, turn));
+    assert!(!effects.iter().any(|effect| matches!(effect, LiveEffect::Say(words) if words.contains("queued press"))),
+        "the take is not swept away with the look: {effects:?}");
+    assert!(pc_node.device.take_press_outcomes().iter().all(|effect| !matches!(effect,
+        LiveEffect::PressRefused { nonce, .. } if *nonce == take)), "the take is not refused");
+    assert!(pc_node.device.play_here_pending(), "still waiting, within its own deadline");
+
+    let deadline = pressed + crate::link::host::HELD_MS;
+    let mut said = Vec::new();
+    for at in [pressed + 200, NOW + crate::link::WAIT_MS, deadline - 1, deadline, deadline + 1, deadline + 5_000] {
+        said.extend(pc_node.turn(at, |device, turn| device.poll(None, turn)).into_iter().filter_map(|effect| match effect {
+            LiveEffect::Say(words) => Some(pc_node.device.said(&words)),
+            LiveEffect::PressNotice(said) => Some(said),
+            _ => None,
+        }));
+    }
+    assert!(matches!(&said[..], [one] if one.reason.is_some() && one.about == Some(phone().device)),
+        "one reasoned notice about the host: {said:?}");
+    assert!(matches!(&pc_node.device.take_press_outcomes()[..], [LiveEffect::PressRefused {
+        nonce, announced: true, .. }] if *nonce == take));
+    assert!(!pc_node.device.play_here_pending());
 }
 
 /// A PC following a phone host whose music it has just been given, with its first Full of that

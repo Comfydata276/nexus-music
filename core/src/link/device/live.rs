@@ -951,6 +951,36 @@ struct PressOutcomes {
     kept: Vec<LiveEffect>,
     lost: bool,
     step_queue_enabled: bool,
+    /// F16: bounded takes ended where nothing could be said (the host shown changed, a peer
+    /// retired); each is refused, with its one notice, by `say_ended_takes`.
+    ended_takes: Vec<EndedTake>,
+}
+
+/// F16 closing round: why a bounded take ("This computer" on a one-host PC) ended before it
+/// went. While the host is live only its own deadline ends it (`expire_bounded_takes`); these
+/// are the ways the host can stop being there to take from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TakeEnd {
+    /// The host left the line's roster, or the server said it is not there.
+    Gone,
+    /// The host is in the roster but not live for this line.
+    NotLive,
+    /// The music moved to another device meanwhile.
+    Elsewhere,
+    /// Nobody hosts now: there is no playing queue to take.
+    NoHost,
+    /// This computer is the host now: the take is replaced by that.
+    HostHere,
+    /// The host speaks differently (its `speaks`): it cannot take part.
+    Incompatible(u64),
+}
+
+#[derive(Debug)]
+struct EndedTake {
+    target: LivePeer,
+    nonce: Nonce,
+    name: String,
+    end: TakeEnd,
 }
 
 impl PressOutcomes {
@@ -1206,6 +1236,7 @@ impl LiveDevice {
             self.retire_peer(LivePeer { line, place, device: peer.device }, peer, &mut out);
         }
         self.discard_unreachable(now_ms, &mut out);
+        self.say_ended_takes(&mut out);
         out
     }
 
@@ -1215,7 +1246,7 @@ impl LiveDevice {
         }
         let followers = peer.outgoing.as_ref().map(|sent| sent.id.nonce).map_or(0, |nonce|
             peer.refuse_followers(target, nonce, PressRefusalReason::SelectionChanged, &mut self.press_outcomes));
-        Self::drop_waiting_for(&mut peer, Some(out), Reply::NotDelivered, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged);
+        Self::drop_waiting_for(&mut peer, Some(out), Reply::NotDelivered, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged, TakeEnd::Gone);
         for (nonce, reply, tapped) in peer.unresolved.drain(..) {
             self.resolved_press(nonce, peer.device, reply, true, tapped);
         }
@@ -1232,7 +1263,9 @@ impl LiveDevice {
     /// Drop the presses waiting for this device; a start among them is kept aside to be
     /// resolved under its own press, with `reply` (one-host mode; steer mode forgets it).
     fn drop_waiting_for(peer: &mut Peer, out: Option<&mut Vec<LiveEffect>>, reply: Reply, outcomes: &mut PressOutcomes,
-        target: LivePeer, reason: PressRefusalReason) {
+        target: LivePeer, reason: PressRefusalReason, end: TakeEnd) {
+        // F16: a bounded take is not one of the plain count; it ends with its own notice.
+        peer.end_takes(target, end, outcomes);
         let grouped = peer.pressed.iter().any(|press| press.playback_chain().is_some());
         let count = peer.pressed.iter().filter(|press| grouped || !press.action.is_guarded_transport()).count();
         let announced = count > 0 && out.is_some();
@@ -1593,7 +1626,9 @@ impl LiveDevice {
             && let Some((peer, outcomes)) = self.peer_with_outcomes(target)
         {
             for press in peer.pressed.drain(..) {
-                outcomes.push(peer_press_refused(target, press.nonce, PressRefusalReason::LetGo, false));
+                // F16: a bounded take is replaced by the later choice that let go, not refused.
+                let reason = if press.action.take_wait_until().is_some() { PressRefusalReason::Superseded } else { PressRefusalReason::LetGo };
+                outcomes.push(peer_press_refused(target, press.nonce, reason, false));
             }
         }
         // One-host mode: what is shown is the word's, not this device's to let go of.
@@ -2359,10 +2394,16 @@ impl LiveDevice {
         self.look_clock_ms = self.look_clock_ms.max(turn.now_ms);
         let mut out: Vec<_> = self.supersede_retry(target).into_iter().collect();
         let starting = action.starts();
+        let bounded = action.take_wait_until().is_some();
         if !self.authorized(target, turn) {
             self.unsendable(nonce, Reply::NotDelivered, starting);
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::SelectionChanged, true);
-            out.push(LiveEffect::Say(words::NOT_HERE.into()));
+            // F16: a bounded take says why, about its host, and keeps the reason.
+            match self.peer(target).map(|peer| peer.name.clone()).filter(|_| bounded) {
+                Some(name) => self.say_about(words::cannot_be_reached_to_move(&name), target.device, &name,
+                    Some(crate::link::notice::Reason::here("not-live")), &mut out),
+                None => out.push(LiveEffect::Say(words::NOT_HERE.into())),
+            }
             return out;
         }
         let one_host = self.one_host_mode();
@@ -2370,6 +2411,16 @@ impl LiveDevice {
             self.refuse_press(Some(target), nonce, PressRefusalReason::SelectionChanged);
             return out;
         };
+        // F16: "This computer" pressed again while a take waits replaces the waiting one.
+        if bounded {
+            peer.pressed.retain(|earlier| {
+                let replaced = earlier.action.take_wait_until().is_some();
+                if replaced {
+                    outcomes.push(peer_press_refused(target, earlier.nonce, PressRefusalReason::Superseded, false));
+                }
+                !replaced
+            });
+        }
         let latest_only = action.command().is_some_and(Command::latest_only);
         if latest_only && let Some(at) = peer.pressed.iter().position(|press|
             press.action.command().is_some_and(Command::latest_only))
@@ -2398,9 +2449,14 @@ impl LiveDevice {
         let capacity = if step { MOST_WAITING_STEPS } else { MOST_PRESSED };
         if peer.pressed.iter().filter(|press| press.is_volume_step() == step).count() >= capacity {
             let full = words::steering_presses_full(&peer.name);
+            let name = peer.name.clone();
             self.unsendable(nonce, Reply::Refused, starting);
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::QueueFull, true);
-            out.push(LiveEffect::Say(full));
+            if bounded {
+                self.say_about(full, target.device, &name, Some(crate::link::notice::Reason::here("queue-full")), &mut out);
+            } else {
+                out.push(LiveEffect::Say(full));
+            }
             return out;
         }
         let chain = (action.follows_playback() || latest_only).then(|| peer.press_predecessor()).flatten().map(PressChain::After);
@@ -2421,22 +2477,24 @@ impl LiveDevice {
 
     fn drop_waiting_after_request(peer: &mut Peer, out: &mut Vec<LiveEffect>, reply: Reply, outcomes: &mut PressOutcomes,
         target: LivePeer, reason: PressRefusalReason) {
-        // F16: a bounded take keeps to its own deadline when a request before it ends with no
-        // answer (a look out when it was pressed, say). It goes on the next answer, or its own
-        // deadline ends it with words that say why (`expire_bounded_takes`); swept up here it
+        // F16: while the host is live, nothing but its own deadline ends a bounded take. A
+        // request before it that ends, however it ends (no answer, not delivered, refused, a
+        // Full that cannot be used), never sweeps it: it goes on the next answer, or its own
+        // deadline ends it with words that say why (`expire_bounded_takes`). Swept up here it
         // ended as "1 queued press wasn't sent", a plain notice the next repaint took away.
-        let keep_takes = matches!(reply, Reply::NoAnswer) && reason == PressRefusalReason::Expired;
         let (kept, others) = std::mem::take(&mut peer.pressed).into_iter()
-            .partition(|press| press.is_volume_step() || keep_takes && press.action.take_wait_until().is_some());
+            .partition(|press| press.is_volume_step() || press.action.take_wait_until().is_some());
         peer.pressed = others;
-        Self::drop_waiting_for(peer, Some(out), reply, outcomes, target, reason);
+        Self::drop_waiting_for(peer, Some(out), reply, outcomes, target, reason, TakeEnd::Gone);
         peer.pressed = kept;
     }
 
     /// F16: a bounded take ("This computer" on a one-host PC) that has not gone by its own
-    /// deadline ends, and core says why, with its reason recorded: the host did not answer in
-    /// time, so nothing was moved. (A recorded reason keeps the notice until it is read; the
-    /// app's own words for an expired press were plain, and went at the next repaint.)
+    /// deadline ends, and core says why, with its reason recorded: the queue could not be got
+    /// from the host in time, so nothing was moved. (True whether the host was silent, answered
+    /// busy, or the person's own earlier command to it was still out. A recorded reason keeps
+    /// the notice until it is read; the app's own words for an expired press were plain, and
+    /// went at the next repaint.)
     fn expire_bounded_takes(&mut self, target: LivePeer, now: u64, out: &mut Vec<LiveEffect>) {
         let Some(peer) = self.peer_mut(target) else { return };
         let expired = peer.expire_waiting_takes(now);
@@ -2447,8 +2505,35 @@ impl LiveDevice {
         for nonce in expired {
             self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::Expired, true));
         }
-        self.say_about(words::queue_never_came(&name), target.device, &name,
-            Some(crate::link::notice::Reason::here("no-answer")), out);
+        self.say_about(words::take_timed_out(&name), target.device, &name,
+            Some(crate::link::notice::Reason::here("timed-out")), out);
+    }
+
+    /// F16 closing round: the bounded takes that ended because their host is gone, not live,
+    /// elsewhere, or cannot take part are refused here, each with one notice that says why and
+    /// keeps its reason (so it stays until read), and never in the plain count. One that ended
+    /// because this computer is the host now is replaced by that, without words.
+    fn say_ended_takes(&mut self, out: &mut Vec<LiveEffect>) {
+        use crate::link::notice::Reason;
+        for take in std::mem::take(&mut self.press_outcomes.ended_takes) {
+            let (reason, said) = match take.end {
+                TakeEnd::HostHere => (PressRefusalReason::Superseded, None),
+                TakeEnd::Gone => (PressRefusalReason::SelectionChanged,
+                    Some((words::cannot_be_reached_to_move(&take.name), Reason::server("device-gone")))),
+                TakeEnd::NotLive => (PressRefusalReason::SelectionChanged,
+                    Some((words::cannot_be_reached_to_move(&take.name), Reason::here("not-live")))),
+                TakeEnd::Elsewhere => (PressRefusalReason::SelectionChanged,
+                    Some((words::MOVED_ELSEWHERE.into(), Reason::here("moved-elsewhere")))),
+                TakeEnd::NoHost => (PressRefusalReason::SelectionChanged,
+                    Some((words::cannot_get_playing_queue(&take.name), Reason::here("no-host")))),
+                TakeEnd::Incompatible(theirs) => (PressRefusalReason::IncompatiblePeer,
+                    Some((words::update_to_move(&take.name, theirs, self.here), Reason::here("incompatible")))),
+            };
+            self.press_outcomes.push(peer_press_refused(take.target, take.nonce, reason, true));
+            if let Some((words, why)) = said {
+                self.say_about(words, take.target.device, &take.name, Some(why), out);
+            }
+        }
     }
 
     fn send_waiting_step(&mut self, target: LivePeer, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
@@ -2471,7 +2556,8 @@ impl LiveDevice {
         }
         let Some((peer, outcomes)) = self.peer_with_outcomes(target) else { return };
         if !live {
-            Self::drop_waiting_for(peer, Some(out), Reply::NotDelivered, outcomes, target, PressRefusalReason::SelectionChanged);
+            Self::drop_waiting_for(peer, Some(out), Reply::NotDelivered, outcomes, target, PressRefusalReason::SelectionChanged, TakeEnd::NotLive);
+            self.say_ended_takes(out);
             return;
         }
         peer.expire_steps(outcomes, target, turn.now_ms);
@@ -2484,7 +2570,10 @@ impl LiveDevice {
             if peer.pressed.is_empty() { return; }
             let Some(heard) = peer.state.as_ref().filter(|heard| heard.fresh(turn.now_ms)) else { return };
             if heard.state.speaks != speaks {
+                let theirs = heard.state.speaks;
+                peer.end_takes(target, TakeEnd::Incompatible(theirs), outcomes);
                 Self::drop_waiting_after_request(peer, out, Reply::Refused, outcomes, target, PressRefusalReason::IncompatiblePeer);
+                self.say_ended_takes(out);
                 return;
             }
             if steer && let Some(press) = peer.pressed.front_mut() {
@@ -3136,15 +3225,24 @@ impl LiveDevice {
     /// Keep a PC take that had to wait for player evidence on its original line, with
     /// one deadline from the press through queue delivery and loading.
     pub fn play_here_with_bounded_wait(&mut self, nonce: Nonce, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
-        let effects = self.play_here(nonce, turn);
-        if self.one_host_mode()
-            && let Some(peer) = self.selected_peer().and_then(|target| self.peer_mut(target))
-            && let Some(press) = peer.pressed.iter_mut().find(|press| press.nonce == nonce)
-            && let PressAction::PlayHere { wait_until, .. } = &mut press.action
-        {
-            *wait_until = Some(turn.now_ms.saturating_add(crate::link::host::HELD_MS));
+        if !self.one_host_mode() {
+            return self.play_here(nonce, turn);
         }
-        effects
+        let Some(target) = self.selected_peer() else {
+            self.refuse_missing_selection(None, nonce, true);
+            // F16: a host shown but not reachable (held) is named, with the reason kept.
+            let Some((device, name)) = self.selection.as_ref().map(|selection| (selection.device, selection.name.clone())) else {
+                return vec![LiveEffect::Say(words::NOT_HERE.into())];
+            };
+            let mut out = Vec::new();
+            self.say_about(words::cannot_be_reached_to_move(&name), device, &name,
+                Some(crate::link::notice::Reason::here("not-live")), &mut out);
+            return out;
+        };
+        self.catch_up(turn);
+        let player = self.player_version(turn.player.facts().queue_number);
+        let wait_until = Some(turn.now_ms.saturating_add(crate::link::host::HELD_MS));
+        self.enqueue(target, PressAction::PlayHere { player, wait_until }, None, nonce, turn)
     }
 
     /// The next turn owed to a bounded take, whether waiting to send, sent, or loading.
@@ -3155,6 +3253,7 @@ impl LiveDevice {
                 .map(|sent| sent.until_ms),
         ].into_iter().flatten())
             .chain(self.pull.as_ref().and_then(|pull| pull.wait_until))
+            .chain((!self.press_outcomes.ended_takes.is_empty()).then_some(self.look_clock_ms))
             .min()
     }
 
@@ -3178,7 +3277,7 @@ impl LiveDevice {
             let reason = if gone { PressRefusalReason::SelectionChanged } else { PressRefusalReason::EarlierRefused };
             let followers = peer.refuse_followers(sent.id.peer, sent.id.nonce, reason, &mut self.press_outcomes);
             if gone {
-                Self::drop_waiting_for(peer, Some(&mut out), Reply::NotDelivered, &mut self.press_outcomes, sent.id.peer, reason);
+                Self::drop_waiting_for(peer, Some(&mut out), Reply::NotDelivered, &mut self.press_outcomes, sent.id.peer, reason, TakeEnd::Gone);
             } else if !sent.purpose.reads() || peer.outgoing.is_none() {
                 Self::drop_waiting_after_request(peer, &mut out, Reply::NotDelivered, &mut self.press_outcomes, sent.id.peer,
                     if sent.purpose.reads() { PressRefusalReason::ViewUnavailable } else { reason });
@@ -3188,6 +3287,7 @@ impl LiveDevice {
             }
             self.unsent(sent, true, followers, &mut out);
         }
+        self.say_ended_takes(&mut out);
         self.resolve_dropped();
         out
     }
@@ -3589,6 +3689,10 @@ impl LiveDevice {
                 let mut stopped = false;
                 peer.pressed.retain(|press| {
                     if press.is_volume_step() && !one_host {
+                        return true;
+                    }
+                    // F16: a refused command before a bounded take does not end it.
+                    if press.action.take_wait_until().is_some() {
                         return true;
                     }
                     let keep = match press.playback_chain() {
@@ -4181,7 +4285,7 @@ impl LiveDevice {
                 let followers = sent.as_ref().map_or(0, |sent|
                     peer.refuse_followers(id, sent.id.nonce, reason, &mut self.press_outcomes));
                 if !live {
-                    Self::drop_waiting_for(peer, Some(&mut out), Reply::NotDelivered, &mut self.press_outcomes, id, PressRefusalReason::SelectionChanged);
+                    Self::drop_waiting_for(peer, Some(&mut out), Reply::NotDelivered, &mut self.press_outcomes, id, PressRefusalReason::SelectionChanged, TakeEnd::NotLive);
                 } else {
                     peer.expire_steps(&mut self.press_outcomes, id, now);
                     if one_host {
@@ -4204,6 +4308,7 @@ impl LiveDevice {
             for id in takes {
                 self.expire_bounded_takes(id, now, &mut out);
             }
+            self.say_ended_takes(&mut out);
             // Closing a line does not tell us whether this account has signed out.
             // Keep its bounded outcomes until Ready identifies the active account.
             out.extend(self.retired_refusals.drain(..).map(LiveEffect::ScopedRefusal));
@@ -4479,6 +4584,8 @@ impl LiveDevice {
             .chain(self.host_answer_deadline())
             .chain(self.host_arriving_deadline())
             .chain(self.host_deadline())
+            // F16: a bounded take ended where nothing could be said is refused on the next poll.
+            .chain((!self.press_outcomes.ended_takes.is_empty()).then_some(self.look_clock_ms))
             .min()
     }
 
@@ -4762,6 +4869,18 @@ impl Peer {
 
     fn waiting_take_deadline(&self) -> Option<u64> {
         self.pressed.iter().filter_map(|press| press.action.take_wait_until()).min()
+    }
+
+    /// F16: the bounded takes waiting here are ended for `end`, to be refused with their notice.
+    fn end_takes(&mut self, target: LivePeer, end: TakeEnd, outcomes: &mut PressOutcomes) {
+        let name = self.name.clone();
+        self.pressed.retain(|press| {
+            if press.action.take_wait_until().is_some() {
+                outcomes.ended_takes.push(EndedTake { target, nonce: press.nonce, name: name.clone(), end });
+                return false;
+            }
+            true
+        });
     }
 
     /// The bounded takes past their deadline, taken out: their nonces.

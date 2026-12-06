@@ -277,6 +277,12 @@ pub fn queue_never_came(name: &str) -> String {
     format!("{name} didn't answer, so nothing was moved. It may still be playing.")
 }
 
+/// F16: "This computer" on a one-host PC, when its own ten seconds ran out before the queue
+/// came: true whether the host was silent, answered busy, or an earlier command was still out.
+pub fn take_timed_out(name: &str) -> String {
+    format!("Couldn't get the queue from {name} in time, so nothing was moved. It may still be playing.")
+}
+
 pub fn cannot_be_reached_to_move(name: &str) -> String {
     format!("{name} can't be reached, so nothing was moved.")
 }

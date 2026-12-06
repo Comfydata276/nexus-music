@@ -513,6 +513,13 @@ impl LiveDevice {
             Shown::There { device, .. } | Shown::Held { device } => Some(device),
             Shown::Nobody | Shown::Here => None,
         };
+        // F16: a bounded take waiting for the old host ends with words for what became of it
+        // (refused, with them, on the next poll: nothing can be said from here).
+        let end = match rule.shown() {
+            Shown::Here => TakeEnd::HostHere,
+            Shown::There { .. } | Shown::Held { .. } => TakeEnd::Elsewhere,
+            Shown::Nobody => TakeEnd::NoHost,
+        };
         let found = wanted.and_then(|device| {
             let session = self.session.as_ref()?;
             let peer = session.peers.values().find(|peer| peer.device == device)?;
@@ -531,7 +538,7 @@ impl LiveDevice {
             && let Some((&place, peer)) = session.peers.iter_mut().find(|(_, peer)| peer.device == old)
         {
             let target = LivePeer { line: session.line, place, device: old };
-            Self::drop_waiting_for(peer, None, Reply::Refused, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged);
+            Self::drop_waiting_for(peer, None, Reply::Refused, &mut self.press_outcomes, target, PressRefusalReason::SelectionChanged, end);
             self.resolve_dropped();
         }
         match found {
