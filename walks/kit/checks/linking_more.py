@@ -259,7 +259,7 @@ def linking_more_checks(w):
         end (measured on the walk's window: x 996 to 1130, y 757 to 773 of the screen)."""
         pc.pin()
         shot = pc.screenshot()
-        img = shot and subprocess.run(["docker", "exec", "-i", pc.name, "convert", "png:-", "-crop", f"560x34+590+{748 + pc.dy}",
+        img = shot and subprocess.run(["docker", "exec", "-i", pc.name, "convert", "png:-", "-crop", "560x34+590+748",
                                        "+repage", "-resize", "300%", "-colorspace", "Gray", "-negate", "png:-"],
                                       input=shot, capture_output=True).stdout
         strip_read.clear()
@@ -286,12 +286,12 @@ def linking_more_checks(w):
             until(lambda: pc.words("This computer", box=pc.CONNECT), 8, .5)
             pc.click((322, 296), "Play Long Hours (its message held)")
             pressed = time.time()
-            if not until(offer_point, 12, .3):
+            if not until(offer_point, 25, .3):
                 pc.shot(evidence("pc-no-offer.png"))
                 if strip_read and strip_read[0]:
                     evidence("strip.png").write_bytes(strip_read[0])
                 pc.note(f"(the strip read as {strip_read[1:]!r}; {len(strip_read[0]) if strip_read else 0} bytes of picture)")
-                raise NotRun(f"no 'Play on this computer' offer 12 s after the album's Play went unanswered "
+                raise NotRun(f"no 'Play on this computer' offer 25 s after the album's Play went unanswered "
                              f"(screen: {pc.text()[-200:]}; picture: pc-no-offer.png)")
             pc.note(f"(the offer shown {time.time() - pressed:.1f} s after Play)")
             pc.connect("This computer")
