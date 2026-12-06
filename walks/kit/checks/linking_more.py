@@ -258,8 +258,10 @@ def linking_more_checks(w):
         so the strip alone is read, enlarged; the pill is the strip's last item, at its right
         end (measured on the walk's window: x 996 to 1130, y 757 to 773 of the screen)."""
         pc.pin()
-        img = pc.cmd("sh", "-c", f"import -window root png:- | convert png:- -crop 560x34+590+{748 + pc.dy} +repage "
-                     "-resize 300% -colorspace Gray -negate png:-", check=False).stdout
+        shot = pc.screenshot()
+        img = shot and subprocess.run(["docker", "exec", "-i", pc.name, "convert", "png:-", "-crop", f"560x34+590+{748 + pc.dy}",
+                                       "+repage", "-resize", "300%", "-colorspace", "Gray", "-negate", "png:-"],
+                                      input=shot, capture_output=True).stdout
         strip_read.clear()
         strip_read.append(img)
         if not img:
