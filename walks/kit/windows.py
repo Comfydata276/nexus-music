@@ -478,6 +478,15 @@ class Windows:
             self.click(chip, "Albums filter")
             time.sleep(1)
         card = self.find_on_page(album, box=(280, 130, 830, 690))
+        if not card and not chip:
+            # No Albums filter (after Your stats the search page has shown the stats page's
+            # Today / This week chips instead) and the album card's name below the panel's
+            # edge: scroll the results down, as a person would.
+            self.note("(no Albums filter on the search page: scrolling the results)")
+            self.cmd("xdotool", "mousemove", *self.at((550, 400)), "click", "--repeat", "5", "--delay", "60", "5",
+                     check=False)
+            time.sleep(1)
+            card = self.find_on_page(album, 4, box=(280, 130, 830, 690))
         if not card:
             raise WindowsError(f"no album {album!r} among the search results")
         self.click(card, f"album {album}")
