@@ -136,9 +136,65 @@ fn the_hook_writes_no_panic_payload_even_to_the_crash_log() -> std::io::Result<(
     assert!(at.parse::<u64>().is_ok());
     assert!(words.starts_with("Fault in app: borrow conflict at tests.rs:"));
     append_fault(&log, AT as u64 * 1_000, Some(("src/audio/engine.rs", 82)), PRIVATE)?;
-    let text = fs::read_to_string(log)?;
+    let text = fs::read_to_string(&log)?;
     assert!(text.ends_with("1700000000000\tFault in playback: panic at engine.rs:82\n"));
     assert!(!text.contains("ExampleLocal"));
+    // C54: a listed app file is recorded as it always was, with nothing beside it.
+    assert!(!places_path(&log).exists());
+    Ok(())
+}
+
+// C54: a panic inside Rust's standard library (here an assertion in `step_by`, raised in std's
+// own file, not the caller's) is recorded as "other" in the crash log as before, and beside it
+// with the crate, the compiler's version, the path inside the crate and the line, never a
+// folder before the crate; a dependency's panic whose words carry the person's has them hidden.
+#[test]
+fn a_panic_outside_the_apps_files_is_placed_by_crate_version_path_and_line() -> std::io::Result<()> {
+    const CHILD: &str = "NEXUS_C54_PANIC_PLACE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        install_panic_hook();
+        assert!(std::panic::catch_unwind(|| std::iter::repeat(0u8).step_by(std::hint::black_box(0)).next()).is_err());
+        return Ok(());
+    }
+    let dir = TestFolder::new()?;
+    let child = Command::new(std::env::current_exe()?)
+        .args(["--exact", "diagnostics::tests::a_panic_outside_the_apps_files_is_placed_by_crate_version_path_and_line"])
+        .env(CHILD, "1")
+        .env("NEXUS_MUSIC_HOME", &dir.0)
+        .output()?;
+    assert!(child.status.success(), "hook child exited {}", child.status);
+    let log = dir.0.join("data/crash.log");
+    let crash = fs::read_to_string(&log)?;
+    let (_, fault) = crash.trim_end().split_once('\t').unwrap();
+    assert!(fault.starts_with("Fault in app: assertion failed at other:"), "{fault}");
+    let places = fs::read_to_string(places_path(&log))?;
+    assert_eq!(places.lines().count(), 1, "{places}");
+    let (at, said) = places.trim_end().split_once('\t').unwrap();
+    assert_eq!(at, crash.split_once('\t').unwrap().0, "the same time as its fault line");
+    let expected = format!("in core {} src/iter/adapters/step_by.rs:", env!("NEXUS_RUST_VERSION"));
+    assert!(said.starts_with(&expected), "{said:?} should start {expected:?}");
+    assert!(said.ends_with(": assertion failed: step != 0"), "{said}");
+    let line: u32 = said[expected.len()..].split(':').next().unwrap().parse().unwrap();
+    assert!(line > 0);
+    assert!(!said.contains("/rustc/") && !said.contains("library/"), "{said}");
+
+    // A dependency's file, with the person's words in its message.
+    let private = "no song Paper Satellites at C:\\Users\\ExampleLocal\\Music for private@example.invalid nxs_fake_0123456789";
+    append_fault(&log, AT as u64 * 1_000,
+        Some(("C:\\Users\\ExampleLocal\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\i-slint-core-1.19.1\\window.rs", 429)), private)?;
+    let crash = fs::read_to_string(&log)?;
+    assert!(crash.ends_with("1700000000000\tFault in app: panic at other:429\n"), "the sent line as before");
+    let places = fs::read_to_string(places_path(&log))?;
+    assert!(places.ends_with("1700000000000\tin i-slint-core 1.19.1 window.rs:429: no … at … for …\n"), "{places}");
+    for raw in ["ExampleLocal", "Users", "Paper", "Satellites", "private@", "nxs_fake", ".cargo", "registry"] {
+        assert!(!places.contains(raw), "included {raw:?}");
+    }
+
+    // On the page and in the saved file only, after "not sent"; never in the report itself.
+    let page = with_linking("REPORT".into(), &with_places(String::new(), &log));
+    assert!(page.starts_with("REPORT\n\nOn this PC only, not sent:\nCrash in core "), "{page}");
+    assert!(page.ends_with("Crash in i-slint-core 1.19.1 window.rs:429: no … at … for … (2023-11-14 22:13:20 UTC)"), "{page}");
+    assert!(with_places("Linking: one host".into(), &dir.0.join("elsewhere/crash.log")) == "Linking: one host");
     Ok(())
 }
 

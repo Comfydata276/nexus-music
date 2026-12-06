@@ -9,7 +9,7 @@ use std::sync::{OnceLock, mpsc};
 use std::time::Duration;
 
 use chrono::Utc;
-use nexus_core::nexus::{account::DeviceKind, diag, proto::Version};
+use nexus_core::nexus::{account::DeviceKind, diag::{self, SourceFile}, proto::Version};
 use slint::ComponentHandle;
 
 pub(crate) use diag::{FaultPlace, FaultShape, Line, Note, SoundOutput};
@@ -367,7 +367,25 @@ fn render(mut report: diag::Report, crash_path: &Path) -> std::io::Result<String
 
 fn preview_text(paths: &config::Paths, session: Session) -> String {
     let linking = session.linking.clone();
+    let linking = with_places(linking, &paths.crash_log);
     local_text(paths, session).map_or_else(|_| "Diagnostics could not be read.".into(), |text| with_linking(text, &linking))
+}
+
+/// C54: the last three crash places outside the app's listed files, after how this build
+/// links, in the part of the page and the saved file that is never sent.
+fn with_places(linking: String, crash_log: &Path) -> String {
+    let text = recent_crash_text(&places_path(crash_log)).unwrap_or_default();
+    let places = text.lines().filter_map(|line| {
+        let (at, said) = line.split_once('\t')?;
+        let at = chrono::DateTime::from_timestamp_millis(at.parse().ok()?)?;
+        Some(format!("Crash {said} ({} UTC)", at.format("%Y-%m-%d %H:%M:%S")))
+    }).collect::<Vec<_>>();
+    let places = places[places.len().saturating_sub(3)..].join("\n");
+    match (linking.is_empty(), places.is_empty()) {
+        (_, true) => linking,
+        (true, false) => places,
+        (false, false) => format!("{linking}\n{places}"),
+    }
 }
 
 /// The report, then how this build links. That line is the page's and the saved file's
@@ -377,7 +395,7 @@ fn with_linking(text: String, linking: &str) -> String {
 }
 
 fn export_report(paths: &config::Paths, session: Session) -> std::io::Result<()> {
-    let linking = session.linking.clone();
+    let linking = with_places(session.linking.clone(), &paths.crash_log);
     let text = with_linking(local_text(paths, session)?, &linking);
     config::write_surely(&paths.diagnostics, text.as_bytes())
 }
@@ -401,7 +419,22 @@ fn append_fault(log: &Path, at: u64, location: Option<(&str, u32)>, message: &st
     if let Some(folder) = log.parent() {
         fs::create_dir_all(folder)?;
     }
-    fs::OpenOptions::new().create(true).append(true).open(log)?.write_all(line.as_bytes())
+    fs::OpenOptions::new().create(true).append(true).open(log)?.write_all(line.as_bytes())?;
+    // C54: a panic outside the listed app files reads "other" above; where it was is kept
+    // beside it, on this PC only (never sent): the crate, its version, the path inside it.
+    if let Some((path, number)) = location
+        && SourceFile::from_location(path, env!("CARGO_MANIFEST_DIR")) == SourceFile::Other
+    {
+        let said = place::describe(path, number, message, env!("CARGO_MANIFEST_DIR"), env!("CARGO_PKG_VERSION"), env!("NEXUS_RUST_VERSION"));
+        fs::OpenOptions::new().create(true).append(true).open(places_path(log))?
+            .write_all(format!("{at}\t{said}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
+/// C54: where panics outside the app's listed files were, beside the crash log.
+fn places_path(log: &Path) -> std::path::PathBuf {
+    log.with_file_name("crash-places.log")
 }
 
 const UNKNOWN_OS: Version = Version { major: 0, minor: 0, patch: 0 };
@@ -498,6 +531,8 @@ mod windows_observations {
         Line::Fault(Fault { place, shape: diag::classify_rust_panic(message), source })
     }
 }
+
+mod place;
 
 #[cfg(test)]
 mod tests;
