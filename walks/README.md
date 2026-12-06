@@ -52,6 +52,8 @@ start (two emulators already up on the machine, image or file missing).
 | `--server-image <image>` | backend image (default `nexus-music-server:build-<commit>`; it is never built here: build through the queue, `build-turn`) |
 | `--phone-repo <dir>` | the phone repository (or `NEXUS_PHONE_REPO`) |
 | `--keep` | leave everything running for a look; `walks/run --down` clears it |
+| `--only <ids>` | only these checks of the set, in its order (`--only L13,L14,L15,L16`) |
+| `--repeat <n>` | the chosen checks n times over (rows `L16#2`, `L16#3`, ...) |
 
 Environment: `NEXUS_SLICE` (names: containers `nexus-<slice>-*`, units `nexus-<slice>-*`,
 emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, default
@@ -151,6 +153,15 @@ The phone driver and the emulator bring-up live in the phone repository's `walks
   (`ssl_buffer_size 512`) and `standins/pacer.py`, on 127.0.0.6 where the Wine copy's names
   point, passes them on one record per write, 4 ms apart. Earlier walks' "faults" of a missing
   library copy and a stats page that could not load were this.
+- **The same, on the live line (F16).** nginx writes a websocket's bytes one TLS record per
+  read from upstream, so `ssl_buffer_size` never applied there: a frame over about 1 KB (the
+  phone's Full with five songs) reached Wine as one record and was held until the next large
+  one, 12 s later. L16 failed with Hour One for that alone. The live location now reads at most
+  512 bytes at a time (`proxy_buffer_size 512`). The pacer writes every application record over
+  1000 bytes it hands the Wine copy to `evidence/pacer-big.log`, and a check that FAILs while
+  one went is reported NOT RUN ("rig: ..."), with what it would have said: a stall of the rig
+  never reads as the app's fault. `--break wine-whole-frames` puts the whole records back, to
+  make the stall on demand.
 - **A new Wine home saves its registry only 30 to 40 s after its first start.** The kit makes a
   template home once per Wine image (`wineboot -i`, then `wineserver -w`, then checks the
   registry is written) under `<walks dir>/cache/`, and copies it for every run.
