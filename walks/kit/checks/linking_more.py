@@ -351,11 +351,29 @@ def linking_more_checks(w):
         song = phone_hosting()
         if not pc.words("Connect", box=pc.CONNECT):
             pc.key("ctrl+shift+d", "Connect")
-        until(lambda: pc.words("This computer", box=pc.CONNECT), 8, .5)
+        row = until(lambda: pc.words("This computer", box=pc.CONNECT), 8, .5)
+        if not row:
+            raise NotRun("no This computer in Connect")
+        # This computer is clicked 1.5 s after the Offline switch is tapped, while the PC still
+        # shows the phone (not live); some seconds later the PC lets the host go, and the press
+        # would start the PC's own player instead.
+        clicked = []
+
+        def hook(kind, what):
+            if kind == "tap" and what == "Offline mode on" and not clicked:
+                clicked.append(threading.Timer(1.5, lambda: pc.click(row, "Connect: This computer (the phone just offline)")))
+                clicked[0].start()
+            return None
         offline = True
-        ph.set_offline(True)
+        ph.hook = hook
         try:
-            pc.connect("This computer")
+            try:
+                ph.set_offline(True)
+            finally:
+                ph.hook = None
+            if not clicked:
+                raise NotRun("the Offline switch was not tapped")
+            clicked[0].join()
             time.sleep(.6)
             pc.close_connect()
             if not until(kept_on_screen, 8, .5):
