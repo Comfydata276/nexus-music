@@ -170,6 +170,8 @@ pub(crate) struct Link {
     /// its life is core's `Notes` (C36; W27's rules). The timer ends its reading time.
     note: RefCell<Notes>,
     note_is_press: Cell<bool>,
+    /// The link outcome toast showing is a refusal kept until read (F16 closing round, S2).
+    pub(crate) toast_kept: Cell<bool>,
     note_timer: slint::Timer,
     look_timer: slint::Timer,
     look_wake: Cell<Option<u64>>,
@@ -265,6 +267,7 @@ impl Link {
             host: HostDrive::default(),
             note: RefCell::default(),
             note_is_press: Cell::new(false),
+            toast_kept: Cell::new(false),
             note_timer: slint::Timer::default(),
             look_timer: slint::Timer::default(),
             look_wake: Cell::new(None),
@@ -3711,6 +3714,13 @@ impl Controller {
     }
 
     fn link_press_notice(self: &Rc<Self>, said: &Said) {
+        // F16 closing round (S2): a notice kept until read is never replaced by a plain one,
+        // whether core said it later in the same batch or this app's own words came after.
+        // Decided here, where every press notice arrives (core's batch order could cover only
+        // its own batch, not the app's words nor a later batch), by core's rule.
+        if !self.link_notice_may_replace(said) {
+            return;
+        }
         self.clear_host_press_notice();
         let linked = self.ui.global::<ui::Linked>();
         if linked.get_open() && linked.get_unlinked().is_empty() && !self.mini_open.get() {
@@ -3722,6 +3732,13 @@ impl Controller {
         } else {
             self.toast_link_outcome(&said.words, said.reason.is_some());
         }
+    }
+
+    fn link_notice_may_replace(&self, said: &Said) -> bool {
+        let note = !self.ui.global::<ui::Linked>().get_note().is_empty() && !self.link.note.borrow().may_replace(said);
+        let toast = self.ui.global::<ui::Toast>();
+        let toast_kept = toast.get_visible() && toast.get_link_outcome() && self.link.toast_kept.get();
+        !note && nexus_core::link::notice::replaces(toast_kept, said)
     }
 
     fn say_host_press(self: &Rc<Self>, words: String) {

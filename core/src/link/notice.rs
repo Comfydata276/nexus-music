@@ -48,6 +48,9 @@ pub struct Reason {
     /// at; `already-so`: it answered that it was already so, which does not prove a move;
     /// `started-late`: it started after this device could stop by itself; `this-changed`:
     /// something else was chosen here meanwhile; `kept-playing`: this device did not stop).
+    /// F16's, for "This computer" on a one-host PC: `timed-out` (its own ten seconds ran out
+    /// before the queue came), `not-live`, `no-host`, `incompatible`, `queue-full`; with the
+    /// server's `device-gone` and this device's `moved-elsewhere`.
     /// The full list, with every sentence a move can end in, is in C36's report.
     pub cause: &'static str,
 }
@@ -131,6 +134,12 @@ impl Said {
         let name = if self.name.is_empty() { "a device".to_owned() } else { format!("{:?}", self.name) };
         Some(format!("refused: {name}; decided by {by}; cause {}", reason.cause))
     }
+}
+
+/// F16 closing round (S2): whether `said` may take the place of a notice shown elsewhere (a
+/// toast), given whether that one is kept until read: only one with a reason replaces it.
+pub fn replaces(shown_kept: bool, said: &Said) -> bool {
+    !shown_kept || said.reason.is_some()
 }
 
 /// Whether `words` are core's "Moving what's playing to <device>…".
@@ -251,6 +260,19 @@ impl Notes {
         }
     }
 
+    /// F16 closing round (S2): whether the notice shown is one kept until it is read.
+    pub fn holds_until_read(&self) -> bool {
+        self.note.as_ref().is_some_and(|note| note.keep_until_read)
+    }
+
+    /// F16 closing round (S2): whether `said` may take the place of the notice shown. A notice
+    /// kept until read (a press's outcome with its reason) is never replaced by a plain one: a
+    /// plain one said after it, in the same batch or a later one, would take it away at the
+    /// next repaint. Another with a reason replaces it (the later outcome is the news).
+    pub fn may_replace(&self, said: &Said) -> bool {
+        replaces(self.holds_until_read(), said)
+    }
+
     /// A press outcome records what happened and remains true if the player moves.
     pub fn keep_until_read(&mut self) {
         if let Some(note) = &mut self.note {
@@ -287,6 +309,28 @@ impl Notes {
 /// answers, so the old and the new behaviour agree.
 #[cfg(test)]
 mod tests {
+    /// F16 closing round (S2): a notice kept until read is never replaced by a plain one; one
+    /// with a reason replaces it; a plain notice not kept is replaced by anything.
+    #[test]
+    fn a_notice_kept_until_read_is_not_replaced_by_a_plain_one() {
+        let mut notes = Notes::default();
+        let mut kept = Said::plain("Couldn't get the queue from Pocket in time, so nothing was moved. It may still be playing.");
+        kept.reason = Some(Reason::here("timed-out"));
+        let plain = Said::plain("1 queued press wasn't sent to Pocket.");
+        assert!(notes.may_replace(&plain), "nothing shown");
+        notes.say_said(&plain, [], ("", false), true, 0);
+        assert!(!notes.holds_until_read());
+        assert!(notes.may_replace(&kept) && notes.may_replace(&plain), "a plain notice is replaced by anything");
+        notes.say_said(&kept, [], ("", false), true, 10);
+        notes.keep_until_read();
+        assert!(notes.holds_until_read());
+        assert!(!notes.may_replace(&plain), "kept until read: not replaced by a plain one");
+        assert!(notes.may_replace(&kept), "replaced by a later one with a reason");
+        assert!(!replaces(true, &plain) && replaces(true, &kept) && replaces(false, &plain));
+        notes.clear();
+        assert!(notes.may_replace(&plain), "once it has gone (read, or taken by a press)");
+    }
+
     /// C36 review M3: a device's name with a quote or a newline stays inside one line.
     #[test]
     fn a_refusal_line_is_one_line_whatever_the_name() {

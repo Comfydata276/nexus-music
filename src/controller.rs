@@ -790,6 +790,7 @@ impl Controller {
         let ms = if refusal { nexus_core::link::notice::reading_ms(text) } else { 5200 };
         self.show_toast(text.into(), "", Duration::from_millis(ms), true);
         self.ui.global::<ui::Toast>().set_link_outcome(true);
+        self.link.toast_kept.set(refusal);
         self.sync_mini_link();
     }
 
