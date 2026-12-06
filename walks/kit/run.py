@@ -250,7 +250,9 @@ def tear_down(w, run, use_phone, args):
     take_out_all(w, args)                       # a paused backend resumed, before it is removed
     for step in (lambda: w.pc and w.pc.close(),
                  lambda: keep_windows_logs(w),
-                 lambda: use_phone and emulator(args.phone_repo, run, "down"),
+                 # NEXUS_KEEP_EMULATOR=1: a sequence of runs keeps its one emulator (and its
+                 # slot) from run to run; the caller stops it (walks/emulator down) at the end.
+                 lambda: use_phone and not os.environ.get("NEXUS_KEEP_EMULATOR") and emulator(args.phone_repo, run, "down"),
                  lambda: rig.down(run, say=lambda *_: None),
                  lambda: clear(run)):
         try:
