@@ -158,7 +158,7 @@ mod recheck;
 pub use recheck::{RECHECK_FIRST_MS, RECHECK_MAX_MS, RECHECK_QUICK_FOR_MS, RECHECK_QUICK_MS, RECHECK_STRANGE_MAX_MS};
 mod sending;
 mod recap_recording;
-pub use recap_recording::{RecapInput, RecapJournalDo, RecapStatus};
+pub use recap_recording::{RecapInput, RecapJournalDo, RecapRow, RecapStatus};
 pub mod words;
 
 #[cfg(test)]

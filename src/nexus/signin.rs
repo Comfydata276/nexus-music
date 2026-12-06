@@ -46,7 +46,7 @@ use nexus_core::nexus::client::words;
 use nexus_core::nexus::account::{self, AccountId, DeviceKind, DeviceSecret, MusicLogin, Session, SessionId, SignOutNote, SignOutSecret};
 use nexus_core::nexus::client::{
     self as core, AnswerBody, App, Ask, Client, DeviceKey, Do, Failure, Forget, Given, Hand, Happened, JournalAccount, JournalDo, Keep, Kept, LineEffect,
-    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, RecapInput, RecapJournalDo, RecapStatus, Saved, Screen, Shown, SignInState, Typed,
+    LineEvent, LineId, LinePermit, LineSend, LineUpdate, ListState, Look, Method, Note, NoticeSeen, PasswordState, Press, Random, RecapInput, RecapJournalDo, RecapRow, RecapStatus, Saved, Screen, Shown, SignInState, Typed,
 };
 use nexus_core::nexus::proto::{self, Version};
 use nexus_core::origin::{Address, HandoverSource};
@@ -760,9 +760,17 @@ pub fn install(ui: &ui::MainWindow) {
     });
     app_global.on_recap_hidden(|| tell(Happened::Recap(RecapInput::Hidden)));
     app_global.on_recap_shown(|| tell(Happened::Recap(RecapInput::Shown)));
+    // C54: the one row opens the form of the notice core's state says (the row's own words say
+    // the same): with Later and Accept while not accepted, the accepted text with Done once it is.
     let weak = ui.as_weak();
     ui.global::<ui::Settings>().on_read_recap_notice(move || {
-        if let Some(ui) = weak.upgrade() { ui.global::<ui::App>().set_recap_open(true); }
+        if let Some(ui) = weak.upgrade() {
+            match read_opens(RECAP_ROW.get()) {
+                RecapOpens::Offered => ui.global::<ui::App>().set_recap_open(true),
+                RecapOpens::Accepted => ui.global::<ui::Listening>().set_page("recap".into()),
+                RecapOpens::Nothing => {}
+            }
+        }
         tell(Happened::Recap(RecapInput::Refresh));
     });
     let weak = ui.as_weak();
@@ -1485,6 +1493,37 @@ fn do_recap_journal(epoch: u64, journal: RecapJournalDo) -> Done {
 
 thread_local! {
     static RECAP_OFFERED: std::cell::Cell<Option<(JournalAccount, u64)>> = const { std::cell::Cell::new(None) };
+    static RECAP_ROW: std::cell::Cell<Option<RecapRow>> = const { std::cell::Cell::new(None) };
+}
+
+/// C54: what the one Settings row for the recap notice shows, from core's status alone.
+#[derive(Debug, PartialEq, Eq)]
+struct RecapRowShown {
+    /// Empty while this server offers no recap notice: the row is not drawn.
+    words: &'static str,
+    readable: bool,
+    /// The notice's text as accepted, read with Done; empty unless core says accepted.
+    accepted: &'static str,
+}
+
+fn recap_row_shown(row: Option<RecapRow>) -> RecapRowShown {
+    let accepted = account::Notice::RECAP_TEXT.split_once("\n\n").map_or("", |(_, body)| body);
+    RecapRowShown {
+        words: row.map_or("", RecapRow::words),
+        readable: matches!(row, Some(RecapRow::Offered | RecapRow::Accepted)),
+        accepted: if row == Some(RecapRow::Accepted) { accepted } else { "" },
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecapOpens { Offered, Accepted, Nothing }
+
+fn read_opens(row: Option<RecapRow>) -> RecapOpens {
+    match row {
+        Some(RecapRow::Offered) => RecapOpens::Offered,
+        Some(RecapRow::Accepted) => RecapOpens::Accepted,
+        Some(RecapRow::Checking) | None => RecapOpens::Nothing,
+    }
 }
 
 fn show_recap(status: Option<RecapStatus>) {
@@ -1493,13 +1532,17 @@ fn show_recap(status: Option<RecapStatus>) {
         let app = ctl.ui.global::<ui::App>();
         let settings = ctl.ui.global::<ui::Settings>();
         settings.set_listening_history_full(status.as_ref().is_some_and(|status| status.account_full));
-        if status.as_ref().is_some_and(|status| status.confirmed)
-            && let Some((_, body)) = account::Notice::RECAP_TEXT.split_once("\n\n")
-        {
-            ctl.ui.global::<ui::Listening>().set_recording_notice(body.into());
+        let row = status.as_ref().map(RecapStatus::row);
+        RECAP_ROW.set(row);
+        let shown = recap_row_shown(row);
+        settings.set_recap_row(shown.words.into());
+        settings.set_recap_row_readable(shown.readable);
+        let listening = ctl.ui.global::<ui::Listening>();
+        listening.set_recap_accepted(shown.accepted.into());
+        if shown.accepted.is_empty() && listening.get_page() == "recap" {
+            crate::listening::dismiss(&ctl.ui);
         }
         let pending = status.as_ref().and_then(|status| Some((status, status.notice?)));
-        settings.set_recap_notice_pending(pending.is_some());
         if let Some((status, text)) = pending {
             let (heading, body) = text.split_once("\n\n").unwrap_or(("", text));
             app.set_recap_title(heading.into());
@@ -2042,6 +2085,77 @@ fn show(shown: Shown) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // C54: one obvious place for the yearly-recap notice. Its row says core's state in the
+    // phone's words and opens the form that state names; the notice OK'd at sign-in keeps its
+    // own name; no second row on the Account page can disagree with it.
+    #[test]
+    fn the_recap_row_says_and_opens_what_core_says() {
+        let none = recap_row_shown(None);
+        assert_eq!(none, RecapRowShown { words: "", readable: false, accepted: "" }, "no row on a server without the notice");
+        let checking = recap_row_shown(Some(RecapRow::Checking));
+        assert_eq!((checking.words, checking.readable, checking.accepted), ("Checking for a recording notice…", false, ""));
+        let offered = recap_row_shown(Some(RecapRow::Offered));
+        assert_eq!((offered.words, offered.readable, offered.accepted), ("New recording notice. Read it when you are ready.", true, ""));
+        let accepted = recap_row_shown(Some(RecapRow::Accepted));
+        assert_eq!((accepted.words, accepted.readable), ("Yearly recap recording accepted.", true));
+        assert!(accepted.accepted.starts_with("This server records what you play"), "the accepted text, without its title");
+        assert_eq!(read_opens(Some(RecapRow::Offered)), RecapOpens::Offered);
+        assert_eq!(read_opens(Some(RecapRow::Accepted)), RecapOpens::Accepted);
+        assert_eq!(read_opens(Some(RecapRow::Checking)), RecapOpens::Nothing);
+        assert_eq!(read_opens(None), RecapOpens::Nothing);
+    }
+
+    fn setting_row<'a>(page: &'a str, title: &str) -> &'a str {
+        let at = page.find(&format!("title: \"{title}\";")).unwrap_or_else(|| panic!("a row titled {title}"));
+        let row = &page[..at];
+        let start = row.rfind("SettingRow {").unwrap();
+        let end = at + page[at..].find("\n                        }\n").unwrap();
+        &page[start..end]
+    }
+
+    #[test]
+    fn a_row_titled_as_a_notice_opens_that_notice_and_there_is_one_place_for_the_recap_notice() {
+        let pages = include_str!("../../ui/pages.slint");
+        let recap_heading = account::Notice::RECAP_TEXT.split_once("\n\n").unwrap().0;
+        assert_eq!(recap_heading, "What this server records");
+        // The row with the recap dialog's title opens the recap notice, in core's words.
+        let recap = setting_row(pages, recap_heading);
+        assert!(recap.contains("detail: Settings.recap-row;"), "{recap}");
+        assert!(recap.contains("enabled: Settings.recap-row-readable;"), "{recap}");
+        assert!(recap.contains("clicked => { Settings.read-recap-notice(); }"), "{recap}");
+        assert!(!recap.contains("show-recording"), "{recap}");
+        // The notice OK'd at sign-in, under the name it had there.
+        let app = include_str!("../../ui/app.slint");
+        assert!(app.contains("heading: \"What your Nexus server records\";"));
+        let older = setting_row(pages, "What your Nexus server records");
+        assert!(older.contains("clicked => { Listening.show-recording(); }"), "{older}");
+        // One row leads to each; no second recap row on the Account page.
+        assert_eq!(pages.matches("Settings.read-recap-notice()").count(), 1);
+        assert_eq!(pages.matches("Listening.show-recording()").count(), 1);
+        assert!(!pages.contains("Listening history recording notice"));
+        assert_eq!(pages.matches(&format!("title: \"{recap_heading}\";")).count(), 1);
+        // Each Done page carries its own notice's title.
+        let listening = include_str!("../../ui/listening.slint");
+        assert!(listening.contains("Listening.page == \"recap\" ? \"What this server records\""));
+        assert!(listening.contains("Listening.page == \"recording\" ? \"What your Nexus server records\""));
+        assert!(listening.contains("text: Listening.page == \"recap\" ? Listening.recap-accepted : Listening.recording-notice;"));
+        assert!(app.contains("if Listening.page == \"recording\" || Listening.page == \"recap\": ListeningOverlay { }"));
+    }
+
+    // C54: the accepted text is set only from core's Accepted, and a "recap" page left open
+    // when that ends (another account, signed out) is closed; the older notice's text is never
+    // overwritten by the recap's.
+    #[test]
+    fn the_accepted_recap_text_comes_only_from_cores_accepted() {
+        let source = include_str!("signin.rs");
+        let show = &source[source.find("fn show_recap(").unwrap()..];
+        let show = &show[..show.find("\n}\n").unwrap()];
+        assert!(show.contains("let row = status.as_ref().map(RecapStatus::row);"));
+        assert!(show.contains("listening.set_recap_accepted(shown.accepted.into());"));
+        assert!(show.contains("if shown.accepted.is_empty() && listening.get_page() == \"recap\" {"));
+        assert!(!show.contains("set_recording_notice"), "the older notice keeps its own text");
+    }
 
     #[test]
     fn recap_lifecycle_counts_are_relative_to_the_turn_that_made_them() {

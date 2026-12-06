@@ -6,7 +6,10 @@ export global Listening {
     in-out property <string> page;
     in property <bool> busy;
     in property <bool> can-delete;
+    // The notice OK'd at sign-in (page "recording"), and the yearly-recap notice as accepted
+    // (page "recap", C54): each under its own title, read with Done.
     in property <string> recording-notice;
+    in property <string> recap-accepted;
     in property <string> delete-label;
     in-out property <string> result;
 
@@ -55,7 +58,8 @@ export component ListeningOverlay inherits Rectangle {
 
                 Text {
                     color: Theme.text;
-                    text: Listening.page == "recording" ? "What this server records" : "Confirm your password";
+                    text: Listening.page == "recap" ? "What this server records"
+                        : Listening.page == "recording" ? "What your Nexus server records" : "Confirm your password";
                     font-family: Theme.display;
                     font-size: 25px;
                     font-weight: 700;
@@ -63,7 +67,7 @@ export component ListeningOverlay inherits Rectangle {
                 }
 
                 scroll := ScrollView {
-                    preferred-height: Listening.page == "recording"
+                    preferred-height: Listening.page != "delete"
                         ? recording.preferred-height : password-form.preferred-height;
                     content-height: self.preferred-height;
                     vertical-stretch: 1;
@@ -71,11 +75,11 @@ export component ListeningOverlay inherits Rectangle {
                     horizontal-scrollbar-policy: always-off;
 
                     recording := ListeningText {
-                        visible: Listening.page == "recording";
+                        visible: Listening.page != "delete";
                         x: 0px;
                         y: 0px;
                         width: scroll.visible-width - 10px;
-                        text: Listening.recording-notice;
+                        text: Listening.page == "recap" ? Listening.recap-accepted : Listening.recording-notice;
                     }
 
                     password-form := VerticalLayout {

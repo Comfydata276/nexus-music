@@ -764,7 +764,7 @@ export component MainWindow inherits Window {
 
         if Menu.open: MenuOverlay { }
 
-        if Listening.page == "recording": ListeningOverlay { }
+        if Listening.page == "recording" || Listening.page == "recap": ListeningOverlay { }
         if App.nexus-notice != "": NoticeOverlay {
             heading: "What your Nexus server records";
             message: App.nexus-notice;

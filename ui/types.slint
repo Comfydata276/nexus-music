@@ -714,7 +714,12 @@ export global Settings {
     // sentence about the music sign-in when there is one.
     in property <string> nexus-row;
     in property <string> nexus-live;
-    in property <bool> recap-notice-pending;
+    // C54: the one row that leads to the yearly-recap recording notice ("What this server
+    // records", in About), in core's words: empty while this server offers no such notice.
+    // Read opens the notice with Later and Accept while it is not accepted, the accepted text
+    // with Done once it is, and nothing while core is still checking.
+    in property <string> recap-row;
+    in property <bool> recap-row-readable;
     in property <bool> listening-history-full;
     callback read-recap-notice();
     in property <string> nexus-who;

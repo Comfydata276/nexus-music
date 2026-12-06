@@ -62,6 +62,42 @@ pub struct RecapStatus {
     pub words: Option<&'static str>,
 }
 
+/// C54: what the one Settings row that leads to the recap notice says, and so which form of
+/// the notice it opens. From core's state alone: accepted only on the server's confirmed yes
+/// for this account and life, offered only while the server says this account has not taken
+/// the current notice, and checking until one of those is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecapRow {
+    /// Neither is known yet: there is nothing to read in either form.
+    Checking,
+    /// Not accepted: the row says so and opens the notice with Later and Accept.
+    Offered,
+    /// Accepted: the row says so and opens the accepted text with Done.
+    Accepted,
+}
+
+impl RecapRow {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Checking => words::RECAP_ROW_CHECKING,
+            Self::Offered => words::RECAP_ROW_OFFERED,
+            Self::Accepted => words::RECAP_ROW_ACCEPTED,
+        }
+    }
+}
+
+impl RecapStatus {
+    pub fn row(&self) -> RecapRow {
+        if self.confirmed {
+            RecapRow::Accepted
+        } else if self.notice.is_some() {
+            RecapRow::Offered
+        } else {
+            RecapRow::Checking
+        }
+    }
+}
+
 /// C53: the longest an Accept is held from its press. Not sent by then, it is dropped and the
 /// dialog says the server could not be reached.
 pub const RECAP_HOLD_MS: u64 = 60_000;

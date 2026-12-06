@@ -18,6 +18,13 @@ pub const RECAP_STRANGER: &str = "A different server answers at this address, so
 pub const RECAP_TOO_OLD: &str = "This copy of Nexus Music is too old for your Nexus server. Update it.";
 /// The same, when Accept was held while the dialog was not on screen (C53).
 pub const RECAP_NOT_SENT: &str = "Not accepted yet. Press Accept again.";
+/// The one Settings row that leads to the recap notice, while the account has it and has not
+/// accepted it (C54; the phone's words).
+pub const RECAP_ROW_OFFERED: &str = "New recording notice. Read it when you are ready.";
+/// The same row once the server has confirmed this account's yes (C54; the phone's words).
+pub const RECAP_ROW_ACCEPTED: &str = "Yearly recap recording accepted.";
+/// The same row while core does not yet know which (C54; the phone's words).
+pub const RECAP_ROW_CHECKING: &str = "Checking for a recording notice…";
 
 /// The live feedback and submit decision shared by both password-choosing forms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

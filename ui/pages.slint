@@ -2836,15 +2836,6 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        if App.nexus-signed-in && Settings.recap-notice-pending: SettingRow {
-                            title: "Listening history recording notice";
-                            TextButton {
-                                keyboard: true;
-                                text: "Read";
-                                clicked => { Settings.read-recap-notice(); }
-                            }
-                        }
-
                         if App.nexus-signed-in && Settings.listening-history-full: Text {
                             text: "Your listening history on this server is full";
                             color: Theme.muted;
@@ -2943,9 +2934,22 @@ export component SettingsPage inherits Rectangle {
                             }
                         }
 
-                        if App.nexus-signed-in: SettingRow {
+                        // C54: one place for the yearly-recap notice, titled as its dialog is;
+                        // the notice OK'd at sign-in keeps its own name below it.
+                        if App.nexus-signed-in && Settings.recap-row != "": SettingRow {
                             title: "What this server records";
-                            detail: "See what the server keeps about listening, searches and app activity.";
+                            detail: Settings.recap-row;
+                            TextButton {
+                                keyboard: true;
+                                text: "Read";
+                                enabled: Settings.recap-row-readable;
+                                clicked => { Settings.read-recap-notice(); }
+                            }
+                        }
+
+                        if App.nexus-signed-in: SettingRow {
+                            title: "What your Nexus server records";
+                            detail: "The notice you were shown when you signed in.";
                             TextButton {
                                 keyboard: true;
                                 text: "Read";
