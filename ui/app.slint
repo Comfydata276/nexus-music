@@ -344,6 +344,9 @@ export component MainWindow inherits Window {
         if !self.connect-there && KeyHome.in-connect {
             root.take-keys();
         }
+        if !self.connect-there {
+            Linked.closed();
+        }
     }
     property <int> connect-rows: Linked.play-on.length * 1000 + Linked.not-here.length;
     changed connect-rows => {

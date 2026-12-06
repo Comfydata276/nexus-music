@@ -491,6 +491,8 @@ export global Linked {
     in property <string> note;
     in property <[LinkedDevice]> devices;
     callback opened();
+    // Connect closed, by any way (F16: a notice kept until read that it showed has been read).
+    callback closed();
     callback choose(place: string);
     callback pause(place: string);
     callback play-here();

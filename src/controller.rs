@@ -720,7 +720,7 @@ impl Controller {
         };
         if let Some(note) = note {
             slint::Timer::single_shot(Duration::from_millis(1500), move || {
-                with(|ctl| ctl.show_toast(note.into(), "", Duration::from_secs(10), false));
+                with(|ctl| ctl.show_toast(note.into(), "", Some(Duration::from_secs(10)), false));
             });
         }
     }
@@ -731,7 +731,7 @@ impl Controller {
         let note = config::no_links_note(&mut self.settings.borrow_mut().said_no_links);
         if let Some(note) = note {
             self.save_settings_in_passing();
-            self.show_toast(note.into(), "", Duration::from_secs(10), false);
+            self.show_toast(note.into(), "", Some(Duration::from_secs(10)), false);
         }
     }
 
@@ -779,16 +779,18 @@ impl Controller {
     }
 
     pub fn toast(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "", Duration::from_millis(3200), false);
+        self.show_toast(text.into(), "", Some(Duration::from_millis(3200)), false);
     }
 
     pub(crate) fn toast_note(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "", Duration::from_millis(5200), true);
+        self.show_toast(text.into(), "", Some(Duration::from_millis(5200)), true);
     }
 
+    /// A link press's outcome. One with a reason (a refusal) is kept until read (F16 second
+    /// closing round, M2): no timer takes it away; "OK" reads it.
     pub(crate) fn toast_link_outcome(&self, text: &str, refusal: bool) {
-        let ms = if refusal { nexus_core::link::notice::reading_ms(text) } else { 5200 };
-        self.show_toast(text.into(), "", Duration::from_millis(ms), true);
+        let (action, shown_for) = if refusal { ("OK", None) } else { ("", Some(Duration::from_millis(5200))) };
+        self.show_toast(text.into(), action, shown_for, true);
         self.ui.global::<ui::Toast>().set_link_outcome(true);
         self.link.toast_kept.set(refusal);
         self.sync_mini_link();
@@ -796,7 +798,7 @@ impl Controller {
 
     /// A toast with "Undo" on it, shown for longer so there's time to press it.
     pub fn toast_with_undo(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "Undo", Duration::from_secs(8), false);
+        self.show_toast(text.into(), "Undo", Some(Duration::from_secs(8)), false);
     }
 
     pub(crate) fn offer_queue_undo(&self, before: nexus_core::queue::Lineup) {
@@ -805,17 +807,27 @@ impl Controller {
     }
 
     pub(crate) fn discard_queue_undo(&self) {
+        if self.drop_queue_undo() {
+            // (A kept link notice the undo covered comes back: F16 M4.)
+            self.link_reshow_kept();
+        }
+    }
+
+    fn drop_queue_undo(&self) -> bool {
         let mut undo = self.undo.borrow_mut();
         if matches!(undo.as_ref(), Some((_, Undo::QueueCleared(_)))) {
             *undo = None;
             let toast = self.ui.global::<ui::Toast>();
             toast.set_visible(false);
             toast.set_action("".into());
+            return true;
         }
+        false
     }
 
-    fn show_toast(&self, text: SharedString, action: &str, shown_for: Duration, wrap: bool) {
-        self.discard_queue_undo();
+    /// `shown_for`: None for a toast that stays until it is acted on (a kept link notice).
+    fn show_toast(&self, text: SharedString, action: &str, shown_for: Option<Duration>, wrap: bool) {
+        self.drop_queue_undo();
         diagnostics::observe(diagnostics::Line::Note(diagnostics::Note::AppMessage));
         let toast = self.ui.global::<ui::Toast>();
         let was_link_outcome = toast.get_link_outcome();
@@ -827,9 +839,13 @@ impl Controller {
         if was_link_outcome {
             self.sync_mini_link();
         }
+        let Some(shown_for) = shown_for else {
+            self.toast_timer.stop();
+            return;
+        };
         let weak = self.ui.as_weak();
         self.toast_timer.start(slint::TimerMode::SingleShot, shown_for, move || {
-            with(|ctl| ctl.discard_queue_undo());
+            with(|ctl| ctl.drop_queue_undo());
             if let Some(ui) = weak.upgrade() {
                 let toast = ui.global::<ui::Toast>();
                 toast.set_visible(false);
@@ -838,6 +854,8 @@ impl Controller {
                     with(|ctl| ctl.sync_mini_link());
                 }
             }
+            // An app toast never loses a kept link notice: it is shown again (F16 M4).
+            with(|ctl| ctl.link_reshow_kept());
         });
     }
 
@@ -1935,7 +1953,7 @@ impl Controller {
         } else {
             crate::requests::status_text()
         };
-        self.show_toast(note.into(), "", Duration::from_secs(8), true);
+        self.show_toast(note.into(), "", Some(Duration::from_secs(8)), true);
     }
 
     pub(crate) fn server_batch_changed(&self) {
@@ -4290,7 +4308,8 @@ impl Controller {
             with(|ctl| ctl.undo_last());
         });
         self.ui.global::<ui::Toast>().on_acted(|| {
-            with(|ctl| ctl.undo_last());
+            // "OK" on a kept link notice reads it (F16 M2); otherwise the toast's "Undo".
+            with(|ctl| if ctl.link_toast_kept() { ctl.link_toast_read() } else { ctl.undo_last() });
         });
         let search = self.ui.global::<ui::Search>();
         search.on_preview(|text| {

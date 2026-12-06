@@ -172,6 +172,12 @@ pub(crate) struct Link {
     note_is_press: Cell<bool>,
     /// The link outcome toast showing is a refusal kept until read (F16 closing round, S2).
     pub(crate) toast_kept: Cell<bool>,
+    /// F16 second closing round (M2, M4): the press notice kept until read and what waits
+    /// behind it; core's `KeptNotice` decides, this app shows.
+    kept: RefCell<KeptNotice>,
+    /// A press has read the kept notice in this turn of the event loop: the other paths the
+    /// same press takes do not read again (which would take what it showed next unread).
+    press_read: Cell<bool>,
     note_timer: slint::Timer,
     look_timer: slint::Timer,
     look_wake: Cell<Option<u64>>,
@@ -226,7 +232,7 @@ fn write_refusals(lines: &VecDeque<String>) -> Vec<u8> {
 }
 
 // Connect's notice and its life are core's (`nexus_core::link::notice`, C36; W27's rules).
-use nexus_core::link::notice::{NoteDo, Notes, Said};
+use nexus_core::link::notice::{KeptNotice, NoteDo, Notes, Said};
 
 impl Link {
     pub(crate) fn new() -> Self {
@@ -268,6 +274,8 @@ impl Link {
             note: RefCell::default(),
             note_is_press: Cell::new(false),
             toast_kept: Cell::new(false),
+            kept: RefCell::default(),
+            press_read: Cell::new(false),
             note_timer: slint::Timer::default(),
             look_timer: slint::Timer::default(),
             look_wake: Cell::new(None),
@@ -579,9 +587,10 @@ impl Controller {
                     self.note_refusal(&said);
                     if one_host() || said.reason.is_some() {
                         self.link_press_notice(&said);
-                    } else {
-                        self.say_link_note(&said);
-                        self.toast_note(words);
+                    } else if let Some(show) = self.link.kept.borrow_mut().arrive(&said) {
+                        // (F16 M4: a notice kept until read is not replaced by this; it waits.)
+                        self.say_link_note(&show);
+                        self.toast_note(show.words);
                     }
                 }
                 LiveEffect::PressNotice(said) => {
@@ -1075,7 +1084,16 @@ impl Controller {
         }
     }
 
-    fn clear_link_note(&self) {
+    /// A press (a choice in Connect, "Stop steering"): the note goes. A note kept until read
+    /// has been read by it (F16 M2): what waited behind it is shown.
+    fn clear_link_note(self: &Rc<Self>) {
+        if self.link.note.borrow().holds_until_read() {
+            return self.clear_host_press_notice();
+        }
+        self.hide_link_note();
+    }
+
+    fn hide_link_note(&self) {
         let todo = self.link.note.borrow_mut().clear();
         self.apply_note(todo);
         // (Words set by anything else are not left behind either.)
@@ -1085,11 +1103,25 @@ impl Controller {
     }
 
     /// Connect was opened: a notice it has shown before goes; one said while it was closed is
-    /// shown now and read from now.
-    fn link_note_opened(&self) {
+    /// shown now and read from now. A kept notice shown as a toast moves into Connect (F16 M2).
+    fn link_note_opened(self: &Rc<Self>) {
+        let kept = self.link.kept.borrow().kept().cloned();
+        if let Some(kept) = kept.filter(|_| self.link_toast_kept()) {
+            return self.show_press_notice(&kept);
+        }
         let words = self.ui.global::<ui::Linked>().get_note();
         let todo = self.link.note.borrow_mut().opened(&words);
         self.apply_note(todo);
+    }
+
+    /// Connect was closed (F16 M2): a kept notice it showed has been read.
+    fn link_note_closed(self: &Rc<Self>) {
+        let todo = self.link.note.borrow_mut().closed();
+        if todo == NoteDo::Clear {
+            self.apply_note(todo);
+            crate::nexus::trace(format_args!("linking: kept notice read (Connect closed)"));
+            self.link_kept_read();
+        }
     }
 
     /// The notice goes as soon as what it speaks of has changed.
@@ -1174,8 +1206,10 @@ impl Controller {
             self.link.devices.borrow_mut().clear();
             self.playback.borrow_mut().link_source = None;
             self.link.host_presses.borrow_mut().pending.clear();
-            self.clear_host_press_notice();
-            self.clear_link_note();
+            // (Nothing said under one account, kept or waiting, is shown under the next.)
+            self.link.kept.borrow_mut().clear();
+            self.hide_press_notice();
+            self.hide_link_note();
             self.link_let_go();
         }
         // Another account's refusals go with it (review M1): this account's are read. Followed
@@ -1242,6 +1276,7 @@ impl Controller {
             crate::controller::with(|ctl| ctl.link_note_opened());
             crate::nexus::request_link_devices();
         });
+        linked.on_closed(|| { crate::controller::with(|ctl| ctl.link_note_closed()); });
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });
         linked.on_stop_steering(|| { crate::controller::with(Controller::link_let_go); });
@@ -3693,6 +3728,7 @@ impl Controller {
         self.link.host_view_timer.stop();
         if let Some(at) = deadline {
             let weak = Rc::downgrade(self);
+            crate::nexus::trace(format_args!("linking: host view wake armed in {} ms", at.saturating_sub(now_ms).max(1)));
             self.link.host_view_timer.start(slint::TimerMode::SingleShot,
                 std::time::Duration::from_millis(at.saturating_sub(now_ms).max(1)), move || {
                     if let Some(ctl) = weak.upgrade() {
@@ -3713,15 +3749,22 @@ impl Controller {
         }
     }
 
+    /// Every press notice arrives here. F16 second closing round (M2, M4): core's `KeptNotice`
+    /// decides whether it shows now (alone, or after those that waited) or waits behind a
+    /// notice kept until read; nothing is dropped. (Decided here, where the app's own words
+    /// arrive too, not only core's batch.)
     fn link_press_notice(self: &Rc<Self>, said: &Said) {
-        // F16 closing round (S2): a notice kept until read is never replaced by a plain one,
-        // whether core said it later in the same batch or this app's own words came after.
-        // Decided here, where every press notice arrives (core's batch order could cover only
-        // its own batch, not the app's words nor a later batch), by core's rule.
-        if !self.link_notice_may_replace(said) {
-            return;
+        let show = self.link.kept.borrow_mut().arrive(said);
+        match show {
+            Some(show) => self.show_press_notice(&show),
+            None => crate::nexus::trace(format_args!("linking: notice waits behind the kept one")),
         }
-        self.clear_host_press_notice();
+    }
+
+    /// Shows a press notice: in Connect's note when Connect shows, else as a toast. One with a
+    /// reason is kept until read: no timer ends it, and the toast has "OK".
+    fn show_press_notice(self: &Rc<Self>, said: &Said) {
+        self.hide_press_notice();
         let linked = self.ui.global::<ui::Linked>();
         if linked.get_open() && linked.get_unlinked().is_empty() && !self.mini_open.get() {
             self.say_link_note(said);
@@ -3734,11 +3777,36 @@ impl Controller {
         }
     }
 
-    fn link_notice_may_replace(&self, said: &Said) -> bool {
-        let note = !self.ui.global::<ui::Linked>().get_note().is_empty() && !self.link.note.borrow().may_replace(said);
+    /// Whether the toast shows the notice kept until read.
+    pub(crate) fn link_toast_kept(&self) -> bool {
         let toast = self.ui.global::<ui::Toast>();
-        let toast_kept = toast.get_visible() && toast.get_link_outcome() && self.link.toast_kept.get();
-        !note && nexus_core::link::notice::replaces(toast_kept, said)
+        toast.get_visible() && toast.get_link_outcome() && self.link.toast_kept.get()
+    }
+
+    /// "OK" on the kept notice's toast: read.
+    pub(crate) fn link_toast_read(self: &Rc<Self>) {
+        crate::nexus::trace(format_args!("linking: kept notice read (OK)"));
+        self.hide_press_notice();
+        self.link_kept_read();
+    }
+
+    /// The kept notice was read: what waited behind it is shown now, as one.
+    fn link_kept_read(self: &Rc<Self>) {
+        let next = self.link.kept.borrow_mut().read();
+        if let Some(next) = next {
+            self.show_press_notice(&next);
+        }
+    }
+
+    /// After an app toast (a plain note, "Queue cleared"): the kept notice, not shown in
+    /// Connect, is shown again; an app toast never loses it.
+    pub(crate) fn link_reshow_kept(&self) {
+        let Some(kept) = self.link.kept.borrow().kept().cloned() else { return };
+        let linked = self.ui.global::<ui::Linked>();
+        let in_connect = linked.get_open() && linked.get_note() == kept.words.as_str();
+        if !in_connect && !self.ui.global::<ui::Toast>().get_visible() {
+            self.toast_link_outcome(&kept.words, true);
+        }
     }
 
     fn say_host_press(self: &Rc<Self>, words: String) {
@@ -3750,7 +3818,21 @@ impl Controller {
         if toast.get_visible() && toast.get_link_outcome() { toast.get_text() } else { "".into() }
     }
 
-    fn clear_host_press_notice(&self) {
+    /// A press: the notice about the last press goes. A kept one has been read by it (F16
+    /// M2), once however many paths the press takes; what waited behind it is shown.
+    fn clear_host_press_notice(self: &Rc<Self>) {
+        if self.link.press_read.replace(true) {
+            return;
+        }
+        post(|ctl| ctl.link.press_read.set(false));
+        if self.link.kept.borrow().kept().is_some() {
+            crate::nexus::trace(format_args!("linking: kept notice read (a press)"));
+        }
+        self.hide_press_notice();
+        self.link_kept_read();
+    }
+
+    fn hide_press_notice(&self) {
         let toast = self.ui.global::<ui::Toast>();
         if toast.get_link_outcome() {
             toast.set_link_outcome(false);
@@ -3759,7 +3841,7 @@ impl Controller {
             self.sync_mini_link();
         }
         if self.link.note_is_press.get() {
-            self.clear_link_note();
+            self.hide_link_note();
         }
     }
 
@@ -3784,7 +3866,9 @@ impl Controller {
     }
 
     fn link_host_pick_here(self: &Rc<Self>) {
-        self.clear_link_note();
+        // (The next press on "This computer" reads a kept notice: F16 M2. In one-host mode
+        // every note is a press notice, so this takes any other away too.)
+        self.clear_host_press_notice();
         match self.link_host_goes(Pressed::Transport) {
             Goes::Host => self.link_user_host_press(PLAY_HERE, |device, turn, nonce|
                 device.play_here_with_bounded_wait(nonce, turn)),
