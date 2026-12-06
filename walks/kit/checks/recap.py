@@ -87,6 +87,12 @@ def recap_checks(w):
             seen.append(f"pressed again while away: {again!r}")
             if not pc.recap_open():
                 raise Fail("the notice closed with the backend paused")
+            # The harder return: nothing of the app's waits at the backend when it comes back
+            # (its check from that press has failed too), so the next press must ask afresh.
+            cant = until(lambda: "reach" in pc.recap_words(button) and pc.recap_words(button), 30, 1)
+            if not cant:
+                raise Fail("the second press did not end in the server couldn't be reached: " + "; ".join(seen))
+            seen.append(f"then {cant!r} again")
         finally:
             resume(w, w.args)
         back = time.monotonic()
