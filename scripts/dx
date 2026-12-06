@@ -1,14 +1,46 @@
 #!/usr/bin/env bash
 # Run a command inside the nexus-music-dev container as the current user.
 # Build the image first:  docker build -f docker/dev.Dockerfile -t nexus-music-dev docker
+#
+# Memory (pipeline review R7): the container is capped at NEXUS_MEMORY, 8g unless told (the
+# machine's working figure beside two phone emulators and a phone test run), and cargo runs
+# about one job per 2 GiB of the container's own limit (CARGO_BUILD_JOBS, worked out inside
+# the container, so a --memory in DX_DOCKER_ARGS counts too), never more jobs than processors.
+# A build under the cap then slows down instead of being killed. NEXUS_MEMORY or
+# CARGO_BUILD_JOBS given by hand wins; so does a --memory in DX_DOCKER_ARGS.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cache="${NEXUS_DEV_CACHE:-$HOME/.cache/nexus-music-dev}"
 mkdir -p "$cache/registry" "$cache/git" "$cache/home"
+
+memory=(--memory "${NEXUS_MEMORY:-8g}")
+[[ "${NEXUS_MEMORY:-8g}" =~ ^[0-9]+[bkmgBKMG]?$ ]] || { echo "scripts/dx: NEXUS_MEMORY is a docker size such as 8g or 6144m, not '${NEXUS_MEMORY}'" >&2; exit 2; }
+for arg in ${DX_DOCKER_ARGS:-}; do
+  case "$arg" in --memory|--memory=*|-m|-m*) memory=() ;; esac
+done
+jobs=()
+[ -n "${CARGO_BUILD_JOBS:-}" ] && jobs=(-e "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
+
+# Inside: the job count from the container's own limit, and (for scripts/gate) the container's
+# memory peak written where NEXUS_DX_PEAK says.
+inside='
+limit="$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)"
+if [ -z "${CARGO_BUILD_JOBS:-}" ] && [[ "$limit" =~ ^[0-9]+$ ]]; then
+  jobs=$(( limit / 2147483648 )); cpus=$(nproc)
+  [ "$jobs" -ge 1 ] || jobs=1; [ "$jobs" -le "$cpus" ] || jobs=$cpus
+  export CARGO_BUILD_JOBS=$jobs
+fi
+if [ -n "${NEXUS_DX_PEAK:-}" ]; then
+  "$@"; rc=$?
+  mkdir -p "$(dirname "$NEXUS_DX_PEAK")" && cat /sys/fs/cgroup/memory.peak > "$NEXUS_DX_PEAK" 2>/dev/null
+  exit $rc
+fi
+exec "$@"'
+
 # shellcheck disable=SC2086
-exec docker run --rm ${DX_DOCKER_ARGS:-} \
+exec docker run --rm "${memory[@]}" ${DX_DOCKER_ARGS:-} "${jobs[@]}" \
   -u "$(id -u):$(id -g)" --network host \
   -e HOME=/home/dev -e CARGO_TARGET_DIR=/work/target \
   -v "$root":/work -v "$cache/home":/home/dev \
   -v "$cache/registry":/opt/cargo/registry -v "$cache/git":/opt/cargo/git \
-  -w /work nexus-music-dev "$@"
+  -w /work "${NEXUS_DEV_IMAGE:-nexus-music-dev}" bash -c "$inside" dx "$@"

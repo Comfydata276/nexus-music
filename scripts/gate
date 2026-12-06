@@ -1,0 +1,251 @@
+#!/usr/bin/env bash
+# The gate: every check a piece of Windows work must pass before it is merged, in ONE build turn
+# (the rust lane), with a verdict of about ten lines at the end and a receipt on disk. (Pipeline
+# review of 6 Dec 2026, Q2; the phone repository's scripts/gate is its model.)
+#
+#   NEXUS_SLICE=c51 scripts/gate                   the full gate on this commit
+#   NEXUS_SLICE=c51 scripts/gate --round A,B       a round gate: the tests matching A or B, the
+#                                                  workspace tests once, the harness at 4,000 runs
+#   scripts/gate --wait [commit]                   wait for that commit's latest gate (this
+#                                                  commit's if none is given) and print its verdict
+#
+# The full gate runs, in order:
+#   locked     scripts/check --locked: the borrow audit, then the app's locked build
+#   workspace  scripts/dx cargo test --locked --workspace --no-fail-fast
+#   msvc       scripts/dx cargo xwin check --release --locked --target x86_64-pc-windows-msvc
+#   harness    the randomized one-host harness, 40,000 runs of 300 steps (20,000 for each of two
+#              and three devices), built with [profile.harness]; it must report every run
+# A failed locked build stops the gate there (nothing else could build). A round gate runs
+# "named" (cargo test --locked --workspace --no-fail-fast -- A B; at least one test must run),
+# then workspace, then the harness at 4,000 runs.
+#
+# Options, before anything else:
+#   --round A,B,...   round gate (test name filters, as cargo test takes them; no spaces)
+#   --detach          start it and come back at once, saying how to wait for it
+#   --wait [commit]   (alone) wait for a gate and print its verdict
+#
+# It refuses a tree with any change or untracked file, and checks again, inside the build turn,
+# that the tree is still at the commit it was asked for and clean, and once more at the end (a
+# change made during the run voids the verdict: INVALID). It runs detached from whoever started
+# it (its own systemd user unit, or its own session where there is no user systemd), so a
+# restart of the agent's host does not end it: `scripts/gate --wait <commit>` comes back to it.
+#
+# Memory: each step's container is capped at 8g (6g when the machine has under 8 GiB available
+# as the turn begins; NEXUS_GATE_MEMORY to say otherwise), and scripts/dx runs one cargo job per
+# 2 GiB of it. Each step has a time limit (NEXUS_GATE_STEP_TIMEOUT, 3600 s); a step past it is
+# stopped, its container killed by its name, and it fails.
+#
+# What it leaves (in ~/.cache/nexus-music-android/gates, shared with the phone's gate):
+#   runs/<commit12>.windows.<mode>.<time>/   every step's full log, failed.txt, verdict.txt
+#   receipts/<full commit>.windows.<mode>    key=value lines: repo=windows, the verdict, each
+#                     step. The ".windows." keeps them apart from the phone's receipts
+#                     (<commit>.off+on.full and the like). scripts/release-beta reads
+#                     <commit>.windows.full. Written only for a run that finished.
+# The gate removes its own run folders (*.windows.*) older than 7 days.
+#
+# Exit status: 0 passed; 1 failed (or INVALID); 2 refused (usage, a dirty tree, short of disk);
+# 3 the gate ended without a verdict (see its gate.log); 75 the build turn was not had in 40 min.
+set -uo pipefail
+# (The detached gate runs from a copy of these scripts in its run folder, so that a checkout
+# made during the run cannot change them under it; NEXUS_GATE_ROOT is then the tree.)
+here="$(cd "$(dirname "$0")" && pwd)"
+root="${NEXUS_GATE_ROOT:-$(cd "$here/.." && pwd)}"
+cd "$root" || exit 2
+cache="$HOME/.cache/nexus-music-android"
+gates="${NEXUS_GATE_DIR:-$cache/gates}"
+turn="${NEXUS_BUILD_TURN:-$cache/bin/build-turn}"
+me="scripts/gate"
+refuse() { echo "$me: $*" >&2; exit 2; }
+usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
+
+mode=full filters="" detach="" wait="" wait_for=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --round) [ $# -ge 2 ] || refuse "--round needs the test filters, e.g. --round press_tests,one_host"
+      mode=round; filters="$2"; shift ;;
+    --round=*) mode=round; filters="${1#--round=}" ;;
+    --detach) detach=1 ;;
+    --wait) wait=1; if [ $# -ge 2 ] && [[ "$2" != -* ]]; then wait_for="$2"; shift; fi ;;
+    -h|--help) usage ;;
+    *) refuse "unknown argument '$1' (scripts/gate --help)" ;;
+  esac
+  shift
+done
+# The detached gate and its turn get what was asked from the environment.
+if [ -n "${NEXUS_GATE_STAGE:-}" ]; then mode="$GATE_MODE" filters="$GATE_FILTERS"; fi
+if [ "$mode" = round ]; then
+  [[ "$filters" =~ ^[A-Za-z0-9_:]+(,[A-Za-z0-9_:]+)*$ ]] || refuse "--round takes test name filters separated by commas, no spaces: '$filters'"
+fi
+
+# --- printing a run's verdict -----------------------------------------------------------
+latest_run() { # <commit or prefix> -> the newest Windows run folder of that commit
+  local want="$1" d best=""
+  for d in "$gates"/runs/*.windows.*/; do
+    [ -f "$d/commit" ] || continue
+    case "$(cat "$d/commit")" in "$want"*) best="${d%/}" ;; esac   # names sort by time
+  done
+  printf '%s' "$best"
+}
+attach() { # <run folder>: block until its gate ends (no polling: a lock it holds), then the verdict
+  local run="$1"
+  for _ in $(seq 1 300); do [ -e "$run/started" ] && break; sleep 0.1; done
+  [ -e "$run/started" ] || { echo "$me: the gate in $run did not start (see $run/gate.log)" >&2; return 3; }
+  flock -s "$run/lock" true
+  if [ -f "$run/verdict.txt" ]; then
+    cat "$run/verdict.txt"
+    return "$(cat "$run/exit" 2>/dev/null || echo 3)"
+  fi
+  echo "$me: the gate in $run ended without a verdict (it was stopped, or failed itself): see $run/gate.log" >&2
+  tail -5 "$run/gate.log" >&2 2>/dev/null
+  return 3
+}
+if [ -n "$wait" ]; then
+  want="${wait_for:-$(git rev-parse HEAD)}"
+  [[ "$want" =~ ^[0-9a-f]{7,40}$ ]] || want="$(git rev-parse --verify -q "$want^{commit}")" || refuse "no such commit: ${wait_for}"
+  run="$(latest_run "$want")"
+  [ -n "$run" ] || refuse "no Windows gate has run for $want (in $gates/runs)"
+  attach "$run"; exit $?
+fi
+
+# --- the run itself, inside the build turn ----------------------------------------------
+if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
+  run="$NEXUS_GATE_RUN"
+  commit="$(cat "$run/commit")"
+  echo $(( $(date +%s) - $(cat "$run/asked") )) > "$run/waited"
+  unset DX_DOCKER_ARGS CARGO_BUILD_JOBS NEXUS_MEMORY
+  steps="$run/steps.tsv"; : > "$steps"
+  tree_as_asked() { [ "$(git rev-parse HEAD)" = "$commit" ] && [ -z "$(git status --porcelain)" ]; }
+  if ! tree_as_asked; then
+    echo "the tree is no longer at $commit and clean (checked inside the build turn)" > "$run/refused"
+    exit 2
+  fi
+  free=$(df -B1 --output=avail / | sed -n 2p)
+  if [ "$free" -lt 20000000000 ]; then
+    echo "$(( free / 1000000000 )) GB free on /, under the 20 GB floor" > "$run/refused"
+    exit 2
+  fi
+  # The memory cap, from what the machine has as the turn begins (the machine rule: under
+  # 8 GiB available, a 6 GiB cap and fewer jobs).
+  avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  if [ -n "${NEXUS_GATE_MEMORY:-}" ]; then cap="$NEXUS_GATE_MEMORY"
+  elif [ "${avail_kib:-0}" -lt $(( 8 * 1024 * 1024 )) ]; then cap=6g
+  else cap=8g; fi
+  export NEXUS_MEMORY="$cap"
+  echo "memory=$cap available=$(( ${avail_kib:-0} / 1024 / 1024 ))GiB" > "$run/memory"
+  limit="${NEXUS_GATE_STEP_TIMEOUT:-3600}"
+  dx=scripts/dx
+  tag="nexus-gate-${NEXUS_SLICE:-x}-${commit:0:8}-$(date +%H%M%S)"
+  mkdir -p target/gate-peaks 2>/dev/null
+  # step <name> [env...] -- <command...>: its whole output to <name>.log, one line in steps.tsv.
+  # Its containers are named <tag>-<name> (and the peak of the last one is kept), so a step past
+  # its time limit can be stopped by name.
+  step() {
+    local name="$1"; shift
+    local envs=()
+    while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift
+    local t0=$SECONDS rc=0 peak="target/gate-peaks/${tag##*-}-$name.peak"
+    rm -f "$peak"
+    env "${envs[@]}" "DX_DOCKER_ARGS=--name $tag-$name -e NEXUS_DX_PEAK=/work/$peak ${GATE_DX_EXTRA:-}" \
+      timeout --kill-after=30 "$limit" "$@" > "$run/$name.log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] && [ $(( SECONDS - t0 )) -ge "$limit" ]; then
+      docker kill "$tag-$name" >/dev/null 2>&1 || true
+      echo "gate: stopped after the step's time limit of ${limit}s (exit $rc)" >> "$run/$name.log"
+      echo "$limit" > "$run/$name.timeout"
+    fi
+    printf '%s\t%s\t%s\n' "$name" "$rc" "$(( SECONDS - t0 ))" >> "$steps"
+    [ -f "$peak" ] && cp "$peak" "$run/$name.peak"
+    return $rc
+  }
+  harness() { # <step name> <runs for each of two and three devices>
+    GATE_DX_EXTRA="-e NEXUS_HARNESS_RUNS=$2 -e NEXUS_HARNESS_SECONDS=$limit" \
+      step "$1" -- "$dx" cargo test --profile harness --locked -p nexus-core \
+        the_live_device_in_one_host_mode_at_random_long -- --ignored --nocapture
+    echo "$2" > "$run/$1.runs"
+  }
+  if [ "$mode" = full ]; then
+    if step locked LINES_MAX=1000000 -- scripts/check --locked; then
+      step workspace -- "$dx" cargo test --locked --workspace --no-fail-fast
+      step msvc -- "$dx" cargo xwin check --release --locked --target x86_64-pc-windows-msvc
+      harness harness 20000
+    fi
+  else
+    IFS=, read -ra named <<<"$filters"
+    step named -- "$dx" cargo test --locked --workspace --no-fail-fast -- "${named[@]}"
+    step workspace -- "$dx" cargo test --locked --workspace --no-fail-fast
+    harness harness 2000
+  fi
+  tree_as_asked || echo "the tree changed during the run (now at $(git rev-parse --short=12 HEAD), $(git status --porcelain | wc -l) changed paths)" > "$run/changed"
+  exit 0
+fi
+
+# --- the detached gate: takes the turn, then writes the verdict -------------------------
+if [ "${NEXUS_GATE_STAGE:-}" = detached ]; then
+  run="$NEXUS_GATE_RUN"
+  exec 8>"$run/lock"
+  flock 8
+  echo $$ > "$run/started"
+  started=$(date +%s)
+  rc=0
+  # (The lock is not handed down: it is held by this shell alone, so it is free the moment the
+  # gate is over. BUILD_LANE: this is the rust lane wherever it runs from.)
+  BUILD_LANE=rust NEXUS_GATE_STAGE=turn "$turn" bash "$here/gate" 8>&- || rc=$?
+  python3 -I "$here/gate_results.py" verdict "$run" "$rc" "$(( $(date +%s) - started ))" "$gates/receipts" > "$run/verdict.txt.new"
+  status=$?
+  mv "$run/verdict.txt.new" "$run/verdict.txt"
+  echo "$status" > "$run/exit"
+  exit "$status"
+fi
+
+# --- asked by an engineer: check, start detached, wait ----------------------------------
+[ -n "${NEXUS_SLICE:-}" ] || refuse "NEXUS_SLICE is not set. Say your slice first, e.g.: NEXUS_SLICE=c51 $me"
+[[ "$NEXUS_SLICE" =~ ^[A-Za-z0-9_-]+$ ]] || refuse "NEXUS_SLICE is letters, digits, - and _ only, not '$NEXUS_SLICE'"
+[ -x "$turn" ] || refuse "there is no build turn at $turn"
+[ -z "$(git status --porcelain)" ] || refuse "the tree has changes or untracked files; a gate is for a commit. Commit (or stash) them first:
+$(git status --short | head -5)"
+commit="$(git rev-parse HEAD)"
+free=$(df -B1 --output=avail / | sed -n 2p)
+[ "$free" -ge 20000000000 ] || refuse "$(( free / 1000000000 )) GB free on /, under the 20 GB floor: write a line on the bulletin and wait"
+mkdir -p "$gates/runs" "$gates/receipts"
+find "$gates/runs" -mindepth 1 -maxdepth 1 -type d -name '*.windows.*' -mtime +7 -exec rm -rf {} + 2>/dev/null || true
+stamp="$(date +%Y%m%dT%H%M%S)" n=0
+run="$gates/runs/${commit:0:12}.windows.$mode.$stamp"
+until mkdir "$run" 2>/dev/null; do   # two gates in one second: the later gets a -1, -2 ...
+  n=$(( n + 1 )); [ "$n" -le 20 ] || refuse "could not make a run folder in $gates/runs"
+  run="$gates/runs/${commit:0:12}.windows.$mode.$stamp-$n"
+done
+echo "$commit" > "$run/commit"
+date +%s > "$run/asked"
+{
+  echo "repo=windows"; echo "mode=$mode"; echo "filters=$filters"
+  echo "slice=$NEXUS_SLICE"; echo "tree=$root"; echo "branch=$(git symbolic-ref -q --short HEAD || echo detached)"
+  echo "gate=$(git hash-object "$0")"
+} > "$run/meta"
+: > "$run/lock"
+mkdir "$run/bin" && cp -p "$here/gate" "$here/gate_results.py" "$run/bin/"
+env_for=(NEXUS_GATE_STAGE=detached "NEXUS_GATE_RUN=$run" "NEXUS_GATE_ROOT=$root" "NEXUS_SLICE=$NEXUS_SLICE" "PATH=$PATH" "HOME=$HOME"
+  "GATE_MODE=$mode" "GATE_FILTERS=$filters")
+for v in NEXUS_GATE_MEMORY NEXUS_GATE_STEP_TIMEOUT DOCKER_HOST NEXUS_BUILD_TURN NEXUS_GATE_DIR; do
+  [ -n "${!v:-}" ] && env_for+=("$v=${!v}")
+done
+unit="nexus-gate-$NEXUS_SLICE-${commit:0:8}-$(date +%H%M%S)"
+started=""
+if [ "${NEXUS_GATE_SYSTEMD:-1}" != 0 ] && command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+  setenv=(); for e in "${env_for[@]}"; do setenv+=("--setenv=$e"); done
+  if systemd-run --user --quiet --collect --unit "$unit" --working-directory="$root" \
+      --property=StandardOutput="append:$run/gate.log" --property=StandardError="append:$run/gate.log" \
+      "${setenv[@]}" /usr/bin/env bash "$run/bin/gate" >/dev/null 2>>"$run/gate.log"; then
+    started="systemd unit $unit"
+  fi
+fi
+if [ -z "$started" ]; then
+  env "${env_for[@]}" setsid nohup bash "$run/bin/gate" </dev/null >>"$run/gate.log" 2>&1 &
+  started="its own session (pid $!)"
+fi
+echo "$started" > "$run/how"
+echo "$me: $mode gate for ${commit:0:12} started in $started; logs in $run" >&2
+if [ -n "$detach" ]; then
+  echo "$me: wait for it with:  scripts/gate --wait ${commit:0:12}" >&2
+  exit 0
+fi
+attach "$run"
+exit $?

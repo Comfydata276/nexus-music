@@ -1,0 +1,366 @@
+#!/usr/bin/env python3
+"""Tests for scripts/gate and scripts/gate_results.py, against stand-in steps.
+
+    python3 -I scripts/test_gate.py            (about a minute; no build turn, no container)
+
+Each test makes a small scratch repository holding this tree's scripts/gate and
+scripts/gate_results.py, a stand-in scripts/dx and scripts/check (they print what cargo would and
+exit as told by a scenario file), a stand-in build turn and a stand-in docker. The gate runs in
+its own session (not systemd) unless the test says otherwise. The worst fault the gate could
+have is a verdict of PASSED, or a PASS receipt, when a step failed: the tests named
+test_a_failed_* look for exactly that.
+"""
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+FAKE_DX = r'''#!/usr/bin/env bash
+# Stand-in for scripts/dx: says what cargo would, as the scenario file tells it.
+echo "$*" >> "$HOME/calls.log"
+scenario() { sed -n "s/^$1=//p" "$HOME/scenario" 2>/dev/null | tail -1; }
+args=" $* "
+case "$args" in
+  *" check-locked "*) step=locked ;;
+  *" xwin check "*) step=msvc ;;
+  *" --profile harness "*) step=harness ;;
+  *" cargo test "*" -- "*) step=named ;;
+  *" cargo test "*) step=workspace ;;
+  *) echo "stand-in dx: unknown command $*" >&2; exit 64 ;;
+esac
+how="$(scenario "$step")"; how="${how:-pass}"
+runs=$(sed -n 's/.*NEXUS_HARNESS_RUNS=\([0-9]*\).*/\1/p' <<<"${DX_DOCKER_ARGS:-}")
+[ "$(scenario touch)" = "$step" ] && echo changed > "$(dirname "$0")/../stray-file"
+case "$how" in
+  slow) sleep "$(scenario sleep)"; how=pass ;;
+  hang) exec sleep 300 ;;
+  oom) echo "   Compiling nexus-core"; exit 137 ;;
+  crash) echo "error[E0425]: cannot find value \`x\` in this scope"; echo "error: could not compile \`nexus-core\`"; exit 101 ;;
+esac
+case "$step:$how" in
+  locked:pass) echo "borrow-audit: no cell of the controller is borrowed twice at once, as far as this can see"
+    echo "    Finished \`dev\` profile [unoptimized + debuginfo] target(s) in 0.27s" ;;
+  locked:fail) echo "borrow-audit: the controller's cell is borrowed twice at src/x.rs:1"; exit 1 ;;
+  locked:lie) echo "    Finished \`dev\` profile [unoptimized + debuginfo] target(s) in 0.27s" ;;
+  msvc:pass) echo "    Finished \`release\` profile [optimized] target(s) in 29.79s" ;;
+  msvc:fail) echo "error[E0433]: failed to resolve: use of undeclared crate windows"; exit 101 ;;
+  msvc:lie) echo "    Checking nexus-core" ;;
+  workspace:pass|named:pass)
+    echo "test result: ok. 1471 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 9.1s"
+    echo "test result: ok. 402 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.2s" ;;
+  workspace:fail|named:fail)
+    echo "test link::device::live::press_tests::a_press_is_kept ... FAILED"
+    echo "test link::host::tests::the_judge_waits ... FAILED"
+    echo "test result: FAILED. 1469 passed; 2 failed; 2 ignored; 0 measured; 0 filtered out; finished in 9.1s"
+    echo "error: 1 target failed:"; exit 101 ;;
+  workspace:lie|named:lie)
+    echo "test core::x ... FAILED"
+    echo "test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s" ;;
+  workspace:zero|named:zero)
+    echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1499 filtered out; finished in 0.0s" ;;
+  harness:pass|harness:short|harness:lie)
+    echo "    Finished \`harness\` profile [optimized] target(s) in 1m 05s"
+    total=$(( 2 * runs )); [ "$how" = short ] && total=$(( runs + 300 ))
+    [ "$how" = lie ] || echo "the live device at random: $total runs of 300 steps, no failure"
+    echo "test link::device::live::harness::the_live_device_in_one_host_mode_at_random_long ... ok"
+    echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1498 filtered out; finished in 151.20s" ;;
+  harness:fail)
+    echo "    Finished \`harness\` profile [optimized] target(s) in 1m 05s"
+    echo "thread 'x' panicked at core/src/link/device/live/harness.rs:2019:39:"
+    echo "the follower's Play never sounded"
+    echo "  3 devices, seed 512345"
+    echo "test link::device::live::harness::the_live_device_in_one_host_mode_at_random_long ... FAILED"
+    echo "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1498 filtered out; finished in 40.0s"
+    exit 101 ;;
+  *) echo "stand-in dx: no such scenario $step:$how" >&2; exit 64 ;;
+esac
+'''
+
+FAKE_CHECK = '''#!/usr/bin/env bash
+# Stand-in for scripts/check (the real one runs the borrow audit, then scripts/dx cargo build).
+cd "$(dirname "$0")/.."
+exec scripts/dx check-locked "$@"
+'''
+
+FAKE_TURN = '''#!/usr/bin/env bash
+echo "turn $BUILD_LANE" >> "$HOME/turns.log"
+[ -e "$HOME/no-turn" ] && exit 75
+exec "$@"
+'''
+
+FAKE_DOCKER = '''#!/usr/bin/env bash
+echo "$*" >> "$HOME/docker.log"
+'''
+
+
+class Gate(unittest.TestCase):
+    systemd = False
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="gate-test-")
+        self.home = os.path.join(self.tmp, "home")
+        self.tree = os.path.join(self.tmp, "tree")
+        self.gates = os.path.join(self.tmp, "gates")
+        self.bin = os.path.join(self.tmp, "bin")
+        for d in (self.home, self.bin, os.path.join(self.tree, "scripts")):
+            os.makedirs(d)
+        for name in ("gate", "gate_results.py"):
+            shutil.copy2(os.path.join(HERE, name), os.path.join(self.tree, "scripts", name))
+        self.write(os.path.join(self.tree, "scripts", "dx"), FAKE_DX)
+        self.write(os.path.join(self.tree, "scripts", "check"), FAKE_CHECK)
+        self.write(os.path.join(self.tree, ".gitignore"), "/target\n")
+        self.turn = os.path.join(self.bin, "build-turn")
+        self.write(self.turn, FAKE_TURN)
+        self.write(os.path.join(self.bin, "docker"), FAKE_DOCKER)
+        git = ["git", "-C", self.tree, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(["git", "init", "-q", "-b", "work", self.tree], check=True)
+        subprocess.run(git + ["add", "."], check=True)
+        subprocess.run(git + ["commit", "-qm", "stand-in tree"], check=True)
+        self.commit = subprocess.run(["git", "-C", self.tree, "rev-parse", "HEAD"], check=True,
+                                     capture_output=True, text=True).stdout.strip()
+        self.scenario()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    @staticmethod
+    def write(path, text):
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+
+    def scenario(self, **steps):
+        with open(os.path.join(self.home, "scenario"), "w") as f:
+            f.write("".join(f"{k}={v}\n" for k, v in steps.items()))
+
+    def env(self, **extra):
+        env = {"PATH": self.bin + ":" + os.environ["PATH"], "HOME": self.home, "NEXUS_SLICE": "gatetest",
+               "NEXUS_BUILD_TURN": self.turn, "NEXUS_GATE_DIR": self.gates,
+               "NEXUS_GATE_SYSTEMD": "1" if self.systemd else "0", "LANG": "C.UTF-8"}
+        for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"):
+            if k in os.environ:
+                env[k] = os.environ[k]
+        env.update(extra)
+        return env
+
+    def gate(self, *args, timeout=60, **extra):
+        p = subprocess.run(["bash", os.path.join(self.tree, "scripts", "gate"), *args], cwd=self.tree,
+                           env=self.env(**extra), capture_output=True, text=True, timeout=timeout)
+        self.last_err = p.stderr
+        return p.returncode, p.stdout, p.stderr
+
+    def receipt(self, mode="full"):
+        path = os.path.join(self.gates, "receipts", f"{self.commit}.windows.{mode}")
+        if not os.path.exists(path):
+            return None
+        with open(path) as f:
+            return dict(l.rstrip("\n").split("=", 1) for l in f if "=" in l)
+
+    def calls(self):
+        try:
+            with open(os.path.join(self.home, "calls.log")) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def assertFailedNotPassed(self, rc, out, receipt_mode="full"):
+        self.assertEqual(rc, 1, out + self.last_err)
+        self.assertTrue(out.startswith("GATE FAILED"), out)
+        self.assertNotIn("GATE PASSED", out)
+        r = self.receipt(receipt_mode)
+        self.assertIsNotNone(r, "a finished gate leaves a receipt")
+        self.assertEqual(r["verdict"], "FAIL", r)
+
+
+class FullGate(Gate):
+    def test_full_gate_passes_and_leaves_a_pass_receipt(self):
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(out.startswith("GATE PASSED  full gate, windows, " + self.commit[:12]), out)
+        self.assertLessEqual(len(out.splitlines()), 12, out)
+        for step in ("locked", "workspace", "msvc", "harness"):
+            self.assertRegex(out, rf"\n  {step} +passed ")
+        self.assertIn("1873 passed, 0 failed, 2 ignored", out)
+        self.assertIn("40000 of 40000 runs, compile 1m05s, runs 2m31s", out)
+        r = self.receipt()
+        self.assertEqual((r["repo"], r["commit"], r["mode"], r["verdict"]), ("windows", self.commit, "full", "PASS"))
+        self.assertIsNone(self.receipt("round"))
+        calls = self.calls()
+        self.assertEqual(calls[0], "check-locked --locked")
+        self.assertEqual(calls[1], "cargo test --locked --workspace --no-fail-fast")
+        self.assertEqual(calls[2], "cargo xwin check --release --locked --target x86_64-pc-windows-msvc")
+        self.assertEqual(calls[3], "cargo test --profile harness --locked -p nexus-core "
+                         "the_live_device_in_one_host_mode_at_random_long -- --ignored --nocapture")
+        with open(os.path.join(self.home, "turns.log")) as f:
+            self.assertEqual(f.read(), "turn rust\n", "one build turn, on the rust lane, for the whole gate")
+
+    def test_a_failed_step_is_never_passed(self):
+        cases = [("locked", "fail"), ("locked", "crash"), ("locked", "lie"), ("locked", "oom"),
+                 ("workspace", "fail"), ("workspace", "crash"), ("workspace", "lie"), ("workspace", "zero"),
+                 ("workspace", "oom"), ("msvc", "fail"), ("msvc", "lie"), ("harness", "fail"),
+                 ("harness", "short"), ("harness", "lie"), ("harness", "crash")]
+        for step, how in cases:
+            with self.subTest(step=step, how=how):
+                self.scenario(**{step: how})
+                rc, out, err = self.gate()
+                self.assertFailedNotPassed(rc, out)
+                self.assertRegex(out, rf"\n  {step} +FAILED ", out)
+
+    def test_a_failed_test_is_named_in_the_verdict(self):
+        self.scenario(workspace="fail")
+        rc, out, _ = self.gate()
+        self.assertFailedNotPassed(rc, out)
+        self.assertIn("failed: link::device::live::press_tests::a_press_is_kept, link::host::tests::the_judge_waits", out)
+        self.scenario(harness="fail")
+        rc, out, _ = self.gate()
+        self.assertFailedNotPassed(rc, out)
+        self.assertIn("harness 3 devices, seed 512345", out)
+
+    def test_a_failed_locked_build_stops_the_gate(self):
+        self.scenario(locked="crash")
+        rc, out, _ = self.gate()
+        self.assertFailedNotPassed(rc, out)
+        self.assertIn("error[E0425]", out)
+        self.assertEqual(out.count("not run (the locked build failed)"), 3, out)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_a_hung_step_is_stopped_at_its_time_limit(self):
+        self.scenario(workspace="hang")
+        t0 = time.time()
+        rc, out, _ = self.gate(NEXUS_GATE_STEP_TIMEOUT="2")
+        self.assertLess(time.time() - t0, 30)
+        self.assertFailedNotPassed(rc, out)
+        self.assertIn("stopped at its time limit (2s)", out)
+        with open(os.path.join(self.home, "docker.log")) as f:
+            self.assertRegex(f.read(), r"^kill nexus-gate-gatetest-[0-9a-f]{8}-\d{6}-workspace$")
+
+    def test_a_later_failed_gate_replaces_an_earlier_pass_receipt(self):
+        rc, _, _ = self.gate()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.receipt()["verdict"], "PASS")
+        time.sleep(1.1)  # run folders are named to the second
+        self.scenario(msvc="fail")
+        rc, out, _ = self.gate()
+        self.assertFailedNotPassed(rc, out)
+
+    def test_a_change_during_the_run_voids_it(self):
+        self.scenario(touch="workspace")
+        rc, out, _ = self.gate()
+        self.assertEqual(rc, 1, out + self.last_err)
+        self.assertTrue(out.startswith("GATE INVALID"), out)
+        self.assertIn("VOID: the tree changed during the run", out)
+        self.assertEqual(self.receipt()["verdict"], "INVALID")
+
+    def test_no_build_turn_is_no_verdict_and_no_receipt(self):
+        open(os.path.join(self.home, "no-turn"), "w").close()
+        rc, out, _ = self.gate()
+        self.assertEqual(rc, 75, out)
+        self.assertTrue(out.startswith("GATE NOT RUN"), out)
+        self.assertIsNone(self.receipt())
+
+    def test_a_dirty_tree_is_refused(self):
+        open(os.path.join(self.tree, "untracked"), "w").close()
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 2)
+        self.assertIn("changes or untracked files", err)
+        self.assertFalse(os.path.exists(os.path.join(self.gates, "runs")))
+        self.assertEqual(self.calls(), [])
+
+    def test_no_slice_is_refused(self):
+        rc, _, err = self.gate(NEXUS_SLICE="")
+        self.assertEqual(rc, 2)
+        self.assertIn("NEXUS_SLICE is not set", err)
+
+    def test_the_gate_dying_inside_its_turn_is_failed(self):
+        # The turn ends with no steps written at all (the inner gate crashed).
+        self.write(self.turn, "#!/usr/bin/env bash\nexit 1\n")
+        rc, out, _ = self.gate()
+        self.assertFailedNotPassed(rc, out)
+        self.assertEqual(out.count("NOT RUN (the gate stopped early"), 4, out)
+
+
+class Rounds(Gate):
+    def test_a_round_runs_its_filters_the_workspace_and_4000_harness_runs(self):
+        rc, out, err = self.gate("--round", "press_tests,link::host")
+        self.assertEqual(rc, 0, out + err)
+        self.assertTrue(out.startswith("GATE PASSED  round gate (press_tests,link::host), windows"), out)
+        self.assertIn("4000 of 4000 runs", out)
+        calls = self.calls()
+        self.assertEqual(calls[0], "cargo test --locked --workspace --no-fail-fast -- press_tests link::host")
+        self.assertEqual(calls[1], "cargo test --locked --workspace --no-fail-fast")
+        self.assertTrue(calls[2].startswith("cargo test --profile harness"))
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.receipt("round")["verdict"], "PASS")
+        self.assertIsNone(self.receipt("full"), "a round never leaves a full receipt")
+
+    def test_a_round_whose_filters_match_nothing_fails(self):
+        self.scenario(named="zero")
+        rc, out, _ = self.gate("--round", "no_such_test")
+        self.assertFailedNotPassed(rc, out, "round")
+        self.assertIn("no test matched the filters", out)
+
+    def test_a_failed_round_step_is_never_passed(self):
+        for step, how in [("named", "fail"), ("workspace", "lie"), ("harness", "short")]:
+            with self.subTest(step=step, how=how):
+                self.scenario(**{step: how})
+                rc, out, _ = self.gate("--round", "a")
+                self.assertFailedNotPassed(rc, out, "round")
+
+    def test_round_filters_are_checked(self):
+        rc, _, err = self.gate("--round", "a b")
+        self.assertEqual(rc, 2)
+        self.assertIn("no spaces", err)
+
+
+class Detached(Gate):
+    def test_a_killed_client_leaves_the_gate_running_and_wait_comes_back_to_it(self):
+        self.scenario(workspace="slow", sleep="3")
+        client = subprocess.Popen(["bash", os.path.join(self.tree, "scripts", "gate")], cwd=self.tree,
+                                  env=self.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
+        runs = os.path.join(self.gates, "runs")
+        for _ in range(100):
+            found = [d for d in os.listdir(runs)] if os.path.isdir(runs) else []
+            if found and os.path.exists(os.path.join(runs, found[0], "started")):
+                break
+            time.sleep(0.1)
+        os.killpg(client.pid, signal.SIGKILL)  # the client we started, by its own handle
+        client.wait()
+        self.assertFalse(os.path.exists(os.path.join(runs, found[0], "verdict.txt")), "still running")
+        rc, out, _ = self.gate("--wait", self.commit[:10])
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("GATE PASSED"), out)
+
+    def test_wait_says_a_failed_gate_failed(self):
+        self.scenario(harness="fail")
+        rc, _, err = self.gate("--detach")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("scripts/gate --wait " + self.commit[:12], err)
+        rc, out, _ = self.gate("--wait")
+        self.assertFailedNotPassed(rc, out)
+
+    def test_wait_with_no_gate_is_refused(self):
+        rc, _, err = self.gate("--wait")
+        self.assertEqual(rc, 2)
+        self.assertIn("no Windows gate has run", err)
+
+
+@unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(
+    ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0, "no user systemd here")
+class InASystemdUnit(Gate):
+    systemd = True
+
+    def test_the_gate_runs_in_its_own_user_unit(self):
+        rc, out, err = self.gate()
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("started in systemd unit nexus-gate-gatetest-", err)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

@@ -83,6 +83,15 @@ codegen-units = 1
 strip = true
 panic = "abort"
 
+# The randomized one-host harness (scripts/gate's harness step): optimized like release, but
+# without LTO and with 16 codegen units, so the compile before the 40,000 runs is a fraction of
+# a release one (pipeline review R5). It never builds anything that ships; its output is in
+# target/harness, apart from release's.
+[profile.harness]
+inherits = "release"
+lto = false
+codegen-units = 16
+
 # Debug builds keep line tables only: a panic's backtrace still names file and line, and a
 # debug copy is a fraction of the size (full debug info was most of a 1 GB copy). Tests build
 # with this too ([profile.test] inherits [profile.dev]); release is untouched.
