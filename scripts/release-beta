@@ -10,6 +10,11 @@
 #               so, before the notes file; anything else is refused.
 # The beta is built in its own checkout of the pushed commit (target/release-beta-checkout,
 # kept between runs so the next build is quicker), never from files that may be edited.
+# scripts/check and the workspace tests are not run again when scripts/gate's full gate passed
+# on exactly this commit: its receipt, ~/.cache/nexus-music-android/gates/receipts/
+# <full commit>.windows.full, says so (repo=windows, commit=<this commit>, mode=full,
+# verdict=PASS, each once). Any other receipt, or none, and they run as before. The release
+# build itself, the installer and every check on what was built run either way.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$(pwd)"
@@ -59,6 +64,19 @@ version="$(git show "$commit:Cargo.toml" | grep -m1 '^version' | cut -d'"' -f2)"
   || fail "The version in Cargo.toml ($version) isn't three plain numbers, so the updater would pass it over."
 tag="v$version"
 
+# The full gate's receipt for exactly this commit (scripts/gate). Its location is fixed.
+receipt="$HOME/.cache/nexus-music-android/gates/receipts/$commit.windows.full"
+gate_passed=""
+once() { [ "$(grep -c "^$1=" "$receipt")" = 1 ] && grep -qx "$1=$2" "$receipt"; }
+if [ ! -f "$receipt" ]; then
+  gate_said="No receipt of a full gate on $commit ($receipt): scripts/check and the workspace tests run."
+elif once repo windows && once commit "$commit" && once mode full && once verdict PASS; then
+  gate_passed=1
+  gate_said="The full gate passed on exactly $commit ($receipt): scripts/check and the workspace tests are not run again."
+else
+  gate_said="The receipt $receipt does not show a passed full gate on exactly $commit: scripts/check and the workspace tests run."
+fi
+
 # The branch itself (refs/heads/), never a tag of the same name.
 heads="$(git ls-remote origin "refs/heads/$branch")" || fail "Couldn't ask GitHub for its branches. Nothing was published."
 pushed="$(awk -v ref="refs/heads/$branch" '$2 == ref { print $1 }' <<<"$heads")"
@@ -105,9 +123,12 @@ publish=(gh release create "$tag" "${files[@]}" --repo "$repo" --verify-tag --pr
   --title "$title" --notes-file "$notes")
 if [ -n "$dry" ]; then
   echo "All checks passed for $version at $commit on $branch (highest published: ${highest:-none})."
+  echo "$gate_said"
   echo "Would now, in $checkout at $commit, run:"
-  echo "  scripts/check"
-  echo "  scripts/dx cargo test --workspace --quiet"
+  if [ -z "$gate_passed" ]; then
+    echo "  scripts/check"
+    echo "  scripts/dx cargo test --workspace --quiet"
+  fi
   echo "  DX_DOCKER_ARGS=\"-e NEXUS_BUILD_CHANNEL=beta\" ${package[*]}"
   echo "The build: $kind."
   echo "then claim the tag (only if GitHub has none) and publish:"
@@ -130,11 +151,15 @@ built_from() {
 }
 built_from || fail "The build's checkout isn't $commit as committed. Nothing was published."
 
-# Nothing is published that doesn't build cleanly and pass its tests.
+# Nothing is published that doesn't build cleanly and pass its tests (here, or in the full gate
+# on this very commit).
+echo "$gate_said"
 (
   cd "$checkout"
-  scripts/check
-  scripts/dx cargo test --workspace --quiet
+  if [ -z "$gate_passed" ]; then
+    scripts/check
+    scripts/dx cargo test --workspace --quiet
+  fi
   # The build says it is a beta (About shows "(beta)" after the version).
   # The build is switched on only when asked (--one-host); it then says so at start.
   DX_DOCKER_ARGS="${DX_DOCKER_ARGS:-} -e NEXUS_BUILD_CHANNEL=beta" "${package[@]}"
