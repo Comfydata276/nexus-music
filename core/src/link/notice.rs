@@ -136,10 +136,75 @@ impl Said {
     }
 }
 
-/// F16 closing round (S2): whether `said` may take the place of a notice shown elsewhere (a
-/// toast), given whether that one is kept until read: only one with a reason replaces it.
-pub fn replaces(shown_kept: bool, said: &Said) -> bool {
-    !shown_kept || said.reason.is_some()
+/// Whether `words` say this device now plays (core's "Playing here. …", `words::took` and
+/// its kin): news that ends any notice about a press for it.
+pub fn says_playing_here(words: &str) -> bool {
+    words.starts_with("Playing here.")
+}
+
+/// F16 second closing round (M2, M4): the link's press notice kept until it is read, and the
+/// notices that came while it was shown. One place decides; the app only shows.
+///
+/// A notice with a reason is kept: no timer removes it. It goes only by being read (the app
+/// says what counts: Connect closed after it was shown there, a press on it, the next press),
+/// or by a later notice with a reason about the same device, or by words saying this device
+/// now plays. Any other notice that comes meanwhile is not lost and does not take its place:
+/// it waits, and when the kept one goes, every waiting notice is shown as one, in the order
+/// they came (kept in its turn if any of them has a reason).
+#[derive(Debug, Default)]
+pub struct KeptNotice {
+    shown: Option<Said>,
+    waiting: Vec<Said>,
+}
+
+impl KeptNotice {
+    /// `said` arrives. Some(notice): show it now (it is `said`, or `said` after those that were
+    /// waiting, when it takes the kept one's place). None: it waits behind the kept one.
+    pub fn arrive(&mut self, said: &Said) -> Option<Said> {
+        if let Some(kept) = &self.shown {
+            let same_device = said.reason.is_some() && said.about.is_some() && said.about == kept.about;
+            if !same_device && !says_playing_here(&said.words) {
+                self.waiting.push(said.clone());
+                return None;
+            }
+        }
+        let mut all = std::mem::take(&mut self.waiting);
+        all.push(said.clone());
+        let show = joined(all);
+        self.shown = show.reason.is_some().then(|| show.clone());
+        Some(show)
+    }
+
+    /// The kept notice was read. Some(notice): the ones that waited, as one, to show now.
+    pub fn read(&mut self) -> Option<Said> {
+        self.shown.take()?;
+        if self.waiting.is_empty() {
+            return None;
+        }
+        let show = joined(std::mem::take(&mut self.waiting));
+        self.shown = show.reason.is_some().then(|| show.clone());
+        Some(show)
+    }
+
+    /// The notice kept until read, if one is shown.
+    pub fn kept(&self) -> Option<&Said> {
+        self.shown.as_ref()
+    }
+
+    /// A change of account: nothing said under the last one is shown under the next.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Notices shown as one: their words in the order they came; the last with a reason gives the
+/// reason and the device (so the whole is kept until read if any part is).
+fn joined(all: Vec<Said>) -> Said {
+    let reasoned = all.iter().rposition(|said| said.reason.is_some()).unwrap_or(all.len() - 1);
+    let words = all.iter().map(|said| said.words.as_str()).collect::<Vec<_>>().join(" ");
+    let mut show = all[reasoned].clone();
+    show.words = words;
+    show
 }
 
 /// Whether `words` are core's "Moving what's playing to <device>…".
@@ -247,12 +312,27 @@ impl Notes {
             return NoteDo::Clear;
         }
         note.seen = true;
+        if note.keep_until_read {
+            // Kept until read (F16 M2): shown now, and no timer is to end it.
+            return NoteDo::Timer(None);
+        }
         NoteDo::Timer(Some((note.serial, reading_ms(words))))
     }
 
-    /// The timer of notice `serial` ran out.
+    /// The timer of notice `serial` ran out. A notice kept until read stays (F16 M2).
     pub fn ran_out(&mut self, serial: u64) -> NoteDo {
-        if self.note.as_ref().is_some_and(|note| note.serial == serial) {
+        if self.note.as_ref().is_some_and(|note| note.serial == serial && !note.keep_until_read) {
+            self.note = None;
+            NoteDo::Clear
+        } else {
+            NoteDo::Keep
+        }
+    }
+
+    /// The list was closed. A notice kept until read that it showed has been read (F16 M2):
+    /// it goes. Any other is left for `opened` and its timer, as before.
+    pub fn closed(&mut self) -> NoteDo {
+        if self.note.as_ref().is_some_and(|note| note.keep_until_read && note.seen) {
             self.note = None;
             NoteDo::Clear
         } else {
@@ -263,14 +343,6 @@ impl Notes {
     /// F16 closing round (S2): whether the notice shown is one kept until it is read.
     pub fn holds_until_read(&self) -> bool {
         self.note.as_ref().is_some_and(|note| note.keep_until_read)
-    }
-
-    /// F16 closing round (S2): whether `said` may take the place of the notice shown. A notice
-    /// kept until read (a press's outcome with its reason) is never replaced by a plain one: a
-    /// plain one said after it, in the same batch or a later one, would take it away at the
-    /// next repaint. Another with a reason replaces it (the later outcome is the news).
-    pub fn may_replace(&self, said: &Said) -> bool {
-        replaces(self.holds_until_read(), said)
     }
 
     /// A press outcome records what happened and remains true if the player moves.
@@ -309,29 +381,97 @@ impl Notes {
 /// answers, so the old and the new behaviour agree.
 #[cfg(test)]
 mod tests {
-    /// F16 closing round (S2): a notice kept until read is never replaced by a plain one; one
-    /// with a reason replaces it; a plain notice not kept is replaced by anything.
+    /// F16 second closing round (M2): a notice kept until read is not removed by a timer. Its
+    /// reading time runs out and it stays; it goes when it has been read (Connect opened again
+    /// after it was shown there) or is taken by a press.
     #[test]
-    fn a_notice_kept_until_read_is_not_replaced_by_a_plain_one() {
+    fn a_notice_kept_until_read_outlasts_its_reading_time() {
         let mut notes = Notes::default();
-        let mut kept = Said::plain("Couldn't get the queue from Pocket in time, so nothing was moved. It may still be playing.");
-        kept.reason = Some(Reason::here("timed-out"));
-        let plain = Said::plain("1 queued press wasn't sent to Pocket.");
-        assert!(notes.may_replace(&plain), "nothing shown");
-        notes.say_said(&plain, [], ("", false), true, 0);
-        assert!(!notes.holds_until_read());
-        assert!(notes.may_replace(&kept) && notes.may_replace(&plain), "a plain notice is replaced by anything");
-        notes.say_said(&kept, [], ("", false), true, 10);
+        let mut kept = Said::plain("Pocket can't be reached, so nothing was moved.");
+        kept.reason = Some(Reason::here("not-live"));
+        let NoteDo::Timer(Some((serial, _))) = notes.say_said(&kept, [], ("", false), true, 0) else { panic!("a timer") };
         notes.keep_until_read();
+        assert_eq!(notes.ran_out(serial), NoteDo::Keep, "kept: the timer alone does not remove it");
         assert!(notes.holds_until_read());
-        assert!(!notes.may_replace(&plain), "kept until read: not replaced by a plain one");
-        assert!(notes.may_replace(&kept), "replaced by a later one with a reason");
-        assert!(!replaces(true, &plain) && replaces(true, &kept) && replaces(false, &plain));
-        notes.clear();
-        assert!(notes.may_replace(&plain), "once it has gone (read, or taken by a press)");
+        assert_eq!(notes.opened(&kept.words), NoteDo::Clear, "read: shown, Connect closed, opened again");
+        notes.say_said(&kept, [], ("", false), false, 10);
+        notes.keep_until_read();
+        assert_eq!(notes.opened(&kept.words), NoteDo::Timer(None), "said while closed: shown now, no timer to end it");
+        assert_eq!(notes.clear(), NoteDo::Clear, "a press takes it");
     }
 
-    /// C36 review M3: a device's name with a quote or a newline stays inside one line.
+    /// F16 second closing round (M4): no outcome is dropped. A notice kept until read is not
+    /// replaced by a plain one, nor by one with a reason about another device: they wait, and
+    /// show as one when it is read. Three arriving: the kept one, then the other two together.
+    #[test]
+    fn a_kept_notice_holds_the_others_and_they_show_together_when_it_is_read() {
+        let pocket = DeviceId::new(2).unwrap();
+        let study = DeviceId::new(3).unwrap();
+        let mut kept = Said::plain("Pocket can't be reached, so nothing was moved.");
+        kept.reason = Some(Reason::here("not-live"));
+        kept.about = Some(pocket);
+        let plain = Said::plain("Next wasn't delivered.");
+        let mut other = Said::plain("Study PC can't be reached, so nothing was moved.");
+        other.reason = Some(Reason::here("not-live"));
+        other.about = Some(study);
+        let mut notices = KeptNotice::default();
+        assert_eq!(notices.arrive(&plain).as_ref(), Some(&plain), "nothing kept: shown at once");
+        assert!(notices.kept().is_none(), "a plain notice is not kept");
+        assert_eq!(notices.arrive(&kept).as_ref(), Some(&kept));
+        assert_eq!(notices.kept(), Some(&kept));
+        assert_eq!(notices.arrive(&plain), None, "a plain one waits");
+        assert_eq!(notices.arrive(&other), None, "one with a reason about another device waits");
+        assert_eq!(notices.kept(), Some(&kept), "the kept one is still shown");
+        let both = notices.read().expect("the two that waited");
+        assert_eq!(both.words, "Next wasn't delivered. Study PC can't be reached, so nothing was moved.");
+        assert_eq!((both.reason, both.about), (other.reason, other.about), "kept in its turn: it has a reason");
+        assert_eq!(notices.kept(), Some(&both));
+        assert_eq!(notices.read(), None, "read: nothing more");
+        assert!(notices.kept().is_none());
+        assert_eq!(notices.read(), None);
+    }
+
+    /// F16 second closing round (M2): a kept notice goes by a later one with a reason about the
+    /// same device, or by words saying this device now plays; what waited is shown with them.
+    #[test]
+    fn a_kept_notice_goes_for_news_of_the_same_device_or_of_playing_here() {
+        let pocket = DeviceId::new(2).unwrap();
+        let mut kept = Said::plain("Couldn't get the queue from Pocket in time, so nothing was moved. It may still be playing.");
+        kept.reason = Some(Reason::here("timed-out"));
+        kept.about = Some(pocket);
+        let mut later = Said::plain("Pocket can't be reached, so nothing was moved.");
+        later.reason = Some(Reason::server("device-gone"));
+        later.about = Some(pocket);
+        let plain = Said::plain("Next wasn't delivered.");
+        let mut notices = KeptNotice::default();
+        notices.arrive(&kept);
+        assert_eq!(notices.arrive(&later).as_ref(), Some(&later), "the same device, with a reason: replaces it");
+        assert_eq!(notices.arrive(&plain), None);
+        let playing = Said::plain("Playing here. Pocket is paused.");
+        let shown = notices.arrive(&playing).expect("this device plays now");
+        assert_eq!(shown.words, "Next wasn't delivered. Playing here. Pocket is paused.");
+        assert!(notices.kept().is_none(), "nothing kept: it is read for its time");
+        assert!(says_playing_here(&words::took(crate::link::steer::Outcome::Done, "Pocket")));
+        notices.arrive(&kept);
+        notices.clear();
+        assert!(notices.kept().is_none() && notices.read().is_none(), "a change of account leaves nothing");
+    }
+
+    /// F16 second closing round (M2): Connect closed after it showed a kept notice: read.
+    #[test]
+    fn a_kept_notice_shown_in_the_list_is_read_when_the_list_closes() {
+        let mut notes = Notes::default();
+        let mut kept = Said::plain("Pocket can't be reached, so nothing was moved.");
+        kept.reason = Some(Reason::here("not-live"));
+        notes.say_said(&kept, [], ("", false), false, 0);
+        notes.keep_until_read();
+        assert_eq!(notes.closed(), NoteDo::Keep, "said while closed: not yet read");
+        notes.opened(&kept.words);
+        assert_eq!(notes.closed(), NoteDo::Clear, "shown, then closed: read");
+        notes.say_said(&Said::plain("Moved."), [], ("", false), true, 0);
+        assert_eq!(notes.closed(), NoteDo::Keep, "a notice not kept is left to its timer");
+    }
+
     #[test]
     fn a_refusal_line_is_one_line_whatever_the_name() {
         let mut said = Said::plain("x");

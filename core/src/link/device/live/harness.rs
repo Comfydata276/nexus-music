@@ -581,6 +581,8 @@ impl World {
         let notices: Vec<crate::link::notice::Said> = effects.iter().filter_map(|effect| match effect {
             LiveEffect::Say(words) => Some(self.devs[i].device.said(words)),
             LiveEffect::PressNotice(said) => Some(said.clone()),
+            // (Said as the line closed, kept to the account: F16 M3.)
+            LiveEffect::ScopedRefusal(refusal) => Some(refusal.said.clone()),
             _ => None,
         }).collect();
         // (Refused with no peer, the host shown but not reachable: a notice about any device.)
@@ -981,6 +983,10 @@ impl World {
                         actions.push(DeliverReady(i));
                     }
                     actions.push(Close(i));
+                    // F16 M3: a line closing while a take waits, more often than by chance.
+                    if dev.device.take_waiting() {
+                        actions.push(Close(i));
+                    }
                     actions.push(Flap(i));
                     if sock.judging && !sock.stuck {
                         if sock.owed && sock.granted.is_none() {
@@ -2096,6 +2102,25 @@ fn f16_two_takes_ended_by_the_host_leaving_say_it_once() {
     for action in [TryStart(1), Take(0), FNext(0), Take(0), Close(1), Rest] {
         world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
     }
+}
+
+/// F16 second closing round (M3): the PC's own line closes while its take waits behind its own
+/// press: the take ends in that batch, refused and announced, with one notice with its reason,
+/// kept to the account.
+#[test]
+fn f16_a_take_waiting_as_the_line_closes_ends_with_its_notice() {
+    use Action::*;
+    let mut world = World::new(2);
+    // (Gate seed 36, two devices, as the harness shortened it when this path was broken on
+    // purpose: the take waits behind the PC's own Play, on a line that is ready.)
+    for action in [Press(1), TryStart(1), FPlay(0), Take(0), DeliverPeer(0, 1), DeliverPeer(1, 0)] {
+        world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
+    }
+    assert!(world.devs[0].device.take_waiting() && world.devs[0].sock.as_ref().is_some_and(|sock| sock.ready), "the take waits");
+    for action in [Close(0), Rest] {
+        world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
+    }
+    assert!(!world.devs[0].device.take_waiting());
 }
 
 /// F16 closing round (gate seed 111519): the same with both takes' time running out together.

@@ -864,6 +864,11 @@ struct Pull {
 }
 
 impl Pull {
+    /// The bounded take this pull is, if it is one: its press nonce (F16 rule 5).
+    fn take(&self) -> Option<Nonce> {
+        self.wait_until.map(|_| self.id.nonce)
+    }
+
     fn until_ms(&self) -> u64 {
         self.wait_until.unwrap_or_else(|| self.pressed_ms.saturating_add(MOVE_MS))
     }
@@ -921,6 +926,9 @@ pub struct LiveDevice {
     /// What was said, with its kind, its device and its reason, newest last (C36): the app asks
     /// for it with [`LiveDevice::said`]. A few are kept.
     said: std::cell::RefCell<VecDeque<crate::link::notice::Said>>,
+    /// F16 second closing round (rule 5): the bounded takes whose end has been said, newest
+    /// last; `say_take_end` says each once. A few are kept (one take is alive at a time).
+    takes_told: std::cell::RefCell<VecDeque<Nonce>>,
     // Retired recovery outcomes stay with their account until they can be delivered.
     retired_refusals: VecDeque<ScopedRefusal>,
     queue_versions: Option<QueueVersions>,
@@ -942,6 +950,8 @@ const MOST_WAITING_STEPS: usize = 20 * (MOVE_MS as usize / 1_000);
 /// How many recorded notices are kept for the app to ask for (C36).
 const SAID_KEPT: usize = 8;
 const REFUSALS_KEPT: usize = 8;
+/// How many bounded takes' ends are remembered as said (F16 rule 5).
+const TAKES_TOLD_KEPT: usize = 8;
 // A turn can retire the old roster: up to MOST_PRESSED queued presses and one
 // choice read per remote place, plus the new press being handled by the turn.
 const PRESS_OUTCOME_LIMIT: usize = (line::MAX_PLACES - 1) * (MOST_PRESSED + 1) + 1;
@@ -1043,7 +1053,7 @@ impl LiveDevice {
             here, rule: Rule::default(), session: None, newest_line: None,
             selection: None, pending: None, adoption: None, pull: None,
             loaded_pull: None, mark: None, last_mark: 0,
-            mode: Mode::Steer, host: None, said: Default::default(), retired_refusals: VecDeque::new(), press_outcomes: PressOutcomes::default(), look_clock_ms: 0, applied_serial: None, player_sample: 0, player_bits: 0,
+            mode: Mode::Steer, host: None, said: Default::default(), takes_told: Default::default(), retired_refusals: VecDeque::new(), press_outcomes: PressOutcomes::default(), look_clock_ms: 0, applied_serial: None, player_sample: 0, player_bits: 0,
             volume_steps: false, step_credit_ms: 0, queue_versions: None,
         }
     }
@@ -1200,6 +1210,9 @@ impl LiveDevice {
             }
         }
         self.discard_unreachable(now_ms, &mut out);
+        // F16 M3: a take waiting as the line closes ends now, in this batch, refused with its
+        // one notice, scoped to the account (never shown to another after the next sign-in).
+        self.say_ended_takes(true, &mut out);
         // A close can overtake its replacement's Ready: the line retired is the session's,
         // which is the one the host rule holds (review MUST 2).
         for closed in retired.into_iter().chain(std::iter::once(line)) {
@@ -1236,7 +1249,7 @@ impl LiveDevice {
             self.retire_peer(LivePeer { line, place, device: peer.device }, peer, &mut out);
         }
         self.discard_unreachable(now_ms, &mut out);
-        self.say_ended_takes(&mut out);
+        self.say_ended_takes(false, &mut out);
         out
     }
 
@@ -1297,14 +1310,15 @@ impl LiveDevice {
         if self.pull.as_ref().is_some_and(|pull| self.peer(pull.id.peer).is_none())
             && let Some(pull) = self.pull.take()
         {
-            self.say_pull_end(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true), pull.wait_until.is_some(),
+            self.say_take_end(pull.take(), None, Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true),
                 pull.id.peer.device, &pull.name, crate::link::notice::Reason::server("device-gone"), out);
         }
         if self.loaded_pull.as_ref().is_some_and(|pull| self.peer(pull.pull.id.peer).is_none())
             && let Some(pull) = self.loaded_pull.take()
         {
             self.rule.done(pull.waiting);
-            out.push(self.say_move(words::pull_line_lost(&pull.pull.name), Some(pull.pull.id.peer.device), &pull.pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
+            self.say_take_end(pull.pull.take(), None, words::pull_line_lost(&pull.pull.name), pull.pull.id.peer.device,
+                &pull.pull.name, crate::link::notice::Reason::server("device-gone"), out);
         }
         if self.mark.as_ref().is_some_and(|mark| self.peer(mark.handoff.id().peer).is_none())
             && let Some(mark) = self.mark.take()
@@ -2505,27 +2519,32 @@ impl LiveDevice {
         let name = peer.name.clone();
         for nonce in expired {
             self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::Expired, true));
-        }
-        self.say_take_end(words::take_timed_out(&name), target.device, &name,
-            crate::link::notice::Reason::here("timed-out"), out);
-    }
-
-    /// How a take's pull ended: a bounded take's end said once (`say_take_end`), any other as
-    /// it always was.
-    fn say_pull_end(&self, words: String, bounded: bool, about: DeviceId, name: &str, why: crate::link::notice::Reason,
-        out: &mut Vec<LiveEffect>) {
-        if bounded {
-            self.say_take_end(words, about, name, why, out);
-        } else {
-            self.say_about(words, about, name, Some(why), out);
+            self.say_take_end(Some(nonce), None, words::take_timed_out(&name), target.device, &name,
+                crate::link::notice::Reason::here("timed-out"), out);
         }
     }
 
-    /// A bounded take's end, said once: the same words already said in this batch (an earlier
-    /// take of the same host, sent and ended with it) speak for this press too.
-    fn say_take_end(&self, words: String, about: DeviceId, name: &str, why: crate::link::notice::Reason, out: &mut Vec<LiveEffect>) {
-        if !out.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if *said == words)) {
-            self.say_about(words, about, name, Some(why), out);
+    /// F16 second closing round (rule 5): how a take ended, said here and only here. `take`:
+    /// the bounded take's press nonce ("This computer" on a one-host PC), whose end is said
+    /// once, whichever way it ended (waiting, sent, loading or loaded); None for a take with no
+    /// bound, said as it always was. `scope`: the line it was pressed on, when said as that line closes, so kept to the account
+    /// it was pressed under, as retired refusals are (never shown to another).
+    #[allow(clippy::too_many_arguments)]
+    fn say_take_end(&self, take: Option<Nonce>, scope: Option<LineId>, words: String, about: DeviceId, name: &str,
+        why: crate::link::notice::Reason, out: &mut Vec<LiveEffect>) {
+        if let Some(take) = take {
+            let mut told = self.takes_told.borrow_mut();
+            if told.contains(&take) {
+                return;
+            }
+            if told.len() == TAKES_TOLD_KEPT {
+                told.pop_front();
+            }
+            told.push_back(take);
+        }
+        match scope {
+            Some(line) => out.push(LiveEffect::ScopedRefusal(scoped_refusal(line, about, name, &words, Some(why)))),
+            None => self.say_about(words, about, name, Some(why), out),
         }
     }
 
@@ -2533,7 +2552,7 @@ impl LiveDevice {
     /// elsewhere, or cannot take part are refused here, each with one notice that says why and
     /// keeps its reason (so it stays until read), and never in the plain count. One that ended
     /// because this computer is the host now is replaced by that, without words.
-    fn say_ended_takes(&mut self, out: &mut Vec<LiveEffect>) {
+    fn say_ended_takes(&mut self, scoped: bool, out: &mut Vec<LiveEffect>) {
         use crate::link::notice::Reason;
         for take in std::mem::take(&mut self.press_outcomes.ended_takes) {
             let (reason, said) = match take.end {
@@ -2551,7 +2570,7 @@ impl LiveDevice {
             };
             self.press_outcomes.push(peer_press_refused(take.target, take.nonce, reason, true));
             if let Some((words, why)) = said {
-                self.say_take_end(words, take.target.device, &take.name, why, out);
+                self.say_take_end(Some(take.nonce), scoped.then_some(take.target.line), words, take.target.device, &take.name, why, out);
             }
         }
     }
@@ -2588,7 +2607,7 @@ impl LiveDevice {
         let Some((peer, outcomes)) = self.peer_with_outcomes(target) else { return };
         if !live {
             Self::drop_waiting_for(peer, Some(out), Reply::NotDelivered, outcomes, target, PressRefusalReason::SelectionChanged, TakeEnd::NotLive);
-            self.say_ended_takes(out);
+            self.say_ended_takes(false, out);
             return;
         }
         peer.expire_steps(outcomes, target, turn.now_ms);
@@ -2604,7 +2623,7 @@ impl LiveDevice {
                 let theirs = heard.state.speaks;
                 peer.end_takes(target, TakeEnd::Incompatible(theirs), outcomes);
                 Self::drop_waiting_after_request(peer, out, Reply::Refused, outcomes, target, PressRefusalReason::IncompatiblePeer);
-                self.say_ended_takes(out);
+                self.say_ended_takes(false, out);
                 return;
             }
             if steer && let Some(press) = peer.pressed.front_mut() {
@@ -3270,10 +3289,33 @@ impl LiveDevice {
                 Some(crate::link::notice::Reason::here("not-live")), &mut out);
             return out;
         };
+        // F16 rule 5: one take at a time, so one notice per take. Pressed again while the take
+        // to this host is already under way (sent, loading or loaded), the press is that take:
+        // replaced by it, with no words of its own (its outcome speaks for both).
+        if self.bounded_take_under_way(target) {
+            self.record_press_refusal(Some(target), nonce, PressRefusalReason::Superseded, false);
+            return Vec::new();
+        }
         self.catch_up(turn);
         let player = self.player_version(turn.player.facts().queue_number);
         let wait_until = Some(turn.now_ms.saturating_add(crate::link::host::HELD_MS));
         self.enqueue(target, PressAction::PlayHere { player, wait_until }, None, nonce, turn)
+    }
+
+    /// Whether a bounded take waits to be sent (F16; the harness closes lines then).
+    #[cfg(test)]
+    pub(super) fn take_waiting(&self) -> bool {
+        self.session.iter().flat_map(|session| session.peers.values())
+            .any(|peer| peer.pressed.iter().any(|press| press.action.take_wait_until().is_some()))
+    }
+
+    /// Whether a bounded take from `target` is under way: its ask out, its queue loading, or
+    /// loaded and starting.
+    fn bounded_take_under_way(&self, target: LivePeer) -> bool {
+        self.peer(target).and_then(|peer| peer.look.as_ref())
+            .is_some_and(|sent| matches!(sent.purpose, Purpose::Pull { wait_until: Some(_), .. }))
+            || self.pull.as_ref().is_some_and(|pull| pull.id.peer == target && pull.take().is_some())
+            || self.loaded_pull.as_ref().is_some_and(|loaded| loaded.pull.id.peer == target && loaded.pull.take().is_some())
     }
 
     /// The next turn owed to a bounded take, whether waiting to send, sent, or loading.
@@ -3284,7 +3326,7 @@ impl LiveDevice {
                 .map(|sent| sent.until_ms),
         ].into_iter().flatten())
             .chain(self.pull.as_ref().and_then(|pull| pull.wait_until))
-            .chain((!self.press_outcomes.ended_takes.is_empty()).then_some(self.look_clock_ms))
+            .chain((self.session.is_some() && !self.press_outcomes.ended_takes.is_empty()).then_some(self.look_clock_ms))
             .min()
     }
 
@@ -3318,7 +3360,7 @@ impl LiveDevice {
             }
             self.unsent(sent, true, followers, &mut out);
         }
-        self.say_ended_takes(&mut out);
+        self.say_ended_takes(false, &mut out);
         self.resolve_dropped();
         out
     }
@@ -3359,7 +3401,7 @@ impl LiveDevice {
             }
             message
         };
-        let mut bounded_take = false;
+        let mut bounded_take = None;
         let note = match sent.purpose {
             Purpose::Give { name, sent, left, .. } => Some((words::gave(
                 if not_delivered { Gave::NotReached } else { Gave::Unknown }, &name, left, sent, self.here,
@@ -3369,7 +3411,7 @@ impl LiveDevice {
             Purpose::Pull { name, wait_until, .. } => {
                 let gone = not_delivered || self.peer(sent.id.peer).is_none()
                     || wait_until.is_some_and(|at| self.look_clock_ms < at);
-                bounded_take = wait_until.is_some();
+                bounded_take = wait_until.map(|_| sent.id.nonce);
                 Some((Self::pull_never_came(&name, wait_until.is_some(), gone), name))
             }
             Purpose::StopGiver { name, .. } => Some((words::took(outcome, &name), name)),
@@ -3397,7 +3439,7 @@ impl LiveDevice {
                 let refusal = scoped_refusal(target.line, target.device, &name, &note, Some(reason));
                 keep_scoped_refusal(&mut self.retired_refusals, refusal);
             } else {
-                self.say_pull_end(note, bounded_take, target.device, &name, reason, out);
+                self.say_take_end(bounded_take, None, note, target.device, &name, reason, out);
             }
         }
     }
@@ -4062,17 +4104,22 @@ impl LiveDevice {
         player: PlayerVersion, name: String, continuing: bool,
         state: Option<LiveState>, turn: &mut LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         self.catch_up(turn);
+        let take = wait_until.map(|_| id.nonce);
+        let device = id.peer.device;
         // (In one-host mode the selection is the host being followed, not a choice here.)
         if player != self.player_version(turn.player.facts().queue_number) || (self.selection.is_some() && !self.one_host_mode()) {
-            out.push(self.say_move(words::chosen_here_meanwhile(&name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::here("this-changed"))));
+            self.say_take_end(take, None, words::chosen_here_meanwhile(&name), device, &name, crate::link::notice::Reason::here("this-changed"), out);
             return;
         }
         let Some(mut state) = state else {
-            out.push(self.say_move(words::queue_never_came(&name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::device_state("no-state"))));
+            // (F16 rule 4: the host did answer; a bounded take says it sent no queue.)
+            let note = if take.is_some() { words::answered_without_queue(&name) } else { words::queue_never_came(&name) };
+            self.say_take_end(take, None, note, device, &name, crate::link::notice::Reason::device_state("no-state"), out);
             return;
         };
         if state.speaks != self.speaks() {
-            out.push(self.say_move(words::update_to_move(&name, state.speaks, self.here), Some(id.peer.device), &name, Some(crate::link::notice::Reason::here("needs-update"))));
+            self.say_take_end(take, None, words::update_to_move(&name, state.speaks, self.here), device, &name,
+                crate::link::notice::Reason::here("needs-update"), out);
             return;
         }
         if continuing && !state.playing {
@@ -4082,11 +4129,11 @@ impl LiveDevice {
         // One-host mode takes a paused host's music too, and holds it (4.7).
         if state.busy || (!state.playing && !self.one_host_mode()) {
             let cause = if state.busy { "busy" } else { "not-playing" };
-            out.push(self.say_move(words::cannot_get_playing_queue(&name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::device_state(cause))));
+            self.say_take_end(take, None, words::cannot_get_playing_queue(&name), device, &name, crate::link::notice::Reason::device_state(cause), out);
             return;
         }
         let Some(handed) = state.queue.take().filter(|handed| !handed.songs.is_empty()) else {
-            out.push(self.say_move(words::cannot_get_playing_queue(&name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::device_state("empty"))));
+            self.say_take_end(take, None, words::cannot_get_playing_queue(&name), device, &name, crate::link::notice::Reason::device_state("empty"), out);
             return;
         };
         let source = state.against;
@@ -4105,25 +4152,26 @@ impl LiveDevice {
         let Some(pull) = self.pull.take_if(|pull| pull.id == id) else { return out };
         self.catch_up(turn);
         let before = turn.player.facts().queue_number;
-        let device = Some(id.peer.device);
         if !self.authorized(id.peer, turn) || turn.now_ms >= pull.until_ms() {
             let gone = !self.authorized(id.peer, turn);
             let reason = if gone { crate::link::notice::Reason::server("device-gone") } else { crate::link::notice::Reason::here("too-late") };
-            self.say_pull_end(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), gone), pull.wait_until.is_some(),
+            self.say_take_end(pull.take(), None, Self::pull_never_came(&pull.name, pull.wait_until.is_some(), gone),
                 id.peer.device, &pull.name, reason, &mut out);
             return out;
         }
         if self.player_version(before) != pull.player || (self.selection.is_some() && !self.one_host_mode()) {
-            out.push(self.say_move(words::chosen_here_meanwhile(&pull.name), device, &pull.name, Some(crate::link::notice::Reason::here("this-changed"))));
+            self.say_take_end(pull.take(), None, words::chosen_here_meanwhile(&pull.name), id.peer.device, &pull.name,
+                crate::link::notice::Reason::here("this-changed"), &mut out);
             return out;
         }
         let (songs, begin) = known(library, &pull.handed.songs, 0, pull.handed.queued);
         if songs.is_empty() {
-            out.push(self.say_move(words::none_of_those_songs(&pull.name, self.here), device, &pull.name, Some(crate::link::notice::Reason::here("not-in-library"))));
+            self.say_take_end(pull.take(), None, words::none_of_those_songs(&pull.name, self.here), id.peer.device, &pull.name,
+                crate::link::notice::Reason::here("not-in-library"), &mut out);
             return out;
         }
         if !self.authorized(id.peer, turn) {
-            self.say_pull_end(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true), pull.wait_until.is_some(),
+            self.say_take_end(pull.take(), None, Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true),
                 id.peer.device, &pull.name, crate::link::notice::Reason::server("device-gone"), &mut out);
             return out;
         }
@@ -4136,7 +4184,8 @@ impl LiveDevice {
         turn.player.carry_out(&command, &Ready::Queue(songs, begin), Who::Here);
         let queue = turn.player.facts().queue_number;
         if queue == before {
-            out.push(self.say_move(words::could_not_load_here(&pull.name, self.here), device, &pull.name, Some(crate::link::notice::Reason::here("could-not-load"))));
+            self.say_take_end(pull.take(), None, words::could_not_load_here(&pull.name, self.here), id.peer.device, &pull.name,
+                crate::link::notice::Reason::here("could-not-load"), &mut out);
             return out;
         }
         if self.one_host_mode() {
@@ -4350,7 +4399,7 @@ impl LiveDevice {
             for id in takes {
                 self.expire_bounded_takes(id, now, &mut out);
             }
-            self.say_ended_takes(&mut out);
+            self.say_ended_takes(false, &mut out);
             // Closing a line does not tell us whether this account has signed out.
             // Keep its bounded outcomes until Ready identifies the active account.
             out.extend(self.retired_refusals.drain(..).map(LiveEffect::ScopedRefusal));
@@ -4364,7 +4413,7 @@ impl LiveDevice {
             self.abort_mark(mark, why, Some(turn), &mut out);
         }
         if let Some(pull) = self.pull.take_if(|pull| now >= pull.until_ms()) {
-            self.say_pull_end(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), false), pull.wait_until.is_some(),
+            self.say_take_end(pull.take(), None, Self::pull_never_came(&pull.name, pull.wait_until.is_some(), false),
                 pull.id.peer.device, &pull.name, crate::link::notice::Reason::here("too-late"), &mut out);
         }
 
@@ -4438,13 +4487,15 @@ impl LiveDevice {
         };
         let (Some(result), Some(loaded)) = (result, self.loaded_pull.take_if(|_| result.is_some())) else { return };
         self.rule.done(loaded.waiting);
+        let take = loaded.pull.take();
+        let (device, name) = (id.peer.device, loaded.pull.name.as_str());
         if !connected {
             let note = if facts.playing && facts.sounding_queue == Some(loaded.queue) {
-                words::took_and_linking_ended(&loaded.pull.name)
+                words::took_and_linking_ended(name)
             } else {
-                words::pull_line_lost(&loaded.pull.name)
+                words::pull_line_lost(name)
             };
-            out.push(self.say_move(note, Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::server("line-lost"))));
+            self.say_take_end(take, None, note, device, name, crate::link::notice::Reason::server("line-lost"), out);
             return;
         }
         match result {
@@ -4455,17 +4506,18 @@ impl LiveDevice {
                 if let Some((_, effect)) = nonce.and_then(|nonce| self.stage(id.peer, ask, nonce, Purpose::StopGiver { name: name.clone(), continuing }, turn).ok()) {
                     out.extend(effect);
                 } else {
-                    out.push(self.say_move(words::took(Outcome::Unknown, &name), Some(id.peer.device), &name, Some(crate::link::notice::Reason::here("not-sent"))));
+                    self.say_take_end(take, None, words::took(Outcome::Unknown, &name), device, &name, crate::link::notice::Reason::here("not-sent"), out);
                 }
             }
-            Took::ThisChanged => out.push(self.say_move(words::chosen_here_meanwhile(&loaded.pull.name), Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::here("this-changed")))),
+            Took::ThisChanged => self.say_take_end(take, None, words::chosen_here_meanwhile(name), device, name,
+                crate::link::notice::Reason::here("this-changed"), out),
             Took::NotStarted if facts.sounding_queue == Some(loaded.queue) => {
-                out.push(self.say_move(words::took_late(&loaded.pull.name), Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::here("started-late"))));
+                self.say_take_end(take, None, words::took_late(name), device, name, crate::link::notice::Reason::here("started-late"), out);
             }
             Took::NotStarted => {
                 self.pause_unsounded(id.peer, loaded.queue, turn);
                 let note = words::steering_take_did_not_start(&loaded.pull.name, self.here);
-                out.push(self.say_move(note, Some(id.peer.device), &loaded.pull.name, Some(crate::link::notice::Reason::here("did-not-start"))));
+                self.say_take_end(take, None, note, device, &loaded.pull.name, crate::link::notice::Reason::here("did-not-start"), out);
             }
         }
     }
@@ -4628,7 +4680,7 @@ impl LiveDevice {
             .chain(self.host_arriving_deadline())
             .chain(self.host_deadline())
             // F16: a bounded take ended where nothing could be said is refused on the next poll.
-            .chain((!self.press_outcomes.ended_takes.is_empty()).then_some(self.look_clock_ms))
+            .chain((self.session.is_some() && !self.press_outcomes.ended_takes.is_empty()).then_some(self.look_clock_ms))
             .min()
     }
 

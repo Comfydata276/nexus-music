@@ -416,6 +416,11 @@ pub fn pull_line_lost(name: &str) -> String {
     format!("Linking stopped before {name} could be told to pause. {name} may still be playing.")
 }
 
+/// F16 rule 4: the host answered the take's ask but sent no queue with it.
+pub fn answered_without_queue(name: &str) -> String {
+    format!("{name} answered without its queue, so nothing was moved. It may still be playing.")
+}
+
 pub fn cannot_get_playing_queue(name: &str) -> String {
     format!("{name} has no playing queue to move right now.")
 }
