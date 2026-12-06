@@ -73,6 +73,35 @@ def press(device, kind, label, action="drop", exact=True):
     return apply, undo
 
 
+def host_gone_after_take(seconds=1.5):
+    """F16: Windows' This computer is clicked, what the PC sends is held, and the phone (the
+    host) leaves the line `seconds` later (its app stopped): the take must end in words that
+    say the host can't be reached. The phone's app is started again afterwards."""
+    hold_apply, hold_undo = press("pc", "click", "Connect: This computer", "hold")
+
+    def apply(w, args):
+        hold_apply(w, args)
+        held = w.pc.hook
+
+        def hook(k, what):
+            answer = held(k, what)
+            if (w.run.controls / "hold-pc-up").exists() and not getattr(w, "_host_gone", None):
+                import threading
+                w._host_gone = threading.Timer(seconds, w.phone.stop_app)
+                w._host_gone.start()
+            return answer
+        w.pc.hook = hook
+
+    def undo(w, args):
+        hold_undo(w, args)
+        timer = getattr(w, "_host_gone", None)
+        if timer is not None:
+            timer.cancel()
+            w._host_gone = None
+            w.phone.launch()
+    return apply, undo
+
+
 def paused(part):
     """A stand-in container paused (a server that stops answering), then resumed."""
     def apply(w, args):
@@ -167,6 +196,9 @@ BREAKS = {
                           {"L15": "FAIL"}, *press("pc", "click", "Connect: sdk_gphone64_x86_64", "hold")),
     "takeback-held": Break("L16: Windows' This computer is clicked, and its message to the phone held back", ("L16",),
                            {"L16": "FAIL"}, *press("pc", "click", "Connect: This computer", "hold")),
+    "takeback-host-gone": Break("L16: Windows' This computer is clicked, its message to the phone held back, and "
+                                "the phone's app stopped 1.5 s later (the host leaves the line)", ("L16",),
+                                {"L16": "FAIL"}, *host_gone_after_take()),
     "pc-up-held": Break("L17 to L19: everything the PC sends on the live line is held back", ("L17", "L18", "L19"),
                         {"L17": "FAIL", "L18": "FAIL", "L19": "FAIL"}, *control("hold-pc-up"), armed=True),
     "phone-move-held": Break("L20: the phone's pick of This phone is pressed, and its message held back", ("L20",),
