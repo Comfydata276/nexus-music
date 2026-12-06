@@ -1327,8 +1327,8 @@ impl Controller {
                     move |client| {
                         let playlist = client.create_playlist(&name, &ids)?;
                         if let Some(observed) = &observed {
-                            observed.playlist("playlist_created", &playlist.id, Some(&name), None);
-                            observed.playlist_songs("playlist_songs_added", &playlist.id, Some(&name), ids.iter().map(String::as_str));
+                            observed.playlist(crate::journal::recap::PlaylistChange::Created, &playlist.id, Some(&name), None);
+                            observed.playlist_songs(crate::journal::recap::SongsChange::Added, &playlist.id, Some(&name), ids.iter().map(String::as_str));
                         }
                         Ok((playlist, ids))
                     },
@@ -1362,7 +1362,7 @@ impl Controller {
                     move |client| {
                         client.rename_playlist(&id, &name)?;
                         if let Some(observed) = &observed {
-                            observed.playlist("playlist_renamed", &id, Some(&name), prior_name.as_deref());
+                            observed.playlist(crate::journal::recap::PlaylistChange::Renamed, &id, Some(&name), prior_name.as_deref());
                         }
                         Ok(())
                     },
@@ -1390,7 +1390,7 @@ impl Controller {
             move |client| {
                 client.delete_playlist(&id)?;
                 if let Some(observed) = &observed {
-                    observed.playlist("playlist_deleted", &id, name.as_deref(), None);
+                    observed.playlist(crate::journal::recap::PlaylistChange::Deleted, &id, name.as_deref(), None);
                 }
                 Ok(())
             },
@@ -1466,7 +1466,7 @@ impl Controller {
             move |client| {
                 client.add_to_playlist(&playlist_id, &ids)?;
                 if let Some(observed) = &observed {
-                    observed.playlist_songs("playlist_songs_added", &playlist_id, known_name.as_deref(), ids.iter().map(String::as_str));
+                    observed.playlist_songs(crate::journal::recap::SongsChange::Added, &playlist_id, known_name.as_deref(), ids.iter().map(String::as_str));
                 }
                 Ok((playlist_id, ids))
             },

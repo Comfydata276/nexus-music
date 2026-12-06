@@ -725,11 +725,7 @@ impl Writer {
             while let Some((id, value)) = action.parts.front() {
                 if !current.recap.contains_action(*id) {
                     let sequence = self.next_sequence()?;
-                    let mut value = serde_json::json!({
-                        "id": id, "sequence": sequence, "at_ms": action.at, "event": value,
-                    });
-                    attach_local(&mut value, action.local.clone());
-                    let row = events::recap::Row::read(&serde_json::to_vec(&value).map_err(invalid)?).map_err(invalid)?;
+                    let row = events::recap::action_row(*id, sequence, action.at, &action.local, value).map_err(invalid)?;
                     if !append(&mut current.recap, scope.life, &row)? {
                         return Err(io::Error::other("could not confirm the action append"));
                     }
@@ -1916,6 +1912,25 @@ mod tests {
         let rows = recap_rows(&root, scope);
         assert_eq!(rows.iter().map(|row| row.id()).collect::<Vec<_>>(),
             [1, 2, 3].map(|id| EventId::from_bytes([id; 16])));
+    }
+
+    #[test]
+    fn an_action_row_is_written_byte_for_byte_as_the_shared_vector() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(48, 1, 1);
+        let mut writer = Writer::open(root.clone()).unwrap();
+        let press = EventId::from_hex("00112233445566778899aabbccddeeff").unwrap();
+        let local = events::recap::LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+        let mut action = ActionRows { at: 1_700_000_000_000, local, claim_before_writing: false,
+            parts: VecDeque::from([(press, serde_json::json!({"kind": "unlike", "target_kind": "album", "target_id": "al-1"}))]),
+        };
+        writer.write_action(scope, &mut action).unwrap();
+        let rows = recap_rows(&root, scope);
+        let row = rows.last().unwrap();
+        assert_eq!(row.original(), format!(concat!(r#"{{"at_ms":1700000000000,"event":{{"kind":"unlike","target_id":"al-1","#,
+            r#""target_kind":"album"}},"id":"00112233445566778899aabbccddeeff","#,
+            r#""local":{{"offset_min":600,"zone":"Australia/Brisbane"}},"sequence":{}}}"#), row.sequence()));
     }
 
     #[test]

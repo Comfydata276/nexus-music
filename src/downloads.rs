@@ -919,7 +919,7 @@ impl Controller {
                     downloads.batch_done += 1;
                     downloads.add(fetched.entry);
                     if first && let Some(observed) = crate::journal::ActionTime::now() {
-                        observed.record(serde_json::json!({"kind": "download_added", "song_id": id}));
+                        observed.download(true, id);
                     }
                 }
                 // A go that was cancelled finished anyway. Its file goes, if this go made it
@@ -1036,7 +1036,7 @@ impl Controller {
         if let Some(observed) = observed {
             for id in kept {
                 if !self.downloads.borrow().has(id) {
-                    observed.record(serde_json::json!({"kind": "download_removed", "song_id": id}));
+                    observed.download(false, id);
                 }
             }
         }

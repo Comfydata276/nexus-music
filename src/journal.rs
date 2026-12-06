@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) type SearchTicket = EventId;
 
-pub(crate) use events::{Began, Fault, FaultPlace, PlayedFrom, Sound, Stopped};
+pub(crate) use events::{Began, Fault, FaultPlace, PlayedFrom, Sound, Stopped, recap};
 
 mod reader;
 mod writer;
@@ -472,16 +472,14 @@ impl StarAction {
     }
 
     pub(crate) fn record(&self, kind: &str, id: &str, starred: bool, held: bool) {
-        let target_kind = match kind { "id" => "song", "albumId" => "album", _ => return };
+        let Some(target) = recap::LikeTarget::from_subsonic(kind) else { return };
         if self.state.compare_exchange(STAR_PENDING, STAR_OFFERED, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return;
         }
         let scope = self.time.scope;
         let rows = ActionRows {
             at: self.time.at, local: self.time.local.clone(), claim_before_writing: held,
-            parts: VecDeque::from([(self.time.id, serde_json::json!({
-                "kind": if starred { "like" } else { "unlike" }, "target_kind": target_kind, "target_id": id,
-            }))]),
+            parts: VecDeque::from([parts(recap::like(self.time.id, target, id, starred))]),
         };
         #[cfg(test)]
         if let Some((line, likes)) = tests::mailbox(scope) {
@@ -515,62 +513,27 @@ impl ActionTime {
         Some(Self { id, scope, at, local })
     }
 
-    pub(crate) fn playlist(&self, kind: &str, id: &str, name: Option<&str>, previous: Option<&str>) {
-        let mut action = serde_json::json!({ "kind": kind, "playlist_id": id });
-        if let Some(name) = name.and_then(action_label) { action["playlist_name"] = name.into(); }
-        if let Some(previous) = previous.and_then(action_label) { action["previous_name"] = previous.into(); }
-        self.record(action);
+    pub(crate) fn playlist(&self, change: recap::PlaylistChange, id: &str, name: Option<&str>, previous: Option<&str>) {
+        self.record_actions(vec![recap::playlist(self.id, change, id, name, previous)]);
     }
 
-    pub(crate) fn playlist_songs<'a>(&self, kind: &str, id: &str, name: Option<&str>, songs: impl IntoIterator<Item = &'a str>) {
-        let action_id = self.row_id(&serde_json::json!([kind, id]));
-        let mut chunks = Vec::new();
-        let mut chunk = Vec::new();
-        let mut bytes = 0;
-        for song in songs {
-            if song.is_empty() || song.len() > 200 || song.chars().any(char::is_control) { continue; }
-            let size = song.len() + song.bytes().filter(|b| matches!(b, b'"' | b'\\')).count() + 3;
-            if chunk.len() == 24 || bytes + size > 6400 {
-                chunks.push(std::mem::take(&mut chunk));
-                bytes = 0;
-            }
-            chunk.push(song);
-            bytes += size;
-        }
-        if !chunk.is_empty() { chunks.push(chunk); }
-        let part_count = chunks.len();
-        let action_id = action_id.to_hex();
-        let name = name.and_then(action_label);
-        let actions = chunks.into_iter().enumerate().map(|(index, songs)| {
-            let mut action = serde_json::json!({
-                "kind": kind, "playlist_id": id, "song_ids": songs,
-                "action_id": action_id, "part": index + 1, "part_count": part_count,
-            });
-            if let Some(name) = &name { action["playlist_name"] = name.as_str().into(); }
-            action
-        }).collect();
-        self.record_actions(actions);
+    pub(crate) fn playlist_songs<'a>(
+        &self, change: recap::SongsChange, id: &str, name: Option<&str>, songs: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.record_actions(recap::playlist_songs(self.id, change, id, name, songs));
     }
 
-    pub(crate) fn record(&self, action: serde_json::Value) {
-        self.record_actions(vec![action]);
+    pub(crate) fn download(&self, added: bool, song_id: &str) {
+        self.record_actions(vec![recap::download(self.id, added, song_id)]);
     }
 
-    fn record_actions(&self, actions: Vec<serde_json::Value>) {
+    pub(crate) fn offline_switched(&self, on: bool) {
+        self.record_actions(vec![recap::offline_switched(self.id, on)]);
+    }
+
+    fn record_actions(&self, actions: Vec<recap::ActionRow>) {
         if actions.is_empty() { return; }
-        let parts = actions.into_iter().map(|action| (self.row_id(&action), action)).collect();
-        self.offer(parts);
-    }
-
-    /// Allocate a stable row within the press. Imports and bulk edits can
-    /// produce several different facts under the same observation.
-    fn row_id(&self, row: &serde_json::Value) -> EventId {
-        use sha2::{Digest, Sha256};
-        let mut hash = Sha256::new();
-        hash.update(self.id.to_hex());
-        hash.update(row.to_string());
-        let bytes = hash.finalize();
-        EventId::from_bytes(bytes[..16].try_into().unwrap())
+        self.offer(actions.into_iter().map(parts).collect());
     }
 
     fn offer(&self, parts: VecDeque<(EventId, serde_json::Value)>) -> bool {
@@ -587,11 +550,8 @@ impl ActionTime {
 }
 
 
-fn action_label(label: &str) -> Option<String> {
-    let label = events::clean_display_text(label);
-    let end = label.char_indices().take_while(|(at, _)| *at < 200)
-        .last().map_or(0, |(at, ch)| if at + ch.len_utf8() <= 200 { at + ch.len_utf8() } else { at });
-    (end != 0).then(|| label[..end].to_owned())
+fn parts(row: recap::ActionRow) -> (EventId, serde_json::Value) {
+    (row.id, row.event)
 }
 
 fn ms(seconds: f64) -> u32 {
@@ -1209,7 +1169,7 @@ pub(crate) mod tests {
         let probe = JournalProbe::active();
         let observed = ActionTime::now().unwrap();
         let songs: Vec<String> = (0..26).map(|number| format!("song-{number}")).collect();
-        let add = || observed.playlist_songs("playlist_songs_added", "fictional-playlist", None, songs.iter().map(String::as_str));
+        let add = || observed.playlist_songs(recap::SongsChange::Added, "fictional-playlist", None, songs.iter().map(String::as_str));
         add();
         add();
         let actions: Vec<_> = probe.receive.try_iter().filter_map(|message| match message {
@@ -1221,6 +1181,50 @@ pub(crate) mod tests {
         assert_eq!(actions[0].len(), 2);
         assert_ne!(actions[0][0].0, actions[0][1].0);
         assert_eq!(actions[0][0].1["action_id"], actions[0][1].1["action_id"]);
+    }
+
+    /// The same press and inputs as the core's fixed vectors in
+    /// `core/src/nexus/events/recap/action.rs`; the phone asserts them too.
+    #[test]
+    fn action_rows_match_the_shared_fixed_vectors() {
+        let probe = JournalProbe::active();
+        let press = EventId::from_hex("00112233445566778899aabbccddeeff").unwrap();
+        let time = ActionTime { id: press, scope: probe.scope, at: 1_700_000_000_000, local: Default::default() };
+        time.playlist(recap::PlaylistChange::Created, "pl-1", Some("Road  Trip\u{7}"), None);
+        time.playlist(recap::PlaylistChange::Renamed, "pl-1", Some("New"), Some("Old"));
+        time.playlist(recap::PlaylistChange::Deleted, "pl-1", None, None);
+        time.download(true, "song-1");
+        time.download(false, "song-1");
+        time.offline_switched(true);
+        time.offline_switched(false);
+        let songs: Vec<String> = (0..30).map(|n| format!("song-{n}")).collect();
+        time.playlist_songs(recap::SongsChange::Added, "pl-1", Some("Mix"), songs.iter().map(String::as_str));
+        let long = "x".repeat(201);
+        time.playlist_songs(recap::SongsChange::Removed, "pl-1", None, ["a", "", "b\nc", &long, "a"]);
+        StarAction { time: time.clone(), state: Arc::default() }.record("id", "song-1", true, false);
+        StarAction { time: time.clone(), state: Arc::default() }.record("albumId", "al-1", false, true);
+        StarAction { time: time.clone(), state: Arc::default() }.record("artistId", "ar-1", true, false);
+        let rows: Vec<(String, String)> = probe.receive.try_iter().filter_map(|message| match message {
+            Message::Action(_, action) => Some(action.parts),
+            _ => None,
+        }).chain(probe.likes.lock().unwrap().drain(..).map(|(_, action)| action.parts))
+            .flatten().map(|(id, event)| (id.to_hex(), event.to_string())).collect();
+        let expected = [
+            ("f00b1647157616849ec529d3c752cb49", r#"{"kind":"playlist_created","playlist_id":"pl-1","playlist_name":"Road Trip"}"#),
+            ("ecc1aa8b564b74f50a0eff0748a4764e", r#"{"kind":"playlist_renamed","playlist_id":"pl-1","playlist_name":"New","previous_name":"Old"}"#),
+            ("e9f0d91c352bbb47c076d8ae7571f965", r#"{"kind":"playlist_deleted","playlist_id":"pl-1"}"#),
+            ("1d1e7701e50bae1e441353cc26c77713", r#"{"kind":"download_added","song_id":"song-1"}"#),
+            ("27fa8dde9d0e33fadce007b06463bce5", r#"{"kind":"download_removed","song_id":"song-1"}"#),
+            ("243f835459d64fe65a33515b0a5c6177", r#"{"kind":"offline_switched","offline_mode":true}"#),
+            ("4eb276b53ec3a776ec0d870eec0e5663", r#"{"kind":"offline_switched","offline_mode":false}"#),
+            ("624973c9098646528ee2bc9dba76616b", r#"{"action_id":"5d2868045d32cd3cf73d4f35642ccdb9","kind":"playlist_songs_added","part":1,"part_count":2,"playlist_id":"pl-1","playlist_name":"Mix","song_ids":["song-0","song-1","song-2","song-3","song-4","song-5","song-6","song-7","song-8","song-9","song-10","song-11","song-12","song-13","song-14","song-15","song-16","song-17","song-18","song-19","song-20","song-21","song-22","song-23"]}"#),
+            ("2d2cd393d93b19d626904ecba2aadc40", r#"{"action_id":"5d2868045d32cd3cf73d4f35642ccdb9","kind":"playlist_songs_added","part":2,"part_count":2,"playlist_id":"pl-1","playlist_name":"Mix","song_ids":["song-24","song-25","song-26","song-27","song-28","song-29"]}"#),
+            ("75d678dc5214e73a6a06c216b2369b03", r#"{"action_id":"d24a5b6ccc6e0213ff3bf997c90c4af6","kind":"playlist_songs_removed","part":1,"part_count":1,"playlist_id":"pl-1","song_ids":["a","a"]}"#),
+            ("00112233445566778899aabbccddeeff", r#"{"kind":"like","target_id":"song-1","target_kind":"song"}"#),
+            ("00112233445566778899aabbccddeeff", r#"{"kind":"unlike","target_id":"al-1","target_kind":"album"}"#),
+        ];
+        let expected: Vec<(String, String)> = expected.iter().map(|(id, event)| ((*id).to_owned(), (*event).to_owned())).collect();
+        assert_eq!(rows, expected);
     }
 
     #[test]

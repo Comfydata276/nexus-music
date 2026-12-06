@@ -870,10 +870,10 @@ impl Controller {
                 match &edit {
                     Edit::Remove(spots) => {
                         let rows = crate::playlists::positions(before, spots);
-                        observed.playlist_songs("playlist_songs_removed", &id, name.as_deref(),
+                        observed.playlist_songs(crate::journal::recap::SongsChange::Removed, &id, name.as_deref(),
                             rows.into_iter().map(|index| before[index].as_str()));
                     }
-                    Edit::Insert(songs) => observed.playlist_songs("playlist_songs_added", &id, name.as_deref(),
+                    Edit::Insert(songs) => observed.playlist_songs(crate::journal::recap::SongsChange::Added, &id, name.as_deref(),
                         songs.iter().map(|(song, _)| song.as_str())),
                     Edit::Move { .. } => {}
                 }

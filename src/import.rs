@@ -279,9 +279,9 @@ pub fn run(
         }
         if let Some(observed) = observed.filter(|_| !report.playlist.is_empty()) {
             if !report.existed {
-                observed.playlist("playlist_created", &report.playlist, Some(&report.name), None);
+                observed.playlist(crate::journal::recap::PlaylistChange::Created, &report.playlist, Some(&report.name), None);
             }
-            observed.playlist_songs("playlist_songs_added", &report.playlist, Some(&report.name),
+            observed.playlist_songs(crate::journal::recap::SongsChange::Added, &report.playlist, Some(&report.name),
                 report.dated.iter().map(|(song, _)| song.as_str()));
         }
         reports.push(report);

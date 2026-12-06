@@ -268,7 +268,7 @@ impl Controller {
         self.settings.borrow_mut().offline = on;
         self.save_settings();
         if let Some(observed) = observed {
-            observed.record(serde_json::json!({"kind": "offline_switched", "offline_mode": on}));
+            observed.offline_switched(on);
         }
         if let Some(client) = self.client() {
             client.set_offline(on);
