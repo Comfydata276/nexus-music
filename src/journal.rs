@@ -967,7 +967,7 @@ pub(crate) mod tests {
         fn confirm(&self, confirmed: bool) {
             let status = RecapStatus {
                 account: self.scope.owner().unwrap(), life: self.scope.life, confirmed,
-                notice: None, accepting: !confirmed, account_full: false,
+                notice: None, accepting: !confirmed, account_full: false, unreachable: false, words: None,
             };
             recap_confirmed(Some(&status));
         }

@@ -5,7 +5,7 @@ machine, and one command that runs a set of checks unattended and writes one pag
 It replaces the per-experiment copies (X13 to X16) that each walk used to make afresh.
 
 ```
-walks/run --windows <exe> [--apk <apk>] [--set local|linking|all] [--break <fault>]...
+walks/run --windows <exe> [--apk <apk>] [--set local|linking|all|recap] [--break <fault>]...
 walks/run --down          # tear down anything a --keep run left behind
 walks/line [--windows <commit>] [--phone <commit>]   # build both lines' heads as a beta, run all
 walks/faults --windows <exe> --apk <apk>             # every fault case; a table of what each did
@@ -46,7 +46,7 @@ start (two emulators already up on the machine, image or file missing).
 |---|---|
 | `--windows <exe>` | the portable exe to walk (required) |
 | `--apk <apk>` | the phone app; needed for `linking` and for the phone half of `local` |
-| `--set local\|linking\|all` | which checks (default `all`) |
+| `--set local\|linking\|all\|recap` | which checks (default `all`; `recap` is Windows only) |
 | `--no-phone` | Windows only (the `local` set's W checks) |
 | `--break <fault>` | break the thing under test on purpose (repeatable; see below) |
 | `--server-image <image>` | backend image (default `nexus-music-server:build-<commit>`; it is never built here: build through the queue, `build-turn`) |
@@ -75,6 +75,15 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   phone's Songs page; remove from queue; seek after next; an offline phone; a frozen PC and
   what the phone offers; the phone linking while the PC already plays ("Playing on Porch" within
   15 s, screenshot kept); sign out and in; the PC closed.
+- **recap** (Windows only; C53): sign-in leaves the recap notice ("What this server records")
+  open. R1 presses Accept with the backend stopped behind the front (`docker stop`; the front
+  answers 502, as the owner's proxy does when the backend is down), keeps pictures of what the
+  dialog says (also at 820x560 and 1143x746), presses again while it is away, starts it again
+  and times the return to accepted while pressing Accept every 7.5 s, then plays a song and
+  finds its row in the new form in the backend's own data (a copy of its volume). R2 runs
+  first: one press with the backend paused (calls hang to their deadlines), which must end in
+  words within the 60 s hold, with nothing accepted 20 s after the backend is back. Fault:
+  `recap-accept-lost` (the clicks on Accept never arrive: R1 and R2 fail).
 
 Verdicts come from what an app cannot fake by drawing: Windows' **sound** (Wine's ALSA output
 is written to a file; each walk song's tone names it, its level gives the volume), its saved
@@ -94,7 +103,7 @@ tap, garbled typing, or a press let through while the sender's frames are held).
 kind shows a check judges what the app did, not what the kit pressed. Every fault in force is
 written into the evidence of each check it touched and on the page.
 
-`walks/faults` runs every case (seven runs, faults grouped so they do not meet) and writes
+`walks/faults` runs every case (eight runs, faults grouped so they do not meet) and writes
 `<walks dir>/faults/<time>/faults.md`: check, fault, result, expected, as expected?. Exit 0
 only if every row is as expected.
 
@@ -135,6 +144,7 @@ walks/kit/
   checks/local.py          W1-W8, P1-P7
   checks/linking.py        L1-L10
   checks/linking_more.py   L11-L31
+  checks/recap.py          R1, R2 (the recap notice's Accept: backend stopped, 502; hanging)
   breaks.py                the faults --break can put in
   live.py                  what the live line's frames say (positions, ready)
   line.py, faults.py       walks/line and walks/faults

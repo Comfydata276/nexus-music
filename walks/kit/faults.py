@@ -34,6 +34,7 @@ CASES = [
     # F16: the rig's own fault on demand reads as the rig's (L16 NOT RUN, rig), never the app's.
     # L13 to L15 put the phone's music where L16 takes it from.
     (["--set", "linking", "--only", "L13,L14,L15,L16"], ["wine-whole-frames"]),
+    (["--set", "recap"], ["recap-accept-lost"]),
 ]
 
 
