@@ -587,7 +587,7 @@ impl Controller {
                     self.note_refusal(&said);
                     if one_host() || said.reason.is_some() {
                         self.link_press_notice(&said);
-                    } else if let Some(show) = self.link.kept.borrow_mut().arrive(&said) {
+                    } else if let Some(show) = self.link.kept.borrow_mut().arrive(&said, crate::nexus::link_now_ms()) {
                         // (F16 M4: a notice kept until read is not replaced by this; it waits.)
                         self.say_link_note(&show);
                         self.toast_note(show.words);
@@ -600,12 +600,13 @@ impl Controller {
                     }
                 }
                 LiveEffect::ScopedRefusal(refusal) => {
-                    if let Some((scope, _)) = crate::nexus::link_account()
-                        && scope.generation == refusal.account_generation
-                    {
-                        let path = refusals_path(&self.paths.settings, &scope.backend.to_hex(), scope.account.get());
-                        if self.link.refusals_file.borrow().as_ref() == Some(&path) {
-                            self.note_refusal(&refusal.said);
+                    // Shown, and kept, only under the account it was said for (F16 M5).
+                    if link_generation() == Some(refusal.account_generation) {
+                        if let Some((scope, _)) = crate::nexus::link_account() {
+                            let path = refusals_path(&self.paths.settings, &scope.backend.to_hex(), scope.account.get());
+                            if self.link.refusals_file.borrow().as_ref() == Some(&path) {
+                                self.note_refusal(&refusal.said);
+                            }
                         }
                         self.link_press_notice(&refusal.said);
                     }
@@ -1112,8 +1113,13 @@ impl Controller {
             return self.show_press_notice(&kept);
         }
         let words = self.ui.global::<ui::Linked>().get_note();
+        let was_kept = self.link.note.borrow().holds_until_read();
         let todo = self.link.note.borrow_mut().opened(&words);
         self.apply_note(todo);
+        // (A kept note seen before is read the one way, through `KeptNotice::read`: S3.)
+        if was_kept && todo == NoteDo::Clear {
+            self.link_kept_read();
+        }
     }
 
     /// Connect was closed (F16 M2): a kept notice it showed has been read.
@@ -3161,7 +3167,30 @@ mod tests {
             let mut effects = rig.device.borrow_mut().play_here_with_bounded_wait(take, &mut turn);
             effects.extend(rig.device.borrow_mut().close(rig.peer.line, 300));
             assert!(rig.device.borrow().bounded_take_deadline().is_none());
+            // M5: the close's notice is scoped; signed in to that account, it is shown and kept.
+            TEST_GENERATION.with(|generation| generation.set(Some(rig.peer.line.account_generation)));
             ctl.link_effects(effects);
+            assert_eq!(toast.get_text().as_str(), words::cannot_be_reached_to_move("Pocket"));
+            assert!(ctl.link_toast_kept());
+            // Another account's notice (a late close of the last account's line) is never shown
+            // or kept.
+            let mut foreign = kept.clone();
+            foreign.words = "Study PC can't be reached, so nothing was moved.".into();
+            ctl.link_effects(vec![LiveEffect::ScopedRefusal(nexus_core::link::device::ScopedRefusal {
+                account_generation: rig.peer.line.account_generation + 1, said: foreign,
+            })]);
+            assert_eq!(toast.get_text().as_str(), words::cannot_be_reached_to_move("Pocket"));
+            // M6: this computer's player starts: the kept take's end goes.
+            ctl.link_plays_here();
+            assert!(!toast.get_visible() && ctl.link.kept.borrow().kept().is_none());
+            // M6: the take offer is a press: it reads a kept take's end.
+            let mut take_end = kept.clone();
+            take_end.take_end = true;
+            ctl.link_press_notice(&take_end);
+            assert!(ctl.link_toast_kept());
+            ctl.link_host_take_offer();
+            assert!(ctl.link.kept.borrow().kept().is_none() && !toast.get_visible());
+            TEST_GENERATION.with(|generation| generation.set(None));
             // (On the device's own clock: the app's is real time.) One wake, after the close:
             // the held view's end. At it, nothing is owed at or before then again.
             let wake = host_view_deadline(&rig.device.borrow(), 300);
@@ -3596,6 +3625,21 @@ fn host_press_name(press: Press) -> &'static str {
     }
 }
 
+/// The signed-in account's generation, which a scoped notice must match to be shown.
+fn link_generation() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(generation) = TEST_GENERATION.with(Cell::get) {
+        return Some(generation);
+    }
+    crate::nexus::link_account().map(|(scope, _)| scope.generation)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's signed-in account generation (a test window has no session).
+    static TEST_GENERATION: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
 /// When Connect's host view is next to be looked at again: the held view's end, a bounded
 /// take's turn, a press waiting. (F16 M3: none of these is owed again and again at the same
 /// moment while no line is open.)
@@ -3822,7 +3866,7 @@ impl Controller {
     /// notice kept until read; nothing is dropped. (Decided here, where the app's own words
     /// arrive too, not only core's batch.)
     fn link_press_notice(self: &Rc<Self>, said: &Said) {
-        let show = self.link.kept.borrow_mut().arrive(said);
+        let show = self.link.kept.borrow_mut().arrive(said, crate::nexus::link_now_ms());
         match show {
             Some(show) => self.show_press_notice(&show),
             None => crate::nexus::trace(format_args!("linking: notice waits behind the kept one")),
@@ -3861,9 +3905,22 @@ impl Controller {
 
     /// The kept notice was read: what waited behind it is shown now, as one.
     fn link_kept_read(self: &Rc<Self>) {
-        let next = self.link.kept.borrow_mut().read();
+        let next = self.link.kept.borrow_mut().read(crate::nexus::link_now_ms());
         if let Some(next) = next {
             self.show_press_notice(&next);
+        }
+    }
+
+    /// This computer's player started (F16 M6, the player's own start): a kept take's end
+    /// ("nothing was moved") is no longer true and goes; what waited is shown.
+    fn link_plays_here(self: &Rc<Self>) {
+        let ended = self.link.kept.borrow_mut().plays_here(crate::nexus::link_now_ms());
+        if let Some(next) = ended {
+            crate::nexus::trace(format_args!("linking: kept take end gone (this computer plays)"));
+            self.hide_press_notice();
+            if let Some(next) = next {
+                self.show_press_notice(&next);
+            }
         }
     }
 
@@ -3893,12 +3950,20 @@ impl Controller {
         if self.link.press_read.replace(true) {
             return;
         }
-        post(|ctl| ctl.link.press_read.set(false));
+        // Once the press has been handled: what waited, if the press said nothing (S2).
+        post(|ctl| {
+            ctl.link.press_read.set(false);
+            let next = ctl.link.kept.borrow_mut().flush(crate::nexus::link_now_ms());
+            if let Some(next) = next {
+                ctl.show_press_notice(&next);
+            }
+        });
         if self.link.kept.borrow().kept().is_some() {
             crate::nexus::trace(format_args!("linking: kept notice read (a press)"));
         }
         self.hide_press_notice();
-        self.link_kept_read();
+        // (What waited is held for this press's outcome, which is shown first: S2.)
+        self.link.kept.borrow_mut().read_by_press();
     }
 
     fn hide_press_notice(&self) {
@@ -4031,6 +4096,8 @@ impl Controller {
     /// "Play on this computer" (4.6): a deliberate start here of what was pressed, or of this
     /// computer's own player for a plain Play.
     pub(crate) fn link_host_take_offer(self: &Rc<Self>) {
+        // A press: it reads a kept notice as every other press does (F16 M6).
+        self.clear_host_press_notice();
         if !one_host() {
             return;
         }
@@ -4288,6 +4355,11 @@ impl Controller {
         // A stop core has asked for and the player has not carried out keeps its activation
         // (core holds it until `host_stopped`): its sound is told as it is.
         let what = observed(seen, now, pressed, sounding, turn.now_ms);
+        // F16 M6: this computer's player started (sound wanted, from quiet or on a new queue),
+        // whoever started it; a kept "nothing was moved" goes, after this turn.
+        if now.playing && (!seen.playing || now.queue != seen.queue) {
+            post(|ctl| ctl.link_plays_here());
+        }
         // The offer taken: core made that start; its music arriving here is not another one.
         let offered = host.offer_start.get().is_some_and(|act| now.act == Some(act));
         if let Some(pressed_ms) = what.activate.filter(|_| !offered)

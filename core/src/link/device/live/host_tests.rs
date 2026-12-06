@@ -3428,6 +3428,43 @@ fn f16_a_sent_take_ends_in_words_for_what_ended_it() {
     }
 }
 
+/// F16 third closing round (M5): a take already sent, or loading, when its line closes ends
+/// with ONE notice scoped to that line's account ("can't be reached", a reason that says so),
+/// never a plain Say that a later account could be shown.
+#[test]
+fn f16_a_sent_or_loading_take_ends_scoped_when_its_line_closes() {
+    for loading in [false, true] {
+        let (mut host, mut pc_node, peer) = f16_following_a_new_host();
+        let pressed = NOW + 6_600;
+        let take = nonce(170);
+        pc_node.turn(pressed, |device, turn| device.play_here_with_bounded_wait(take, turn));
+        let expired = NOW + crate::link::WAIT_MS;
+        pc_node.turn(expired, |device, turn| device.poll(None, turn));
+        let LiveEffect::Send { peer: look, .. } = pc_node.turn(expired, |device, turn|
+            device.ask(peer, LiveAsk::Look(Want::Full), nonce(172), turn)).unwrap() else { unreachable!() };
+        let mut full = host.turn(expired, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, look.forward(&pc())), turn));
+        let LiveEffect::Send { peer: full, .. } = take_send(&mut full) else { unreachable!() };
+        let mut effects = pc_node.turn(expired + 50, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, full.forward(&phone())), turn));
+        let LiveEffect::Send { peer: pull, .. } = take_send(&mut effects) else { panic!("sent: {effects:?}") };
+        assert_eq!(pull.nonce, take);
+        if loading {
+            let mut answer = host.turn(expired + 60, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, pull.forward(&pc())), turn));
+            let LiveEffect::Send { peer: answer, .. } = take_send(&mut answer) else { unreachable!() };
+            let effects = pc_node.turn(expired + 70, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, answer.forward(&phone())), turn));
+            assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::LoadPull { .. })), "loading: {effects:?}");
+        }
+        let effects = pc_node.device.close(LINE, expired + 100);
+        let notices: Vec<_> = effects.iter().filter_map(|effect| match effect {
+            LiveEffect::ScopedRefusal(refusal) => Some(refusal),
+            _ => None,
+        }).collect();
+        assert!(matches!(&notices[..], [one] if one.said.words == words::cannot_be_reached_to_move("Pocket")
+            && one.said.reason == Some(crate::link::notice::Reason::server("device-gone"))
+            && one.said.take_end && one.account_generation == LINE.account_generation), "loading {loading}: {effects:?}");
+        assert!(!effects.iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "loading {loading}: {effects:?}");
+    }
+}
+
 /// F16 second closing round (rule 5): one take at a time. "This computer" pressed again while
 /// the take is out to the host is that take: replaced by it, with no words of its own. And
 /// (rule 4) a host that answers the take with no state is not said to have not answered.
