@@ -18,18 +18,13 @@ from pathlib import Path
 import library
 import rig
 from checks.linking import linking_checks
+from checks.linking_more import linking_more_checks
 from checks.local import phone_checks, windows_checks
 from config import PC_NAME, PEOPLE, Run
+from breaks import BREAKS, put_in, scoped, take_out_all
 from walk import Walk, page, until
 from windows import Windows
 
-BREAKS = {
-    "relay": "after readiness, the relay tap on the live line is stopped (the apps cannot reach each other)",
-    "phone-held": "after readiness, everything the phone sends on the live line is held back",
-    "missing-song": "after readiness, the music server answers 404 for Hour One (a song it does not have)",
-    "library-held": "Windows' requests for the whole library (search3) are held from the start",
-    "no-wait": "readiness is not waited for: checks start as soon as each app has signed in",
-}
 N = sum(1 for _ in library.songs())
 
 
@@ -68,7 +63,7 @@ def main(argv=None):
     out = run.root / "runs" / time.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True)
     run.run_dir = out
-    w = Walk(out=out, run=run, breaks=tuple(args.breaks))
+    w = Walk(out=out, run=run, breaks=tuple(args.breaks), faults=scoped(args), args=args)
     times = {}
     phase = [time.monotonic()]
 
@@ -88,13 +83,12 @@ def main(argv=None):
             + (f", breaks {', '.join(args.breaks)}" if args.breaks else "") + f"; results in {out}")
         bring_up(w, run, args, use_phone, out)
         lap("bring-up")
-        for fault in args.breaks:
-            apply_late(w, run, fault)
+        put_in(w, args, "late")
         sets = []
         if args.which in ("local", "all"):
             sets.append(windows_checks(w))
         if args.which in ("linking", "all"):
-            sets.append(linking_checks(w))
+            sets.append(linking_checks(w) + linking_more_checks(w))
         for checks in sets:
             for id, name, needs, body in checks:
                 result = w.check(id, name, needs, body)
@@ -131,22 +125,19 @@ def main(argv=None):
                + (f"; broken on purpose: {', '.join(args.breaks)}" if args.breaks else ""))
     gates = [f"Readiness: " + "; ".join(f"{k} {'ready' if v is None else 'NOT ready: ' + v}"
                                        for k, v in w.gates.items() if not k.endswith("-seen"))]
-    report = page(out, w.results, "Walk " + out.name, summary, times, gates + note)
+    faults = [f"Broken on purpose: {name}: {BREAKS[name].what}" for name in args.breaks]
+    report = page(out, w.results, "Walk " + out.name, summary, times, gates + faults + note)
     say(f"walk: {summary}\nwalk: {report}")
     return 0 if w.results and passed == len(w.results) else 1
 
 
 def bring_up(w, run, args, use_phone, out):
     rig.down(run, say=lambda *_: None)          # whatever an interrupted run left
-    if "library-held" in args.breaks:
-        run.controls.mkdir(parents=True, exist_ok=True)
-        (run.controls / "hold-search3-pc").touch()
     w.gate("servers", lambda: rig.up(run, say=say) and None)
     if w.gates["servers"] is not None:
         return
-    if "library-held" in args.breaks:
-        (run.controls / "hold-search3-pc").touch()   # rig.up made the folder afresh
     w.song_ids = rig.song_ids(run)
+    put_in(w, args, "start")                    # after rig.up, which makes the controls afresh
 
     w.pc = Windows(run, args.windows)
     started = time.monotonic()
@@ -234,25 +225,18 @@ def emulator(phone_repo, run, what):
     if what == "up":
         args += [str(run.tls / "front.pem"), str(run.music_front), str(run.nexus_front), str(run.github)]
     result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=900)
+    run.evidence.mkdir(parents=True, exist_ok=True)
     (run.evidence / "emulator.out").open("a").write(result.stdout + result.stderr)
     if result.returncode:
         return f"walks/emulator {what} failed ({result.returncode}): {(result.stderr or result.stdout).strip().splitlines()[-1:]}"
     return None
 
 
-def apply_late(w, run, fault):
-    if fault == "relay":
-        rig.stop_unit(run, "tap")
-    elif fault == "phone-held":
-        (run.controls / "hold-phone-up").touch()
-    elif fault == "missing-song":
-        (run.controls / f"refuse-{w.song_ids['Hour One']}").touch()
-    w.log("gates", f"broken on purpose: {fault}: {BREAKS[fault]}")
-
-
 def tear_down(w, run, use_phone, args):
     say("walk: tearing down")
+    take_out_all(w, args)                       # a paused backend resumed, before it is removed
     for step in (lambda: w.pc and w.pc.close(),
+                 lambda: keep_windows_logs(w),
                  lambda: use_phone and emulator(args.phone_repo, run, "down"),
                  lambda: rig.down(run, say=lambda *_: None),
                  lambda: clear(run)):
@@ -260,6 +244,21 @@ def tear_down(w, run, use_phone, args):
             step()
         except Exception as error:  # noqa: BLE001 - tear down the rest whatever one did
             say(f"walk: tear-down step failed: {error}")
+
+
+def keep_windows_logs(w):
+    """Windows' own records (its diagnostics record, crash log and Wine's output) into the
+    evidence before its home is deleted: what to read when a check or a gate says something
+    went wrong inside the app."""
+    import shutil
+    if not w.pc:
+        return
+    into = w.out / "evidence" / "windows"
+    into.mkdir(parents=True, exist_ok=True)
+    data = w.pc.home / "profile" / "data"
+    for path in [w.pc.home / "wine.log", *data.glob("*.txt"), *data.glob("*.log")]:
+        if path.is_file() and path.stat().st_size < 20 * 2**20:
+            shutil.copy2(path, into / path.name)
 
 
 def clear(run):

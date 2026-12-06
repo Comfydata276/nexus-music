@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# The kit's own test: every fault case, one table. See README.md.
+exec python3 "$(cd "$(dirname "$0")" && pwd)/kit/faults.py" "$@"

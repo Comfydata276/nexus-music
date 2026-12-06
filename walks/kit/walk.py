@@ -39,6 +39,8 @@ class Walk:
     gates: dict = field(default_factory=dict)    # name -> None (reached) or the reason it was not
     results: list = field(default_factory=list)
     breaks: tuple = ()
+    faults: dict = field(default_factory=dict)  # check id -> [(name, breaks.Break)] in force while it runs
+    args: object = None
 
     def gate(self, name, test):
         """Runs a readiness test; it returns None when ready, or why not."""
@@ -56,7 +58,10 @@ class Walk:
         with (self.out / "evidence" / f"{part}.log").open("a") as f:
             f.write(f"{time.strftime('%H:%M:%S')} {line}\n")
 
+    current: str = ""                            # the id of the check running, for its evidence folder
+
     def check(self, id, name, needs, body):
+        self.current = id
         result = Result(id, name)
         folder = self.out / "evidence" / id
         folder.mkdir(parents=True, exist_ok=True)
@@ -67,7 +72,12 @@ class Walk:
         if blocked:
             result.seen = "needs " + "; ".join(blocked)
         else:
+            put = []
             try:
+                for name, fault in self.faults.get(id, []):
+                    fault.apply(self, self.args)
+                    put.append((name, fault))
+                    self.log("gates", f"{id}: broken on purpose: {name}: {fault.what}")
                 result.seen = body() or ""
                 result.status = "PASS"
             except Fail as why:
@@ -77,6 +87,14 @@ class Walk:
             except Exception as error:  # noqa: BLE001 - the driver failed: the check did not run
                 result.status, result.seen = "NOT RUN", f"the kit could not do it: {type(error).__name__}: {error}"
                 (folder / "traceback.txt").write_text(traceback.format_exc())
+            finally:
+                for name, fault in put:
+                    try:
+                        fault.undo(self, self.args)
+                    except Exception as error:  # noqa: BLE001 - said on the page, the run goes on
+                        result.seen += f" (fault {name} could not be taken out: {error})"
+            if put:
+                result.seen += " [broken on purpose: " + ", ".join(name for name, _ in put) + "]"
         result.seconds = time.monotonic() - started
         self.evidence(folder, result, marks)
         self.results.append(result)

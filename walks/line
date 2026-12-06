@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# The full set on the line: builds both heads (or two commits) and walks them. See README.md.
+exec python3 "$(cd "$(dirname "$0")" && pwd)/kit/line.py" "$@"

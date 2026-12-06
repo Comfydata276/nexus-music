@@ -18,10 +18,20 @@ def windows_checks(w):
     pc = w.pc
 
     def start():
-        seen = w.gates.get("pc-start-seen", "")
-        return seen or "the window drew"
+        # This check is the start itself: a window that never drew is its FAIL; a rig that
+        # could not try (no image, no exe) is NOT RUN.
+        why = w.gates.get("pc-start", "not reached")
+        if why:
+            if "did not draw" in why or "exited at start" in why:
+                raise Fail(why)
+            raise NotRun(why)
+        return w.gates.get("pc-start-seen", "") or "the window drew"
 
     def sign_in():
+        # Signed in and its own copy of the library whole: what the readiness gate waited for.
+        why = w.gates.get("pc", "not reached")
+        if why:
+            raise (Fail if "library is not whole" in why else NotRun)(why)
         copy = pc.library_copy()
         return f"signed in as {pc.settings().get('sign_in_email')}; its copy of the library holds {copy[0]} of {N} songs"
 
@@ -89,8 +99,8 @@ def windows_checks(w):
         return "Your stats drew its figures (song starts)"
 
     return [
-        ("W1", "Windows: starts", ["pc-start"], start),
-        ("W2", "Windows: signs in, holds its library", ["pc"], sign_in),
+        ("W1", "Windows: starts", ["servers"], start),
+        ("W2", "Windows: signs in, holds its library", ["pc-start"], sign_in),
         ("W3", "Windows: plays an album's song", ["pc"], play),
         ("W4", "Windows: pause", ["pc"], pause),
         ("W5", "Windows: next", ["pc"], next_),
@@ -105,6 +115,9 @@ def phone_checks(w):
     ph = w.phone
 
     def sign_in():
+        why = w.gates.get("phone", "not reached")
+        if why:
+            raise (Fail if "library is not whole" in why else NotRun)(why)
         count, complete = ph.library_copy()
         return f"signed in; its copy of the library holds {count} of {N} songs, complete={complete}"
 
@@ -170,7 +183,7 @@ def phone_checks(w):
         return "Your stats drew its figures (song starts)"
 
     return [
-        ("P1", "Phone: signs in, holds its library", ["phone"], sign_in),
+        ("P1", "Phone: signs in, holds its library", ["emulator"], sign_in),
         ("P2", "Phone: plays an album", ["phone"], play),
         ("P3", "Phone: pause", ["phone"], pause),
         ("P4", "Phone: next", ["phone"], next_),
