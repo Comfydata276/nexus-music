@@ -130,9 +130,9 @@ def main(argv=None):
         lap("tear-down")
     passed = sum(r.status == "PASS" for r in w.results)
     failed = sum(r.status == "FAIL" for r in w.results)
-    rig = sum(r.rig for r in w.results)
+    rig_rows = sum(r.rig for r in w.results)
     not_run = sum(r.status == "NOT RUN" and not r.rig for r in w.results)
-    summary = (f"{passed} passed, {failed} failed, {not_run} not run, {rig} rig, of {len(w.results)} checks"
+    summary = (f"{passed} passed, {failed} failed, {not_run} not run, {rig_rows} rig, of {len(w.results)} checks"
                f" — {args.which} set, Windows {args.windows.name}" + (f", phone {args.apk.name}" if use_phone else "")
                + (f"; broken on purpose: {', '.join(args.breaks)}" if args.breaks else "")
                + (f"; only {args.only}" if only else "") + (f", {args.repeat} times" if args.repeat > 1 else ""))
