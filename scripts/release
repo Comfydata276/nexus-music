@@ -38,7 +38,8 @@ fi
 scripts/check
 scripts/dx cargo test --workspace --quiet
 
-scripts/package-windows
+# Built without the shared compile cache (scripts/package-windows says so and makes sure).
+NEXUS_SCCACHE=0 scripts/package-windows
 # The tag goes on the commit that was built, whatever has been pushed since.
 if [ -n "$(git status --porcelain)" ] || [ "$(git rev-parse HEAD)" != "$commit" ]; then
   echo "The source changed while the release was being built. Nothing was published." >&2

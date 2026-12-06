@@ -3,6 +3,9 @@
 
     python3 -I scripts/test_gate.py            (about a minute; no build turn, no container)
 
+The last class checks one thing beside the gate: scripts/package-windows, the release scripts'
+build step, runs without the shared compile cache.
+
 Each test makes a small scratch repository holding this tree's scripts/gate and
 scripts/gate_results.py, a stand-in scripts/dx and scripts/check (they print what cargo would and
 exit as told by a scenario file), a stand-in build turn and a stand-in docker. The gate runs in
@@ -365,6 +368,36 @@ class Detached(Gate):
         rc, _, err = self.gate("--wait")
         self.assertEqual(rc, 2)
         self.assertIn("no Windows gate has run", err)
+
+
+class ReleaseBuildWithoutCache(unittest.TestCase):
+    """scripts/package-windows (the build step of scripts/release and scripts/release-beta)
+    builds without the shared compile cache, whatever its caller set."""
+
+    def test_the_package_step_runs_every_container_with_the_cache_off(self):
+        tmp = tempfile.mkdtemp(prefix="package-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "scripts"))
+        shutil.copy2(os.path.join(HERE, "package-windows"), os.path.join(tmp, "scripts"))
+        with open(os.path.join(tmp, "Cargo.toml"), "w") as f:
+            f.write('[package]\nversion = "9.9.9"\n')
+        Gate.write(os.path.join(tmp, "scripts", "dx"), """#!/usr/bin/env bash
+cd "$(dirname "$0")/.."
+echo "NEXUS_SCCACHE=${NEXUS_SCCACHE-unset} $*" >> calls.log
+if [ "$1" = cargo ]; then mkdir -p target/x86_64-pc-windows-msvc/release && : > target/x86_64-pc-windows-msvc/release/nexus-music.exe; fi
+""")
+        for args in ([], ["--one-host"]):
+            with self.subTest(args=args):
+                p = subprocess.run(["bash", "scripts/package-windows", *args], cwd=tmp, capture_output=True, text=True,
+                                   env={**os.environ, "NEXUS_SCCACHE": "1"}, timeout=30)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("The release build does not use the shared compile cache.", p.stdout)
+                with open(os.path.join(tmp, "calls.log")) as f:
+                    calls = f.read().splitlines()
+                os.remove(os.path.join(tmp, "calls.log"))
+                self.assertEqual(len(calls), 2, calls)  # the xwin build, then makensis
+                self.assertTrue(calls[0].startswith("NEXUS_SCCACHE=0 cargo xwin build --release"), calls)
+                self.assertTrue(all(c.startswith("NEXUS_SCCACHE=0 ") for c in calls), calls)
 
 
 @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(

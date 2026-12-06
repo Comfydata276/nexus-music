@@ -36,10 +36,11 @@ if [ -z "$notes" ] || [ ! -f "$notes" ] || [ ! -s "$notes" ]; then
   fail "Give a file with the release notes: $usage"
 fi
 kind="one-host linking OFF (as every build before)"
-package=(scripts/package-windows)
+# The release build runs without the shared compile cache (scripts/package-windows makes sure).
+package=(env NEXUS_SCCACHE=0 scripts/package-windows)
 if [ -n "$one_host" ]; then
   kind="one-host linking ON"
-  package=(scripts/package-windows --one-host)
+  package=(env NEXUS_SCCACHE=0 scripts/package-windows --one-host)
 fi
 notes="$(realpath "$notes")"
 
@@ -131,6 +132,7 @@ if [ -n "$dry" ]; then
   fi
   echo "  DX_DOCKER_ARGS=\"-e NEXUS_BUILD_CHANNEL=beta\" ${package[*]}"
   echo "The build: $kind."
+  echo "The release build does not use the shared compile cache."
   echo "then claim the tag (only if GitHub has none) and publish:"
   printf ' %q' "${claim[@]}"; echo
   printf ' %q' "${publish[@]}"; echo
