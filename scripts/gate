@@ -200,6 +200,16 @@ fi
 [ -n "${NEXUS_SLICE:-}" ] || refuse "NEXUS_SLICE is not set. Say your slice first, e.g.: NEXUS_SLICE=c51 $me"
 [[ "$NEXUS_SLICE" =~ ^[A-Za-z0-9_-]+$ ]] || refuse "NEXUS_SLICE is letters, digits, - and _ only, not '$NEXUS_SLICE'"
 [ -x "$turn" ] || refuse "there is no build turn at $turn"
+# Started under build-turn, the gate would wait 40 minutes for the turn its own caller holds.
+# (The holder file names the build-turn running now; it is only compared with our ancestors.)
+holder_pid="$(sed -n 's/^[^ ]* pid \([0-9]*\): .*/\1/p' "$HOME/.cache/nexus-music-android/build-turn.holder" 2>/dev/null)"
+if [ -n "$holder_pid" ]; then
+  p=$$
+  while [ "${p:-0}" -gt 1 ]; do
+    [ "$p" = "$holder_pid" ] && refuse "do not run the gate under build-turn: it takes the rust turn itself. Run: NEXUS_SLICE=$NEXUS_SLICE $me"
+    p="$(awk '{print $4}' "/proc/$p/stat" 2>/dev/null)"
+  done
+fi
 [ -z "$(git status --porcelain)" ] || refuse "the tree has changes or untracked files; a gate is for a commit. Commit (or stash) them first:
 $(git status --short | head -5)"
 commit="$(git rev-parse HEAD)"

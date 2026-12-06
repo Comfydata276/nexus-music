@@ -277,6 +277,22 @@ class FullGate(Gate):
         self.assertEqual(rc, 2)
         self.assertIn("NEXUS_SLICE is not set", err)
 
+    def test_a_gate_started_under_build_turn_is_refused(self):
+        # build-turn names its own process in the holder file; here that is this test runner,
+        # an ancestor of the gate, as build-turn would be.
+        holder = os.path.join(self.home, ".cache", "nexus-music-android", "build-turn.holder")
+        os.makedirs(os.path.dirname(holder))
+        with open(holder, "w") as f:
+            f.write(f"2026-12-06T12:00:00+10:00 pid {os.getpid()}: scripts/gate\n")
+        rc, _, err = self.gate()
+        self.assertEqual(rc, 2)
+        self.assertIn("do not run the gate under build-turn", err)
+        self.assertFalse(os.path.exists(os.path.join(self.gates, "runs")))
+        with open(holder, "w") as f:
+            f.write("2026-12-06T12:00:00+10:00 pid 999999999: someone else's build\n")
+        rc, out, _ = self.gate()
+        self.assertEqual(rc, 0, out)
+
     def test_the_gate_dying_inside_its_turn_is_failed(self):
         # The turn ends with no steps written at all (the inner gate crashed).
         self.write(self.turn, "#!/usr/bin/env bash\nexit 1\n")
