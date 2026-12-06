@@ -2108,6 +2108,19 @@ fn f16_two_takes_ended_by_time_together_say_it_once() {
     }
 }
 
+/// F16 closing round (gate seed 510607, 3 devices): the same, the sent take's queue arrived
+/// and loading when both run out.
+#[test]
+fn f16_two_takes_ended_by_time_while_one_loads_say_it_once() {
+    use Action::*;
+    let mut world = World::new(3);
+    for action in [RefuseStop(2), TryStart(2), Take(1), TryStart(1), Take(0), DeliverPeer(0, 1), DeliverPeer(1, 0),
+        Take(0), Advance(13_000), Housekeep(0), Rest]
+    {
+        world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
+    }
+}
+
 /// The gate: fixed seeds, two and three devices.
 #[test]
 fn the_live_device_in_one_host_mode_at_random() {

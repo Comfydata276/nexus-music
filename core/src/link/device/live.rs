@@ -1297,7 +1297,8 @@ impl LiveDevice {
         if self.pull.as_ref().is_some_and(|pull| self.peer(pull.id.peer).is_none())
             && let Some(pull) = self.pull.take()
         {
-            out.push(self.say_move(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true), Some(pull.id.peer.device), &pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
+            self.say_pull_end(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true), pull.wait_until.is_some(),
+                pull.id.peer.device, &pull.name, crate::link::notice::Reason::server("device-gone"), out);
         }
         if self.loaded_pull.as_ref().is_some_and(|pull| self.peer(pull.pull.id.peer).is_none())
             && let Some(pull) = self.loaded_pull.take()
@@ -2509,6 +2510,17 @@ impl LiveDevice {
             crate::link::notice::Reason::here("timed-out"), out);
     }
 
+    /// How a take's pull ended: a bounded take's end said once (`say_take_end`), any other as
+    /// it always was.
+    fn say_pull_end(&self, words: String, bounded: bool, about: DeviceId, name: &str, why: crate::link::notice::Reason,
+        out: &mut Vec<LiveEffect>) {
+        if bounded {
+            self.say_take_end(words, about, name, why, out);
+        } else {
+            self.say_about(words, about, name, Some(why), out);
+        }
+    }
+
     /// A bounded take's end, said once: the same words already said in this batch (an earlier
     /// take of the same host, sent and ended with it) speak for this press too.
     fn say_take_end(&self, words: String, about: DeviceId, name: &str, why: crate::link::notice::Reason, out: &mut Vec<LiveEffect>) {
@@ -3347,6 +3359,7 @@ impl LiveDevice {
             }
             message
         };
+        let mut bounded_take = false;
         let note = match sent.purpose {
             Purpose::Give { name, sent, left, .. } => Some((words::gave(
                 if not_delivered { Gave::NotReached } else { Gave::Unknown }, &name, left, sent, self.here,
@@ -3356,6 +3369,7 @@ impl LiveDevice {
             Purpose::Pull { name, wait_until, .. } => {
                 let gone = not_delivered || self.peer(sent.id.peer).is_none()
                     || wait_until.is_some_and(|at| self.look_clock_ms < at);
+                bounded_take = wait_until.is_some();
                 Some((Self::pull_never_came(&name, wait_until.is_some(), gone), name))
             }
             Purpose::StopGiver { name, .. } => Some((words::took(outcome, &name), name)),
@@ -3383,7 +3397,7 @@ impl LiveDevice {
                 let refusal = scoped_refusal(target.line, target.device, &name, &note, Some(reason));
                 keep_scoped_refusal(&mut self.retired_refusals, refusal);
             } else {
-                self.say_about(note, target.device, &name, Some(reason), out);
+                self.say_pull_end(note, bounded_take, target.device, &name, reason, out);
             }
         }
     }
@@ -4095,7 +4109,8 @@ impl LiveDevice {
         if !self.authorized(id.peer, turn) || turn.now_ms >= pull.until_ms() {
             let gone = !self.authorized(id.peer, turn);
             let reason = if gone { crate::link::notice::Reason::server("device-gone") } else { crate::link::notice::Reason::here("too-late") };
-            out.push(self.say_move(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), gone), device, &pull.name, Some(reason)));
+            self.say_pull_end(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), gone), pull.wait_until.is_some(),
+                id.peer.device, &pull.name, reason, &mut out);
             return out;
         }
         if self.player_version(before) != pull.player || (self.selection.is_some() && !self.one_host_mode()) {
@@ -4108,7 +4123,8 @@ impl LiveDevice {
             return out;
         }
         if !self.authorized(id.peer, turn) {
-            out.push(self.say_move(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true), device, &pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
+            self.say_pull_end(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true), pull.wait_until.is_some(),
+                id.peer.device, &pull.name, crate::link::notice::Reason::server("device-gone"), &mut out);
             return out;
         }
         let adopt = Adopt {
@@ -4348,7 +4364,8 @@ impl LiveDevice {
             self.abort_mark(mark, why, Some(turn), &mut out);
         }
         if let Some(pull) = self.pull.take_if(|pull| now >= pull.until_ms()) {
-            out.push(self.say_move(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), false), Some(pull.id.peer.device), &pull.name, Some(crate::link::notice::Reason::here("too-late"))));
+            self.say_pull_end(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), false), pull.wait_until.is_some(),
+                pull.id.peer.device, &pull.name, crate::link::notice::Reason::here("too-late"), &mut out);
         }
 
         if self.adoption.is_some() || self.loaded_pull.is_some() {
