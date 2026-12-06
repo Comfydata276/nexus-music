@@ -1,6 +1,6 @@
 """The one command: from nothing to one page of results, unattended. See walks/README.md.
 
-    walks/run --windows <exe> [--apk <apk>] [--set local|linking|all] [--break <fault>]...
+    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all] [--break <fault>]...
 
 Brings up the stand-in servers, the Windows copy and (for any set but a Windows-only local
 one) the phone; waits until each is truly ready (signed in, its own copy of the library whole,
@@ -18,6 +18,7 @@ from pathlib import Path
 import library
 import rig
 from checks.linking import linking_checks
+from checks.presses import presses_checks
 from checks.local import phone_checks, windows_checks
 from config import PC_NAME, PEOPLE, Run
 from walk import Walk, page, until
@@ -37,18 +38,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/run", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", required=True, type=Path, help="the Windows portable exe to walk")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
-    parser.add_argument("--set", default="all", choices=["local", "linking", "all"], dest="which")
+    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
                         help="break the rig on purpose, to show the checks can fail")
     parser.add_argument("--server-image", default="", help="the Nexus backend image (default: built from this commit)")
     parser.add_argument("--phone-repo", type=Path, default=Path(os.environ.get("NEXUS_PHONE_REPO", "")),
                         help="the phone repository (its walks/ drives the phone); or NEXUS_PHONE_REPO")
     parser.add_argument("--no-phone", action="store_true", help="local set: Windows only")
+    parser.add_argument("--only", default="", help="run only these checks of the set (ids, comma-separated)")
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end (for looking)")
     args = parser.parse_args(argv)
 
     run = Run(server_image=args.server_image)
-    use_phone = args.which in ("linking", "all") or not args.no_phone
+    use_phone = args.which in ("linking", "presses", "all") or not args.no_phone
     if use_phone and not args.apk:
         parser.error("--apk is needed for this set (or --set local --no-phone)")
     for path in [args.windows] + ([args.apk] if use_phone else []):
@@ -95,8 +97,13 @@ def main(argv=None):
             sets.append(windows_checks(w))
         if args.which in ("linking", "all"):
             sets.append(linking_checks(w))
+        if args.which == "presses":
+            # (Not in "all": thirty timed trials, about a quarter of an hour.)
+            sets.append(presses_checks(w))
         for checks in sets:
             for id, name, needs, body in checks:
+                if args.only and id not in args.only.split(","):
+                    continue
                 result = w.check(id, name, needs, body)
                 say(f"  {id:4} {result.status:7} {result.seen[:110]}")
         if use_phone and args.which in ("local", "all"):
@@ -153,7 +160,7 @@ def bring_up(w, run, args, use_phone, out):
     if w.gate("pc-start", lambda: w.pc.start(say=say)):
         w.gates["pc-start-seen"] = f"the window drew {time.monotonic() - started:.1f} s after the container started"
         w.gate("pc", lambda: windows_ready(w.pc, "no-wait" in args.breaks))
-    if args.which == "linking" and w.gates.get("pc") is None:
+    if args.which in ("linking", "presses") and w.gates.get("pc") is None:
         # The linking set starts with the PC playing: Long Hours, from its first song.
         w.gate("pc-playing", lambda: pc_plays(w.pc))
         if w.gates["pc-playing"] is not None:
@@ -163,7 +170,7 @@ def bring_up(w, run, args, use_phone, out):
         w.phone = Phone(run.slice)
         if w.gate("emulator", lambda: emulator(args.phone_repo, run, "up")):
             w.gate("phone", lambda: phone_ready(w, args.apk, "no-wait" in args.breaks))
-            if args.which in ("linking", "all") and w.gates.get("pc") is None and w.gates.get("phone") is None:
+            if args.which in ("linking", "presses", "all") and w.gates.get("pc") is None and w.gates.get("phone") is None:
                 w.gate("linked", lambda: linked(w))
 
 
@@ -183,7 +190,15 @@ def windows_ready(pc, no_wait):
 
 
 def pc_plays(pc):
-    pc.open_album("Long Hours")
+    # (Right after sign-in the search may not hold the library yet: look again a little later.)
+    for attempt in range(3):
+        try:
+            pc.open_album("Long Hours")
+            break
+        except Exception:  # (the driver's WindowsError)
+            if attempt == 2:
+                raise
+            time.sleep(5)
     pc.play_row("Hour One")
     return None if until(lambda: pc.song() == "Hour One", 15) else f"no sound of Hour One 15 s after its row was played ({pc.song()})"
 
@@ -281,6 +296,7 @@ def say_and_exit(line, code):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--down"]:
         r = Run()
+        r.evidence.mkdir(parents=True, exist_ok=True)   # (the emulator's tear-down writes there)
         rig.down(r)
         rig.sh("docker", "rm", "-f", r.name("pc"), check=False)
         repo = os.environ.get("NEXUS_PHONE_REPO")

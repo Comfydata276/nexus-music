@@ -395,7 +395,7 @@ class Windows:
     def open_album(self, album):
         """Finds the album by search and opens its page."""
         self.search(album)
-        chip = self.find_on_page("Albums", box=(480, 80, 590, 125))   # the results' Albums filter
+        chip = self.find_on_page("Albums", box=(480, 80, 590, 160))   # the results' Albums filter (the window may sit lower)
         if chip:
             self.click(chip, "Albums filter")
             time.sleep(1)
