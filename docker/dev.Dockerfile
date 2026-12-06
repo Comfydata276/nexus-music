@@ -24,6 +24,12 @@ RUN curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-too
     && cargo install cargo-xwin --locked \
     && chmod -R a+rwX /opt/rustup /opt/cargo
 
+# sccache, the compile cache every tree shares (scripts/dx turns it on when it is here, with
+# ~/.cache/nexus-music-android/sccache as its one folder). Local disk only: no cloud features.
+ARG SCCACHE_VERSION=0.21.0
+RUN cargo install sccache --locked --version ${SCCACHE_VERSION} --no-default-features \
+    && rm -rf /opt/cargo/registry /opt/cargo/git && chmod -R a+rwX /opt/cargo
+
 # Pre-fetch the Windows SDK/CRT so builds don't download it each time.
 ENV XWIN_CACHE_DIR=/opt/xwin
 RUN mkdir -p /opt/xwin && cargo xwin cache xwin && chmod -R a+rwX /opt/xwin

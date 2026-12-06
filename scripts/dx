@@ -8,6 +8,15 @@
 # the container, so a --memory in DX_DOCKER_ARGS counts too), never more jobs than processors.
 # A build under the cap then slows down instead of being killed. NEXUS_MEMORY or
 # CARGO_BUILD_JOBS given by hand wins; so does a --memory in DX_DOCKER_ARGS.
+#
+# Compile cache (R6): when the image has sccache, rustc goes through it, with ONE cache folder
+# shared by every tree, ~/.cache/nexus-music-android/sccache, at most SCCACHE_CACHE_SIZE (15G,
+# agreed with the machine's resource manager). Every tree is mounted at /work with its target at
+# /work/target, so the same crate compiles to the same cache key in any tree. Without sccache in
+# the image, or with the folder unusable, or with NEXUS_SCCACHE=0, the build is an ordinary one;
+# a cache that fails during a build falls back to compiling (SCCACHE_IGNORE_SERVER_IO_ERROR).
+# Each container runs its own sccache server on a socket in its own /tmp, never a TCP port: on
+# the host network, a port would let one container compile through another tree's server.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cache="${NEXUS_DEV_CACHE:-$HOME/.cache/nexus-music-dev}"
@@ -21,14 +30,26 @@ done
 jobs=()
 [ -n "${CARGO_BUILD_JOBS:-}" ] && jobs=(-e "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
 
-# Inside: the job count from the container's own limit, and (for scripts/gate) the container's
-# memory peak written where NEXUS_DX_PEAK says.
+sccache=()
+shared="$HOME/.cache/nexus-music-android/sccache"
+if [ "${NEXUS_SCCACHE:-1}" != 0 ] && mkdir -p "$shared" 2>/dev/null && [ -w "$shared" ]; then
+  sccache=(-v "$shared":/sccache -e NEXUS_SCCACHE=1 -e SCCACHE_DIR=/sccache
+    -e "SCCACHE_CACHE_SIZE=${SCCACHE_CACHE_SIZE:-15G}" -e SCCACHE_IGNORE_SERVER_IO_ERROR=1
+    -e SCCACHE_SERVER_UDS=/tmp/sccache.sock -e SCCACHE_IDLE_TIMEOUT=0)
+fi
+
+# Inside: the job count from the container's own limit, the cache if the image has it and the
+# folder is usable, and (for scripts/gate) the container's memory peak where NEXUS_DX_PEAK says.
 inside='
 limit="$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)"
 if [ -z "${CARGO_BUILD_JOBS:-}" ] && [[ "$limit" =~ ^[0-9]+$ ]]; then
   jobs=$(( limit / 2147483648 )); cpus=$(nproc)
   [ "$jobs" -ge 1 ] || jobs=1; [ "$jobs" -le "$cpus" ] || jobs=$cpus
   export CARGO_BUILD_JOBS=$jobs
+fi
+if [ "${NEXUS_SCCACHE:-}" = 1 ] && command -v sccache >/dev/null && [ -w /sccache ] \
+    && sccache --start-server >/dev/null 2>&1; then
+  export RUSTC_WRAPPER=sccache
 fi
 if [ -n "${NEXUS_DX_PEAK:-}" ]; then
   "$@"; rc=$?
@@ -38,7 +59,7 @@ fi
 exec "$@"'
 
 # shellcheck disable=SC2086
-exec docker run --rm "${memory[@]}" ${DX_DOCKER_ARGS:-} "${jobs[@]}" \
+exec docker run --rm "${memory[@]}" ${DX_DOCKER_ARGS:-} "${jobs[@]}" "${sccache[@]}" \
   -u "$(id -u):$(id -g)" --network host \
   -e HOME=/home/dev -e CARGO_TARGET_DIR=/work/target \
   -v "$root":/work -v "$cache/home":/home/dev \
