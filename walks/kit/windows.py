@@ -1,0 +1,464 @@
+"""The Windows driver: the delivered portable exe under Wine, in a named container, on its own
+X display. A released build has no inspection port, so the copy is pressed with the keyboard
+shortcuts the window itself defines (`ui/app.slint`: Space, Ctrl+Right, Ctrl+F, Ctrl+Shift+D,
+Tab into the queue) and with xdotool clicks, and read four ways, best first:
+
+1. its own files in the profile (`library.json`, the queue and its place, settings);
+2. its sound: Wine's ALSA output goes to a file (`audio.raw`, float32 stereo 48 kHz). Each walk
+   song is one steady tone, so the frequency names the song and the level is the volume;
+3. what it says on the live line (the relay tap's `live.jsonl`);
+4. the screen, read with tesseract, only where nothing else tells.
+
+Made from X15's `native_release.py` and `x6.py`'s `DumpPcm` (experiments/x15), with a template
+Wine home (below) and readiness checked from the profile, never assumed from a sleep.
+
+The template Wine home: a new Wine home keeps its whole registry in memory until a save about
+30 s after Wine starts or a clean shutdown; a first run ended before that leaves every later
+start on a near-empty registry (no time zones: the app exits with `other:193`). So the kit makes
+one home once, shuts Wine down cleanly, checks `system.reg` is whole, and copies it per run."""
+import array
+import csv
+import io
+import json
+import math
+import os
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import library
+from config import MUSIC_HOST, NEXUS_HOST, PC_NAME, PEOPLE, Run
+
+SIZE = (1143, 746)
+
+
+class WindowsError(RuntimeError):
+    pass
+
+
+def sh(*args, check=True, **kw):
+    return subprocess.run([str(a) for a in args], check=check, capture_output=True, **kw)
+
+
+def template_home(run: Run, say=print):
+    """A Wine home that Wine has started and shut down cleanly once (registry saved)."""
+    image_id = sh("docker", "image", "inspect", "--format", "{{.Id}}", run.wine_image).stdout.decode().strip()
+    template = run.cache / f"wine-template-{image_id.split(':')[-1][:12]}"
+    if (template / "wine" / "system.reg").exists() and (template / "wine" / "system.reg").stat().st_size > 1_000_000:
+        return template
+    shutil.rmtree(template, ignore_errors=True)
+    template.mkdir(parents=True)
+    say("windows: making the template Wine home (once, about a minute)")
+    name = run.name("wine-template")
+    sh("docker", "rm", "-f", name, check=False)
+    sh("docker", "run", "--rm", "--init", "--name", name, "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}",
+       "-v", f"{template}:/walk", "-e", "HOME=/walk", "-e", "WINEPREFIX=/walk/wine", "-e", "WINEARCH=win64",
+       "-e", "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d", "-e", "WINEDEBUG=-all",
+       run.wine_image, "bash", "-c", "/usr/lib/wine/wine64 wineboot -i && /usr/lib/wine/wineserver -w", timeout=300)
+    size = (template / "wine" / "system.reg").stat().st_size
+    if size < 1_000_000:
+        raise WindowsError(f"the template Wine home's registry is {size} bytes: Wine did not save it")
+    return template
+
+
+class Sound(threading.Thread):
+    """Reads `audio.raw` as Wine's ALSA writes it: (time, frames added, level, hertz) samples."""
+
+    RATE = 48000
+
+    def __init__(self, path: Path):
+        super().__init__(daemon=True)
+        self.path = path
+        self.samples = []
+        self.stop = False
+        self.offset = path.stat().st_size if path.exists() else 0
+
+    def run(self):
+        while not self.stop:
+            time.sleep(.1)
+            try:
+                size = self.path.stat().st_size
+            except FileNotFoundError:
+                self.samples.append((time.monotonic(), 0, 0.0, None))
+                continue
+            if size < self.offset:
+                self.offset = 0
+            added = size - self.offset
+            level, hertz = 0.0, None
+            if added >= 8:
+                start = max(self.offset, size - 8 * self.RATE // 4)   # at most the last 0.25 s
+                start -= (start - self.offset) % 8
+                with open(self.path, "rb") as f:
+                    f.seek(start)
+                    data = f.read(size - start)
+                data = data[: len(data) - len(data) % 8]
+                values = array.array("f")
+                values.frombytes(data)
+                left = values[0::2]
+                if left:
+                    level = math.sqrt(sum(v * v for v in left) / len(left))
+                    if level > 1e-3 and len(left) > 2000:
+                        crossings = sum(1 for a, b in zip(left, left[1:]) if a < 0 <= b)
+                        hertz = crossings * self.RATE / len(left)
+            self.offset = size
+            self.samples.append((time.monotonic(), added // 8, level, hertz))
+
+    def recent(self, seconds):
+        now = time.monotonic()
+        return [s for s in self.samples if s[0] >= now - seconds]
+
+    def sounding(self, seconds=0.6):
+        recent = self.recent(seconds)
+        return sum(s[1] for s in recent if s[2] > 1e-3) > self.RATE * seconds * 0.5
+
+    def level(self, seconds=1.0):
+        loud = [s[2] for s in self.recent(seconds) if s[2] > 1e-3]
+        return sum(loud) / len(loud) if loud else 0.0
+
+    def song(self, seconds=0.8):
+        """The walk song whose tone is sounding, or None. Only a steady tone names a song: at
+        a change of song a reading spans both tones and its count falls between them (Copper
+        Two's 494 Hz and Hour Three's 311 Hz read once as 360 Hz, which is Hour Four), so
+        every reading in the window must name the same song."""
+        recent = [s for s in self.recent(seconds) if s[2] > 1e-3]
+        titles = {library.title_of_tone(s[3]) if s[3] else None for s in recent}
+        if len(recent) < 4 or len(titles) != 1:
+            return None
+        return titles.pop()
+
+
+class Windows:
+    """One copy of the Windows app."""
+
+    def __init__(self, run: Run, exe: Path, label="pc", device_name=PC_NAME):
+        self.run, self.exe, self.label, self.device_name = run, Path(exe).resolve(), label, device_name
+        self.name = run.name(label)
+        self.home = run.homes / label
+        self.display = f":{run.base // 10}"
+        self.sound = None
+        self.steps = []   # (time, what) of every press, for the evidence
+
+    # -- start and stop -----------------------------------------------------------------
+    def start(self, say=print):
+        if not self.exe.is_file():
+            raise WindowsError(f"no Windows exe at {self.exe}")
+        template = template_home(self.run, say)
+        sh("docker", "rm", "-f", self.name, check=False)
+        shutil.rmtree(self.home, ignore_errors=True)
+        self.home.mkdir(parents=True)
+        shutil.copytree(template / "wine", self.home / "wine", symlinks=True)
+        config = self.home / "profile" / "config"
+        config.mkdir(parents=True)
+        (config / "settings.json").write_text(json.dumps(dict(
+            check_updates=False, close_to_tray=False, autoplay=False, sync=True,
+            device_name=self.device_name, scrobble=False)))
+        (self.home / ".asoundrc").write_text(ALSA)
+        ca = self.home / "ca-certificates.crt"
+        ca.write_text(Path("/etc/ssl/certs/ca-certificates.crt").read_text() + (self.run.tls / "front.pem").read_text())
+        w, h = SIZE
+        sh("docker", "run", "-d", "--init", "--memory", "2g", "--network", "host", "--name", self.name,
+           "--user", f"{os.getuid()}:{os.getgid()}", "--dns", "127.0.0.1",
+           # Both names lead to the pacer (standins/pacer.py), never straight to the front.
+           "--add-host", f"{NEXUS_HOST}:127.0.0.6", "--add-host", f"{MUSIC_HOST}:127.0.0.6",
+           "--add-host", "api.github.com:127.0.0.1",
+           "-v", f"{self.home}:/walk", "-v", f"{self.exe}:/app.exe:ro", "-v", f"{ca}:/etc/ssl/certs/ca-certificates.crt:ro",
+           "-e", "HOME=/walk", "-e", "WINEPREFIX=/walk/wine", "-e", "WINEARCH=win64", "-e", "WINEDEBUG=-all",
+           "-e", "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d",
+           "-e", r"NEXUS_MUSIC_HOME=Z:\walk\profile", "-e", f"NEXUS_WINDOW_SIZE={w}x{h}",
+           "-e", "SLINT_BACKEND=winit-software", "-e", f"DISPLAY={self.display}", self.run.wine_image,
+           "bash", "-c", f"Xvfb {self.display} -screen 0 1280x850x24 -nolisten tcp & sleep 1; "
+           "/usr/lib/wine/wine64 /app.exe >> /walk/wine.log 2>&1; /usr/lib/wine/wineserver -w")
+        self.sound = Sound(self.home / "audio.raw")
+        self.sound.start()
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if not self.running():
+                raise WindowsError("the Windows copy exited at start: " + self.crash())
+            if self.words("Sign in") or self.words("Albums"):
+                return
+            time.sleep(1)
+        raise WindowsError("the Windows copy's window did not draw in 90 s")
+
+    def running(self):
+        out = sh("docker", "inspect", "--format", "{{.State.Running}}", self.name, check=False).stdout.decode().strip()
+        return out == "true"
+
+    def crash(self):
+        log = self.home / "profile" / "data" / "crash.log"
+        for path in (log, self.home / "profile" / "config" / "crash.log"):
+            if path.exists():
+                return path.read_text(errors="replace")[-300:]
+        return "no crash.log"
+
+    def close(self):
+        """Ends the app as a person would (Alt+F4), so Wine saves its registry, then the
+        container. A copy that will not close is removed."""
+        if self.sound:
+            self.sound.stop = True
+        if self.running():
+            self.key("alt+F4")
+            try:
+                sh("docker", "wait", self.name, timeout=40)
+            except subprocess.TimeoutExpired:
+                pass
+        sh("docker", "rm", "-f", self.name, check=False)
+
+    # -- the screen -----------------------------------------------------------------------
+    def cmd(self, *args, check=True):
+        return sh("docker", "exec", self.name, *args, check=check)
+
+    def screenshot(self):
+        return self.cmd("import", "-window", "root", "png:-", check=False).stdout
+
+    def shot(self, path: Path):
+        data = self.screenshot()
+        if data:
+            path.write_bytes(data)
+        return path
+
+    def ocr(self):
+        """The words on screen, grouped into rows by where they sit (tesseract's own lines
+        split on this theme): a list of rows, each a list of (x, y, w, h, word), left to right."""
+        # Light words on the dark theme: tesseract reads them far better grey and negated.
+        img = self.cmd("import", "-window", "root", "-colorspace", "Gray", "-negate", "png:-", check=False).stdout
+        if not img:
+            return []
+        out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"], input=img, capture_output=True)
+        if out.returncode:
+            return []
+        found = []
+        for item in csv.DictReader(io.StringIO(out.stdout.decode()), delimiter="\t"):
+            word = (item.get("text") or "").strip()
+            if word:
+                found.append((int(item["left"]), int(item["top"]), int(item["width"]), int(item["height"]), word))
+        rows = []
+        for word in sorted(found, key=lambda w: w[1] + w[3] / 2):
+            middle = word[1] + word[3] / 2
+            if rows and abs(rows[-1][0] - middle) <= 8:
+                rows[-1][1].append(word)
+            else:
+                rows.append([middle, [word]])
+        return [sorted(row, key=lambda w: w[0]) for _, row in rows]
+
+    def words(self, text, *, box=(0, 0, 1280, 850), lines=None):
+        """Where the words `text` are on screen (their middle), or None. Words must follow
+        one another on one row, less than 40 px apart."""
+        match = text.casefold().split()
+        for row in lines if lines is not None else self.ocr():
+            words = [w[4].casefold().strip(":,.;‘’'\"“”|") for w in row]
+            for n in range(len(words) - len(match) + 1):
+                if words[n:n + len(match)] != match:
+                    continue
+                run = row[n:n + len(match)]
+                if any(b[0] - (a[0] + a[2]) > 40 for a, b in zip(run, run[1:])):
+                    continue
+                x = (run[0][0] + run[-1][0] + run[-1][2]) // 2
+                y = run[0][1] + run[0][3] // 2
+                if box[0] <= x <= box[2] and box[1] <= y <= box[3]:
+                    return x, y
+        return None
+
+    def text(self):
+        return " ".join(w[4] for row in self.ocr() for w in row)
+
+    # -- pressing -------------------------------------------------------------------------
+    def note(self, what):
+        self.steps.append((time.time(), what))
+
+    def click(self, point, what=""):
+        self.note(f"click {point} {what}")
+        self.cmd("xdotool", "mousemove", *point, "click", "1")
+
+    def key(self, keys, what=""):
+        self.note(f"key {keys} {what}")
+        self.cmd("xdotool", "key", "--clearmodifiers", keys, check=False)
+
+    def type(self, value, secret=False):
+        self.note("type " + ("(a fixture password)" if secret else repr(value)))
+        self.cmd("xdotool", "type", "--clearmodifiers", "--delay", "20", value)
+
+    # -- signing in -----------------------------------------------------------------------
+    def sign_in(self, who="wren"):
+        """Fills the sign-in form (its fields sit at fixed places in the fixed window) and
+        returns when the library's page is drawn."""
+        person = PEOPLE[who]
+        self.accept_notice()
+        if self.words("Albums"):
+            return
+        if not wait_for(lambda: self.words("Sign in to Nexus Music"), 20):
+            raise WindowsError("no sign-in form: " + self.text()[:200])
+        for y, value, secret in ((335, self.run.nexus_origin, False), (420, person["email"], False),
+                                 (505, person["password"], True)):
+            self.click((575, y), "sign-in field")
+            self.key("ctrl+a")
+            self.type(value, secret)
+        self.click((575, 590), "Sign in")
+
+        def signed():
+            self.accept_notice()
+            return self.words("Albums")
+        if not wait_for(signed, 60, 1):
+            raise WindowsError("sign-in did not reach the library: " + self.text()[:200])
+        for _ in range(2):
+            time.sleep(.5)
+            self.accept_notice()
+
+    def accept_notice(self):
+        """The notice of what the Nexus server records, after a first sign-in: its OK."""
+        # Two notices come after a first sign-in, one after the other: "What your Nexus server
+        # records" (OK) and "What this server records" (Later / Accept). While either is open
+        # the window takes no shortcuts.
+        lines = self.ocr()
+        title = self.words("server records", lines=lines)
+        if not title:
+            return False
+        # The box is centred in the window (its middle at x 575), 520 px wide, or 680 when it
+        # offers Later; its main button sits at its right, 46 px below its last line of words
+        # (tesseract seldom reads the word on the coloured button itself).
+        width = 520 if self.words("Your Nexus server records", lines=lines) else 680
+        right = 575 + width // 2
+        # (Rows of four words or more: a button's outline reads as a stray "~ 2".)
+        last = max((row[0][1] + row[0][3] // 2 for row in lines if len(row) >= 4
+                    and 575 - width // 2 <= row[0][0] <= right and title[1] < row[0][1] < 700), default=None)
+        if last is None:
+            return False
+        self.click((right - 60, last + 46), "the notice's main button")
+        time.sleep(.8)
+        return True
+
+    def attach(self):
+        """Takes over a copy already running (for trying the driver by hand)."""
+        self.sound = Sound(self.home / "audio.raw")
+        self.sound.start()
+        return self
+
+    # -- reading the profile -----------------------------------------------------------------
+    def profile(self):
+        return self.home / "profile"
+
+    def settings(self):
+        try:
+            return json.loads((self.profile() / "config" / "settings.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def library_copy(self):
+        """(songs, count stamped) of the app's own copy of the library, or None."""
+        for path in sorted((self.profile() / "cache" / "pages").glob("*/library.json")):
+            try:
+                copy = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            return len(copy.get("songs", [])), copy.get("count")
+        return None
+
+    def queue(self):
+        """(titles in play order, place in it) from the saved queue, or None."""
+        config = self.profile() / "config"
+        try:
+            queue = json.loads(next(config.glob("queue-nexus-*.json")).read_text())
+            place = json.loads(next(config.glob("queue-place-nexus-*.json")).read_text())
+        except (StopIteration, OSError, ValueError):
+            return None
+        songs = queue.get("songs", [])
+        order = queue.get("order") or list(range(len(songs)))
+        titles = [songs[i]["title"] for i in order if i < len(songs)]
+        return titles, place.get("cursor", 0)
+
+    # -- sound ----------------------------------------------------------------------------
+    def sounding(self, seconds=0.6):
+        return bool(self.sound and self.sound.sounding(seconds))
+
+    def song(self):
+        return self.sound.song() if self.sound else None
+
+    def level(self, seconds=1.0):
+        return self.sound.level(seconds) if self.sound else 0.0
+
+    # -- what a person does ---------------------------------------------------------------
+    PAGE = (280, 60, 830, 690)   # the middle panel, between the side bar and the queue
+
+    def search(self, words):
+        """Ctrl+F, the words, Enter: the search page."""
+        self.key("Escape")
+        self.key("ctrl+f")
+        self.key("ctrl+a")
+        self.type(words)
+        self.key("Return")
+        time.sleep(1.5)
+
+    def find_on_page(self, words, seconds=8, box=None):
+        return wait_for(lambda: self.words(words, box=box or self.PAGE), seconds, 0.5)
+
+    def open_album(self, album):
+        """Finds the album by search and opens its page."""
+        self.search(album)
+        chip = self.find_on_page("Albums", box=(480, 80, 590, 125))   # the results' Albums filter
+        if chip:
+            self.click(chip, "Albums filter")
+            time.sleep(1)
+        card = self.find_on_page(album, box=(280, 130, 830, 690))
+        if not card:
+            raise WindowsError(f"no album {album!r} among the search results")
+        self.click(card, f"album {album}")
+        if not wait_for(lambda: self.words(album, box=(440, 140, 830, 220)), 8, 0.5):
+            raise WindowsError(f"the album page of {album} did not open")
+
+    def play_row(self, title):
+        """Double-clicks a song's row on the page shown: plays from it."""
+        row = self.find_on_page(title, box=(280, 330, 830, 690))
+        if not row:
+            raise WindowsError(f"no row {title!r} on the page")
+        self.note(f"double-click {row} row {title}")
+        self.cmd("xdotool", "mousemove", *row, "click", "--repeat", "2", "--delay", "90", "1")
+
+    def row_menu(self, title, item):
+        """Right-clicks a song's row on the page shown, then picks a menu item."""
+        row = self.find_on_page(title, box=(280, 130, 830, 690))
+        if not row:
+            raise WindowsError(f"no row {title!r} on the page")
+        entry = None
+        for attempt in range(2):
+            # Under Wine the menu now and then draws late (or the first click is lost): a
+            # second right-click after 6 s, never a pick from where it ought to be.
+            self.note(f"right-click {row} row {title}" + (" (again)" if attempt else ""))
+            self.cmd("xdotool", "mousemove", *row, "click", "3")
+            entry = wait_for(lambda: self.words(item), 6, 0.5)
+            if entry:
+                break
+            self.key("Escape")
+        if not entry:
+            raise WindowsError(f"no {item!r} in the row's menu")
+        self.click(entry, item)
+
+    def open_stats(self):
+        entry = self.words("Your stats", box=(0, 380, 260, 500))
+        if not entry:
+            raise WindowsError("no Your stats in the side bar")
+        self.click(entry, "Your stats")
+
+
+def wait_for(test, seconds, step=0.3):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        value = test()
+        if value:
+            return value
+        time.sleep(step)
+    return None
+
+
+# Wine's ALSA output into a file the driver reads (from X15's wine-controls/alsa.conf).
+ALSA = """pcm.walk_file {
+    type file
+    slave.pcm "null"
+    file "|cat >> /walk/audio.raw"
+    format "raw"
+}
+pcm.!default {
+    type plug
+    slave { pcm "walk_file" format FLOAT_LE rate 48000 channels 2 }
+}
+"""

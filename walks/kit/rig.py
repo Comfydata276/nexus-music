@@ -1,0 +1,261 @@
+"""Bring-up and tear-down of the stand-in servers: Navidrome with the walk library, the Nexus
+backend (from the image built from this repository's `server/`), its accounts, the front
+proxy, the relay tap, the music gate and the Wine copy's pacer. Every one is a named container `nexus-<slice>-*` or a
+user unit `nexus-<slice>-*`, so that it can be stopped by name; nothing is stopped by a
+process id. Nothing here reaches anything off this machine.
+
+Made from X15's `rig.sh`, `configure-nav.py` and `admin.py` (experiments/x15).
+
+    python3 rig.py up|down|status
+"""
+import json
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import front
+import library
+from config import KIT, PEOPLE, Run
+
+NAVIDROME_IMAGE = library.NAVIDROME_IMAGE
+NGINX_IMAGE = "nginx:alpine"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+UNITS = ("tap", "gate", "pacer")
+CONTAINERS = ("front", "backend", "nav")
+
+
+class RigError(RuntimeError):
+    pass
+
+
+def sh(*args, check=True, **kw):
+    return subprocess.run([str(a) for a in args], check=check, capture_output=True, text=True, **kw)
+
+
+def running(name):
+    out = sh("docker", "inspect", "--format", "{{.State.Running}}", name, check=False).stdout.strip()
+    return out == "true"
+
+
+def wait(what, test, seconds, step=0.5):
+    """Asks `test` until it gives something true, or says what never became so."""
+    end = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < end:
+        try:
+            value = test()
+            if value:
+                return value
+        except Exception as error:  # noqa: BLE001 - a readiness probe may fail any way
+            last = error
+        time.sleep(step)
+    raise RigError(f"{what}: not ready after {seconds:.0f} s" + (f" ({last})" if last else ""))
+
+
+def get(url, headers=None, timeout=5):
+    with OPENER.open(urllib.request.Request(url, headers=headers or {}), timeout=timeout) as reply:
+        return reply.read()
+
+
+def post(url, body, headers=None, timeout=15):
+    ask = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with OPENER.open(ask, timeout=timeout) as reply:
+            return json.loads(reply.read() or b"{}")
+    except urllib.error.HTTPError as error:
+        raise RigError(f"{url.rsplit('/', 1)[-1]}: HTTP {error.code} {error.read()[:200]!r}") from None
+
+
+# ---- the server image --------------------------------------------------------------------
+def server_image(run: Run):
+    """The backend image: as given, or the one built from this commit's `server/` and `core/`."""
+    if run.server_image:
+        image = run.server_image
+    else:
+        head = sh("git", "-C", KIT, "rev-parse", "--short=7", "HEAD").stdout.strip()
+        image = f"nexus-music-server:build-{head}"
+    if sh("docker", "image", "inspect", image, check=False).returncode:
+        raise RigError(f"no backend image {image}. Build it (one build at a time on this machine):\n"
+                       f"  NEXUS_SLICE={run.slice} ~/.cache/nexus-music-android/bin/build-turn "
+                       f"docker build -f server/Dockerfile -t {image} .\n"
+                       "or name an existing one with --server-image")
+    return image
+
+
+# ---- up ------------------------------------------------------------------------------------
+def up(run: Run, say=print):
+    for folder in (run.state, run.controls, run.evidence, run.homes, run.cache):
+        folder.mkdir(parents=True, exist_ok=True)
+    image = server_image(run)
+    pem = front.certificate(run)
+    music = library.make(run.library)
+    (run.state / "nav").mkdir(exist_ok=True)
+    (run.state / "front.conf").write_text(front.config(run))
+    say(f"servers: backend image {image}, library {sum(1 for _ in library.songs())} songs")
+
+    # Navidrome, scanning the walk library once at its start.
+    sh("docker", "run", "-d", "--rm", "--memory", "512m", "--name", run.name("nav"), "--network", "host",
+       "--user", uid(), "-e", "ND_ADDRESS=127.0.0.1", "-e", f"ND_PORT={run.navidrome}",
+       "-e", "ND_SCANSCHEDULE=0", "-e", "ND_ENABLEEXTERNALSERVICES=false", "-e", "ND_ENABLEINSIGHTSCOLLECTOR=false",
+       "-e", "ND_LOGLEVEL=warn", "-v", f"{music}:/music:ro", "-v", f"{run.state / 'nav'}:/data", NAVIDROME_IMAGE)
+    wait("Navidrome", lambda: get(f"http://127.0.0.1:{run.navidrome}/ping"), 60)
+
+    # The backend's two folders, new for every run.
+    for volume in ("data", "store"):
+        sh("docker", "volume", "create", run.name(volume))
+    sh("docker", "run", "--rm", "--name", run.name("init"), "--memory", "64m",
+       "-v", f"{run.name('data')}:/data", "-v", f"{run.name('store')}:/state", "alpine:3.20",
+       "sh", "-c", "chown 65532:65532 /data /state && chmod 700 /data /state")
+    env = ["-e", "NEXUS_DATA=/data", "-e", "NEXUS_STATE=/state", "-e", "NEXUS_PROXY=127.0.0.1",
+           "-e", f"NEXUS_LISTEN=127.0.0.1:{run.backend}", "-e", f"NEXUS_MUSIC_SERVER=http://127.0.0.1:{run.gate}",
+           "-e", f"NEXUS_PUBLIC_ORIGIN={run.nexus_origin}"]
+    setup = sh("docker", "run", "--rm", "--name", run.name("setup"), "--memory", "256m", "--network", "none",
+               "-v", f"{run.name('data')}:/data", "-v", f"{run.name('store')}:/state", "--user", "65532:65532",
+               *env, image, "set-up", PEOPLE["wren"]["email"], PEOPLE["wren"]["name"]).stdout
+    sh("docker", "run", "-d", "--rm", "--memory", "512m", "--name", run.name("backend"), "--network", "host",
+       "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "-v", f"{run.name('data')}:/data",
+       "-v", f"{run.name('store')}:/state", "--user", "65532:65532", *env,
+       "-e", "NEXUS_LINKING=on", "-e", "NEXUS_LIVE_LINES=64", image)
+    wait("Nexus backend", lambda: get(f"http://127.0.0.1:{run.backend}/nexus/api/hello", HEADERS), 40)
+
+    # The stand-ins on the music and live paths, then the front.
+    for unit, script, args in (("gate", "gate.py", (run.state, run.gate, run.navidrome)),
+                               ("pacer", "pacer.py", (run.state, PACER, run.nexus_front, run.music_front)),
+                               ("tap", "tap.py", (run.state, run.tap, run.backend))):
+        start_unit(run, unit, KIT / "standins" / script, *args)
+    sh("docker", "run", "-d", "--rm", "--memory", "128m", "--name", run.name("front"), "--network", "host",
+       "--user", uid(), "-v", f"{run.tls}:/tls:ro", "-v", f"{run.state}:/state",
+       NGINX_IMAGE, "nginx", "-g", "daemon off;", "-c", "/state/front.conf")
+    wait("front proxy", lambda: tls_answers(run, run.nexus_front), 20)
+
+    # Accounts: Navidrome's first user, the backend's admin and its music server and login.
+    music_user, music_password = PEOPLE["wren"]["music"]
+    post(f"http://127.0.0.1:{run.navidrome}/auth/createAdmin", {"username": music_user, "password": music_password})
+    count = wait("Navidrome's scan of the walk library", lambda: scanned(run), 90)
+    accounts(run, setup)
+    (run.state / "ready.json").write_text(json.dumps({"songs": count, "image": image}))
+    say(f"servers: up, {count} songs scanned, accounts made")
+    return count
+
+
+PACER = "127.0.0.6"   # where the Wine copy finds both names (windows.py)
+HEADERS = {"X-Nexus-Peer": "127.0.0.1", "X-Nexus-Scheme": "https"}
+
+
+def tls_answers(run, port):
+    import socket
+    import ssl
+    context = ssl.create_default_context(cafile=str(run.tls / "front.pem"))
+    with socket.create_connection(("127.0.0.1", port), timeout=3) as raw:
+        with context.wrap_socket(raw, server_hostname="nexus.example.org"):
+            return True
+
+
+def subsonic(run, method, **params):
+    from urllib.parse import urlencode
+    user, password = PEOPLE["wren"]["music"]
+    query = urlencode(dict(u=user, p=password, v="1.16.1", c="walk", f="json", **params))
+    answer = json.loads(get(f"http://127.0.0.1:{run.navidrome}/rest/{method}?{query}"))["subsonic-response"]
+    if answer.get("status") != "ok":
+        raise RigError(f"{method}: {answer.get('error')}")
+    return answer
+
+
+def scanned(run):
+    status = subsonic(run, "getScanStatus")["scanStatus"]
+    want = sum(1 for _ in library.songs())
+    return not status.get("scanning") and status.get("count") == want and want
+
+
+def song_ids(run):
+    """Title -> Navidrome id, for every song of the walk library."""
+    found = subsonic(run, "search3", query="", songCount=500, albumCount=0, artistCount=0)
+    return {song["title"]: song["id"] for song in found["searchResult3"].get("song", [])}
+
+
+def accounts(run, setup_output):
+    """The admin from the set-up code, the music server, and Wren's music login."""
+    base = f"http://127.0.0.1:{run.backend}/nexus/api/"
+    page = {**HEADERS, "X-Nexus-Admin": "1", "Origin": run.nexus_origin}
+    wren = PEOPLE["wren"]
+    code = re.search(r"\b[A-Z0-9]{6}-[A-Z0-9]{6}\b", setup_output)
+    if not code:
+        raise RigError(f"the backend's set-up printed no code: {setup_output[:300]!r}")
+    # `set-up <email> <name>` made the first admin with a one-time code: the first sign-in
+    # with it chooses the password.
+    post(base + "signin", {"credential": {"code": {"code": code[0].replace("-", ""), "new_password": wren["password"]}},
+                           "device_secret": secrets.token_hex(32), "device_name": "Walk kit",
+                           "device_kind": "pc", "app_version": "0.41.1", "speaks": [1, 1], "restore": None}, page)
+    owner = post(base + "signin", {"credential": {"password": {"email": wren["email"], "password": wren["password"]}},
+                                   "device_secret": secrets.token_hex(32), "device_name": "Walk kit",
+                                   "device_kind": "pc", "app_version": "0.41.1", "speaks": [1, 1], "restore": None},
+                 page)["done"]["result"]
+    head = {"speaks": [1, 1], "restore": owner["restore"]}
+    signed = {**page, "Authorization": "Bearer " + owner["session"]}
+
+    def apply(path, action, change):
+        rid = secrets.randbits(62) + 1
+        grant = post(base + "admin/grant", {"head": head, "change": {"request_id": rid, "action": action},
+                                            "password": wren["password"]}, signed)["done"]["grant"]
+        return post(base + "admin/" + path, {"head": head, "request_id": rid, "change": change, "grant": grant}, signed)
+
+    apply("set-music-server", {"set_music_server": run.music_origin}, {"public": run.music_origin})
+    number = owner["person"]["id"]
+    user, password = wren["music"]
+    apply("set-music-login", {"set_music_login": number}, {"account": number, "name": user, "password": password})
+
+
+def start_unit(run, unit, script, *args):
+    name = run.name(unit)
+    sh("systemctl", "--user", "reset-failed", f"{name}.service", check=False)
+    sh("systemd-run", "--user", "--unit", name, "--collect", "-q",
+       f"--property=StandardOutput=append:{run.evidence / (unit + '.out')}",
+       f"--property=StandardError=append:{run.evidence / (unit + '.out')}",
+       sys.executable, "-I", script, *args)
+
+
+def stop_unit(run, unit):
+    sh("systemctl", "--user", "stop", f"{run.name(unit)}.service", check=False)
+
+
+def unit_active(run, unit):
+    return sh("systemctl", "--user", "is-active", f"{run.name(unit)}.service", check=False).stdout.strip() == "active"
+
+
+def uid():
+    import os
+    return f"{os.getuid()}:{os.getgid()}"
+
+
+# ---- down ----------------------------------------------------------------------------------
+def down(run: Run, say=print):
+    """Stops every server of this run by name and removes the backend's folders. Safe to call
+    twice, and after a bring-up that stopped half-way."""
+    for unit in UNITS:
+        stop_unit(run, unit)
+    names = [run.name(c) for c in CONTAINERS + ("setup", "init")]
+    sh("docker", "rm", "-f", *names, check=False)
+    sh("docker", "volume", "rm", "-f", run.name("data"), run.name("store"), check=False)
+    nav = run.state / "nav"
+    if nav.exists():
+        shutil.rmtree(nav, ignore_errors=True)
+    say("servers: down")
+
+
+def status(run: Run):
+    return {**{c: running(run.name(c)) for c in CONTAINERS}, **{u: unit_active(run, u) for u in UNITS}}
+
+
+if __name__ == "__main__":
+    which = sys.argv[1] if len(sys.argv) > 1 else "status"
+    r = Run()
+    if len(sys.argv) > 2:
+        r.server_image = sys.argv[2]
+    {"up": up, "down": down}.get(which, lambda run: print(status(run)))(r)
