@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use wire::Value as _;
 use serde_json::value::to_raw_value;
 
+mod action;
 mod start;
+pub use action::{ActionRow, LikeTarget, PlaylistChange, SongsChange, action_label, action_row, download, like,
+    offline_switched, playlist, playlist_songs, row_id};
 pub use start::{Credit, LocalTime, StartFacts};
 
 pub const CAPABILITY: &str = "recap_events_v1";
