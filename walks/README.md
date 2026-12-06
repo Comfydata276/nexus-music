@@ -5,7 +5,7 @@ machine, and one command that runs a set of checks unattended and writes one pag
 It replaces the per-experiment copies (X13 to X16) that each walk used to make afresh.
 
 ```
-walks/run --windows <exe> [--apk <apk>] [--set local|linking|all] [--break <fault>]...
+walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all] [--break <fault>]...
 walks/run --down          # tear down anything a --keep run left behind
 walks/line [--windows <commit>] [--phone <commit>]   # build both lines' heads as a beta, run all
 walks/faults --windows <exe> --apk <apk>             # every fault case; a table of what each did
@@ -46,8 +46,9 @@ start (two emulators already up on the machine, image or file missing).
 |---|---|
 | `--windows <exe>` | the portable exe to walk (required) |
 | `--apk <apk>` | the phone app; needed for `linking` and for the phone half of `local` |
-| `--set local\|linking\|all` | which checks (default `all`) |
+| `--set local\|linking\|presses\|all` | which checks (default `all`; `presses` is not in `all`) |
 | `--no-phone` | Windows only (the `local` set's W checks) |
+| `--only <ids>` | run only these checks of the set, e.g. `--only R0,R8` |
 | `--break <fault>` | break the thing under test on purpose (repeatable; see below) |
 | `--server-image <image>` | backend image (default `nexus-music-server:build-<commit>`; it is never built here: build through the queue, `build-turn`) |
 | `--phone-repo <dir>` | the phone repository (or `NEXUS_PHONE_REPO`) |
@@ -75,6 +76,18 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   phone's Songs page; remove from queue; seek after next; an offline phone; a frozen PC and
   what the phone offers; the phone linking while the PC already plays ("Playing on Porch" within
   15 s, screenshot kept); sign out and in; the PC closed.
+- **presses** (the phone's P70, core's C50; one-host builds): R0, the kit's own check that a
+  written tap lands (it opens the queue); R1 to R6, Next, Next and Next then
+  Pause on the phone's Now Playing with the two fingers going down 60, 150 and 300 ms apart,
+  five trials each; R7, a Next held across a song change made on the PC; R8, a queue row tapped
+  during a chain (the PC's answers held by `hold-pc-up`). The touches are written to the
+  phone's main touchscreen device by the phone repo's tapper (`walks/tapper/tapper.c`, built
+  with the NDK by `taps_apart` in its `walks/phone.py`), one process keeping the waits, so the
+  spacing is the phone's clock (within about 1 ms), measured and written per trial. Each trial's line (spacing,
+  commands on the live line, the PC's song, every notice the phone showed) is in
+  `evidence/presses.log`; a check passes only if all its trials did what was meant. About a
+  quarter of an hour. Not part of `all`; `--only` and `--repeat` work as for any set, and the rig
+  rule (a check run while the pacer handed Wine an over-size record has no verdict) applies.
 
 Verdicts come from what an app cannot fake by drawing: Windows' **sound** (Wine's ALSA output
 is written to a file; each walk song's tone names it, its level gives the volume), its saved
@@ -138,6 +151,7 @@ walks/kit/
   breaks.py                the faults --break can put in
   live.py                  what the live line's frames say (positions, ready)
   line.py, faults.py       walks/line and walks/faults
+  checks/presses.py        R0-R8 (presses in a row)
   standins/tap.py          live-line tap, holds and refusals         (X15 live-tap.py)
   standins/gate.py         music gate, holds and 404s                (X15 hold-relay.py, hold-lookup.py)
   standins/pacer.py        TLS records one at a time to Wine         (new; X16's finding)
