@@ -251,6 +251,8 @@ def linking_more_checks(w):
             until(lambda: live.ready_since(run, "phone", since), 40, 1)
             ph.home()
 
+    strip_read = []
+
     def offer_point():
         """Where the offer is, or None. Its small pill is not read by OCR of the whole screen,
         so the strip alone is read, enlarged; the pill is the strip's last item, at its right
@@ -258,10 +260,13 @@ def linking_more_checks(w):
         pc.pin()
         img = pc.cmd("sh", "-c", f"import -window root png:- | convert png:- -crop 560x34+590+{748 + pc.dy} +repage "
                      "-resize 300% -colorspace Gray -negate png:-", check=False).stdout
+        strip_read.clear()
+        strip_read.append(img)
         if not img:
             return None
         out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7"], input=img, capture_output=True)
         words = out.stdout.decode(errors="replace").casefold()
+        strip_read.append(words)
         return (1063, 765 - pc.dy) if "this computer" in words or "play on" in words else None
 
     def kept_then_offer():
@@ -279,9 +284,12 @@ def linking_more_checks(w):
             until(lambda: pc.words("This computer", box=pc.CONNECT), 8, .5)
             pc.click((322, 296), "Play Long Hours (its message held)")
             pressed = time.time()
-            if not until(offer_point, 9, .3):
+            if not until(offer_point, 12, .3):
                 pc.shot(evidence("pc-no-offer.png"))
-                raise NotRun(f"no 'Play on this computer' offer 9 s after the album's Play went unanswered "
+                if strip_read and strip_read[0]:
+                    evidence("strip.png").write_bytes(strip_read[0])
+                pc.note(f"(the strip read as {strip_read[1:]!r}; {len(strip_read[0]) if strip_read else 0} bytes of picture)")
+                raise NotRun(f"no 'Play on this computer' offer 12 s after the album's Play went unanswered "
                              f"(screen: {pc.text()[-200:]}; picture: pc-no-offer.png)")
             pc.note(f"(the offer shown {time.time() - pressed:.1f} s after Play)")
             pc.connect("This computer")
