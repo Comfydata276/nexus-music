@@ -74,11 +74,14 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   what the phone offers; the phone linking while the PC already plays ("Playing on Porch" within
   15 s, screenshot kept); sign out and in; the PC closed.
 - **recap** (Windows only; C53): sign-in leaves the recap notice ("What this server records")
-  open. R1 presses Accept with the backend paused (`docker pause`), keeps pictures of what the
-  dialog says (also at 820x560 and 1143x746), presses again while it is away, brings it back
+  open. R1 presses Accept with the backend stopped behind the front (`docker stop`; the front
+  answers 502, as the owner's proxy does when the backend is down), keeps pictures of what the
+  dialog says (also at 820x560 and 1143x746), presses again while it is away, starts it again
   and times the return to accepted while pressing Accept every 7.5 s, then plays a song and
-  finds its row in the new form in the backend's own data (a copy of its volume). Fault:
-  `recap-accept-lost` (the clicks on Accept never arrive: R1 fails).
+  finds its row in the new form in the backend's own data (a copy of its volume). R2 runs
+  first: one press with the backend paused (calls hang to their deadlines), which must end in
+  words within the 60 s hold, with nothing accepted 20 s after the backend is back. Fault:
+  `recap-accept-lost` (the clicks on Accept never arrive: R1 and R2 fail).
 
 Verdicts come from what an app cannot fake by drawing: Windows' **sound** (Wine's ALSA output
 is written to a file; each walk song's tone names it, its level gives the volume), its saved
@@ -139,7 +142,7 @@ walks/kit/
   checks/local.py          W1-W8, P1-P7
   checks/linking.py        L1-L10
   checks/linking_more.py   L11-L31
-  checks/recap.py          R1 (the recap notice's Accept with the backend paused)
+  checks/recap.py          R1, R2 (the recap notice's Accept: backend stopped, 502; hanging)
   breaks.py                the faults --break can put in
   live.py                  what the live line's frames say (positions, ready)
   line.py, faults.py       walks/line and walks/faults

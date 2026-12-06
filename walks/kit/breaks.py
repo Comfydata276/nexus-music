@@ -83,6 +83,21 @@ def paused(part):
     return apply, undo
 
 
+def stopped(part):
+    """The backend stopped behind the front (the front answers 502), then started again on
+    its data."""
+    assert part == "backend"
+
+    def apply(w, args):
+        import rig
+        rig.stop_backend(w.run)
+
+    def undo(w, args):
+        import rig
+        rig.start_backend(w.run)
+    return apply, undo
+
+
 def broken_exe(w, args):
     """Half of the exe, as a download cut short would leave it."""
     broken = w.out / f"broken-{args.windows.name}"
@@ -117,8 +132,8 @@ BREAKS = {
                         {"W1": "FAIL"}, broken_exe),
     "no-wait": Break("readiness is not waited for: checks start as soon as each app has signed in", "start", {}),
     # -- faults for one check --------------------------------------------------------------
-    "recap-accept-lost": Break("R1: Windows' clicks on the recap notice's Accept never arrive", ("R1",),
-                               {"R1": "FAIL"}, *press("pc", "click", "the recap notice's Accept", exact=False),
+    "recap-accept-lost": Break("R1, R2: Windows' clicks on the recap notice's Accept never arrive", ("R1", "R2"),
+                               {"R1": "FAIL", "R2": "FAIL"}, *press("pc", "click", "the recap notice's Accept", exact=False),
                                armed=True),
     "pause-lost": Break("W4: Windows' Space never arrives", ("W4",), {"W4": "FAIL"}, *press("pc", "key", "space")),
     "next-lost": Break("W5: Windows' Ctrl+Right never arrives", ("W5",), {"W5": "FAIL"},

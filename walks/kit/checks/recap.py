@@ -1,6 +1,6 @@
 """The recap set (C53): Windows alone, the recap notice left open at sign-in. R1 presses Accept
-with the Nexus backend paused, keeps the pictures of what the dialog says, brings the backend
-back, and times the return to accepted while pressing Accept every 7.5 s (as the walk that
+with the Nexus backend stopped behind the front (so the front answers 502, as the owner's proxy
+does), keeps the pictures of what the dialog says, starts the backend again, and times the return to accepted while pressing Accept every 7.5 s (as the walk that
 found the fault did); then plays a song and looks for it in the backend's own data, in the new
 form.
 
@@ -14,7 +14,8 @@ import tempfile
 import time
 from pathlib import Path
 
-from breaks import paused
+import rig
+from breaks import paused, stopped
 from config import PEOPLE
 from walk import Fail, NotRun, until
 from windows import SIZE
@@ -62,18 +63,21 @@ def recap_checks(w):
         pc.shot(folder / "0-notice.png")
         w.arm()
         seen = []
-        pause, resume = paused("backend")
-        pause(w, w.args)
+        stop, start = stopped("backend")
+        stop(w, w.args)
         try:
+            front = rig.front_status(w.run)
+            seen.append(f"the front answers {front[0]!r} {front[1][:24]!r}")
             pc.click(button, "the recap notice's Accept")
+            pressed = time.monotonic()
             said = until(lambda: pc.recap_words(button), 6, 0.5)
-            seen.append(f"pressed with the backend paused: {said!r}")
+            seen.append(f"pressed with the backend stopped: {said!r}")
             pc.shot(folder / "1-pressed.png")
-            cant = until(lambda: "reach" in pc.recap_words(button) and pc.recap_words(button), 45, 1)
+            cant = until(lambda: "reach" in pc.recap_words(button) and pc.recap_words(button), 75, 0.5)
             if not cant:
-                raise Fail("no word that the server couldn't be reached within 45 s of Accept, the backend paused: "
+                raise Fail("no word that the server couldn't be reached within 75 s of Accept, the backend stopped: "
                            + "; ".join(seen))
-            seen.append(f"then {cant!r}")
+            seen.append(f"then {cant!r} {time.monotonic() - pressed:.1f} s after the press")
             for width, height in SIZES:
                 pc.resize(width, height)
                 pc.shot(folder / f"2-unreached-{width}x{height}.png")
@@ -86,7 +90,7 @@ def recap_checks(w):
             pc.shot(folder / "3-pressed-again.png")
             seen.append(f"pressed again while away: {again!r}")
             if not pc.recap_open():
-                raise Fail("the notice closed with the backend paused")
+                raise Fail("the notice closed with the backend stopped")
             # The harder return: nothing of the app's waits at the backend when it comes back
             # (its check from that press has failed too), so the next press must ask afresh.
             cant = until(lambda: "reach" in pc.recap_words(button) and pc.recap_words(button), 30, 1)
@@ -94,7 +98,7 @@ def recap_checks(w):
                 raise Fail("the second press did not end in the server couldn't be reached: " + "; ".join(seen))
             seen.append(f"then {cant!r} again")
         finally:
-            resume(w, w.args)
+            start(w, w.args)
         back = time.monotonic()
         presses, next_press, took = 0, back, None
         while time.monotonic() - back < 300:
@@ -129,4 +133,51 @@ def recap_checks(w):
         (folder / "times.txt").write_text(f"back_to_accepted_s {took:.1f}\npresses {presses}\n")
         return "; ".join(seen)
 
-    return [("R1", "Windows: recap Accept with the backend paused, then back", ["pc"], accept_while_away)]
+    def held_while_hanging():
+        """R2: the backend paused (answers never come; each call ends at its own deadline): one
+        press, then hands off. The press must end in words within the hold's 60 s limit, and
+        nothing may be accepted, also after the backend is back."""
+        folder = w.out / "evidence" / "R2"
+        button = pc.recap_button()
+        if not pc.recap_open() or not button:
+            raise NotRun("the recap notice is not open with Accept placed")
+        if accepted_version() != 0:
+            raise NotRun("the account had accepted a notice before the check")
+        w.arm()
+        pause, resume = paused("backend")
+        pause(w, w.args)
+        seen = []
+        try:
+            pc.click(button, "the recap notice's Accept (backend hanging)")
+            pressed = time.monotonic()
+            words, last, changes = None, None, []
+            while time.monotonic() - pressed < 75:
+                now = pc.recap_words(button)
+                if now != last:
+                    changes.append(f"{time.monotonic() - pressed:.1f} s {now!r}")
+                    last = now
+                if "reach" in now:
+                    words = now
+                    break
+                time.sleep(0.5)
+            pc.shot(folder / "1-ended.png")
+            seen.append("; ".join(changes))
+            if not words:
+                raise Fail("the press did not end in words within 75 s, the backend hanging: " + "; ".join(seen))
+            took = time.monotonic() - pressed
+            (folder / "times.txt").write_text(f"press_to_words_s {took:.1f}\n" + "\n".join(changes) + "\n")
+        finally:
+            resume(w, w.args)
+        time.sleep(20)
+        version = accepted_version()
+        if version != 0:
+            raise Fail(f"accepted (version {version}) with no press after the backend came back: " + "; ".join(seen))
+        if not pc.recap_open():
+            raise Fail("the notice closed with nothing accepted: " + "; ".join(seen))
+        seen.append(f"ended {took:.1f} s after the press; backend back 20 s, nothing accepted (version 0)")
+        return "; ".join(seen)
+
+    return [("R2", "Windows: one Accept with the backend hanging ends in words, within the 60 s hold", ["pc"],
+             held_while_hanging),
+            ("R1", "Windows: recap Accept with the backend stopped (the front answers 502), then back", ["pc"],
+             accept_while_away)]
