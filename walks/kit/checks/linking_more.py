@@ -156,22 +156,190 @@ def linking_more_checks(w):
                 pc.note(f"(Connect at +{said[-1][0]:.1f} s: {words})")
         if not heard:
             pc.shot(evidence("pc-connect-after.png"))
-            # Whether what Connect says about it stays to be read (a notice is read for 8 s).
-            while time.time() - clicked < 15.5:
+            # Whether what Connect says about it stays to be read: a notice with its reason is
+            # kept until read, no timer takes it (F16 second closing round), so it is watched to
+            # +30 s and pictured then.
+            pictured = False
+            while time.time() - clicked < 31:
                 words = pc.connect_text()
                 if words != said[-1][1]:
                     said.append((time.time() - clicked, words))
                     pc.note(f"(Connect at +{said[-1][0]:.1f} s: {words})")
+                if not pictured and time.time() - clicked >= 30:
+                    pc.shot(evidence("pc-connect-30s.png"))
+                    pc.note(f"(Connect at +30 s: {words})")
+                    pictured = True
+                time.sleep(.2)
         pc.close_connect()
         if not heard:
-            raise Fail("the PC stayed quiet 11.5 s after This computer in Windows' Connect; Connect said (to +15 s): "
+            raise Fail("the PC stayed quiet 11.5 s after This computer in Windows' Connect; Connect said (to +30 s): "
                        + " | ".join(f"+{at:.0f} s {words[-90:]}" for at, words in said)
-                       + " (pictures: pc-connect.png, pc-connect-after.png)")
+                       + " (pictures: pc-connect.png, pc-connect-after.png, pc-connect-30s.png)")
         if not until(lambda: not ph.sounding(), 6, .5):
             raise Fail(f"the PC plays {heard}, and the phone's player is still started 6 s later")
         if heard != song:
             raise Fail(f"the phone played {song}; the PC took over with {heard}")
         return f"the PC plays {song} again; the phone stopped"
+
+    # -- L16a to L16c (F16 third closing round): a kept "nothing was moved", and what ends it ---
+    def kept_on_screen():
+        """The take's kept words on the PC's screen (its toast, Connect closed)."""
+        text = pc.text().casefold().replace("\u2019", "'")
+        return "nothing was moved" in text or "get the queue" in text
+
+    def hold_pc(on):
+        run.controls.mkdir(parents=True, exist_ok=True)
+        held = run.controls / "hold-pc-up"
+        if on:
+            held.touch()
+        elif held.exists():
+            held.unlink()
+            time.sleep(4)          # what it held back arrives, before the next step
+
+    def kept_take(before_click=None):
+        """The phone hosting; what the PC sends held; Connect's This computer clicked and Connect
+        closed at once: the take times out (10 s) and its words are kept, as a toast. The hold
+        stays in force (the caller lets it go), so the take's request cannot reach the phone late
+        and end the words itself."""
+        song = phone_hosting()
+        hold_pc(True)
+        if not pc.words("Connect", box=pc.CONNECT):
+            pc.key("ctrl+shift+d", "Connect")
+        if before_click:
+            before_click()
+        pc.connect("This computer")
+        clicked = time.time()
+        time.sleep(.6)
+        pc.close_connect()
+        if not until(kept_on_screen, 16, .5):
+            pc.shot(evidence("pc-no-kept.png"))
+            raise NotRun(f"no kept 'nothing was moved' on the PC 16 s after This computer (screen: "
+                         f"{pc.text()[-160:]}; picture: pc-no-kept.png)")
+        pc.note(f"(kept words shown {time.time() - clicked:.1f} s after This computer)")
+        time.sleep(3)
+        if not kept_on_screen():
+            raise NotRun("the kept 'nothing was moved' went on its own within 3 s")
+        return song
+
+    def kept_then_play_here():
+        """(a) The kept words, then the phone leaves (its app stopped) so the PC's own player is
+        its own, then Play (Space) on the PC: the words go and the PC plays."""
+        kept_take()
+        try:
+            ph.stop_app()
+            time.sleep(8)          # the phone's leaving reaches the PC
+            hold_pc(False)
+            pc.shot(evidence("pc-kept.png"))
+            if not kept_on_screen():
+                raise NotRun("the kept words went when the phone left, before Play was pressed (picture: pc-kept.png)")
+            pc.key("space", "Play on the PC's own player")
+            pressed = time.time()
+            heard = until(lambda: pc.sounding() and pc.song(), 10, .5)
+            time.sleep(1)
+            pc.shot(evidence("pc-after-play.png"))
+            if not heard:
+                raise Fail("the PC stayed quiet 10 s after Play on its own player (pictures: pc-kept.png, pc-after-play.png)")
+            if kept_on_screen():
+                raise Fail(f"the PC plays {heard} and the kept 'nothing was moved' is still up "
+                           f"{time.time() - pressed:.0f} s after Play (picture: pc-after-play.png)")
+            return (f"the phone left, Play on the PC: the PC plays {heard}; the kept words are gone; "
+                    f"the screen says: {pc.text()[-160:]} (pictures: pc-kept.png, pc-after-play.png)")
+        finally:
+            hold_pc(False)
+            since = time.time()
+            ph.launch()
+            until(lambda: live.ready_since(run, "phone", since), 40, 1)
+            ph.home()
+
+    strip_read = []
+
+    def offer_point():
+        """Where the offer is, or None. Its small pill is not read by OCR of the whole screen,
+        so the strip alone is read, enlarged; the pill is the strip's last item, at its right
+        end (measured on the walk's window: x 996 to 1130, y 757 to 773 of the screen)."""
+        pc.pin()
+        shot = pc.screenshot()
+        img = shot and subprocess.run(["docker", "exec", "-i", pc.name, "convert", "png:-", "-crop", "560x34+590+748",
+                                       "+repage", "-resize", "300%", "-colorspace", "Gray", "-negate", "png:-"],
+                                      input=shot, capture_output=True).stdout
+        strip_read.clear()
+        strip_read.append(img)
+        if not img:
+            return None
+        out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7"], input=img, capture_output=True)
+        words = out.stdout.decode(errors="replace").casefold()
+        strip_read.append(words)
+        return (1063, 765 - pc.dy) if "this computer" in words or "play on" in words else None
+
+    def kept_then_offer():
+        """(b) The offer shows only for a press the host did not answer, for 15 s, and a press
+        made after the kept words reads them; so: what the PC sends held, the album's Play
+        pressed (it goes to the phone host, unanswered: "isn't answering" and the offer at 5 s),
+        then This computer: its take times out 10 s later and its words are kept while the offer
+        is still up; the offer is pressed: the words are read."""
+        phone_hosting()
+        hold_pc(True)
+        try:
+            pc.open_album("Long Hours")
+            if not pc.words("Connect", box=pc.CONNECT):
+                pc.key("ctrl+shift+d", "Connect")
+            until(lambda: pc.words("This computer", box=pc.CONNECT), 8, .5)
+            pc.click((322, 296), "Play Long Hours (its message held)")
+            pressed = time.time()
+            if not until(offer_point, 25, .3):
+                pc.shot(evidence("pc-no-offer.png"))
+                if strip_read and strip_read[0]:
+                    evidence("strip.png").write_bytes(strip_read[0])
+                pc.note(f"(the strip read as {strip_read[1:]!r}; {len(strip_read[0]) if strip_read else 0} bytes of picture)")
+                raise NotRun(f"no 'Play on this computer' offer 25 s after the album's Play went unanswered "
+                             f"(screen: {pc.text()[-200:]}; picture: pc-no-offer.png)")
+            pc.note(f"(the offer shown {time.time() - pressed:.1f} s after Play)")
+            pc.connect("This computer")
+            time.sleep(.6)
+            pc.close_connect()
+            if not until(kept_on_screen, 14, .3):
+                pc.shot(evidence("pc-no-kept.png"))
+                raise NotRun(f"no kept 'nothing was moved' 14 s after This computer (screen: {pc.text()[-200:]}; "
+                             f"picture: pc-no-kept.png)")
+            offer = offer_point()
+            pc.shot(evidence("pc-kept-offer.png"))
+            if not offer:
+                raise NotRun(f"the offer went before the kept words came ({time.time() - pressed:.0f} s after Play; "
+                             f"picture: pc-kept-offer.png)")
+            pc.click(offer, "the offer: Play on this computer")
+            time.sleep(1.2)
+            pc.shot(evidence("pc-after-offer.png"))
+            if kept_on_screen():
+                raise Fail("the kept 'nothing was moved' is still up 1.2 s after the offer was pressed "
+                           "(pictures: pc-kept-offer.png, pc-after-offer.png)")
+            return (f"the offer pressed with the kept words up: they are read (gone); the screen says: "
+                    f"{pc.text()[-200:]} (pictures: pc-kept-offer.png, pc-after-offer.png)")
+        finally:
+            hold_pc(False)
+
+    def kept_then_phone_moves():
+        """(c) The kept words, then the phone moves the music onto the PC: the PC plays, the words
+        go; what the PC says then is recorded."""
+        song = kept_take()
+        try:
+            pc.shot(evidence("pc-kept.png"))
+            ph.play_on(PC_NAME)
+            moved = time.time()
+            heard = until(lambda: pc.sounding() and pc.song(), 10, .5)
+            pc.shot(evidence("pc-moved.png"))
+            said = pc.text()
+            time.sleep(3)
+            pc.shot(evidence("pc-moved-3s.png"))
+            if not heard:
+                raise Fail("the PC stayed quiet 10 s after the phone moved the music onto it "
+                           "(pictures: pc-kept.png, pc-moved.png)")
+            if kept_on_screen():
+                raise Fail(f"the PC plays {heard} (moved from the phone) and the kept 'nothing was moved' is still "
+                           f"up {time.time() - moved:.0f} s later (pictures: pc-moved.png, pc-moved-3s.png)")
+            return (f"the phone moved {song} onto the PC: it plays {heard}; the kept words are gone; as it started "
+                    f"the screen said: {said[-200:]} (pictures: pc-kept.png, pc-moved.png, pc-moved-3s.png)")
+        finally:
+            hold_pc(False)
 
     def pc_steers_phone():
         song = phone_hosting()
@@ -432,6 +600,10 @@ def linking_more_checks(w):
         ("L14", "Previous from the phone", NEEDS, previous),
         ("L15", "Windows' Connect hands playback to the phone", NEEDS, pc_hands_to_phone),
         ("L16", "Windows' Connect takes it back (This computer)", NEEDS, pc_takes_back),
+        ("L16a", "A kept 'nothing was moved' goes when the PC's own Play starts it", NEEDS, kept_then_play_here),
+        ("L16b", "A kept 'nothing was moved' is read when the offer is pressed", NEEDS, kept_then_offer),
+        ("L16c", "A kept 'nothing was moved' goes when the phone moves the music onto the PC", NEEDS,
+         kept_then_phone_moves),
         ("L17", "The PC steers the phone as host (pause, play, next)", NEEDS, pc_steers_phone),
         ("L18", "The PC steers the phone with its screen off", NEEDS, screen_off_host),
         ("L19", "An album's Play on Windows goes to the phone host", NEEDS, pc_page_play),

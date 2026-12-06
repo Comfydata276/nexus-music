@@ -90,6 +90,44 @@ def server_image(run: Run):
 
 
 # ---- up ------------------------------------------------------------------------------------
+def backend_env(run):
+    return ["-e", "NEXUS_DATA=/data", "-e", "NEXUS_STATE=/state", "-e", "NEXUS_PROXY=127.0.0.1",
+            "-e", f"NEXUS_LISTEN=127.0.0.1:{run.backend}", "-e", f"NEXUS_MUSIC_SERVER=http://127.0.0.1:{run.gate}",
+            "-e", f"NEXUS_PUBLIC_ORIGIN={run.nexus_origin}"]
+
+
+def start_backend(run: Run, image=None):
+    """The backend container on its data, as at bring-up; also after a check stopped it."""
+    sh("docker", "run", "-d", "--rm", "--memory", "512m", "--name", run.name("backend"), "--network", "host",
+       "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "-v", f"{run.name('data')}:/data",
+       "-v", f"{run.name('store')}:/state", "--user", "65532:65532", *backend_env(run),
+       "-e", "NEXUS_LINKING=on", "-e", "NEXUS_LIVE_LINES=64", image or server_image(run))
+    wait("Nexus backend", lambda: get(f"http://127.0.0.1:{run.backend}/nexus/api/hello", HEADERS), 40)
+
+
+def stop_backend(run: Run):
+    """The backend container stopped (and so removed): the front answers 502 for it."""
+    subprocess.run(["docker", "stop", "-t", "5", run.name("backend")], capture_output=True)
+    subprocess.run(["docker", "rm", "-f", run.name("backend")], capture_output=True)
+    wait("the backend gone", lambda: subprocess.run(["docker", "inspect", run.name("backend")],
+                                                     capture_output=True).returncode != 0 or None, 20)
+
+
+def front_status(run: Run, path="/nexus/api/hello"):
+    """The status line and first bytes the front gives for `path`: what the app is answered."""
+    import socket
+    import ssl
+    context = ssl.create_default_context(cafile=str(run.tls / "front.pem"))
+    with socket.create_connection(("127.0.0.1", run.nexus_front), timeout=10) as raw:
+        with context.wrap_socket(raw, server_hostname="nexus.example.org") as tls:
+            tls.sendall(f"GET {path} HTTP/1.1\r\nHost: nexus.example.org\r\nConnection: close\r\n\r\n".encode())
+            answer = b""
+            while len(answer) < 400 and (part := tls.recv(400)):
+                answer += part
+    head, _, body = answer.partition(b"\r\n\r\n")
+    return head.split(b"\r\n")[0].decode(errors="replace"), body[:60]
+
+
 def up(run: Run, say=print):
     for folder in (run.state, run.controls, run.evidence, run.homes, run.cache):
         folder.mkdir(parents=True, exist_ok=True)
@@ -113,17 +151,11 @@ def up(run: Run, say=print):
     sh("docker", "run", "--rm", "--name", run.name("init"), "--memory", "64m",
        "-v", f"{run.name('data')}:/data", "-v", f"{run.name('store')}:/state", "alpine:3.20",
        "sh", "-c", "chown 65532:65532 /data /state && chmod 700 /data /state")
-    env = ["-e", "NEXUS_DATA=/data", "-e", "NEXUS_STATE=/state", "-e", "NEXUS_PROXY=127.0.0.1",
-           "-e", f"NEXUS_LISTEN=127.0.0.1:{run.backend}", "-e", f"NEXUS_MUSIC_SERVER=http://127.0.0.1:{run.gate}",
-           "-e", f"NEXUS_PUBLIC_ORIGIN={run.nexus_origin}"]
+    env = backend_env(run)
     setup = sh("docker", "run", "--rm", "--name", run.name("setup"), "--memory", "256m", "--network", "none",
                "-v", f"{run.name('data')}:/data", "-v", f"{run.name('store')}:/state", "--user", "65532:65532",
                *env, image, "set-up", PEOPLE["wren"]["email"], PEOPLE["wren"]["name"]).stdout
-    sh("docker", "run", "-d", "--rm", "--memory", "512m", "--name", run.name("backend"), "--network", "host",
-       "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m", "-v", f"{run.name('data')}:/data",
-       "-v", f"{run.name('store')}:/state", "--user", "65532:65532", *env,
-       "-e", "NEXUS_LINKING=on", "-e", "NEXUS_LIVE_LINES=64", image)
-    wait("Nexus backend", lambda: get(f"http://127.0.0.1:{run.backend}/nexus/api/hello", HEADERS), 40)
+    start_backend(run, image)
 
     # The stand-ins on the music and live paths, then the front.
     for unit, script, args in (("gate", "gate.py", (run.state, run.gate, run.navidrome)),

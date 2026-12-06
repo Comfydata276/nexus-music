@@ -5,8 +5,8 @@ pair and writes a table: check, fault, result, as expected?
 
 A case is one walks/run with a few faults that do not get in each other's way (most live only
 while their own check runs). What each fault should do is in breaks.py (its `targets`): FAIL,
-or "not PASS" where a FAIL or a NOT RUN are both true, or PASS where a check must be untouched
-by it. Exit 0 only if every row is as expected. Slow on purpose: about eight runs."""
+or "not PASS" where a FAIL or a NOT RUN are both true, or "rig" (NOT RUN marked as the rig's own
+fault, never another NOT RUN), or PASS where a check must be untouched by it. Exit 0 only if every row is as expected. Slow on purpose: about eight runs."""
 import argparse
 import json
 import os
@@ -34,13 +34,19 @@ CASES = [
     # F16: the rig's own fault on demand reads as the rig's (L16 NOT RUN, rig), never the app's.
     # L13 to L15 put the phone's music where L16 takes it from.
     (["--set", "linking", "--only", "L13,L14,L15,L16"], ["wine-whole-frames"]),
+    (["--set", "recap"], ["recap-accept-lost"]),
 ]
 
 
-def expected(result, want):
+def expected(row, want):
+    """Whether a check's row (None: absent) is what a fault wants of it. "rig": NOT RUN marked as
+    the rig's own (F16 second closing round, 6: a NOT RUN for any other reason is not it)."""
+    status = row["status"] if row else "absent"
+    if want == "rig":
+        return status == "NOT RUN" and bool(row.get("rig"))
     if want == "not PASS":
-        return result != "PASS"
-    return result == want
+        return status != "PASS"
+    return status == want
 
 
 def main(argv=None):
@@ -76,7 +82,9 @@ def main(argv=None):
                 if got is None and results:
                     continue            # not in this case's set (a fault listed in two cases)
                 status = got["status"] if got else "absent"
-                rows.append((check, name, status, want, expected(status, want), (got or {}).get("seen", "")))
+                if got and got.get("rig"):
+                    status += " (rig)"
+                rows.append((check, name, status, want, expected(got, want), (got or {}).get("seen", "")))
         print(f"faults: case {number}: {summary[-1] if summary else 'no page'}", flush=True)
     good = sum(1 for r in rows if r[4])
     order = {f"{p}{n}": (i, n) for i, p in enumerate("WLP") for n in range(1, 40)}

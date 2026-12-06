@@ -24,7 +24,8 @@ SETTLE = 4      # seconds after a hold is taken out: what it held back arrives l
 class Break:
     what: str
     when: object                # "start", "late" or a tuple of check ids
-    targets: dict               # check id -> the result it should give: "FAIL", "NOT RUN", "not PASS" or "PASS"
+    targets: dict               # check id -> the result it should give: "FAIL", "NOT RUN", "rig" (NOT RUN, the
+                                # rig's own), "not PASS" or "PASS"
     apply: object = None        # (walk, args) -> None
     undo: object = None         # (walk, args) -> None
     armed: bool = False         # scoped: put in only when the check reaches its starting point (w.arm())
@@ -102,6 +103,39 @@ def host_gone_after_take(seconds=1.5):
     return apply, undo
 
 
+def line_closed_while_take_waits(seconds=1.5):
+    """F16 second closing round (M3): what the PC sends is held, the PC's Next goes out (and is
+    held), then Connect's This computer is clicked: the take waits behind the Next. `seconds`
+    later the live-line tap is stopped, so the PC's line closes while the take waits. What the
+    PC says then is what L16 records. The tap is started again afterwards."""
+    def apply(w, args):
+        def hook(k, what):
+            if k == "click" and what == "Connect: This computer" and not getattr(w, "_line_close", None):
+                import threading
+                import rig
+                w.run.controls.mkdir(parents=True, exist_ok=True)
+                (w.run.controls / "hold-pc-up").touch()
+                w.pc.key("ctrl+Right", "Next on the phone (its message held)")
+                time.sleep(.5)
+                w._line_close = threading.Timer(seconds, lambda: rig.stop_unit(w.run, "tap"))
+                w._line_close.start()
+            return None
+        w.pc.hook = hook
+
+    def undo(w, args):
+        import rig
+        w.pc.hook = None
+        timer = getattr(w, "_line_close", None)
+        if timer is not None:
+            timer.cancel()
+            w._line_close = None
+        if not rig.unit_active(w.run, "tap"):
+            rig.start_unit(w.run, "tap", rig.KIT / "standins" / "tap.py", w.run.state, w.run.tap, w.run.backend)
+        (w.run.controls / "hold-pc-up").unlink(missing_ok=True)
+        time.sleep(SETTLE)
+    return apply, undo
+
+
 def paused(part):
     """A stand-in container paused (a server that stops answering), then resumed."""
     def apply(w, args):
@@ -109,6 +143,21 @@ def paused(part):
 
     def undo(w, args):
         subprocess.run(["docker", "unpause", w.run.name(part)], capture_output=True)
+    return apply, undo
+
+
+def stopped(part):
+    """The backend stopped behind the front (the front answers 502), then started again on
+    its data."""
+    assert part == "backend"
+
+    def apply(w, args):
+        import rig
+        rig.stop_backend(w.run)
+
+    def undo(w, args):
+        import rig
+        rig.start_backend(w.run)
     return apply, undo
 
 
@@ -160,9 +209,12 @@ BREAKS = {
                                "about 1 KB is held by Wine until more data comes (F16); the kit must say NOT RUN "
                                "(rig), never PASS or FAIL, for a check it touches (L16: Hour One's Full is over "
                                "1 KB)", "start",
-                               {"L16": "NOT RUN"}, front_frames(True), front_frames(False)),
+                               {"L16": "rig"}, front_frames(True), front_frames(False)),
     "no-wait": Break("readiness is not waited for: checks start as soon as each app has signed in", "start", {}),
     # -- faults for one check --------------------------------------------------------------
+    "recap-accept-lost": Break("R1, R2: Windows' clicks on the recap notice's Accept never arrive", ("R1", "R2"),
+                               {"R1": "FAIL", "R2": "FAIL"}, *press("pc", "click", "the recap notice's Accept", exact=False),
+                               armed=True),
     "pause-lost": Break("W4: Windows' Space never arrives", ("W4",), {"W4": "FAIL"}, *press("pc", "key", "space")),
     "next-lost": Break("W5: Windows' Ctrl+Right never arrives", ("W5",), {"W5": "FAIL"},
                        *press("pc", "key", "ctrl+Right")),
@@ -199,6 +251,10 @@ BREAKS = {
     "takeback-host-gone": Break("L16: Windows' This computer is clicked, its message to the phone held back, and "
                                 "the phone's app stopped 1.5 s later (the host leaves the line)", ("L16",),
                                 {"L16": "FAIL"}, *host_gone_after_take()),
+    "takeback-line-closed": Break("L16: what the PC sends is held, its Next goes out, This computer is clicked "
+                                  "(the take waits behind the Next), and the live-line tap is stopped 1.5 s later "
+                                  "(the PC's line closes while the take waits)", ("L16",),
+                                  {"L16": "FAIL"}, *line_closed_while_take_waits()),
     "pc-up-held": Break("L17 to L19: everything the PC sends on the live line is held back", ("L17", "L18", "L19"),
                         {"L17": "FAIL", "L18": "FAIL", "L19": "FAIL"}, *control("hold-pc-up"), armed=True),
     "phone-move-held": Break("L20: the phone's pick of This phone is pressed, and its message held back", ("L20",),

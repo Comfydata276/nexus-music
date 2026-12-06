@@ -195,8 +195,16 @@ export global App {
     in property <string> recap-title;
     in property <string> recap-text;
     in property <bool> recap-accepting;
+    // Core's words beside the dialog's buttons: "Accepting…", or that the server couldn't be
+    // reached (C53). Empty: none.
+    in property <string> recap-words;
     callback recap-accept();
     callback recap-later();
+    // The dialog stopped being on screen (closed, or covered by another notice or a prompt):
+    // core drops a held Accept and says so when it shows again (C53).
+    callback recap-hidden();
+    // It is on screen again: a press counts from here (C53).
+    callback recap-shown();
     in property <string> requests-upgrade;
     in property <string> requests-upgrade-title;
     callback requests-upgrade-seen();
@@ -489,8 +497,12 @@ export global Linked {
     in property <bool> can-set-volume: true;
     in property <float> slider-target: -1;
     in property <string> note;
+    // The note is a press notice kept until read (F16): shown even while linking can't work.
+    in property <bool> note-kept;
     in property <[LinkedDevice]> devices;
     callback opened();
+    // Connect closed, by any way (F16: a notice kept until read that it showed has been read).
+    callback closed();
     callback choose(place: string);
     callback pause(place: string);
     callback play-here();

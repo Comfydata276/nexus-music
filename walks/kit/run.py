@@ -21,6 +21,7 @@ from checks.linking import linking_checks
 from checks.linking_more import linking_more_checks
 from checks.presses import presses_checks
 from checks.local import phone_checks, windows_checks
+from checks.recap import recap_checks
 from config import PC_NAME, PEOPLE, Run
 from breaks import BREAKS, put_in, scoped, take_out_all
 from walk import Walk, page, until
@@ -33,7 +34,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/run", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", required=True, type=Path, help="the Windows portable exe to walk")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
-    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all"], dest="which")
+    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
                         help="break the rig on purpose, to show the checks can fail")
     parser.add_argument("--server-image", default="", help="the Nexus backend image (default: built from this commit)")
@@ -47,7 +48,7 @@ def main(argv=None):
     only = {c.strip() for c in args.only.split(",") if c.strip()}
 
     run = Run(server_image=args.server_image)
-    use_phone = args.which in ("linking", "presses", "all") or not args.no_phone
+    use_phone = args.which in ("linking", "presses", "all") or (args.which == "local" and not args.no_phone)
     if use_phone and not args.apk:
         parser.error("--apk is needed for this set (or --set local --no-phone)")
     for path in [args.windows] + ([args.apk] if use_phone else []):
@@ -96,6 +97,8 @@ def main(argv=None):
         if args.which == "presses":
             # (Not in "all": thirty timed trials, about a quarter of an hour.)
             sets.append(presses_checks(w))
+        if args.which == "recap":
+            sets.append(recap_checks(w))
         for checks in sets:
             checks = [c for c in checks if not only or c[0] in only]
             for turn in range(1, max(1, args.repeat) + 1):
@@ -160,7 +163,7 @@ def bring_up(w, run, args, use_phone, out):
     started = time.monotonic()
     if w.gate("pc-start", lambda: w.pc.start(say=say)):
         w.gates["pc-start-seen"] = f"the window drew {time.monotonic() - started:.1f} s after the container started"
-        w.gate("pc", lambda: windows_ready(w.pc, "no-wait" in args.breaks))
+        w.gate("pc", lambda: windows_ready(w.pc, "no-wait" in args.breaks, "leave" if args.which == "recap" else "accept"))
     if args.which in ("linking", "presses") and w.gates.get("pc") is None:
         # The linking set starts with the PC playing: Long Hours, from its first song.
         w.gate("pc-playing", lambda: pc_plays(w.pc))
@@ -175,10 +178,10 @@ def bring_up(w, run, args, use_phone, out):
                 w.gate("linked", lambda: linked(w))
 
 
-def windows_ready(pc, no_wait):
-    pc.sign_in()
+def windows_ready(pc, no_wait, recap="accept"):
+    pc.sign_in(recap=recap)
     for _ in range(3):
-        if not pc.accept_notice():
+        if not pc.accept_notice(recap):
             break
     if no_wait:
         return None

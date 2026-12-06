@@ -1858,6 +1858,60 @@ mod tests {
         assert_eq!(writer.current.as_ref().unwrap().continuation.latest(), None);
     }
 
+    fn recap_start(id: u8) -> Observation {
+        let mut listening = start(id);
+        listening.recap = Some(RecapObservation {
+            local: events::recap::LocalTime { offset_min: Some(600), zone: Some("Windows: E. Australia Standard Time".into()) },
+            start: Some(Box::new(events::recap::StartFacts { shuffle: Some(false), ..Default::default() })),
+        });
+        listening
+    }
+
+    /// C53, rule 7: an unreadable recap `switch.json` counts as not switched; the next
+    /// confirmed status rewrites it and the new form resumes. Red before: the scan failed on
+    /// it, and every play after was lost to the error.
+    #[test]
+    fn an_unreadable_switch_file_is_rewritten_by_a_confirmed_status() {
+        let folder = Folder::new();
+        let root = folder.0.join("listening-journal");
+        let scope = scope(44, 1, 1);
+        let switch = recap_lane::directory(&root, scope.account).0.join("switch.json");
+        fs::create_dir_all(switch.parent().unwrap()).unwrap();
+        fs::write(&switch, b"{\"li").unwrap();
+        let mut writer = Writer::open(root.clone()).unwrap();
+        writer.handle(Message::Event(scope, open(1))).unwrap();
+        assert_eq!(read(&root, scope, 1, 100, 1 << 20).len(), 1, "the old way meanwhile");
+        writer.handle(Message::RecapCheckpoint(scope, None)).unwrap();
+        let kept = serde_json::from_slice::<serde_json::Value>(&fs::read(&switch).unwrap()).unwrap();
+        assert_eq!(kept["life"], 1, "rewritten for this life");
+        writer.handle(Message::Event(scope, recap_start(2))).unwrap();
+        assert_eq!(recap_rows(&root, scope).len(), 1, "the new form resumes");
+        assert_eq!(read(&root, scope, 1, 100, 1 << 20).len(), 1, "nothing more the old way");
+    }
+
+    /// C53, rule 7: an unreadable or locked (here: not a file) recap `switch.json` with no
+    /// confirmed status: a play is recorded the old way, not lost, and never in the new form.
+    #[test]
+    fn an_unreadable_switch_file_without_a_confirmation_records_the_old_way() {
+        for unreadable in [false, true] {
+            let folder = Folder::new();
+            let root = folder.0.join("listening-journal");
+            let scope = scope(45, 1, 1);
+            let switch = recap_lane::directory(&root, scope.account).0.join("switch.json");
+            if unreadable {
+                fs::create_dir_all(&switch).unwrap();
+            } else {
+                fs::create_dir_all(switch.parent().unwrap()).unwrap();
+                fs::write(&switch, b"not json").unwrap();
+            }
+            let mut writer = Writer::open(root.clone()).unwrap();
+            writer.handle(Message::Event(scope, open(1))).unwrap();
+            writer.handle(Message::Event(scope, start(2))).unwrap();
+            assert_eq!(read(&root, scope, 1, 100, 1 << 20).len(), 2, "recorded the old way (locked: {unreadable})");
+            assert!(recap_rows(&root, scope).is_empty(), "never the new form unconfirmed");
+        }
+    }
+
     #[test]
     fn a_mid_song_switch_recovers_heard_time_once_and_closes_the_shipped_snapshot() {
         let folder = Folder::new();

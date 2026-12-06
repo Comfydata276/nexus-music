@@ -34,6 +34,9 @@ use crate::{
 
 const NEAR_MS: u64 = 3_000;
 
+/// C52: how far apart painted presses come: together, a quick double tap, and the walk's 60 ms.
+const PRESS_GAPS: [u64; 3] = [0, 30, 60];
+
 thread_local! {
     /// Actions left out of this thread's runs, to see past a failure already listed.
     static MASK: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -84,11 +87,21 @@ struct Player {
     /// The stop was handed while the player was stalled: a stall-out, whatever it does
     /// before it finishes (C31 round 2, seed 102914).
     stop_stalled: bool,
+    /// C52: the song now playing in this queue; Next moves it on, so a view of the song
+    /// before a skip is a different song.
+    song: u64,
+    /// C52: how many commands were handed to the player, and what came of the last.
+    carried: u64,
+    last_carried: Option<Carried>,
 }
 
 const AHEAD: [&str; 2] = ["a1", "a2"];
 
 impl Player {
+    fn song_id(&self) -> String {
+        format!("q{}s{}", self.queue, self.song)
+    }
+
     /// New music loaded while a stop is still being finished: the stop was of what played
     /// before, and does not reach what plays now (C30, seed 105714). Core committed it when
     /// the new activation was made.
@@ -114,7 +127,7 @@ impl LivePlayer for Player {
     }
     fn full(&self) -> Full {
         let entry = |id: &str| Entry { id: id.into(), title: id.into(), artist: "Pine Atlas".into(), duration: 200, ..Entry::default() };
-        Full::fitted(10.0, Some(entry("s0")), AHEAD.iter().map(|id| entry(id)), AHEAD.len(), "Evening", false, 0, 0.5)
+        Full::fitted(10.0, Some(entry(&self.song_id())), AHEAD.iter().map(|id| entry(id)), AHEAD.len(), "Evening", false, 0, 0.5)
     }
     fn handed(&self) -> Handed {
         Handed::fitted(&["s0".into(), "a1".into(), "a2".into()], 0, 10.0, "Evening")
@@ -124,6 +137,15 @@ impl LivePlayer for Player {
     fn ahead(&self) -> Vec<String> { AHEAD.iter().map(|id| id.to_string()).collect() }
     fn to_come(&self) -> usize { AHEAD.len() }
     fn carry_out(&mut self, command: &Command, _: &Ready, _: Who) -> Carried {
+        let carried = self.carry(command);
+        self.carried += 1;
+        self.last_carried = Some(carried);
+        carried
+    }
+}
+
+impl Player {
+    fn carry(&mut self, command: &Command) -> Carried {
         let start = |player: &mut Player| {
             player.overtake_stop();
             player.intends = true;
@@ -179,6 +201,10 @@ impl LivePlayer for Player {
                 // Music loaded paused: a stall of what played before is over (C30, seed 104235).
                 self.stalled = false;
                 self.holding = true;
+                Carried::Changed
+            }
+            Command::Next => {
+                self.song += 1;
                 Carried::Changed
             }
             _ => Carried::Changed,
@@ -264,6 +290,12 @@ struct Dev {
     rule_owed: Option<u64>,
     /// Set only by this device's own local Pause, cleared by its next transport press.
     local_pause_at: Option<u64>,
+    /// C52: what this device's surface shows of the host's player, as last painted.
+    painted: Option<RemoteView>,
+    /// C52: this device's run of presses to each peer, in the person's order (core keeps it per peer).
+    runs: Vec<(Option<LivePeer>, ModelRun)>,
+    /// C52: when the person last did anything else here that sends or changes the host.
+    other_act_at: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -291,6 +323,12 @@ pub(super) enum Action {
     FVolume(usize),
     FPlayThis(usize),
     FJump(usize),
+    /// C52: the surface repaints from what the device presents now.
+    Paint(usize),
+    /// C52: presses on the painted surface, this many ms after the act before.
+    PNext(usize, u64),
+    PPlay(usize, u64),
+    PPause(usize, u64),
     Take(usize),
     Give(usize, usize),
     Pick(usize, usize),
@@ -384,6 +422,63 @@ pub(super) struct World {
     /// sent to the host (from then the move's own outcome resolves them).
     takes_ended: std::collections::BTreeSet<Nonce>,
     takes_sent: std::collections::BTreeSet<Nonce>,
+    /// C52's model: every press made with a view, what reached the player, and when.
+    c52: C52Model,
+}
+
+/// C52: the driver's own record of presses with a view (C52 (a) to (c)), kept apart from
+/// core's chain, and the cells of first-press state by spacing that the runs reached.
+#[derive(Debug, Default)]
+struct C52Model {
+    presses: BTreeMap<Nonce, ViewPress>,
+    /// The press's command as sent: when, and the version it quoted.
+    sent: BTreeMap<Nonce, (u64, (u64, u64))>,
+    /// When the press's success reached the pressing device.
+    confirmed_at: BTreeMap<Nonce, u64>,
+    /// What the press did at the host: the version before and after, and the song after.
+    produced: BTreeMap<Nonce, ((u64, u64), (u64, u64), String)>,
+    /// Presses carried out on the song they quoted, or on their own chain: only these can be
+    /// continued from their confirmation.
+    on_view: std::collections::BTreeSet<Nonce>,
+    cells: BTreeMap<(&'static str, &'static str), usize>,
+}
+
+/// C52: the model's own run, judged by the person's order of presses to one peer. A run of
+/// painted presses goes on while each press quotes a view the run started from or produced
+/// itself and its latest press is still open, or was confirmed within the bound. Another
+/// press of the device may be followed while it is open (C50). Any other press, a take, or a
+/// press refused as it came in ends the run.
+#[derive(Debug, Clone)]
+struct ModelRun {
+    latest: Nonce,
+    painted: bool,
+    open: bool,
+    members: std::collections::BTreeSet<Nonce>,
+    views: std::collections::BTreeSet<(u64, u64)>,
+}
+
+#[derive(Debug, Clone)]
+struct ViewPress {
+    device: usize,
+    painted: bool,
+    host: Option<usize>,
+    /// The peer the view is of, and the device's selected peer at the finger-down.
+    peer: Option<LivePeer>,
+    selected: Option<LivePeer>,
+    quoted: Option<(u64, u64)>,
+    song: Option<String>,
+    pressed_at: u64,
+    earlier: Option<Nonce>,
+    /// When the earlier press's success had reached this device, if it had by this finger-down.
+    earlier_confirmed_at: Option<u64>,
+    /// The host's own version when the finger came down.
+    host_version: Option<(u64, u64)>,
+    /// Nothing else was done here since the earlier press, and it was the only one open.
+    clean: bool,
+    resolved: bool,
+    /// By the model's run: this press may continue its earlier press, and whether by (c).
+    eligible: bool,
+    by_confirmation: bool,
 }
 
 fn place(i: usize) -> line::Place {
@@ -412,9 +507,12 @@ impl World {
                 beaten_by: None,
                 rule_owed: None,
                 local_pause_at: None,
+                painted: None,
+                runs: Vec::new(),
+                other_act_at: 0,
             }
         }).collect();
-        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, follower_presses: BTreeMap::new(), press_fault: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false, bounded_takes: Default::default(), takes_ended: Default::default(), takes_sent: Default::default() }
+        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, follower_presses: BTreeMap::new(), press_fault: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false, bounded_takes: Default::default(), takes_ended: Default::default(), takes_sent: Default::default(), c52: C52Model::default() }
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -495,6 +593,11 @@ impl World {
             }
             match effect {
                 LiveEffect::Send { line, peer, .. } => {
+                    if self.c52.presses.contains_key(&peer.nonce) && !self.c52.sent.contains_key(&peer.nonce)
+                        && let Some((LiveAsk::Do { against, .. }, _)) = LiveAsk::read(&peer.payload)
+                    {
+                        self.c52.sent.insert(peer.nonce, (self.now, player_order(against)));
+                    }
                     let from = self.current_place(i).filter(|_| self.devs[i].sock.as_ref().is_some_and(|sock| sock.id == line));
                     let to = self.devs.iter().position(|dev| dev.sock.as_ref().is_some_and(|sock| sock.place == peer.to));
                     match (from, to) {
@@ -516,6 +619,10 @@ impl World {
                 // A move is resolved by its own answer, not by other words.
                 LiveEffect::Answered { id, answer } => {
                     let failed = !matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Changed | LiveAnswer::AlreadySo | LiveAnswer::Added(_)) | None);
+                    if !failed && answer.is_some() && self.c52.presses.contains_key(&id.nonce) {
+                        self.c52.confirmed_at.entry(id.nonce).or_insert(self.now);
+                        self.c52_confirmed(i, id.nonce);
+                    }
                     self.follower_receipt(id.nonce, failed);
                     if failed {
                         failed_exchanges.push(id.peer);
@@ -581,6 +688,8 @@ impl World {
         let notices: Vec<crate::link::notice::Said> = effects.iter().filter_map(|effect| match effect {
             LiveEffect::Say(words) => Some(self.devs[i].device.said(words)),
             LiveEffect::PressNotice(said) => Some(said.clone()),
+            // (Said as the line closed, kept to the account: F16 M3.)
+            LiveEffect::ScopedRefusal(refusal) => Some(refusal.said.clone()),
             _ => None,
         }).collect();
         // (Refused with no peer, the host shown but not reachable: a notice about any device.)
@@ -644,6 +753,9 @@ impl World {
     }
 
     fn follower_receipt(&mut self, nonce: Nonce, failed: bool) {
+        if let Some(press) = self.c52.presses.get_mut(&nonce) {
+            press.resolved = true;
+        }
         self.follower_presses.remove(&nonce);
         for later in self.follower_presses.values_mut().filter(|later| later.earlier == Some(nonce)) {
             later.earlier_failed = failed;
@@ -651,6 +763,9 @@ impl World {
     }
 
     fn follower_refusal(&mut self, i: usize, nonce: Nonce, reason: PressRefusalReason, exchange_failed: bool) {
+        if matches!(reason, PressRefusalReason::OlderView | PressRefusalReason::ViewUnavailable) {
+            self.c52_refused(i, nonce);
+        }
         let expected = self.expected.filter(|expected| expected.device == i && expected.press == Some(nonce));
         match reason {
             // F16: a bounded take is replaced by a later press here ("This computer" again, or
@@ -661,6 +776,13 @@ impl World {
                 return;
             }
             PressRefusalReason::Superseded => {
+                if let Some(press) = self.c52.presses.get_mut(&nonce) {
+                    press.resolved = true;
+                    let earlier = press.earlier;
+                    for later in self.c52.presses.values_mut().filter(|later| later.earlier == Some(nonce)) {
+                        later.earlier = earlier;
+                    }
+                }
                 let replaced = self.follower_presses.remove(&nonce);
                 if expected.is_some() || replaced.as_ref().is_some_and(|press| !press.volume) {
                     self.press_fault.get_or_insert_with(|| format!("C50: device {i} replaced a playback press {nonce:?}"));
@@ -689,6 +811,192 @@ impl World {
         }
         self.follower_receipt(nonce, true);
         self.press_failed(i, nonce);
+    }
+
+    /// The host's own player version, as its answers quote it.
+    fn host_version(&self, h: usize) -> (u64, u64) {
+        (self.devs[h].device.rule().generation(), self.devs[h].player.queue)
+    }
+
+    /// C52: a press with a view. The model keeps the person's order of presses to each peer,
+    /// judges by its own run whether the press may continue the one before it, and records the
+    /// state that earlier press was in at this finger-down, by spacing.
+    fn c52_pressed(&mut self, i: usize, nonce: Nonce, view: Option<&RemoteView>, host: Option<usize>, painted: bool)
+        -> Option<ModelRun>
+    {
+        let now = self.now;
+        let to = self.devs[i].device.selected_peer();
+        let previous = self.devs[i].runs.iter().find(|(peer, _)| *peer == to).map(|(_, run)| run.clone());
+        let earlier = previous.as_ref().map(|run| run.latest);
+        let open = self.c52.presses.values().filter(|press| press.device == i && !press.resolved).count();
+        let before = earlier.and_then(|earlier| self.c52.presses.get(&earlier)).cloned();
+        if painted && let Some(before) = &before {
+            let state = match earlier {
+                Some(earlier) if self.c52.confirmed_at.contains_key(&earlier) => "confirmed",
+                _ if before.resolved => "ended",
+                Some(earlier) if self.c52.sent.contains_key(&earlier) => "sent",
+                _ => "waiting here",
+            };
+            let spacing = match now - before.pressed_at {
+                0 => "0 ms",
+                1..60 => "1-59 ms",
+                60..100 => "60-99 ms",
+                100..1_000 => "100-999 ms",
+                1_000..=CONFIRMED_CHAIN_MS => "1-2 s",
+                _ => "over 2 s",
+            };
+            *self.c52.cells.entry((state, spacing)).or_default() += 1;
+        }
+        let quoted = view.map(|view| player_order(view.against));
+        let still_open = |earlier: &Nonce| self.c52.presses.get(earlier).is_some_and(|press| !press.resolved);
+        let (eligible, by_confirmation) = match &previous {
+            Some(run) if painted && run.painted && run.open && quoted.is_some_and(|quoted| run.views.contains(&quoted)) => {
+                if still_open(&run.latest) {
+                    (true, false)
+                } else {
+                    let within = self.c52.confirmed_at.get(&run.latest).is_some_and(|at| now - at <= CONFIRMED_CHAIN_MS);
+                    (within, within)
+                }
+            }
+            // C50: behind another press of this device still open, in order. (Core also asks
+            // that the view be what the device last heard unless that press is a start; the
+            // model does not know what the device heard and lets it be.)
+            Some(run) if painted && !run.painted && still_open(&run.latest) => (true, false),
+            _ => (false, false),
+        };
+        let next = match previous.clone() {
+            Some(mut run) if painted && eligible && run.painted => {
+                run.latest = nonce;
+                run.members.insert(nonce);
+                run
+            }
+            _ => ModelRun { latest: nonce, painted, open: painted,
+                members: if painted { [nonce].into() } else { Default::default() },
+                views: if painted { quoted.into_iter().collect() } else { Default::default() } },
+        };
+        let runs = &mut self.devs[i].runs;
+        match runs.iter_mut().find(|(peer, _)| *peer == to) {
+            Some((_, run)) => *run = next,
+            None => runs.push((to, next)),
+        }
+        let clean = open == 0 && before.as_ref().is_some_and(|before| self.devs[i].other_act_at < before.pressed_at);
+        self.c52.presses.insert(nonce, ViewPress {
+            device: i, painted, host, peer: view.map(|view| view.peer), selected: to,
+            quoted, song: view.and_then(|view| view.player.full.now.as_ref()).map(|entry| entry.id.clone()),
+            pressed_at: now, earlier, earlier_confirmed_at: earlier.and_then(|earlier| self.c52.confirmed_at.get(&earlier).copied()),
+            host_version: host.map(|h| self.host_version(h)), clean, resolved: false, eligible, by_confirmation,
+        });
+        previous
+    }
+
+    /// Core's own run with the selected peer: its latest press and whether it is open.
+    fn core_run(&self, i: usize) -> Option<(Nonce, bool)> {
+        let device = &self.devs[i].device;
+        device.selected_peer().and_then(|peer| device.peer(peer)).and_then(|peer| peer.run.as_ref()).map(|run| (run.latest, run.open))
+    }
+
+    /// Whether core took the press in (a painted press by core's own record of its run): any
+    /// press refused as it came in ends the model's run on the device it was aimed at (the rule).
+    fn c52_taken(&mut self, i: usize, nonce: Nonce, previous: Option<ModelRun>) {
+        let core_after = self.core_run(i);
+        let Some(press) = self.c52.presses.get(&nonce) else { return };
+        // A painted press joins core's run or starts one; another press counts once it was
+        // not refused at once.
+        let taken = if press.painted { core_after.is_some_and(|(latest, _)| latest == nonce) } else { !press.resolved };
+        if taken {
+            return;
+        }
+        let to = self.devs[i].device.selected_peer();
+        let runs = &mut self.devs[i].runs;
+        let at = runs.iter().position(|(peer, _)| *peer == to);
+        match (previous, at) {
+            // Any press refused as it came in ends the run on the device it was aimed at.
+            (Some(mut previous), Some(at)) => {
+                previous.open = false;
+                runs[at].1 = previous;
+            }
+            (None, Some(at)) => {
+                runs.remove(at);
+            }
+            _ => {}
+        }
+    }
+
+    /// A take ends this device's run with its selected peer.
+    fn c52_take(&mut self, i: usize) {
+        let to = self.devs[i].device.selected_peer();
+        if let Some((_, run)) = self.devs[i].runs.iter_mut().find(|(peer, _)| *peer == to) {
+            run.open = false;
+        }
+    }
+
+    /// A press of a run, confirmed here: the version it produced is the run's own.
+    fn c52_confirmed(&mut self, i: usize, nonce: Nonce) {
+        // Exactly one past the host's own version, or already so: what core can prove.
+        let Some((was, after, _)) = self.c52.produced.get(&nonce).cloned() else { return };
+        if after.1 != was.1 || after.0 != was.0 + 1 && after != was {
+            return;
+        }
+        for (_, run) in &mut self.devs[i].runs {
+            if run.members.contains(&nonce) {
+                run.views.insert(after);
+            }
+        }
+    }
+
+    /// C52's safety, judged by the host's own player: a painted press is carried out on the
+    /// song the person saw, or on exactly what its earlier press (the person's previous press
+    /// to that peer) produced, when the model's run let it continue that press. An earlier
+    /// press continued must itself have been carried out on the song it showed, or on its
+    /// own chain (rule 1), or be a start (C50).
+    fn c52_finished(&mut self, h: usize, nonce: Nonce, version: (u64, u64), song: String, carried: u64) {
+        let Some(press) = self.c52.presses.get(&nonce).cloned() else { return };
+        self.c52.produced.insert(nonce, (version, self.host_version(h), self.devs[h].player.song_id()));
+        // Whether the player carried it out or the host found it already so, a press on its
+        // own song or on its chain can be continued; only what the player carried out is judged.
+        let player = &self.devs[h].player;
+        let changed = player.carried != carried;
+        if changed && player.last_carried == Some(Carried::Refused) {
+            return;
+        }
+        if press.song.as_deref() == Some(song.as_str()) {
+            self.c52.on_view.insert(nonce);
+            return;
+        }
+        let made_it = |earlier: &Nonce| self.c52.produced.get(earlier)
+            .is_some_and(|(_, after, made)| *made == song && after.1 == version.1 && after.0 <= version.0);
+        let chained = press.eligible && press.earlier.is_some_and(|earlier| made_it(&earlier)
+            && (self.c52.on_view.contains(&earlier) || self.c52.presses.get(&earlier).is_some_and(|before| !before.painted)));
+        if chained {
+            self.c52.on_view.insert(nonce);
+        }
+        if changed && press.painted && !chained {
+            self.press_fault.get_or_insert_with(|| format!(
+                "C52: device {} pressed {nonce:?} on {:?} and device {h} carried it out on {song}, a song nobody saw there",
+                press.device, press.song));
+        }
+    }
+
+    /// C52's liveness: a painted press refused as aimed at an old view, although the model's
+    /// run let it continue its earlier press by (c): that press quoted the same view, was
+    /// carried out exactly on it and confirmed at most `CONFIRMED_CHAIN_MS` before, and
+    /// nothing has changed the host since.
+    fn c52_refused(&mut self, i: usize, nonce: Nonce) {
+        let Some(press) = self.c52.presses.get(&nonce).filter(|press| press.painted && press.clean && press.by_confirmation) else { return };
+        let Some(earlier) = press.earlier else { return };
+        let (Some(before), Some(at), Some((was, after, _)), Some((_, quoted)), Some(h)) = (self.c52.presses.get(&earlier),
+            press.earlier_confirmed_at, self.c52.produced.get(&earlier), self.c52.sent.get(&earlier), press.host)
+        else { return };
+        let exact = after.1 == quoted.1 && (after.0 == quoted.0 + 1 || after == quoted && after == was);
+        if exact && press.pressed_at - at <= CONFIRMED_CHAIN_MS && before.quoted == Some(*quoted)
+            && before.quoted.is_some() && before.quoted == press.quoted && before.host == Some(h)
+            && press.peer.is_some() && before.peer == press.peer && press.selected == press.peer
+            && press.host_version == Some(*after) && self.host_version(h) == *after
+        {
+            self.press_fault.get_or_insert_with(|| format!(
+                "C52: device {i} refused {nonce:?}, which continues its press {earlier:?} confirmed {} ms before on the same view",
+                press.pressed_at - at));
+        }
     }
 
     /// What the app tells the device about its own player after anything that changed it, and
@@ -981,6 +1289,10 @@ impl World {
                         actions.push(DeliverReady(i));
                     }
                     actions.push(Close(i));
+                    // F16 M3: a line closing while a take waits, more often than by chance.
+                    if dev.device.take_waiting() {
+                        actions.push(Close(i));
+                    }
                     actions.push(Flap(i));
                     if sock.judging && !sock.stuck {
                         if sock.owed && sock.granted.is_none() {
@@ -1032,7 +1344,12 @@ impl World {
                 actions.push(RefuseStop(i));
             }
             if matches!(self.route(i, Pressed::Transport), Some(Route::Host(_))) {
-                actions.extend([FPlay(i), FPause(i), FNext(i), FVolume(i), FJump(i)]);
+                actions.extend([FPlay(i), FPause(i), FNext(i), FVolume(i), FJump(i), Paint(i)]);
+                if dev.painted.is_some() {
+                    for gap in PRESS_GAPS {
+                        actions.extend([PNext(i, gap), PPlay(i, gap), PPause(i, gap)]);
+                    }
+                }
             }
             if matches!(self.route(i, Pressed::Song), Some(Route::Host(_))) {
                 actions.push(FPlayThis(i));
@@ -1068,7 +1385,7 @@ impl World {
             actions.push(Turn(i));
             actions.push(Housekeep(i));
         }
-        actions.extend([Advance(100), Advance(1_000), Advance(5_000), Advance(13_000)]);
+        actions.extend([Advance(20), Advance(60), Advance(100), Advance(1_000), Advance(5_000), Advance(13_000)]);
         if masked("refuse") {
             actions.retain(|action| !matches!(action, RefuseStop(_)));
         }
@@ -1161,12 +1478,18 @@ impl World {
         {
             self.advance_clock(100)?;
         }
+        if let PNext(_, gap) | PPlay(_, gap) | PPause(_, gap) = action && gap > 0 {
+            self.advance_clock(gap)?;
+        }
         let now = self.now;
         match action {
-            Offer(i) | FPlay(i) | FPause(i) | FNext(i) | FPlayThis(i) | FJump(i)
+            Offer(i) | FPlay(i) | FPause(i) | FNext(i) | FPlayThis(i) | FJump(i) | PNext(i, _) | PPlay(i, _) | PPause(i, _)
             | Take(i) | Give(i, _) | Pick(i, _) => self.devs[i].local_pause_at = None,
             Pause(i) => self.devs[i].local_pause_at = Some(now),
             _ => {}
+        }
+        if let Press(i) | Offer(i) | Pause(i) | Take(i) | Give(i, _) | Pick(i, _) | CarOn(i) | CarOff(i) = action {
+            self.devs[i].other_act_at = now;
         }
         match action {
             Open(i) => self.open(i),
@@ -1279,11 +1602,16 @@ impl World {
                 self.stopped_by_word(i, winner, was_stalled);
             }
             RefuseStop(i) => self.devs[i].player.refuse_stop = true,
-            FPlay(i) | FPause(i) | FNext(i) | FVolume(i) | FJump(i) => {
+            Paint(i) => {
+                let authorized = self.authorized(i);
+                self.devs[i].painted = self.devs[i].device.view(now, &authorized);
+            }
+            FPlay(i) | FPause(i) | FNext(i) | FVolume(i) | FJump(i) | PNext(i, _) | PPlay(i, _) | PPause(i, _) => {
+                let painted = matches!(action, PNext(..) | PPlay(..) | PPause(..));
                 let press = match action {
-                    FPlay(_) => Key::Play(true),
-                    FPause(_) => Key::Play(false),
-                    FNext(_) => Key::Next,
+                    FPlay(_) | PPlay(..) => Key::Play(true),
+                    FPause(_) | PPause(..) => Key::Play(false),
+                    FNext(_) | PNext(..) => Key::Next,
                     FVolume(_) => Key::Volume(0.3),
                     _ => Key::Jump(0),
                 };
@@ -1292,13 +1620,13 @@ impl World {
                     Some(Route::Host(device)) => Some(device.get() as usize - 1),
                     _ => None,
                 };
-                if matches!(action, FPause(_)) {
+                if matches!(action, FPause(_) | PPause(..)) {
                     // Pausing the music there.
                     if let Some(host) = host {
                         self.paused_on(host);
                     }
                     self.paused_since_start = host;
-                } else if matches!(action, FPlay(_) | FJump(_)) && !self.devs[i].device.take_under_way() {
+                } else if matches!(action, FPlay(_) | PPlay(..) | FJump(_)) && !self.devs[i].device.take_under_way() {
                     // (While this device's own take is under way the take is what it expects.)
                     self.expect(i, false);
                     self.expect_press(nonce);
@@ -1309,10 +1637,16 @@ impl World {
                     }
                 }
                 let authorized = self.authorized(i);
-                let view = self.devs[i].device.view(now, &authorized);
+                let view = if painted { self.devs[i].painted.clone() } else { self.devs[i].device.view(now, &authorized) };
                 self.observe_follower_press(i, nonce, matches!(press, Key::Play(_) | Key::Next | Key::Previous | Key::Toggle),
                     matches!(press, Key::Volume(_)));
-                self.call(i, |device, turn| device.press(view.as_ref(), press, nonce, turn));
+                let earlier = self.c52_pressed(i, nonce, view.as_ref(), host, painted);
+                if painted {
+                    self.call(i, |device, turn| device.press_on_host_player(view.as_ref(), None, press, nonce, turn));
+                } else {
+                    self.call(i, |device, turn| device.press(view.as_ref(), press, nonce, turn));
+                }
+                self.c52_taken(i, nonce, earlier);
             }
             FPlayThis(i) => {
                 let nonce = self.nonce();
@@ -1329,10 +1663,13 @@ impl World {
                     self.expect_on(host);
                 }
                 let ids = ["t1".to_string(), "t2".to_string()];
+                // A tapped song is a start a relative press may follow (C50); it quotes no view.
+                let earlier = self.c52_pressed(i, nonce, None, host, false);
                 // None: the app plays it here, as a start of its own.
                 if self.call(i, |device, turn| device.play(&ids, 0, "Tapped", nonce, turn)).is_none() {
                     self.start_here(i, false);
                 }
+                self.c52_taken(i, nonce, earlier);
             }
             Take(i) => {
                 let nonce = self.nonce();
@@ -1351,6 +1688,7 @@ impl World {
                     // A later act of the person's: what an earlier press expected is replaced.
                     self.cancel();
                 }
+                self.c52_take(i);
                 // The PC takes as the Windows app does, with one bounded wait (F16).
                 if self.devs[i].place.kind == DeviceKind::Pc {
                     self.bounded_takes.insert(nonce);
@@ -1483,10 +1821,13 @@ impl World {
                 }
             }
             Finish(i) => {
+                let version = self.host_version(i);
                 let dev = &mut self.devs[i];
                 if let Some(id) = dev.works.pop_front() {
                     let before = dev.device.host.as_ref().and_then(|side| side.arriving);
+                    let (song, carried) = (dev.player.song_id(), dev.player.carried);
                     self.call(i, |device, turn| device.finish(id, &Everything, &[], turn));
+                    self.c52_finished(i, id.nonce, version, song, carried);
                     let arriving = self.devs[i].device.host.as_ref().and_then(|side| side.arriving);
                     if arriving != before
                         && let Some((act, Some(source), _)) = arriving
@@ -1980,8 +2321,11 @@ fn is_delivery(action: &Action) -> bool {
 /// One seeded run: stretches of random actions, each followed by a rest and, now and then, a
 /// deliberate start tried at rest.
 fn generate(count: usize, seed: u64, steps: usize) -> (Vec<Action>, Result<bool, String>) {
+    generate_in(&mut World::new(count), count, seed, steps)
+}
+
+fn generate_in(world: &mut World, count: usize, seed: u64, steps: usize) -> (Vec<Action>, Result<bool, String>) {
     let mut chance = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let mut world = World::new(count);
     let mut path = Vec::new();
     let mut stretch = 5 + chance.below(30);
     for _ in 0..steps {
@@ -2096,6 +2440,25 @@ fn f16_two_takes_ended_by_the_host_leaving_say_it_once() {
     for action in [TryStart(1), Take(0), FNext(0), Take(0), Close(1), Rest] {
         world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
     }
+}
+
+/// F16 second closing round (M3): the PC's own line closes while its take waits behind its own
+/// press: the take ends in that batch, refused and announced, with one notice with its reason,
+/// kept to the account.
+#[test]
+fn f16_a_take_waiting_as_the_line_closes_ends_with_its_notice() {
+    use Action::*;
+    let mut world = World::new(2);
+    // (Gate seed 36, two devices, as the harness shortened it when this path was broken on
+    // purpose: the take waits behind the PC's own Play, on a line that is ready.)
+    for action in [Press(1), TryStart(1), FPlay(0), Take(0), DeliverPeer(0, 1), DeliverPeer(1, 0)] {
+        world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
+    }
+    assert!(world.devs[0].device.take_waiting() && world.devs[0].sock.as_ref().is_some_and(|sock| sock.ready), "the take waits");
+    for action in [Close(0), Rest] {
+        world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
+    }
+    assert!(!world.devs[0].device.take_waiting());
 }
 
 /// F16 closing round (gate seed 111519): the same with both takes' time running out together.
@@ -2778,4 +3141,66 @@ fn early_brief_does_not_change_the_command_bytes_for_a_waiting_toggle() {
         (LivePeer { line, place: sent.to, device: target.device }, sent.payload.bytes().to_vec())
     }
     assert_eq!(outgoing(true), outgoing(false));
+}
+
+/// C52: the gate's seeds generate two presses at every spacing against every state of the
+/// first (still waiting here, in its look or behind the slot; sent; confirmed; ended).
+#[test]
+fn c52_harness_reaches_every_first_press_state_at_every_spacing() {
+    let mut cells: BTreeMap<(&'static str, &'static str), usize> = BTreeMap::new();
+    for (count, seeds) in [(2, 0..400), (3, 1_000..1_300)] {
+        for seed in seeds {
+            let mut world = World::new(count);
+            let (_, result) = generate_in(&mut world, count, seed, 300);
+            result.unwrap_or_else(|failure| panic!("seed {seed}: {failure}"));
+            for (cell, n) in &world.c52.cells {
+                *cells.entry(*cell).or_default() += n;
+            }
+        }
+    }
+    for (cell, n) in &cells {
+        eprintln!("C52 cell {cell:?}: {n}");
+    }
+    for state in ["waiting here", "sent", "confirmed", "ended"] {
+        for spacing in ["0 ms", "1-59 ms", "60-99 ms", "100-999 ms", "1-2 s", "over 2 s"] {
+            assert!(cells.get(&(state, spacing)).is_some_and(|n| *n > 0), "no second press {spacing} after a first one {state}");
+        }
+    }
+}
+
+/// C52: the harness notices the rule broken on purpose, each way, at a named seed.
+#[test]
+fn c52_harness_catches_the_rule_broken_on_purpose() {
+    for (broken, count, seeds) in [
+        (C52Broken::NoConfirmedChain, 2, 0..2_000),
+        (C52Broken::NoBound, 2, 0..2_000),
+        (C52Broken::AnyView, 2, 0..2_000),
+        (C52Broken::AnyEarlier, 2, 0..2_000),
+    ] {
+        C52_BROKEN.with(|cell| cell.set(broken));
+        let caught = search(count, seeds.clone(), 300);
+        C52_BROKEN.with(|cell| cell.set(C52Broken::No));
+        let failure = caught.expect_err(&format!("{broken:?} went unnoticed over seeds {seeds:?}"));
+        eprintln!("{broken:?}: {failure}");
+        assert!(failure.starts_with("C52:"), "{broken:?}: {failure}");
+    }
+}
+
+/// C52: only the person's latest press continues. Device 0's Next goes to device 1 and is on
+/// its way; a Pause on the painted view follows it (C50) and waits; device 0 adopts the music
+/// given to it, which drops the Pause but not the Next; then a Play on the same old view must
+/// not follow the Next, as the Pause, not the Next, was the latest press. (Found by the long
+/// run: 3 devices, seed 505534; the rig of `chain_start_tests` cannot drop a waiting press and
+/// keep the one on its way.)
+#[test]
+fn c52_only_the_latest_press_continues_after_a_drop() {
+    use Action::*;
+    let mut world = World::new(3);
+    for action in [TryStart(2), Take(1), Rest, Give(1, 0), FNext(0), DeliverPeer(1, 0), Paint(0), PPause(0, 30), Finish(0), Pause(0),
+        PPlay(0, 60), Rest]
+    {
+        if let Err(fault) = world.apply(action) {
+            panic!("{action:?}: {fault}");
+        }
+    }
 }

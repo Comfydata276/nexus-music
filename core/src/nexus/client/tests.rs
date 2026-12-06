@@ -3697,8 +3697,11 @@ fn the_devices_list_opened_while_the_person_s_check_is_out_waits_for_it() {
 #[test]
 fn the_person_waiting_asks_nothing_verified_offline_or_signed_out() {
     let mut rig = Rig::new(DeviceKind::Pc);
+    // The line's clock with the rig's from the start: verified means confirmed in this epoch,
+    // which a jump of the clock past five quiet minutes ends (C53).
+    rig.client.advance_line_clock(rig.now);
     let out = rig.start_verified(kept_signed_in(4));
-    let _ = out;
+    rig.reply(only_ask(&out).id, devices_body(4, vec![this_device()]));
     rig.now += 60_000;
     assert!(asks(&rig.happen_lined(Happened::Pressed(Press::WaitingForServer))).is_empty(), "verified");
     let mut rig = Rig::new(DeviceKind::Pc);
@@ -4099,6 +4102,9 @@ fn m7_an_end_kept_through_a_failed_check_is_dropped() {
 
 #[path = "epoch_search.rs"]
 mod epoch_search;
+
+#[path = "recap_accept_tests.rs"]
+mod recap_accept_tests;
 
 fn recap_hello() -> (u16, Vec<u8>) {
     hello_from(backend(), &[proto::HAS_ACCOUNTS, ev::recap::CAPABILITY, ev::recap::NOTICE_CAPABILITY])

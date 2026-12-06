@@ -163,7 +163,8 @@ impl Client {
     }
 
     /// **The person is waiting for the server now** ([`Press::WaitingForServer`], C32). Signed
-    /// in, not Offline, no other backend heard at the address, the session not verified:
+    /// in, not Offline, no other backend heard at the address, the session not verified, or
+    /// its backend seen but not confirmed in this epoch (a cut call cleared it, C53):
     /// - the session's check is asked at once if none is in flight and none was asked in the
     ///   last [`RECHECK_QUICK_MS`] (by anything: the series, a call in its place, the person);
     /// - otherwise the series' next check is due no later than that gap after the last one;
@@ -182,9 +183,13 @@ impl Client {
             return;
         }
         let Some(backend) = BackendId::from_hex(&saved.backend_id) else { return };
-        if self.seen(&saved.nexus) == Some(backend) {
+        // Verified in this epoch: nothing to ask. A backend seen whose confirmation a cut call
+        // cleared (C53) is asked as an unverified one is: until a hello in this epoch names it,
+        // nothing that needs the server's yes can be asked.
+        if self.confirmed(&saved.nexus) == Some(backend) {
             return;
         }
+        let seen_here = self.seen(&saved.nexus) == Some(backend);
         let origin = saved.nexus.clone();
         let in_flight = self.recheck_in_flight();
         let Some(live) = self.live.as_mut() else { return };
@@ -200,8 +205,12 @@ impl Client {
         }
         match live.verify_asked_ms.filter(|at| now < at.saturating_add(RECHECK_QUICK_MS)) {
             Some(at) => {
-                if live.recheck.begun() {
-                    let soon = at.saturating_add(RECHECK_QUICK_MS).max(now.saturating_add(RECHECK_FIRST_MS));
+                let soon = at.saturating_add(RECHECK_QUICK_MS).max(now.saturating_add(RECHECK_FIRST_MS));
+                if seen_here {
+                    // The series does not run for a backend seen this run (C29); the address's
+                    // own check is due instead, woken by the line's `next_ms` (C53).
+                    self.check_later(&origin, soon);
+                } else if live.recheck.begun() {
                     live.recheck.due_ms = Some(live.recheck.due_ms.map_or(soon, |due| due.min(soon)));
                 }
             }

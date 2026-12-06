@@ -720,7 +720,7 @@ impl Controller {
         };
         if let Some(note) = note {
             slint::Timer::single_shot(Duration::from_millis(1500), move || {
-                with(|ctl| ctl.show_toast(note.into(), "", Duration::from_secs(10), false));
+                with(|ctl| ctl.show_toast(note.into(), "", Some(Duration::from_secs(10)), false));
             });
         }
     }
@@ -731,7 +731,7 @@ impl Controller {
         let note = config::no_links_note(&mut self.settings.borrow_mut().said_no_links);
         if let Some(note) = note {
             self.save_settings_in_passing();
-            self.show_toast(note.into(), "", Duration::from_secs(10), false);
+            self.show_toast(note.into(), "", Some(Duration::from_secs(10)), false);
         }
     }
 
@@ -779,16 +779,18 @@ impl Controller {
     }
 
     pub fn toast(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "", Duration::from_millis(3200), false);
+        self.show_toast(text.into(), "", Some(Duration::from_millis(3200)), false);
     }
 
     pub(crate) fn toast_note(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "", Duration::from_millis(5200), true);
+        self.show_toast(text.into(), "", Some(Duration::from_millis(5200)), true);
     }
 
+    /// A link press's outcome. One with a reason (a refusal) is kept until read (F16 second
+    /// closing round, M2): no timer takes it away; "OK" reads it.
     pub(crate) fn toast_link_outcome(&self, text: &str, refusal: bool) {
-        let ms = if refusal { nexus_core::link::notice::reading_ms(text) } else { 5200 };
-        self.show_toast(text.into(), "", Duration::from_millis(ms), true);
+        let (action, shown_for) = if refusal { ("OK", None) } else { ("", Some(Duration::from_millis(5200))) };
+        self.show_toast(text.into(), action, shown_for, true);
         self.ui.global::<ui::Toast>().set_link_outcome(true);
         self.link.toast_kept.set(refusal);
         self.sync_mini_link();
@@ -796,7 +798,7 @@ impl Controller {
 
     /// A toast with "Undo" on it, shown for longer so there's time to press it.
     pub fn toast_with_undo(&self, text: impl Into<SharedString>) {
-        self.show_toast(text.into(), "Undo", Duration::from_secs(8), false);
+        self.show_toast(text.into(), "Undo", Some(Duration::from_secs(8)), false);
     }
 
     pub(crate) fn offer_queue_undo(&self, before: nexus_core::queue::Lineup) {
@@ -805,17 +807,27 @@ impl Controller {
     }
 
     pub(crate) fn discard_queue_undo(&self) {
+        if self.drop_queue_undo() {
+            // (A kept link notice the undo covered comes back: F16 M4.)
+            self.link_reshow_kept();
+        }
+    }
+
+    fn drop_queue_undo(&self) -> bool {
         let mut undo = self.undo.borrow_mut();
         if matches!(undo.as_ref(), Some((_, Undo::QueueCleared(_)))) {
             *undo = None;
             let toast = self.ui.global::<ui::Toast>();
             toast.set_visible(false);
             toast.set_action("".into());
+            return true;
         }
+        false
     }
 
-    fn show_toast(&self, text: SharedString, action: &str, shown_for: Duration, wrap: bool) {
-        self.discard_queue_undo();
+    /// `shown_for`: None for a toast that stays until it is acted on (a kept link notice).
+    fn show_toast(&self, text: SharedString, action: &str, shown_for: Option<Duration>, wrap: bool) {
+        self.drop_queue_undo();
         diagnostics::observe(diagnostics::Line::Note(diagnostics::Note::AppMessage));
         let toast = self.ui.global::<ui::Toast>();
         let was_link_outcome = toast.get_link_outcome();
@@ -827,9 +839,13 @@ impl Controller {
         if was_link_outcome {
             self.sync_mini_link();
         }
+        let Some(shown_for) = shown_for else {
+            self.toast_timer.stop();
+            return;
+        };
         let weak = self.ui.as_weak();
         self.toast_timer.start(slint::TimerMode::SingleShot, shown_for, move || {
-            with(|ctl| ctl.discard_queue_undo());
+            with(|ctl| ctl.drop_queue_undo());
             if let Some(ui) = weak.upgrade() {
                 let toast = ui.global::<ui::Toast>();
                 toast.set_visible(false);
@@ -838,6 +854,8 @@ impl Controller {
                     with(|ctl| ctl.sync_mini_link());
                 }
             }
+            // An app toast never loses a kept link notice: it is shown again (F16 M4).
+            with(|ctl| ctl.link_reshow_kept());
         });
     }
 
@@ -1115,6 +1133,8 @@ impl Controller {
                 // made or not (W7c item 13).
                 app.set_form_wipe(app.get_form_wipe().wrapping_add(1));
                 app.invoke_form_closed();
+                // The recap dialog goes with the window: not on screen until it is back (C53).
+                app.invoke_recap_hidden();
                 ctl.requests_was_visible.set(false);
                 if !ctl.stays_in_tray() {
                     ctl.quit();
@@ -1357,6 +1377,10 @@ impl Controller {
         let was_visible = self.requests_window_visible();
         let _ = self.ui.show();
         self.ui.window().set_minimized(false);
+        // Back from the tray: the recap dialog, if drawn, is on screen again (C53).
+        if self.ui.get_recap_drawn() {
+            self.ui.global::<ui::App>().invoke_recap_shown();
+        }
         #[cfg(windows)]
         crate::instance::focus(&self.ui);
         if !was_visible && self.requests_window_visible() {
@@ -1935,7 +1959,7 @@ impl Controller {
         } else {
             crate::requests::status_text()
         };
-        self.show_toast(note.into(), "", Duration::from_secs(8), true);
+        self.show_toast(note.into(), "", Some(Duration::from_secs(8)), true);
     }
 
     pub(crate) fn server_batch_changed(&self) {
@@ -4290,7 +4314,8 @@ impl Controller {
             with(|ctl| ctl.undo_last());
         });
         self.ui.global::<ui::Toast>().on_acted(|| {
-            with(|ctl| ctl.undo_last());
+            // "OK" on a kept link notice reads it (F16 M2); otherwise the toast's "Undo".
+            with(|ctl| if ctl.link_toast_kept() { ctl.link_toast_read() } else { ctl.undo_last() });
         });
         let search = self.ui.global::<ui::Search>();
         search.on_preview(|text| {
@@ -5115,6 +5140,9 @@ mod person_waiting_tests {
             assert!(signin[at..next].contains("person_waiting();"), "{press}");
         }
         assert!(body(actions, "retry_connection").contains("crate::nexus::person_waiting();"), "Try again");
+        // C53: Accept on the recap notice needs the server's yes.
+        let at = signin.find("app_global.on_recap_accept(").unwrap();
+        assert!(signin[at..at + 200].contains("person_waiting();"), "the recap notice's Accept");
         for (source, name) in [(controller, "tick_requests"), (controller, "refresh"), (controller, "show"), (controller, "requests_source_changed"),
             (controller, "reload_requests"), (listening, "refresh_visible"), (listening, "session_changed"), (listening, "show"), (requests, "refresh")]
         {
@@ -5123,7 +5151,49 @@ mod person_waiting_tests {
         }
         // Every place that says it (with the two functions that pass it on), and no other.
         let said: Vec<usize> = [app, listening, requests, signin, nexus, actions].iter().map(|source| source.matches("person_waiting()").count()).collect();
-        assert_eq!(said, [1, 0, 0, 4, 3, 1], "person_waiting() is said somewhere new: check it is a press");
+        assert_eq!(said, [1, 0, 0, 5, 3, 1], "person_waiting() is said somewhere new: check it is a press");
+    }
+
+    /// C53: the recap notice's Later reaches core (a held Accept is dropped), and the dialog
+    /// shows core's words with buttons whose words never change (so never their size).
+    #[test]
+    fn the_recap_notice_tells_core_later_and_shows_cores_words() {
+        let signin = include_str!("nexus/signin.rs");
+        let at = signin.find("app_global.on_recap_later(").unwrap();
+        assert!(signin[at..at + 300].contains("tell(Happened::Recap(RecapInput::Later));"), "Later told to core");
+        assert!(body(signin, "show_recap").contains("app.set_recap_words(status.words.unwrap_or_default().into());"));
+        let overlay = include_str!("../ui/overlays.slint");
+        let notice = &overlay[overlay.find("export component NoticeOverlay").unwrap()..];
+        let notice = &notice[..notice.find("export component ToastOverlay").unwrap()];
+        assert!(notice.contains("text: root.deferrable ? \"Accept\" : \"OK\";"), "Accept's words fixed");
+        assert!(!notice.lines().any(|line| line.trim_start().starts_with("text:") && line.contains("Accepting")),
+            "no second wording on the button");
+    }
+
+    /// C53 (S2): whenever the recap dialog stops being on screen (closed, replaced by the
+    /// Nexus notice, covered by the requests notice or a prompt), core is told, so a held
+    /// Accept is never sent for a dialog the person cannot see.
+    #[test]
+    fn the_recap_notice_tells_core_when_it_is_not_on_screen() {
+        let app = include_str!("../ui/app.slint");
+        let drawn = &app[app.find("property <bool> recap-drawn:").unwrap()..];
+        let drawn = &drawn[..drawn.find(';').unwrap()];
+        for term in ["App.recap-open", "App.recap-text != \"\"", "App.nexus-notice == \"\"", "App.requests-upgrade == \"\"", "!Prompt.open"] {
+            assert!(drawn.contains(term), "on screen needs {term}");
+        }
+        assert!(app.contains("if App.recap-open && App.recap-text != \"\" && App.nexus-notice == \"\": NoticeOverlay {"),
+            "drawn as before, so the terms above match it");
+        let changed = &app[app.find("changed recap-drawn =>").unwrap()..];
+        assert!(changed[..140].contains("if self.recap-drawn { App.recap-shown(); } else { App.recap-hidden(); }"));
+        let signin = include_str!("nexus/signin.rs");
+        assert!(signin.contains("app_global.on_recap_hidden(|| tell(Happened::Recap(RecapInput::Hidden)));"));
+        assert!(signin.contains("app_global.on_recap_shown(|| tell(Happened::Recap(RecapInput::Shown)));"));
+        // The window to the tray and back (C53 final round).
+        let controller = include_str!("controller.rs");
+        let close = &controller[controller.find("on_close_requested(").unwrap()..];
+        assert!(close[..close.find("CloseRequestResponse").unwrap()].contains("app.invoke_recap_hidden();"), "to the tray");
+        assert!(body(controller, "show_window").contains("if self.ui.get_recap_drawn() {"), "back from the tray");
+        assert!(body(controller, "show_window").contains("invoke_recap_shown();"));
     }
 }
 
