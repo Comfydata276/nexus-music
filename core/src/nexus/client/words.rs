@@ -4,6 +4,21 @@
 
 use super::{DeviceKind, PasswordState, SignInState};
 
+/// The recap notice's dialog, beside its buttons, while an Accept is out or held (C53).
+pub const RECAP_ACCEPTING: &str = "Accepting…";
+/// The recap notice's dialog, beside its buttons, when the last Accept could not reach the
+/// server and nothing is held: the next press tries again (C53).
+pub const RECAP_UNREACHED: &str = "Couldn't reach your Nexus server. Try again.";
+/// The same, pressed while Offline mode is on: the person's own switch, which "Try again"
+/// cannot help (C53).
+pub const RECAP_OFFLINE: &str = "Offline mode is on. Turn it off to accept.";
+/// The same, when another server answers at the address: nothing is sent to it (C53).
+pub const RECAP_STRANGER: &str = "A different server answers at this address, so nothing is sent to it.";
+/// The same, when this copy of the app is too old for the server (C53).
+pub const RECAP_TOO_OLD: &str = "This copy of Nexus Music is too old for your Nexus server. Update it.";
+/// The same, when Accept was held while the dialog was not on screen (C53).
+pub const RECAP_NOT_SENT: &str = "Not accepted yet. Press Accept again.";
+
 /// The live feedback and submit decision shared by both password-choosing forms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PasswordConfirmation {

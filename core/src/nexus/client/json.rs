@@ -442,6 +442,9 @@ enum EventIn {
     RecapEnable {},
     RecapRefresh {},
     RecapAccept {},
+    RecapLater {},
+    RecapHidden {},
+    RecapShown {},
     RecapWaiting { account: AccountIn, life: u64, pending: u64, from_sequence: u64 },
     RecapRead { read: u64, account: AccountIn, life: u64, rows: Vec<Box<RawValue>> },
 }
@@ -686,6 +689,9 @@ fn event(event: EventIn) -> Result<Happened, ()> {
         EventIn::RecapEnable {} => Happened::Recap(RecapInput::Enable),
         EventIn::RecapRefresh {} => Happened::Recap(RecapInput::Refresh),
         EventIn::RecapAccept {} => Happened::Recap(RecapInput::Accept),
+        EventIn::RecapLater {} => Happened::Recap(RecapInput::Later),
+        EventIn::RecapHidden {} => Happened::Recap(RecapInput::Hidden),
+        EventIn::RecapShown {} => Happened::Recap(RecapInput::Shown),
         EventIn::RecapWaiting { account, life, pending, from_sequence } => Happened::Recap(RecapInput::Waiting {
             account: journal_account(account)?, life, pending, from_sequence,
         }),
@@ -819,6 +825,17 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// C53: the phone's Later reaches core as the Windows one does.
+    #[test]
+    fn recap_later_reaches_core() {
+        let input = serde_json::from_str::<EventIn>(r#"{"recap_later":{}}"#).unwrap();
+        assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Later))));
+        let input = serde_json::from_str::<EventIn>(r#"{"recap_hidden":{}}"#).unwrap();
+        assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Hidden))));
+        let input = serde_json::from_str::<EventIn>(r#"{"recap_shown":{}}"#).unwrap();
+        assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Shown))));
+    }
 
     #[test]
     fn recap_read_bridge_skips_unreadable_rows_without_losing_the_read() {

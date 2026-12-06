@@ -1114,6 +1114,8 @@ impl Controller {
                 // made or not (W7c item 13).
                 app.set_form_wipe(app.get_form_wipe().wrapping_add(1));
                 app.invoke_form_closed();
+                // The recap dialog goes with the window: not on screen until it is back (C53).
+                app.invoke_recap_hidden();
                 ctl.requests_was_visible.set(false);
                 if !ctl.stays_in_tray() {
                     ctl.quit();
@@ -1356,6 +1358,10 @@ impl Controller {
         let was_visible = self.requests_window_visible();
         let _ = self.ui.show();
         self.ui.window().set_minimized(false);
+        // Back from the tray: the recap dialog, if drawn, is on screen again (C53).
+        if self.ui.get_recap_drawn() {
+            self.ui.global::<ui::App>().invoke_recap_shown();
+        }
         #[cfg(windows)]
         crate::instance::focus(&self.ui);
         if !was_visible && self.requests_window_visible() {
@@ -5089,6 +5095,9 @@ mod person_waiting_tests {
             assert!(signin[at..next].contains("person_waiting();"), "{press}");
         }
         assert!(body(actions, "retry_connection").contains("crate::nexus::person_waiting();"), "Try again");
+        // C53: Accept on the recap notice needs the server's yes.
+        let at = signin.find("app_global.on_recap_accept(").unwrap();
+        assert!(signin[at..at + 200].contains("person_waiting();"), "the recap notice's Accept");
         for (source, name) in [(controller, "tick_requests"), (controller, "refresh"), (controller, "show"), (controller, "requests_source_changed"),
             (controller, "reload_requests"), (listening, "refresh_visible"), (listening, "session_changed"), (listening, "show"), (requests, "refresh")]
         {
@@ -5097,7 +5106,49 @@ mod person_waiting_tests {
         }
         // Every place that says it (with the two functions that pass it on), and no other.
         let said: Vec<usize> = [app, listening, requests, signin, nexus, actions].iter().map(|source| source.matches("person_waiting()").count()).collect();
-        assert_eq!(said, [1, 0, 0, 4, 3, 1], "person_waiting() is said somewhere new: check it is a press");
+        assert_eq!(said, [1, 0, 0, 5, 3, 1], "person_waiting() is said somewhere new: check it is a press");
+    }
+
+    /// C53: the recap notice's Later reaches core (a held Accept is dropped), and the dialog
+    /// shows core's words with buttons whose words never change (so never their size).
+    #[test]
+    fn the_recap_notice_tells_core_later_and_shows_cores_words() {
+        let signin = include_str!("nexus/signin.rs");
+        let at = signin.find("app_global.on_recap_later(").unwrap();
+        assert!(signin[at..at + 300].contains("tell(Happened::Recap(RecapInput::Later));"), "Later told to core");
+        assert!(body(signin, "show_recap").contains("app.set_recap_words(status.words.unwrap_or_default().into());"));
+        let overlay = include_str!("../ui/overlays.slint");
+        let notice = &overlay[overlay.find("export component NoticeOverlay").unwrap()..];
+        let notice = &notice[..notice.find("export component ToastOverlay").unwrap()];
+        assert!(notice.contains("text: root.deferrable ? \"Accept\" : \"OK\";"), "Accept's words fixed");
+        assert!(!notice.lines().any(|line| line.trim_start().starts_with("text:") && line.contains("Accepting")),
+            "no second wording on the button");
+    }
+
+    /// C53 (S2): whenever the recap dialog stops being on screen (closed, replaced by the
+    /// Nexus notice, covered by the requests notice or a prompt), core is told, so a held
+    /// Accept is never sent for a dialog the person cannot see.
+    #[test]
+    fn the_recap_notice_tells_core_when_it_is_not_on_screen() {
+        let app = include_str!("../ui/app.slint");
+        let drawn = &app[app.find("property <bool> recap-drawn:").unwrap()..];
+        let drawn = &drawn[..drawn.find(';').unwrap()];
+        for term in ["App.recap-open", "App.recap-text != \"\"", "App.nexus-notice == \"\"", "App.requests-upgrade == \"\"", "!Prompt.open"] {
+            assert!(drawn.contains(term), "on screen needs {term}");
+        }
+        assert!(app.contains("if App.recap-open && App.recap-text != \"\" && App.nexus-notice == \"\": NoticeOverlay {"),
+            "drawn as before, so the terms above match it");
+        let changed = &app[app.find("changed recap-drawn =>").unwrap()..];
+        assert!(changed[..140].contains("if self.recap-drawn { App.recap-shown(); } else { App.recap-hidden(); }"));
+        let signin = include_str!("nexus/signin.rs");
+        assert!(signin.contains("app_global.on_recap_hidden(|| tell(Happened::Recap(RecapInput::Hidden)));"));
+        assert!(signin.contains("app_global.on_recap_shown(|| tell(Happened::Recap(RecapInput::Shown)));"));
+        // The window to the tray and back (C53 final round).
+        let controller = include_str!("controller.rs");
+        let close = &controller[controller.find("on_close_requested(").unwrap()..];
+        assert!(close[..close.find("CloseRequestResponse").unwrap()].contains("app.invoke_recap_hidden();"), "to the tray");
+        assert!(body(controller, "show_window").contains("if self.ui.get_recap_drawn() {"), "back from the tray");
+        assert!(body(controller, "show_window").contains("invoke_recap_shown();"));
     }
 }
 

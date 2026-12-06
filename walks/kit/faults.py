@@ -31,6 +31,7 @@ CASES = [
     (["--set", "linking"], ["play-held", "handback-held", "phone-menu-lost", "play-next-lost", "seek-held",
                             "previous-held", "connect-held", "takeback-held", "pc-up-held", "phone-move-held",
                             "songs-row-held", "remove-lost", "link-down-held", "close-unheard"]),
+    (["--set", "recap"], ["recap-accept-lost"]),
 ]
 
 
