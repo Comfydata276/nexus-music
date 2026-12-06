@@ -156,17 +156,25 @@ def linking_more_checks(w):
                 pc.note(f"(Connect at +{said[-1][0]:.1f} s: {words})")
         if not heard:
             pc.shot(evidence("pc-connect-after.png"))
-            # Whether what Connect says about it stays to be read (a notice is read for 8 s).
-            while time.time() - clicked < 15.5:
+            # Whether what Connect says about it stays to be read: a notice with its reason is
+            # kept until read, no timer takes it (F16 second closing round), so it is watched to
+            # +30 s and pictured then.
+            pictured = False
+            while time.time() - clicked < 31:
                 words = pc.connect_text()
                 if words != said[-1][1]:
                     said.append((time.time() - clicked, words))
                     pc.note(f"(Connect at +{said[-1][0]:.1f} s: {words})")
+                if not pictured and time.time() - clicked >= 30:
+                    pc.shot(evidence("pc-connect-30s.png"))
+                    pc.note(f"(Connect at +30 s: {words})")
+                    pictured = True
+                time.sleep(.2)
         pc.close_connect()
         if not heard:
-            raise Fail("the PC stayed quiet 11.5 s after This computer in Windows' Connect; Connect said (to +15 s): "
+            raise Fail("the PC stayed quiet 11.5 s after This computer in Windows' Connect; Connect said (to +30 s): "
                        + " | ".join(f"+{at:.0f} s {words[-90:]}" for at, words in said)
-                       + " (pictures: pc-connect.png, pc-connect-after.png)")
+                       + " (pictures: pc-connect.png, pc-connect-after.png, pc-connect-30s.png)")
         if not until(lambda: not ph.sounding(), 6, .5):
             raise Fail(f"the PC plays {heard}, and the phone's player is still started 6 s later")
         if heard != song:
