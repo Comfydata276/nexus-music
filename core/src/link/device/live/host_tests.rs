@@ -9,6 +9,9 @@ mod legacy_wire_cases;
 
 #[path = "ask_rate_tests.rs"]
 mod ask_rate_tests;
+
+#[path = "chain_start_tests.rs"]
+mod chain_start_tests;
 use crate::{
     link::{
         host::{Heard, Judging, Shown},
