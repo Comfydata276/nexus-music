@@ -380,6 +380,10 @@ pub(super) struct World {
     handing: bool,
     /// F16: the takes made with a bounded wait, as the Windows app makes "This computer".
     bounded_takes: std::collections::BTreeSet<Nonce>,
+    /// F16: the bounded takes that have their terminal outcome (refused, or replaced) and those
+    /// sent to the host (from then the move's own outcome resolves them).
+    takes_ended: std::collections::BTreeSet<Nonce>,
+    takes_sent: std::collections::BTreeSet<Nonce>,
 }
 
 fn place(i: usize) -> line::Place {
@@ -410,7 +414,7 @@ impl World {
                 local_pause_at: None,
             }
         }).collect();
-        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, follower_presses: BTreeMap::new(), press_fault: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false, bounded_takes: Default::default() }
+        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, follower_presses: BTreeMap::new(), press_fault: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false, bounded_takes: Default::default(), takes_ended: Default::default(), takes_sent: Default::default() }
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -545,27 +549,82 @@ impl World {
         }
     }
 
-    /// F16, on every batch of effects: a bounded take that ends by time (its own deadline, or a
-    /// request before it that was never answered) ends with words that say why, with their
-    /// reason recorded, so that the notice stays until read; never as a quiet refusal, nor in a
-    /// plain notice that the next repaint takes away.
+    /// F16 (closing round, the slice's rule 1), on every batch of effects: every bounded take
+    /// (Windows' "This computer") gets exactly one terminal outcome. Replaced by a later press
+    /// is one. Refused, for any reason, live or not, it is announced, a notice with a recorded
+    /// reason about that host is said with it, once (so it stays until read), no plain count
+    /// is said for it, and nothing for that press (a send, a pull loaded) follows. Sent, the
+    /// move's own outcome resolves it, and it is refused no more. (A take with no host at all,
+    /// NoSelection, has no host to name: "Not here just now".)
     fn told_of_bounded_takes(&mut self, i: usize, effects: &[LiveEffect]) {
-        let ended: Vec<bool> = effects.iter().filter_map(|effect| match effect {
-            LiveEffect::PressRefused { nonce, reason: PressRefusalReason::Expired, announced, .. }
-                if self.bounded_takes.contains(nonce) => Some(*announced),
+        for effect in effects {
+            let (nonce, what) = match effect {
+                LiveEffect::Send { peer, .. } => (peer.nonce, "sent"),
+                LiveEffect::LoadPull { id, .. } => (id.nonce, "loaded"),
+                _ => continue,
+            };
+            if !self.bounded_takes.contains(&nonce) {
+                continue;
+            }
+            if self.takes_ended.contains(&nonce) {
+                self.press_fault.get_or_insert_with(|| format!("F16: device {i}'s bounded take {nonce:?} was {what} after it ended: {effects:?}"));
+                return;
+            }
+            self.takes_sent.insert(nonce);
+        }
+        let refused: Vec<(Nonce, PressRefusalReason, bool, Option<DeviceId>)> = effects.iter().filter_map(|effect| match effect {
+            LiveEffect::PressRefused { nonce, reason, announced, peer, .. } if self.bounded_takes.contains(nonce) =>
+                Some((*nonce, *reason, *announced, peer.map(|peer| peer.device))),
             _ => None,
         }).collect();
-        if ended.is_empty() {
-            return;
+        // What core recorded with each notice, read once (reading takes the record).
+        let notices: Vec<crate::link::notice::Said> = effects.iter().filter_map(|effect| match effect {
+            LiveEffect::Say(words) => Some(self.devs[i].device.said(words)),
+            LiveEffect::PressNotice(said) => Some(said.clone()),
+            _ => None,
+        }).collect();
+        // (Refused with no peer, the host shown but not reachable: a notice about any device.)
+        let reasoned_about = |device: Option<DeviceId>| notices.iter().filter(|said| said.reason.is_some()
+            && said.about.is_some_and(|about| device.is_none_or(|device| about == device))).count();
+        // Once: no notice with a reason is said twice in the batch. (Other presses ended with
+        // the take may have their own notices about the same host.)
+        let repeated = notices.iter().enumerate().any(|(at, said)| said.reason.is_some()
+            && notices[..at].iter().any(|earlier| earlier.words == said.words));
+        let plain_count = notices.iter().any(|said| said.reason.is_none() && said.words.contains("queued press"));
+        let others_counted = effects.iter().any(|effect| matches!(effect, LiveEffect::PressRefused { nonce, announced: true, .. }
+            if !self.bounded_takes.contains(nonce)));
+        for (nonce, reason, announced, device) in refused {
+            let fault = if !self.takes_ended.insert(nonce) {
+                Some("got a second terminal outcome")
+            } else if self.takes_sent.contains(&nonce) {
+                Some("was refused after it was sent")
+            } else if reason == PressRefusalReason::Superseded {
+                None
+            } else if !announced {
+                Some("was refused unannounced")
+            } else if reason == PressRefusalReason::NoSelection {
+                None
+            } else if reasoned_about(device) == 0 {
+                Some("was refused without a notice with its reason about its host")
+            } else if repeated {
+                Some("was refused with its notice said twice")
+            } else if plain_count && !others_counted {
+                Some("was counted in a plain notice")
+            } else {
+                None
+            };
+            if let Some(fault) = fault {
+                self.press_fault.get_or_insert_with(|| format!("F16: device {i}'s bounded take {nonce:?} ({reason:?}) {fault}: {effects:?}"));
+                return;
+            }
         }
-        let reasoned = effects.iter().any(|effect| match effect {
-            LiveEffect::Say(words) => self.devs[i].device.said(words).reason.is_some(),
-            LiveEffect::PressNotice(said) => said.reason.is_some(),
-            _ => false,
-        });
-        if ended.iter().any(|announced| !announced) || !reasoned {
-            self.press_fault.get_or_insert_with(|| format!(
-                "F16: device {i}'s bounded take ended by time without words that keep their reason: {effects:?}"));
+    }
+
+    /// F16 at rest: every bounded take has had its terminal outcome, or was sent.
+    fn bounded_takes_resolved(&self) -> Result<(), String> {
+        match self.bounded_takes.iter().find(|nonce| !self.takes_ended.contains(nonce) && !self.takes_sent.contains(nonce)) {
+            Some(nonce) => Err(format!("F16: the bounded take {nonce:?} has no terminal outcome at rest")),
+            None => Ok(()),
         }
     }
 
@@ -594,6 +653,13 @@ impl World {
     fn follower_refusal(&mut self, i: usize, nonce: Nonce, reason: PressRefusalReason, exchange_failed: bool) {
         let expected = self.expected.filter(|expected| expected.device == i && expected.press == Some(nonce));
         match reason {
+            // F16: a bounded take is replaced by a later press here ("This computer" again, or
+            // a choice that let go): that later press is the person's act, judged by itself.
+            PressRefusalReason::Superseded if self.bounded_takes.contains(&nonce) => {
+                self.follower_presses.remove(&nonce);
+                self.press_failed(i, nonce);
+                return;
+            }
             PressRefusalReason::Superseded => {
                 let replaced = self.follower_presses.remove(&nonce);
                 if expected.is_some() || replaced.as_ref().is_some_and(|press| !press.volume) {
@@ -1817,6 +1883,7 @@ impl World {
         self.advance_clock(1_000)?;
         self.judge(Happened::Tick);
         self.settle()?;
+        self.bounded_takes_resolved()?;
         // 1: at most one device intends to sound.
         let intending = self.devs.iter().filter(|dev| dev.player.intends && !dev.player.stalled).count();
         if intending > 1 {
