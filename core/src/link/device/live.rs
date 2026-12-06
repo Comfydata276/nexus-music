@@ -2505,8 +2505,16 @@ impl LiveDevice {
         for nonce in expired {
             self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::Expired, true));
         }
-        self.say_about(words::take_timed_out(&name), target.device, &name,
-            Some(crate::link::notice::Reason::here("timed-out")), out);
+        self.say_take_end(words::take_timed_out(&name), target.device, &name,
+            crate::link::notice::Reason::here("timed-out"), out);
+    }
+
+    /// A bounded take's end, said once: the same words already said in this batch (an earlier
+    /// take of the same host, sent and ended with it) speak for this press too.
+    fn say_take_end(&self, words: String, about: DeviceId, name: &str, why: crate::link::notice::Reason, out: &mut Vec<LiveEffect>) {
+        if !out.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if *said == words)) {
+            self.say_about(words, about, name, Some(why), out);
+        }
     }
 
     /// F16 closing round: the bounded takes that ended because their host is gone, not live,
@@ -2530,10 +2538,8 @@ impl LiveDevice {
                     Some((words::update_to_move(&take.name, theirs, self.here), Reason::here("incompatible")))),
             };
             self.press_outcomes.push(peer_press_refused(take.target, take.nonce, reason, true));
-            // Said once: the same words already said in this batch (an earlier take of the same
-            // host, sent and ended with it) speak for this press too.
-            if let Some((words, why)) = said.filter(|(words, _)| !out.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if said == words))) {
-                self.say_about(words, take.target.device, &take.name, Some(why), out);
+            if let Some((words, why)) = said {
+                self.say_take_end(words, take.target.device, &take.name, why, out);
             }
         }
     }

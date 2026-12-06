@@ -2098,6 +2098,16 @@ fn f16_two_takes_ended_by_the_host_leaving_say_it_once() {
     }
 }
 
+/// F16 closing round (gate seed 111519): the same with both takes' time running out together.
+#[test]
+fn f16_two_takes_ended_by_time_together_say_it_once() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [CarOn(1), Press(1), Rest, Take(0), FPlay(0), Take(0), Advance(13_000), Housekeep(0), Rest] {
+        world.apply(action).unwrap_or_else(|failure| panic!("{action:?}: {failure}"));
+    }
+}
+
 /// The gate: fixed seeds, two and three devices.
 #[test]
 fn the_live_device_in_one_host_mode_at_random() {
