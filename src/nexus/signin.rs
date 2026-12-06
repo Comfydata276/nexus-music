@@ -758,6 +758,7 @@ pub fn install(ui: &ui::MainWindow) {
         if let Some(ui) = weak.upgrade() { ui.global::<ui::App>().set_recap_open(false); }
         tell(Happened::Recap(RecapInput::Later));
     });
+    app_global.on_recap_hidden(|| tell(Happened::Recap(RecapInput::Hidden)));
     let weak = ui.as_weak();
     ui.global::<ui::Settings>().on_read_recap_notice(move || {
         if let Some(ui) = weak.upgrade() { ui.global::<ui::App>().set_recap_open(true); }

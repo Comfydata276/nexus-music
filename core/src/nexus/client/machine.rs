@@ -1138,7 +1138,7 @@ impl Client {
                 self.answered_tell(backend, session, origin, outcome, body.1, out);
             }
             Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, from, given, out),
-            Purpose::RecapNotice { scope, .. } => self.answered_recap_notice(scope, status, bytes, from, given, out),
+            Purpose::RecapNotice { scope, accept } => self.answered_recap_notice(scope, accept, status, bytes, from, given, out),
             Purpose::RecapEvents { scope, batch } => self.answered_recap_events(scope, batch, status, bytes, from, given, out),
             Purpose::Diagnostics => self.answered_diagnostics(status, bytes, from, given, out),
             Purpose::App { request, endpoint, scope, write } => {
@@ -1700,10 +1700,8 @@ impl Client {
             out.push(Do::AppResult { request, result: AppResult::Unreachable });
         }
         // C53: an Accept that did not reach the server says so; the next press asks again.
-        if let Purpose::RecapNotice { scope, accept: true } = flight.what
-            && let Some(live) = self.live.as_mut()
-        {
-            live.recap.note_unreached(scope);
+        if let Purpose::RecapNotice { scope, accept: true } = flight.what {
+            self.recap_accept_failed(scope);
         }
         if flight.epoch != self.epoch(&flight.origin) {
             self.stale_purpose(flight.what);
@@ -1847,7 +1845,7 @@ impl Client {
             }
         }
         live.sending.reset();
-        live.recap.pause();
+        live.recap.went_offline();
         live.diagnostics.drop_read();
         if live.renewal.refused.is_some() && live.renewal.owed.is_some() {
             live.music_state = Some(words::Music::WhenOnline);

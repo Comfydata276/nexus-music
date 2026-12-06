@@ -200,6 +200,9 @@ export global App {
     in property <string> recap-words;
     callback recap-accept();
     callback recap-later();
+    // The dialog stopped being on screen (closed, or covered by another notice or a prompt):
+    // core drops a held Accept and says so when it shows again (C53).
+    callback recap-hidden();
     in property <string> requests-upgrade;
     in property <string> requests-upgrade-title;
     callback requests-upgrade-seen();

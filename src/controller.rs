@@ -5118,6 +5118,25 @@ mod person_waiting_tests {
         assert!(!notice.lines().any(|line| line.trim_start().starts_with("text:") && line.contains("Accepting")),
             "no second wording on the button");
     }
+
+    /// C53 (S2): whenever the recap dialog stops being on screen (closed, replaced by the
+    /// Nexus notice, covered by the requests notice or a prompt), core is told, so a held
+    /// Accept is never sent for a dialog the person cannot see.
+    #[test]
+    fn the_recap_notice_tells_core_when_it_is_not_on_screen() {
+        let app = include_str!("../ui/app.slint");
+        let drawn = &app[app.find("property <bool> recap-drawn:").unwrap()..];
+        let drawn = &drawn[..drawn.find(';').unwrap()];
+        for term in ["App.recap-open", "App.recap-text != \"\"", "App.nexus-notice == \"\"", "App.requests-upgrade == \"\"", "!Prompt.open"] {
+            assert!(drawn.contains(term), "on screen needs {term}");
+        }
+        assert!(app.contains("if App.recap-open && App.recap-text != \"\" && App.nexus-notice == \"\": NoticeOverlay {"),
+            "drawn as before, so the terms above match it");
+        let changed = &app[app.find("changed recap-drawn =>").unwrap()..];
+        assert!(changed[..120].contains("if !self.recap-drawn { App.recap-hidden(); }"));
+        let signin = include_str!("nexus/signin.rs");
+        assert!(signin.contains("app_global.on_recap_hidden(|| tell(Happened::Recap(RecapInput::Hidden)));"));
+    }
 }
 
 fn play_files(paths: &config::Paths, folder: &str, carried: bool) -> (PathBuf, PathBuf, PathBuf) {

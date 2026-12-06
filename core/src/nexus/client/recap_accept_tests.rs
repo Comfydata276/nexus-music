@@ -4,6 +4,7 @@
 //! that sign-in, that life and the notice status that was on screen, once.
 
 use super::*;
+use super::super::recap_recording::RECAP_HOLD_MS;
 
 fn failed(ask: u64) -> Happened {
     Happened::Failed { ask, failure: Failure { how: How::Timeout, inside: None, permission: None } }
@@ -52,9 +53,9 @@ impl Rig {
     }
 }
 
-/// The notice offered (the account's status 0), then a call cut: the server's confirmation is
-/// gone and its backend is still the one seen. From here the rig answers nothing by itself.
-fn cut() -> Rig {
+/// The notice's status answered (`version`), the server confirmed, 20 s on. From here the rig
+/// answers nothing by itself.
+fn offered(version: u64) -> Rig {
     let mut rig = Rig::new(DeviceKind::Pc);
     // The line's clock and the rig's together from the start, as the apps drive core.
     rig.client.advance_line_clock(rig.now);
@@ -65,12 +66,19 @@ fn cut() -> Rig {
     if let Some(devices) = asks(&out).iter().find(|ask| ask.url.ends_with(account::LIST_DEVICES)).map(|ask| ask.id) {
         rig.reply(devices, devices_body(4, vec![this_device()]));
     }
-    rig.reply(notice, recap_notice(0, 1));
+    rig.reply(notice, recap_notice(version, 1));
     assert!(rig.client.live.as_ref().unwrap().flight.is_empty(), "nothing left out");
     // Past C32's 15 s since the start's own check.
     rig.now = rig.now.max(rig.client.line_clock()) + 20_000;
-    assert!(rig.view().notice.is_some());
     rig.confirm = false;
+    rig
+}
+
+/// The notice offered (the account's status 0), then a call cut: the server's confirmation is
+/// gone and its backend is still the one seen. From here the rig answers nothing by itself.
+fn cut() -> Rig {
+    let mut rig = offered(0);
+    assert!(rig.view().notice.is_some());
     let refresh = rig.after(1_000, Happened::Recap(RecapInput::Refresh));
     let refresh = check(&refresh);
     let out = rig.after(1_000, failed(refresh));
@@ -189,8 +197,8 @@ fn later_drops_a_held_accept() {
     assert!(!rig.view().confirmed && rig.view().notice.is_some());
 }
 
-/// Rule 3: Offline drops a held Accept, and while Offline a press asks nothing and says the
-/// server can't be reached.
+/// Rule 3: Offline drops a held Accept, and while Offline a press asks nothing and says Offline
+/// mode is on (S3: "Try again" cannot help).
 #[test]
 fn offline_drops_a_held_accept_and_a_press_while_offline_asks_nothing() {
     let mut rig = cut();
@@ -198,10 +206,12 @@ fn offline_drops_a_held_accept_and_a_press_while_offline_asks_nothing() {
     ask_to(&out, proto::HELLO);
     rig.after(1_000, Happened::Offline(true));
     assert!(!rig.view().accepting);
+    assert_eq!(rig.view().words, Some(words::RECAP_OFFLINE), "the person's own switch, said so (S3)");
     let out = rig.after(1_000, accept());
     assert!(asks(&out).is_empty());
     let view = rig.view();
     assert!(view.unreachable && !view.accepting && !view.confirmed);
+    assert_eq!(view.words, Some(words::RECAP_OFFLINE));
     let mut sent = 0;
     let mut out = rig.after(20_000, Happened::Offline(false));
     for _ in 0..4 {
@@ -416,4 +426,250 @@ fn a_held_accept_never_becomes_a_yes_for_a_new_life_told_by_another_call() {
     assert_eq!(sent, 0, "no Accept for the new life");
     let view = rig.view();
     assert!(!view.confirmed && !view.accepting && view.notice.is_some());
+}
+
+// ---------------------------------------------------------------------------------------
+// C53 closing round
+// ---------------------------------------------------------------------------------------
+
+/// What a proxy, a busy server or a confused one answers instead of the notice's status.
+fn not_a_status() -> Vec<(&'static str, (u16, Vec<u8>))> {
+    vec![
+        ("502 from the proxy", (502, b"<html><body>502 Bad Gateway</body></html>".to_vec())),
+        ("504 from the proxy", (504, b"<html><body>504 Gateway Time-out</body></html>".to_vec())),
+        ("429 from the proxy", (429, Vec::new())),
+        ("429 from the server", refused(Refusal::Busy { retry_after_seconds: None })),
+        ("unreadable", (200, b"{\"version\":".to_vec())),
+        ("an older-form status", (200, br#"{"version":0,"account_full":false}"#.to_vec())),
+    ]
+}
+
+fn says_unreached(rig: &Rig, case: &str) {
+    let view = rig.view();
+    assert!(!view.accepting && view.unreachable && !view.confirmed && view.notice.is_some(), "{case}: {view:?}");
+    assert_eq!(view.words, Some(words::RECAP_UNREACHED), "{case}");
+}
+
+/// M1: the check a held Accept waits for, answered with anything but a status (a proxy's 502
+/// with its page while the backend is down, a 504, a 429, unreadable, an older form): the
+/// hold is taken, nothing is sent, and the dialog says it couldn't reach the server. Red
+/// before: the hold was taken silently and the dialog showed a plain Accept with no line.
+#[test]
+fn a_held_accept_whose_check_is_answered_with_no_status_says_couldnt_reach() {
+    for (case, answer) in not_a_status() {
+        let mut rig = cut();
+        let out = rig.after(1_000, accept());
+        let hello = ask_to(&out, proto::HELLO).id;
+        let out = rig.after(500, answered(hello, recap_hello()));
+        let status = check(&out);
+        let out = rig.after(200, answered(status, answer));
+        assert_eq!(accepts(&out), 0, "{case}");
+        says_unreached(&rig, case);
+        assert!(!rig.client.recap_holding_for_test(), "{case}");
+        // The next press is taken.
+        rig.after(1_000, accept());
+        assert!(rig.view().accepting, "{case}");
+    }
+}
+
+/// M1: the Accept call itself answered with anything but a status, or answered after the
+/// connection changed: the dialog says it couldn't reach the server, and the next press asks
+/// again. Red before: a plain Accept button with no line.
+#[test]
+fn an_accept_call_answered_with_no_status_or_after_the_connection_changed_says_couldnt_reach() {
+    for (case, answer) in not_a_status() {
+        let mut rig = offered(0);
+        let out = rig.after(1_000, accept());
+        let found = notice_asks(&out);
+        assert!(matches!(found.as_slice(), [(_, true)]), "{case}: sent at once: {found:?}");
+        assert_eq!(rig.view().words, Some(words::RECAP_ACCEPTING));
+        rig.after(300, answered(found[0].0, answer));
+        says_unreached(&rig, case);
+        rig.after(1_000, accept());
+        assert!(rig.view().accepting, "{case}");
+    }
+    let case = "after the connection changed";
+    let mut rig = offered(0);
+    let out = rig.after(1_000, accept());
+    let found = notice_asks(&out);
+    assert!(matches!(found.as_slice(), [(_, true)]));
+    let out = rig.after(100, Happened::Pressed(Press::OpenDevices));
+    let devices = ask_to(&out, account::LIST_DEVICES).id;
+    rig.after(100, failed(devices));
+    assert!(!rig.client.active_confirmed(), "the connection changed");
+    rig.after(300, answered(found[0].0, recap_notice(0, 1)));
+    says_unreached(&rig, case);
+}
+
+/// S1: a held Accept not sent within 60 s of the press is dropped with the "couldn't reach"
+/// words, though the hello it waits for is still out; core wakes for it; the server back
+/// later, nothing is sent. Red before: held for as long as a check stayed out or due.
+#[test]
+fn a_held_accept_not_sent_within_60_s_is_dropped_and_says_so() {
+    let mut rig = cut();
+    let out = rig.after(1_000, accept());
+    let pressed = rig.now;
+    let hello = ask_to(&out, proto::HELLO).id;
+    assert!(rig.client.next_line_ms().is_some_and(|wake| wake <= pressed + RECAP_HOLD_MS), "woken for the limit");
+    // The rig's line ends a call unanswered long before 60 s; the press is put back to 59 s
+    // ago with the hello it waits for still out.
+    let scope = scope_now(&rig);
+    rig.now += 1_000;
+    rig.client.recap_hold_for_test(scope, 0, rig.now - (RECAP_HOLD_MS - 1_000));
+    let pressed = rig.now - (RECAP_HOLD_MS - 1_000);
+    rig.happen_lined(Happened::Tick);
+    assert!(rig.view().accepting, "held up to the limit");
+    assert!(rig.client.next_line_ms().is_some_and(|wake| wake <= pressed + RECAP_HOLD_MS), "woken for the limit");
+    rig.now = pressed + RECAP_HOLD_MS;
+    let mut sent = accepts(&rig.happen_lined(Happened::Wake));
+    says_unreached(&rig, "60 s");
+    let out = rig.after(500, answered(hello, recap_hello()));
+    sent += accepts(&out);
+    if let Some((status, _)) = notice_asks(&out).first().copied() {
+        sent += accepts(&rig.after(200, answered(status, recap_notice(0, 1))));
+    }
+    assert_eq!(sent, 0, "nothing sent after the limit");
+    assert!(!rig.view().confirmed && rig.view().notice.is_some());
+}
+
+/// S2: the dialog hidden (another notice over it) while an Accept is held: the hold is
+/// dropped, and the dialog, shown again, says Accept was not sent; the server back, nothing
+/// is sent; the next press, seen, is sent. Red before: the yes went with the dialog hidden.
+#[test]
+fn a_hidden_dialog_drops_a_held_accept_and_says_so_when_shown_again() {
+    let mut rig = cut();
+    let out = rig.after(1_000, accept());
+    let hello = ask_to(&out, proto::HELLO).id;
+    rig.after(500, Happened::Recap(RecapInput::Hidden));
+    let view = rig.view();
+    assert!(!view.accepting && view.unreachable);
+    assert_eq!(view.words, Some(words::RECAP_NOT_SENT));
+    let out = rig.after(500, answered(hello, recap_hello()));
+    let status = check(&out);
+    let out = rig.after(200, answered(status, recap_notice(0, 1)));
+    assert_eq!(accepts(&out), 0, "no yes for a dialog not on screen");
+    assert_eq!(rig.view().words, Some(words::RECAP_NOT_SENT), "still said when shown again");
+    let out = rig.after(1_000, accept());
+    assert!(matches!(notice_asks(&out).as_slice(), [(_, true)]), "the press seen is sent");
+}
+
+/// S3: the server is a stranger, or this copy too old for it: the press ends in something true
+/// for that (no dialog at a stranger; the too-old words).
+#[test]
+fn a_press_for_a_stranger_or_a_server_too_new_says_so() {
+    let mut rig = cut();
+    let out = rig.after(1_000, accept());
+    let hello = ask_to(&out, proto::HELLO).id;
+    rig.after(500, answered(hello, hello_from(stranger(), &[proto::HAS_ACCOUNTS, ev::recap::CAPABILITY, ev::recap::NOTICE_CAPABILITY])));
+    // Nothing is offered at a stranger: the dialog closes (the Connect row says why), and
+    // nothing was sent. RECAP_STRANGER covers a stranger told while the notice still shows.
+    assert!(rig.client.recap_status().is_none());
+    assert!(!rig.client.recap_holding_for_test());
+
+    let mut rig = cut();
+    let out = rig.after(1_000, accept());
+    let hello = ask_to(&out, proto::HELLO).id;
+    let out = rig.after(500, answered(hello, recap_hello()));
+    let status = check(&out);
+    rig.after(200, answered(status, refused(Refusal::NotAllowed(NotAllowed::Incompatible { speaks: Speaks::new(7, 9).unwrap() }))));
+    let view = rig.view();
+    assert!(!view.accepting && view.unreachable);
+    assert_eq!(view.words, Some(words::RECAP_TOO_OLD));
+}
+
+/// S5: Later leaves no line: not after a failed press, and not for an Accept call that ends
+/// after Later. Reopened from Settings, the notice shows no words before any press. Red
+/// before: an Accept cut after Later set "couldn't reach".
+#[test]
+fn later_leaves_no_line_for_the_notice_reopened() {
+    let mut rig = cut();
+    let out = rig.after(1_000, accept());
+    rig.after(1_000, failed(ask_to(&out, proto::HELLO).id));
+    assert_eq!(rig.view().words, Some(words::RECAP_UNREACHED));
+    rig.after(500, Happened::Recap(RecapInput::Later));
+    assert!(rig.view().words.is_none() && !rig.view().unreachable);
+
+    let mut rig = offered(0);
+    let out = rig.after(1_000, accept());
+    let found = notice_asks(&out);
+    assert!(matches!(found.as_slice(), [(_, true)]));
+    rig.after(500, Happened::Recap(RecapInput::Later));
+    rig.after(5_000, failed(found[0].0));
+    let view = rig.view();
+    assert!(view.words.is_none() && !view.unreachable && view.notice.is_some(), "{view:?}");
+
+    let mut rig = offered(0);
+    let out = rig.after(1_000, accept());
+    let found = notice_asks(&out);
+    rig.after(500, Happened::Recap(RecapInput::Later));
+    rig.after(300, answered(found[0].0, (502, b"<html>".to_vec())));
+    assert!(rig.view().words.is_none());
+}
+
+/// Rule 7 (b): the status check a held Accept waits for fails as a cut call: said, nothing
+/// held, nothing sent after.
+#[test]
+fn a_held_accept_whose_check_is_cut_says_couldnt_reach() {
+    let mut rig = cut();
+    let out = rig.after(1_000, accept());
+    let hello = ask_to(&out, proto::HELLO).id;
+    let out = rig.after(500, answered(hello, recap_hello()));
+    let status = check(&out);
+    let mut sent = accepts(&rig.after(8_000, failed(status)));
+    says_unreached(&rig, "cut check");
+    assert!(!rig.client.recap_holding_for_test());
+    for _ in 0..3 {
+        sent += accepts(&rig.after(20_000, Happened::Tick));
+    }
+    assert_eq!(sent, 0);
+}
+
+fn scope_now(rig: &Rig) -> AppScope {
+    rig.client.app_session().expect("signed in").scope
+}
+
+/// Rule 7 (c): a hold from an earlier sign-in of the same person (same account and life,
+/// another session) is never sent in this one, though the server's yes can be asked and the
+/// status matches. Red with the hold's scope compared on account and life only.
+#[test]
+fn a_held_accept_from_another_sign_in_of_the_same_person_is_not_sent() {
+    let mut rig = offered(0);
+    let now = scope_now(&rig);
+    let before = AppScope { session: SessionId::new(SESSION_ID + 1).unwrap(), ..now };
+    assert_eq!((before.account, before.life), (now.account, now.life));
+    rig.client.recap_hold_for_test(before, 0, rig.client.line_clock());
+    let out = rig.after(100, Happened::Tick);
+    assert_eq!(accepts(&out), 0, "not sent in another sign-in");
+    assert!(!rig.client.recap_holding_for_test());
+}
+
+/// Rule 7 (d), `offered`: a hold for this sign-in and the status now shown, but with the
+/// notice no longer offered (accepted, the hold made under that same status: only a hold that
+/// outlived its offer looks like this), is never sent though the server's yes can be asked. A
+/// stale click on Accept holds nothing either. Red without that guard alone.
+#[test]
+fn a_held_accept_with_the_notice_not_offered_is_not_sent() {
+    let mut rig = offered(ev::recap::NOTICE_VERSION);
+    assert!(rig.view().notice.is_none() && rig.view().confirmed);
+    let out = rig.after(1_000, accept());
+    assert_eq!(accepts(&out), 0);
+    assert!(!rig.client.recap_holding_for_test());
+    let scope = scope_now(&rig);
+    rig.client.recap_hold_for_test(scope, ev::recap::NOTICE_VERSION, rig.client.line_clock());
+    let out = rig.after(100, Happened::Tick);
+    assert_eq!(accepts(&out), 0, "nothing sent with the notice not offered");
+    assert!(!rig.client.recap_holding_for_test());
+    assert!(rig.view().words.is_none());
+}
+
+/// Rule 7 (d), `shown`: a hold made under another status version from the one now shown is
+/// never sent, though the server's yes can be asked. Red without that guard alone.
+#[test]
+fn a_held_accept_under_another_status_version_is_not_sent() {
+    let mut rig = offered(0);
+    let scope = scope_now(&rig);
+    rig.client.recap_hold_for_test(scope, 3, rig.client.line_clock());
+    let out = rig.after(100, Happened::Tick);
+    assert_eq!(accepts(&out), 0, "not under status 0");
+    assert!(!rig.client.recap_holding_for_test());
 }

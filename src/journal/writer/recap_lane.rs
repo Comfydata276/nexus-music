@@ -77,7 +77,9 @@ impl Lane {
                 fs::remove_dir_all(entry.path())?;
             }
         }
-        let mut switched: Option<Switch> = read_json(&dir.0.join("switch.json"))?;
+        // Unreadable or locked counts as not switched (C53): plays go the old way, never the
+        // new form on a life nobody confirmed, and the next confirmed status rewrites it.
+        let mut switched: Option<Switch> = read_json(&dir.0.join("switch.json")).ok().flatten();
         let mut files = Vec::new();
         let mut rows = Vec::new();
         let mut continuation = dir.read_continuation().filter(|kept| kept.life == scope.life)
