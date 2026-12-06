@@ -993,6 +993,7 @@ impl Controller {
     fn say_link_note(self: &Rc<Self>, said: &Said) {
         self.link.note_is_press.set(false);
         let linked = self.ui.global::<ui::Linked>();
+        linked.set_note_kept(false);
         linked.set_note(said.words.as_str().into());
         let now_ms = crate::nexus::link_now_ms();
         let rows = self.link.device.as_ref().map(|device| device.borrow().rows(now_ms, &authorized)).unwrap_or_default();
@@ -1071,6 +1072,7 @@ impl Controller {
                 self.link.note_is_press.set(false);
                 self.link.note_timer.stop();
                 self.ui.global::<ui::Linked>().set_note("".into());
+                self.ui.global::<ui::Linked>().set_note_kept(false);
             }
             NoteDo::Timer(None) => self.link.note_timer.stop(),
             NoteDo::Timer(Some((serial, ms))) => {
@@ -1306,12 +1308,7 @@ impl Controller {
             device.advance_host_view(now_ms);
             self.link_show_press_outcomes();
         }
-        let deadline = {
-            let device = device.borrow();
-            device.host_rule().and_then(HostRule::held_view_deadline).into_iter()
-                .chain(device.bounded_take_deadline())
-                .chain(device.press_waiting_deadline_ms(now_ms)).min()
-        };
+        let deadline = host_view_deadline(&device.borrow(), now_ms);
         self.link_arm_host_view(deadline, now_ms);
         self.paint_link(now_ms, one_host(), &authorized);
     }
@@ -3115,6 +3112,68 @@ mod tests {
         }
     }
 
+    /// F16 second closing round (M2, M3, M4) on Windows: a kept press notice stays until read
+    /// (a toast with "OK" and no timer; in Connect, read when Connect closes, and shown while
+    /// Connect says linking can't work), what arrives meanwhile waits and is shown after, an
+    /// app toast does not lose it, and a line closing while a take waits arms no wake at or
+    /// before now.
+    #[test]
+    fn f16_a_kept_notice_stays_until_read_and_nothing_is_dropped() {
+        with_player_window(|ctl| {
+            let rig = C50Window::new(ctl, true);
+            let linked = ctl.ui.global::<ui::Linked>();
+            let toast = ctl.ui.global::<ui::Toast>();
+            let mut kept = Said::plain("Pocket can't be reached, so nothing was moved.");
+            kept.reason = Some(nexus_core::link::notice::Reason::here("not-live"));
+            kept.about = Some(rig.host.device);
+            let plain = Said::plain("Next wasn't delivered.");
+            linked.set_open(false);
+            ctl.link_press_notice(&kept);
+            assert!(toast.get_visible() && ctl.link_toast_kept());
+            assert_eq!((toast.get_text().as_str(), toast.get_action().as_str()), (kept.words.as_str(), "OK"));
+            ctl.link_press_notice(&plain);
+            assert_eq!(toast.get_text().as_str(), kept.words, "a plain notice waits");
+            ctl.toast("Saved");
+            assert_eq!(toast.get_text().as_str(), "Saved");
+            toast.set_visible(false);       // (the app toast's own time ran out)
+            ctl.link_reshow_kept();
+            assert!(ctl.link_toast_kept() && toast.get_text().as_str() == kept.words, "the app toast did not lose it");
+            linked.set_open(true);
+            ctl.link_note_opened();
+            assert!(!toast.get_visible(), "moved into Connect");
+            assert_eq!(linked.get_note().as_str(), kept.words);
+            assert!(linked.get_note_kept());
+            linked.set_unlinked("Can't reach your Nexus server.".into());
+            assert!(linked.get_note_kept(), "still shown while Connect says why");
+            linked.set_unlinked("".into());
+            linked.set_open(false);
+            ctl.link_note_closed();
+            assert!(linked.get_note().is_empty() && !linked.get_note_kept(), "read: Connect closed after showing it");
+            assert!(toast.get_visible() && toast.get_text().as_str() == plain.words, "what waited is shown now");
+            assert!(!ctl.link_toast_kept() && toast.get_action().is_empty());
+
+            // The line closes while a take waits: no wake is armed at or before now.
+            let take = Nonce::from_bytes([7; 16]);
+            let songs = Songs::default();
+            let mut player = Player { ctl, songs: &songs, now_ms: 200 };
+            let allow = |known, _| known == rig.peer;
+            let mut turn = LiveTurn { now_ms: 200, authorized: &allow, player: &mut player };
+            let mut effects = rig.device.borrow_mut().play_here_with_bounded_wait(take, &mut turn);
+            effects.extend(rig.device.borrow_mut().close(rig.peer.line, 300));
+            assert!(rig.device.borrow().bounded_take_deadline().is_none());
+            ctl.link_effects(effects);
+            // (On the device's own clock: the app's is real time.) One wake, after the close:
+            // the held view's end. At it, nothing is owed at or before then again.
+            let wake = host_view_deadline(&rig.device.borrow(), 300);
+            assert!(wake.is_none_or(|at| at > 300), "{wake:?}");
+            if let Some(at) = wake {
+                rig.device.advance_host_view(at);
+                let again = host_view_deadline(&rig.device.borrow(), at);
+                assert!(again.is_none_or(|next| next > at), "{again:?} at {at}");
+            }
+        });
+    }
+
     #[test]
     fn c50_closing_waiting_cue_observes_the_full_grace_period() {
         with_player_window(|ctl| {
@@ -3537,6 +3596,15 @@ fn host_press_name(press: Press) -> &'static str {
     }
 }
 
+/// When Connect's host view is next to be looked at again: the held view's end, a bounded
+/// take's turn, a press waiting. (F16 M3: none of these is owed again and again at the same
+/// moment while no line is open.)
+fn host_view_deadline(device: &LiveDevice, now_ms: u64) -> Option<u64> {
+    device.host_rule().and_then(HostRule::held_view_deadline).into_iter()
+        .chain(device.bounded_take_deadline())
+        .chain(device.press_waiting_deadline_ms(now_ms)).min()
+}
+
 #[derive(Default)]
 struct HostPresses {
     pending: HashMap<Nonce, (&'static str, Option<String>)>,
@@ -3771,6 +3839,7 @@ impl Controller {
             self.link.note_is_press.set(!linked.get_note().is_empty());
             if said.reason.is_some() {
                 self.link.note.borrow_mut().keep_until_read();
+                linked.set_note_kept(true);
             }
         } else {
             self.toast_link_outcome(&said.words, said.reason.is_some());

@@ -489,6 +489,8 @@ export global Linked {
     in property <bool> can-set-volume: true;
     in property <float> slider-target: -1;
     in property <string> note;
+    // The note is a press notice kept until read (F16): shown even while linking can't work.
+    in property <bool> note-kept;
     in property <[LinkedDevice]> devices;
     callback opened();
     // Connect closed, by any way (F16: a notice kept until read that it showed has been read).
