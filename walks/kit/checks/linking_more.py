@@ -251,6 +251,15 @@ def linking_more_checks(w):
             until(lambda: live.ready_since(run, "phone", since), 40, 1)
             ph.home()
 
+    def offer_point():
+        """Where the offer is: its small pill is not read by OCR on the strip, so it is found
+        just right of the strip's "… isn't answering." words that it always follows."""
+        for row in pc.ocr():
+            for x, y, wd, h, word in row:
+                if y > 735 and "answering" in word.casefold():
+                    return x + wd + 70, y + h // 2
+        return pc.words("Play on this computer")
+
     def kept_then_offer():
         """(b) The offer shows only for a press the host did not answer, for 15 s, and a press
         made after the kept words reads them; so: what the PC sends held, the album's Play
@@ -266,7 +275,7 @@ def linking_more_checks(w):
             until(lambda: pc.words("This computer", box=pc.CONNECT), 8, .5)
             pc.click((322, 296), "Play Long Hours (its message held)")
             pressed = time.time()
-            if not until(lambda: pc.words("Play on this computer"), 9, .3):
+            if not until(offer_point, 9, .3):
                 pc.shot(evidence("pc-no-offer.png"))
                 raise NotRun(f"no 'Play on this computer' offer 9 s after the album's Play went unanswered "
                              f"(screen: {pc.text()[-200:]}; picture: pc-no-offer.png)")
@@ -278,7 +287,7 @@ def linking_more_checks(w):
                 pc.shot(evidence("pc-no-kept.png"))
                 raise NotRun(f"no kept 'nothing was moved' 14 s after This computer (screen: {pc.text()[-200:]}; "
                              f"picture: pc-no-kept.png)")
-            offer = pc.words("Play on this computer")
+            offer = offer_point()
             pc.shot(evidence("pc-kept-offer.png"))
             if not offer:
                 raise NotRun(f"the offer went before the kept words came ({time.time() - pressed:.0f} s after Play; "
