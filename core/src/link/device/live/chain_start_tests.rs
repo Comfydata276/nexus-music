@@ -1,8 +1,9 @@
-//! C52: presses in a row form a chain from the first finger-down. A press quoting the view
-//! of this device's own earlier press continues that press while it is (a) still waiting
-//! here, in its look or behind the slot, (b) sent and outstanding, or (c) confirmed, with the
-//! player still at the version that confirmation produced and the finger down at most
-//! `CONFIRMED_CHAIN_MS` after it. Two devices talking through their own frames.
+//! C52: presses in a row form a chain from the first finger-down. A press quoting a view this
+//! device's run started from or produced itself continues the run's latest press while it
+//! is (a) still waiting here, in its look or behind the slot, (b) sent and outstanding, or
+//! (c) confirmed, with the player still at the version that confirmation produced and the
+//! press reaching core at most `CONFIRMED_CHAIN_MS` after core took it. Two devices talking
+//! through their own frames.
 
 use super::*;
 
@@ -30,6 +31,7 @@ struct Rig {
     carried: Vec<(Nonce, u64)>,
     /// Commands the host carried out that the test does not count as the run's.
     theirs: usize,
+    stranger: u8,
 }
 
 /// The host is a PC unless the controller is the PC, as both apps pair.
@@ -40,6 +42,10 @@ fn host_for(controller: &line::Place) -> line::Place {
 impl Rig {
     fn new(mode: Mode, controller: line::Place, route: Route) -> Self {
         let host_place = host_for(&controller);
+        Self::hosted(mode, controller, host_place, route)
+    }
+
+    fn hosted(mode: Mode, controller: line::Place, host_place: line::Place, route: Route) -> Self {
         let mut host = Node::new(&host_place, vec![controller.clone(), tablet()], mode);
         let mut follower = Node::new(&controller, vec![host_place], mode);
         host.player.transport_cursor = Some(0);
@@ -56,7 +62,7 @@ impl Rig {
         // A summary is painted from a Brief while the Full catches up.
         let want = if route == Route::Summary { Want::Brief } else { Want::Full };
         closing_read(&mut follower, &mut host, want, 190, NOW);
-        Rig { host, follower, route, now: NOW + 20, key: 220, said: Vec::new(), refused: Vec::new(), remote_refused: Vec::new(), carried: Vec::new(), theirs: 0 }
+        Rig { host, follower, route, now: NOW + 20, key: 220, said: Vec::new(), refused: Vec::new(), remote_refused: Vec::new(), carried: Vec::new(), theirs: 0, stranger: 0 }
     }
 
     /// What the person's surface shows now.
@@ -201,9 +207,14 @@ impl Rig {
     /// Another controller presses Next on the host; the host's notice reaches the follower
     /// only when `tell` (otherwise it is still on its way).
     fn another_device_skips(&mut self, tell: bool) {
+        self.another_device_does(Command::Next, tell);
+    }
+
+    fn another_device_does(&mut self, command: Command, tell: bool) {
+        self.stranger += 1;
         let stranger = LiveEffect::Send { line: LINE, until_ms: None, peer: ToPeer {
-            to: self.host.own.place, nonce: nonce(250), kind: PeerKind::Ask, number: Some(RequestId::new(9).unwrap()),
-            payload: LiveAsk::Do { command: Command::Next, against: self.host.against() }
+            to: self.host.own.place, nonce: nonce(240 + self.stranger), kind: PeerKind::Ask, number: Some(RequestId::new(9 + u64::from(self.stranger)).unwrap()),
+            payload: LiveAsk::Do { command, against: self.host.against() }
                 .payload_speaking(self.speaks()).unwrap(),
         }};
         let (id, _) = work(&self.host.receive_at(&tablet(), stranger, self.now));
@@ -222,6 +233,29 @@ impl Rig {
         self.host.player.queue_revision += 1;
         self.host.device.rule.moved();
         self.tell();
+    }
+
+    /// The surface repaints from what this device now knows: a Full is read again; a summary
+    /// is painted at the newest version heard. What the read sends is handed back.
+    fn repaint(&mut self) -> (Shown, Vec<LiveEffect>) {
+        if self.route == Route::Summary {
+            let peer = self.follower.device.selected_peer().unwrap();
+            let against = self.follower.device.peer(peer).and_then(Peer::latest_player_version).unwrap();
+            return (Shown { view: None, aim: Some(SummaryAim { peer, against, entry: None, playing: true }) }, Vec::new());
+        }
+        let read = closing_read(&mut self.follower, &mut self.host, Want::Full, 197, self.now);
+        let read = self.note(read);
+        (self.shown(), read)
+    }
+
+    /// The host's notice of its change reaches the follower; what it sends is handed back.
+    fn tell_quietly(&mut self) -> Vec<LiveEffect> {
+        let peer = self.host.device.rows(self.now, &|_, _| true).into_iter()
+            .find(|row| row.peer.device == self.follower.me()).unwrap().peer;
+        let now = self.now;
+        let notice = self.host.turn(now, |device, turn| device.publish(peer, nonce(252), Want::Brief, turn)).unwrap();
+        let effects = self.follower.receive_at(&self.host.own, notice, now + 1);
+        self.note(effects)
     }
 
     /// The host's notice of its change reaches the follower.
@@ -364,13 +398,27 @@ fn c52_c_a_second_press_after_the_first_is_confirmed_chains() {
 }
 
 #[test]
-fn c52_c_holds_up_to_the_bound_and_not_past_it() {
+fn c52_c_holds_while_the_press_reaches_core_within_the_bound() {
     for (mode, controller, route) in painted_routes() {
         let rig = confirmed_then(mode, controller.clone(), route, Press::Next, CONFIRMED_CHAIN_MS, |_| {});
         assert_eq!(rig.song(), "delta", "{mode:?} {controller:?} {route:?}: at the bound");
         let rig = confirmed_then(mode, controller.clone(), route, Press::Next, CONFIRMED_CHAIN_MS + 1, |_| {});
         assert_refused_as_before(&rig, "bay", &format!("{mode:?} {controller:?} {route:?}: past the bound"));
     }
+}
+
+/// The second press went on its own and was turned down, once, in the words of its route: on
+/// a view that names its song, "The song on X changed" (a chain refused at the player's version
+/// would say the song is unknown instead); a summary without a song id cannot say more.
+fn assert_song_changed(rig: &Rig, song: &str, label: &str) {
+    assert_eq!(rig.song(), song, "{label}");
+    let (reason, words) = if rig.route == Route::Summary {
+        (PressRefusalReason::ViewUnavailable, words::press_song_unknown(&rig.name()))
+    } else {
+        (PressRefusalReason::OlderView, words::press_song_changed(&rig.name()))
+    };
+    assert_eq!(rig.refused, [(nonce(201), reason)], "{label}");
+    assert_eq!(rig.said, [words], "{label}");
 }
 
 /// Today's refusal stands: one refusal of the second press, in core's words, and the host
@@ -389,7 +437,9 @@ fn assert_refused_as_before(rig: &Rig, song: &str, label: &str) {
 fn c52_c_fails_when_another_device_changed_the_player() {
     for (mode, controller, route) in painted_routes() {
         let rig = confirmed_then(mode, controller.clone(), route, Press::Next, 10, |rig| rig.another_device_skips(true));
-        assert_refused_as_before(&rig, "delta", &format!("{mode:?} {controller:?} {route:?}"));
+        // Exactly these words: the player's version check stops it here, before any chain.
+        assert_song_changed(&rig, "delta", &format!("{mode:?} {controller:?} {route:?}"));
+        assert_eq!(rig.ours(), 1);
     }
 }
 
@@ -397,7 +447,8 @@ fn c52_c_fails_when_another_device_changed_the_player() {
 fn c52_c_fails_when_the_song_ended() {
     for (mode, controller, route) in painted_routes() {
         let rig = confirmed_then(mode, controller.clone(), route, Press::Next, 10, Rig::song_ends);
-        assert_refused_as_before(&rig, "delta", &format!("{mode:?} {controller:?} {route:?}"));
+        assert_song_changed(&rig, "delta", &format!("{mode:?} {controller:?} {route:?}"));
+        assert_eq!(rig.ours(), 1);
     }
 }
 
@@ -604,5 +655,155 @@ fn c52_c_a_take_after_the_confirmed_press_ends_the_run() {
         let nexts = rig.host.player.applies.iter().filter(|(command, _)| matches!(command, Command::Next)).count();
         assert_eq!(nexts, 1, "{label}: {:?}", rig.host.player.applies);
         assert!(rig.carried.iter().all(|(id, _)| *id != nonce(201)), "{label}: {:?}", rig.carried);
+    }
+}
+
+#[test]
+fn c52_c_a_finger_held_from_before_the_confirmation_reaching_core_2100_ms_after_is_refused() {
+    // The bound is measured to the press reaching core: no app passes a finger-down time.
+    // A finger that came down on the old view before the first press was confirmed, and is
+    // let go 2,100 ms after core took the confirmation, is refused, once, in core's words.
+    for (mode, controller, route) in painted_routes() {
+        let rig = confirmed_then(mode, controller.clone(), route, Press::Next, 2_100, |_| {});
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        assert_song_changed(&rig, "bay", &label);
+        assert_eq!(rig.ours(), 1, "{label}");
+    }
+}
+
+/// Every one-host pairing of a controller and a host the apps make, for the same taps.
+fn hosts() -> Vec<(line::Place, line::Place, Route)> {
+    vec![(phone(), pc(), Route::HostView), (pc(), second_pc(), Route::HostView), (pc(), phone(), Route::HostView)]
+}
+
+#[test]
+fn c52_c_a_change_elsewhere_to_the_same_song_before_the_first_press_goes_still_lets_the_second_chain() {
+    // Rule 1: a run is decided by the song. Another device changes the host without changing
+    // its song (the volume, a seek, a song added to play next: the harness models only the
+    // volume, so the others are here) and this device hears it; Next 1, made on the older
+    // view, goes on the same song and is confirmed; Next 2 on that same view 10 ms later
+    // continues it and skips the song after the one Next 1 landed on. The same on every host.
+    // (A summary without a song id cannot tell the song is the same: Next 1 is refused there
+    // as before C52, so the summary route is not in this test.)
+    let mut cases: Vec<_> = painted_routes().into_iter().filter(|(_, _, route)| *route != Route::Summary)
+        .map(|(mode, controller, route)| (mode, controller.clone(), host_for(&controller), route)).collect();
+    cases.extend(hosts().into_iter().map(|(controller, host, route)| (Mode::OneHost, controller, host, route)));
+    let changes = [
+        ("volume", Command::Volume { to: 0.25 }),
+        ("seek", Command::Seek { to: 30.0 }),
+        ("queue edit", Command::Add { ids: vec!["river".into()], next: false }),
+    ];
+    for (mode, controller, host, route) in cases {
+        for (change, command) in &changes {
+            let label = format!("{mode:?} {controller:?} on {host:?} {route:?}, {change}");
+            let mut rig = Rig::hosted(mode, controller.clone(), host.clone(), route);
+            let shown = rig.shown();
+            let before = rig.follower.device.peer(rig.follower.device.selected_peer().unwrap()).and_then(Peer::latest_player_version);
+            rig.another_device_does(command.clone(), true);
+            let heard = rig.follower.device.peer(rig.follower.device.selected_peer().unwrap()).and_then(Peer::latest_player_version);
+            assert_ne!(heard.map(player_order), before.map(player_order), "{label}: the change moved nothing");
+            let first = rig.press(&shown, Press::Next, 200);
+            let (confirmed, rest) = rig.until_confirmed(first, 200);
+            rig.settle(rest);
+            assert_eq!(rig.song(), "bay", "{label}");
+            rig.now = rig.now.max(confirmed + 10);
+            let second = rig.press(&shown, Press::Next, 201);
+            rig.settle(second);
+            assert_eq!(rig.song(), "delta", "{label}: {:?} {:?}", rig.refused, rig.said);
+            assert_eq!(rig.ours(), 2, "{label}");
+            assert!(rig.refused.is_empty() && rig.remote_refused.is_empty() && rig.said.is_empty(), "{label}: {:?} {:?}", rig.refused, rig.said);
+        }
+    }
+}
+
+/// Three taps: Next on V0, Next on V0, then Next on V1, the view the first Next produced, as
+/// the surface repainted between the second and third. `between` runs before the third.
+fn three_taps(mode: Mode, controller: line::Place, route: Route, between: impl FnOnce(&mut Rig)) -> Rig {
+    let mut rig = Rig::new(mode, controller, route);
+    let first_view = rig.shown();
+    let first = rig.press(&first_view, Press::Next, 200);
+    let (confirmed, rest) = rig.until_confirmed(first, 200);
+    rig.settle(rest);
+    let (repainted, read) = rig.repaint();
+    rig.settle(read);
+    assert_ne!(repainted.version(route), first_view.version(route), "{mode:?} {route:?}: no repaint");
+    rig.now = rig.now.max(confirmed + 60);
+    let second = rig.press(&first_view, Press::Next, 199);
+    let (confirmed, rest) = rig.until_confirmed(second, 199);
+    rig.settle(rest);
+    assert_eq!(rig.song(), "delta", "{mode:?} {route:?}");
+    between(&mut rig);
+    rig.now = rig.now.max(confirmed + 60);
+    let third = rig.press(&repainted, Press::Next, 201);
+    rig.settle(third);
+    rig
+}
+
+#[test]
+fn c52_c_a_third_press_on_the_view_the_run_produced_continues_it() {
+    for (mode, controller, route) in painted_routes() {
+        let rig = three_taps(mode, controller.clone(), route, |_| {});
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        assert_eq!(rig.song(), "cedar", "{label}: {:?} {:?}", rig.refused, rig.said);
+        assert_eq!(rig.ours(), 3, "{label}");
+        assert!(rig.refused.is_empty() && rig.said.is_empty(), "{label}: {:?} {:?}", rig.refused, rig.said);
+    }
+}
+
+#[test]
+fn c52_c_a_third_press_after_a_change_elsewhere_is_refused() {
+    // Only the run's own versions: another device's skip in between ends it.
+    for (mode, controller, route) in painted_routes() {
+        let rig = three_taps(mode, controller.clone(), route, |rig| rig.another_device_skips(true));
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        assert_song_changed(&rig, "cedar", &label);
+        assert_eq!(rig.ours(), 2, "{label}");
+    }
+}
+
+#[test]
+fn c52_ab_a_press_on_a_newer_view_goes_on_its_own() {
+    // Item 4: Next 1 is still on its way when another device skips and this surface repaints
+    // from the news. Next 2 on the newer view does not join Next 1 (which the player turns
+    // down, its song gone): it goes on its own, is checked against the player as it is, and
+    // skips the song the person now sees.
+    for (mode, controller, route) in painted_routes() {
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        let mut rig = Rig::new(mode, controller.clone(), route);
+        let older = rig.shown();
+        let mut held = rig.press(&older, Press::Next, 200);
+        rig.another_device_skips(false);
+        held.extend(rig.tell_quietly());
+        let (newer, read) = rig.repaint();
+        held.extend(read);
+        assert_ne!(newer.version(route), older.version(route), "{label}");
+        held.extend(rig.press(&newer, Press::Next, 201));
+        rig.settle(held);
+        assert_eq!(rig.song(), "delta", "{label}: {:?} {:?} {:?}", rig.refused, rig.remote_refused, rig.said);
+        assert_eq!(rig.ours(), 1, "{label}");
+        assert!(rig.carried.iter().any(|(id, _)| *id == nonce(201)), "{label}: {:?}", rig.carried);
+        let ended: Vec<_> = rig.refused.iter().map(|(key, _)| *key).chain(rig.remote_refused.iter().copied()).collect();
+        assert_eq!(ended, [nonce(200)], "{label}: {:?}", rig.said);
+    }
+}
+
+#[test]
+fn c52_ab_a_run_does_not_continue_past_a_press_refused_as_it_came_in() {
+    // Next 1 waits; a seek on the summary is refused as it comes in (the summary cannot
+    // seek); Next 2 on the first view no longer continues Next 1: it goes on its own and is
+    // refused once Next 1 has changed the song.
+    for (mode, controller, route) in painted_routes().into_iter().filter(|(_, _, route)| *route == Route::Summary) {
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        let mut rig = Rig::new(mode, controller.clone(), route);
+        let shown = rig.shown();
+        let mut held = rig.press(&shown, Press::Next, 200);
+        let seek = rig.follower.turn(rig.now, |device, turn|
+            device.press_on_summary(shown.aim.as_ref().unwrap(), Press::Seek(30.0), nonce(198), turn));
+        held.extend(rig.note(seek));
+        held.extend(rig.press(&shown, Press::Next, 201));
+        rig.settle(held);
+        assert_eq!(rig.song(), "bay", "{label}");
+        assert_eq!(rig.ours(), 1, "{label}");
+        assert!(rig.refused.iter().any(|(key, _)| *key == nonce(201)), "{label}: {:?}", rig.refused);
     }
 }

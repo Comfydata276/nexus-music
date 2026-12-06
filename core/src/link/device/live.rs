@@ -367,11 +367,11 @@ struct Peer {
     applied: AppliedVolume,
     player_facts: PlayerFacts,
     same_song_since: Option<(u64, Against)>,
-    /// This device's last command to the peer that was confirmed with an exact version (C52).
+    /// The last press of this device's run confirmed with an exact version (C52 (c)); any
+    /// command sent since clears it.
     confirmed: Option<ConfirmedPress>,
-    /// This device's latest press to the peer, in the person's order. Relative volume
-    /// and a take keep their own queues and are not counted (as `press_predecessor`).
-    latest_press: Option<Nonce>,
+    /// This device's run of presses on the peer's player (C52).
+    run: Option<PressRun>,
     incoming: AskWindow,
     incoming_reads: AskWindow,
     last_sent: u64,
@@ -491,9 +491,10 @@ struct Sent {
     tapped: Option<Adopt>,
     /// The exact state quoted in the request.
     against: Option<Against>,
-    /// The view the press behind this command was made on (C52), kept only when the command was
-    /// carried out on that view or on its own chain: only then can a confirmation be continued.
-    quoted: Option<Against>,
+    /// The version the receiver carries this command out from, when it is not `against`: a PC
+    /// host is sent the older generation of the same entry and takes it from the one it is
+    /// at, which this device last heard (C52: its exact confirmation is one past that).
+    proof_from: Option<Against>,
     /// The receiver fences both the queue and generation of this command.
     exact_guard: bool,
     /// When the person pressed it (the send time unless it waited): "isn't answering" counts
@@ -536,7 +537,7 @@ impl AskPace {
 
 impl Sent {
     fn chain_answer(&self, answer: Option<LiveAnswer>, state: Option<&LiveState>, speaks: u64) -> Option<Against> {
-        let before = self.against.filter(|_| self.exact_guard && !self.resend)?;
+        let before = self.proof_from.or(self.against).filter(|_| self.exact_guard && !self.resend)?;
         let after = state.filter(|state| state.speaks == speaks)?.against;
         match answer {
             Some(LiveAnswer::AlreadySo) if player_order(before) == player_order(after) => Some(after),
@@ -589,8 +590,6 @@ struct Pressed {
     // An absolute volume press remembers its predecessor for supersession.
     // The volume command itself still uses the ordinary volume path.
     chain: Option<PressChain>,
-    /// The player version on the surface the person pressed (C52), when the press carries one.
-    quoted: Option<Against>,
     pressed_ms: u64,
     nonce: Nonce,
     until_ms: u64,
@@ -621,12 +620,13 @@ struct ChangedPress {
 
 const RETRY_PRESS_MS: u64 = 2_000;
 
-/// C52 (c): how long after this device's own press is confirmed a press quoting the
-/// view that press was made on still continues its chain. The surface repaints from the
-/// confirmation within a frame or two; a finger that came down later than this saw a
-/// player it had time to read, so its old view is refused as before. Same span as a
-/// recovering press's retry (`RETRY_PRESS_MS`): the time a press is taken to still mean
-/// what it meant when the screen has not caught up.
+/// C52 (c): how long after core takes the confirmation of a run's press a press of the run
+/// may reach core and still continue it. Measured on core's own clock, confirmation to the
+/// press's arrival: neither app passes a finger-down time, and arrival is never earlier
+/// than the finger, so this errs on the side of refusing. The surface repaints from the
+/// confirmation within a frame or two; a press reaching core later than this comes from a
+/// player the person had time to read, so its old view is refused as before. Same span as
+/// a recovering press's retry (`RETRY_PRESS_MS`).
 const CONFIRMED_CHAIN_MS: u64 = 2_000;
 
 /// C52's rule broken on purpose, for the harness's evidence that it notices (tests only).
@@ -640,6 +640,10 @@ enum C52Broken {
     NoBound,
     /// (c) chains whatever view the press quotes.
     AnyView,
+    /// (c) chains whatever the player's version now.
+    NoVersion,
+    /// (a) and (b) chain behind any earlier press, whatever it quoted: the rule before C52.
+    AnyEarlier,
 }
 
 #[cfg(test)]
@@ -657,15 +661,59 @@ fn c52_broken(kind: C52Broken) -> bool {
     }
 }
 
-/// This device's own press, confirmed by the player with an exact version (C52 (c)).
+/// A press of this device's run, confirmed by the player with an exact version (C52 (c)).
 #[derive(Debug, Clone, Copy)]
 struct ConfirmedPress {
     nonce: Nonce,
-    /// The view the confirmed press was made on.
-    quoted: Against,
     /// The version its exact confirmation produced.
     produced: Against,
     at_ms: u64,
+}
+
+/// C52: this device's presses on the player in a row (Next, Previous, Play, Pause on a painted
+/// view or summary). A run starts with a press on a view and goes on while each press quotes a
+/// view the run started from or produced itself. What can start or continue a run is decided
+/// by the song: a press going on its own is carried out only on the song the person saw
+/// (`ShownSong::check`), whatever else changed the player before it went (a volume change, a
+/// seek, a queue edit elsewhere); a chained press acts only on what the run produced. A press
+/// rebased onto a different song is never part of a run: every other command (volume, seek,
+/// a tapped row, a take) ends the run instead, as does a refusal of one of its presses or a
+/// press refused as it comes in.
+#[derive(Debug, Clone)]
+struct PressRun {
+    latest: Nonce,
+    members: VecDeque<Nonce>,
+    /// The (generation, queue) of the views the run started from and the versions its own
+    /// confirmed presses produced: nobody else's.
+    views: VecDeque<(u64, u64)>,
+    open: bool,
+}
+
+impl PressRun {
+    const MOST: usize = 16;
+
+    fn start(nonce: Nonce, quoted: Option<Against>) -> Self {
+        Self { latest: nonce, members: VecDeque::from([nonce]), views: quoted.map(player_order).into_iter().collect(), open: true }
+    }
+
+    fn add(&mut self, nonce: Nonce) {
+        self.latest = nonce;
+        self.members.push_back(nonce);
+        if self.members.len() > Self::MOST {
+            self.members.pop_front();
+        }
+    }
+
+    fn produced(&mut self, version: Against) {
+        self.views.push_back(player_order(version));
+        if self.views.len() > Self::MOST {
+            self.views.pop_front();
+        }
+    }
+
+    fn quotes(&self, quoted: Option<Against>) -> bool {
+        c52_broken(C52Broken::AnyView) || quoted.is_some_and(|quoted| self.views.contains(&player_order(quoted)))
+    }
 }
 
 impl RetryIntent {
@@ -1057,6 +1105,10 @@ impl LiveDevice {
     }
 
     fn record_press_refusal(&mut self, peer: Option<LivePeer>, nonce: Nonce, reason: PressRefusalReason, announced: bool) {
+        // C52: a run never continues past one of its own presses refused.
+        if let Some(peer) = peer.and_then(|peer| self.peer_mut(peer)) {
+            peer.end_run_at(nonce);
+        }
         let line = peer.map(|peer| peer.line).or_else(|| self.selection.as_ref().map(|selection| selection.line));
         self.press_outcomes.push(LiveEffect::PressRefused { peer, line, nonce, reason, announced });
     }
@@ -2185,6 +2237,7 @@ impl LiveDevice {
             return self.refuse_painted_transport(target, nonce, PressRefusalReason::SelectionChanged);
         }
         if !matches!(press, Press::Next | Press::Previous | Press::Play(_) | Press::Toggle) {
+            self.refused_at_intake(target);
             self.refuse_press(Some(target), nonce, PressRefusalReason::RouteUnavailable);
             return Vec::new();
         }
@@ -2209,7 +2262,15 @@ impl LiveDevice {
         self.guarded_transport(target, song, aim.playing, true, press, nonce, turn)
     }
 
+    /// C52: a press refused as it comes in ends this device's run there.
+    fn refused_at_intake(&mut self, target: LivePeer) {
+        if let Some(peer) = self.peer_mut(target) {
+            peer.end_run();
+        }
+    }
+
     fn refuse_painted_transport(&mut self, target: LivePeer, nonce: Nonce, reason: PressRefusalReason) -> Vec<LiveEffect> {
+        self.refused_at_intake(target);
         let name = self.peer(target).map(|peer| peer.name.clone()).unwrap_or_default();
         self.record_press_refusal(Some(target), nonce, reason, true);
         let (words, cause) = match reason {
@@ -2249,21 +2310,22 @@ impl LiveDevice {
             match self.stage(target, ask, nonce, purpose, turn) {
                 Ok((_, send)) => {
                     if let Some(peer) = self.peer_mut(target) {
-                        peer.latest_press = Some(nonce);
-                        if let Some(sent) = peer.outgoing.as_mut() {
-                            sent.quoted = Some(song.shown);
-                        }
+                        peer.run = Some(PressRun::start(nonce, Some(song.shown)));
                     }
                     self.note_press(nonce, false);
                     out.extend(send);
                 }
-                Err(reason) => self.refuse_press(Some(target), nonce, reason),
+                Err(reason) => {
+                    self.refused_at_intake(target);
+                    self.refuse_press(Some(target), nonce, reason);
+                }
             }
             return out;
         }
         if command == Command::Play && self.peer(target).is_none_or(|peer| peer.painted_chain(Some(song.shown), turn.now_ms).is_none())
             && self.host_cannot_start(target, nonce, turn.now_ms)
         {
+            self.refused_at_intake(target);
             self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::RemoteStartUnavailable, true));
             return Vec::new();
         }
@@ -2431,6 +2493,7 @@ impl LiveDevice {
         let mut out: Vec<_> = self.supersede_retry(target).into_iter().collect();
         let starting = action.starts();
         if !self.authorized(target, turn) {
+            self.refused_at_intake(target);
             self.unsendable(nonce, Reply::NotDelivered, starting);
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::SelectionChanged, true);
             out.push(LiveEffect::Say(words::NOT_HERE.into()));
@@ -2469,28 +2532,29 @@ impl LiveDevice {
         let capacity = if step { MOST_WAITING_STEPS } else { MOST_PRESSED };
         if peer.pressed.iter().filter(|press| press.is_volume_step() == step).count() >= capacity {
             let full = words::steering_presses_full(&peer.name);
+            peer.end_run();
             self.unsendable(nonce, Reply::Refused, starting);
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::QueueFull, true);
             out.push(LiveEffect::Say(full));
             return out;
         }
         let chain = if matches!(action, PressAction::PaintedTransport { .. }) {
-            // C52: a painted press continues this device's own earlier press, whether
-            // that press is still waiting here, outstanding, or just confirmed.
+            // C52: a press on the player continues this device's run, whether its latest
+            // press is still waiting here, outstanding, or just confirmed.
             peer.painted_chain(quoted, turn.now_ms)
         } else {
             (action.follows_playback() || latest_only).then(|| peer.press_predecessor()).flatten().map(PressChain::After)
         };
         let await_volume = peer.applied.confirmed() && action.command().is_some_and(Command::is_volume);
         let stop = action.is_stop();
-        // C52: a take is not continued, and a press after one continues nothing from before it.
-        if matches!(action, PressAction::PlayHere { .. }) {
-            peer.latest_press = None;
+        if matches!(action, PressAction::PaintedTransport { .. }) {
+            peer.join_run(nonce, chain, quoted);
         } else if !step {
-            peer.latest_press = Some(nonce);
+            // C52: a take or any other command ends the run.
+            peer.end_run();
         }
         peer.pressed.push_back(Pressed {
-            action, original, chain, quoted, pressed_ms: turn.now_ms, nonce, until_ms: turn.now_ms.saturating_add(MOVE_MS),
+            action, original, chain, pressed_ms: turn.now_ms, nonce, until_ms: turn.now_ms.saturating_add(MOVE_MS),
             retry, discovery_requested: false, waiting_on_busy: false, await_volume,
         });
         self.note_press(nonce, starting);
@@ -2578,9 +2642,7 @@ impl LiveDevice {
                 continue;
             }
             let (starting, tapped) = (press.action.starts(), press.action.tapped());
-            // C52: only a press carried out on the view it quoted (or on its own chain) can
-            // later be continued from its confirmation; a press rebased past a stale view cannot.
-            let mut on_its_view = chain.is_some() || press.quoted.is_some_and(|quoted| player_order(quoted) == player_order(against));
+            let mut proof_from = None;
             let (mut command, purpose, against) = match press.action {
                 PressAction::Command(command, purpose) => {
                     let purpose = if chain.is_some() && matches!(purpose, Purpose::Command(_)) {
@@ -2613,13 +2675,13 @@ impl LiveDevice {
                     };
                     match agreement {
                         Ok(current) => {
-                            on_its_view = true;
                             // In one-host, a PC can check the original generation
                             // against its own queue entry, even for two copies of
                             // the same song. Keep that receiver guard.
                             let version = if !steer && here == Here::Pc && peer.kind == DeviceKind::Pc
                                 && matches!(command, Command::Next | Command::Play | Command::Pause)
                             { song.against } else { current };
+                            proof_from = (player_order(version) != player_order(current)).then_some(current);
                             (command, Purpose::PaintedTransport(name.clone()), version)
                         }
                         Err(reason) => {
@@ -2665,7 +2727,7 @@ impl LiveDevice {
                 Ok((_, send)) => {
                     if let Some(sent) = self.peer_mut(target).and_then(|peer| peer.outgoing.as_mut()) {
                         sent.pressed_ms = press.pressed_ms;
-                        sent.quoted = press.quoted.filter(|_| on_its_view);
+                        sent.proof_from = proof_from;
                         sent.retry = press.retry.filter(|intent| chain.is_none() && intent.queue == against.queue_number);
                         sent.await_volume |= press.await_volume;
                         sent.step_followers = followers;
@@ -3044,7 +3106,7 @@ impl LiveDevice {
             (None, Some(DeferredAsk { packet, offer: offered_applied }))
         };
         *slot = Some(Sent {
-            id, sent_ms: turn.now_ms, until_ms, purpose, projection, expects, starts, tapped, against: asked_against, quoted: None, exact_guard,
+            id, sent_ms: turn.now_ms, until_ms, purpose, projection, expects, starts, tapped, against: asked_against, proof_from: None, exact_guard,
             pressed_ms: turn.now_ms, retry: None, resend: false, selection_read: false, next, await_volume, await_mute,
             step_followers: Vec::new(), deferred_ask,
         });
@@ -3513,8 +3575,11 @@ impl LiveDevice {
         let one_host = self.one_host_mode();
         if outcome == Outcome::Done && let Some(peer) = self.peer_mut(id.peer) {
             let proof = sent.chain_answer(answer, state.as_ref(), speaks);
-            peer.confirmed = sent.quoted.zip(proof).map(|(quoted, produced)|
-                ConfirmedPress { nonce: id.nonce, quoted, produced, at_ms: turn.now_ms });
+            // C52: a press of the run, confirmed exactly, adds its version to the run's own.
+            peer.confirmed = proof.zip(peer.run.as_mut().filter(|run| run.members.contains(&id.nonce))).map(|(produced, run)| {
+                run.produced(produced);
+                ConfirmedPress { nonce: id.nonce, produced, at_ms: turn.now_ms }
+            });
             for press in &mut peer.pressed {
                 if matches!(press.chain, Some(PressChain::After(nonce)) if nonce == id.nonce) {
                     press.chain = Some(proof.map_or(PressChain::Unconfirmed, PressChain::At));
@@ -4709,25 +4774,64 @@ impl Peer {
         self.waiting_command().filter(|sent| sent.exact_guard).map(|sent| sent.id.nonce)
     }
 
-    /// C52: the chain a painted press joins. (a) and (b): this device's own earlier press
-    /// still waiting here (in its look or behind the slot) or outstanding at the player.
-    /// (c): that press is confirmed, the press quotes exactly the view it was made on, the
-    /// player is still at the version its confirmation produced, and the finger came down
-    /// within `CONFIRMED_CHAIN_MS` of the confirmation. The chained press then acts on that
-    /// produced version only, so nothing goes on the strength of a view nobody saw.
+    /// C52: the chain a press on the player joins. It continues this device's run when it
+    /// quotes a view the run started from or produced itself, and the run's latest press is
+    /// (a) still waiting here, in its look or behind the slot, (b) outstanding at the player,
+    /// or (c) confirmed exactly, with the player still at the version that confirmation
+    /// produced and this press reaching core at most `CONFIRMED_CHAIN_MS` after core took it.
+    /// A press quoting any other view goes on its own and is checked against the player as
+    /// it is. The chained press acts on what the run produced and nothing else, so nothing
+    /// goes on the strength of a view nobody saw. (As before C52, a press right behind a
+    /// start this device asked for, a tapped song, continues that start: C50.)
     fn painted_chain(&self, quoted: Option<Against>, now_ms: u64) -> Option<PressChain> {
         if let Some(earlier) = self.press_predecessor() {
-            return Some(PressChain::After(earlier));
+            if c52_broken(C52Broken::AnyEarlier) {
+                return Some(PressChain::After(earlier));
+            }
+            return match &self.run {
+                Some(run) if run.members.contains(&earlier) =>
+                    (run.open && run.latest == earlier && run.quotes(quoted)).then_some(PressChain::After(earlier)),
+                _ => self.starts_from(earlier).then_some(PressChain::After(earlier)),
+            };
         }
-        // Only the person's latest press here can be continued: one ended or refused since
-        // the confirmation ended the run.
-        let confirmed = self.confirmed.filter(|confirmed| !c52_broken(C52Broken::NoConfirmedChain)
-            && self.latest_press == Some(confirmed.nonce))?;
-        ((c52_broken(C52Broken::AnyView) || quoted.is_some_and(|quoted| player_order(quoted) == player_order(confirmed.quoted)))
-            && self.current_player_version() == Some(player_order(confirmed.produced))
+        let run = self.run.as_ref().filter(|run| run.open)?;
+        let confirmed = self.confirmed.filter(|confirmed| !c52_broken(C52Broken::NoConfirmedChain) && run.latest == confirmed.nonce)?;
+        (run.quotes(quoted)
+            && (c52_broken(C52Broken::NoVersion) || self.current_player_version() == Some(player_order(confirmed.produced)))
             && now_ms >= confirmed.at_ms
             && (c52_broken(C52Broken::NoBound) || now_ms - confirmed.at_ms <= CONFIRMED_CHAIN_MS))
             .then_some(PressChain::At(confirmed.produced))
+    }
+
+    /// Whether this device's waiting or outstanding press asks the player to start something.
+    fn starts_from(&self, earlier: Nonce) -> bool {
+        match self.pressed.iter().find(|press| press.nonce == earlier) {
+            Some(press) => press.action.starts(),
+            None => self.waiting_command().is_some_and(|sent| sent.id.nonce == earlier && sent.starts),
+        }
+    }
+
+    /// C52: an accepted press on the player joins the run it continues or starts a new one.
+    fn join_run(&mut self, nonce: Nonce, chain: Option<PressChain>, quoted: Option<Against>) {
+        match (self.run.as_mut(), chain) {
+            (Some(run), Some(PressChain::After(earlier))) if run.open && run.latest == earlier => run.add(nonce),
+            (Some(run), Some(PressChain::At(_))) if run.open => run.add(nonce),
+            _ => self.run = Some(PressRun::start(nonce, quoted)),
+        }
+    }
+
+    fn end_run(&mut self) {
+        if let Some(run) = self.run.as_mut() {
+            run.open = false;
+        }
+    }
+
+    /// A refusal ends the run only when the press was the run's own: a late refusal of a
+    /// press from before the run began leaves it.
+    fn end_run_at(&mut self, nonce: Nonce) {
+        if self.run.as_ref().is_some_and(|run| run.members.contains(&nonce)) {
+            self.end_run();
+        }
     }
 
     fn refuse_broken_chain(&mut self, target: LivePeer, outcomes: &mut PressOutcomes, out: &mut Vec<LiveEffect>) {
@@ -4760,6 +4864,8 @@ impl Peer {
     fn refuse_followers(&mut self, target: LivePeer, mut failed: Nonce, reason: PressRefusalReason,
         outcomes: &mut PressOutcomes) -> usize
     {
+        // C52: a run never continues past one of its own presses refused.
+        self.end_run_at(failed);
         let mut count = 0;
         while self.pressed.front().is_some_and(|press|
             matches!(press.chain, Some(PressChain::After(predecessor)) if predecessor == failed))
@@ -4952,7 +5058,7 @@ impl Peer {
 
     fn new(place: &line::Place) -> Self {
         Self {
-            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(), player_facts: PlayerFacts::default(), same_song_since: None, confirmed: None, latest_press: None,
+            name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(), player_facts: PlayerFacts::default(), same_song_since: None, confirmed: None, run: None,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, discovery_prompted: false, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, volume_read_at: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
             display: None, full_wait: None, full_delays: VecDeque::new(), last_volume: None, unresolved: Vec::new(),

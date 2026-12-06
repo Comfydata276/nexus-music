@@ -292,8 +292,8 @@ struct Dev {
     local_pause_at: Option<u64>,
     /// C52: what this device's surface shows of the host's player, as last painted.
     painted: Option<RemoteView>,
-    /// C52: this device's last press to each peer, in the person's order (core keeps it per peer).
-    last_press: Vec<(Option<LivePeer>, Nonce)>,
+    /// C52: this device's run of presses to each peer, in the person's order (core keeps it per peer).
+    runs: Vec<(Option<LivePeer>, ModelRun)>,
     /// C52: when the person last did anything else here that sends or changes the host.
     other_act_at: u64,
 }
@@ -429,15 +429,27 @@ struct C52Model {
     sent: BTreeMap<Nonce, (u64, (u64, u64))>,
     /// When the press's success reached the pressing device.
     confirmed_at: BTreeMap<Nonce, u64>,
-    /// The order of presses and confirmations, finer than the clock.
-    order: u64,
-    confirmed_order: BTreeMap<Nonce, u64>,
     /// What the press did at the host: the version before and after, and the song after.
     produced: BTreeMap<Nonce, ((u64, u64), (u64, u64), String)>,
     /// Presses carried out on the song they quoted, or on their own chain: only these can be
     /// continued from their confirmation.
     on_view: std::collections::BTreeSet<Nonce>,
     cells: BTreeMap<(&'static str, &'static str), usize>,
+}
+
+/// C52: the model's own run, judged by the person's order of presses to one peer. A run of
+/// painted presses goes on while each press quotes a view the run started from or produced
+/// itself and its latest press is still open, or was confirmed within the bound. A start
+/// (C50) may be followed while it is open. Any other press, a take, or a press refused as it
+/// came in ends it.
+#[derive(Debug, Clone)]
+struct ModelRun {
+    latest: Nonce,
+    painted: bool,
+    start: bool,
+    open: bool,
+    members: std::collections::BTreeSet<Nonce>,
+    views: std::collections::BTreeSet<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -451,7 +463,6 @@ struct ViewPress {
     quoted: Option<(u64, u64)>,
     song: Option<String>,
     pressed_at: u64,
-    order: u64,
     earlier: Option<Nonce>,
     /// When the earlier press's success had reached this device, if it had by this finger-down.
     earlier_confirmed_at: Option<u64>,
@@ -460,6 +471,9 @@ struct ViewPress {
     /// Nothing else was done here since the earlier press, and it was the only one open.
     clean: bool,
     resolved: bool,
+    /// By the model's run: this press may continue its earlier press, and whether by (c).
+    eligible: bool,
+    by_confirmation: bool,
 }
 
 fn place(i: usize) -> line::Place {
@@ -489,7 +503,7 @@ impl World {
                 rule_owed: None,
                 local_pause_at: None,
                 painted: None,
-                last_press: Vec::new(),
+                runs: Vec::new(),
                 other_act_at: 0,
             }
         }).collect();
@@ -601,8 +615,7 @@ impl World {
                     let failed = !matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Changed | LiveAnswer::AlreadySo | LiveAnswer::Added(_)) | None);
                     if !failed && answer.is_some() && self.c52.presses.contains_key(&id.nonce) {
                         self.c52.confirmed_at.entry(id.nonce).or_insert(self.now);
-                        self.c52.order += 1;
-                        self.c52.confirmed_order.entry(id.nonce).or_insert(self.c52.order);
+                        self.c52_confirmed(i, id.nonce);
                     }
                     self.follower_receipt(id.nonce, failed);
                     if failed {
@@ -711,16 +724,16 @@ impl World {
         (self.devs[h].device.rule().generation(), self.devs[h].player.queue)
     }
 
-    /// C52: a press with a view. The model keeps the person's order of presses on this device,
-    /// and records the state its earlier press was in at this finger-down, by spacing.
-    fn c52_pressed(&mut self, i: usize, nonce: Nonce, view: Option<&RemoteView>, host: Option<usize>, painted: bool) -> Option<Nonce> {
+    /// C52: a press with a view. The model keeps the person's order of presses to each peer,
+    /// judges by its own run whether the press may continue the one before it, and records the
+    /// state that earlier press was in at this finger-down, by spacing.
+    fn c52_pressed(&mut self, i: usize, nonce: Nonce, view: Option<&RemoteView>, host: Option<usize>, painted: bool, start: bool)
+        -> Option<ModelRun>
+    {
         let now = self.now;
         let to = self.devs[i].device.selected_peer();
-        let last = &mut self.devs[i].last_press;
-        let earlier = match last.iter_mut().find(|(peer, _)| *peer == to) {
-            Some((_, slot)) => Some(std::mem::replace(slot, nonce)),
-            None => { last.push((to, nonce)); None }
-        };
+        let previous = self.devs[i].runs.iter().find(|(peer, _)| *peer == to).map(|(_, run)| run.clone());
+        let earlier = previous.as_ref().map(|run| run.latest);
         let open = self.c52.presses.values().filter(|press| press.device == i && !press.resolved).count();
         let before = earlier.and_then(|earlier| self.c52.presses.get(&earlier)).cloned();
         if painted && let Some(before) = &before {
@@ -740,59 +753,124 @@ impl World {
             };
             *self.c52.cells.entry((state, spacing)).or_default() += 1;
         }
+        let quoted = view.map(|view| player_order(view.against));
+        let still_open = |earlier: &Nonce| self.c52.presses.get(earlier).is_some_and(|press| !press.resolved);
+        let (eligible, by_confirmation) = match &previous {
+            Some(run) if painted && run.painted && run.open && quoted.is_some_and(|quoted| run.views.contains(&quoted)) => {
+                if still_open(&run.latest) {
+                    (true, false)
+                } else {
+                    let within = self.c52.confirmed_at.get(&run.latest).is_some_and(|at| now - at <= CONFIRMED_CHAIN_MS);
+                    (within, within)
+                }
+            }
+            Some(run) if painted && run.start && still_open(&run.latest) => (true, false),
+            _ => (false, false),
+        };
+        let next = match previous.clone() {
+            Some(mut run) if painted && eligible && run.painted => {
+                run.latest = nonce;
+                run.members.insert(nonce);
+                run
+            }
+            _ => ModelRun { latest: nonce, painted, start: start && !painted, open: painted,
+                members: if painted { [nonce].into() } else { Default::default() },
+                views: if painted { quoted.into_iter().collect() } else { Default::default() } },
+        };
+        let runs = &mut self.devs[i].runs;
+        match runs.iter_mut().find(|(peer, _)| *peer == to) {
+            Some((_, run)) => *run = next,
+            None => runs.push((to, next)),
+        }
         let clean = open == 0 && before.as_ref().is_some_and(|before| self.devs[i].other_act_at < before.pressed_at);
         self.c52.presses.insert(nonce, ViewPress {
-            device: i, painted, host, peer: view.map(|view| view.peer), selected: self.devs[i].device.selected_peer(),
-            quoted: view.map(|view| player_order(view.against)),
-            song: view.and_then(|view| view.player.full.now.as_ref()).map(|entry| entry.id.clone()),
-            pressed_at: now, order: { self.c52.order += 1; self.c52.order }, earlier, earlier_confirmed_at: earlier.and_then(|earlier| self.c52.confirmed_at.get(&earlier).copied()),
-            host_version: host.map(|h| self.host_version(h)), clean, resolved: false,
+            device: i, painted, host, peer: view.map(|view| view.peer), selected: to,
+            quoted, song: view.and_then(|view| view.player.full.now.as_ref()).map(|entry| entry.id.clone()),
+            pressed_at: now, earlier, earlier_confirmed_at: earlier.and_then(|earlier| self.c52.confirmed_at.get(&earlier).copied()),
+            host_version: host.map(|h| self.host_version(h)), clean, resolved: false, eligible, by_confirmation,
         });
-        earlier
+        previous
     }
 
-    /// A press refused at the finger-down never joins a run: the person's order goes on from
-    /// the press before it. (Core's own count of what it took in says whether it took it.)
-    fn c52_taken(&mut self, i: usize, nonce: Nonce, earlier: Option<Nonce>) {
+    /// Core's own run with the selected peer: its latest press and whether it is open.
+    fn core_run(&self, i: usize) -> Option<(Nonce, bool)> {
         let device = &self.devs[i].device;
-        let taken = device.selected_peer().and_then(|peer| device.peer(peer)).is_some_and(|peer| peer.latest_press == Some(nonce));
-        if !taken {
-            let last = &mut self.devs[i].last_press;
-            if let Some(at) = last.iter().position(|(_, slot)| *slot == nonce) {
-                match earlier {
-                    Some(earlier) => last[at].1 = earlier,
-                    None => { last.remove(at); }
+        device.selected_peer().and_then(|peer| device.peer(peer)).and_then(|peer| peer.run.as_ref()).map(|run| (run.latest, run.open))
+    }
+
+    /// Whether core took the press in (a painted press by core's own record of its run): a
+    /// press refused at once leaves the model's run as it was, or ended when core ended its
+    /// own there (a press on the player refused as it came in).
+    fn c52_taken(&mut self, i: usize, nonce: Nonce, previous: Option<ModelRun>, core_before: Option<(Nonce, bool)>) {
+        let core_after = self.core_run(i);
+        let Some(press) = self.c52.presses.get(&nonce) else { return };
+        // A painted press joins core's run or starts one; another press counts once it was
+        // not refused at once.
+        let taken = if press.painted { core_after.is_some_and(|(latest, _)| latest == nonce) } else { !press.resolved };
+        if taken {
+            return;
+        }
+        let to = self.devs[i].device.selected_peer();
+        let runs = &mut self.devs[i].runs;
+        let at = runs.iter().position(|(peer, _)| *peer == to);
+        match (previous, at) {
+            (Some(mut previous), Some(at)) => {
+                if core_after != core_before {
+                    previous.open = false;
+                    previous.start = false;
                 }
+                runs[at].1 = previous;
+            }
+            (None, Some(at)) => {
+                runs.remove(at);
+            }
+            _ => {}
+        }
+    }
+
+    /// A take ends this device's run with its selected peer.
+    fn c52_take(&mut self, i: usize) {
+        let to = self.devs[i].device.selected_peer();
+        if let Some((_, run)) = self.devs[i].runs.iter_mut().find(|(peer, _)| *peer == to) {
+            run.open = false;
+            run.start = false;
+        }
+    }
+
+    /// A press of a run, confirmed here: the version it produced is the run's own.
+    fn c52_confirmed(&mut self, i: usize, nonce: Nonce) {
+        // Exactly one past the host's own version, or already so: what core can prove.
+        let Some((was, after, _)) = self.c52.produced.get(&nonce).cloned() else { return };
+        if after.1 != was.1 || after.0 != was.0 + 1 && after != was {
+            return;
+        }
+        for (_, run) in &mut self.devs[i].runs {
+            if run.members.contains(&nonce) {
+                run.views.insert(after);
             }
         }
     }
 
     /// C52's safety, judged by the host's own player: a painted press is carried out on the
-    /// song the person saw, or on exactly what its earlier press produced, when that earlier
-    /// press was still open at this finger-down or (c) was confirmed on the same view at most
-    /// `CONFIRMED_CHAIN_MS` before it.
+    /// song the person saw, or on exactly what its earlier press (the person's previous press
+    /// to that peer) produced, when the model's run let it continue that press. An earlier
+    /// press continued must itself have been carried out on the song it showed, or on its
+    /// own chain (rule 1), or be a start (C50).
     fn c52_finished(&mut self, h: usize, nonce: Nonce, version: (u64, u64), song: String, carried: u64) {
+        let Some(press) = self.c52.presses.get(&nonce).cloned() else { return };
+        self.c52.produced.insert(nonce, (version, self.host_version(h), self.devs[h].player.song_id()));
         let player = &self.devs[h].player;
         if player.carried == carried || player.last_carried == Some(Carried::Refused) {
             return;
         }
-        let Some(press) = self.c52.presses.get(&nonce).cloned() else { return };
-        self.c52.produced.insert(nonce, (version, self.host_version(h), player.song_id()));
         if press.song.as_deref() == Some(song.as_str()) {
             self.c52.on_view.insert(nonce);
             return;
         }
         let made_it = |earlier: &Nonce| self.c52.produced.get(earlier)
             .is_some_and(|(_, after, made)| *made == song && after.1 == version.1 && after.0 <= version.0);
-        // (a) and (b), as before C52: an earlier press of this device still open at this
-        // finger-down (a press dropped in between does not stop it).
-        let open = self.c52.presses.iter().any(|(earlier, before)| before.device == press.device && before.order < press.order
-            && self.c52.confirmed_order.get(earlier).is_none_or(|at| *at > press.order) && made_it(earlier));
-        // (c): the person's latest press, confirmed on the same view within the bound.
-        let confirmed = press.earlier.is_some_and(|earlier| made_it(&earlier) && self.c52.on_view.contains(&earlier)
-            && press.earlier_confirmed_at.is_some_and(|at| press.pressed_at - at <= CONFIRMED_CHAIN_MS)
-            && self.c52.presses.get(&earlier).is_some_and(|earlier| earlier.quoted.is_some() && earlier.quoted == press.quoted));
-        let chained = open || confirmed;
+        let chained = press.eligible && press.earlier.is_some_and(|earlier| made_it(&earlier)
+            && (self.c52.on_view.contains(&earlier) || self.c52.presses.get(&earlier).is_some_and(|before| !before.painted)));
         if chained {
             self.c52.on_view.insert(nonce);
         }
@@ -803,11 +881,12 @@ impl World {
         }
     }
 
-    /// C52's liveness: a painted press refused as aimed at an old view, although it quotes
-    /// the view of the earlier press, which was confirmed exactly at most
-    /// `CONFIRMED_CHAIN_MS` before, and nothing has changed the host since.
+    /// C52's liveness: a painted press refused as aimed at an old view, although the model's
+    /// run let it continue its earlier press by (c): that press quoted the same view, was
+    /// carried out exactly on it and confirmed at most `CONFIRMED_CHAIN_MS` before, and
+    /// nothing has changed the host since.
     fn c52_refused(&mut self, i: usize, nonce: Nonce) {
-        let Some(press) = self.c52.presses.get(&nonce).filter(|press| press.painted && press.clean) else { return };
+        let Some(press) = self.c52.presses.get(&nonce).filter(|press| press.painted && press.clean && press.by_confirmation) else { return };
         let Some(earlier) = press.earlier else { return };
         let (Some(before), Some(at), Some((was, after, _)), Some((_, quoted)), Some(h)) = (self.c52.presses.get(&earlier),
             press.earlier_confirmed_at, self.c52.produced.get(&earlier), self.c52.sent.get(&earlier), press.host)
@@ -1461,13 +1540,14 @@ impl World {
                 let view = if painted { self.devs[i].painted.clone() } else { self.devs[i].device.view(now, &authorized) };
                 self.observe_follower_press(i, nonce, matches!(press, Key::Play(_) | Key::Next | Key::Previous | Key::Toggle),
                     matches!(press, Key::Volume(_)));
-                let earlier = self.c52_pressed(i, nonce, view.as_ref(), host, painted);
+                let core_before = self.core_run(i);
+                let earlier = self.c52_pressed(i, nonce, view.as_ref(), host, painted, matches!(action, FPlay(_) | FJump(_)));
                 if painted {
                     self.call(i, |device, turn| device.press_on_host_player(view.as_ref(), None, press, nonce, turn));
                 } else {
                     self.call(i, |device, turn| device.press(view.as_ref(), press, nonce, turn));
                 }
-                self.c52_taken(i, nonce, earlier);
+                self.c52_taken(i, nonce, earlier, core_before);
             }
             FPlayThis(i) => {
                 let nonce = self.nonce();
@@ -1485,12 +1565,13 @@ impl World {
                 }
                 let ids = ["t1".to_string(), "t2".to_string()];
                 // A tapped song is a start a relative press may follow (C50); it quotes no view.
-                let earlier = self.c52_pressed(i, nonce, None, host, false);
+                let core_before = self.core_run(i);
+                let earlier = self.c52_pressed(i, nonce, None, host, false, true);
                 // None: the app plays it here, as a start of its own.
                 if self.call(i, |device, turn| device.play(&ids, 0, "Tapped", nonce, turn)).is_none() {
                     self.start_here(i, false);
                 }
-                self.c52_taken(i, nonce, earlier);
+                self.c52_taken(i, nonce, earlier, core_before);
             }
             Take(i) => {
                 let nonce = self.nonce();
@@ -1509,6 +1590,7 @@ impl World {
                     // A later act of the person's: what an earlier press expected is replaced.
                     self.cancel();
                 }
+                self.c52_take(i);
                 self.call(i, |device, turn| device.play_here(nonce, turn));
                 // A take not made at all ("Not here just now") is resolved by those words.
                 if !self.devs[i].device.take_under_way() {
@@ -2932,9 +3014,10 @@ fn c52_harness_reaches_every_first_press_state_at_every_spacing() {
 #[test]
 fn c52_harness_catches_the_rule_broken_on_purpose() {
     for (broken, count, seeds) in [
-        (C52Broken::NoConfirmedChain, 2, 0..200),
+        (C52Broken::NoConfirmedChain, 2, 0..2_000),
         (C52Broken::NoBound, 2, 0..2_000),
         (C52Broken::AnyView, 2, 0..2_000),
+        (C52Broken::AnyEarlier, 2, 0..2_000),
     ] {
         C52_BROKEN.with(|cell| cell.set(broken));
         let caught = search(count, seeds.clone(), 300);
