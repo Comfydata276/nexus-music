@@ -785,11 +785,12 @@ export component MainWindow inherits Window {
 
     // C53: the recap dialog on screen and not covered. The notice above takes its place, the
     // requests notice and the prompt are drawn over it. A yes is never sent for a dialog the
-    // person cannot see: core drops a held Accept when this turns false.
-    property <bool> recap-drawn: App.recap-open && App.recap-text != "" && App.nexus-notice == ""
+    // person cannot see: core keeps "not on screen" as a state, told both ways (and by the
+    // close to the tray and the way back from it, in the controller).
+    out property <bool> recap-drawn: App.recap-open && App.recap-text != "" && App.nexus-notice == ""
         && App.requests-upgrade == "" && !Prompt.open;
     changed recap-drawn => {
-        if !self.recap-drawn { App.recap-hidden(); }
+        if self.recap-drawn { App.recap-shown(); } else { App.recap-hidden(); }
     }
 
     property <int> prompt-revision: Prompt.revision;

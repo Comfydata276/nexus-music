@@ -203,6 +203,8 @@ export global App {
     // The dialog stopped being on screen (closed, or covered by another notice or a prompt):
     // core drops a held Accept and says so when it shows again (C53).
     callback recap-hidden();
+    // It is on screen again: a press counts from here (C53).
+    callback recap-shown();
     in property <string> requests-upgrade;
     in property <string> requests-upgrade-title;
     callback requests-upgrade-seen();

@@ -17,10 +17,13 @@ pub enum RecapInput {
     /// The person put the notice off (Later, or the dialog closed): a held Accept is dropped,
     /// and nothing that ends later shows a line on it.
     Later,
-    /// The dialog is open but not on screen (another notice or window over it): a held Accept
-    /// is dropped, and the dialog says so when it shows again (C53). A yes is never sent for a
-    /// dialog the person cannot see.
+    /// The dialog is not on screen (closed, another notice or a prompt over it, the window in
+    /// the tray): until [`RecapInput::Shown`], an Accept is refused and none held is sent; a
+    /// held one is dropped, and the dialog says so when it shows again (C53). A yes is never
+    /// sent for a dialog the person cannot see.
     Hidden,
+    /// The dialog is on screen again: a press counts from here (C53).
+    Shown,
     Waiting { account: JournalAccount, life: u64, pending: u64, from_sequence: u64 },
     Read { read: u64, account: JournalAccount, life: u64, rows: Vec<Row> },
 }
@@ -131,6 +134,9 @@ pub(super) struct RecapSending {
     accept_out: Option<(AppScope, u64)>,
     /// The last Accept for this session ended without the server's yes, and why (C53).
     unreached: Option<(AppScope, Unsent)>,
+    /// The dialog is not on screen, as the adapter last told (C53). Kept over sign-ins: it is
+    /// the window's state, not the session's.
+    off_screen: bool,
     waiting: Option<Waiting>,
     reading: Option<(u64, u64)>,
     next: Option<u64>,
@@ -163,7 +169,8 @@ impl RecapSending {
         let offer = self.offer.take();
         let enabled = self.enabled;
         let effects = std::mem::take(&mut self.effects);
-        *self = Self { offer, enabled, effects, ..Self::default() };
+        let off_screen = self.off_screen;
+        *self = Self { offer, enabled, effects, off_screen, ..Self::default() };
     }
 
     /// Offline turned on: as [`Self::pause`], and an Accept held or out ends saying Offline
@@ -277,6 +284,13 @@ impl Client {
         let Some(live) = &mut self.live else { return; };
         match input {
             RecapInput::Enable => live.recap.enabled = true,
+            RecapInput::Hidden => {
+                live.recap.off_screen = true;
+                if let Some(held) = live.recap.accept_held.take() {
+                    live.recap.unreached = Some((held.scope, Unsent::NotSent));
+                }
+            }
+            RecapInput::Shown => live.recap.off_screen = false,
             _ if !live.recap.enabled => {}
             RecapInput::Refresh => live.recap.checked = None,
             RecapInput::Accept => {
@@ -288,11 +302,6 @@ impl Client {
                 live.recap.accept_held = None;
                 live.recap.accept_out = None;
                 live.recap.unreached = None;
-            }
-            RecapInput::Hidden => {
-                if let Some(held) = live.recap.accept_held.take() {
-                    live.recap.unreached = Some((held.scope, Unsent::NotSent));
-                }
             }
             RecapInput::Waiting { account, life, pending, from_sequence } => {
                 if live.journal() != Some((account, life)) { return; }
@@ -364,6 +373,13 @@ impl Client {
         let at_ms = self.line_clock();
         let Some(live) = &mut self.live else { return; };
         let Some(shown) = live.recap.status.as_ref().filter(|(owner, _)| *owner == scope).map(|(_, status)| status.version) else { return; };
+        // A press on a dialog not on screen (a key reaching a covered Accept, or told late)
+        // does not count; the dialog says so when it shows again (C53).
+        if live.recap.off_screen {
+            live.recap.accept_held = None;
+            live.recap.unreached = Some((scope, Unsent::NotSent));
+            return;
+        }
         live.recap.unreached = None;
         if live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, accept: true } if *asked == scope)) {
             return;
@@ -388,8 +404,8 @@ impl Client {
             if let Some(live) = self.live.as_mut() { live.recap.accept_held = None; }
             return;
         }
-        // Its own limit, whatever is out for it (C53).
-        if self.line_clock() >= held.at_ms.saturating_add(RECAP_HOLD_MS) {
+        // Its own limit, whatever is out for it, and never while the dialog is off screen (C53).
+        if !self.recap_hold_live(&held) {
             self.recap_unsent(held.scope, None);
             return;
         }
@@ -413,6 +429,12 @@ impl Client {
         }
     }
 
+    /// C53: a hold may still be sent: within its limit, and the dialog on screen.
+    fn recap_hold_live(&self, held: &HeldAccept) -> bool {
+        self.line_clock() < held.at_ms.saturating_add(RECAP_HOLD_MS)
+            && !self.live.as_ref().is_some_and(|live| live.recap.off_screen)
+    }
+
     /// C53: the Accept pressed for `scope` ends without the server's yes: nothing is held or
     /// out for it any more, and the dialog says why (`why`, or what core knows of the server).
     fn recap_unsent(&mut self, scope: AppScope, why: Option<Unsent>) {
@@ -427,6 +449,7 @@ impl Client {
         let Some(live) = self.live.as_ref() else { return Unsent::Unreached; };
         match () {
             _ if live.offline => Unsent::Offline,
+            _ if live.recap.off_screen => Unsent::NotSent,
             _ if live.stranger => Unsent::Stranger,
             _ if live.too_old.is_some() => Unsent::TooOld,
             _ => Unsent::Unreached,
@@ -536,7 +559,9 @@ impl Client {
         let held = self.live.as_mut().and_then(|live| live.recap.accept_held.take_if(|held| held.scope == scope));
         let sent = if accept { self.live.as_mut().and_then(|live| live.recap.accept_out.take_if(|(out, _)| *out == scope)) } else { None };
         let pressed = held.map(|held| held.shown).or(sent.map(|(_, shown)| shown));
-        let ended = self.read_recap_notice(scope, held, status, body, from, given, out);
+        // Past its limit, or the dialog off screen, at the answer: not held (C53).
+        let live_held = held.filter(|held| self.recap_hold_live(held));
+        let ended = self.read_recap_notice(scope, live_held, status, body, from, given, out);
         let Some(shown) = pressed else { return; };
         let quiet = match ended {
             NoticeEnd::Yes | NoticeEnd::Sent | NoticeEnd::HeldAgain => true,

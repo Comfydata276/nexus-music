@@ -1114,6 +1114,8 @@ impl Controller {
                 // made or not (W7c item 13).
                 app.set_form_wipe(app.get_form_wipe().wrapping_add(1));
                 app.invoke_form_closed();
+                // The recap dialog goes with the window: not on screen until it is back (C53).
+                app.invoke_recap_hidden();
                 ctl.requests_was_visible.set(false);
                 if !ctl.stays_in_tray() {
                     ctl.quit();
@@ -1356,6 +1358,10 @@ impl Controller {
         let was_visible = self.requests_window_visible();
         let _ = self.ui.show();
         self.ui.window().set_minimized(false);
+        // Back from the tray: the recap dialog, if drawn, is on screen again (C53).
+        if self.ui.get_recap_drawn() {
+            self.ui.global::<ui::App>().invoke_recap_shown();
+        }
         #[cfg(windows)]
         crate::instance::focus(&self.ui);
         if !was_visible && self.requests_window_visible() {
@@ -5133,9 +5139,16 @@ mod person_waiting_tests {
         assert!(app.contains("if App.recap-open && App.recap-text != \"\" && App.nexus-notice == \"\": NoticeOverlay {"),
             "drawn as before, so the terms above match it");
         let changed = &app[app.find("changed recap-drawn =>").unwrap()..];
-        assert!(changed[..120].contains("if !self.recap-drawn { App.recap-hidden(); }"));
+        assert!(changed[..140].contains("if self.recap-drawn { App.recap-shown(); } else { App.recap-hidden(); }"));
         let signin = include_str!("nexus/signin.rs");
         assert!(signin.contains("app_global.on_recap_hidden(|| tell(Happened::Recap(RecapInput::Hidden)));"));
+        assert!(signin.contains("app_global.on_recap_shown(|| tell(Happened::Recap(RecapInput::Shown)));"));
+        // The window to the tray and back (C53 final round).
+        let controller = include_str!("controller.rs");
+        let close = &controller[controller.find("on_close_requested(").unwrap()..];
+        assert!(close[..close.find("CloseRequestResponse").unwrap()].contains("app.invoke_recap_hidden();"), "to the tray");
+        assert!(body(controller, "show_window").contains("if self.ui.get_recap_drawn() {"), "back from the tray");
+        assert!(body(controller, "show_window").contains("invoke_recap_shown();"));
     }
 }
 

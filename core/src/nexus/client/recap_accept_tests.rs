@@ -548,6 +548,7 @@ fn a_hidden_dialog_drops_a_held_accept_and_says_so_when_shown_again() {
     let status = check(&out);
     let out = rig.after(200, answered(status, recap_notice(0, 1)));
     assert_eq!(accepts(&out), 0, "no yes for a dialog not on screen");
+    rig.after(100, Happened::Recap(RecapInput::Shown));
     assert_eq!(rig.view().words, Some(words::RECAP_NOT_SENT), "still said when shown again");
     let out = rig.after(1_000, accept());
     assert!(matches!(notice_asks(&out).as_slice(), [(_, true)]), "the press seen is sent");
@@ -672,4 +673,72 @@ fn a_held_accept_under_another_status_version_is_not_sent() {
     let out = rig.after(100, Happened::Tick);
     assert_eq!(accepts(&out), 0, "not under status 0");
     assert!(!rig.client.recap_holding_for_test());
+}
+
+// ---------------------------------------------------------------------------------------
+// C53 final round
+// ---------------------------------------------------------------------------------------
+
+/// R1: the 60 s limit also holds at the answer: a status answer for a hold past the limit,
+/// handled before the step that would drop it, sends nothing and says so. Red before: the
+/// answer path sent the Accept late.
+#[test]
+fn a_status_answer_for_a_hold_past_the_limit_sends_nothing() {
+    let mut rig = cut();
+    let out = rig.after(1_000, accept());
+    let hello = ask_to(&out, proto::HELLO).id;
+    let out = rig.after(500, answered(hello, recap_hello()));
+    let status = check(&out);
+    // The press put back to just under the limit; the answer comes after it.
+    let scope = scope_now(&rig);
+    rig.client.recap_hold_for_test(scope, 0, rig.client.line_clock() - (RECAP_HOLD_MS - 500));
+    let out = rig.after(1_000, answered(status, recap_notice(0, 1)));
+    assert_eq!(accepts(&out), 0, "no yes past the limit");
+    says_unreached(&rig, "past the limit at the answer");
+}
+
+/// R2: off screen is a state: a hold that reaches the answer while the dialog is off screen
+/// is not sent. Red before: Hidden only dropped the hold it found, and the answer path did
+/// not look.
+#[test]
+fn a_hold_is_never_sent_while_the_dialog_is_off_screen() {
+    let mut rig = cut();
+    let out = rig.after(1_000, accept());
+    let hello = ask_to(&out, proto::HELLO).id;
+    let out = rig.after(500, answered(hello, recap_hello()));
+    let status = check(&out);
+    rig.after(100, Happened::Recap(RecapInput::Hidden));
+    // A hold that reaches the step after Hidden (a press told late).
+    let scope = scope_now(&rig);
+    rig.client.recap_hold_for_test(scope, 0, rig.client.line_clock());
+    let mut sent = accepts(&rig.after(200, answered(status, recap_notice(0, 1))));
+    for _ in 0..3 {
+        sent += accepts(&rig.after(5_000, Happened::Tick));
+    }
+    assert_eq!(sent, 0, "no yes while off screen");
+    assert_eq!(rig.view().words, Some(words::RECAP_NOT_SENT));
+}
+
+/// R2: a press while the dialog is off screen (a key reaching a covered Accept) is refused,
+/// asks nothing, and the dialog says so when it shows again; shown again, a press works.
+/// Red before: the press was held and asked the server.
+#[test]
+fn a_press_while_off_screen_is_refused_and_a_press_once_shown_again_works() {
+    let mut rig = cut();
+    rig.after(500, Happened::Recap(RecapInput::Hidden));
+    let out = rig.after(1_000, accept());
+    assert!(asks(&out).is_empty(), "nothing asked for a press off screen");
+    assert!(!rig.client.recap_holding_for_test());
+    let view = rig.view();
+    assert!(!view.accepting && view.unreachable);
+    assert_eq!(view.words, Some(words::RECAP_NOT_SENT));
+    rig.after(500, Happened::Recap(RecapInput::Shown));
+    assert_eq!(rig.view().words, Some(words::RECAP_NOT_SENT), "said when shown again");
+    let out = rig.after(1_000, accept());
+    let hello = ask_to(&out, proto::HELLO).id;
+    assert_eq!(rig.view().words, Some(words::RECAP_ACCEPTING));
+    let out = rig.after(500, answered(hello, recap_hello()));
+    let status = check(&out);
+    let out = rig.after(200, answered(status, recap_notice(0, 1)));
+    assert!(matches!(notice_asks(&out).as_slice(), [(_, true)]), "the press once shown is sent");
 }
