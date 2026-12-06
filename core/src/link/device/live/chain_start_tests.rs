@@ -555,3 +555,54 @@ fn c52_steer_view_transport_is_rebased_as_before() {
         assert_eq!(rig.song(), "delta", "{controller:?}: no bound applies to a rebased press");
     }
 }
+
+#[test]
+fn c52_c_a_press_rebased_past_an_old_view_cannot_be_continued() {
+    // Found by the long harness (3 devices, seed 505574): a volume press made on a view
+    // another device had already moved on is rebased and confirmed; a Next on that same old
+    // view must not continue it, or it skips a song nobody saw there.
+    for controller in [phone(), pc()] {
+        let (mode, route) = (Mode::OneHost, Route::HostView);
+        let mut rig = Rig::new(mode, controller.clone(), route);
+        let shown = rig.shown();
+        rig.another_device_skips(true);
+        assert_eq!(rig.song(), "bay");
+        let volume = rig.follower.turn(rig.now, |device, turn| device.press_on_player(shown.view.as_ref(), Press::Volume(0.5), nonce(200), turn));
+        let volume = rig.note(volume);
+        let (_, rest) = rig.until_confirmed(volume, 200);
+        rig.settle(rest);
+        assert!(rig.host.player.applies.iter().any(|(command, _)| matches!(command, Command::Volume { .. })),
+            "{controller:?}: {:?}", rig.host.player.applies);
+        let theirs = rig.ours();
+        let second = rig.press(&shown, Press::Next, 201);
+        rig.settle(second);
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        assert_eq!(rig.song(), "bay", "{label}");
+        assert_eq!(rig.ours(), theirs, "{label}: the Next reached the player");
+        assert!(matches!(rig.refused.as_slice(), [(key, PressRefusalReason::OlderView | PressRefusalReason::ViewUnavailable)]
+            if *key == nonce(201)), "{label}: {:?}", rig.refused);
+    }
+}
+
+#[test]
+fn c52_c_a_take_after_the_confirmed_press_ends_the_run() {
+    // The rule is for presses on the player; a take ("Play here") in between is not
+    // continued, and a Next after it continues nothing from before it.
+    for controller in [phone(), pc()] {
+        let (mode, route) = (Mode::OneHost, Route::HostView);
+        let mut rig = Rig::new(mode, controller.clone(), route);
+        let shown = rig.shown();
+        let first = rig.press(&shown, Press::Next, 200);
+        let (_, rest) = rig.until_confirmed(first, 200);
+        rig.settle(rest);
+        let take = rig.follower.turn(rig.now, |device, turn| device.play_here(nonce(199), turn));
+        let take = rig.note(take);
+        let second = rig.press(&shown, Press::Next, 201);
+        let label = format!("{mode:?} {controller:?} {route:?}");
+        assert!(second.iter().all(|send| !is_command(send)), "{label}: the Next went out at once: {second:?}");
+        rig.settle(take.into_iter().chain(second).collect());
+        let nexts = rig.host.player.applies.iter().filter(|(command, _)| matches!(command, Command::Next)).count();
+        assert_eq!(nexts, 1, "{label}: {:?}", rig.host.player.applies);
+        assert!(rig.carried.iter().all(|(id, _)| *id != nonce(201)), "{label}: {:?}", rig.carried);
+    }
+}

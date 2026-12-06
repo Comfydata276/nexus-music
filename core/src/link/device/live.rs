@@ -491,7 +491,8 @@ struct Sent {
     tapped: Option<Adopt>,
     /// The exact state quoted in the request.
     against: Option<Against>,
-    /// The view the press behind this command was made on (C52).
+    /// The view the press behind this command was made on (C52), kept only when the command was
+    /// carried out on that view or on its own chain: only then can a confirmation be continued.
     quoted: Option<Against>,
     /// The receiver fences both the queue and generation of this command.
     exact_guard: bool,
@@ -2482,7 +2483,10 @@ impl LiveDevice {
         };
         let await_volume = peer.applied.confirmed() && action.command().is_some_and(Command::is_volume);
         let stop = action.is_stop();
-        if !step && !matches!(action, PressAction::PlayHere { .. }) {
+        // C52: a take is not continued, and a press after one continues nothing from before it.
+        if matches!(action, PressAction::PlayHere { .. }) {
+            peer.latest_press = None;
+        } else if !step {
             peer.latest_press = Some(nonce);
         }
         peer.pressed.push_back(Pressed {
@@ -2574,6 +2578,9 @@ impl LiveDevice {
                 continue;
             }
             let (starting, tapped) = (press.action.starts(), press.action.tapped());
+            // C52: only a press carried out on the view it quoted (or on its own chain) can
+            // later be continued from its confirmation; a press rebased past a stale view cannot.
+            let mut on_its_view = chain.is_some() || press.quoted.is_some_and(|quoted| player_order(quoted) == player_order(against));
             let (mut command, purpose, against) = match press.action {
                 PressAction::Command(command, purpose) => {
                     let purpose = if chain.is_some() && matches!(purpose, Purpose::Command(_)) {
@@ -2606,6 +2613,7 @@ impl LiveDevice {
                     };
                     match agreement {
                         Ok(current) => {
+                            on_its_view = true;
                             // In one-host, a PC can check the original generation
                             // against its own queue entry, even for two copies of
                             // the same song. Keep that receiver guard.
@@ -2657,7 +2665,7 @@ impl LiveDevice {
                 Ok((_, send)) => {
                     if let Some(sent) = self.peer_mut(target).and_then(|peer| peer.outgoing.as_mut()) {
                         sent.pressed_ms = press.pressed_ms;
-                        sent.quoted = press.quoted;
+                        sent.quoted = press.quoted.filter(|_| on_its_view);
                         sent.retry = press.retry.filter(|intent| chain.is_none() && intent.queue == against.queue_number);
                         sent.await_volume |= press.await_volume;
                         sent.step_followers = followers;

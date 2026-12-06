@@ -292,8 +292,8 @@ struct Dev {
     local_pause_at: Option<u64>,
     /// C52: what this device's surface shows of the host's player, as last painted.
     painted: Option<RemoteView>,
-    /// C52: this device's last press with a view, in the person's order.
-    last_press: Option<Nonce>,
+    /// C52: this device's last press to each peer, in the person's order (core keeps it per peer).
+    last_press: Vec<(Option<LivePeer>, Nonce)>,
     /// C52: when the person last did anything else here that sends or changes the host.
     other_act_at: u64,
 }
@@ -429,8 +429,14 @@ struct C52Model {
     sent: BTreeMap<Nonce, (u64, (u64, u64))>,
     /// When the press's success reached the pressing device.
     confirmed_at: BTreeMap<Nonce, u64>,
+    /// The order of presses and confirmations, finer than the clock.
+    order: u64,
+    confirmed_order: BTreeMap<Nonce, u64>,
     /// What the press did at the host: the version before and after, and the song after.
     produced: BTreeMap<Nonce, ((u64, u64), (u64, u64), String)>,
+    /// Presses carried out on the song they quoted, or on their own chain: only these can be
+    /// continued from their confirmation.
+    on_view: std::collections::BTreeSet<Nonce>,
     cells: BTreeMap<(&'static str, &'static str), usize>,
 }
 
@@ -445,6 +451,7 @@ struct ViewPress {
     quoted: Option<(u64, u64)>,
     song: Option<String>,
     pressed_at: u64,
+    order: u64,
     earlier: Option<Nonce>,
     /// When the earlier press's success had reached this device, if it had by this finger-down.
     earlier_confirmed_at: Option<u64>,
@@ -482,7 +489,7 @@ impl World {
                 rule_owed: None,
                 local_pause_at: None,
                 painted: None,
-                last_press: None,
+                last_press: Vec::new(),
                 other_act_at: 0,
             }
         }).collect();
@@ -594,6 +601,8 @@ impl World {
                     let failed = !matches!(answer, Some(LiveAnswer::Done | LiveAnswer::Changed | LiveAnswer::AlreadySo | LiveAnswer::Added(_)) | None);
                     if !failed && answer.is_some() && self.c52.presses.contains_key(&id.nonce) {
                         self.c52.confirmed_at.entry(id.nonce).or_insert(self.now);
+                        self.c52.order += 1;
+                        self.c52.confirmed_order.entry(id.nonce).or_insert(self.c52.order);
                     }
                     self.follower_receipt(id.nonce, failed);
                     if failed {
@@ -706,7 +715,12 @@ impl World {
     /// and records the state its earlier press was in at this finger-down, by spacing.
     fn c52_pressed(&mut self, i: usize, nonce: Nonce, view: Option<&RemoteView>, host: Option<usize>, painted: bool) -> Option<Nonce> {
         let now = self.now;
-        let earlier = self.devs[i].last_press.replace(nonce);
+        let to = self.devs[i].device.selected_peer();
+        let last = &mut self.devs[i].last_press;
+        let earlier = match last.iter_mut().find(|(peer, _)| *peer == to) {
+            Some((_, slot)) => Some(std::mem::replace(slot, nonce)),
+            None => { last.push((to, nonce)); None }
+        };
         let open = self.c52.presses.values().filter(|press| press.device == i && !press.resolved).count();
         let before = earlier.and_then(|earlier| self.c52.presses.get(&earlier)).cloned();
         if painted && let Some(before) = &before {
@@ -731,7 +745,7 @@ impl World {
             device: i, painted, host, peer: view.map(|view| view.peer), selected: self.devs[i].device.selected_peer(),
             quoted: view.map(|view| player_order(view.against)),
             song: view.and_then(|view| view.player.full.now.as_ref()).map(|entry| entry.id.clone()),
-            pressed_at: now, earlier, earlier_confirmed_at: earlier.and_then(|earlier| self.c52.confirmed_at.get(&earlier).copied()),
+            pressed_at: now, order: { self.c52.order += 1; self.c52.order }, earlier, earlier_confirmed_at: earlier.and_then(|earlier| self.c52.confirmed_at.get(&earlier).copied()),
             host_version: host.map(|h| self.host_version(h)), clean, resolved: false,
         });
         earlier
@@ -742,8 +756,14 @@ impl World {
     fn c52_taken(&mut self, i: usize, nonce: Nonce, earlier: Option<Nonce>) {
         let device = &self.devs[i].device;
         let taken = device.selected_peer().and_then(|peer| device.peer(peer)).is_some_and(|peer| peer.latest_press == Some(nonce));
-        if !taken && self.devs[i].last_press == Some(nonce) {
-            self.devs[i].last_press = earlier;
+        if !taken {
+            let last = &mut self.devs[i].last_press;
+            if let Some(at) = last.iter().position(|(_, slot)| *slot == nonce) {
+                match earlier {
+                    Some(earlier) => last[at].1 = earlier,
+                    None => { last.remove(at); }
+                }
+            }
         }
     }
 
@@ -758,18 +778,25 @@ impl World {
         }
         let Some(press) = self.c52.presses.get(&nonce).cloned() else { return };
         self.c52.produced.insert(nonce, (version, self.host_version(h), player.song_id()));
-        if !press.painted || press.song.as_deref() == Some(song.as_str()) {
+        if press.song.as_deref() == Some(song.as_str()) {
+            self.c52.on_view.insert(nonce);
             return;
         }
-        let chained = press.earlier.is_some_and(|earlier| {
-            let produced = self.c52.produced.get(&earlier)
-                .is_some_and(|(_, after, made)| *made == song && after.1 == version.1 && after.0 <= version.0);
-            let open = press.earlier_confirmed_at.is_none();
-            let confirmed = press.earlier_confirmed_at.is_some_and(|at| press.pressed_at - at <= CONFIRMED_CHAIN_MS)
-                && self.c52.presses.get(&earlier).is_some_and(|earlier| earlier.quoted.is_some() && earlier.quoted == press.quoted);
-            produced && (open || confirmed)
-        });
-        if !chained {
+        let made_it = |earlier: &Nonce| self.c52.produced.get(earlier)
+            .is_some_and(|(_, after, made)| *made == song && after.1 == version.1 && after.0 <= version.0);
+        // (a) and (b), as before C52: an earlier press of this device still open at this
+        // finger-down (a press dropped in between does not stop it).
+        let open = self.c52.presses.iter().any(|(earlier, before)| before.device == press.device && before.order < press.order
+            && self.c52.confirmed_order.get(earlier).is_none_or(|at| *at > press.order) && made_it(earlier));
+        // (c): the person's latest press, confirmed on the same view within the bound.
+        let confirmed = press.earlier.is_some_and(|earlier| made_it(&earlier) && self.c52.on_view.contains(&earlier)
+            && press.earlier_confirmed_at.is_some_and(|at| press.pressed_at - at <= CONFIRMED_CHAIN_MS)
+            && self.c52.presses.get(&earlier).is_some_and(|earlier| earlier.quoted.is_some() && earlier.quoted == press.quoted));
+        let chained = open || confirmed;
+        if chained {
+            self.c52.on_view.insert(nonce);
+        }
+        if press.painted && !chained {
             self.press_fault.get_or_insert_with(|| format!(
                 "C52: device {} pressed {nonce:?} on {:?} and device {h} carried it out on {song}, a song nobody saw there",
                 press.device, press.song));
@@ -786,7 +813,7 @@ impl World {
             press.earlier_confirmed_at, self.c52.produced.get(&earlier), self.c52.sent.get(&earlier), press.host)
         else { return };
         let exact = after.1 == quoted.1 && (after.0 == quoted.0 + 1 || after == quoted && after == was);
-        if exact && press.pressed_at - at <= CONFIRMED_CHAIN_MS
+        if exact && press.pressed_at - at <= CONFIRMED_CHAIN_MS && before.quoted == Some(*quoted)
             && before.quoted.is_some() && before.quoted == press.quoted && before.host == Some(h)
             && press.peer.is_some() && before.peer == press.peer && press.selected == press.peer
             && press.host_version == Some(*after) && self.host_version(h) == *after
@@ -2917,4 +2944,3 @@ fn c52_harness_catches_the_rule_broken_on_purpose() {
         assert!(failure.starts_with("C52:"), "{broken:?}: {failure}");
     }
 }
-
