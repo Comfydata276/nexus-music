@@ -1297,7 +1297,7 @@ impl LiveDevice {
         if self.pull.as_ref().is_some_and(|pull| self.peer(pull.id.peer).is_none())
             && let Some(pull) = self.pull.take()
         {
-            out.push(self.say_move(words::queue_never_came(&pull.name), Some(pull.id.peer.device), &pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
+            out.push(self.say_move(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true), Some(pull.id.peer.device), &pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
         }
         if self.loaded_pull.as_ref().is_some_and(|pull| self.peer(pull.pull.id.peer).is_none())
             && let Some(pull) = self.loaded_pull.take()
@@ -2536,6 +2536,17 @@ impl LiveDevice {
         }
     }
 
+    /// F16 closing round: the words for a take whose queue never came. A bounded take (Windows'
+    /// "This computer") says what ended it: its host gone (or not reached), or its own ten
+    /// seconds; the unbounded take keeps its words.
+    fn pull_never_came(name: &str, bounded: bool, gone: bool) -> String {
+        match (bounded, gone) {
+            (false, _) => words::queue_never_came(name),
+            (true, true) => words::cannot_be_reached_to_move(name),
+            (true, false) => words::take_timed_out(name),
+        }
+    }
+
     fn send_waiting_step(&mut self, target: LivePeer, turn: &LiveTurn<'_>, out: &mut Vec<LiveEffect>) {
         if self.peer(target).and_then(|peer| peer.pressed.front()).is_some_and(Pressed::is_volume_step) {
             self.send_waiting(target, turn, out);
@@ -3332,7 +3343,13 @@ impl LiveDevice {
             Purpose::Give { name, sent, left, .. } => Some((words::gave(
                 if not_delivered { Gave::NotReached } else { Gave::Unknown }, &name, left, sent, self.here,
             ), name)),
-            Purpose::Pull { name, .. } => Some((words::queue_never_came(&name), name)),
+            // (A bounded take ended before its own deadline, or not delivered, or its host gone
+            // from the roster: the host could not be reached.)
+            Purpose::Pull { name, wait_until, .. } => {
+                let gone = not_delivered || self.peer(sent.id.peer).is_none()
+                    || wait_until.is_some_and(|at| self.look_clock_ms < at);
+                Some((Self::pull_never_came(&name, wait_until.is_some(), gone), name))
+            }
             Purpose::StopGiver { name, .. } => Some((words::took(outcome, &name), name)),
             Purpose::Pause(name) | Purpose::Command(name) | Purpose::PaintedTransport(name) | Purpose::Add { name, .. }
             | Purpose::PlayThere { name, .. } => {
@@ -4068,8 +4085,9 @@ impl LiveDevice {
         let before = turn.player.facts().queue_number;
         let device = Some(id.peer.device);
         if !self.authorized(id.peer, turn) || turn.now_ms >= pull.until_ms() {
-            let reason = if self.authorized(id.peer, turn) { crate::link::notice::Reason::here("too-late") } else { crate::link::notice::Reason::server("device-gone") };
-            out.push(self.say_move(words::queue_never_came(&pull.name), device, &pull.name, Some(reason)));
+            let gone = !self.authorized(id.peer, turn);
+            let reason = if gone { crate::link::notice::Reason::server("device-gone") } else { crate::link::notice::Reason::here("too-late") };
+            out.push(self.say_move(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), gone), device, &pull.name, Some(reason)));
             return out;
         }
         if self.player_version(before) != pull.player || (self.selection.is_some() && !self.one_host_mode()) {
@@ -4082,7 +4100,7 @@ impl LiveDevice {
             return out;
         }
         if !self.authorized(id.peer, turn) {
-            out.push(self.say_move(words::queue_never_came(&pull.name), device, &pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
+            out.push(self.say_move(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), true), device, &pull.name, Some(crate::link::notice::Reason::server("device-gone"))));
             return out;
         }
         let adopt = Adopt {
@@ -4322,7 +4340,7 @@ impl LiveDevice {
             self.abort_mark(mark, why, Some(turn), &mut out);
         }
         if let Some(pull) = self.pull.take_if(|pull| now >= pull.until_ms()) {
-            out.push(self.say_move(words::queue_never_came(&pull.name), Some(pull.id.peer.device), &pull.name, Some(crate::link::notice::Reason::here("too-late"))));
+            out.push(self.say_move(Self::pull_never_came(&pull.name, pull.wait_until.is_some(), false), Some(pull.id.peer.device), &pull.name, Some(crate::link::notice::Reason::here("too-late"))));
         }
 
         if self.adoption.is_some() || self.loaded_pull.is_some() {

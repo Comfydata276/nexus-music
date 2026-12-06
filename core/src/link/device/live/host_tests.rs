@@ -3395,6 +3395,39 @@ fn f16_a_take_behind_an_undelivered_full_keeps_to_its_own_deadline() {
     assert!(!pc_node.device.play_here_pending());
 }
 
+/// F16 closing round (S3, S4): the same take once it has asked the host for the queue. Its own
+/// ten seconds run out: "Couldn't get the queue from Pocket in time…", as before it was sent.
+/// The host leaves the roster meanwhile: "Pocket can't be reached…", not "didn't answer".
+#[test]
+fn f16_a_sent_take_ends_in_words_for_what_ended_it() {
+    for gone in [false, true] {
+        let (mut host, mut pc_node, peer) = f16_following_a_new_host();
+        let pressed = NOW + 6_600;
+        let take = nonce(170);
+        pc_node.turn(pressed, |device, turn| device.play_here_with_bounded_wait(take, turn));
+        let expired = NOW + crate::link::WAIT_MS;
+        pc_node.turn(expired, |device, turn| device.poll(None, turn));
+        let LiveEffect::Send { peer: look, .. } = pc_node.turn(expired, |device, turn|
+            device.ask(peer, LiveAsk::Look(Want::Full), nonce(172), turn)).unwrap() else { unreachable!() };
+        let mut full = host.turn(expired, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, look.forward(&pc())), turn));
+        let LiveEffect::Send { peer: full, .. } = take_send(&mut full) else { unreachable!() };
+        let effects = pc_node.turn(expired + 50, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, full.forward(&phone())), turn));
+        assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Send { peer, .. } if peer.nonce == take)), "sent: {effects:?}");
+        let (effects, words) = if gone {
+            (pc_node.device.places(LINE, PlaceList::new(vec![pc()]).unwrap(), expired + 100), words::cannot_be_reached_to_move("Pocket"))
+        } else {
+            let deadline = pressed + crate::link::host::HELD_MS;
+            (pc_node.turn(deadline, |device, turn| device.poll(None, turn)), words::take_timed_out("Pocket"))
+        };
+        let said: Vec<_> = effects.iter().filter_map(|effect| match effect {
+            LiveEffect::Say(words) => Some(pc_node.device.said(words)),
+            _ => None,
+        }).collect();
+        assert!(matches!(&said[..], [one] if one.words == words && one.reason.is_some() && one.about == Some(phone().device)),
+            "gone {gone}: {said:?}");
+    }
+}
+
 /// A PC following a phone host whose music it has just been given, with its first Full of that
 /// host out at `NOW` and unanswered.
 fn f16_following_a_new_host() -> (Node, Node, LivePeer) {
