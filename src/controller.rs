@@ -5115,7 +5115,8 @@ mod person_waiting_tests {
         let notice = &overlay[overlay.find("export component NoticeOverlay").unwrap()..];
         let notice = &notice[..notice.find("export component ToastOverlay").unwrap()];
         assert!(notice.contains("text: root.deferrable ? \"Accept\" : \"OK\";"), "Accept's words fixed");
-        assert!(!notice.contains("Accepting…\""), "no second wording on the button");
+        assert!(!notice.lines().any(|line| line.trim_start().starts_with("text:") && line.contains("Accepting")),
+            "no second wording on the button");
     }
 }
 
