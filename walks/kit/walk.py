@@ -1,0 +1,144 @@
+"""What every check shares: its result (PASS, FAIL or NOT RUN, one line of what was seen, where
+its evidence is), the readiness gates it needs, and waiting with a deadline.
+
+A check is a function that does what a person would and returns one line of what it saw. It
+says FAIL by raising `Fail`; it says NOT RUN by raising `NotRun` (something it needs before
+its press was not so: that is never a pass). A gate that was not reached makes every check
+that needs it NOT RUN, with the gate's own reason."""
+import json
+import time
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+class Fail(Exception):
+    pass
+
+
+class NotRun(Exception):
+    pass
+
+
+@dataclass
+class Result:
+    id: str
+    name: str
+    status: str = "NOT RUN"
+    seen: str = ""
+    evidence: str = ""
+    seconds: float = 0.0
+
+
+@dataclass
+class Walk:
+    out: Path                       # this run's folder
+    run: object = None              # config.Run
+    pc: object = None               # windows.Windows
+    phone: object = None            # the phone repository's walks/phone.Phone
+    gates: dict = field(default_factory=dict)    # name -> None (reached) or the reason it was not
+    results: list = field(default_factory=list)
+    breaks: tuple = ()
+
+    def gate(self, name, test):
+        """Runs a readiness test; it returns None when ready, or why not."""
+        started = time.monotonic()
+        try:
+            reason = test()
+        except Exception as error:  # noqa: BLE001 - any failure to get ready is a reason
+            reason = f"{type(error).__name__}: {error}"
+        self.gates[name] = reason
+        self.log("gates", f"{name}: {'ready' if reason is None else reason} ({time.monotonic() - started:.1f} s)")
+        return reason is None
+
+    def log(self, part, line):
+        (self.out / "evidence").mkdir(parents=True, exist_ok=True)
+        with (self.out / "evidence" / f"{part}.log").open("a") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+
+    def check(self, id, name, needs, body):
+        result = Result(id, name)
+        folder = self.out / "evidence" / id
+        folder.mkdir(parents=True, exist_ok=True)
+        result.evidence = str(folder.relative_to(self.out))
+        started = time.monotonic()
+        marks = {"pc": len(self.pc.steps) if self.pc else 0, "phone": len(self.phone.steps) if self.phone else 0}
+        blocked = [f"{gate}: {self.gates.get(gate, 'not reached')}" for gate in needs if self.gates.get(gate, "not reached")]
+        if blocked:
+            result.seen = "needs " + "; ".join(blocked)
+        else:
+            try:
+                result.seen = body() or ""
+                result.status = "PASS"
+            except Fail as why:
+                result.status, result.seen = "FAIL", str(why)
+            except NotRun as why:
+                result.status, result.seen = "NOT RUN", str(why)
+            except Exception as error:  # noqa: BLE001 - the driver failed: the check did not run
+                result.status, result.seen = "NOT RUN", f"the kit could not do it: {type(error).__name__}: {error}"
+                (folder / "traceback.txt").write_text(traceback.format_exc())
+        result.seconds = time.monotonic() - started
+        self.evidence(folder, result, marks)
+        self.results.append(result)
+        self.log("checks", f"{id} {result.status} {result.seconds:.1f}s {result.seen}")
+        return result
+
+    def evidence(self, folder, result, marks):
+        """What was pressed (each device's steps since the check began), and pictures of both
+        screens if it did not pass."""
+        lines = [f"{result.id} {result.name}: {result.status}", result.seen, ""]
+        for label, device in (("pc", self.pc), ("phone", self.phone)):
+            if device is None:
+                continue
+            for at, what in device.steps[marks[label]:]:
+                lines.append(f"{time.strftime('%H:%M:%S', time.localtime(at))}.{int(at % 1 * 1000):03d} {label}: {what}")
+        (folder / "steps.txt").write_text("\n".join(lines) + "\n")
+        sound = getattr(self.pc, "sound", None)
+        if sound is not None:
+            # Windows' sound over the check: seconds from its start, frames, level, tone.
+            begun = time.monotonic() - result.seconds
+            rows = [f"{t - begun:7.2f} {frames:6d} {level:.4f} {hz or 0:6.1f}"
+                    for t, frames, level, hz in list(sound.samples) if t >= begun - 1]
+            (folder / "pc-sound.txt").write_text("seconds frames level hertz\n" + "\n".join(rows) + "\n")
+        if result.status != "PASS":
+            for label, device in (("pc", self.pc), ("phone", self.phone)):
+                try:
+                    if device is not None and device.running():
+                        device.shot(folder / f"{label}.png")
+                except Exception:  # noqa: BLE001 - a picture is a help, never a result
+                    pass
+
+
+def until(test, seconds, step=0.3):
+    """`test`'s first true answer within `seconds`, or None."""
+    end = time.monotonic() + seconds
+    while True:
+        value = test()
+        if value:
+            return value
+        if time.monotonic() > end:
+            return None
+        time.sleep(step)
+
+
+def staying(test, seconds, step=0.3):
+    """True if `test` holds every time it is asked for `seconds`."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if not test():
+            return False
+        time.sleep(step)
+    return True
+
+
+def page(out: Path, results, title, summary, times, notes=()):
+    """The one page: a table, one row per check, and the summary line."""
+    rows = ["| # | Check | Result | What was seen | Evidence |", "|---|---|---|---|---|"]
+    for r in results:
+        seen = r.seen.replace("|", "/").replace("\n", " ")
+        rows.append(f"| {r.id} | {r.name} | {r.status} | {seen} | `{r.evidence}` |")
+    body = [f"# {title}", "", f"**{summary}**", "", *rows, "",
+            "Times: " + ", ".join(f"{k} {v:.0f} s" for k, v in times.items()), *notes, ""]
+    (out / "report.md").write_text("\n".join(body))
+    (out / "results.json").write_text(json.dumps([r.__dict__ for r in results], indent=1))
+    return out / "report.md"

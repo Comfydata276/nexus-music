@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# The walk kit's one command. See walks/README.md, or: walks/run --help
+exec python3 "$(cd "$(dirname "$0")" && pwd)/kit/run.py" "$@"
