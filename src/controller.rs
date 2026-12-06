@@ -5089,6 +5089,9 @@ mod person_waiting_tests {
             assert!(signin[at..next].contains("person_waiting();"), "{press}");
         }
         assert!(body(actions, "retry_connection").contains("crate::nexus::person_waiting();"), "Try again");
+        // C53: Accept on the recap notice needs the server's yes.
+        let at = signin.find("app_global.on_recap_accept(").unwrap();
+        assert!(signin[at..at + 200].contains("person_waiting();"), "the recap notice's Accept");
         for (source, name) in [(controller, "tick_requests"), (controller, "refresh"), (controller, "show"), (controller, "requests_source_changed"),
             (controller, "reload_requests"), (listening, "refresh_visible"), (listening, "session_changed"), (listening, "show"), (requests, "refresh")]
         {
@@ -5097,7 +5100,22 @@ mod person_waiting_tests {
         }
         // Every place that says it (with the two functions that pass it on), and no other.
         let said: Vec<usize> = [app, listening, requests, signin, nexus, actions].iter().map(|source| source.matches("person_waiting()").count()).collect();
-        assert_eq!(said, [1, 0, 0, 4, 3, 1], "person_waiting() is said somewhere new: check it is a press");
+        assert_eq!(said, [1, 0, 0, 5, 3, 1], "person_waiting() is said somewhere new: check it is a press");
+    }
+
+    /// C53: the recap notice's Later reaches core (a held Accept is dropped), and the dialog
+    /// shows core's words with buttons whose words never change (so never their size).
+    #[test]
+    fn the_recap_notice_tells_core_later_and_shows_cores_words() {
+        let signin = include_str!("nexus/signin.rs");
+        let at = signin.find("app_global.on_recap_later(").unwrap();
+        assert!(signin[at..at + 300].contains("tell(Happened::Recap(RecapInput::Later));"), "Later told to core");
+        assert!(body(signin, "show_recap").contains("app.set_recap_words(status.words.unwrap_or_default().into());"));
+        let overlay = include_str!("../ui/overlays.slint");
+        let notice = &overlay[overlay.find("export component NoticeOverlay").unwrap()..];
+        let notice = &notice[..notice.find("export component ToastOverlay").unwrap()];
+        assert!(notice.contains("text: root.deferrable ? \"Accept\" : \"OK\";"), "Accept's words fixed");
+        assert!(!notice.contains("Accepting…\""), "no second wording on the button");
     }
 }
 

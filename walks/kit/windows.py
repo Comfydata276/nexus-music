@@ -349,12 +349,14 @@ class Windows:
         self.cmd("xdotool", "type", "--clearmodifiers", "--delay", "20", value)
 
     # -- signing in -----------------------------------------------------------------------
-    def sign_in(self, who="wren"):
+    def sign_in(self, who="wren", recap="accept"):
         """Fills the sign-in form (its fields sit at fixed places in the fixed window) and
-        returns when the library's page is drawn."""
+        returns when the library's page is drawn. `recap`: "accept" presses the recap notice's
+        Accept as it comes; "leave" leaves it open (the recap set), and the notice itself is
+        then taken as signed in."""
         person = PEOPLE[who]
-        self.accept_notice()
-        if self.words("Albums"):
+        self.accept_notice(recap)
+        if self.words("Albums") or (recap == "leave" and self.recap_open()):
             return
         if not wait_for(lambda: self.words("Sign in to Nexus Music"), 20):
             raise WindowsError("no sign-in form: " + self.text()[:200])
@@ -366,22 +368,25 @@ class Windows:
         self.click((575, 590), "Sign in")
 
         def signed():
-            self.accept_notice()
-            return self.words("Albums")
+            self.accept_notice(recap)
+            return self.words("Albums") or (recap == "leave" and self.recap_open())
         if not wait_for(signed, 60, 1):
             raise WindowsError("sign-in did not reach the library: " + self.text()[:200])
         for _ in range(2):
             time.sleep(.5)
-            self.accept_notice()
+            self.accept_notice(recap)
 
-    def accept_notice(self):
-        """The notice of what the Nexus server records, after a first sign-in: its OK."""
+    def accept_notice(self, recap="accept"):
+        """The notice of what the Nexus server records, after a first sign-in: its OK. With
+        `recap` "leave", the recap notice ("What this server records") is left open."""
         # Two notices come after a first sign-in, one after the other: "What your Nexus server
         # records" (OK) and "What this server records" (Later / Accept). While either is open
         # the window takes no shortcuts.
         lines = self.ocr()
         title = self.words("server records", lines=lines)
         if not title:
+            return False
+        if recap == "leave" and not self.words("Your Nexus server records", lines=lines):
             return False
         # The box is centred in the window (its middle at x 575), 520 px wide, or 680 when it
         # offers Later; its main button sits at its right, 46 px below its last line of words
@@ -396,6 +401,40 @@ class Windows:
         self.click((right - 60, last + 46), "the notice's main button")
         time.sleep(.8)
         return True
+
+    # -- the recap notice (C53) -------------------------------------------------------------
+    def recap_open(self, lines=None):
+        """The recap notice ("What this server records", with Later and Accept) is open."""
+        lines = lines if lines is not None else self.ocr()
+        return bool(self.words("What this server records", lines=lines)) and not self.words("Your Nexus server records", lines=lines)
+
+    def recap_button(self, lines=None):
+        """Where the recap notice's Accept is: at the box's right (680 px wide, centred at x
+        575), 46 px below its last line of words, as accept_notice finds it. Read while the row
+        beside the buttons is empty; the buttons never move (C53), so the place is kept."""
+        lines = lines if lines is not None else self.ocr()
+        title = self.words("What this server records", lines=lines)
+        if not title:
+            return None
+        right = 575 + 340
+        last = max((row[0][1] + row[0][3] // 2 for row in lines if len(row) >= 4
+                    and 575 - 340 <= row[0][0] <= right and title[1] < row[0][1] < 700
+                    and not self.words("reach your Nexus server", lines=[row])), default=None)
+        return None if last is None else (right - 60, last + 46)
+
+    def recap_words(self, button):
+        """What the notice says beside its buttons (core's words), read in the row of `button`,
+        left of Later: "" for nothing."""
+        row_y = button[1]
+        words = [w for row in self.ocr() for w in row
+                 if abs(w[1] + w[3] / 2 - row_y) <= 14 and 575 - 340 <= w[0] <= button[0] - 160]
+        return " ".join(w[4] for w in sorted(words, key=lambda w: w[0])).strip()
+
+    def resize(self, width, height):
+        """The window's size, as a person drags it (its place kept)."""
+        self.note(f"window size {width}x{height}")
+        self.cmd("bash", "-c", f"xdotool search --name '^Nexus Music$' windowsize %1 {width} {height}", check=False)
+        time.sleep(1.5)
 
     def attach(self):
         """Takes over a copy already running (for trying the driver by hand)."""

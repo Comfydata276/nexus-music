@@ -117,6 +117,9 @@ BREAKS = {
                         {"W1": "FAIL"}, broken_exe),
     "no-wait": Break("readiness is not waited for: checks start as soon as each app has signed in", "start", {}),
     # -- faults for one check --------------------------------------------------------------
+    "recap-accept-lost": Break("R1: Windows' clicks on the recap notice's Accept never arrive", ("R1",),
+                               {"R1": "FAIL"}, *press("pc", "click", "the recap notice's Accept", exact=False),
+                               armed=True),
     "pause-lost": Break("W4: Windows' Space never arrives", ("W4",), {"W4": "FAIL"}, *press("pc", "key", "space")),
     "next-lost": Break("W5: Windows' Ctrl+Right never arrives", ("W5",), {"W5": "FAIL"},
                        *press("pc", "key", "ctrl+Right")),

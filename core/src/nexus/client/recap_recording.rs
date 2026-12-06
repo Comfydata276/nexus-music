@@ -347,6 +347,8 @@ impl Client {
     /// answers.
     fn server_check_coming(&self) -> bool {
         let Some(live) = self.live.as_ref() else { return false; };
+        // A check due while Offline or with no network is not coming until they change.
+        if live.offline || self.line_network_down { return false; }
         let Some(origin) = live.saved.as_ref().map(|saved| saved.nexus.as_str()) else { return false; };
         live.waiting(|purpose| matches!(purpose, Purpose::Verify { origin: asked } if asked == origin))
             || self.origin_state(origin).is_some_and(|state| state.hello.is_some() || state.verify_due.is_some())
