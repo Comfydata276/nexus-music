@@ -48,10 +48,34 @@ pub fn end_window_thread(ctl: Rc<Controller>) -> bool {
     {
         crate::taskbar::uninstall();
         crate::frame::uninstall();
+        crate::session::uninstall();
     }
     crate::listening::end_window_thread();
     drop(CONTROLLER.with(|slot| slot.borrow_mut().take()));
     Rc::into_inner(ctl).map(drop).is_some()
+}
+
+/// Puts the window's watchers on (`session`, then the title bar's, `frame`) once the window is
+/// there: it is made as the event loop starts, and a start slower than the first try left both
+/// off for the whole run before C57-2 (no title bar of the app's own, and nothing saved when
+/// Windows ended the session). Tried every 60 ms, for about 10 s.
+#[cfg(windows)]
+fn watch_window(tries: u32, session: bool, frame: bool) {
+    slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
+        with(|ctl| {
+            let session = session || crate::session::install(&ctl.ui);
+            let frame = frame || {
+                let own = !ctl.settings.borrow().standard_title_bar;
+                let installed = crate::frame::install(&ctl.ui, own);
+                crate::frame::set_scale(ctl.ui.window().scale_factor());
+                ctl.ui.global::<ui::App>().set_custom_frame(installed && own);
+                installed
+            };
+            if !(session && frame) && tries < 160 {
+                watch_window(tries + 1, session, frame);
+            }
+        });
+    });
 }
 
 /// Runs `f` with the controller. Only meaningful on the UI thread.
@@ -1115,16 +1139,10 @@ impl Controller {
         slint::Timer::single_shot(Duration::from_millis(50), || {
             with(|ctl| ctl.apply_theme());
         });
-        // Take over the title bar, once there is a window to take it over from.
+        // Watch for Windows ending the session, and take over the title bar, once there is a
+        // window to do it on: tried until there is (C57-2).
         #[cfg(windows)]
-        slint::Timer::single_shot(Duration::from_millis(60), || {
-            with(|ctl| {
-                let own = !ctl.settings.borrow().standard_title_bar;
-                let installed = crate::frame::install(&ctl.ui, own);
-                crate::frame::set_scale(ctl.ui.window().scale_factor());
-                ctl.ui.global::<ui::App>().set_custom_frame(installed && own);
-            });
-        });
+        watch_window(0, false, false);
         // Likewise the buttons on the taskbar thumbnail.
         #[cfg(windows)]
         slint::Timer::single_shot(Duration::from_millis(400), || {
@@ -1457,13 +1475,25 @@ impl Controller {
         let _ = slint::quit_event_loop();
     }
 
+    /// Windows ends the session (`session`): it may end the process as soon as this returns,
+    /// and `main`'s end never runs, so everything a close saves is saved here (C57-2). What
+    /// can't be had again comes first, in milliseconds: the word to the line, then what is
+    /// local, as `quit` has it, and the journal's last records. Then what waits on others, each
+    /// bounded: the line's close (at most 2 s; it ends as soon as the line has closed) and the
+    /// diagnostics' last checkpoint (at most 5 s). (The Nexus server's helpers are ended after
+    /// this, by `session`, as `main` ends them: at most 2 s each.)
     #[cfg(windows)]
     pub(crate) fn end_windows_session(self: &Rc<Self>) {
-        // Windows ends the process when this returns: the leave is waited for here, bounded.
-        self.link_host_leave();
-        self.finish_quit();
+        let waits = self.link_host_leave_word();
+        self.save_queue();
+        self.save_settings();
+        self.downloads.borrow_mut().save_if_due(true);
         self.saver.flush();
         crate::journal::finish();
+        self.link_host_leave_wait(waits);
+        self.finish_quit();
+        self.saver.flush();
+        diagnostics::finish(self);
     }
 
     // ---- updates -------------------------------------------------------------------------------
@@ -5183,6 +5213,34 @@ mod person_waiting_tests {
         let leave = body(include_str!("link.rs"), "link_host_leave_then");
         assert!(leave.contains("timer.start(slint::TimerMode::Repeated"), "the wait is a timer");
         assert!(!leave.contains("sleep(") && !leave.contains("recv("), "nothing in it waits");
+    }
+
+    /// C57-2: when Windows ends the session, everything a close saves is saved before the
+    /// handler returns (`main`'s end never runs): the word first, what is local and the
+    /// journal next, then the bounded waits. It is watched on its own, not by the title bar's
+    /// watcher, and both are put on whenever the window is there, not only at 60 ms.
+    #[test]
+    fn a_session_end_saves_what_a_close_saves_and_is_watched_on_its_own() {
+        let end = body(include_str!("controller.rs"), "end_windows_session");
+        let order = ["self.link_host_leave_word();", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
+            "self.saver.flush();", "crate::journal::finish();", "self.link_host_leave_wait(", "self.finish_quit();",
+            "diagnostics::finish(self);"];
+        let at: Vec<usize> = order.iter().map(|step| end.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
+        // What `main` does after the event loop, the session's end does too.
+        let main = include_str!("main.rs");
+        let tail = &main[main.find("slint::run_event_loop_until_quit()").unwrap()..main.find("if !controller::end_window_thread(").unwrap()];
+        for step in ["save_queue()", "save_settings()", "save_if_due(true)", "saver.flush()", "journal::finish()", "diagnostics::finish("] {
+            assert!(tail.contains(step) && end.contains(step), "{step}");
+        }
+        // And the component's helpers ended after, from the watcher, as `main` ends them.
+        let session = include_str!("session.rs");
+        let (handled, helpers) = (session.find("ctl.end_windows_session()").unwrap(), session.find("::shutdown();").unwrap());
+        assert!(handled < helpers && tail.contains("::shutdown();"));
+        let frame = include_str!("frame.rs");
+        assert!(!frame.contains("WM_ENDSESSION") && !frame.contains("WM_QUERYENDSESSION"), "not the title bar's watcher");
+        let watch = body(include_str!("controller.rs"), "watch_window");
+        assert!(watch.contains("crate::session::install(") && watch.contains("watch_window(tries + 1"), "tried again until the window is there");
     }
 
     /// C32, C34: the person waiting is said at presses (any page opened, moved to in history
