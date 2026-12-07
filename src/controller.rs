@@ -1666,21 +1666,15 @@ impl Controller {
                         return;
                     }
                 };
-                // The installer closes the app as it starts, maybe before the save at the
-                // end of `main`: the settings are on the disk first, as 0.40.10 had them.
+                // The settings are on the disk first, as 0.40.10 had them.
                 ctl.save_settings();
-                match crate::update::run_installer(&path) {
-                    // The installer replaces the program and opens the new version.
-                    Ok(()) => ctl.quit(),
-                    Err(reason) => {
-                        diagnostics::fault(FaultPlace::Updates, FaultShape::Unavailable);
-                        // Don't leave the user stuck: the same file is one click away in a browser.
-                        page.set_update_status(format!("Couldn't start the installer: {reason} The download page has been opened instead.").into());
-                        if let Some(release) = ctl.update.borrow().as_ref() {
-                            crate::update::open_in_browser(&release.page);
-                        }
-                    }
-                }
+                // The installer replaces the program and opens the new version. It closes the
+                // program as it starts, so it is started as the app's last step, once the end
+                // has saved everything and said goodbye (`main`; C57): started here, it cut
+                // all of that short. An end that hangs still gets it after a bound.
+                let release_page = ctl.update.borrow().as_ref().map(|release| release.page.clone()).unwrap_or_default();
+                crate::update::hand_over_at_end(path, release_page);
+                ctl.quit();
             });
         });
     }
