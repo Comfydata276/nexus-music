@@ -131,7 +131,7 @@ impl Controller {
         ui::MenuEntry { separator: true, ..Default::default() }
     }
 
-    fn open_menu(&self, target: Target, title: &str, entries: Vec<ui::MenuEntry>, x: f32, y: f32) {
+    pub(crate) fn open_menu(&self, target: Target, title: &str, entries: Vec<ui::MenuEntry>, x: f32, y: f32) {
         self.link_queue_menu(false);
         let menu = self.ui.global::<ui::Menu>();
         menu.set_title(title.into());
@@ -703,7 +703,7 @@ impl Controller {
         self.open_menu(Target::None, "Sort by", entries, x, y);
     }
 
-    fn menu_activated(self: &Rc<Self>, id: &str) {
+    pub(crate) fn menu_activated(self: &Rc<Self>, id: &str) {
         match id {
             "offline-off" => {
                 self.close_menu();
@@ -874,7 +874,12 @@ impl Controller {
                 ids.sort_unstable();
                 ids.dedup();
                 let changed = ids.len();
-                self.set_song_stars(ids, like);
+                let mut chosen: Vec<Song> =
+                    songs.iter().filter(|song| self.is_starred(song) != like).cloned().collect();
+                chosen.sort_by(|a, b| a.id.cmp(&b.id));
+                chosen.dedup_by(|a, b| a.id == b.id);
+                debug_assert_eq!(chosen.len(), ids.len());
+                self.set_song_stars(chosen, like);
                 self.toast(match (changed, like) {
                     (1, true) => "1 song added to Liked songs".to_string(),
                     (n, true) => format!("{n} songs added to Liked songs"),
@@ -1373,11 +1378,8 @@ impl Controller {
                     },
                     move |ctl, result| match result {
                         Ok(()) => {
-                            ctl.invalidate(&key);
+                            ctl.list_outdated(&key, ctl.current_route() == Some(page));
                             ctl.reload_playlists();
-                            if ctl.current_route() == Some(page) {
-                                ctl.refresh();
-                            }
                         }
                         Err(e) => ctl.toast(e.to_string()),
                     },
@@ -1467,6 +1469,8 @@ impl Controller {
         let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
         let key = format!("playlist:{playlist_id}");
         let page = Route::Playlist(playlist_id.clone());
+        // A reading of the playlist asked meanwhile may not have these songs (C59).
+        self.list_changing(&key);
         self.request(
             move |client| {
                 client.add_to_playlist(&playlist_id, &ids)?;
@@ -1482,16 +1486,17 @@ impl Controller {
                         added.record(&playlist_id, &ids, at);
                         true
                     });
-                    ctl.invalidate(&key);
+                    ctl.list_changed(&key);
                     ctl.toast(format!("Added to “{name}”"));
-                    if ctl.current_route() == Some(page) {
-                        // The playlist is on screen: show the new songs in it.
-                        ctl.refresh();
-                    } else {
-                        ctl.reload_playlists();
-                    }
+                    // The playlist as kept stays, and is asked for again: on screen, the new
+                    // songs are taken in without a jump (C59).
+                    ctl.list_outdated(&key, ctl.current_route() == Some(page));
+                    ctl.reload_playlists();
                 }
-                Err(e) => ctl.toast(e.to_string()),
+                Err(e) => {
+                    ctl.list_changed(&key);
+                    ctl.toast(e.to_string());
+                }
             },
         );
     }
@@ -1710,37 +1715,40 @@ impl Controller {
             return self.toast("Radio stations can't be added to Liked songs");
         }
         let starred = !self.is_starred(song);
-        self.set_song_stars(vec![song.id.clone()], starred);
+        self.set_song_stars(vec![song.clone()], starred);
         self.toast(if starred { "Added to Liked songs" } else { "Removed from Liked songs" });
     }
 
-    /// Likes or unlikes these songs. Unliked songs leave the Liked songs page if it's showing.
-    fn set_song_stars(self: &Rc<Self>, ids: Vec<String>, starred: bool) {
+    /// Likes or unlikes these songs. Liked songs shows it at once, open or not, online or
+    /// offline (C59): a like goes in at the top, an unlike leaves it.
+    fn set_song_stars(self: &Rc<Self>, songs: Vec<Song>, starred: bool) {
         let offline = self.is_offline();
-        for id in &ids {
-            self.star_saving("id", id.clone(), starred, false);
+        for song in &songs {
+            self.star_song_saving(song, starred);
         }
         // Offline, what "Like all" holds is written down once for the press, not once a song.
-        if offline && !ids.is_empty() {
+        if offline && !songs.is_empty() {
             self.save_pending_for_press();
         }
-        if starred || ids.is_empty() || !self.page.borrow().liked_songs {
-            return;
-        }
-        let gone: std::collections::HashSet<&str> = ids.iter().map(|id| id.as_str()).collect();
-        let (songs, meta) = {
-            let mut page = self.page.borrow_mut();
-            page.songs.retain(|song| !gone.contains(song.id.as_str()));
-            page.can_play = !page.songs.is_empty();
-            page.meta = crate::controller::count(page.songs.len() as u32, "song");
-            (page.songs.clone(), page.meta.clone())
-        };
-        // If the queue is playing Liked songs, they leave it too.
-        self.source_list_now("liked", &songs);
-        let view = self.ui.global::<ui::View>();
-        view.set_meta(meta.into());
-        view.set_can_play(self.page.borrow().can_play);
-        self.rebuild_tracks();
+    }
+
+    /// A song liked or unliked here: its heart everywhere, and Liked songs as kept and on
+    /// screen, at once; then sent. Until the server has answered, a reading of Liked songs
+    /// asked meanwhile is not taken (it may not have the change).
+    fn star_song_saving(self: &Rc<Self>, song: &Song, starred: bool) {
+        use crate::controller::own_lists::LIKED;
+        let id = song.id.clone();
+        self.apply_star("id", &id, starred);
+        self.liked_here(&id, starred, Some(song));
+        self.invalidate("albums:");
+        self.list_changing(LIKED);
+        let change = crate::offline::Pending::star("id", id.clone(), starred);
+        let song = song.clone();
+        self.submit_saving_then(change, move |ctl, reason| {
+            ctl.apply_star("id", &id, !starred);
+            ctl.liked_here(&id, !starred, Some(&song));
+            ctl.toast(format!("That didn't save. {reason}"));
+        }, false, |ctl| ctl.list_changed(LIKED));
     }
 
     pub fn toggle_page_star(self: &Rc<Self>) {
@@ -1764,20 +1772,16 @@ impl Controller {
         self.star_saving(kind, id, starred, true);
     }
 
-    /// `set_star`; offline, `save` false leaves writing it down to the caller.
+    /// `set_star` (an album; a song's like is `star_song_saving`); offline, `save` false
+    /// leaves writing it down to the caller.
     fn star_saving(self: &Rc<Self>, kind: &'static str, id: String, starred: bool, save: bool) {
         self.apply_star(kind, &id, starred);
-        // Lists of liked things are now out of date.
-        self.invalidate("liked");
+        // Lists of liked albums are now out of date (Liked songs holds songs only).
         self.invalidate("albums:");
         let change = crate::offline::Pending::star(kind, id.clone(), starred);
         self.submit_saving(change, move |ctl, reason| {
             ctl.apply_star(kind, &id, !starred);
             ctl.toast(format!("That didn't save. {reason}"));
-            // A song taken off the Liked songs page is still liked after all: show it again.
-            if ctl.page.borrow().liked_songs {
-                ctl.refresh();
-            }
         }, save);
     }
 
@@ -1832,39 +1836,14 @@ mod recap_tests {
     use crate::journal::tests::JournalProbe;
     use crate::subsonic::{Client, fake};
     use std::io::Write as _;
-    use std::sync::mpsc::{channel, Sender};
     use std::time::{Duration, Instant};
-
-    type Job = Box<dyn FnOnce() + Send>;
-
-    #[derive(Clone)]
-    struct Window(Sender<Job>);
-
-    impl slint::platform::Platform for Window {
-        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError> {
-            use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
-        }
-
-        fn new_event_loop_proxy(&self) -> Option<Box<dyn slint::platform::EventLoopProxy>> {
-            Some(Box::new(self.clone()))
-        }
-    }
-
-    impl slint::platform::EventLoopProxy for Window {
-        fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> { Ok(()) }
-
-        fn invoke_from_event_loop(&self, job: Job) -> Result<(), slint::EventLoopError> {
-            self.0.send(job).map_err(|_| slint::EventLoopError::EventLoopTerminated)
-        }
-    }
 
     #[test]
     fn recap_records_the_actions_that_the_windows_adapter_carries_out() {
         let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-recap-ui")));
         let paths = crate::config::Paths::in_dir(&folder);
-        let (jobs, callbacks) = channel();
-        slint::platform::set_platform(Box::new(Window(jobs))).unwrap();
+        let event_loop = crate::controller::test_loop::take();
+        let callbacks = &event_loop.jobs;
         let ctl = Controller::test_window(paths);
         let probe = JournalProbe::active();
         let address = fake::server(|target, _, stream| {
@@ -1989,7 +1968,7 @@ mod recap_tests {
         assert_eq!(kinds(take(1)), ["offline_switched"]);
         ctl.toggle_song_star(&song("offline"));
         assert_eq!(take(1)[0]["target_id"], "offline");
-        ctl.set_song_stars(vec!["all-a".into(), "all-b".into()], true);
+        ctl.set_song_stars(vec![song("all-a"), song("all-b")], true);
         assert_eq!(take(2).iter().map(|row| row["target_id"].as_str().unwrap()).collect::<Vec<_>>(), ["all-a", "all-b"]);
         ctl.set_offline_mode(false);
         assert_eq!(take(1)[0]["offline_mode"], false);

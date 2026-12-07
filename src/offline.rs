@@ -160,13 +160,23 @@ impl Controller {
     /// `submit`; offline, `save` false leaves writing it down to the caller, once for many
     /// (`save_pending_for_press`).
     pub(crate) fn submit_saving(self: &Rc<Self>, change: Pending, refused: impl FnOnce(&Rc<Controller>, String) + Send + 'static, save: bool) {
+        self.submit_saving_then(change, refused, save, |_| {});
+    }
+
+    /// `submit_saving`, and `settled` once the change is no longer on its way: the server
+    /// answered (done or refused), or it is held to be sent later (offline, or the server out
+    /// of reach). What is held is counted again when it is sent (`flush_pending`).
+    pub(crate) fn submit_saving_then(
+        self: &Rc<Self>, change: Pending, refused: impl FnOnce(&Rc<Controller>, String) + Send + 'static, save: bool,
+        settled: impl FnOnce(&Rc<Controller>) + Send + 'static,
+    ) {
         if self.is_offline() {
             // A like or a rating is the person's press, and waits for the disk; a play counted
             // is playback moving on, and doesn't (unless a like is waiting too: `write_pending`).
             let durable = if matches!(change, Pending::Played { .. }) { Durable::InPassing } else { Durable::Flushed };
             self.pending.borrow_mut().push(change);
             if save { self.save_pending(durable); }
-            return;
+            return settled(self);
         }
         let sent = change.clone();
         self.request(
@@ -176,12 +186,16 @@ impl Controller {
                 Ok(())
             },
             move |ctl, result| match result {
-                Ok(()) => {}
+                Ok(()) => settled(ctl),
                 // The server said no.
-                Err(error @ ApiError::Server { .. }) if !error.sign_in_refused() => refused(ctl, error.to_string()),
+                Err(error @ ApiError::Server { .. }) if !error.sign_in_refused() => {
+                    settled(ctl);
+                    refused(ctl, error.to_string());
+                }
                 // It couldn't be asked: no connection, or a proxy answering in its place.
                 // (An answer from the network: in passing.)
                 Err(_) => {
+                    settled(ctl);
                     ctl.pending.borrow_mut().push(change);
                     ctl.save_pending(Durable::InPassing);
                     ctl.set_unreachable(true);
@@ -199,10 +213,19 @@ impl Controller {
         }
         let waiting = std::mem::take(&mut *self.pending.borrow_mut());
         *self.sending.borrow_mut() = waiting.clone();
+        // Likes held are on their way now: a reading of Liked songs asked meanwhile may not
+        // have them, and is not taken (C59). Liked songs as kept has them already.
+        let likes = waiting.iter().any(|change| matches!(change, Pending::Star { kind, .. } if kind == "id"));
+        if likes {
+            self.list_changing(crate::controller::own_lists::LIKED);
+        }
         let (account, path) = (self.account(), self.pending_path());
         self.api_pool.spawn(move || {
             let sent = send_all(&waiting, |change| change.send(&client));
             crate::controller::post(move |ctl| {
+                if likes {
+                    ctl.list_changed(crate::controller::own_lists::LIKED);
+                }
                 if ctl.account() != account {
                     // Someone else has signed in meanwhile. What wasn't sent stays in the
                     // file of the account it was made under, ahead of anything there already.
@@ -217,9 +240,6 @@ impl Controller {
                 // Anything changed while this was going on comes after what was kept.
                 ctl.pending.borrow_mut().splice(0..0, sent.kept);
                 ctl.save_pending(Durable::InPassing);
-                if sent.done > 0 {
-                    ctl.invalidate("liked");
-                }
                 if sent.lost_touch && ctl.client().is_some() {
                     ctl.set_unreachable(true);
                 }

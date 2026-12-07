@@ -1159,6 +1159,8 @@ export component TrackListPage inherits Rectangle {
     property <length> row-height: 56px;
     property <length> section-height: 44px;
     property <length> header-height: self.hero-height + 72px + 36px + 8px;
+    init => { View.rows-top = self.header-height; }
+    changed header-height => { View.rows-top = self.header-height; }
     property <length> rows-height: View.tracks.length * self.row-height + View.track-sections * self.section-height;
     property <length> scrolled: -View.scroll-y;
     property <int> first: max(0, floor((self.scrolled - self.header-height) / self.row-height) - View.track-sections - 2);

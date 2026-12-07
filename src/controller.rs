@@ -21,6 +21,10 @@ use crate::pool::Pool;
 use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
+pub(crate) mod own_lists;
+
+use nexus_core::own_lists::Moment;
+
 thread_local! {
     static CONTROLLER: RefCell<Option<Rc<Controller>>> = const { RefCell::new(None) };
 }
@@ -89,6 +93,72 @@ pub fn post(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || {
         with(f);
     });
+}
+
+/// Tests whose work comes back through `post`: Slint keeps one event loop proxy for the whole
+/// test process, so every such test shares this one, and they run one at a time.
+#[cfg(test)]
+pub(crate) mod test_loop {
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::sync::{Mutex, MutexGuard};
+
+    pub(crate) type Job = Box<dyn FnOnce() + Send>;
+
+    /// Where what is posted goes now: the test holding the loop.
+    static CURRENT: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    static PROXY_GIVEN: AtomicBool = AtomicBool::new(false);
+
+    struct Platform;
+
+    impl slint::platform::Platform for Platform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError> {
+            use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+
+        fn new_event_loop_proxy(&self) -> Option<Box<dyn slint::platform::EventLoopProxy>> {
+            // (Once for the process: Slint keeps the first.)
+            (!PROXY_GIVEN.swap(true, Ordering::SeqCst)).then(|| Box::new(Proxy) as Box<dyn slint::platform::EventLoopProxy>)
+        }
+    }
+
+    struct Proxy;
+
+    impl slint::platform::EventLoopProxy for Proxy {
+        fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> { Ok(()) }
+
+        fn invoke_from_event_loop(&self, job: Job) -> Result<(), slint::EventLoopError> {
+            let current = CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match current.as_ref() {
+                Some(sender) => sender.send(job).map_err(|_| slint::EventLoopError::EventLoopTerminated),
+                None => Err(slint::EventLoopError::EventLoopTerminated),
+            }
+        }
+    }
+
+    /// The loop, held for a test's whole run: what is posted comes to `jobs`, for the test to
+    /// run on its own thread (the window's).
+    pub(crate) struct Loop {
+        pub(crate) jobs: Receiver<Job>,
+        _turn: MutexGuard<'static, ()>,
+    }
+
+    impl Drop for Loop {
+        fn drop(&mut self) {
+            *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
+    }
+
+    pub(crate) fn take() -> Loop {
+        let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        slint::platform::set_platform(Box::new(Platform)).unwrap();
+        let (sender, jobs) = channel();
+        *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
+        Loop { jobs, _turn: turn }
+    }
 }
 
 /// A change to a playlist or to this player's queue that can be taken back.
@@ -451,6 +521,8 @@ pub struct Controller {
     cache: RefCell<HashMap<String, (Instant, PageData)>>,
     /// Pages being fetched ahead of a click, so a hover doesn't fetch the same thing twice.
     prefetching: RefCell<HashSet<String>>,
+    /// Liked songs and the playlists, kept up to date on screen (C59).
+    own_lists: own_lists::OwnLists,
     toast_timer: slint::Timer,
     pub tick_timer: slint::Timer,
     update_timer: slint::Timer,
@@ -675,6 +747,7 @@ impl Controller {
             nav: RefCell::default(),
             cache: RefCell::default(),
             prefetching: RefCell::default(),
+            own_lists: own_lists::OwnLists::default(),
             toast_timer: slint::Timer::default(),
             tick_timer: slint::Timer::default(),
             update_timer: slint::Timer::default(),
@@ -949,6 +1022,8 @@ impl Controller {
         let turn = self.turn.get();
         let name = self.listening_playlist_name(&id);
         let observed = crate::journal::ActionTime::now();
+        // A reading of the playlist asked meanwhile may not have this edit (C59).
+        self.list_changing(&format!("playlist:{id}"));
         self.playlist_pool.spawn(move || {
             let result = carry_out(&client, &id, &expected, &edit);
             if let (Ok(Outcome::Done { before, .. }), Some(observed)) = (&result, &observed) {
@@ -969,6 +1044,7 @@ impl Controller {
                     return;
                 }
                 let key = format!("playlist:{id}");
+                ctl.list_changed(&key);
                 let showing = ctl.current_route() == Some(Route::Playlist(id.clone()));
                 // The person's own change, taken by the server: what it added is dated, and
                 // what it took out is told to the other devices. (Only what the change itself
@@ -982,10 +1058,10 @@ impl Controller {
                     });
                 }
                 match result {
-                    // It had changed elsewhere: show how it stands now. Either way its length
-                    // and running time on the page want bringing up to date.
-                    Ok(Outcome::Done { .. }) if showing => ctl.refresh(),
-                    Ok(Outcome::Done { .. }) => ctl.invalidate(&key),
+                    // It may have changed elsewhere, and its length and running time on the page
+                    // want bringing up to date: the page as kept stays (it shows the edit),
+                    // and is asked for again; on screen, taken in without a jump (C59).
+                    Ok(Outcome::Done { .. }) => ctl.list_outdated(&key, showing),
                     // Nothing was sent. The page already shows the change, so it goes back to
                     // what the server has, and there's nothing to undo.
                     Ok(Outcome::HidesSongs) => {
@@ -1467,6 +1543,7 @@ impl Controller {
         }
         // Coming back to the app: see what's happened on other devices meanwhile.
         self.look_elsewhere();
+        self.came_to_front();
     }
 
     pub fn quit(self: &Rc<Self>) {
@@ -1885,6 +1962,7 @@ impl Controller {
         self.replace_client(Some(client));
         // A new account's turn: what was begun for the one before is not taken for this one.
         self.turn.set(self.turn.get().wrapping_add(1));
+        self.forget_list_reads();
         // The songs kept from streaming are this person's and this music server's alone.
         self.song_cache.scope(&format!("{}\n{}\n{}", self.folder.borrow(), self.client().map(|c| c.server().to_string()).unwrap_or_default(), self.client().map(|c| c.username().to_string()).unwrap_or_default()));
         self.load_account();
@@ -2787,6 +2865,7 @@ impl Controller {
         // Its downloads under way are cancelled, and a late result of anything begun for it
         // is not taken for the next account's (`turn`).
         self.turn.set(self.turn.get().wrapping_add(1));
+        self.forget_list_reads();
         {
             let mut downloads = self.downloads.borrow_mut();
             downloads.cancel_all();
@@ -3205,6 +3284,9 @@ impl Controller {
         }
 
         let key = route.cache_key();
+        // Liked songs and a playlist are asked for again while on screen (C59).
+        let own = own_lists::own_key(&route).is_some();
+        self.watch_own_list(&route);
         if !force && self.read_big_page(&key, &route, scroll, hint.clone(), generation) {
             // Until it's read: what's already known of the page, or a blank panel.
             match hint {
@@ -3227,6 +3309,15 @@ impl Controller {
             Some((age, data)) => {
                 note_search_results(search_ticket, &data);
                 self.apply_page(data, scroll);
+                if own {
+                    // The kept copy stays on screen; the server is asked unless it was read
+                    // under 5 s ago, and its answer taken in without a jump (C59).
+                    self.list_kept(&key, age);
+                    if self.list_due(&key, Moment::Opened) {
+                        self.recheck_list(route, key);
+                    }
+                    return;
+                }
                 if age < FRESH_FOR {
                     return;
                 }
@@ -3255,6 +3346,8 @@ impl Controller {
         if search && let Ok(mut searches) = pages::SEARCHES.lock() {
             searches.started(&key, generation);
         }
+        // An own list's reading is taken only if nothing changed it here meanwhile (C59).
+        let ticket = own.then(|| self.list_asking(&key));
         self.api_pool.spawn(move || {
             let first = pages::load(&client, &route);
             let page = match first {
@@ -3266,6 +3359,9 @@ impl Controller {
                     let network = matches!(e, crate::subsonic::ApiError::Network(_));
                     let offline_home = matches!(route, Route::Home) && network;
                     return post(move |ctl| {
+                        if let Some(ticket) = ticket {
+                            ctl.list_failed(&key, ticket);
+                        }
                         crate::journal::search_results(search_ticket, 0, None);
                         if network && !ctl.settings.borrow().offline {
                             ctl.set_unreachable(true);
@@ -3290,9 +3386,13 @@ impl Controller {
                 let page = page.clone();
                 let key = key.clone();
                 post(move |ctl| {
-                    ctl.remember(&key, Instant::now(), page.clone());
-                    ctl.observe_playlist(&page);
-                    ctl.source_list_now(&key, &page.songs);
+                    // (Not taken: drawn all the same, there being nothing else to show, and
+                    // asked for again at the next check.)
+                    if ticket.is_none_or(|ticket| ctl.list_answered(&key, ticket)) {
+                        ctl.remember(&key, Instant::now(), page.clone());
+                        ctl.observe_playlist(&page);
+                        ctl.source_list_now(&key, &page.songs);
+                    }
                     if ctl.nav.borrow().generation == generation {
                         ctl.apply_page(page, scroll);
                     }
@@ -3331,12 +3431,20 @@ impl Controller {
             let newest = !search || pages::SEARCHES.lock().map_or(true, |searches| searches.newest(&key, generation));
             let unfinished = search && whole.offers_note.starts_with("Looking");
             let keep = newest && !unfinished;
-            if keep {
+            // (An own list's is kept once its reading is known to be taken, below.)
+            if keep && ticket.is_none() {
                 store_page(&file, &whole);
             }
             post(move |ctl| {
                 note_search_results(search_ticket, &whole);
-                if keep {
+                if let Some(ticket) = ticket {
+                    if !ctl.list_took(&key, ticket) {
+                        return;
+                    }
+                    if let Some(dir) = file.parent() {
+                        ctl.keep_list(&key, &whole, dir);
+                    }
+                } else if keep {
                     ctl.remember(&key, Instant::now(), whole.clone());
                 } else if newest {
                     // The first paint's copy, kept while this was looking, goes too.

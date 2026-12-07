@@ -398,6 +398,10 @@ export global View {
     in property <bool> can-reorder;
 
     in-out property <length> scroll-y;
+    // Where a song list's first row starts on its page, below the cover, title and column
+    // header: the page keeps it up to date, so the app can tell which row is at the top of
+    // the view.
+    in-out property <length> rows-top;
 
     callback play(playing: bool);
     callback toggle-shuffle();

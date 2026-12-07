@@ -58,8 +58,12 @@ unsafe extern "system" fn on_message(
     _data: usize,
 ) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE;
-    if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 && crate::nexus::shared_state_enabled() {
-        crate::controller::post(|ctl| ctl.refresh_shared());
+    if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 {
+        if crate::nexus::shared_state_enabled() {
+            crate::controller::post(|ctl| ctl.refresh_shared());
+        }
+        // Liked songs or a playlist on screen is asked for again (C59).
+        crate::controller::post(|ctl| ctl.came_to_front());
     }
     // (Windows ending the session is watched on its own: `session`, C57-2.)
     let layout = LAYOUT.get();
