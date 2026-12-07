@@ -11,10 +11,16 @@ ${Using:StrFunc} StrStr
 !define APP_NAME "Nexus Music"
 !define APP_EXE "NexusMusic.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NexusMusic"
-; How long a running copy is given to end by itself before it is ended outright. Its own end
-; is bounded at about 19 s and takes 2 to 4 s as a rule; an update starts this installer once
-; that end is done, or 25 s after it began if it hangs (src/update.rs, HANDOVER_DEADLINE).
+; How long a running copy is given to end by itself before it is ended outright. An update
+; starts this installer at the press, while the app is still whole, and the app's end follows
+; at once. That end is bounded at about 24 s (Controller::quit and src/main.rs: the queue's
+; writer 5 s before the leave, the leave 2 s, the queue's writer again 5 s, the listening
+; journal 5 s, diagnostics 5 s, the Nexus server's component 2 s, besides a few small file
+; writes) and takes well under a second to 4 s as a rule.
 !define APP_END_WAIT_MS 30000
+; The longest any one helper (tasklist, taskkill) is waited for. One that takes longer is ended
+; and counts as "can't be told", so no path leaves a quiet installer waiting for ever.
+!define HELPER_WAIT_MS 5000
 
 Name "${APP_NAME}"
 OutFile "../dist/NexusMusic-Setup-${VERSION}.exe"
@@ -43,21 +49,28 @@ VIAddVersionKey "LegalCopyright" ""
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-; Pushes 1 while a copy of the app is running, else 0 (also when that can't be told).
+; Pushes 1 while a copy of the app is running, else 0 (also when that can't be told: tasklist
+; missing, failing, or not done within HELPER_WAIT_MS).
 Function AppRunning
-  nsExec::ExecToStack 'tasklist /FI "IMAGENAME eq ${APP_EXE}" /NH /FO CSV'
+  StrCpy $1 ""
+  nsExec::ExecToStack /TIMEOUT=${HELPER_WAIT_MS} 'tasklist /FI "IMAGENAME eq ${APP_EXE}" /NH /FO CSV'
   Pop $0
   Pop $1
   ${StrStr} $2 $1 '"${APP_EXE}"'
-  ${If} $2 == ""
+  ${If} $0 == "timeout"
+  ${OrIf} $0 == "error"
+  ${OrIf} $2 == ""
     Push 0
   ${Else}
     Push 1
   ${EndIf}
 FunctionEnd
 
-; Pushes 0 once no copy of the app runs, or 1 if one still does after $R8 milliseconds.
+; Pushes 0 once no copy of the app runs, or 1 if one still does after $R8 milliseconds. Also
+; bounded by its passes (each sleeps 250 ms), should the clock not be read.
 Function WaitForAppEnd
+  StrCpy $3 0
+  StrCpy $5 0
   System::Call 'kernel32::GetTickCount() i .r3'
   ${Do}
     Call AppRunning
@@ -65,9 +78,12 @@ Function WaitForAppEnd
     ${If} $0 == 0
       ${ExitDo}
     ${EndIf}
+    StrCpy $4 0
     System::Call 'kernel32::GetTickCount() i .r4'
     IntOp $4 $4 - $3
+    IntOp $5 $5 + 250
     ${If} $4 >= $R8
+    ${OrIf} $5 >= $R8
       ${ExitDo}
     ${EndIf}
     Sleep 250
@@ -78,8 +94,8 @@ FunctionEnd
 Section "Install"
   ; An upgrade can't replace the program while it's running. Ending it outright cuts short
   ; what its end saves and says (C57), so a running copy is given the chance to end by itself:
-  ; - Quiet (/S, how the app updates itself: it starts this installer as it ends): wait up to
-  ;   APP_END_WAIT_MS, then end a copy still running outright, so one that hangs is still
+  ; - Quiet (/S, how the app updates itself: it starts this installer, then ends): wait up
+  ;   to APP_END_WAIT_MS, then end a copy still running outright, so one that hangs is still
   ;   replaced.
   ; - From a double-click: the person is asked to quit it (Retry once done, Ignore to have it
   ;   ended outright, as before, Abort to stop). No message is sent to its windows: a close
@@ -105,7 +121,9 @@ Section "Install"
       app_end_ignored:
     ${EndIf}
   ${EndIf}
-  nsExec::Exec 'taskkill /IM "${APP_EXE}" /F'
+  ; A taskkill that does not finish in time is ended; the install goes on, as it always has.
+  nsExec::Exec /TIMEOUT=${HELPER_WAIT_MS} 'taskkill /IM "${APP_EXE}" /F'
+  Pop $0
   Sleep 400
 
   SetOutPath "$INSTDIR"
@@ -146,7 +164,8 @@ Function .onInstSuccess
 FunctionEnd
 
 Section "Uninstall"
-  nsExec::Exec 'taskkill /IM "${APP_EXE}" /F'
+  nsExec::Exec /TIMEOUT=${HELPER_WAIT_MS} 'taskkill /IM "${APP_EXE}" /F'
+  Pop $0
   Sleep 400
 
   Delete "$INSTDIR\${APP_EXE}"

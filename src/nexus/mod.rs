@@ -865,8 +865,7 @@ mod tests {
         let main = include_str!("../main.rs");
         let tail = &main[main.find("slint::run_event_loop_until_quit()").unwrap()..];
         let order = ["save_queue", "save_settings", "saver.flush", "journal::finish", "diagnostics::finish",
-            "nexus::shutdown();", "nexus::end_window_thread();", "controller::end_window_thread(controller)",
-            "update::hand_over();", "Ok(())"];
+            "nexus::shutdown();", "nexus::end_window_thread();", "controller::end_window_thread(controller)", "Ok(())"];
         let at: Vec<usize> = order.iter().map(|step| tail.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
     }

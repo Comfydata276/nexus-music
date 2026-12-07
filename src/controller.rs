@@ -1430,10 +1430,19 @@ impl Controller {
     }
 
     pub fn quit(self: &Rc<Self>) {
-        // One-host mode: the line says `leaving` first, bounded, so followers show nobody at
-        // once rather than holding this computer for ten seconds (MUST 6). The windows go at
-        // once; the app ends behind them when the line has closed.
+        // One-host mode: the line says `leaving` first, so followers show nobody at once
+        // rather than holding this computer for ten seconds (MUST 6). The windows go at once;
+        // the app ends behind them as soon as the line has closed, bounded. Only the word is
+        // handed over here: the wait for the line is a timer, which can't tick before this
+        // returns.
         self.link_host_leave_then(true, Controller::finish_quit);
+        // So what is local is on the disk before anything waits on another device or the
+        // server (C57): the queue (its writer waited for), the settings and the downloads'
+        // list. The end in `main` writes them once more, after the last of playback.
+        self.save_queue();
+        self.save_settings();
+        self.downloads.borrow_mut().save_if_due(true);
+        self.saver.flush();
     }
 
     fn finish_quit(self: &Rc<Self>) {
@@ -1668,13 +1677,22 @@ impl Controller {
                 };
                 // The settings are on the disk first, as 0.40.10 had them.
                 ctl.save_settings();
-                // The installer replaces the program and opens the new version. It closes the
-                // program as it starts, so it is started as the app's last step, once the end
-                // has saved everything and said goodbye (`main`; C57): started here, it cut
-                // all of that short. An end that hangs still gets it after a bound.
-                let release_page = ctl.update.borrow().as_ref().map(|release| release.page.clone()).unwrap_or_default();
-                crate::update::hand_over_at_end(path, release_page);
-                ctl.quit();
+                // Started while the app is fully alive, so that however its end goes the
+                // installer is already running. The installer waits for the end (its saves,
+                // the journal, the goodbye) before it replaces anything, and ends a copy still
+                // running after its bound (installer/nexus-music.nsi, C57).
+                match crate::update::run_installer(&path) {
+                    // The installer replaces the program and opens the new version.
+                    Ok(()) => ctl.quit(),
+                    Err(reason) => {
+                        diagnostics::fault(FaultPlace::Updates, FaultShape::Unavailable);
+                        // Don't leave the user stuck: the same file is one click away in a browser.
+                        page.set_update_status(format!("Couldn't start the installer: {reason} The download page has been opened instead.").into());
+                        if let Some(release) = ctl.update.borrow().as_ref() {
+                            crate::update::open_in_browser(&release.page);
+                        }
+                    }
+                }
             });
         });
     }
@@ -5143,6 +5161,23 @@ mod person_waiting_tests {
         let indent: String = indent.chars().take_while(|c| c.is_whitespace()).collect();
         let end = source[start..].find(&format!("\n{indent}}}\n")).map_or(source.len(), |at| start + at);
         source[start..end].to_owned()
+    }
+
+    /// C57: at a close, the `leaving` word is handed to the line first (the phone is told at
+    /// once), then what is local is written (and the queue's writer waited for) in the same
+    /// turn of the window's thread; the wait for the line is a timer, so it comes after them,
+    /// never before.
+    #[test]
+    fn a_quit_saves_what_is_local_before_it_waits_on_the_line() {
+        let quit = body(include_str!("controller.rs"), "quit");
+        let order = ["self.link_host_leave_then(", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
+            "self.saver.flush();"];
+        let at: Vec<usize> = order.iter().map(|step| quit.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
+        // The leave waits only by a timer on this thread: nothing in it sleeps or blocks.
+        let leave = body(include_str!("link.rs"), "link_host_leave_then");
+        assert!(leave.contains("timer.start(slint::TimerMode::Repeated"), "the wait is a timer");
+        assert!(!leave.contains("sleep(") && !leave.contains("recv("), "nothing in it waits");
     }
 
     /// C32, C34: the person waiting is said at presses (any page opened, moved to in history

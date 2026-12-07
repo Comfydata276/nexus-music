@@ -129,8 +129,5 @@ fn main() -> Result<(), slint::PlatformError> {
     if !controller::end_window_thread(controller) {
         nexus::trace(format_args!("the controller was still held as the app ended"));
     }
-    // An update's installer starts now that everything above is done, never before (C57):
-    // it closes the program as it starts, and closing it earlier cut the saves above short.
-    update::hand_over();
     Ok(())
 }
