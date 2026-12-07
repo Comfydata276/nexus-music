@@ -1425,12 +1425,9 @@ impl Controller {
             }
             Decision::Wait(side) => {
                 diagnostics::fault(FaultPlace::Downloads, FaultShape::Read);
-                // Named as the person chose it: the new folder's place, or the one before.
-                let folder = match side {
-                    Side::To => record.chosen.clone(),
-                    Side::From => record.previous_shown.clone(),
-                };
-                self.unsettled(account, record.chosen.clone(), Why::Unreachable { folder });
+                // Named as the person chose it: the new folder's place, the one before, or both.
+                let why = Why::waiting(&look, side, &record.previous_shown, &record.chosen);
+                self.unsettled(account, record.chosen.clone(), why);
                 return Some(elsewhere);
             }
             Decision::Finish { moves, drop_from } => (true, moves, drop_from, None),

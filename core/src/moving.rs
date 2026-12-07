@@ -197,6 +197,8 @@ pub enum Standing {
 pub enum Why {
     /// That folder (as the person chose it) can't be read.
     Unreachable { folder: String },
+    /// Neither folder (as the person chose them) can be read.
+    NeitherReachable { from: String, to: String },
     /// So many of its files couldn't be moved: forward, or back into `folder`.
     Stuck { back: Option<String>, count: usize },
     /// Every file is in the new folder, but the setting naming it couldn't be saved.
@@ -212,11 +214,25 @@ impl Why {
     pub fn key(&self) -> String {
         match self {
             Why::Unreachable { folder } => format!("unreachable {folder}"),
+            Why::NeitherReachable { .. } => "unreachable both".into(),
             Why::Stuck { back: None, .. } => "stuck forward".into(),
             Why::Stuck { back: Some(_), .. } => "stuck back".into(),
             Why::Unsaved => "unsaved".into(),
             Why::RecordUnread => "record unread".into(),
         }
+    }
+
+    /// Why a stopped move waits, `side` the folder `decide` waits for: named as the person
+    /// chose it (`from_shown`, `chosen`), and both named when neither can be read.
+    pub fn waiting(look: &Look, side: Side, from_shown: &str, chosen: &str) -> Why {
+        if look.unreadable.contains(&Side::From) && look.unreadable.contains(&Side::To) {
+            return Why::NeitherReachable { from: from_shown.into(), to: chosen.into() };
+        }
+        let folder = match side {
+            Side::From => from_shown,
+            Side::To => chosen,
+        };
+        Why::Unreachable { folder: folder.into() }
     }
 
     /// Whether to tell it, `told` the key of what was told last (if anything).
@@ -291,6 +307,9 @@ impl Standing {
             Why::Unreachable { folder } => format!(
                 "Your downloads' move to {chosen}, stopped part-way, isn't finished: {folder} can't be reached now. It will be when the app next starts with {folder} there."
             ),
+            Why::NeitherReachable { from, to } => format!(
+                "Your downloads' move to {chosen}, stopped part-way, isn't finished: neither {from} nor {to} can be reached now. It will be when the app next starts with both there."
+            ),
             Why::Stuck { back: None, count } => format!(
                 "Your downloads' move to {chosen}, stopped part-way, isn't finished: {count} of its files couldn't be moved. {}",
                 why.when()
@@ -313,15 +332,15 @@ impl Standing {
     /// comes to ("9 songs, 30 MB", or empty for none): while a move is unfinished, said with
     /// it, never a bare "Nothing downloaded". `None`: the plain line.
     pub fn storage(&self, shown: &str) -> Option<String> {
-        let shown = if shown.is_empty() { "none shown" } else { shown };
+        let (shown, lead) = if shown.is_empty() { ("none shown", "None shown") } else { (shown, shown) };
         match self {
             Standing::Settled => None,
             Standing::Finishing { chosen } => Some(format!("Being moved to {chosen}: {shown} so far")),
             Standing::Unsettled { why: Why::RecordUnread, .. } => {
-                Some(format!("{shown} while the note of an unfinished move can't be read (Change gives the move up)"))
+                Some(format!("{lead} while the note of an unfinished move can't be read (Change gives the move up)"))
             }
             Standing::Unsettled { chosen, .. } => {
-                Some(format!("{shown} while the move to {chosen} is unfinished (Change gives it up)"))
+                Some(format!("{lead} while the move to {chosen} is unfinished (Change gives it up)"))
             }
         }
     }
@@ -332,6 +351,7 @@ impl Why {
     fn when(&self) -> String {
         match self {
             Why::Unreachable { folder } => format!("The move is finished when the app next starts with {folder} there."),
+            Why::NeitherReachable { from, to } => format!("The move is finished when the app next starts with {from} and {to} there."),
             Why::Stuck { .. } | Why::Unsaved | Why::RecordUnread => "It is tried again when the app next starts.".to_string(),
         }
     }
@@ -579,6 +599,19 @@ mod tests {
         assert!(Why::Unreachable { folder: "D:\\Old".into() }.to_tell(Some(&gone.key())), "the other folder now: said");
         assert!(Why::Stuck { back: Some("D:\\Old".into()), count: 1 }.to_tell(Some(&stuck.key())));
         assert!(says_finishing(None) && says_finishing(Some(&gone.key())));
+        // Both folders gone: both named; one of them back, the other is said.
+        let mut both = look(Setting::From, &[("a.flac", Found::Neither), ("index-a.json", Found::Neither)]);
+        both.unreadable = vec![Side::From, Side::To];
+        let Decision::Wait(side) = decide(&both) else { panic!("{:?}", decide(&both)) };
+        let neither = Why::waiting(&both, side, "D:\\Old", "E:\\Music");
+        assert_eq!(neither, Why::NeitherReachable { from: "D:\\Old".into(), to: "E:\\Music".into() });
+        let said = Standing::Unsettled { chosen: "E:\\Music".into(), why: neither.clone() }.told().unwrap();
+        assert!(said.contains("neither D:\\Old nor E:\\Music can be reached"), "{said}");
+        both.unreadable = vec![Side::To];
+        let one = Why::waiting(&both, Side::To, "D:\\Old", "E:\\Music");
+        assert_eq!(one, Why::Unreachable { folder: "E:\\Music".into() });
+        assert!(one.to_tell(Some(&neither.key())), "one of them back: the other is said");
+        assert!(says_finishing(Some(&neither.key())));
         assert!(!says_finishing(Some(&stuck.key())) && !says_finishing(Some(&Why::Unsaved.key())));
     }
 
@@ -620,7 +653,7 @@ mod tests {
         assert!(unread.told().unwrap().contains("can't be read"));
         let wait = Standing::Unsettled { chosen: "E:\\Music".into(), why: Why::Unreachable { folder: "E:\\Music".into() } };
         let line = wait.storage("").unwrap();
-        assert!(line.contains("none shown while the move to E:\\Music is unfinished") && !line.contains("Nothing downloaded"), "{line}");
+        assert!(line.starts_with("None shown while the move to E:\\Music is unfinished") && !line.contains("Nothing downloaded"), "{line}");
         assert!(wait.storage("9 songs, 30 MB").unwrap().starts_with("9 songs, 30 MB while"));
         assert_eq!(Standing::Settled.storage("9 songs, 30 MB"), None);
     }
