@@ -2807,6 +2807,10 @@ impl Controller {
         });
         player.on_seek_by(|seconds| {
             with(|ctl| {
+                // C58 V2: in the window a seek takes no press, as the seek bar.
+                if ctl.link_window() {
+                    return;
+                }
                 if crate::link::one_host() && ctl.link_host_seek_by(f64::from(seconds)) {
                     return;
                 }

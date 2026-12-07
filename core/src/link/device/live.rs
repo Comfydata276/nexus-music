@@ -29,6 +29,8 @@ use crate::{
 mod applied;
 use applied::AppliedVolume;
 mod player_facts;
+mod window;
+pub use window::{ClockShown, KEPT_FULL_MS, KeptFull, WindowClock};
 use player_facts::{LEGACY_BITS, PLAYER_BITS, PlayerFacts};
 pub use player_facts::RemotePlayerFacts;
 
@@ -335,6 +337,50 @@ impl SteeringSummary {
             format!("Paused on {}", self.title)
         }
     }
+
+    /// What of `full`, the last Full painted, can stay painted while this summary of a newer
+    /// display is ahead of it (C58). A press carried out (Play/Pause, Next, a seek, a jump…)
+    /// makes the player's display newer than its Full, and the Full follows a moment later:
+    /// in between, the follower keeps what it had rather than blanking it.
+    ///
+    /// Only the same player's Full is kept: another peer's (another host, or this host on a
+    /// line opened since) is not this player's state.
+    pub fn over_full(&self, full: &RemoteView) -> SummaryOverFull {
+        if full.peer != self.peer {
+            return SummaryOverFull::Not;
+        }
+        let names = |entry: &crate::link::message::Entry| self.entry.as_deref().map_or_else(
+            || entry.title == self.title && entry.artist == self.artist,
+            |id| entry.id == id,
+        );
+        let same_queue = full.against.queue_number == self.against.queue_number;
+        if same_queue && full.player.full.now.as_ref().is_some_and(names) {
+            return SummaryOverFull::SameEntry;
+        }
+        SummaryOverFull::Moved {
+            row: if same_queue { full.player.full.queue.iter().position(names) } else { None },
+        }
+    }
+}
+
+/// [`SteeringSummary::over_full`]: how much of the last Full stays painted under a summary.
+///
+/// In every case but `Not`, the Full's queue rows, context, shuffle, repeat and volume stay as
+/// they were until the next Full (the rows change only with a Full, never with a summary).
+/// Controls that core judges on that Full (a row's jump, remove and move, a seek, Shuffle,
+/// Repeat) take no press meanwhile; transport goes by the summary (`press_on_summary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryOverFull {
+    /// Not the same player: the summary alone is shown.
+    Not,
+    /// The summary names the very entry the Full shows (same queue, the same song by id, else
+    /// by title and artist): the Full stays painted, and only playing or paused is the
+    /// summary's. A queue that holds the same song twice in a row cannot be told apart here.
+    SameEntry,
+    /// The same player moved to another song, or to a whole new queue. The song shown is the
+    /// Full's row `row` (an index into its queue) when the summary's song is among the rows
+    /// shown, in the same queue; otherwise only the summary's title and artist are known.
+    Moved { row: Option<usize> },
 }
 
 #[derive(Debug)]
@@ -344,6 +390,9 @@ struct DisplayState {
     since_ms: u64,
     summary: SteeringSummary,
     from_notice: bool,
+    /// Whether that state let the volume be set (C58: under a state the player pushed, the
+    /// heard state is let go, and this is the newest word on it).
+    can_set_volume: bool,
 }
 
 #[derive(Debug)]
@@ -1569,6 +1618,27 @@ impl LiveDevice {
         let level = peer.applied.level?;
         let can_set = self.fresh_selected(now_ms, authorized).map_or(peer.applied.can_set, |heard| heard.state.can_set_volume);
         Some((level, can_set))
+    }
+
+    /// Whether the selected player's newest state lets its volume be set (C58). While its Full is
+    /// owed, `view()` marks the last Full stale and unable to take a volume; the newest state
+    /// still says, and a volume press is judged on that state, not on the Full.
+    /// Whether the selected player's newest state, heard within [`FRESH_MS`], lets its volume
+    /// be set. C58: a state the player pushed (a notice, after a press carried out there) lets
+    /// the heard state go until the next answer; its own word counts then, so the volume
+    /// control is not lost for the window.
+    pub fn fresh_can_set_volume(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<bool> {
+        let heard = self.fresh_selected(now_ms, authorized)
+            .map(|heard| (state_order(heard.state.against), heard.state.can_set_volume));
+        let pushed = self.selected_peer().filter(|peer| authorized(*peer, now_ms))
+            .and_then(|peer| self.peer(peer)?.display.as_ref())
+            .filter(|display| now_ms.checked_sub(display.since_ms).is_some_and(|age| age < FRESH_MS))
+            .map(|display| (state_order(display.against), display.can_set_volume));
+        match (heard, pushed) {
+            (Some(heard), Some(pushed)) if pushed.0 > heard.0 => Some(pushed.1),
+            (Some(heard), _) => Some(heard.1),
+            (None, pushed) => pushed.map(|(_, can_set)| can_set),
+        }
     }
 
     /// The latest absolute target for another key press. The rendered slider
@@ -5339,6 +5409,7 @@ impl Peer {
         }
         self.display = (state.speaks == speaks).then(|| DisplayState {
             against: state.against, since_ms, summary: SteeringSummary::heard(id, state), from_notice,
+            can_set_volume: state.can_set_volume,
         });
     }
 

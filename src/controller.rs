@@ -340,6 +340,9 @@ struct TrayState {
     playing: bool,
     has_track: bool,
     starred: bool,
+    /// The song's like is known by its id (C58: not in the window for a song known only by
+    /// its title and artist); else the taskbar's like button is blank and takes no press.
+    can_like: bool,
     title: slint::SharedString,
     artist: slint::SharedString,
 }
@@ -1346,6 +1349,9 @@ impl Controller {
         }
         let mini = self.mini.borrow();
         let Some(mini) = mini.as_ref() else { return };
+        if !self.link_steering() {
+            mini.set_can_like(true);
+        }
         let scale = mini.window().scale_factor();
         let edge = (mini.get_art_size() * scale).ceil() as i32;
         let old_request = (200.0 * scale.max(1.0)) as i32;
@@ -1355,11 +1361,14 @@ impl Controller {
             let linked = self.ui.global::<ui::Linked>();
             let track = player.get_track();
             let (position, length) = (player.get_position(), player.get_duration());
-            let details_known = !linked.get_partial();
+            // As the bar (C58): the clocks while the song shown is known, in the window too;
+            // the heart while its like is known by the song's id.
+            let details_known = linked.get_song_shown();
             mini.set_has_track(player.get_has_track());
             mini.set_song(track.title);
             mini.set_artist(track.artist);
             mini.set_starred(track.starred);
+            mini.set_can_like(linked.get_like_known());
             mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
             mini.set_elapsed(if details_known && player.get_has_track() { clock(position as u32).into() } else { "".into() });
             mini.set_total(if details_known && length > 0.0 { clock(length as u32).into() } else { "".into() });
@@ -1388,6 +1397,12 @@ impl Controller {
         has_tray && self.settings.borrow().close_to_tray
     }
 
+    /// Whether the taskbar's like button takes a press, as last sent (tests).
+    #[cfg(test)]
+    pub(crate) fn tray_can_like(&self) -> Option<bool> {
+        self.tray_state.borrow().as_ref().map(|state| state.can_like)
+    }
+
     /// Shows the tray icon only while it has a job: when closing hides the window to it.
     pub fn sync_tray(&self) {
         #[cfg(any(windows, test))]
@@ -1400,6 +1415,7 @@ impl Controller {
                 playing: self.link_tray_playing().unwrap_or_else(|| player.get_playing()),
                 has_track,
                 starred: track.starred,
+                can_like: !self.link_steering() || self.ui.global::<ui::Linked>().get_like_known(),
                 title: if has_track { track.title } else { "".into() },
                 artist: if has_track { track.artist } else { "".into() },
             };
@@ -1411,7 +1427,7 @@ impl Controller {
             self.tray_updates.set(self.tray_updates.get() + 1);
             #[cfg(windows)]
             {
-                crate::taskbar::update(state.playing, state.has_track, state.starred);
+                crate::taskbar::update(state.playing, state.has_track, state.starred, state.can_like);
                 if let Some(tray) = self.tray.borrow().as_ref() {
                     tray.set_shown(state.shown);
                     tray.set_playing(state.playing);
