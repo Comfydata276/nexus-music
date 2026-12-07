@@ -1676,7 +1676,7 @@ export component NowPlayingPage inherits Rectangle {
                 spacing: 4px;
 
                 Text {
-                    text: Linked.partial && !Linked.painted-full ? (Linked.one-host ? "Host queue unavailable" : "Queue pending") : Player.queue.length == 0 ? "Nothing queued after this" : "Up next";
+                    text: Linked.old-queue ? "" : Linked.partial && !Linked.painted-full ? (Linked.one-host ? "Host queue unavailable" : "Queue pending") : Player.queue.length == 0 ? "Nothing queued after this" : "Up next";
                     color: Theme.muted;
                     font-size: 13px;
                     font-weight: 600;

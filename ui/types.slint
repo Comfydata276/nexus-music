@@ -488,6 +488,12 @@ export global Linked {
     // context; its song when the summary names it) until the next Full (C58). Its controls
     // that core judges on that Full still take no press while `partial`.
     in property <bool> painted-full;
+    // C58: the song shown is known (its clocks and the seek bar's place are drawn); its like is
+    // known by its id (the heart is drawn and takes a press); the rows painted are of a queue
+    // the player has left (their heading is blank). All true but the last outside the window.
+    in property <bool> song-shown: true;
+    in property <bool> like-known: true;
+    in property <bool> old-queue: false;
     // The preceding Full's length, only while a partial view can still be the same seek target.
     in property <float> pending-seek-duration;
     in property <string> steering-summary;

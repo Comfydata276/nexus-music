@@ -97,6 +97,9 @@ export component MiniPlayer inherits Window {
     in property <bool> has-track;
     in property <bool> playing;
     in property <bool> starred;
+    // The song's like is known by its id (C58: not in the window when the song is known only by
+    // its title and artist): otherwise the heart keeps its place, unseen, and takes no press.
+    in property <bool> can-like: true;
     // How far through the song, 0 to 1; and the same as times, e.g. "1:02" and "3:47".
     in property <float> progress;
     in property <string> elapsed;
@@ -243,9 +246,10 @@ export component MiniPlayer inherits Window {
                     icon: root.starred ? Icons.heart-fill : Icons.heart;
                     icon-size: 17px;
                     tint: root.starred ? Theme.warm : Theme.muted;
-                    enabled: root.has-track;
+                    opacity: root.can-like ? 1 : 0;
+                    enabled: root.has-track && root.can-like;
                     label: root.starred ? "Remove from Liked songs" : "Add to Liked songs";
-                    clicked => { root.toggle-star(); }
+                    clicked => { if root.can-like { root.toggle-star(); } }
                 }
 
                 Rectangle {
@@ -436,11 +440,12 @@ export component MainWindow inherits Window {
                 Player.previous();
                 return accept;
             }
-            if (Linked.one-host || !Linked.partial) && event.modifiers.control && event.text == Key.UpArrow {
+            // (In the window too, in one-host and steer mode alike: judged on the newest state, C58.)
+            if event.modifiers.control && event.text == Key.UpArrow {
                 Player.change-volume(0.05);
                 return accept;
             }
-            if (Linked.one-host || !Linked.partial) && event.modifiers.control && event.text == Key.DownArrow {
+            if event.modifiers.control && event.text == Key.DownArrow {
                 Player.change-volume(-0.05);
                 return accept;
             }

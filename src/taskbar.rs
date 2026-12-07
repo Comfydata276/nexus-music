@@ -39,6 +39,7 @@ struct Bar {
     playing: bool,
     has_track: bool,
     liked: bool,
+    can_like: bool,
     /// Download progress shown on the taskbar button, in thousandths; `None` when idle.
     progress: Option<u32>,
     /// Windows broadcasts this message when it (re)creates the app's taskbar button.
@@ -168,7 +169,10 @@ impl Bar {
             THUMBBUTTON { dwFlags: if self.playing { flags } else { THBF_HIDDEN },
                 ..button(PAUSE, self.pause, "Pause") },
             button(NEXT, self.next, "Next"),
-            if self.liked {
+            if !self.can_like {
+                // C58: blank in its place, and no press, while the song's like is not known.
+                THUMBBUTTON { hIcon: HICON::default(), dwFlags: THBF_DISABLED, ..button(LIKE, self.like, "") }
+            } else if self.liked {
                 button(LIKE, self.liked_icon, "Remove from Liked songs")
             } else {
                 button(LIKE, self.like, "Add to Liked songs")
@@ -258,6 +262,7 @@ pub fn install(ui: &crate::ui::MainWindow) {
             playing: false,
             has_track: false,
             liked: false,
+            can_like: true,
             progress: None,
             button_created,
         };
@@ -284,14 +289,15 @@ pub fn uninstall() {
 }
 
 /// Updates the play/pause and like buttons, and whether the buttons can be pressed.
-pub fn update(playing: bool, has_track: bool, liked: bool) {
+pub fn update(playing: bool, has_track: bool, liked: bool, can_like: bool) {
     BAR.with(|bar| {
         if let Ok(mut bar) = bar.try_borrow_mut() {
             if let Some(bar) = bar.as_mut() {
-                if bar.playing != playing || bar.has_track != has_track || bar.liked != liked || !bar.added {
+                if bar.playing != playing || bar.has_track != has_track || bar.liked != liked || bar.can_like != can_like || !bar.added {
                     bar.playing = playing;
                     bar.has_track = has_track;
                     bar.liked = liked;
+                    bar.can_like = can_like;
                     bar.show();
                 }
             }

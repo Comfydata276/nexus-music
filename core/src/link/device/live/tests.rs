@@ -13,6 +13,8 @@ mod discovery_search;
 mod press_tests;
 #[path = "summary_over_full_tests.rs"]
 mod summary_over_full_tests;
+#[path = "window_tests.rs"]
+mod window_tests;
 use crate::{
     link::{
         message::Entry,

@@ -74,3 +74,41 @@ fn another_players_full_is_never_kept() {
     other.peer = peer(2, 2);
     assert_eq!(other.over_full(&full()), SummaryOverFull::Not);
 }
+
+#[test]
+fn a_song_in_the_rows_twice_is_found_at_its_first_place() {
+    let mut twice = full();
+    twice.player.full.queue = vec![song("c2", "Copper Two"), song("c3", "Copper Three"), song("c2", "Copper Two")];
+    assert_eq!(summary("Copper Two", Some("c2"), 4).over_full(&twice), SummaryOverFull::Moved { row: Some(0) });
+    assert_eq!(summary("Copper Two", None, 4).over_full(&twice), SummaryOverFull::Moved { row: Some(0) });
+    // The playing song again further down: it reads as the same entry (the summary carries no
+    // place in the queue).
+    twice.player.full.queue.push(song("c1", "Copper One"));
+    assert_eq!(summary("Copper One", Some("c1"), 4).over_full(&twice), SummaryOverFull::SameEntry);
+}
+
+#[test]
+fn the_same_title_by_another_artist_is_another_song() {
+    let mut other = summary("Copper One", None, 4);
+    other.artist = "Fern".into();
+    assert_eq!(other.over_full(&full()), SummaryOverFull::Moved { row: None });
+    let mut other = summary("Copper Two", None, 4);
+    other.artist = "Fern".into();
+    assert_eq!(other.over_full(&full()), SummaryOverFull::Moved { row: None });
+}
+
+#[test]
+fn another_account_generation_is_another_player() {
+    let mut other = summary("Copper One", Some("c1"), 4);
+    other.peer.line.account_generation = 8;
+    assert_eq!(other.over_full(&full()), SummaryOverFull::Not);
+}
+
+#[test]
+fn an_empty_summary_title_names_no_song_of_the_full() {
+    // A stop, or the end of the queue: nothing playing, by title or by id.
+    let stopped = summary("", None, 4);
+    assert_eq!(stopped.over_full(&full()), SummaryOverFull::Moved { row: None });
+    let stopped = SteeringSummary { artist: String::new(), ..stopped };
+    assert_eq!(stopped.over_full(&full()), SummaryOverFull::Moved { row: None });
+}

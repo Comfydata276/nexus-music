@@ -29,6 +29,8 @@ use crate::{
 mod applied;
 use applied::AppliedVolume;
 mod player_facts;
+mod window;
+pub use window::{ClockShown, KEPT_FULL_MS, KeptFull, WindowClock};
 use player_facts::{LEGACY_BITS, PLAYER_BITS, PlayerFacts};
 pub use player_facts::RemotePlayerFacts;
 
@@ -388,6 +390,9 @@ struct DisplayState {
     since_ms: u64,
     summary: SteeringSummary,
     from_notice: bool,
+    /// Whether that state let the volume be set (C58: under a state the player pushed, the
+    /// heard state is let go, and this is the newest word on it).
+    can_set_volume: bool,
 }
 
 #[derive(Debug)]
@@ -1618,8 +1623,22 @@ impl LiveDevice {
     /// Whether the selected player's newest state lets its volume be set (C58). While its Full is
     /// owed, `view()` marks the last Full stale and unable to take a volume; the newest state
     /// still says, and a volume press is judged on that state, not on the Full.
+    /// Whether the selected player's newest state, heard within [`FRESH_MS`], lets its volume
+    /// be set. C58: a state the player pushed (a notice, after a press carried out there) lets
+    /// the heard state go until the next answer; its own word counts then, so the volume
+    /// control is not lost for the window.
     pub fn fresh_can_set_volume(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<bool> {
-        self.fresh_selected(now_ms, authorized).map(|heard| heard.state.can_set_volume)
+        let heard = self.fresh_selected(now_ms, authorized)
+            .map(|heard| (state_order(heard.state.against), heard.state.can_set_volume));
+        let pushed = self.selected_peer().filter(|peer| authorized(*peer, now_ms))
+            .and_then(|peer| self.peer(peer)?.display.as_ref())
+            .filter(|display| now_ms.checked_sub(display.since_ms).is_some_and(|age| age < FRESH_MS))
+            .map(|display| (state_order(display.against), display.can_set_volume));
+        match (heard, pushed) {
+            (Some(heard), Some(pushed)) if pushed.0 > heard.0 => Some(pushed.1),
+            (Some(heard), _) => Some(heard.1),
+            (None, pushed) => pushed.map(|(_, can_set)| can_set),
+        }
     }
 
     /// The latest absolute target for another key press. The rendered slider
@@ -5390,6 +5409,7 @@ impl Peer {
         }
         self.display = (state.speaks == speaks).then(|| DisplayState {
             against: state.against, since_ms, summary: SteeringSummary::heard(id, state), from_notice,
+            can_set_volume: state.can_set_volume,
         });
     }
 
