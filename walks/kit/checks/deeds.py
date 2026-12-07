@@ -80,14 +80,15 @@ def deeds_checks(w):
     def history():
         """Some listening history on the server to delete, and a song playing (so that Ctrl+Right
         starts another, which sends events: the "other call" of D1 and D2)."""
-        if not pc.sounding(1):
+        # Hour One again whenever a song must start: the album's other songs then follow it in
+        # the queue, so the Ctrl+Right of D1, D2 and D5 always has a next song to start (six
+        # checks run the four songs out).
+        if not pc.sounding(1) or rows() == 0:
             pc.key("Escape")
             pc.open_album("Long Hours")
             pc.play_row("Hour One")
             if not until(lambda: pc.sounding(1), 15):
                 raise NotRun("no sound 15 s after a double-click on Hour One")
-        elif rows() == 0:
-            pc.key("ctrl+Right", "next (for a song start)")
         if not until(lambda: rows() > 0, 60, 2):
             raise NotRun("no listening rows on the server 60 s after a song started")
 
@@ -219,11 +220,18 @@ def deeds_checks(w):
         return None, last, seconds
 
     def close_dialog():
-        if password_open():
+        # After the pictures at other sizes the window is drawn again: a moment before reading,
+        # then Cancel until the sheet is gone (one reading can miss the sheet or its button).
+        time.sleep(2)
+        for _ in range(4):
+            if not until(password_open, 2, 0.5):
+                return
             cancel = place_big("Cancel")
             if cancel:
                 pc.click(cancel, "Cancel")
-            until(lambda: not password_open(), 5, 0.5)
+            if until(lambda: not password_open(), 5, 0.5):
+                return
+        pc.note("(the delete's sheet would not close with Cancel: the next check finds it open)")
 
     def written_while_another_is_spoiled(id, kind):
         def check():

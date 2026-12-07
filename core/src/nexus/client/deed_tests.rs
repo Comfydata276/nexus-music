@@ -152,6 +152,52 @@ fn the_new_life_is_in_place_before_the_app_is_told_a_delete_was_done() {
     }
 }
 
+/// Found on the rig (closing round, D1 on 78dc8e3): the delete written, another call's answer a
+/// 404 page, the check back, and then a third call's answer (the recap notice's status) carrying
+/// the new life before the delete's own answer, the server having done it. The life move
+/// retired the delete's flight as a call of the old life: the driver stopped reading its answer
+/// and the window said nothing was deleted, of an account still signed in. A written delete is
+/// not retired by the life it moved: its own answer ends it as done; lost, the reconciliation
+/// finds the life moved and says done.
+#[test]
+fn a_written_delete_whose_new_life_comes_first_on_another_answer_is_still_done() {
+    for lost in [false, true] {
+        let mut rig = running(1);
+        let (scope, deletion) = deletion(&rig);
+        let out = feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion));
+        let delete = only_ask(&out).id;
+        assert!(write(&mut rig, delete));
+        another_answer_unreadable(&mut rig, scope, 2, (404, b"<html>Not Found</html>".to_vec()));
+        // Another call (the rig answers its check: our server), answered at the new life.
+        let out = feature_post(&mut rig, 3, scope, events::STATS_PATH, &stats_body(scope));
+        assert!(rig.client.active_confirmed());
+        let other = ask_to(&out, events::STATS_PATH).id;
+        assert!(write(&mut rig, other));
+        let out = stamped(&mut rig, other, done(page(), at_life(2)));
+        assert_eq!(saved_life(&rig), 2, "lost {lost}: the new life is taken from the other answer");
+        assert_eq!(app_result(&out, 1), None, "lost {lost}: nothing said of the delete yet");
+        assert!(rig.client.knows_ask(delete), "lost {lost}: the delete's answer is still read");
+        assert!(rig.client.app_call_written(1) && rig.client.app_call_waiting(1));
+
+        // Lost: core already holds the moved life, so the reconciliation says done at once.
+        let out = if lost {
+            rig.fail(delete, How::Cut)
+        } else {
+            stamped(&mut rig, delete, done(SignedOut {}, at_life(2)))
+        };
+        let mut out = out;
+        let result = loop {
+            if let Some(result) = app_result(&out, 1) {
+                break result;
+            }
+            out = wake(&mut rig);
+        };
+        let expected = if lost { AppResult::Done { life: 2 } } else { AppResult::Checked };
+        assert_eq!(result, expected, "lost {lost}");
+        assert!(!rig.client.app_call_waiting(1));
+    }
+}
+
 /// C2: with no stamp, a late answer waits for a check of the address. Our server: taken, and the
 /// app told; another server, or none: nothing taken, and the app told it is not known (it was
 /// written).

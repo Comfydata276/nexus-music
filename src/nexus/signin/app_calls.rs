@@ -35,7 +35,16 @@ struct CheckedAnswer {
 }
 
 pub(super) fn attach() {
-    app_nexus_calls::attach(Driver { context, post });
+    app_nexus_calls::attach(Driver { context, post, owns });
+}
+
+/// C61 (K7): core still has the session that made `call` signed in (its life may have moved,
+/// and Offline or the session's check may be under way). Read from core, not from what is
+/// published: right after a life moves the published session lags until the move is kept,
+/// and a delete's result must not read as "signed out" in that moment.
+fn owns(call: Context) -> bool {
+    !QUITTING.load(Ordering::SeqCst) && !NOT_KEPT.load(Ordering::SeqCst)
+        && machine().client.app_session().is_some_and(|live| live.scope.same_session(call.scope()))
 }
 
 fn context() -> Option<Context> {

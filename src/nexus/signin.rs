@@ -1818,8 +1818,13 @@ fn dispatch(ask: Ask) {
             allowed
         };
         let stopped = || {
+            // C61: a call core has dropped is answered by core itself, in the step that dropped
+            // it (done, not known, not reached); ending it here as well raced that answer and
+            // could win with a wrong one. The driver ends only a wait core still holds (Offline,
+            // the sharing permit, the app quitting).
+            let core_holds = machine().client.knows_ask(id) || QUITTING.load(Ordering::SeqCst);
             tell(Happened::AskCancelled { ask: id });
-            if let Some(request) = app_request {
+            if let Some(request) = app_request && core_holds {
                 app_calls::finish(request, core::AppResult::Stopped);
             }
         };

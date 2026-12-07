@@ -59,6 +59,9 @@ pub(crate) struct TimedReply {
 pub(crate) struct Driver {
     pub context: fn() -> Option<Context>,
     pub post: fn(Context, &str, &[u8], Option<Arc<AtomicBool>>) -> Result<TimedReply, TransportError>,
+    /// C61 (K7): the session that made a call is still the one core has signed in, read from
+    /// core itself: never "signed out" while a life just moved is still being kept.
+    pub owns: fn(Context) -> bool,
 }
 
 static DRIVER: OnceLock<Driver> = OnceLock::new();
@@ -78,7 +81,7 @@ pub(crate) fn active(context: Context) -> bool {
 /// C61 (K7): the session that made a call is still the one signed in (Offline or not, checked
 /// or not): an outcome already authorised for it may still be delivered to it.
 pub(crate) fn owns(context: Context) -> bool {
-    current().is_some_and(|now| now.same_session(context))
+    DRIVER.get().is_some_and(|driver| (driver.owns)(context))
 }
 
 pub(crate) fn post(

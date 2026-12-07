@@ -383,7 +383,9 @@ fn start_delete(window: &ui::MainWindow, password: Password, carried: bool) {
     std::thread::spawn(move || {
         let result = delete(context, password);
         post(move |ctl| {
-            let now = calls::current().filter(|now| now.same_session(context));
+            // Signed in to the account it was made for (core's own session, so a life just
+            // moved is never read as a sign-out).
+            let now = calls::owns(context).then_some(context);
             let owner = calls::JournalAccount { backend_id: context.backend, account: context.account };
             let sheet = DELETE_OWNER.with_borrow(|owner| *owner == Some(context));
             match shown(&result, now) {
