@@ -484,6 +484,10 @@ export global Linked {
     in property <bool> stale;
     in property <bool> awaiting-full;
     in property <bool> partial;
+    // While `partial`: the last Full of the same player stays painted (its rows, modes and
+    // context; its song when the summary names it) until the next Full (C58). Its controls
+    // that core judges on that Full still take no press while `partial`.
+    in property <bool> painted-full;
     // The preceding Full's length, only while a partial view can still be the same seek target.
     in property <float> pending-seek-duration;
     in property <string> steering-summary;

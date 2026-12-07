@@ -1666,16 +1666,17 @@ export component NowPlayingPage inherits Rectangle {
         if root.wide: Rectangle {
             horizontal-stretch: 1;
 
-            if !Linked.partial && Lyrics.lines.length > 0: LyricsPage { }
+            // C58: while the last Full stays painted under a summary, so does this side.
+            if (!Linked.partial || Linked.painted-full) && Lyrics.lines.length > 0: LyricsPage { }
 
-            if Linked.partial || Lyrics.lines.length == 0: VerticalLayout {
+            if (Linked.partial && !Linked.painted-full) || Lyrics.lines.length == 0: VerticalLayout {
                 padding-left: 24px;
                 padding-right: 32px;
                 alignment: center;
                 spacing: 4px;
 
                 Text {
-                    text: Linked.partial ? (Linked.one-host ? "Host queue unavailable" : "Queue pending") : Player.queue.length == 0 ? "Nothing queued after this" : "Up next";
+                    text: Linked.partial && !Linked.painted-full ? (Linked.one-host ? "Host queue unavailable" : "Queue pending") : Player.queue.length == 0 ? "Nothing queued after this" : "Up next";
                     color: Theme.muted;
                     font-size: 13px;
                     font-weight: 600;
@@ -1689,12 +1690,13 @@ export component NowPlayingPage inherits Rectangle {
                     border-radius: 6px;
                     accessible-role: list-item;
                     accessible-label: track.title + ", " + track.artist;
-                    accessible-action-default => { Player.queue-activated(index); }
+                    accessible-action-default => { if !Linked.partial { Player.queue-activated(index); } }
                     background: next-touch.has-hover ? Theme.hover : transparent;
 
                     next-touch := TouchArea {
                         mouse-cursor: pointer;
-                        double-clicked => { Player.queue-activated(index); }
+                        // C58: a kept row takes no press while a summary is ahead of its Full.
+                        double-clicked => { if !Linked.partial { Player.queue-activated(index); } }
                     }
 
                     HorizontalLayout {

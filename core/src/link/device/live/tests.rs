@@ -11,6 +11,8 @@ mod volume_step_tests;
 mod discovery_search;
 #[path = "press_tests.rs"]
 mod press_tests;
+#[path = "summary_over_full_tests.rs"]
+mod summary_over_full_tests;
 use crate::{
     link::{
         message::Entry,

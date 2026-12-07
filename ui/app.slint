@@ -502,6 +502,12 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if App.keys-in-queue && root.queue-usable {
+                // C58: while a summary is ahead of the Full the rows are kept from, a move, a
+                // jump and a remove take no press (core would judge them on that older view).
+                if Linked.partial && ((event.modifiers.alt && (event.text == Key.DownArrow || event.text == Key.UpArrow))
+                    || event.text == Key.Return || event.text == Key.Delete || event.text == Key.Backspace) {
+                    return accept;
+                }
                 if event.text == Key.DownArrow && event.modifiers.alt && Player.queue-cursor >= 0 && Player.queue-cursor < Player.queue.length - 1 {
                     Player.queue-moved(Player.queue-cursor, 1);
                     Player.queue-cursor += 1;

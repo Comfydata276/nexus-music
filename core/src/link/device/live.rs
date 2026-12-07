@@ -335,6 +335,50 @@ impl SteeringSummary {
             format!("Paused on {}", self.title)
         }
     }
+
+    /// What of `full`, the last Full painted, can stay painted while this summary of a newer
+    /// display is ahead of it (C58). A press carried out (Play/Pause, Next, a seek, a jump…)
+    /// makes the player's display newer than its Full, and the Full follows a moment later:
+    /// in between, the follower keeps what it had rather than blanking it.
+    ///
+    /// Only the same player's Full is kept: another peer's (another host, or this host on a
+    /// line opened since) is not this player's state.
+    pub fn over_full(&self, full: &RemoteView) -> SummaryOverFull {
+        if full.peer != self.peer {
+            return SummaryOverFull::Not;
+        }
+        let names = |entry: &crate::link::message::Entry| self.entry.as_deref().map_or_else(
+            || entry.title == self.title && entry.artist == self.artist,
+            |id| entry.id == id,
+        );
+        let same_queue = full.against.queue_number == self.against.queue_number;
+        if same_queue && full.player.full.now.as_ref().is_some_and(names) {
+            return SummaryOverFull::SameEntry;
+        }
+        SummaryOverFull::Moved {
+            row: if same_queue { full.player.full.queue.iter().position(names) } else { None },
+        }
+    }
+}
+
+/// [`SteeringSummary::over_full`]: how much of the last Full stays painted under a summary.
+///
+/// In every case but `Not`, the Full's queue rows, context, shuffle, repeat and volume stay as
+/// they were until the next Full (the rows change only with a Full, never with a summary).
+/// Controls that core judges on that Full (a row's jump, remove and move, a seek, Shuffle,
+/// Repeat) take no press meanwhile; transport goes by the summary (`press_on_summary`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryOverFull {
+    /// Not the same player: the summary alone is shown.
+    Not,
+    /// The summary names the very entry the Full shows (same queue, the same song by id, else
+    /// by title and artist): the Full stays painted, and only playing or paused is the
+    /// summary's. A queue that holds the same song twice in a row cannot be told apart here.
+    SameEntry,
+    /// The same player moved to another song, or to a whole new queue. The song shown is the
+    /// Full's row `row` (an index into its queue) when the summary's song is among the rows
+    /// shown, in the same queue; otherwise only the summary's title and artist are known.
+    Moved { row: Option<usize> },
 }
 
 #[derive(Debug)]

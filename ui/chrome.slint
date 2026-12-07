@@ -1208,7 +1208,7 @@ export component QueuePanel inherits Rectangle {
             // heading for the rest of the list is then a row further down.
             Text {
                 horizontal-stretch: 1;
-                text: Linked.partial ? (Linked.one-host ? "Host queue unavailable" : "Queue pending") : Player.queue.length == 0 ? "Nothing queued after this"
+                text: Linked.partial && !Linked.painted-full ? (Linked.one-host ? "Host queue unavailable" : "Queue pending") : Player.queue.length == 0 ? "Nothing queued after this"
                     : Player.queued > 0 ? "Next in queue"
                     : Player.context == "" ? "Next up" : "Next from " + Player.context;
                 color: Theme.muted;
@@ -1231,8 +1231,10 @@ export component QueuePanel inherits Rectangle {
                 LinkText {
                     text: Player.queued > 0 ? "Clear queue" : "Clear";
                     keyboard: true;
-                    clicked => { Player.clear-queue(Player.queued > 0, false); }
-                    keyboard-clicked => { Player.clear-queue(Player.queued > 0, true); }
+                    // C58: in the window before the next Full, core would judge it on the
+                    // older view; it keeps its place and look and takes no press.
+                    clicked => { if !Linked.partial { Player.clear-queue(Player.queued > 0, false); } }
+                    keyboard-clicked => { if !Linked.partial { Player.clear-queue(Player.queued > 0, true); } }
                 }
             }
         }
@@ -1290,8 +1292,8 @@ export component QueuePanel inherits Rectangle {
                             LinkText {
                                 text: "Clear";
                                 keyboard: true;
-                                clicked => { Player.clear-queue(false, false); }
-                                keyboard-clicked => { Player.clear-queue(false, true); }
+                                clicked => { if !Linked.partial { Player.clear-queue(false, false); } }
+                                keyboard-clicked => { if !Linked.partial { Player.clear-queue(false, true); } }
                             }
                         }
                     }
@@ -1300,15 +1302,17 @@ export component QueuePanel inherits Rectangle {
                         x: 0;
                         width: parent.width - Lane.gutter;
                         track: track;
-                        can-reorder: !Linked.stale && !(Linked.one-host && Linked.dimmed);
+                        can-reorder: !Linked.stale && !(Linked.one-host && Linked.dimmed) && !Linked.partial;
                         index: index;
                         count: Player.queue.length;
                         focused: App.keys-in-queue && index == Player.queue-cursor;
                         list-top: upcoming.absolute-position.y;
                         list-bottom: upcoming.absolute-position.y + upcoming.height;
-                        play => { Player.queue-activated(index); }
-                        menu(x, y) => { Player.queue-menu(index, x, y); }
-                        reordered(from, delta, revision) => { Player.queue-dragged(from, delta, revision); }
+                        // C58: rows kept from the last Full while a summary is ahead of it
+                        // take no press: core would judge each on that older view.
+                        play => { if !Linked.partial { Player.queue-activated(index); } }
+                        menu(x, y) => { if !Linked.partial { Player.queue-menu(index, x, y); } }
+                        reordered(from, delta, revision) => { if !Linked.partial { Player.queue-dragged(from, delta, revision); } }
                         nudge(by) => {
                             upcoming.content-y = clamp(upcoming.content-y + by, min(0px, upcoming.visible-height - upcoming.content-height), 0px);
                         }
@@ -2106,16 +2110,21 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            if Player.has-track && !Linked.partial: VerticalLayout {
+            if Player.has-track && (!Linked.partial || Linked.painted-full): VerticalLayout {
                 alignment: center;
+                // C58: with only the summary's words for the song, its like is not known: the
+                // heart keeps its place, unseen, and takes no press.
+                property <bool> known: !Linked.partial || Player.track-id != "";
                 IconButton {
-                    keyboard: true;
+                    opacity: parent.known ? 1 : 0;
+                    enabled: parent.known;
+                    keyboard: parent.known;
                     icon: Player.track.starred ? Icons.heart-fill : Icons.heart;
                     icon-size: 17px;
                     tint: Player.track.starred ? Theme.warm : Theme.muted;
                     hover-tint: Player.track.starred ? Theme.warm : Theme.text;
                     label: Player.track.starred ? "Remove from Liked songs" : "Add to Liked songs";
-                    clicked => { Player.toggle-star(); }
+                    clicked => { if parent.known { Player.toggle-star(); } }
                 }
             }
         }
@@ -2171,7 +2180,7 @@ export component PlayerBar inherits Rectangle {
                         icon: Icons.shuffle;
                         icon-size: 17px;
                         active: Player.shuffle;
-                        enabled: !transport.held && !Linked.partial;
+                        enabled: !transport.held && (!Linked.partial || Linked.painted-full);
                         label: Player.shuffle ? "Turn off shuffle" : "Shuffle";
                         clicked => { if !Linked.partial { Player.toggle-shuffle(); } }
                     }
@@ -2257,7 +2266,7 @@ export component PlayerBar inherits Rectangle {
                         icon: Player.repeat == 2 ? Icons.repeat-1 : Icons.repeat;
                         icon-size: 17px;
                         active: Player.repeat != 0;
-                        enabled: !transport.held && !Linked.partial;
+                        enabled: !transport.held && (!Linked.partial || Linked.painted-full);
                         label: Player.repeat == 0 ? "Repeat" : Player.repeat == 1 ? "Repeat one" : "Turn off repeat";
                         clicked => { if !Linked.partial { Player.cycle-repeat(); } }
                     }
@@ -2306,7 +2315,7 @@ export component PlayerBar inherits Rectangle {
                 position-clock := Text {
                     width: 44px;
                     text: seek.dragging ? Player.clock(seek.drag-value * parent.seek-duration)
-                        : Player.has-track && !Linked.partial ? Player.clock(Player.position) : "";
+                        : Player.has-track && (!Linked.partial || (Linked.painted-full && Player.duration > 0)) ? Player.clock(Player.position) : "";
                     color: Theme.muted;
                     font-size: 12px;
                     horizontal-alignment: right;
@@ -2316,7 +2325,7 @@ export component PlayerBar inherits Rectangle {
                 seek := Slider {
                     width: clamp(root.width - 2 * root.side - 140px, 120px, 640px);
                     value: root.progress;
-                    show-value: !Linked.partial || seek.dragging;
+                    show-value: !Linked.partial || Linked.painted-full || seek.dragging;
                     enabled: !Linked.partial && Player.has-track && Player.duration > 0 && !Linked.stale && !transport.held;
                     continue-gesture: Linked.partial && parent.seek-duration > 0 && !Linked.stale && !transport.held;
                     accessible-enabled: !Linked.partial;
@@ -2328,7 +2337,8 @@ export component PlayerBar inherits Rectangle {
                 duration-clock := Text {
                     width: 44px;
                     // A radio station has no length.
-                    text: !Player.has-track || Linked.partial ? "" : Player.duration > 0 ? Player.clock(Player.duration) : "Live";
+                    text: !Player.has-track || (Linked.partial && !(Linked.painted-full && Player.duration > 0)) ? ""
+                        : Player.duration > 0 ? Player.clock(Player.duration) : "Live";
                     color: Theme.muted;
                     font-size: 12px;
                     vertical-alignment: center;

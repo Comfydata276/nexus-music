@@ -13,7 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::{Command, SourceList},
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressFailure, PressRefusalReason, PressResult, RemotePlayerFacts, LivePeer, LivePlayer, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressFailure, PressRefusalReason, PressResult, RemotePlayerFacts, LivePeer, LivePlayer, LiveTurn, Ready, SteeringFullDelay, SteeringSummary, SummaryOverFull},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Against, Entry, Full, Handed, LiveAsk, SoundSample, Want},
     news::News,
@@ -1426,6 +1426,7 @@ impl Controller {
             self.link.shown_summary.borrow_mut().take();
             self.link.shown_list.borrow_mut().take();
             self.ui.global::<ui::Linked>().set_pending_seek_duration(0.0);
+            self.ui.global::<ui::Linked>().set_painted_full(false);
             self.link.volume_before_mute.set(None);
             self.ui.global::<ui::Player>().set_queue_cursor(-1);
             self.show_local_player();
@@ -1591,10 +1592,14 @@ impl Controller {
                 self.link.volume_before_mute.set(None);
             }
             let old_summary = self.link.shown_summary.replace(summary.clone());
-            let old_full = shown.as_ref().filter(|_| old_summary.is_none()).map(|view| &view.player.full);
-            let new_full = view.as_ref().filter(|_| summary.is_none()).map(|view| &view.player.full);
+            // C58: under a summary of the same player, the last Full stays painted (its rows
+            // above all) until the next Full.
+            let old_full = painted_full(shown.as_ref(), old_summary.as_ref());
+            let new_full = painted_full(view.as_ref(), summary.as_ref());
             let (track_changed, queue_changed) = changed_link_rows(old_full, new_full);
-            let cover_changed = summary.is_some()
+            let words_only = summary.as_ref().is_some_and(|summary|
+                matches!(over_full(view.as_ref(), summary), SummaryOverFull::Not | SummaryOverFull::Moved { row: None }));
+            let cover_changed = words_only
                 && self.ui.global::<ui::Player>().get_track().cover.as_str() != facts.song.as_deref().unwrap_or_default();
             let track_changed = track_changed || cover_changed || summary_track(old_summary.as_ref()) != summary_track(summary.as_ref());
             let old_view = shown.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
@@ -1626,7 +1631,9 @@ impl Controller {
         if list_changed {
             self.link.shown_list.replace(shown_source);
         }
-        let view = shown.as_ref().filter(|_| summary.is_none()).map(|view| &view.player);
+        let kept = summary.as_ref().map_or(SummaryOverFull::Not, |summary| over_full(shown.as_ref(), summary));
+        self.ui.global::<ui::Linked>().set_painted_full(kept != SummaryOverFull::Not);
+        let view = shown.as_ref().filter(|_| summary.is_none() || kept != SummaryOverFull::Not).map(|view| &view.player);
         let player = self.ui.global::<ui::Player>();
         let legacy_playing = summary.as_ref().map_or_else(|| view.is_some_and(|view| view.playing), |summary| summary.playing);
         let playing = facts.sound.map_or(legacy_playing, |sample| sample.status.play_wanted(legacy_playing));
@@ -1635,6 +1642,17 @@ impl Controller {
             || shown.as_ref().is_some_and(|view| view.confirmed_playing), |summary| summary.playing,
         ), |sound| sound.status == nexus_core::link::message::SoundStatus::Playing);
         let position = view.map_or(0.0, |view| {
+            match (&summary, kept) {
+                (None, _) => {}
+                // Another song: it starts from its beginning as far as this window knows.
+                (Some(_), SummaryOverFull::Not | SummaryOverFull::Moved { .. }) => return 0.0,
+                // The same song: a sound status for this version says where; else the Full's
+                // clock while it plays as the summary says, and where it was drawn when not.
+                (Some(summary), SummaryOverFull::SameEntry) if facts.sound.is_none() => {
+                    return if summary.playing == view.playing { view.position(now_ms) } else { f64::from(player.get_position()) };
+                }
+                (Some(_), SummaryOverFull::SameEntry) => {}
+            }
             let Some(sound) = facts.sound else { return view.position(now_ms) };
             nexus_core::link::sound::position(
                 sound, view.position(facts.heard_ms),
@@ -1655,8 +1673,12 @@ impl Controller {
         player.set_volume(volume.unwrap_or_else(|| full.map_or(0.0, |full| full.volume)) as f32);
         player.set_muted(facts.muted.unwrap_or(false));
         if track_changed {
-            let song = full.and_then(|full| full.now.as_ref()).map(song_of);
+            let song = match kept {
+                SummaryOverFull::Moved { row } => row.and_then(|row| full.and_then(|full| full.queue.get(row))).map(song_of),
+                _ => full.and_then(|full| full.now.as_ref()).map(song_of),
+            };
             let track = match &summary {
+                Some(_) if song.is_some() => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
                 Some(summary) => ui::Track {
                     title: summary.title.as_str().into(), artist: summary.artist.as_str().into(),
                     cover: facts.song.as_deref().unwrap_or_default().into(), ..Default::default()
@@ -1841,6 +1863,18 @@ fn rows_in_place(current: &ModelRc<ui::HostDevice>, rows: Vec<ui::HostDevice>) -
         }
     }
     None
+}
+
+/// Core's word on how much of `view`, the last Full, stays painted under `summary` (C58).
+fn over_full(view: Option<&RemoteView>, summary: &SteeringSummary) -> SummaryOverFull {
+    view.map_or(SummaryOverFull::Not, |view| summary.over_full(view))
+}
+
+/// The Full whose rows, modes and context are painted: the view's own with no summary, and
+/// still the view's under a summary of the same player, until the next Full (C58).
+fn painted_full<'a>(view: Option<&'a RemoteView>, summary: Option<&SteeringSummary>) -> Option<&'a Full> {
+    view.filter(|_| summary.is_none_or(|summary| over_full(view, summary) != SummaryOverFull::Not))
+        .map(|view| &view.player.full)
 }
 
 fn changed_link_rows(old: Option<&Full>, new: Option<&Full>) -> (bool, bool) {
@@ -3438,6 +3472,190 @@ mod tests {
             let facts = RemotePlayerFacts { song: song.map(str::to_owned), ..RemotePlayerFacts::default() };
             self.ctl.show_link_player(Some(view), Some(summary), None, facts, 0, true);
         }
+    }
+
+    /// C58: the followed player's Full, Copper One playing in queue 1 with five songs to come,
+    /// shuffle on, repeat all, at `generation`.
+    fn c58_full(now: &str, coming: &[&str], generation: u64) -> RemoteView {
+        use nexus_core::{link::{message::At, view::View}, nexus::{client::LineId, line::PlaceId}};
+        let entry = |title: &str| Entry {
+            id: title.to_lowercase().replace(' ', "-"), title: title.into(), artist: "Wren".into(), album: "Porch".into(),
+            duration: 200, queued: false,
+        };
+        RemoteView {
+            peer: LivePeer {
+                line: LineId { account_generation: 1, line_generation: 1 },
+                device: DeviceId::new(2).unwrap(),
+                place: PlaceId::from_bytes([2; 16]),
+            },
+            against: Against { at: At { generation, minute: 0 }, queue_number: 1 },
+            can_set_volume: true, stale: false, confirmed_playing: true, pending: false,
+            player: View {
+                full: Full {
+                    position: 61.0, now: Some(entry(now)), queue: coming.iter().map(|title| entry(title)).collect(),
+                    context: "Porch".into(), shuffle: true, repeat: 1, volume: 0.6, ..Full::default()
+                },
+                playing: true, heard_ms: 0,
+            },
+        }
+    }
+
+    /// C58: core's summary of a newer display of the same player, ahead of `full`.
+    fn c58_paint_summary(ctl: &Rc<Controller>, full: &RemoteView, title: &str, playing: bool) {
+        let mut view = full.clone();
+        view.stale = true;
+        let mut against = view.against;
+        against.at.generation += 1;
+        let id = title.to_lowercase().replace(' ', "-");
+        let summary = SteeringSummary {
+            peer: view.peer, against, title: title.into(), artist: "Wren".into(), playing, entry: Some(id.clone()),
+        };
+        ctl.ui.global::<ui::Linked>().set_partial(true);
+        let facts = RemotePlayerFacts { song: Some(id), ..RemotePlayerFacts::default() };
+        ctl.show_link_player(Some(view), Some(summary), None, facts, 0, true);
+    }
+
+    fn c58_paint_full(ctl: &Rc<Controller>, full: &RemoteView, was_steering: bool) {
+        // The models the window's start gives the player (`Controller::start`).
+        ctl.ui.global::<ui::Player>().set_queue(ModelRc::from(ctl.queue_model.clone()));
+        ctl.ui.global::<ui::Player>().set_up_next(ModelRc::from(ctl.up_next_model.clone()));
+        ctl.ui.global::<ui::Linked>().set_partial(false);
+        ctl.show_link_player(Some(full.clone()), None, None, RemotePlayerFacts::default(), 0, was_steering);
+    }
+
+    fn c58_rows(ctl: &Rc<Controller>) -> Vec<String> {
+        ctl.ui.global::<ui::Player>().get_queue().iter().map(|track| track.title.to_string()).collect()
+    }
+
+    /// C58: while this PC follows another device, a press carried out there (Pause, Next) puts
+    /// core's summary ahead of the Full for a moment: the queue panel keeps its rows and the
+    /// player bar its modes, song, clocks and heart; when the Full comes, what changed changes.
+    /// At the owner's two window sizes, with the queue panel open; pictures with
+    /// NEXUS_C58_CAPTURES set.
+    #[test]
+    fn c58_the_queue_and_the_bar_stay_painted_while_a_summary_is_ahead_of_the_full() {
+        with_player_window(|ctl| {
+            let coming = ["Copper Two", "Copper Three", "Copper Four", "Copper Five", "Copper Six"];
+            for (width, height) in [(820, 560), (1143, 746)] {
+                ctl.ui.window().set_size(slint::PhysicalSize::new(width, height));
+                let app = ctl.ui.global::<ui::App>();
+                app.set_queue_open(true);
+                app.set_queue_over(true);
+                app.set_queue_tab(0);
+                let player = ctl.ui.global::<ui::Player>();
+                let linked = ctl.ui.global::<ui::Linked>();
+                let full = c58_full("Copper One", &coming, 7);
+                c58_paint_full(ctl, &full, false);
+                player.set_position(61.0);
+                let shot = |label: &str| {
+                    let image = ctl.ui.window().take_snapshot().unwrap();
+                    if let Some(folder) = std::env::var_os("NEXUS_C58_CAPTURES") {
+                        let path = PathBuf::from(&folder).join(format!("c58-{width}x{height}-{label}.png"));
+                        image::save_buffer(path, image.as_bytes(), width, height, image::ColorType::Rgba8).unwrap();
+                    }
+                    image
+                };
+                let before = shot("full");
+                let painted = |step: &str, title: &str, rows: &[&str]| {
+                    assert_eq!(c58_rows(ctl), rows, "{step}: the queue's rows");
+                    assert_eq!(player.get_track().title.as_str(), title, "{step}: the song");
+                    assert!(player.get_has_track(), "{step}");
+                    assert_eq!(player.get_track_id().as_str(), title.to_lowercase().replace(' ', "-"), "{step}: the song's id (its heart)");
+                    assert_eq!(player.get_duration(), 200.0, "{step}: its length (the clocks)");
+                    assert!(player.get_shuffle() && player.get_repeat() == 1, "{step}: the modes");
+                    assert!((player.get_volume() - 0.6).abs() < 0.001, "{step}: the volume");
+                    assert_eq!(player.get_context().as_str(), "Porch", "{step}: the context");
+                };
+
+                // Pause: the summary names the very entry painted.
+                c58_paint_summary(ctl, &full, "Copper One", false);
+                painted("pause", "Copper One", &coming);
+                assert!(linked.get_partial() && linked.get_painted_full());
+                assert_eq!(player.get_position(), 61.0, "the bar holds where it was drawn");
+                let paused = shot("pause-summary");
+                // The queue panel and the bar, but for the play button, are as they were.
+                let differs = |a: &slint::SharedPixelBuffer<slint::Rgba8Pixel>, b: &slint::SharedPixelBuffer<slint::Rgba8Pixel>, x: std::ops::Range<u32>, y: std::ops::Range<u32>| {
+                    y.clone().flat_map(|y| x.clone().map(move |x| (x, y)))
+                        .filter(|&(x, y)| a.as_slice()[(y * width + x) as usize] != b.as_slice()[(y * width + x) as usize]).count()
+                };
+                let panel = (width * 2 / 3)..width;
+                let above_bar = 60..(height - 100);
+                assert_eq!(differs(&before, &paused, panel.clone(), above_bar.clone()), 0, "{width}x{height}: the queue panel changed under a Pause summary");
+
+                // Next: another song, among the rows: the rows wait for the Full.
+                c58_paint_summary(ctl, &full, "Copper Two", true);
+                painted("next", "Copper Two", &coming);
+                assert_eq!(player.get_position(), 0.0, "the new song from its start");
+                let next = shot("next-summary");
+                let rows_from = height / 2;
+                assert_eq!(differs(&before, &next, panel.clone(), rows_from..(height - 100)), 0, "{width}x{height}: the queue's rows moved under a Next summary");
+
+                // The Full: the rows change.
+                let after = c58_full("Copper Two", &coming[1..], 9);
+                c58_paint_full(ctl, &after, true);
+                painted("full after next", "Copper Two", &coming[1..]);
+                assert!(!linked.get_partial());
+                shot("full-after-next");
+
+                // A song behind (Previous), not among the rows: its words only, the rows kept,
+                // the heart and the clocks blank in place.
+                c58_paint_summary(ctl, &after, "Copper One", true);
+                assert_eq!(c58_rows(ctl), &coming[1..]);
+                assert_eq!(player.get_track().title.as_str(), "Copper One");
+                assert_eq!((player.get_track_id().as_str(), player.get_duration()), ("", 0.0));
+                assert!(player.get_shuffle() && linked.get_painted_full());
+                shot("previous-summary");
+                c58_paint_full(ctl, &full, true);
+            }
+        });
+    }
+
+    /// C58: in the window, the kept rows take no press that core would judge on the older view
+    /// (a jump, a move, a remove, by the keyboard as by the pointer), and give no "That control
+    /// was for an older player view"; once the Full is in, they do again.
+    #[test]
+    fn c58_kept_rows_take_no_press_until_the_full() {
+        use slint::platform::{Key, WindowEvent};
+        with_player_window(|ctl| {
+            let coming = ["Copper Two", "Copper Three", "Copper Four", "Copper Five"];
+            let app = ctl.ui.global::<ui::App>();
+            app.set_queue_open(true);
+            app.set_queue_over(true);
+            let player = ctl.ui.global::<ui::Player>();
+            let pressed = Rc::new(RefCell::new(Vec::<String>::new()));
+            let seen = pressed.clone();
+            player.on_queue_activated(move |row| seen.borrow_mut().push(format!("jump {row}")));
+            let seen = pressed.clone();
+            player.on_queue_moved(move |row, by| seen.borrow_mut().push(format!("move {row} {by}")));
+            let seen = pressed.clone();
+            player.on_queue_remove(move |row| seen.borrow_mut().push(format!("remove {row}")));
+            let full = c58_full("Copper One", &coming, 7);
+            c58_paint_full(ctl, &full, false);
+            let key = |text: slint::SharedString, alt: bool| {
+                let window = ctl.ui.window();
+                if alt {
+                    window.dispatch_event(WindowEvent::KeyPressed { text: Key::Alt.into() });
+                }
+                window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                window.dispatch_event(WindowEvent::KeyReleased { text });
+                if alt {
+                    window.dispatch_event(WindowEvent::KeyReleased { text: Key::Alt.into() });
+                }
+            };
+            let presses = || {
+                app.set_keys_in_queue(true);
+                player.set_queue_cursor(1);
+                key(Key::Return.into(), false);
+                key(Key::DownArrow.into(), true);
+                key(Key::Delete.into(), false);
+                std::mem::take(&mut *pressed.borrow_mut())
+            };
+            c58_paint_summary(ctl, &full, "Copper Two", true);
+            assert_eq!(c58_rows(ctl), coming, "the rows are kept");
+            assert_eq!(presses(), Vec::<String>::new(), "a kept row took a press in the window");
+            c58_paint_full(ctl, &c58_full("Copper Two", &coming[1..], 9), true);
+            assert_eq!(presses(), ["jump 1", "move 1 1", "remove 2"], "the rows take presses again with the Full");
+        });
     }
 
     #[test]
