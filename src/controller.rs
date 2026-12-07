@@ -1338,6 +1338,7 @@ impl Controller {
         mini.set_host_trouble(if following { linked.get_trouble() } else { "".into() });
         mini.set_press_notice(self.host_press_toast());
         mini.set_device_line(if following { linked.get_device_line() } else { "".into() });
+        mini.set_device_status(if following { linked.get_device_status() } else { "".into() });
         mini.set_dimmed(following && linked.get_dimmed());
     }
 

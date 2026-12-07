@@ -87,6 +87,8 @@ export component MiniPlayer inherits Window {
     in property <string> transport-waiting;
     // One-host mode: `Linked.device-line` and `Linked.dimmed`, copied in as `steering` is.
     in property <string> device-line;
+    // `Linked.device-status`: the status alone, shown where the whole line does not fit.
+    in property <string> device-status;
     in property <bool> dimmed;
     in property <bool> following-host;
     in property <string> held-reason;
@@ -142,7 +144,13 @@ export component MiniPlayer inherits Window {
         }
     }
 
+    // Placed, not sizing the window (its size is set above): the line below measures itself
+    // against the window's width, which then never hangs on that line.
     HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
         padding: 12px;
         spacing: 14px;
 
@@ -184,16 +192,34 @@ export component MiniPlayer inherits Window {
                     overflow: elide;
                 }
 
-                Text {
+                mini-line := Text {
+                    // The text column's width, from the window's (the art and the paddings are
+                    // fixed): never from this line, so the choice below cannot flicker.
+                    property <length> room: root.width - 2 * 12px - root.art-size - 14px;
+                    // As the bar's line (C58 V6b): "<device> · <status>" whole where its
+                    // measured width fits, else the status alone, cut only if that does not fit.
+                    property <string> device-words: mini-line-measure.preferred-width <= self.room || root.device-status == ""
+                        ? root.device-line : root.device-status;
                     // One-host mode: the host's name in accent in place of the artist.
                     text: root.held-reason != "" ? root.held-reason : root.transport-waiting != "" ? root.transport-waiting
-                        : root.device-line != "" ? root.device-line
+                        : root.device-line != "" ? self.device-words
                         : root.remote-sound != "" ? root.remote-sound
                         : root.steering != "" ? "Steering " + root.steering : root.artist;
                     color: root.transport-waiting == "" && root.device-line != "" ? Theme.accent-bright : Theme.muted;
                     opacity: root.dimmed ? 0.5 : 1;
                     font-size: 13px;
                     overflow: elide;
+                    // The status shown alone is read out with its device.
+                    accessible-label: root.device-status != "" && self.text == root.device-status ? root.device-line : self.text;
+
+                    // The whole device line's width, measured unseen (it lays out nothing).
+                    mini-line-measure := Text {
+                        visible: false;
+                        text: root.device-line;
+                        font-size: mini-line.font-size;
+                        wrap: no-wrap;
+                        overflow: elide;
+                    }
                 }
 
                 if root.press-notice != "" || root.host-trouble != "": Text {

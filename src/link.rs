@@ -112,7 +112,9 @@ impl LinkDevice {
     }
 
     fn try_borrow_mut(&self) -> Result<LinkDeviceTurn<'_>, BorrowMutError> {
-        self.core.try_borrow_mut().map(|core| LinkDeviceTurn(core, self.follows.then_some(&self.outcomes)))
+        // Both modes keep core's press outcomes: one-host shows them as press notices, and in
+        // either mode they tell the bar's clock what came of a seek (`link_effects`).
+        self.core.try_borrow_mut().map(|core| LinkDeviceTurn(core, Some(&self.outcomes)))
     }
 }
 
@@ -378,7 +380,17 @@ fn drive_steer_looks(device: &mut LiveDevice, turn: &mut LiveTurn<'_>, out: &mut
 }
 
 fn authorized(peer: LivePeer, now_ms: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on_line) = TEST_LINE_PEER.get() {
+        return peer == on_line;
+    }
     crate::nexus::link_has_peer(peer, now_ms)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the one device taken to be on the line, in place of the sign-in's line.
+    static TEST_LINE_PEER: Cell<Option<LivePeer>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
@@ -572,6 +584,12 @@ impl Controller {
 
     fn link_effects(self: &Rc<Self>, effects: Vec<LiveEffect>) {
         self.link_clock_settled(&effects);
+        if !one_host() && let Some(device) = &self.link.device {
+            // Steer mode shows no press notice from these; what came of a seek still ends its
+            // place on the clock (refused before it was sent, or dropped with the device).
+            let outcomes = std::mem::take(&mut *device.outcomes.borrow_mut());
+            self.link_clock_settled(&outcomes);
+        }
         if one_host() {
             self.link.host_presses.borrow_mut().receipts(&effects);
             self.link_show_press_outcomes();
@@ -994,6 +1012,8 @@ impl Controller {
         if one_host() {
             return self.link_host_add(songs, next);
         }
+        // A press here, wherever it goes: a seek's place no longer stands.
+        self.link_clock_pressed();
         if !self.link_route_press() {
             return false;
         }
@@ -1009,6 +1029,8 @@ impl Controller {
         if one_host() {
             return self.link_host_play(songs, start, context, list);
         }
+        // A press here, wherever it goes: a seek's place no longer stands.
+        self.link_clock_pressed();
         if !self.link_route_press() {
             return false;
         }
@@ -1078,6 +1100,16 @@ impl Controller {
         *self.link.refusals_file.borrow_mut() = file;
     }
 
+    /// Steer mode's "Play here": the music is taken to this PC.
+    fn link_play_here(self: &Rc<Self>) {
+        self.clear_host_press_notice();
+        self.link_clock_pressed();
+        self.link_turn(|device, turn| {
+            let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
+            device.play_here(nonce, turn)
+        });
+    }
+
     fn link_choose(self: &Rc<Self>, key: &str, pause: bool) {
         // Another device chosen: what was said of the last choice is past.
         self.clear_host_press_notice();
@@ -1092,6 +1124,7 @@ impl Controller {
             self.link_host_route(Pressed::Transport);
             return self.link_user_host_press(PLAY_THERE, |device, turn, nonce| device.choose(peer, false, nonce, turn));
         }
+        self.link_clock_pressed();
         self.link_turn(|device, turn| {
             let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
             if pause {
@@ -1221,13 +1254,7 @@ impl Controller {
         // Connect in Offline mode: the offline chip's "Turn off offline mode", the same path as
         // the Settings switch.
         linked.on_offline_off(|| { crate::controller::with(|ctl| ctl.switch_offline(false)); });
-        linked.on_play_here(|| {
-            crate::controller::with(|ctl| ctl.clear_host_press_notice());
-            crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
-                let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
-                device.play_here(nonce, turn)
-            }));
-        });
+        linked.on_play_here(|| { crate::controller::with(Controller::link_play_here); });
         if one_host() {
             // A row under "Play on": the music moves there (or starts there, with nobody the
             // host); "This computer": the music is taken here; the offer: a start here.
@@ -1462,6 +1489,8 @@ impl Controller {
         if steering {
             self.show_link_player(view, summary, kept, volume, facts, now_ms, before);
         } else if before {
+            // No device followed now: nothing pressed on the last one stands.
+            *self.link.window_clock.borrow_mut() = WindowClock::default();
             self.link.tray_playing.set(None);
             self.bump_link_queue_revision();
             self.link.shown.borrow_mut().take();
@@ -1648,6 +1677,13 @@ impl Controller {
             if !was_steering || previous != next {
                 self.ui.global::<ui::Player>().set_queue_cursor(-1);
                 self.link.volume_before_mute.set(None);
+            }
+            // Another device painted (or none): nothing pressed on the last one stands here.
+            let painted_peer = |view: Option<&RemoteView>, summary: Option<&SteeringSummary>|
+                view.map(|view| view.peer).or_else(|| summary.map(|summary| summary.peer));
+            if !was_steering || painted_peer(shown.as_ref(), self.link.shown_summary.borrow().as_ref())
+                != painted_peer(view.as_ref(), summary.as_ref()) {
+                *self.link.window_clock.borrow_mut() = WindowClock::default();
             }
             let old_summary = self.link.shown_summary.replace(summary.clone());
             // C58: under a summary of the same player, the last Full stays painted (its rows
@@ -4160,6 +4196,179 @@ mod tests {
         });
     }
 
+    /// C58c N20: the mini player's line follows the bar's rule. Where "<device> · <status>"
+    /// does not fit the text column, the status alone is drawn, as a line of just those words
+    /// would be; where it fits, the whole line, unchanged. Through `sync_mini`, at the mini's
+    /// smallest (320), usual (380) and largest (640) widths and one between; pictures with
+    /// NEXUS_C58_CAPTURES set.
+    #[test]
+    fn c58c_the_mini_player_shows_the_status_alone_where_the_whole_line_does_not_fit() {
+        with_player_window(|ctl| {
+            let linked = ctl.ui.global::<ui::Linked>();
+            ctl.link.steering.set(true);
+            linked.set_one_host(true);
+            linked.set_following_host(true);
+            *ctl.mini.borrow_mut() = Some(ui::MiniPlayer::new().unwrap());
+            let shot = |line: &str, alone: &str, label: &str| {
+                linked.set_device_line(line.into());
+                linked.set_device_status(alone.into());
+                ctl.sync_mini();
+                slint::platform::update_timers_and_animations();
+                let mini = ctl.mini.borrow();
+                let image = mini.as_ref().unwrap().window().take_snapshot().unwrap();
+                if let Some(folder) = std::env::var_os("NEXUS_C58_CAPTURES").filter(|_| label != "unsaved") {
+                    let (width, height) = (image.width(), image.height());
+                    let path = PathBuf::from(&folder).join(format!("c58c-mini-{width}x{height}-{label}.png"));
+                    image::save_buffer(path, image.as_bytes(), width, height, image::ColorType::Rgba8).unwrap();
+                }
+                image
+            };
+            // (width, device, status, the whole line fits)
+            let cases = [
+                (320, "Hallway Speaker", "Waiting for the device…", false),
+                (320, "Hallway Speaker", "Starting…", true),
+                (380, "Hallway Speaker", "Waiting for the device…", false),
+                (380, "Den", "Starting…", true),
+                (640, "Hallway Speaker", "Waiting for the device…", true),
+                (640, "Upstairs Hallway Speaker, East Wing", "Waiting for the device…", true),
+                (460, "Upstairs Hallway Speaker, East Wing", "Waiting for the device…", false),
+            ];
+            for (width, device, status, fits) in cases {
+                ctl.mini.borrow().as_ref().unwrap().window().set_size(slint::PhysicalSize::new(width, 124));
+                let whole = format!("{device} · {status}");
+                let label = format!("{}-{}", if device.len() > 20 { "long-device" } else { device.split(' ').next().unwrap() },
+                    if status.starts_with("Waiting") { "waiting" } else { "starting" });
+                let shown = shot(&whole, status, &label);
+                let whole_only = shot(&whole, "", "unsaved");
+                let status_only = shot(status, "", "unsaved");
+                let rows = 0..124;
+                let case = format!("{width} {whole}");
+                if fits {
+                    assert_eq!(c58_differs(&shown, &whole_only, rows.clone()), None, "{case}: the whole line fits and is shown whole");
+                    assert!(c58_differs(&shown, &status_only, rows).is_some(), "{case}: the status alone where the whole line fits");
+                } else {
+                    assert_eq!(c58_differs(&shown, &status_only, rows.clone()), None, "{case}: not the status alone");
+                    assert!(c58_differs(&shown, &whole_only, rows).is_some(), "{case}: the whole line, cut");
+                }
+            }
+            *ctl.mini.borrow_mut() = None;
+        });
+    }
+
+    /// C58c: a seek standing on the bar's clock, as the slider leaves one: asked for 177 s,
+    /// drawn at 12 s.
+    fn c58c_seek_asked(ctl: &Rc<Controller>) {
+        let now = crate::nexus::link_now_ms();
+        let mut clock = ctl.link.window_clock.borrow_mut();
+        clock.drew(12.0, now);
+        clock.seek_asked(177.0, Nonce::from_bytes([77; 16]), now);
+    }
+
+    /// Whether the clock still stands at the place a seek asked for (in a window of the same
+    /// song, paused, with no place heard).
+    fn c58c_seek_stands(ctl: &Rc<Controller>) -> bool {
+        let full = c58_full("Copper One", &[], 7);
+        let summary = SteeringSummary {
+            peer: full.peer, against: full.against, title: String::new(), artist: String::new(), playing: false, entry: None,
+        };
+        let shown = ctl.link.window_clock.borrow()
+            .shown(SummaryOverFull::SameEntry, &summary, None, 0, 230.0, crate::nexus::link_now_ms());
+        shown.position == 177.0
+    }
+
+    /// C58c S16: in steer mode, a seek pressed on the bar that core refuses before sending
+    /// ends its place on the clock: core's outcome reaches the clock through `link_effects`
+    /// as it does in one-host mode. The press goes through the app's own path with the kept
+    /// Full as painted under a summary (stale), which core refuses as an older view; the same
+    /// device stays painted and followed, so nothing else lets the seek go.
+    #[test]
+    fn c58c_in_steer_mode_a_seek_refused_before_it_is_sent_ends_its_place() {
+        with_player_window(|ctl| {
+            let rig = C50Window::named(ctl, false, "Hallway Speaker");
+            TEST_LINE_PEER.set(Some(rig.peer));
+            rig.read(Want::Full, 3, 150);
+            rig.paint(150);
+            let mut view = ctl.link.shown.borrow().clone().expect("the Full painted");
+            view.stale = true;
+            ctl.link_press_view_from(Some(&view), Press::Seek(177.0), true);
+            assert!(ctl.link_steering(), "still following the device");
+            assert_eq!(ctl.link.shown.borrow().as_ref().map(|view| view.peer), Some(rig.peer), "still the same device painted");
+            assert!(!c58c_seek_stands(ctl), "a seek refused before it was sent still stands on the clock");
+            TEST_LINE_PEER.set(None);
+        });
+    }
+
+    /// C58c S16: the clock forgets a seek when the device followed changes: when none is
+    /// followed any more ("This computer" picked), no seek asked of the last device stands.
+    #[test]
+    fn c58c_in_steer_mode_letting_the_device_go_ends_a_seeks_place() {
+        with_player_window(|ctl| {
+            let rig = C50Window::named(ctl, false, "Hallway Speaker");
+            TEST_LINE_PEER.set(Some(rig.peer));
+            rig.read(Want::Full, 3, 150);
+            rig.paint(150);
+            c58c_seek_asked(ctl);
+            rig.paint(160);
+            assert!(c58c_seek_stands(ctl), "the same device painted again: the seek stands");
+            ctl.link_let_go();
+            assert!(!ctl.link_steering());
+            assert!(!c58c_seek_stands(ctl), "the device let go: its seek no longer stands");
+            TEST_LINE_PEER.set(None);
+        });
+    }
+
+    /// C58c N18, steer mode: anything else pressed here ends a seek's place on the clock: Play
+    /// song, Add to queue, Play here and Play there.
+    #[test]
+    fn c58c_in_steer_mode_play_add_play_here_and_play_there_each_end_a_seeks_place() {
+        let song = Song { id: "porch".into(), title: "Porch".into(), ..Song::default() };
+        with_player_window(|ctl| {
+            let rig = C50Window::named(ctl, false, "Hallway Speaker");
+            TEST_LINE_PEER.set(Some(rig.peer));
+            rig.paint(150);
+            let key = ctl.link.rows.borrow().iter().find(|(_, peer)| *peer == rig.peer).map(|(key, _)| key.clone())
+                .expect("the device's row");
+            let presses: [(&str, &dyn Fn()); 4] = [
+                ("Play song", &|| { ctl.link_play(std::slice::from_ref(&song), 0, "Porch", None); }),
+                ("Add to queue", &|| { ctl.link_add(std::slice::from_ref(&song), false); }),
+                ("Play here", &|| ctl.link_play_here()),
+                ("Play there", &|| ctl.link_choose(&key, false)),
+            ];
+            for (name, press) in presses {
+                rig.paint(160);
+                c58c_seek_asked(ctl);
+                assert!(c58c_seek_stands(ctl), "{name}: set up");
+                press();
+                assert!(!c58c_seek_stands(ctl), "steer mode, {name}: the seek still stands");
+            }
+            TEST_LINE_PEER.set(None);
+        });
+    }
+
+    /// C58c N18, one-host mode: Play song, Add to queue, Play here and Play there each end a
+    /// seek's place on the clock (`link_user_host_press`, which all four go through).
+    #[test]
+    fn c58c_in_one_host_mode_play_add_play_here_and_play_there_each_end_a_seeks_place() {
+        let song = Song { id: "porch".into(), title: "Porch".into(), ..Song::default() };
+        with_player_window(|ctl| {
+            let rig = C50Window::new(ctl, true);
+            TEST_LINE_PEER.set(Some(rig.peer));
+            let presses: [(&str, &dyn Fn()); 4] = [
+                ("Play song", &|| { ctl.link_host_play(std::slice::from_ref(&song), 0, "Porch", None); }),
+                ("Add to queue", &|| { ctl.link_host_add(std::slice::from_ref(&song), false); }),
+                ("Play here", &|| ctl.link_host_pick_here()),
+                ("Play there", &|| ctl.link_user_host_press(PLAY_THERE, |device, turn, nonce| device.choose(rig.peer, false, nonce, turn))),
+            ];
+            for (name, press) in presses {
+                c58c_seek_asked(ctl);
+                assert!(c58c_seek_stands(ctl), "{name}: set up");
+                press();
+                assert!(!c58c_seek_stands(ctl), "one-host mode, {name}: the seek still stands");
+            }
+            TEST_LINE_PEER.set(None);
+        });
+    }
+
     /// C58 V9: this PC playing its own music has the bar it had before the slice. The song's
     /// column takes the format line's width as it did, with no minimum, and the format is not
     /// cut: the heart and the label stand where dc1687b drew them, measured there with this
@@ -4743,6 +4952,12 @@ impl Controller {
         }
     }
 
+    /// Something other than a seek was pressed here: a seek's place no longer stands (core's
+    /// `WindowClock`).
+    fn link_clock_pressed(&self) {
+        self.link.window_clock.borrow_mut().pressed();
+    }
+
     /// What came of presses, for a seek asked here (core's `WindowClock`), against the player's
     /// version painted now.
     fn link_clock_settled(&self, effects: &[LiveEffect]) {
@@ -4768,6 +4983,8 @@ impl Controller {
         action: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>, Nonce) -> Vec<LiveEffect>)
     {
         self.clear_host_press_notice();
+        // Any press here ends a seek's place on the clock; a seek records its own after this.
+        self.link_clock_pressed();
         let Some(nonce) = nonce() else { return self.say_host_press(words::no_random(Here::Pc)) };
         self.link_turn(|device, turn| {
             self.link.host_presses.borrow_mut().pending.insert(nonce, (name, device.steering().map(str::to_owned)));

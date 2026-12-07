@@ -2543,17 +2543,22 @@ fn c58_a_seek_in_one_host_moves_the_version_by_one_and_stands_only_for_itself() 
     assert_eq!(command, Command::Seek { to: 25.0 });
     let mut reply = host.turn(NOW + 152, |device, turn| device.finish(id, &LibraryHere, &[], turn));
     assert_eq!(answer(&reply), Some(LiveAnswer::Done));
-    assert_eq!(host.against().at.generation, before.against.at.generation + 1, "the host's version");
+    let seeked = host.against();
+    assert_eq!(seeked.at.generation, before.against.at.generation + 1, "the host's version");
+    let summary = |against| SteeringSummary { peer: before.peer, against, title: String::new(), artist: String::new(), playing: false, entry: None };
+    // The seek's own version comes in a summary before its answer does: the window opens on
+    // it and the place asked stands there.
+    clock.painted(seeked, None, 0);
+    assert_eq!(clock.shown(SummaryOverFull::SameEntry, &summary(seeked), None, 0, 230.0, NOW + 152).position, 25.0);
     let effects = follower.receive_at(&host.own.clone(), take_send(&mut reply), NOW + 153);
     let results: Vec<_> = effects.iter().filter_map(PressResult::from_effect).collect();
     assert!(results.iter().any(|result| matches!(result, PressResult::CarriedOut { id, .. } if id.nonce == nonce(201))), "{effects:?}");
     for result in &results {
-        clock.settled(result, Some(before.against));
+        clock.settled(result, Some(seeked));
     }
-    let summary = |against| SteeringSummary { peer: before.peer, against, title: String::new(), artist: String::new(), playing: false, entry: None };
     // Until a later version is painted, the place asked stands in a window.
-    clock.painted(before.against, None, 0);
-    assert_eq!(clock.shown(SummaryOverFull::SameEntry, &summary(before.against), None, 0, 230.0, NOW + 160).position, 25.0);
+    clock.painted(seeked, None, 0);
+    assert_eq!(clock.shown(SummaryOverFull::SameEntry, &summary(seeked), None, 0, 230.0, NOW + 160).position, 25.0);
     // The player pauses there, sending no place, before the seek's Full is in (the follower
     // asks for it with a look): the window stands where drawn, not at the place asked.
     let mut early = clock.clone();
@@ -2575,6 +2580,50 @@ fn c58_a_seek_in_one_host_moves_the_version_by_one_and_stands_only_for_itself() 
     clock.painted(paused, None, 0);
     assert_eq!(clock.shown(SummaryOverFull::SameEntry, &summary(paused), None, 0, 230.0, NOW + 2_300),
         ClockShown { position: 27.0, running: false });
+}
+
+/// C58c N17: the order the follower meets most: the seek's answer comes while its Full is
+/// painted (no window yet), and the summary of the seek's version then opens the window. That
+/// paint lets the seek go; the window stands where the clock was drawn after the press.
+#[test]
+fn c58c_a_seek_answered_before_its_window_opens_is_let_go_at_the_paint_that_opens_it() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    look(&mut follower, &mut host, 200);
+    let before = follower.device.view(NOW, &|_, _| true).unwrap();
+    let mut clock = WindowClock::default();
+    clock.drew(30.0, NOW);
+    let mut sent = follower.turn(NOW + 150, |device, turn|
+        device.press_on_player(Some(&before), Press::Seek(25.0), nonce(201), turn));
+    clock.seek_asked(25.0, nonce(201), NOW + 150);
+    // The paint after the press draws the place asked.
+    clock.painted(before.against, None, 0);
+    clock.drew(25.0, NOW + 150);
+    let (id, _) = work(&host.receive_at(&pc(), take_send(&mut sent), NOW + 151));
+    let mut reply = host.turn(NOW + 152, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    let seeked = host.against();
+    assert_eq!(seeked.at.generation, before.against.at.generation + 1);
+    // The answer comes with only the Full painted.
+    let effects = follower.receive_at(&host.own.clone(), take_send(&mut reply), NOW + 153);
+    let results: Vec<_> = effects.iter().filter_map(PressResult::from_effect).collect();
+    assert!(results.iter().any(|result| matches!(result, PressResult::CarriedOut { id, .. } if id.nonce == nonce(201))), "{effects:?}");
+    for result in &results {
+        clock.settled(result, Some(before.against));
+    }
+    clock.painted(before.against, None, 0);
+    clock.drew(25.0, NOW + 160);
+    // The summary of the seek's version opens the window, paused there: the seek is let go
+    // at that paint and the clock stands where it was drawn.
+    let summary = SteeringSummary { peer: before.peer, against: seeked, title: String::new(), artist: String::new(), playing: false, entry: None };
+    clock.painted(seeked, None, 0);
+    assert_eq!(clock.shown(SummaryOverFull::SameEntry, &summary, None, 0, 230.0, NOW + 200),
+        ClockShown { position: 25.0, running: false });
+    // Let go, not standing: a place drawn later is shown, not the place asked.
+    clock.drew(24.0, NOW + 300);
+    assert_eq!(clock.shown(SummaryOverFull::SameEntry, &summary, None, 0, 230.0, NOW + 400),
+        ClockShown { position: 24.0, running: false });
 }
 
 #[test]
