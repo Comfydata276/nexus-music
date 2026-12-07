@@ -21,9 +21,9 @@ use crate::pool::Pool;
 use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
+pub(crate) mod likes;
 pub(crate) mod own_lists;
 
-use nexus_core::own_lists::Moment;
 
 thread_local! {
     static CONTROLLER: RefCell<Option<Rc<Controller>>> = const { RefCell::new(None) };
@@ -523,6 +523,7 @@ pub struct Controller {
     prefetching: RefCell<HashSet<String>>,
     /// Liked songs and the playlists, kept up to date on screen (C59).
     own_lists: own_lists::OwnLists,
+    likes: likes::LikeLedger,
     toast_timer: slint::Timer,
     pub tick_timer: slint::Timer,
     update_timer: slint::Timer,
@@ -748,6 +749,7 @@ impl Controller {
             cache: RefCell::default(),
             prefetching: RefCell::default(),
             own_lists: own_lists::OwnLists::default(),
+            likes: likes::LikeLedger::default(),
             toast_timer: slint::Timer::default(),
             tick_timer: slint::Timer::default(),
             update_timer: slint::Timer::default(),
@@ -1061,7 +1063,7 @@ impl Controller {
                     // It may have changed elsewhere, and its length and running time on the page
                     // want bringing up to date: the page as kept stays (it shows the edit),
                     // and is asked for again; on screen, taken in without a jump (C59).
-                    Ok(Outcome::Done { .. }) => ctl.list_outdated(&key, showing),
+                    Ok(Outcome::Done { .. }) => ctl.list_outdated(&key),
                     // Nothing was sent. The page already shows the change, so it goes back to
                     // what the server has, and there's nothing to undo.
                     Ok(Outcome::HidesSongs) => {
@@ -1445,6 +1447,7 @@ impl Controller {
             mini.set_song(track.title);
             mini.set_artist(track.artist);
             mini.set_starred(track.starred);
+            mini.set_star_pending(track.star_pending);
             mini.set_can_like(linked.get_like_known());
             mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
             mini.set_elapsed(if details_known && player.get_has_track() { clock(position as u32).into() } else { "".into() });
@@ -1458,6 +1461,7 @@ impl Controller {
         mini.set_song(song.map(|song| song.title.as_str()).unwrap_or_default().into());
         mini.set_artist(song.map(|song| song.artist_label()).unwrap_or_default().into());
         mini.set_starred(song.is_some_and(|song| self.is_starred(song)));
+        mini.set_star_pending(song.is_some_and(|song| self.like_pending(&song.id)));
         let length = song.map(|song| song.duration as f64).unwrap_or(0.0);
         mini.set_progress(if length > 0.0 { (pb.position / length) as f32 } else { 0.0 });
         mini.set_elapsed(if song.is_some() { clock(pb.position as u32).into() } else { "".into() });
@@ -1962,7 +1966,7 @@ impl Controller {
         self.replace_client(Some(client));
         // A new account's turn: what was begun for the one before is not taken for this one.
         self.turn.set(self.turn.get().wrapping_add(1));
-        self.forget_list_reads();
+        self.new_list_turn();
         // The songs kept from streaming are this person's and this music server's alone.
         self.song_cache.scope(&format!("{}\n{}\n{}", self.folder.borrow(), self.client().map(|c| c.server().to_string()).unwrap_or_default(), self.client().map(|c| c.username().to_string()).unwrap_or_default()));
         self.load_account();
@@ -2095,6 +2099,13 @@ impl Controller {
         });
         let held = held.unwrap_or_default();
         for change in &held { change.record(true); }
+        // A song's like or unlike goes back to the ledger of likes, to be checked against the
+        // server before it is sent (the newest for each song); the rest wait as they were.
+        let (likes, held): (Vec<_>, Vec<_>) = held.into_iter()
+            .partition(|change| matches!(change, crate::offline::Pending::Star { kind, .. } if kind == "id"));
+        for like in likes {
+            self.restore_like(like);
+        }
         *self.pending.borrow_mut() = held;
     }
 
@@ -2467,7 +2478,7 @@ impl Controller {
                 }
                 ctl.share_soon();
                 ctl.invalidate("playlist:");
-                ctl.reload_playlists();
+                ctl.sidebar_changed();
                 if songs == 0 {
                     return;
                 }
@@ -2600,7 +2611,7 @@ impl Controller {
         }
         self.share_soon();
         self.invalidate("playlist:");
-        self.reload_playlists();
+        self.sidebar_changed();
 
         let (total, found): (usize, usize) =
             reports.iter().fold((0, 0), |(total, found), report| (total + report.total, found + report.found));
@@ -2863,9 +2874,11 @@ impl Controller {
         self.queue_saved.set(0);
         // What belongs to this account is on disk; none of it stays on screen or in hand.
         // Its downloads under way are cancelled, and a late result of anything begun for it
-        // is not taken for the next account's (`turn`).
+        // is not taken for the next account's (`turn`). Likes not yet known to be on the
+        // server are written down under it first, to be checked at its next sign-in.
+        self.leave_likes();
         self.turn.set(self.turn.get().wrapping_add(1));
-        self.forget_list_reads();
+        self.new_list_turn();
         {
             let mut downloads = self.downloads.borrow_mut();
             downloads.cancel_all();
@@ -3065,8 +3078,14 @@ impl Controller {
         nav.history.get(nav.index).map(|e| e.route.clone())
     }
 
-    /// Reloads the page on screen from the server.
+    /// Reloads the page on screen from the server, and the side bar's playlists.
     pub fn refresh(self: &Rc<Self>) {
+        self.refresh_page();
+        self.reload_playlists();
+    }
+
+    /// Reloads the page on screen from the server.
+    pub(crate) fn refresh_page(self: &Rc<Self>) {
         if let Some(route) = self.current_route() {
             if route == Route::Requests {
                 self.requests_ticks.set(0);
@@ -3076,12 +3095,13 @@ impl Controller {
                 self.show(route, scroll, true, None);
             }
         }
-        self.reload_playlists();
     }
 
     /// Drops cached copies of pages whose content an action just changed.
     pub fn invalidate(&self, prefix: &str) {
         self.cache.borrow_mut().retain(|key, _| !key.starts_with(prefix));
+        // An own list's copies: no write queued before now is made (C59).
+        self.lists_dropped(prefix);
         let Some(dir) = self.pages_dir() else { return };
         let stem = file_stem(prefix);
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -3130,10 +3150,14 @@ impl Controller {
         if !std::fs::metadata(&path).is_ok_and(|meta| meta.len() > BIG) {
             return false;
         }
-        let (key, route) = (key.to_string(), route.clone());
+        let (key, route, turn) = (key.to_string(), route.clone(), self.turn.get());
         self.quick_pool.spawn(move || {
             let read = read_page(&path);
             post(move |ctl| {
+                // Another account's copy is never kept for this one.
+                if ctl.turn.get() != turn {
+                    return;
+                }
                 match read {
                     Some((age, data)) => {
                         ctl.remember(&key, Instant::now().checked_sub(age).unwrap_or_else(Instant::now), data)
@@ -3170,16 +3194,24 @@ impl Controller {
         }
         let key = route.cache_key();
         let (Some(client), Some(dir)) = (self.client(), self.pages_dir()) else { return };
-        if self.cache.borrow().contains_key(&key)
-            || dir.join(file_name(&key)).exists()
-            || !self.prefetching.borrow_mut().insert(key.clone())
-        {
+        if self.cache.borrow().contains_key(&key) || dir.join(file_name(&key)).exists() {
             return;
         }
+        // A playlist is read the one way an own list is, and kept by its rules (C59).
+        if matches!(route, Route::Playlist(_)) {
+            return self.read_list_ahead(route);
+        }
+        if !self.prefetching.borrow_mut().insert(key.clone()) {
+            return;
+        }
+        let turn = self.turn.get();
         self.api_pool.spawn(move || {
             let page = fetch_whole(&client, &route, &dir.join(file_name(&key)));
             post(move |ctl| {
                 ctl.prefetching.borrow_mut().remove(&key);
+                if ctl.turn.get() != turn {
+                    return;
+                }
                 if let Ok(page) = page {
                     ctl.remember(&key, Instant::now(), page);
                 }
@@ -3236,6 +3268,9 @@ impl Controller {
         }
 
         let view = self.ui.global::<ui::View>();
+        if own_lists::own_key(&route).is_none() {
+            self.left_own_lists();
+        }
         match route {
             Route::Stats(period) => {
                 crate::listening::show(self, period, scroll, false);
@@ -3284,9 +3319,10 @@ impl Controller {
         }
 
         let key = route.cache_key();
-        // Liked songs and a playlist are asked for again while on screen (C59).
-        let own = own_lists::own_key(&route).is_some();
-        self.watch_own_list(&route);
+        // Liked songs and a playlist: read, taken and kept by their own rules (C59).
+        if own_lists::own_key(&route).is_some() {
+            return self.show_own(route, key, scroll, force, hint);
+        }
         if !force && self.read_big_page(&key, &route, scroll, hint.clone(), generation) {
             // Until it's read: what's already known of the page, or a blank panel.
             match hint {
@@ -3309,15 +3345,6 @@ impl Controller {
             Some((age, data)) => {
                 note_search_results(search_ticket, &data);
                 self.apply_page(data, scroll);
-                if own {
-                    // The kept copy stays on screen; the server is asked unless it was read
-                    // under 5 s ago, and its answer taken in without a jump (C59).
-                    self.list_kept(&key, age);
-                    if self.list_due(&key, Moment::Opened) {
-                        self.recheck_list(route, key);
-                    }
-                    return;
-                }
                 if age < FRESH_FOR {
                     return;
                 }
@@ -3346,8 +3373,6 @@ impl Controller {
         if search && let Ok(mut searches) = pages::SEARCHES.lock() {
             searches.started(&key, generation);
         }
-        // An own list's reading is taken only if nothing changed it here meanwhile (C59).
-        let ticket = own.then(|| self.list_asking(&key));
         self.api_pool.spawn(move || {
             let first = pages::load(&client, &route);
             let page = match first {
@@ -3359,9 +3384,6 @@ impl Controller {
                     let network = matches!(e, crate::subsonic::ApiError::Network(_));
                     let offline_home = matches!(route, Route::Home) && network;
                     return post(move |ctl| {
-                        if let Some(ticket) = ticket {
-                            ctl.list_failed(&key, ticket);
-                        }
                         crate::journal::search_results(search_ticket, 0, None);
                         if network && !ctl.settings.borrow().offline {
                             ctl.set_unreachable(true);
@@ -3386,13 +3408,9 @@ impl Controller {
                 let page = page.clone();
                 let key = key.clone();
                 post(move |ctl| {
-                    // (Not taken: drawn all the same, there being nothing else to show, and
-                    // asked for again at the next check.)
-                    if ticket.is_none_or(|ticket| ctl.list_answered(&key, ticket)) {
-                        ctl.remember(&key, Instant::now(), page.clone());
-                        ctl.observe_playlist(&page);
-                        ctl.source_list_now(&key, &page.songs);
-                    }
+                    ctl.remember(&key, Instant::now(), page.clone());
+                    ctl.observe_playlist(&page);
+                    ctl.source_list_now(&key, &page.songs);
                     if ctl.nav.borrow().generation == generation {
                         ctl.apply_page(page, scroll);
                     }
@@ -3431,20 +3449,12 @@ impl Controller {
             let newest = !search || pages::SEARCHES.lock().map_or(true, |searches| searches.newest(&key, generation));
             let unfinished = search && whole.offers_note.starts_with("Looking");
             let keep = newest && !unfinished;
-            // (An own list's is kept once its reading is known to be taken, below.)
-            if keep && ticket.is_none() {
+            if keep {
                 store_page(&file, &whole);
             }
             post(move |ctl| {
                 note_search_results(search_ticket, &whole);
-                if let Some(ticket) = ticket {
-                    if !ctl.list_took(&key, ticket) {
-                        return;
-                    }
-                    if let Some(dir) = file.parent() {
-                        ctl.keep_list(&key, &whole, dir);
-                    }
-                } else if keep {
+                if keep {
                     ctl.remember(&key, Instant::now(), whole.clone());
                 } else if newest {
                     // The first paint's copy, kept while this was looking, goes too.
@@ -4150,6 +4160,7 @@ impl Controller {
             added: SharedString::default(),
             number: SharedString::default(),
             starred: self.is_starred(song),
+            star_pending: self.like_pending(&song.id),
             section: SharedString::default(),
             sections_before: 0,
             playing: false,
@@ -4222,17 +4233,6 @@ impl Controller {
 
     // ---- sidebar -------------------------------------------------------------------------------
 
-    pub fn reload_playlists(self: &Rc<Self>) {
-        self.request(
-            |client| client.playlists(),
-            |ctl, result| {
-                if let Ok(playlists) = result {
-                    ctl.playlists_arrived(playlists);
-                }
-            },
-        );
-    }
-
     /// The list of playlists has been read from the server, by [`Self::reload_playlists`]
     /// or by a look at what other devices have changed (which reads it anyway).
     pub fn playlists_arrived(self: &Rc<Self>, mut playlists: Vec<Playlist>) {
@@ -4258,14 +4258,8 @@ impl Controller {
         }
         let listed = self.playlists.borrow().iter().find(|p| p.id == id).map(|p| p.song_count as usize);
         if listed.is_some_and(|count| count != known) {
-            self.request(
-                move |client| client.playlist(&id),
-                move |ctl, result| {
-                    if let Ok(playlist) = result {
-                        ctl.source_list_now(&key, &playlist.songs);
-                    }
-                },
-            );
+            // Read as any own list is: taken only as the one decision says (C59).
+            self.playing_list_changed(&key);
         }
     }
 
@@ -4280,8 +4274,8 @@ impl Controller {
             shown && listed.is_some_and(|count| count != page.songs.len())
         };
         if stale {
-            let scroll = self.ui.global::<ui::View>().get_scroll_y();
-            self.show(Route::Playlist(id), scroll, true, None);
+            // Asked for again and taken in without a jump, never reloaded from the top (C59).
+            self.playlist_count_changed(&format!("playlist:{id}"));
         }
     }
 
@@ -5101,13 +5095,18 @@ pub(crate) fn store_page(file: &std::path::Path, page: &PageData) {
         return;
     }
     let Ok(json) = serde_json::to_vec(page) else { return };
+    // Too large to keep: the copy there goes too, rather than stay behind as a list older than
+    // the one now known (the page is then read from the server when opened, C59).
     if json.len() > DISK_PAGE_LIMIT {
+        let _ = std::fs::remove_file(file);
         return;
     }
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let _ = std::fs::write(file, json);
+    // Replaced whole or not at all: written beside it and renamed over it, so a write cut
+    // short leaves the copy before it (C59).
+    let _ = config::write_whole(file, &json, config::Durable::InPassing, &config::REPLACING);
 }
 
 /// An account as the names of its lists of downloads and what waits to be sent have it.

@@ -99,6 +99,8 @@ export component MiniPlayer inherits Window {
     in property <bool> has-track;
     in property <bool> playing;
     in property <bool> starred;
+    // The like shown is still on its way to the server (C59): the heart is drawn quieter.
+    in property <bool> star-pending;
     // The song's like is known by its id (C58: not in the window when the song is known only by
     // its title and artist): otherwise the heart keeps its place, unseen, and takes no press.
     in property <bool> can-like: true;
@@ -272,9 +274,9 @@ export component MiniPlayer inherits Window {
                     icon: root.starred ? Icons.heart-fill : Icons.heart;
                     icon-size: 17px;
                     tint: root.starred ? Theme.warm : Theme.muted;
-                    opacity: root.can-like ? 1 : 0;
+                    opacity: root.can-like ? (root.star-pending ? 0.55 : 1) : 0;
                     enabled: root.has-track && root.can-like;
-                    label: root.starred ? "Remove from Liked songs" : "Add to Liked songs";
+                    label: (root.starred ? "Remove from Liked songs" : "Add to Liked songs") + (root.star-pending ? " (not saved yet)" : "");
                     clicked => { if root.can-like { root.toggle-star(); } }
                 }
 

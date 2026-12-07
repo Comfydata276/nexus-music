@@ -15,16 +15,19 @@ pub enum Target {
     None,
     Song {
         song: Song,
-        /// Set when the row is in a playlist: its id and the row's position.
-        playlist: Option<(String, usize)>,
+        /// Set when the row is in a playlist: its id, and the song as the menu was opened on it
+        /// (its id, and which copy of it in the list): acted on by that, never by a place the
+        /// list may have moved under the open menu.
+        playlist: Option<(String, (String, usize))>,
         /// Set when the row is in the queue: how far after the current track.
         upcoming: Option<usize>,
     },
     /// Several songs chosen together.
     Songs {
         songs: Vec<Song>,
-        /// Set when they're rows of a playlist: its id and the rows' positions.
-        playlist: Option<(String, Vec<usize>)>,
+        /// Set when they're rows of a playlist: its id, and the songs as the menu was opened on
+        /// them (as for one song).
+        playlist: Option<(String, Vec<(String, usize)>)>,
     },
     Album { id: String, title: String },
     Artist { id: String, name: String },
@@ -265,7 +268,7 @@ impl Controller {
         self.ratings.borrow().get(&song.id).copied().unwrap_or(song.user_rating)
     }
 
-    fn song_menu(&self, song: Song, playlist: Option<(String, usize)>, upcoming: Option<usize>, x: f32, y: f32) {
+    fn song_menu(&self, song: Song, playlist: Option<(String, (String, usize))>, upcoming: Option<usize>, x: f32, y: f32) {
         // A radio station isn't a song in the library: none of these actions apply to it.
         // Nor is a row that only names a song an import couldn't find.
         if !song.radio_url.is_empty() || song.id.is_empty() {
@@ -336,7 +339,7 @@ impl Controller {
     }
 
     /// The menu for several selected songs.
-    fn songs_menu(&self, songs: Vec<Song>, playlist: Option<(String, Vec<usize>)>, x: f32, y: f32) {
+    fn songs_menu(&self, songs: Vec<Song>, playlist: Option<(String, Vec<(String, usize)>)>, x: f32, y: f32) {
         let icons = self.ui.global::<ui::Icons>();
         let mut entries = vec![
             self.entry("play-next", "Play next", icons.get_list_start()),
@@ -394,9 +397,13 @@ impl Controller {
         let rows = self.rows_for(row);
         if rows.len() > 1 {
             let chosen = self.songs_on(&rows);
-            let playlist = self.page.borrow().playlist.as_ref().map(|p| {
-                (p.id.clone(), chosen.iter().map(|(index, _)| *index).collect::<Vec<_>>())
-            });
+            let playlist = {
+                let page = self.page.borrow();
+                let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
+                page.playlist.as_ref().map(|p| {
+                    (p.id.clone(), nexus_core::own_lists::chosen_at(&ids, chosen.iter().map(|(index, _)| *index)))
+                })
+            };
             let songs: Vec<Song> = chosen
                 .into_iter()
                 .map(|(_, song)| song)
@@ -410,7 +417,9 @@ impl Controller {
         let (song, playlist) = {
             let page = self.page.borrow();
             let Some(song) = page.songs.get(index).cloned() else { return };
-            (song, page.playlist.as_ref().map(|p| (p.id.clone(), index)))
+            let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
+            let chosen = nexus_core::own_lists::chosen_at(&ids, [index]).pop();
+            (song, page.playlist.as_ref().zip(chosen).map(|(p, chosen)| (p.id.clone(), chosen)))
         };
         self.song_menu(song, playlist, None, x, y);
     }
@@ -858,8 +867,8 @@ impl Controller {
                 self.navigate(Route::Artist(song.artist_id.clone()))
             }
             ("radio", Target::Song { song, .. }) => self.start_radio(song.clone()),
-            ("remove-playlist", Target::Song { playlist: Some((playlist, index)), .. }) => {
-                self.remove_from_playlist(playlist.clone(), *index)
+            ("remove-playlist", Target::Song { playlist: Some((playlist, chosen)), .. }) => {
+                self.remove_chosen_from_playlist(playlist.clone(), std::slice::from_ref(chosen))
             }
             ("remove-queue", Target::Song { upcoming: Some(offset), .. }) => {
                 if !self.link_remove_from_menu(*offset) {
@@ -887,8 +896,8 @@ impl Controller {
                     (n, false) => format!("{n} songs removed from Liked songs"),
                 });
             }
-            ("remove-playlist", Target::Songs { playlist: Some((playlist, rows)), .. }) => {
-                self.remove_rows_from_playlist(playlist.clone(), rows)
+            ("remove-playlist", Target::Songs { playlist: Some((playlist, chosen)), .. }) => {
+                self.remove_chosen_from_playlist(playlist.clone(), chosen)
             }
             ("download", _) => {
                 if let Target::Playlist { id, .. } = &target {
@@ -1350,7 +1359,7 @@ impl Controller {
                                 true
                             });
                             ctl.toast(format!("Created “{label}”"));
-                            ctl.reload_playlists();
+                            ctl.sidebar_changed();
                         }
                         Err(e) => ctl.toast(e.to_string()),
                     },
@@ -1365,9 +1374,10 @@ impl Controller {
                     return self.toast(kept);
                 }
                 let key = format!("playlist:{id}");
-                let page = Route::Playlist(id.clone());
                 let prior_name = self.listening_playlist_name(&id);
                 let observed = crate::journal::ActionTime::now();
+                // A reading of the playlist asked meanwhile may have the old name (C59).
+                self.list_changing(&key);
                 self.request(
                     move |client| {
                         client.rename_playlist(&id, &name)?;
@@ -1376,12 +1386,15 @@ impl Controller {
                         }
                         Ok(())
                     },
-                    move |ctl, result| match result {
-                        Ok(()) => {
-                            ctl.list_outdated(&key, ctl.current_route() == Some(page));
-                            ctl.reload_playlists();
+                    move |ctl, result| {
+                        ctl.list_changed(&key);
+                        match result {
+                            Ok(()) => {
+                                ctl.list_outdated(&key);
+                                ctl.sidebar_changed();
+                            }
+                            Err(e) => ctl.toast(e.to_string()),
                         }
-                        Err(e) => ctl.toast(e.to_string()),
                     },
                 );
             }
@@ -1403,7 +1416,8 @@ impl Controller {
             },
             move |ctl, result| match result {
                 Ok(()) => {
-                    ctl.invalidate(&key);
+                    // Its copies go, and none is made again by a reading on its way (C59).
+                    ctl.list_deleted(&key);
                     // (Back to the usual choices, on every device.)
                     ctl.choose(nexus_core::step::Change::Usual { key: key.clone() });
                     if let Route::Playlist(id) = &page {
@@ -1414,7 +1428,7 @@ impl Controller {
                         });
                     }
                     ctl.toast("Playlist deleted");
-                    ctl.reload_playlists();
+                    ctl.sidebar_changed();
                     if ctl.current_route() == Some(page) {
                         ctl.navigate(Route::Home);
                     }
@@ -1468,7 +1482,6 @@ impl Controller {
         let observed = crate::journal::ActionTime::now();
         let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
         let key = format!("playlist:{playlist_id}");
-        let page = Route::Playlist(playlist_id.clone());
         // A reading of the playlist asked meanwhile may not have these songs (C59).
         self.list_changing(&key);
         self.request(
@@ -1490,8 +1503,8 @@ impl Controller {
                     ctl.toast(format!("Added to “{name}”"));
                     // The playlist as kept stays, and is asked for again: on screen, the new
                     // songs are taken in without a jump (C59).
-                    ctl.list_outdated(&key, ctl.current_route() == Some(page));
-                    ctl.reload_playlists();
+                    ctl.list_outdated(&key);
+                    ctl.sidebar_changed();
                 }
                 Err(e) => {
                     ctl.list_changed(&key);
@@ -1539,10 +1552,9 @@ impl Controller {
         let songs = self.page.borrow().songs.clone();
         self.source_list_now(&key, &songs);
         self.rebuild_tracks();
-        if let Some(route) = self.current_route() {
-            let data = self.page.borrow().clone();
-            self.remember(&route.cache_key(), std::time::Instant::now(), data);
-        }
+        // Kept as it now is, in memory and on disk, by the lists' rules (C59).
+        let data = self.page.borrow().clone();
+        self.keep_list(&key, &data);
         self.toast_with_undo(if rows.len() == 1 {
             "Removed from the playlist".to_string()
         } else {
@@ -1612,8 +1624,21 @@ impl Controller {
         );
     }
 
-    fn remove_from_playlist(self: &Rc<Self>, playlist_id: String, index: usize) {
-        self.remove_rows_from_playlist(playlist_id, &[index]);
+    /// Takes the songs a menu was opened on out of the playlist on screen, found by what they
+    /// are and which copy, wherever the list has moved them since. If any of them has gone
+    /// from it meanwhile, nothing is taken out and the person is told.
+    fn remove_chosen_from_playlist(self: &Rc<Self>, playlist_id: String, chosen: &[(String, usize)]) {
+        if self.page.borrow().playlist.as_ref().is_none_or(|p| p.id != playlist_id) {
+            return;
+        }
+        match self.chosen_now(chosen) {
+            Some(rows) => self.remove_rows_from_playlist(playlist_id, &rows),
+            None => self.toast(if chosen.len() == 1 {
+                "That song has changed place or gone from the playlist meanwhile. Nothing was removed."
+            } else {
+                "Some of those songs have changed place or gone from the playlist meanwhile. Nothing was removed."
+            }),
+        }
     }
 
     fn start_radio(self: &Rc<Self>, seed: Song) {
@@ -1715,40 +1740,15 @@ impl Controller {
             return self.toast("Radio stations can't be added to Liked songs");
         }
         let starred = !self.is_starred(song);
-        self.set_song_stars(vec![song.clone()], starred);
+        self.press_likes(std::slice::from_ref(song), starred);
         self.toast(if starred { "Added to Liked songs" } else { "Removed from Liked songs" });
     }
 
     /// Likes or unlikes these songs. Liked songs shows it at once, open or not, online or
-    /// offline (C59): a like goes in at the top, an unlike leaves it.
+    /// offline (C59): a like goes in at the top, an unlike leaves it. Each song's presses reach
+    /// the server in order (`press_likes`).
     fn set_song_stars(self: &Rc<Self>, songs: Vec<Song>, starred: bool) {
-        let offline = self.is_offline();
-        for song in &songs {
-            self.star_song_saving(song, starred);
-        }
-        // Offline, what "Like all" holds is written down once for the press, not once a song.
-        if offline && !songs.is_empty() {
-            self.save_pending_for_press();
-        }
-    }
-
-    /// A song liked or unliked here: its heart everywhere, and Liked songs as kept and on
-    /// screen, at once; then sent. Until the server has answered, a reading of Liked songs
-    /// asked meanwhile is not taken (it may not have the change).
-    fn star_song_saving(self: &Rc<Self>, song: &Song, starred: bool) {
-        use crate::controller::own_lists::LIKED;
-        let id = song.id.clone();
-        self.apply_star("id", &id, starred);
-        self.liked_here(&id, starred, Some(song));
-        self.invalidate("albums:");
-        self.list_changing(LIKED);
-        let change = crate::offline::Pending::star("id", id.clone(), starred);
-        let song = song.clone();
-        self.submit_saving_then(change, move |ctl, reason| {
-            ctl.apply_star("id", &id, !starred);
-            ctl.liked_here(&id, !starred, Some(&song));
-            ctl.toast(format!("That didn't save. {reason}"));
-        }, false, |ctl| ctl.list_changed(LIKED));
+        self.press_likes(&songs, starred);
     }
 
     pub fn toggle_page_star(self: &Rc<Self>) {
@@ -1758,7 +1758,7 @@ impl Controller {
         self.toast(if starred { "Added to liked albums" } else { "Removed from liked albums" });
     }
 
-    fn apply_star(self: &Rc<Self>, kind: &str, id: &str, starred: bool) {
+    pub(crate) fn apply_star(self: &Rc<Self>, kind: &str, id: &str, starred: bool) {
         self.stars.borrow_mut().insert(id.to_string(), starred);
         if kind == "id" {
             crate::search::note_liked(id, starred);

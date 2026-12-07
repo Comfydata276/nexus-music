@@ -18,6 +18,7 @@ pub mod http;
 pub mod jam;
 pub mod levelling;
 pub mod lidarr;
+pub mod likes;
 pub mod link;
 pub mod listenbrainz;
 pub mod model;

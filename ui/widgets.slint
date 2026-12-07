@@ -1611,8 +1611,9 @@ export component TrackRow inherits Rectangle {
                     icon-size: 16px;
                     tint: root.track.starred ? Theme.warm : Theme.muted;
                     hover-tint: root.track.starred ? Theme.warm : Theme.text;
-                    opacity: root.track.starred || touch.has-hover ? 1 : 0;
-                    label: root.track.starred ? "Remove from Liked songs" : "Add to Liked songs";
+                    // C59: a like still on its way to the server is drawn quieter, and says so.
+                    opacity: root.track.star-pending ? 0.55 : root.track.starred || touch.has-hover ? 1 : 0;
+                    label: (root.track.starred ? "Remove from Liked songs" : "Add to Liked songs") + (root.track.star-pending ? " (not saved yet)" : "");
                     clicked => { root.star(); }
                 }
             }

@@ -48,7 +48,7 @@ impl Pending {
         }
     }
 
-    fn refused(&self) {
+    pub(crate) fn refused(&self) {
         if let Self::Star { recap: Some(action), .. } = self {
             action.refused();
         }
@@ -139,16 +139,14 @@ impl Controller {
 
     /// Writes down what's still to be sent. Changes on their way to the server stay on file
     /// until it has answered, so closing the app part-way can't lose them.
-    fn save_pending(&self, durable: Durable) -> bool {
+    /// Songs' likes held are kept with them: the newest press for each song, not yet known
+    /// to be on the server (`Controller::held_likes`).
+    pub(crate) fn save_pending(&self, durable: Durable) -> bool {
         let Some(path) = self.pending_path() else { return false };
+        let likes = self.held_likes();
         let (sending, pending) = (self.sending.borrow(), self.pending.borrow());
-        let held: Vec<&Pending> = sending.iter().chain(pending.iter()).collect();
+        let held: Vec<&Pending> = sending.iter().chain(pending.iter()).chain(likes.iter()).collect();
         write_pending(&path, &held, durable)
-    }
-
-    /// "Like all" offline: the changes it held, written down once for the press.
-    pub(crate) fn save_pending_for_press(&self) {
-        self.save_pending(Durable::Flushed);
     }
 
     /// Sends a change to the server, or keeps it for later when that isn't possible.
@@ -211,26 +209,20 @@ impl Controller {
         if !self.sending.borrow().is_empty() || self.pending.borrow().is_empty() {
             return;
         }
+        // (A song's like is not among them: the ledger of likes sends it, `likes_reconnected`.)
         let waiting = std::mem::take(&mut *self.pending.borrow_mut());
         *self.sending.borrow_mut() = waiting.clone();
-        // Likes held are on their way now: a reading of Liked songs asked meanwhile may not
-        // have them, and is not taken (C59). Liked songs as kept has them already.
-        let likes = waiting.iter().any(|change| matches!(change, Pending::Star { kind, .. } if kind == "id"));
-        if likes {
-            self.list_changing(crate::controller::own_lists::LIKED);
-        }
         let (account, path) = (self.account(), self.pending_path());
         self.api_pool.spawn(move || {
             let sent = send_all(&waiting, |change| change.send(&client));
             crate::controller::post(move |ctl| {
-                if likes {
-                    ctl.list_changed(crate::controller::own_lists::LIKED);
-                }
                 if ctl.account() != account {
                     // Someone else has signed in meanwhile. What wasn't sent stays in the
                     // file of the account it was made under, ahead of anything there already.
                     if let Some(path) = path {
                         let mut held = sent.kept;
+                        // (What follows the round in the file: anything added after it, and
+                        // that account's likes held, which were never in the round.)
                         held.extend(load_pending(&path).into_iter().skip(waiting.len()));
                         write_pending(&path, &held.iter().collect::<Vec<_>>(), Durable::InPassing);
                     }
@@ -293,6 +285,8 @@ impl Controller {
         if let Some(client) = self.client() {
             client.set_offline(on);
         }
+        // On: no reading of a list already on its way is taken (C59).
+        self.lists_offline(on);
         self.sync_offline();
         if on {
             self.toast("Offline mode: only downloaded songs will play");
@@ -330,7 +324,13 @@ impl Controller {
             self.reconnect_timer.stop();
             if !self.settings.borrow().offline {
                 self.toast("Back online");
-                self.refresh();
+                // An own list on screen and the side bar are asked for as the lists' rules say
+                // (in a shown window); any other page is reloaded.
+                let own = self.current_route().is_some_and(|route| crate::controller::own_lists::own_key(&route).is_some());
+                if !own {
+                    self.refresh_page();
+                }
+                self.lists_back_online();
             }
         }
     }
@@ -382,6 +382,7 @@ impl Controller {
     /// The server is reachable: send what was held back, and top up downloaded playlists.
     pub(crate) fn came_online(self: &Rc<Self>) {
         self.flush_pending();
+        self.likes_reconnected();
         self.covers.retry_failed(self);
         self.resume_waiting();
         self.sync_collections();

@@ -2279,6 +2279,21 @@ impl Controller {
         self.each_row_of(id, |track| std::mem::replace(&mut track.starred, starred) != starred);
     }
 
+    /// Shows, beside every heart of the song `id`, whether its like is still on its way to the
+    /// server (C59): quiet, until the server has the newest press.
+    pub fn song_like_sign(self: &Rc<Self>, id: &str) {
+        let pending = self.like_pending(id);
+        let player = self.ui.global::<ui::Player>();
+        if player.get_track_id() == id {
+            let mut track = player.get_track();
+            if std::mem::replace(&mut track.star_pending, pending) != pending {
+                player.set_track(track);
+            }
+        }
+        self.each_row_of(id, |track| std::mem::replace(&mut track.star_pending, pending) != pending);
+        self.sync_mini();
+    }
+
     // ---- recently played -----------------------------------------------------------------------
 
     /// Notes that the current track has started playing.

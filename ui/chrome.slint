@@ -2156,14 +2156,15 @@ export component PlayerBar inherits Rectangle {
                 // keeps its place, unseen, and takes no press.
                 property <bool> known: Linked.like-known;
                 IconButton {
-                    opacity: parent.known ? 1 : 0;
+                    // C59: a like still on its way to the server is drawn quieter, and says so.
+                    opacity: parent.known ? (Player.track.star-pending ? 0.55 : 1) : 0;
                     enabled: parent.known;
                     keyboard: parent.known;
                     icon: Player.track.starred ? Icons.heart-fill : Icons.heart;
                     icon-size: 17px;
                     tint: Player.track.starred ? Theme.warm : Theme.muted;
                     hover-tint: Player.track.starred ? Theme.warm : Theme.text;
-                    label: Player.track.starred ? "Remove from Liked songs" : "Add to Liked songs";
+                    label: (Player.track.starred ? "Remove from Liked songs" : "Add to Liked songs") + (Player.track.star-pending ? " (not saved yet)" : "");
                     clicked => { if parent.known { Player.toggle-star(); } }
                 }
             }

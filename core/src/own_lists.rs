@@ -4,43 +4,72 @@
 //! device when one does, so the list on screen is asked for again at chosen moments:
 //!
 //! * **opening it** (also Back and Forward): the kept copy is drawn at once and the server
-//!   asked, unless the last reading is under [`FRESH_MS`] old;
-//! * **the window coming to the front**, with the list on screen: the same;
+//!   asked; if the last reading is under [`FRESH_MS`] old, it is asked once that reading is
+//!   [`FRESH_MS`] old instead (so a change made meanwhile is still found);
+//! * **the window coming to the front**, with the list on screen: the same; the side bar's
+//!   playlists (on screen on every page) at most every [`SIDEBAR_EVERY_MS`];
 //! * **while it stays on screen** in a window that is shown: at most once every
-//!   [`LOOK_EVERY_MS`]. The app checks every [`CHECK_EVERY_MS`] whether that is due; the check
-//!   itself sends nothing.
+//!   [`LOOK_EVERY_MS`], at the time [`Lists::next_check_ms`] gives;
+//! * **Ctrl+R**, and an own change the kept copy cannot draw (songs added, a rename).
 //!
-//! Nothing is asked while offline or cut off from the server, while the window is hidden or
-//! minimised, or for a list that is not on screen. A list already asked for is not asked for
-//! again until that answer is in, or [`ASK_LOST_MS`] has gone by.
+//! Nothing is asked while offline or cut off from the server, while the window is hidden,
+//! minimised or in the tray, or for a list that is not on screen. At most one ask per list is
+//! out at a time; one that has started and has had no answer for [`ASK_LOST_MS`] is taken to be
+//! lost. A failed ask backs off, from [`LOOK_EVERY_MS`] doubling up to [`BACKOFF_MAX_MS`].
 //!
-//! A change the person makes here (a like, a song taken out of a playlist) is drawn at once
-//! in the kept copy, and sent to the server. An answer the server gave while such a change was
-//! on its way may be from before it: that answer is not taken, so the change does not flicker
-//! out and back. The list is asked for again at the next check ([`ListReads::answered`]).
+//! Every answer, whatever asked for it, passes one decision before anything is drawn, kept or
+//! written ([`Lists::answered`], [`Lists::took`]): an answer from another account's turn, older
+//! than one taken, asked before a fence (a rename; Offline mode switched on), or asked while an
+//! own change was on its way, changes nothing anywhere. The copies written to memory and disk
+//! are put in order the same way ([`Copies`]).
 //!
 //! Where a like goes in Liked songs and where the scroll place goes when a list changes under
 //! it are here too ([`like_edit`], [`kept_place`]), so every app does them the same way.
 
-/// A list read less than this long ago is not asked for again on opening it, or when the
-/// window comes to the front.
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// A list read less than this long ago is not asked for again at once on opening it, or when
+/// the window comes to the front: it is asked for when the reading is this old instead, so a
+/// change made meanwhile is still found.
 pub const FRESH_MS: u64 = 5_000;
 /// While a list is on screen it is asked for again at most this often.
 pub const LOOK_EVERY_MS: u64 = 30_000;
-/// How often the app checks whether a look is due. The check sends nothing.
-pub const CHECK_EVERY_MS: u64 = 5_000;
-/// An ask with no answer after this long is taken to be lost, and another may be made.
+/// The side bar's playlists (on screen on every page) are asked for when the window comes to
+/// the front, at most this often. Nothing else asks for them by itself.
+pub const SIDEBAR_EVERY_MS: u64 = 30_000;
+/// The side bar's list of playlists, by the key the app knows it by.
+pub const SIDEBAR: &str = "#playlists";
+/// An ask that has started and has no answer after this long is taken to be lost, and another
+/// may be made. (One not yet started, waiting for a thread, is never taken to be lost.)
 pub const ASK_LOST_MS: u64 = 60_000;
+/// A failed ask is not repeated by itself before [`LOOK_EVERY_MS`], doubling with each failure
+/// in a row, up to this.
+pub const BACKOFF_MAX_MS: u64 = 300_000;
+/// Kept for the app's check: how often at least it looks again (it arms its timer for
+/// [`Lists::next_check_ms`], never later than this).
+pub const CHECK_EVERY_MS: u64 = 5_000;
 
 /// What has happened that might call for asking again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Moment {
     /// The list's page was opened, or gone back or forward to.
     Opened,
-    /// The window came to the front with the list's page on screen.
+    /// The window came to the front with the list's page on screen (for the side bar: on any
+    /// page).
     Front,
-    /// The app's check came round ([`CHECK_EVERY_MS`]).
+    /// The app's check came round ([`Lists::next_check_ms`]).
     Tick,
+    /// An own change the kept copy cannot draw was taken by the server.
+    Changed,
+    /// The pointer rests on a link to a list that has no kept copy (a reading ahead of the
+    /// click). Kept, never drawn.
+    Hover,
+    /// The person asked for it (Ctrl+R).
+    Forced,
+    /// The list the queue plays from, not on screen, has changed on the server (the side bar's
+    /// reading says so): read for the queue to follow, in a shown window only.
+    Playing,
 }
 
 /// How things stand around the list at that moment.
@@ -48,152 +77,447 @@ pub enum Moment {
 pub struct Seen {
     /// The list's page is the one on screen.
     pub on_screen: bool,
-    /// The window is shown and not minimised.
+    /// The window is shown and not minimised (not hidden in the tray).
     pub window_shown: bool,
     /// Offline mode is on, or the server can't be reached.
     pub offline: bool,
 }
 
-/// An ask that has been made, to hand back with its answer.
+/// An ask that has been made, to hand back with its answer. It belongs to one account's turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket {
+    turn: u64,
     number: u64,
     at_ms: u64,
 }
 
+impl Ticket {
+    /// The account turn it was made under.
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Out {
+    ticket: Ticket,
+    /// When its thread took it up: from then it is on the wire.
+    started_ms: Option<u64>,
+}
+
 /// One list's readings, and the person's own changes to it on their way to the server.
 #[derive(Debug, Clone, Default)]
-pub struct ListReads {
-    /// Counts asks and settled changes, so they can be put in order.
-    serial: u64,
+struct Reads {
     /// When the reading now kept was asked for (or read from the disk with that age).
     read_at_ms: Option<u64>,
-    /// The newest ask still out.
-    out: Option<Ticket>,
+    /// The ask still out (at most one).
+    out: Option<Out>,
     /// The newest answer taken.
     taken: u64,
     /// Own changes sent and not yet answered (or held while offline).
     changing: u32,
     /// The serial at which the newest own change was answered.
     settled: u64,
-    /// An answer was passed over: ask at the next check, whatever the time.
-    again: bool,
-    /// An own change was taken by the server at this time: a reading from then or before
-    /// does not have all of it ([`ListReads::outdated`]).
+    /// No answer asked at or before this serial is taken (a rename; an own change the kept
+    /// copy cannot draw, taken by the server).
+    fence: u64,
+    /// An own change was taken by the server at this time: a copy from the disk from then or
+    /// before does not have all of it.
     outdated_at_ms: Option<u64>,
+    /// An answer was passed over, or the person asked while an ask was out: ask at the next
+    /// check, whatever the reading's age.
+    again: bool,
+    /// The serial when the person last asked for a reading while one was out: only an answer
+    /// asked after that settles it.
+    wanted_after: u64,
+    /// Opened or brought to the front within [`FRESH_MS`] of the reading: asked once it is that
+    /// old.
+    owed: bool,
+    /// Failed asks in a row, and until when nothing is asked by itself.
+    failures: u32,
+    backoff_until_ms: Option<u64>,
+    /// The server said the list is not there (a playlist deleted elsewhere).
+    gone: bool,
 }
 
-impl ListReads {
-    /// The kept copy was read from the server at `at_ms` (a copy from the disk, say).
-    pub fn kept_from(&mut self, at_ms: u64) {
-        if self.outdated_at_ms.is_some_and(|outdated| at_ms <= outdated) {
+/// Every list's readings for the account signed in: what to ask for and when, and which
+/// answers to take. Every reading of a list (opening it, Ctrl+R, a first load and its second
+/// part, a background look, a reading ahead of a click) goes through [`Lists::answered`] and
+/// [`Lists::took`] before anything is drawn, kept in memory or written to disk.
+#[derive(Debug, Clone, Default)]
+pub struct Lists {
+    turn: u64,
+    /// Counts asks, settled changes and fences, so they can be put in order.
+    serial: u64,
+    /// No answer asked at or before this serial is taken: Offline mode was switched on after.
+    offline_fence: u64,
+    reads: HashMap<String, Reads>,
+}
+
+impl Lists {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Another account's turn (a sign-in, a sign-out): nothing read or asked under the last one
+    /// counts, and no answer to its asks is taken.
+    pub fn new_turn(&mut self, turn: u64) {
+        self.turn = turn;
+        self.reads.clear();
+    }
+
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+
+    /// Whether `ticket` was made under the account signed in now.
+    pub fn current(&self, ticket: Ticket) -> bool {
+        ticket.turn == self.turn
+    }
+
+    fn reads(&mut self, key: &str) -> &mut Reads {
+        self.reads.entry(key.to_string()).or_default()
+    }
+
+    /// The kept copy of `key` was read from the server at `at_ms` (a copy from the disk, say).
+    pub fn kept_from(&mut self, key: &str, at_ms: u64) {
+        let reads = self.reads(key);
+        if reads.outdated_at_ms.is_some_and(|outdated| at_ms <= outdated) {
             return;
         }
-        if self.read_at_ms.is_none_or(|read| at_ms > read) {
-            self.read_at_ms = Some(at_ms);
+        if reads.read_at_ms.is_none_or(|read| at_ms > read) {
+            reads.read_at_ms = Some(at_ms);
         }
     }
 
-    /// How old the kept reading is, if there is one.
-    pub fn age_ms(&self, now_ms: u64) -> Option<u64> {
-        self.read_at_ms.map(|read| now_ms.saturating_sub(read))
+    /// How old the kept reading of `key` is, if there is one.
+    pub fn age_ms(&self, key: &str, now_ms: u64) -> Option<u64> {
+        self.reads.get(key)?.read_at_ms.map(|read| now_ms.saturating_sub(read))
     }
 
-    /// Whether to ask the server for the list now.
-    pub fn due(&self, moment: Moment, now_ms: u64, seen: Seen) -> bool {
-        if seen.offline || !seen.on_screen {
-            return false;
+    /// Whether to ask the server for `key` now; if so, the ask is made (one is out from now).
+    pub fn ask(&mut self, key: &str, moment: Moment, now_ms: u64, seen: Seen) -> Option<Ticket> {
+        if seen.offline {
+            return None;
         }
-        if self.out.is_some_and(|out| now_ms.saturating_sub(out.at_ms) < ASK_LOST_MS) {
-            return false;
+        let sidebar = key == SIDEBAR;
+        let serial = self.serial;
+        let reads = self.reads(key);
+        if reads.gone {
+            return None;
         }
-        let age = self.age_ms(now_ms);
-        match moment {
-            Moment::Opened => age.is_none_or(|age| age >= FRESH_MS),
-            Moment::Front => seen.window_shown && age.is_none_or(|age| age >= FRESH_MS),
-            Moment::Tick => seen.window_shown && (self.again || age.is_none_or(|age| age >= LOOK_EVERY_MS)),
+        if let Some(out) = reads.out {
+            match out.started_ms {
+                Some(started) if now_ms.saturating_sub(started) >= ASK_LOST_MS => reads.out = None,
+                _ => {
+                    // One out at a time. What the person asked for meanwhile is asked once it is in.
+                    if matches!(moment, Moment::Forced | Moment::Changed) {
+                        reads.again = true;
+                        reads.wanted_after = serial;
+                    }
+                    return None;
+                }
+            }
         }
+        let age = reads.read_at_ms.map(|read| now_ms.saturating_sub(read));
+        let backing_off = reads.backoff_until_ms.is_some_and(|until| now_ms < until);
+        let due = match moment {
+            Moment::Forced => true,
+            Moment::Hover => seen.window_shown && age.is_none() && !backing_off,
+            _ if backing_off => false,
+            // The side bar: when the window comes to the front, at most every 30 s, and after an
+            // own change to the playlists (one made while hidden is read on coming back).
+            _ if sidebar => match moment {
+                Moment::Changed if !seen.window_shown => {
+                    reads.again = true;
+                    reads.wanted_after = serial;
+                    false
+                }
+                Moment::Changed => true,
+                Moment::Front => seen.window_shown && (reads.again || age.is_none_or(|age| age >= SIDEBAR_EVERY_MS)),
+                _ => false,
+            },
+            Moment::Playing => seen.window_shown,
+            _ if !seen.on_screen || !seen.window_shown => false,
+            Moment::Opened | Moment::Front => {
+                let fresh = age.is_some_and(|age| age < FRESH_MS);
+                if fresh {
+                    reads.owed = true;
+                }
+                !fresh
+            }
+            Moment::Changed => true,
+            Moment::Tick => {
+                reads.again || age.is_none_or(|age| age >= LOOK_EVERY_MS) || (reads.owed && age.is_some_and(|age| age >= FRESH_MS))
+            }
+        };
+        due.then(|| self.asking(key, now_ms))
     }
 
-    /// An ask is being made now.
-    pub fn asking(&mut self, now_ms: u64) -> Ticket {
+    fn asking(&mut self, key: &str, now_ms: u64) -> Ticket {
         self.serial += 1;
-        let ticket = Ticket { number: self.serial, at_ms: now_ms };
-        self.out = Some(ticket);
+        let ticket = Ticket { turn: self.turn, number: self.serial, at_ms: now_ms };
+        let reads = self.reads(key);
+        reads.out = Some(Out { ticket, started_ms: None });
+        reads.owed = false;
         ticket
     }
 
-    /// The answer to `ticket` is in. Returns whether to take it: draw it and keep it.
+    /// The ask for `ticket` has been taken up by its thread at `now_ms`: it is on the wire, and
+    /// the reading it brings is the server's as of about then.
+    pub fn started(&mut self, key: &str, ticket: Ticket, now_ms: u64) {
+        if let Some(out) = self.reads.get_mut(key).and_then(|reads| reads.out.as_mut()).filter(|out| out.ticket == ticket) {
+            out.started_ms = Some(now_ms);
+        }
+    }
+
+    fn passed(&self, reads: &Reads, ticket: Ticket) -> bool {
+        ticket.turn != self.turn || ticket.number <= reads.fence || ticket.number <= self.offline_fence || reads.gone
+    }
+
+    /// The answer to `ticket` for `key` is in. Returns whether to take it: draw it, keep it in
+    /// memory and on disk, and hand it to the queue playing from it. An answer not taken
+    /// changes nothing anywhere.
     ///
-    /// Not taken: an answer older than one already taken; and one asked for while an own
-    /// change was on its way, or before one was answered, as it may not have it. In the
-    /// second case the list is asked for again at the next check.
-    pub fn answered(&mut self, ticket: Ticket) -> bool {
-        if self.out == Some(ticket) {
-            self.out = None;
-        }
-        if ticket.number <= self.taken {
+    /// Not taken: one from another account's turn; one older than one already taken; one asked
+    /// before a fence (a rename, an own change the kept copy cannot draw, Offline mode switched
+    /// on); one for a list the server said is gone; and one asked while an own change was on
+    /// its way, or before one was answered, as it may not have it (the list is then asked for
+    /// again at the next check).
+    pub fn answered(&mut self, key: &str, ticket: Ticket) -> bool {
+        if ticket.turn != self.turn {
             return false;
         }
-        if self.changing > 0 || self.settled > ticket.number {
-            self.again = true;
+        let started = {
+            let reads = self.reads(key);
+            match reads.out {
+                Some(out) if out.ticket == ticket => {
+                    reads.out = None;
+                    out.started_ms
+                }
+                _ => None,
+            }
+        };
+        let reads = &self.reads[key];
+        if ticket.number <= reads.taken || self.passed(reads, ticket) {
             return false;
         }
-        self.taken = ticket.number;
-        self.again = false;
-        self.kept_from(ticket.at_ms);
+        let reads = self.reads(key);
+        if reads.changing > 0 || reads.settled > ticket.number {
+            reads.again = true;
+            return false;
+        }
+        reads.taken = ticket.number;
+        if ticket.number > reads.wanted_after {
+            reads.again = false;
+        }
+        reads.failures = 0;
+        reads.backoff_until_ms = None;
+        self.kept_from(key, started.unwrap_or(ticket.at_ms));
         true
     }
 
-    /// Whether a second part of the answer to `ticket` is to be taken too: the first part was
-    /// taken, and no own change was made since it was asked (else the list is asked for again
-    /// at the next check, as for an answer passed over).
-    pub fn took(&mut self, ticket: Ticket) -> bool {
-        if self.taken != ticket.number {
+    /// Whether a second part of the answer to `ticket` is taken too: the first part was taken,
+    /// and nothing since would have passed it over.
+    pub fn took(&mut self, key: &str, ticket: Ticket) -> bool {
+        let Some(reads) = self.reads.get(key) else { return false };
+        if reads.taken != ticket.number || self.passed(reads, ticket) {
             return false;
         }
-        if self.changing > 0 || self.settled > ticket.number {
-            self.again = true;
+        let reads = self.reads(key);
+        if reads.changing > 0 || reads.settled > ticket.number {
+            reads.again = true;
             return false;
         }
         true
     }
 
-    /// The ask for `ticket` came to nothing (no answer, or an error).
-    pub fn failed(&mut self, ticket: Ticket) {
-        if self.out == Some(ticket) {
-            self.out = None;
+    /// The ask for `ticket` came to nothing (no answer, or an error): nothing is asked by
+    /// itself until the back-off has passed.
+    pub fn failed(&mut self, key: &str, ticket: Ticket, now_ms: u64) {
+        if ticket.turn != self.turn {
+            return;
         }
+        let reads = self.reads(key);
+        if reads.out.is_some_and(|out| out.ticket == ticket) {
+            reads.out = None;
+        }
+        reads.failures += 1;
+        let wait = LOOK_EVERY_MS.saturating_mul(1 << (reads.failures - 1).min(8)).min(BACKOFF_MAX_MS);
+        reads.backoff_until_ms = Some(now_ms.saturating_add(wait));
     }
 
-    /// An own change to the list was made here and is on its way to the server (or held
-    /// until it can be sent).
-    pub fn changing(&mut self) {
-        self.changing += 1;
+    /// The server answered `ticket` saying the list is not there. Returns whether that is to be
+    /// believed: an answer that would have been taken. The list is gone from then: nothing is
+    /// asked for it, and no answer is taken.
+    pub fn gone(&mut self, key: &str, ticket: Ticket) -> bool {
+        if ticket.turn != self.turn {
+            return false;
+        }
+        {
+            let reads = self.reads(key);
+            if reads.out.is_some_and(|out| out.ticket == ticket) {
+                reads.out = None;
+            }
+        }
+        let reads = &self.reads[key];
+        if ticket.number <= reads.taken || self.passed(reads, ticket) || reads.changing > 0 || reads.settled > ticket.number {
+            return false;
+        }
+        self.reads(key).gone = true;
+        true
     }
 
-    /// The server has answered an own change: done or refused.
-    pub fn changed(&mut self) {
-        self.changing = self.changing.saturating_sub(1);
+    /// `key` was deleted here: nothing is asked for it from now, and no answer is taken.
+    pub fn deleted(&mut self, key: &str) {
+        let reads = self.reads(key);
+        reads.gone = true;
+        reads.out = None;
+    }
+
+    /// Whether the server has said `key` is gone.
+    pub fn is_gone(&self, key: &str) -> bool {
+        self.reads.get(key).is_some_and(|reads| reads.gone)
+    }
+
+    /// An own change to `key` was made here and is on its way to the server (or held until it
+    /// can be sent).
+    pub fn changing(&mut self, key: &str) {
+        self.reads(key).changing += 1;
+    }
+
+    /// The server has answered an own change to `key`: done or refused.
+    pub fn changed(&mut self, key: &str) {
         self.serial += 1;
-        self.settled = self.serial;
+        let serial = self.serial;
+        let reads = self.reads(key);
+        reads.changing = reads.changing.saturating_sub(1);
+        reads.settled = serial;
     }
 
-    /// An own change the kept copy cannot draw by itself (songs added to a playlist; an edit
-    /// the server carried out against a newer list) was taken by the server at `now_ms`: no
-    /// reading from then or before counts as fresh. The list is asked for again when next
-    /// opened or brought to the front, and at the next check while it is on screen.
-    pub fn outdated(&mut self, now_ms: u64) {
-        self.outdated_at_ms = Some(self.outdated_at_ms.map_or(now_ms, |at| at.max(now_ms)));
-        if self.read_at_ms.is_some_and(|read| read <= now_ms) {
-            self.read_at_ms = None;
+    /// An own change the kept copy cannot draw by itself (songs added to a playlist, a rename,
+    /// an edit the server carried out against a newer list) was taken by the server at
+    /// `now_ms`: no reading asked before now is taken, and none counts as fresh.
+    pub fn outdated(&mut self, key: &str, now_ms: u64) {
+        self.serial += 1;
+        let serial = self.serial;
+        let reads = self.reads(key);
+        reads.fence = serial;
+        reads.outdated_at_ms = Some(reads.outdated_at_ms.map_or(now_ms, |at| at.max(now_ms)));
+        if reads.read_at_ms.is_some_and(|read| read <= now_ms) {
+            reads.read_at_ms = None;
         }
-        self.again = true;
+        reads.again = true;
     }
 
-    /// Own changes still on their way.
-    pub fn in_flight(&self) -> u32 {
-        self.changing
+    /// Offline mode was switched on (or off). On: nothing is asked, and no answer to an ask made
+    /// before now is taken, wherever it is.
+    pub fn offline(&mut self, on: bool) {
+        if on {
+            self.serial += 1;
+            self.offline_fence = self.serial;
+            for reads in self.reads.values_mut() {
+                reads.out = None;
+            }
+        }
+    }
+
+    /// Own changes to `key` still on their way.
+    pub fn in_flight(&self, key: &str) -> u32 {
+        self.reads.get(key).map_or(0, |reads| reads.changing)
+    }
+
+    /// When the app is next to check whether `key` is due ([`Moment::Tick`]), if at all: never
+    /// while it is not on screen in a shown window, offline, or gone.
+    pub fn next_check_ms(&self, key: &str, now_ms: u64, seen: Seen) -> Option<u64> {
+        if seen.offline || !seen.on_screen || !seen.window_shown || key == SIDEBAR {
+            return None;
+        }
+        let Some(reads) = self.reads.get(key) else { return Some(now_ms) };
+        if reads.gone {
+            return None;
+        }
+        if let Some(out) = reads.out {
+            return out.started_ms.map(|started| started.saturating_add(ASK_LOST_MS));
+        }
+        let mut at = match reads.read_at_ms {
+            None => now_ms,
+            Some(read) if reads.again => read.min(now_ms),
+            Some(read) if reads.owed => read.saturating_add(FRESH_MS),
+            Some(read) => read.saturating_add(LOOK_EVERY_MS),
+        };
+        if let Some(until) = reads.backoff_until_ms {
+            at = at.max(until);
+        }
+        Some(at.max(now_ms))
+    }
+}
+
+/// The order of every copy of a list written to memory or disk, for an account and a list.
+/// Each write is handed a number before it is queued, and made only if no newer one was handed
+/// over since; a list taken out (deleted, or dropped) refuses every write queued before.
+/// Shared with the thread that writes the copies.
+#[derive(Debug, Clone, Default)]
+pub struct Copies(Arc<Mutex<HashMap<(u64, String), Slot>>>);
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Slot {
+    newest: u64,
+    retired: bool,
+}
+
+impl Copies {
+    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, String), Slot>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A number for a copy of `key` about to be written, or None if the list was retired (a
+    /// deleted playlist: no copy of it is made again).
+    pub fn hand(&self, turn: u64, key: &str) -> Option<u64> {
+        let mut slots = self.slots();
+        let slot = slots.entry((turn, key.to_string())).or_default();
+        if slot.retired {
+            return None;
+        }
+        slot.newest += 1;
+        Some(slot.newest)
+    }
+
+    /// Whether the copy numbered `number` is still the newest of `key`: only then is it written.
+    pub fn newest(&self, turn: u64, key: &str, number: u64) -> bool {
+        self.slots().get(&(turn, key.to_string())).is_some_and(|slot| !slot.retired && slot.newest == number)
+    }
+
+    /// The copies of `key` are dropped: every write queued before now is skipped. Returns the
+    /// fence's own number: a removal of the copy on disk queued with it is made only while
+    /// [`Copies::newest`] holds for it (no newer copy handed over since).
+    pub fn fence(&self, turn: u64, key: &str) -> u64 {
+        let mut slots = self.slots();
+        let slot = slots.entry((turn, key.to_string())).or_default();
+        slot.newest += 1;
+        slot.newest
+    }
+
+    /// [`Copies::fence`] for every list of the turn whose key starts with `prefix` and has had
+    /// a copy handed over: each with its fence's number.
+    pub fn fence_prefix(&self, turn: u64, prefix: &str) -> Vec<(String, u64)> {
+        let mut slots = self.slots();
+        let mut fenced: Vec<(String, u64)> = slots
+            .iter_mut()
+            .filter(|((of, key), _)| *of == turn && key.starts_with(prefix))
+            .map(|((_, key), slot)| {
+                slot.newest += 1;
+                (key.clone(), slot.newest)
+            })
+            .collect();
+        fenced.sort();
+        fenced
+    }
+
+    /// `key` is gone for good (a deleted playlist): nothing queued before or handed after is
+    /// written.
+    pub fn retire(&self, turn: u64, key: &str) {
+        self.slots().entry((turn, key.to_string())).or_default().retired = true;
     }
 }
 
