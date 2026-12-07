@@ -1418,8 +1418,8 @@ impl Controller {
                 let _ = crate::config::set_aside(&record_file);
                 forget_told(&self.paths.settings, account);
                 self.toast_note(format!(
-                    "A note of an earlier move of your downloads to {} doesn't match your settings, so nothing was moved by it. Any songs it had moved are still in {}.",
-                    record.chosen, record.chosen
+                    "A note of an earlier move of your downloads to {} doesn't match your settings, so nothing was moved by it. Any songs it had moved are still in {}, and the rest in {}.",
+                    record.chosen, record.chosen, record.previous_shown
                 ));
                 return None;
             }
@@ -1583,9 +1583,15 @@ impl Controller {
             ));
             return None;
         };
+        // Y2: the folders back meanwhile, a start settles it whole; said first.
+        let restart = match &*self.move_standing.borrow() {
+            Standing::Unsettled { why, .. } => moving::on_restart(why, &look, &record.previous_shown, &record.chosen),
+            _ => None,
+        };
         let said = format!(
-            "Your downloads' move to {} isn't finished.\n\nIf it is given up: {}",
+            "Your downloads' move to {} isn't finished.{}\n\nIf it is given up: {}",
             record.chosen,
+            restart.map(|said| format!(" {said}")).unwrap_or_default(),
             left.said(&record.previous_shown, &record.chosen)
         );
         Some((GiveUp::Record { record, left }, said))
@@ -1656,6 +1662,12 @@ impl Controller {
         }
         *self.move_standing.borrow_mut() = Standing::Settled;
         let kept = self.downloads_dir_for(&account, legacy);
+        // Named as the person chose it (NOTE-4), the account's own folder if the record isn't known.
+        let kept_shown = match &plan {
+            GiveUp::Record { record, left } if left.keep == Side::From => record.previous_shown.clone(),
+            GiveUp::Record { record, .. } => record.chosen.clone(),
+            GiveUp::Unread { .. } => kept.display().to_string(),
+        };
         let mut downloads = Downloads::load_for(kept.clone(), &account, legacy);
         if !downloads.write_list() {
             diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
@@ -1663,7 +1675,7 @@ impl Controller {
         *self.downloads.borrow_mut() = downloads;
         self.sync_downloads();
         self.rebuild_tracks();
-        self.toast(format!("The unfinished move was given up. Your downloads are kept in {}.", kept.display()));
+        self.toast(format!("The unfinished move was given up. Your downloads are kept in {kept_shown}."));
     }
 
     /// Has another go at the songs that couldn't be downloaded.

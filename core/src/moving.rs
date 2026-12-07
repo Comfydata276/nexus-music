@@ -199,6 +199,8 @@ pub enum Why {
     Unreachable { folder: String },
     /// Neither folder (as the person chose them) can be read.
     NeitherReachable { from: String, to: String },
+    /// Both folders can be read, and the move's list is in neither.
+    ListMissing { from: String, to: String },
     /// So many of its files couldn't be moved: forward, or back into `folder`.
     Stuck { back: Option<String>, count: usize },
     /// Every file is in the new folder, but the setting naming it couldn't be saved.
@@ -215,6 +217,7 @@ impl Why {
         match self {
             Why::Unreachable { folder } => format!("unreachable {folder}"),
             Why::NeitherReachable { .. } => "unreachable both".into(),
+            Why::ListMissing { .. } => "list missing".into(),
             Why::Stuck { back: None, .. } => "stuck forward".into(),
             Why::Stuck { back: Some(_), .. } => "stuck back".into(),
             Why::Unsaved => "unsaved".into(),
@@ -227,6 +230,9 @@ impl Why {
     pub fn waiting(look: &Look, side: Side, from_shown: &str, chosen: &str) -> Why {
         if look.unreadable.contains(&Side::From) && look.unreadable.contains(&Side::To) {
             return Why::NeitherReachable { from: from_shown.into(), to: chosen.into() };
+        }
+        if look.unreadable.is_empty() {
+            return Why::ListMissing { from: from_shown.into(), to: chosen.into() };
         }
         let folder = match side {
             Side::From => from_shown,
@@ -310,6 +316,9 @@ impl Standing {
             Why::NeitherReachable { from, to } => format!(
                 "Your downloads' move to {chosen}, stopped part-way, isn't finished: neither {from} nor {to} can be reached now. It will be when the app next starts with both there."
             ),
+            Why::ListMissing { from, to } => format!(
+                "Your downloads' move to {chosen}, stopped part-way, isn't finished: its list of your downloads is in neither {from} nor {to}. It can be given up under Settings, Storage."
+            ),
             Why::Stuck { back: None, count } => format!(
                 "Your downloads' move to {chosen}, stopped part-way, isn't finished: {count} of its files couldn't be moved. {}",
                 why.when()
@@ -352,7 +361,7 @@ impl Why {
         match self {
             Why::Unreachable { folder } => format!("The move is finished when the app next starts with {folder} there."),
             Why::NeitherReachable { from, to } => format!("The move is finished when the app next starts with {from} and {to} there."),
-            Why::Stuck { .. } | Why::Unsaved | Why::RecordUnread => "It is tried again when the app next starts.".to_string(),
+            Why::Stuck { .. } | Why::Unsaved | Why::RecordUnread | Why::ListMissing { .. } => "It is tried again when the app next starts.".to_string(),
         }
     }
 }
@@ -372,15 +381,19 @@ impl Because {
     }
 }
 
-/// What giving up an unsettled move leaves (C57-3 X2): the folder the downloads are kept in
-/// from then on, and how many of the move's songs stay listed as downloaded there (the list
-/// is found there, and so is the song's file) and how many don't (left where they are, in the
-/// other folder or nowhere: never deleted, and downloadable again).
+/// What giving up an unsettled move leaves (C57-3 X2, Y1): the folder the downloads are kept
+/// in from then on, and where each of the move's songs then is. `listed`: in the kept folder
+/// and on its list, so listed as downloaded. The rest are no longer listed (never deleted, and
+/// downloadable again): `here` have their file in the kept folder but its list isn't there;
+/// `there` have it in the other folder (or are in a folder that can't be read, where the move
+/// left them); `nowhere` are in neither folder (removed by hand meanwhile).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GivingUp {
     pub keep: Side,
     pub listed: usize,
-    pub unlisted: usize,
+    pub here: usize,
+    pub there: usize,
+    pub nowhere: usize,
 }
 
 /// What giving up `look`'s move leaves, or `None` when neither folder can be read (there is
@@ -390,15 +403,13 @@ pub struct GivingUp {
 pub fn give_up(look: &Look) -> Option<GivingUp> {
     let readable = |side: Side| !look.unreadable.contains(&side);
     let is_index = |name: &str| is_list(name) && name.starts_with("index");
-    let list_at = |side: Side| {
-        look.found.iter().any(|(name, at)| {
-            is_index(name)
-                && match side {
-                    Side::From => matches!(at, Found::From | Found::Both { .. }),
-                    Side::To => matches!(at, Found::To | Found::Both { .. } | Found::Theirs),
-                }
-        })
+    // A file of that name in that folder (in the new one, of any length: the app lists a song
+    // whose file is there).
+    let in_folder = |at: &Found, side: Side| match side {
+        Side::From => matches!(at, Found::From | Found::Both { .. }),
+        Side::To => matches!(at, Found::To | Found::Both { .. } | Found::Theirs),
     };
+    let list_at = |side: Side| look.found.iter().any(|(name, at)| is_index(name) && in_folder(at, side));
     let keep = if readable(Side::From) && list_at(Side::From) {
         Side::From
     } else if readable(Side::To) && list_at(Side::To) {
@@ -410,14 +421,19 @@ pub fn give_up(look: &Look) -> Option<GivingUp> {
     } else {
         return None;
     };
-    let songs: Vec<Found> = look.found.iter().filter(|(name, _)| !is_list(name)).map(|(_, at)| *at).collect();
-    // What the app then lists: each song of the list whose file (of that name) is in the folder.
-    let there = |at: &Found| match keep {
-        Side::From => matches!(at, Found::From | Found::Both { .. }),
-        Side::To => matches!(at, Found::To | Found::Both { .. } | Found::Theirs),
-    };
-    let listed = if list_at(keep) { songs.iter().filter(|at| there(at)).count() } else { 0 };
-    Some(GivingUp { keep, listed, unlisted: songs.len() - listed })
+    let other = if keep == Side::From { Side::To } else { Side::From };
+    let mut left = GivingUp { keep, listed: 0, here: 0, there: 0, nowhere: 0 };
+    for (_, at) in look.found.iter().filter(|(name, _)| !is_list(name)) {
+        if in_folder(at, keep) {
+            if list_at(keep) { left.listed += 1 } else { left.here += 1 }
+        } else if (in_folder(at, other) && *at != Found::Theirs) || (*at == Found::Neither && !readable(other)) {
+            // In the other folder, or not seen and that folder can't be read: where it was left.
+            left.there += 1;
+        } else {
+            left.nowhere += 1;
+        }
+    }
+    Some(left)
 }
 
 /// "1 song", "2 songs".
@@ -426,30 +442,48 @@ fn songs(count: usize) -> String {
 }
 
 impl GivingUp {
-    /// What will then be true, in the confirmation (built from what the app does): `from` and
-    /// `chosen` the move's folders as the person had and chose them.
+    /// What will then be true, in the confirmation, from the counts (built from what the app
+    /// does): `from` and `chosen` the move's folders as the person had and chose them.
     pub fn said(&self, from: &str, chosen: &str) -> String {
         let (kept, other) = match self.keep {
             Side::From => (from, chosen),
             Side::To => (chosen, from),
         };
-        let listed = match self.listed {
+        let mut said = match self.listed {
             0 => format!("Your downloads are kept in {kept}, and no song stays listed as downloaded."),
             n => format!("Your downloads are kept in {kept}, and the {} there stay listed as downloaded.", songs(n)),
         };
-        let unlisted = match (self.unlisted, self.keep) {
-            (0, _) => String::new(),
-            (n, Side::From) => format!(
-                " The {} already moved to {other} are left there and not deleted, but are no longer listed as downloaded (you can download them again).",
-                songs(n)
-            ),
-            (n, Side::To) => format!(
-                " The {} still in {other} are left there and not deleted, but are no longer listed as downloaded (you can download them again).",
-                songs(n)
-            ),
-        };
-        format!("{listed}{unlisted}")
+        let here = if self.keep == Side::To { format!("already moved to {kept}") } else { format!("still in {kept}") };
+        let there = if self.keep == Side::To { format!("still in {other}") } else { format!("already moved to {other}") };
+        if self.here > 0 {
+            said += &format!(" The {} {here} stay there and are not deleted, but are no longer listed as downloaded.", songs(self.here));
+        }
+        if self.there > 0 {
+            said += &format!(" The {} {there} are left there and not deleted, but are no longer listed as downloaded.", songs(self.there));
+        }
+        if self.nowhere > 0 {
+            said += &format!(" The {} in neither folder are no longer listed as downloaded.", songs(self.nowhere));
+        }
+        if self.here + self.there + self.nowhere > 0 {
+            said += " Songs no longer listed can be downloaded again.";
+        }
+        said
     }
+}
+
+/// Y2: when the folders were what the move waited for and both can be reached again, what
+/// starting the app again does now (said in the give-up confirmation: giving up isn't needed).
+pub fn on_restart(why: &Why, look: &Look, from: &str, chosen: &str) -> Option<String> {
+    if !matches!(why, Why::Unreachable { .. } | Why::NeitherReachable { .. }) || !look.unreadable.is_empty() {
+        return None;
+    }
+    let does = match decide(look) {
+        Decision::Finish { .. } => format!("finishes the move to {chosen} whole"),
+        Decision::PutBack { .. } => format!("puts your downloads back in {from} whole"),
+        Decision::Forget => format!("leaves your downloads in {from}, where they all still are"),
+        Decision::Disagrees | Decision::Wait(_) => return None,
+    };
+    Some(format!("Both its folders can be reached again: starting the app again now {does}, so giving up isn't needed."))
 }
 
 /// The same for a record that can't be read: the downloads stay in `kept` (the folder the
@@ -619,26 +653,73 @@ mod tests {
     /// are there and says how many aren't; nowhere to keep them, it isn't offered.
     #[test]
     fn giving_up_keeps_the_folder_the_list_is_in_and_says_what_stays_listed() {
-        // The new folder gone: the old one, with its list, is kept; 2 moved songs unlisted.
-        let mut gone_new = look(Setting::From, &[("a.flac", Found::Neither), ("b.flac", Found::Neither), ("c.flac", Found::From), ("index-a.json", Found::From)]);
-        gone_new.unreadable = vec![Side::To];
-        let left = give_up(&gone_new).unwrap();
-        assert_eq!(left, GivingUp { keep: Side::From, listed: 1, unlisted: 2 });
-        let said = left.said("C:\\Downloads", "E:\\Music");
-        assert!(said.contains("kept in C:\\Downloads") && said.contains("the 1 song there stay listed"), "{said}");
-        assert!(said.contains("The 2 songs already moved to E:\\Music are left there and not deleted") && said.contains("no longer listed as downloaded"), "{said}");
-        // The old folder gone: the new one is kept, its songs unlisted (the list was in the old).
-        let mut gone_old = look(Setting::From, &[("a.flac", Found::To), ("b.flac", Found::Neither), ("index-a.json", Found::Neither)]);
-        gone_old.unreadable = vec![Side::From];
-        assert_eq!(give_up(&gone_old), Some(GivingUp { keep: Side::To, listed: 0, unlisted: 2 }));
-        assert!(give_up(&gone_old).unwrap().said("C:\\Downloads", "E:\\Music").contains("still in C:\\Downloads are left there"));
+        let gone = |found: &[(&str, Found)], unreadable: &[Side]| Look { unreadable: unreadable.to_vec(), ..look(Setting::From, found) };
+        let left = |kept: Side, listed, here, there, nowhere| GivingUp { keep: kept, listed, here, there, nowhere };
+        // The new folder gone, stopped part-way: the old folder, with its list, is kept; the 2
+        // moved songs are left in the new one.
+        let new_gone = give_up(&gone(&[("a.flac", Found::Neither), ("b.flac", Found::Neither), ("c.flac", Found::From), ("index-a.json", Found::From)], &[Side::To])).unwrap();
+        assert_eq!(new_gone, left(Side::From, 1, 0, 2, 0));
+        let said = new_gone.said("C:\\Downloads", "E:\\Music");
+        assert_eq!(said, "Your downloads are kept in C:\\Downloads, and the 1 song there stay listed as downloaded. The 2 songs already moved to E:\\Music are left there and not deleted, but are no longer listed as downloaded. Songs no longer listed can be downloaded again.");
+        // The new folder gone after the lists had moved: the old folder kept, none listed.
+        let lists_moved = give_up(&gone(&[("a.flac", Found::Neither), ("index-a.json", Found::Neither)], &[Side::To])).unwrap();
+        assert_eq!(lists_moved, left(Side::From, 0, 0, 1, 0));
+        assert!(lists_moved.said("C:\\Downloads", "E:\\Music").contains("no song stays listed as downloaded. The 1 song already moved to E:\\Music are left there"));
+        // Y1. The old folder gone, stopped part-way: the new folder is kept, and no list is
+        // there; the moved song is in the kept folder, unlisted; the other is in the old one.
+        let old_gone = give_up(&gone(&[("a.flac", Found::To), ("b.flac", Found::Neither), ("index-a.json", Found::Neither)], &[Side::From])).unwrap();
+        assert_eq!(old_gone, left(Side::To, 0, 1, 1, 0));
+        assert_eq!(old_gone.said("C:\\Downloads", "E:\\Music"), "Your downloads are kept in E:\\Music, and no song stays listed as downloaded. The 1 song already moved to E:\\Music stay there and are not deleted, but are no longer listed as downloaded. The 1 song still in C:\\Downloads are left there and not deleted, but are no longer listed as downloaded. Songs no longer listed can be downloaded again.");
+        // The old folder gone, every song moved but not the lists: all in the kept folder.
+        let songs_moved = give_up(&gone(&[("a.flac", Found::To), ("b.flac", Found::To), ("index-a.json", Found::Neither)], &[Side::From])).unwrap();
+        assert_eq!(songs_moved, left(Side::To, 0, 2, 0, 0));
+        let said = songs_moved.said("C:\\Downloads", "E:\\Music");
+        assert!(said.contains("The 2 songs already moved to E:\\Music stay there") && !said.contains("C:\\Downloads"), "{said}");
+        // The old folder gone, the lists moved too: the new folder kept, everything listed.
+        let all_moved = give_up(&gone(&[("a.flac", Found::To), ("index-a.json", Found::To)], &[Side::From])).unwrap();
+        assert_eq!(all_moved, left(Side::To, 1, 0, 0, 0));
+        assert_eq!(all_moved.said("C:\\Downloads", "E:\\Music"), "Your downloads are kept in E:\\Music, and the 1 song there stay listed as downloaded.");
+        // Before the first file, the old folder gone: nothing is in the kept folder.
+        let unbegun = give_up(&gone(&[("a.flac", Found::Neither), ("index-a.json", Found::Neither)], &[Side::From])).unwrap();
+        assert_eq!(unbegun, left(Side::To, 0, 0, 1, 0));
+        assert!(unbegun.said("C:\\Downloads", "E:\\Music").contains("The 1 song still in C:\\Downloads are left there"));
+        // Both gone: not offered.
+        assert_eq!(give_up(&gone(&[("a.flac", Found::Neither), ("index-a.json", Found::Neither)], &[Side::From, Side::To])), None);
+        // The list in neither folder, both readable: the new folder kept; the moved song is
+        // there unlisted, the other still in the old folder, and one is in neither.
+        let no_list = give_up(&gone(&[("a.flac", Found::To), ("b.flac", Found::From), ("c.flac", Found::Neither), ("index-a.json", Found::Neither)], &[])).unwrap();
+        assert_eq!(no_list, left(Side::To, 0, 1, 1, 1));
+        let said = no_list.said("C:\\Downloads", "E:\\Music");
+        assert!(said.contains("The 1 song already moved to E:\\Music stay there") && said.contains("The 1 song still in C:\\Downloads are left there") && said.contains("The 1 song in neither folder"), "{said}");
         // All moved, the setting not saved: the new folder, everything listed.
         let unsaved = look(Setting::From, &[("a.flac", Found::To), ("index-a.json", Found::To)]);
-        assert_eq!(give_up(&unsaved), Some(GivingUp { keep: Side::To, listed: 1, unlisted: 0 }));
-        // Neither can be read: not offered.
-        gone_old.unreadable = vec![Side::From, Side::To];
-        assert_eq!(give_up(&gone_old), None);
+        assert_eq!(give_up(&unsaved), Some(left(Side::To, 1, 0, 0, 0)));
         assert!(give_up_unread(3, "C:\\Downloads").contains("the 3 songs there stay listed"));
+    }
+
+    /// Y2: the folder back while the app runs, the confirmation says starting again settles it;
+    /// not while one can't be read, nor for a reason that isn't a folder. NOTE-1: a list in
+    /// neither folder, both readable, is said as that.
+    #[test]
+    fn the_folders_back_giving_up_says_a_start_settles_it() {
+        let away = Why::Unreachable { folder: "C:\\Downloads".into() };
+        let back = look(Setting::From, &[("a.flac", Found::To), ("b.flac", Found::From), ("index-a.json", Found::From)]);
+        let said = on_restart(&away, &back, "C:\\Downloads", "E:\\Music").unwrap();
+        assert_eq!(said, "Both its folders can be reached again: starting the app again now finishes the move to E:\\Music whole, so giving up isn't needed.");
+        let neither = Why::NeitherReachable { from: "C:\\Downloads".into(), to: "E:\\Music".into() };
+        assert!(on_restart(&neither, &back, "C:\\Downloads", "E:\\Music").is_some());
+        let still = Look { unreadable: vec![Side::To], ..back.clone() };
+        assert_eq!(on_restart(&away, &still, "C:\\Downloads", "E:\\Music"), None);
+        assert_eq!(on_restart(&Why::Stuck { back: None, count: 1 }, &back, "C:\\Downloads", "E:\\Music"), None);
+        let unbegun = look(Setting::From, &[("a.flac", Found::From), ("index-a.json", Found::From)]);
+        assert!(on_restart(&away, &unbegun, "C:\\Downloads", "E:\\Music").unwrap().contains("leaves your downloads in C:\\Downloads"));
+        // The list in neither, both readable: waits, said as a missing list, not as a folder.
+        let lost = look(Setting::From, &[("a.flac", Found::To), ("index-a.json", Found::Neither)]);
+        let Decision::Wait(side) = decide(&lost) else { panic!("{:?}", decide(&lost)) };
+        let why = Why::waiting(&lost, side, "C:\\Downloads", "E:\\Music");
+        assert_eq!(on_restart(&away, &lost, "C:\\Downloads", "E:\\Music"), None);
+        let told = Standing::Unsettled { chosen: "E:\\Music".into(), why }.told().unwrap();
+        assert!(told.contains("its list of your downloads is in neither C:\\Downloads nor E:\\Music") && !told.contains("can't be reached"), "{told}");
     }
 
     /// X4, X5: a record that can't be read holds as an unreachable folder does, said once;
