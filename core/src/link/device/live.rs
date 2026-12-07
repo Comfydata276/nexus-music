@@ -1252,11 +1252,11 @@ impl LiveDevice {
         self.say_recorded(said)
     }
 
-    /// "Playback has moved to another device." for a start pressed here that lost (4.7): kept
-    /// until read, and gone once this device plays, when it is no longer true (C56).
+    /// "Playback has moved to another device." for a start pressed here that lost (4.7): a plain
+    /// notice, timed, with no "OK" (where the music is now is on screen already), and gone once
+    /// this device plays, when it is no longer true (C56 K2).
     pub(super) fn say_moved_elsewhere(&self) -> LiveEffect {
         let mut said = crate::link::notice::Said::plain(words::MOVED_ELSEWHERE);
-        said.reason = Some(crate::link::notice::Reason::here("moved-elsewhere"));
         said.take_end = true;
         self.say_recorded(said)
     }
@@ -1279,7 +1279,7 @@ impl LiveDevice {
         let mut said = crate::link::notice::Said {
             words, kind: crate::link::notice::NoticeKind::Happened,
             about: Some(id.peer.device), name: name.to_owned(), reason: refused_by(outcome), in_host_view: false,
-            take_end: false, plays_here: false,
+            take_end: false, plays_here: false, more: false,
         };
         said.in_host_view = self.explain_host_refusal(id.nonce, &said.words);
         out.push(LiveEffect::PressNotice(said));

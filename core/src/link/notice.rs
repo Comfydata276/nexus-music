@@ -49,7 +49,7 @@ pub struct Reason {
     /// something else was chosen here meanwhile; `kept-playing`: this device did not stop).
     /// F16's, for "This computer" on a one-host PC: `timed-out` (its own ten seconds ran out
     /// before the queue came), `not-live`, `no-host`, `incompatible`, `queue-full`; with the
-    /// server's `device-gone` and this device's `moved-elsewhere`.
+    /// server's `device-gone`.
     /// The full list, with every sentence a move can end in, is in C36's report.
     pub cause: &'static str,
 }
@@ -110,6 +110,10 @@ pub struct Said {
     /// Says this device now plays (core's `words::took` and its kin; F16 M6).
     #[serde(skip)]
     pub plays_here: bool,
+    /// More waits behind it that did not fit ([`JOINED_AT_MOST_CHARS`]): kept until read, so
+    /// the rest comes up at "OK" (C56 K1).
+    #[serde(skip)]
+    pub more: bool,
 }
 
 impl Said {
@@ -125,7 +129,14 @@ impl Said {
             in_host_view: false,
             take_end: false,
             plays_here: false,
+            more: false,
         }
+    }
+
+    /// Kept until read: it has a reason, or more waits behind it (C56 K1). Shown with "OK"
+    /// and every one of its words.
+    pub fn kept_until_read(&self) -> bool {
+        self.reason.is_some() || self.more
     }
 
     /// One line for a log: who refused, why, and of which device (by the name Connect shows).
@@ -154,7 +165,11 @@ impl Said {
 /// now plays (`Said::plays_here`), or, for a take's end (`Said::take_end`), when this device
 /// starts playing ([`KeptNotice::plays_here`]). Any other notice that comes meanwhile is not
 /// lost: it waits, and when the kept one goes, the waiting notices are shown as one, in the
-/// order they came, kept in its turn if any has a reason. A plain notice that has waited more
+/// order they came, kept in its turn if any has a reason. Joined only while the words stay
+/// within [`JOINED_AT_MOST_CHARS`]: the rest waits, first in line, and comes up at the next
+/// reading, so a kept notice is never too long to show whole (C56 K1). A notice that is ended
+/// because the host shown changed is read too ([`KeptNotice::host_shown`], C56 K3). A plain
+/// notice that has waited more
 /// than [`PLAIN_WAITS_MS`] is old news and goes; at most [`MOST_WAITING`] wait, and one with a
 /// reason is never the one that goes. After a press, that press's outcome is shown first.
 #[derive(Debug, Default)]
@@ -164,6 +179,12 @@ pub struct KeptNotice {
     shown: Option<(Said, Vec<Said>)>,
     /// What waits, each with when it came, as its parts (two may have been joined at the cap).
     waiting: Vec<(u64, Vec<Said>)>,
+    /// What did not fit in the notice shown: next in line, before what waits, never old news.
+    more: Vec<Said>,
+    /// The other device last shown as the host (sticky: this device or nobody leaves it), and
+    /// the one shown when the kept notice was said (C56 K3).
+    host: Option<DeviceId>,
+    host_then: Option<DeviceId>,
     /// A press read the kept notice: what waited is held back for that press's outcome, which
     /// is shown first, with them after it (or shown alone by `flush`).
     after_press: bool,
@@ -173,6 +194,10 @@ pub struct KeptNotice {
 pub const PLAIN_WAITS_MS: u64 = 10_000;
 /// How many notices may wait behind a kept one.
 pub const MOST_WAITING: usize = 8;
+/// The most characters (Unicode scalar values, with the spaces between) notices are joined to
+/// as one; a single notice longer than this is shown alone, whole (C56 K1). About five lines of
+/// the narrowest kept toast; the longest link sentence with the longest name is about 255.
+pub const JOINED_AT_MOST_CHARS: usize = 300;
 
 impl KeptNotice {
     /// `said` arrives at `now_ms`. Some(notice): show it now (it is `said`, or `said` with those
@@ -205,7 +230,7 @@ impl KeptNotice {
     /// A press read it: what waited is held for the press's outcome (shown first, then them),
     /// or for `flush` once the press has been handled and said nothing.
     pub fn read_by_press(&mut self) {
-        if self.shown.take().is_some() && !self.waiting.is_empty() {
+        if self.shown.take().is_some() && !(self.waiting.is_empty() && self.more.is_empty()) {
             self.after_press = true;
         }
     }
@@ -225,6 +250,7 @@ impl KeptNotice {
     /// now: the rest of the kept notice (kept still if it has a reason), or else what waited
     /// (None: nothing). None: what is shown did not change.
     pub fn plays_here(&mut self, now_ms: u64) -> Option<Option<Said>> {
+        self.more.retain(|part| !part.take_end);
         for (_, parts) in &mut self.waiting {
             parts.retain(|part| !part.take_end);
         }
@@ -238,6 +264,19 @@ impl KeptNotice {
         Some((!all.is_empty()).then(|| self.show(all)))
     }
 
+    /// The host shown now: `Some(device)` when another device is shown as the host (or held),
+    /// None for this device or nobody. A kept notice said while another device was shown (or
+    /// none) is overtaken when a different device is shown: it is read, and what waited is to
+    /// show now (C56 K3), as [`KeptNotice::read`] gives it. None: nothing changed.
+    pub fn host_shown(&mut self, host: Option<DeviceId>, now_ms: u64) -> Option<Option<Said>> {
+        let Some(host) = host else { return None };
+        self.host = Some(host);
+        if self.shown.is_none() || self.host_then == Some(host) {
+            return None;
+        }
+        Some(self.read(now_ms))
+    }
+
     /// The notice kept until read, if one is shown.
     pub fn kept(&self) -> Option<&Said> {
         self.shown.as_ref().map(|(kept, _)| kept)
@@ -248,9 +287,19 @@ impl KeptNotice {
         *self = Self::default();
     }
 
-    fn show(&mut self, all: Vec<Said>) -> Said {
-        let show = joined(all.clone());
-        self.shown = show.reason.is_some().then(|| (show.clone(), all));
+    fn show(&mut self, mut all: Vec<Said>) -> Said {
+        // As many as fit, in order (at least one); the rest is next in line (C56 K1).
+        let mut length = 0;
+        let fit = all.iter().position(|said| {
+            length += said.words.chars().count() + usize::from(length > 0);
+            length > JOINED_AT_MOST_CHARS
+        }).unwrap_or(all.len()).max(1);
+        let rest = all.split_off(fit);
+        self.more.splice(0..0, rest);
+        let mut show = joined(all.clone());
+        show.more = !self.more.is_empty();
+        self.shown = show.kept_until_read().then(|| (show.clone(), all));
+        self.host_then = self.host;
         show
     }
 
@@ -272,9 +321,10 @@ impl KeptNotice {
 
     /// What waited, in order, without plain notices that have become old news.
     fn take_waiting(&mut self, now_ms: u64) -> Vec<Said> {
-        std::mem::take(&mut self.waiting).into_iter()
+        let waiting = std::mem::take(&mut self.waiting).into_iter()
             .filter(|(at, parts)| parts.iter().any(|said| said.reason.is_some()) || now_ms.saturating_sub(*at) <= PLAIN_WAITS_MS)
-            .flat_map(|(_, parts)| parts).collect()
+            .flat_map(|(_, parts)| parts);
+        std::mem::take(&mut self.more).into_iter().chain(waiting).collect()
     }
 }
 
@@ -302,6 +352,101 @@ pub fn is_moving(words: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The longest link sentence, with the longest name the server allows (128 bytes, made up).
+    fn longest() -> Said {
+        let name = "Wren's Long Room Speaker by the Window over the Garden, the Second One from the Left of the Door, Bought Last Spring at the Mark";
+        assert!(name.len() <= crate::nexus::account::NAME_MAX_BYTES && name.len() > 120);
+        let mut said = Said::plain(&format!("The player on {name} changed before the request could be carried out. \
+            Check what\u{2019}s playing there and try again. Nothing was done."));
+        said.reason = Some(Reason::device(Why::Changed));
+        said.about = DeviceId::new(4);
+        said
+    }
+
+    /// C56 K1: a kept notice is never cut. Notices that waited are joined only while their words
+    /// stay within [`JOINED_AT_MOST_CHARS`]; what does not fit comes up at the next "OK", in
+    /// order, kept until read so it is seen whole; nothing is dropped.
+    #[test]
+    fn notices_are_joined_only_while_they_fit_and_the_rest_comes_at_the_next_ok() {
+        let long = longest();
+        assert!(long.words.chars().count() > 240 && long.words.chars().count() <= JOINED_AT_MOST_CHARS);
+        let mut busy = Said::plain("Pocket was busy, so nothing was moved.");
+        busy.reason = Some(Reason::device(Why::Busy));
+        busy.about = DeviceId::new(2);
+        let mut study = Said::plain("Study PC was busy, so nothing was moved.");
+        study.reason = Some(Reason::device(Why::Busy));
+        study.about = DeviceId::new(3);
+        let plain = Said::plain("Next wasn't delivered.");
+        // Alone: shown whole, kept.
+        let mut notices = KeptNotice::default();
+        let shown = notices.arrive(&long, 0).unwrap();
+        assert_eq!(shown.words, long.words);
+        assert!(shown.kept_until_read() && !shown.more);
+        // Waiting behind a kept one with two more: at OK the long one and the next fit, the third
+        // would pass the measure, so it waits behind them (more), whole and with OK.
+        let mut notices = KeptNotice::default();
+        notices.arrive(&busy, 0).unwrap();
+        assert_eq!(notices.arrive(&long, 1_000), None);
+        assert_eq!(notices.arrive(&study, 2_000), None);
+        assert_eq!(notices.arrive(&plain, 3_000), None);
+        let first = notices.read(4_000).expect("what waited");
+        assert_eq!(first.words, format!("{} {}", long.words, study.words), "within the measure");
+        assert!(first.more && first.kept_until_read());
+        assert_eq!(notices.kept(), Some(&first));
+        // Long after (the plain one would be old news if it were only waiting): the rest, in
+        // order, nothing dropped; plain, so timed.
+        let rest = notices.read(60_000).expect("the rest at the next OK");
+        assert_eq!(rest.words, plain.words);
+        assert!(!rest.more && !rest.kept_until_read() && notices.kept().is_none());
+        assert_eq!(notices.read(60_000), None);
+        // A press reads it too: the press's outcome first, then what did not fit.
+        let mut notices = KeptNotice::default();
+        notices.arrive(&busy, 0).unwrap();
+        notices.arrive(&long, 0);
+        notices.arrive(&long, 0);
+        assert_eq!(notices.read(0).map(|said| said.words), Some(long.words.clone()));
+        notices.read_by_press();
+        let after = notices.arrive(&plain, 0).expect("the press's outcome");
+        assert_eq!(after.words, format!("{} {}", plain.words, long.words), "within the measure: joined");
+        for count in [1, 2, 3, 8] {
+            let mut notices = KeptNotice::default();
+            notices.arrive(&busy, 0).unwrap();
+            for _ in 0..count {
+                notices.arrive(&long, 0);
+            }
+            let mut seen = Vec::new();
+            while let Some(next) = notices.read(0) {
+                assert!(next.words.chars().count() <= JOINED_AT_MOST_CHARS);
+                seen.push(next.words);
+            }
+            assert_eq!(seen, vec![long.words.clone(); count], "each whole, each in turn");
+        }
+    }
+
+    /// C56 K3: a kept notice is overtaken when a different device is shown as the host than when
+    /// it was said; the same host shown again, this device or nobody shown, leaves it.
+    #[test]
+    fn a_kept_notice_goes_when_a_different_host_is_shown() {
+        let pocket = DeviceId::new(2).unwrap();
+        let study = DeviceId::new(3).unwrap();
+        let mut kept = Said::plain("Couldn't get the queue from Pocket in time, so nothing was moved. It may still be playing.");
+        kept.reason = Some(Reason::here("timed-out"));
+        kept.about = Some(pocket);
+        let plain = Said::plain("Next wasn't delivered.");
+        let mut notices = KeptNotice::default();
+        assert_eq!(notices.host_shown(Some(pocket), 0), None);
+        notices.arrive(&kept, 0).unwrap();
+        assert_eq!(notices.host_shown(None, 0), None, "this device starting (or nobody) is not another host");
+        assert_eq!(notices.host_shown(Some(pocket), 0), None, "the same host: it stays until read");
+        assert_eq!(notices.arrive(&plain, 1_000), None);
+        assert_eq!(notices.host_shown(Some(study), 2_000).map(|next| next.map(|said| said.words)), Some(Some(plain.words.clone())),
+            "another host: overtaken; what waited shows");
+        assert!(notices.kept().is_none());
+        notices.arrive(&kept, 3_000).unwrap();
+        assert_eq!(notices.host_shown(Some(study), 3_000), None, "said while Study PC was shown: stays");
+        assert_eq!(notices.host_shown(Some(pocket), 4_000), Some(None), "overtaken, nothing waited");
+    }
+
     /// F16 second closing round (M4): no outcome is dropped. A notice kept until read is not
     /// replaced by a plain one, nor by one with a reason about another device: they wait, and
     /// show as one when it is read. Three arriving: the kept one, then the other two together.

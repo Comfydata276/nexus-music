@@ -801,11 +801,11 @@ fn c56_a_take_that_became_the_host_and_was_moved_on_says_nothing() {
     assert!(!stop.lost && said.is_empty(), "{stop:?} {said:?}");
 }
 
-/// C56: music the phone sent here (its Connect picked this PC: an `adopt` or a `start` carried
-/// out here), stopped before the judge named this PC, because the phone took it back. Nobody
-/// pressed anything on this PC: nothing is said here.
+/// C56: a `start` the phone asked for, carried out here, sounding and reported, stopped before
+/// the judge named this PC, because the phone started again. Nobody pressed anything on this
+/// PC: nothing is said here.
 #[test]
-fn c56_music_sent_here_from_the_phone_and_taken_back_says_nothing() {
+fn c56_a_start_carried_here_that_sounded_and_lost_says_nothing() {
     let (stop, said) = stopped_by_a_start_elsewhere(|device| {
         device.carried_activation(&Command::Start, false, true, NOW, phone().device, NOW);
         device.host_rule().unwrap().act().unwrap()
@@ -813,8 +813,37 @@ fn c56_music_sent_here_from_the_phone_and_taken_back_says_nothing() {
     assert!(!stop.lost && said.is_empty(), "{stop:?} {said:?}");
 }
 
+/// C56 K6: the phone's Connect sent the music here (an `adopt` carried out), and the phone took
+/// it back while this PC was still loading it: never claimed, so the word naming the phone stops
+/// nothing yet and nothing is said; when the load lands and is claimed, the judge's next word
+/// stops it, and still nothing is said here.
+#[test]
+fn c56_an_adopt_taken_back_while_loading_says_nothing() {
+    let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    pc_node.word(Some((phone().device, Act::new(7).unwrap())), 0);
+    let adopt = Adopt::fitted(&["hill".into()], 0, 0, 0.0, "").unwrap().0;
+    pc_node.device.carried_activation(&Command::Adopt(adopt), false, false, NOW, phone().device, NOW);
+    let act = pc_node.act().expect("loading the adopt");
+    assert_eq!(pc_node.report(), None, "not claimed while loading");
+    // The phone's "This phone": the judge names the phone under a new start.
+    pc_node.word(Some((phone().device, Act::new(99).unwrap())), 0);
+    let claims = pc_node.claims.clone();
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    assert!(pc_node.turn(NOW, |device, turn| device.host_turn(turn, &latest)).is_none(), "no claim: nothing stops yet");
+    // The load lands and is claimed; the judge's next word (it has seen the claim) names the phone.
+    pc_node.player.sound();
+    pc_node.device.host_sounding(true);
+    let seq = pc_node.report().expect("claimed once it sounds");
+    pc_node.word(Some((phone().device, Act::new(99).unwrap())), seq);
+    let claims = pc_node.claims.clone();
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let (stop, said) = pc_node.turn(NOW, |device, turn| device.host_turn(turn, &latest)).expect("stopped by the word");
+    assert_eq!(stop.act, act);
+    assert!(!stop.lost && said.is_empty(), "{stop:?} {said:?}");
+}
+
 /// C56: a deliberate start pressed here that never became the host (it lost the race to a start
-/// on the phone) is still told, in the new words, kept until read.
+/// on the phone) is still told, in the new words (a timed notice: K2).
 #[test]
 fn c56_a_start_pressed_here_that_lost_says_playback_has_moved() {
     let (stop, said) = stopped_by_a_start_elsewhere(|device| {
@@ -825,18 +854,23 @@ fn c56_a_start_pressed_here_that_lost_says_playback_has_moved() {
     assert!(matches!(&said[..], [LiveEffect::Say(words)] if words == "Playback has moved to another device."), "{said:?}");
 }
 
-/// C56: what is recorded with "Playback has moved to another device.": a reason (kept until
-/// read), and gone once this device plays (no longer true then).
+/// C56 K2: "Playback has moved to another device." is a plain notice: no reason, not kept (a
+/// timed toast with no OK: where the music is now is on screen already). Waiting behind a kept
+/// notice, it goes once this device plays (no longer true then).
 #[test]
-fn c56_playback_has_moved_is_kept_until_read_and_goes_when_this_device_plays() {
+fn c56_playback_has_moved_is_a_timed_notice_and_goes_when_this_device_plays() {
     let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
     let LiveEffect::Say(words) = pc_node.device.say_moved_elsewhere() else { panic!("a Say") };
     let said = pc_node.device.said(&words);
-    assert_eq!(said.reason.map(|reason| reason.cause), Some("moved-elsewhere"));
+    assert!(said.reason.is_none() && !said.kept_until_read() && said.take_end, "{said:?}");
     let mut kept = crate::link::notice::KeptNotice::default();
-    assert!(kept.arrive(&said, NOW).is_some() && kept.kept().is_some(), "kept until read");
-    assert_eq!(kept.plays_here(NOW + 60_000), Some(None), "this device plays: it goes");
-    assert!(kept.kept().is_none());
+    assert_eq!(kept.arrive(&said, NOW).map(|show| show.words), Some(words.clone()), "shown at once");
+    assert!(kept.kept().is_none(), "not kept: its timer ends it");
+    let mut refusal = crate::link::notice::Said::plain("Pocket was busy, so nothing was moved.");
+    refusal.reason = Some(crate::link::notice::Reason::device(crate::link::message::Why::Busy));
+    assert!(kept.arrive(&refusal, NOW).is_some() && kept.arrive(&said, NOW).is_none(), "it waits behind a kept one");
+    assert_eq!(kept.plays_here(NOW + 1_000), None, "the refusal stays (not a take's end)");
+    assert_eq!(kept.read(NOW + 2_000), None, "this device played meanwhile: the moved sentence went");
 }
 
 /// Steer mode reads the one-host answers as it always has: as answers it cannot read.

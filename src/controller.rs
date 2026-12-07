@@ -835,6 +835,12 @@ impl Controller {
         }
     }
 
+    /// "Queue cleared · Undo" is showing: a link notice waits for it to end (C56 K4).
+    pub(crate) fn queue_undo_showing(&self) -> bool {
+        let toast = self.ui.global::<ui::Toast>();
+        matches!(self.undo.borrow().as_ref(), Some((_, Undo::QueueCleared(_)))) && toast.get_visible() && toast.get_action() == "Undo"
+    }
+
     fn drop_queue_undo(&self) -> bool {
         let mut undo = self.undo.borrow_mut();
         if matches!(undo.as_ref(), Some((_, Undo::QueueCleared(_)))) {
@@ -982,6 +988,8 @@ impl Controller {
                 if was_visible {
                     self.undo_queue_clear(before);
                 }
+                // A link notice that waited for this toast is shown now (C56 K4).
+                self.link_reshow_kept();
                 return;
             }
             Undo::Removed { playlist, before, places, dates } => {

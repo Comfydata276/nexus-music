@@ -268,7 +268,8 @@ struct Playing {
     deliberate: bool,
     /// Started by a press on this device, not by a command carried out for another (C56).
     pressed_here: bool,
-    /// A word on the current line named this device the host under this activation (C56).
+    /// A word named this device the host under this activation, on any line since it began:
+    /// not cleared when the line changes, since it had the music then (C56).
     named: bool,
     sounding: bool,
     holding: bool,

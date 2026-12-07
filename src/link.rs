@@ -168,6 +168,9 @@ pub(crate) struct Link {
     pub(crate) host: HostDrive,
     /// The link outcome toast showing is a refusal kept until read (F16 closing round, S2).
     pub(crate) toast_kept: Cell<bool>,
+    /// A plain link notice that came while "Queue cleared · Undo" showed: shown when that toast
+    /// ends (C56 K4). A kept one waits in `kept` and comes back by `link_reshow_kept`.
+    after_undo: RefCell<Option<String>>,
     /// F16 second closing round (M2, M4): the press notice kept until read and what waits
     /// behind it; core's `KeptNotice` decides, this app shows.
     kept: RefCell<KeptNotice>,
@@ -268,6 +271,7 @@ impl Link {
             telling: RefCell::default(),
             host: HostDrive::default(),
             toast_kept: Cell::new(false),
+            after_undo: RefCell::new(None),
             kept: RefCell::default(),
             press_read: Cell::new(false),
             look_timer: slint::Timer::default(),
@@ -582,8 +586,12 @@ impl Controller {
                         self.link_press_notice(&said);
                     } else if let Some(show) = self.link.kept.borrow_mut().arrive(&said, crate::nexus::link_now_ms()) {
                         // (F16 M4: a notice kept until read is not replaced by this; it waits.)
-                        // A toast, never a line in Connect (C56).
-                        self.toast_note(show.words);
+                        // A toast, never a line in Connect (C56); never over a queue Undo (K4).
+                        if self.queue_undo_showing() {
+                            self.link.after_undo.replace(Some(show.words));
+                        } else {
+                            self.toast_note(show.words);
+                        }
                     }
                 }
                 LiveEffect::PressNotice(said) => {
@@ -1110,6 +1118,7 @@ impl Controller {
             self.link.host_presses.borrow_mut().pending.clear();
             // (Nothing said under one account, kept or waiting, is shown under the next.)
             self.link.kept.borrow_mut().clear();
+            self.link.after_undo.take();
             self.hide_press_notice();
             self.link_let_go();
         }
@@ -1205,6 +1214,27 @@ impl Controller {
         let deadline = host_view_deadline(&device.borrow(), now_ms);
         self.link_arm_host_view(deadline, now_ms);
         self.paint_link(now_ms, one_host(), &authorized);
+        if one_host() {
+            let shown = device.borrow().host_rule().map(|rule| rule.shown());
+            self.link_host_shown(shown, now_ms);
+        }
+    }
+
+    /// The host shown (one-host): a kept notice said while another device was shown is
+    /// overtaken when a different one is shown (C56 K3); what waited is shown.
+    fn link_host_shown(self: &Rc<Self>, shown: Option<Shown>, now_ms: u64) {
+        let host = match shown {
+            Some(Shown::There { device, .. } | Shown::Held { device }) => Some(device),
+            _ => None,
+        };
+        let ended = self.link.kept.borrow_mut().host_shown(host, now_ms);
+        if let Some(next) = ended {
+            crate::nexus::trace(format_args!("linking: kept notice overtaken (another host shown)"));
+            self.hide_press_notice();
+            if let Some(next) = next {
+                self.show_press_notice(&next);
+            }
+        }
     }
 
     fn paint_link(self: &Rc<Self>, now_ms: u64, following_mode: bool, authorized: &dyn Fn(LivePeer, u64) -> bool) {
@@ -2446,7 +2476,9 @@ mod tests {
             let rest = &chrome[from + 1..];
             &chrome[from..from + 1 + rest.find("\ncomponent ").into_iter().chain(rest.find("\nexport component ")).min().unwrap()]
         };
-        let texts = |body: &str| body.lines().map(str::trim).filter(|line| line.starts_with("text:")).map(str::to_owned).collect::<Vec<_>>();
+        // Every `text:` in the panel, also one inside a one-line `Text { text: …; }` (K6).
+        let texts = |body: &str| body.match_indices("text:").filter(|(at, _)| !body[..*at].ends_with('-'))
+            .map(|(at, _)| body[at..at + body[at..].find(';').unwrap() + 1].lines().next().unwrap().to_owned()).collect::<Vec<_>>();
         let steer = [
             "text: \"Connect\";", "text: \"Signed in as \" + Settings.nexus-signed-in-as;", "text: \"This PC\";",
             "text: \"Steering \" + Linked.chosen-device",
@@ -2467,12 +2499,21 @@ mod tests {
         let linked = include_str!("../ui/types.slint");
         let linked = &linked[linked.find("export global Linked {").unwrap()..];
         let linked = &linked[..linked.find("\n}").unwrap()];
-        assert!(!linked.contains("property <string> note;"), "the Linked global holds no notice");
+        // No message property in the Linked global at all (K6): nothing a sub-component could
+        // draw at Connect's foot unseen by the lists above.
+        let properties = linked.lines().map(str::trim)
+            .filter_map(|line| line.split_once("property <").and_then(|(_, rest)| rest.split_once("> ")))
+            .map(|(_, name)| name.trim_end_matches(';').split([':', ' ', ';']).next().unwrap().to_owned()).collect::<Vec<_>>();
+        assert!(properties.len() > 40 && properties.iter().any(|name| name == "held-reason"), "{properties:?}");
+        for name in &properties {
+            assert!(!["note", "notice", "message", "kept", "outcome", "toast", "said", "refus"].iter().any(|word| name.contains(word)),
+                "the Linked global holds no notice: {name}");
+        }
         // The glue shows every press notice as the toast, Connect open or closed.
         let glue = include_str!("link.rs");
         let show = &glue[glue.rfind("fn show_press_notice(self: &Rc<Self>").unwrap()..];
         let show = &show[..show.find("\n    }\n").unwrap()];
-        assert!(show.contains("self.toast_link_outcome(&said.words, said.reason.is_some());") && !show.contains("get_open"), "{show}");
+        assert!(show.contains("self.toast_link_outcome(&said.words, said.kept_until_read());") && !show.contains("get_open"), "{show}");
     }
 
     /// W28, M3: Offline switched on while steering lets go of the device (steer mode only).
@@ -2950,6 +2991,21 @@ mod tests {
             assert!(toast.get_visible() && toast.get_text().as_str() == format!("{} {}", plain.words, plain.words),
                 "OK read it: what waited is shown now, as one ({})", toast.get_text());
             assert!(!ctl.link_toast_kept() && toast.get_action().is_empty());
+            // K1: long ones that waited: each word shown, with OK, before it can be read away;
+            // what does not fit in one comes up at the next OK.
+            let (long, pocket_long) = c56_longest(rig.host.name.as_str());
+            ctl.link_press_notice(&kept);
+            for waits in [&long, &pocket_long, &plain] {
+                ctl.link_press_notice(waits);
+                assert_eq!(toast.get_text().as_str(), kept.words, "waits");
+            }
+            ctl.link_toast_read();
+            assert_eq!((toast.get_text().as_str(), toast.get_action().as_str()), (long.words.as_str(), "OK"), "the long one, whole, kept");
+            ctl.link_toast_read();
+            assert_eq!(toast.get_text().as_str(), format!("{} {}", pocket_long.words, plain.words), "then the rest, in order");
+            assert!(ctl.link_toast_kept());
+            ctl.link_toast_read();
+            assert!(!toast.get_visible() && ctl.link.kept.borrow().kept().is_none());
 
             // The line closes while a take waits: no wake is armed at or before now.
             let take = Nonce::from_bytes([7; 16]);
@@ -3129,25 +3185,36 @@ mod tests {
     /// C56: every notice is the toast with Connect open, at the owner's window sizes (820x560:
     /// Connect lies over the page; 1143x746: beside it), and Connect has no line at its foot.
     /// The toast stays clear of the panel. Pictures with NEXUS_C56_CAPTURES set.
+    /// The longest link sentence with the longest name the server allows (128 bytes, made up),
+    /// and with `short`; both with a reason, about no device (so neither replaces another).
+    fn c56_longest(short: &str) -> (Said, Said) {
+        let long_name = "Wren's Long Room Speaker by the Window over the Garden, the Second One from the Left of the Door, Bought Last Spring at the Mark";
+        assert!(long_name.len() <= nexus_core::nexus::account::NAME_MAX_BYTES && long_name.len() > 120);
+        let said = |name: &str| {
+            let mut said = Said::plain(&format!("The player on {name} changed before the request could be carried out. \
+                Check what\u{2019}s playing there and try again. Nothing was done."));
+            said.reason = Some(nexus_core::link::notice::Reason::device(nexus_core::link::message::Why::Changed));
+            said
+        };
+        (said(long_name), said(short))
+    }
+
     #[test]
     fn c56_notices_are_the_toast_with_connect_open() {
         with_player_window(|ctl| {
             let rig = C50Window::new(ctl, true);
             let linked = ctl.ui.global::<ui::Linked>();
             let toast = ctl.ui.global::<ui::Toast>();
-            // The longest name the server allows (128 bytes), made up.
-            let long_name = "Wren's Long Room Speaker by the Window over the Garden, the Second One from the Left of the Door, Bought Last Spring at the Mark";
-            assert!(long_name.len() <= nexus_core::nexus::account::NAME_MAX_BYTES && long_name.len() > 120);
-            let mut kept = Said::plain(words::MOVED_ELSEWHERE);
-            kept.reason = Some(nexus_core::link::notice::Reason::here("moved-elsewhere"));
-            let mut longest = Said::plain(&format!("The player on {long_name} changed before the request could be carried out. \
-                Check what\u{2019}s playing there and try again. Nothing was done."));
-            longest.reason = Some(nexus_core::link::notice::Reason::device(nexus_core::link::message::Why::Changed));
-            let longest_short = format!("The player on {} changed before the request could be carried out. \
-                Check what\u{2019}s playing there and try again. Nothing was done.", rig.host.name.as_str());
-            let mut longest_pocket = Said::plain(&longest_short);
-            longest_pocket.reason = longest.reason;
-            let cases = [("plain", Said::plain("Playing on Pocket.")), ("kept", kept), ("longest-pocket", longest_pocket), ("longest-name", longest)];
+            let mut kept = Said::plain("Pocket can't be reached, so nothing was moved.");
+            kept.reason = Some(nexus_core::link::notice::Reason::here("not-live"));
+            let (longest, longest_pocket) = c56_longest(rig.host.name.as_str());
+            // K1: the longest kept toast there can be: the longest sentence and the 128-byte
+            // name with a short refusal joined behind it, within core's measure.
+            let mut joined = longest.clone();
+            joined.words = format!("{} Study PC was busy, so nothing was moved.", longest.words);
+            assert!(joined.words.chars().count() <= nexus_core::link::notice::JOINED_AT_MOST_CHARS);
+            let cases = [("plain", Said::plain(words::MOVED_ELSEWHERE)), ("kept", kept), ("longest-pocket", longest_pocket),
+                ("longest-name", longest), ("longest-joined", joined)];
             for (width, height) in [(820, 560), (1143, 746)] {
                 ctl.ui.window().set_size(slint::PhysicalSize::new(width, height));
                 linked.set_open(true);
@@ -3166,8 +3233,81 @@ mod tests {
                         let path = PathBuf::from(&folder).join(format!("c56-{width}x{height}-{label}.png"));
                         image::save_buffer(path, image.as_bytes(), width, height, image::ColorType::Rgba8).unwrap();
                     }
+                    // K1: a kept toast is never cut: its words take every line they need. The
+                    // toast is the near-white block above the player bar: as tall as its words.
+                    // (The toast's lowest row: a run of 150 near-white pixels, which words never
+                    // make; 8 px above it, inside its bottom padding, where its left edge is; then
+                    // up that edge, where no word is, to 8 px short of its top.)
+                    if said.reason.is_some() {
+                        let pixels = image.as_slice();
+                        let white = |x: u32, y: u32| {
+                            let p = pixels[(y * width + x) as usize];
+                            p.r > 225 && p.g > 225 && p.b > 225
+                        };
+                        let run_start = |y: u32| (0..width).try_fold(0, |run, x| {
+                            let run = if white(x, y) { run + 1 } else { 0 };
+                            if run >= 150 { Err(x + 1 - run) } else { Ok(run) }
+                        }).err();
+                        let bottom = (0..height - 100).rev().find(|&y| run_start(y).is_some()).expect("the toast") - 8;
+                        let edge = run_start(bottom).expect("the toast's bottom padding") + 2;
+                        let rows = (0..=bottom).rev().take_while(|&y| white(edge, y)).count();
+                        // Over 240 characters takes four lines or more at either size (about 72
+                        // px measured so); cut at three it would be about 56.
+                        let least = if said.words.chars().count() > 240 { 66 } else { 20 };
+                        assert!(rows >= least, "{label} at {width}x{height}: the toast is {rows} px, under {least}");
+                    }
                 }
             }
+        });
+    }
+
+    /// C56 K4: a link notice never takes a queue Undo away: while "Queue cleared · Undo" shows,
+    /// a notice that comes waits behind it; Undo still restores the queue; then it is shown (a
+    /// kept one, kept).
+    #[test]
+    fn c56_a_link_notice_waits_behind_queue_undo() {
+        with_player_window(|ctl| {
+            let toast = ctl.ui.global::<ui::Toast>();
+            let song = |id: &str| crate::subsonic::Song { id: id.into(), ..Default::default() };
+            // The queue cleared as "Clear" does (what is to come goes, "Queue cleared · Undo").
+            let clear = |ids: &[&str]| {
+                let songs: Vec<_> = ids.iter().map(|id| song(id)).collect();
+                let before = nexus_core::queue::Lineup { songs: songs.clone(), origins: vec![None; ids.len()], order: (0..ids.len()).collect(), cursor: 0 };
+                {
+                    let mut pb = ctl.playback.borrow_mut();
+                    pb.queue = songs;
+                    pb.origins = vec![None; ids.len()];
+                    pb.order = vec![0];
+                    pb.cursor = 0;
+                }
+                ctl.offer_queue_undo(before);
+            };
+            for kept in [false, true] {
+                clear(&["a", "b", "c"]);
+                assert_eq!(ctl.playback.borrow().order.len(), 1, "cleared");
+                assert!(ctl.queue_undo_showing() && toast.get_text().as_str() == "Queue cleared");
+                let mut said = Said::plain(if kept { "Pocket can't be reached, so nothing was moved." } else { "Playing on Pocket." });
+                if kept {
+                    said.reason = Some(nexus_core::link::notice::Reason::here("not-live"));
+                }
+                ctl.link_press_notice(&said);       // (2 s later, as far as the toast knows)
+                assert!(ctl.queue_undo_showing(), "{kept}: Undo is still there");
+                assert_eq!((toast.get_text().as_str(), toast.get_action().as_str()), ("Queue cleared", "Undo"));
+                ctl.undo_last();
+                assert_eq!(ctl.playback.borrow().order.len(), 3, "{kept}: Undo restored the queue");
+                assert!(toast.get_visible() && toast.get_link_outcome() && toast.get_text().as_str() == said.words, "{kept}: then the notice");
+                assert_eq!(ctl.link_toast_kept(), kept);
+                if kept {
+                    ctl.link_toast_read();
+                }
+                ctl.hide_press_notice();
+            }
+            // The toast's own time ran out instead: the notice comes then.
+            clear(&["a", "b"]);
+            ctl.link_press_notice(&Said::plain("Playing on Pocket."));
+            assert_eq!(toast.get_text().as_str(), "Queue cleared");
+            ctl.discard_queue_undo();
+            assert_eq!(toast.get_text().as_str(), "Playing on Pocket.", "shown when the Undo toast ended");
         });
     }
 
@@ -3734,11 +3874,18 @@ impl Controller {
     }
 
     /// Shows a press notice as the toast, whether Connect is open or not: Connect draws no
-    /// notice of its own (C56). One with a reason is kept until read: no timer ends it, and
-    /// the toast has "OK".
+    /// notice of its own (C56). One kept until read (a reason, or more behind it: K1) has no
+    /// timer, every word, and "OK". While "Queue cleared · Undo" shows, it waits for that toast
+    /// to end (K4): a kept one is in `kept` already; a plain one is held here.
     fn show_press_notice(self: &Rc<Self>, said: &Said) {
+        if self.queue_undo_showing() {
+            if !said.kept_until_read() {
+                self.link.after_undo.replace(Some(said.words.clone()));
+            }
+            return;
+        }
         self.hide_press_notice();
-        self.toast_link_outcome(&said.words, said.reason.is_some());
+        self.toast_link_outcome(&said.words, said.kept_until_read());
     }
 
     /// Whether the toast shows the notice kept until read.
@@ -3776,11 +3923,17 @@ impl Controller {
     }
 
     /// After an app toast (a plain note, "Queue cleared"): the kept notice is shown again; an
-    /// app toast never loses it.
+    /// app toast never loses it. Else a plain link notice that waited for "Undo" to end (K4).
     pub(crate) fn link_reshow_kept(&self) {
-        let Some(kept) = self.link.kept.borrow().kept().cloned() else { return };
-        if !self.ui.global::<ui::Toast>().get_visible() {
+        if self.ui.global::<ui::Toast>().get_visible() {
+            return;
+        }
+        let kept = self.link.kept.borrow().kept().cloned();
+        let waited = self.link.after_undo.take();
+        if let Some(kept) = kept {
             self.toast_link_outcome(&kept.words, true);
+        } else if let Some(words) = waited {
+            self.toast_link_outcome(&words, false);
         }
     }
 
@@ -3811,6 +3964,8 @@ impl Controller {
             crate::nexus::trace(format_args!("linking: kept notice read (a press)"));
         }
         self.hide_press_notice();
+        // (A plain notice held behind "Undo" was about an earlier press: it goes too.)
+        self.link.after_undo.take();
         // (What waited is held for this press's outcome, which is shown first: S2.)
         self.link.kept.borrow_mut().read_by_press();
     }
