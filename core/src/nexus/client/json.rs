@@ -160,6 +160,8 @@ enum Call<'a> {
     Line { event: LineIn, at_ms: u64, given: GivenIn },
     LineLatestClaim { line: LineId, act: u64 },
     WaitsFor(WaitIn),
+    /// C61: whether the machine still holds this app call, and whether its ask was written.
+    AppCall { request: u64 },
 }
 
 #[derive(Deserialize)]
@@ -780,6 +782,12 @@ impl Client {
             Call::Line { event, at_ms, given: given_in } => {
                 let (Some(event), Ok(given)) = (event.checked(), given(given_in)) else { return error() };
                 self.line_happened(event, at_ms, &given)
+            }
+            Call::AppCall { request } => {
+                return serde_json::to_vec(&serde_json::json!({
+                    "waiting": self.app_call_waiting(request),
+                    "written": self.app_call_written(request),
+                })).unwrap_or_else(|_| error());
             }
             Call::LineLatestClaim { line, act } => {
                 let Some(act) = crate::nexus::line::Act::new(act) else { return error() };

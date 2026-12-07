@@ -40,6 +40,14 @@ pub const UNAVAILABLE: &str = "Your Nexus server couldn't provide your stats. Tr
 pub const REFRESH: &str = "Refresh";
 pub const DELETE_HISTORY: &str = "Delete history…";
 pub const DELETED: &str = "Your listening history was deleted.";
+/// C61 (R1): the delete was not sent, because the server could not be reached.
+pub const NOT_DELETED_UNREACHABLE: &str = "Couldn't reach your Nexus server, so nothing was deleted. Try again when it's available.";
+/// C61 (R5): the delete went out and its answer could not be read; the server, read again
+/// within core's bound, still shows the history. Says what was seen, not that it never happens.
+pub const NOT_DELETED_YET: &str = "Your Nexus server shows nothing deleted yet. Wait a minute, then open Your stats: if your history is still there, delete it again.";
+/// C61 (R5): the delete went out, its answer could not be read, and the server could not be
+/// asked whether it was done.
+pub const DELETE_UNCONFIRMED: &str = "Your Nexus server couldn't confirm whether your listening history was deleted. When it's available, open Your stats: if your history is still there, delete it again.";
 pub const ABOUT: &str = "These are song starts your Nexus server recorded across your devices. Listening time uses the time heard when a device records the end of a song.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

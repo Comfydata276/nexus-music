@@ -30,6 +30,9 @@ impl Live {
             if let Purpose::App { request, endpoint, .. } = flight.what {
                 if endpoint.sharing() {
                     out.push(Do::AppResult { request, result: AppResult::Stopped });
+                } else if flight.granted && endpoint.written_deed() {
+                    // C61 (R5): written, and no answer will be read: it may be done.
+                    out.push(Do::AppResult { request, result: AppResult::Unsure });
                 } else {
                     // Resolve even an effect the driver has not taken yet.
                     out.push(Do::AppResult { request, result: AppResult::Unreachable });
@@ -207,12 +210,15 @@ impl Client {
             if live.flight.len() >= FLIGHT_MAX - 1 {
                 return false;
             }
-            live.flight.push(Flight { origin: at.clone(), epoch, expected, granted: false, fast_check, until: None, id, what, max_body, held: Some((at.clone(), ask)) });
+            live.flight.push(Flight { origin: at.clone(), epoch, expected, granted: false, fast_check, until: None, id, what, max_body, held: Some((at.clone(), ask)), unsent: None, reheld: 0 });
             self.ask_check(&at, out);
         } else {
             let room = if fast_check { 0 } else { DISPATCH_ROOM_MS };
             let until = now.saturating_add(within_ms).saturating_add(room);
-            live.flight.push(Flight { origin: at.clone(), epoch, expected, granted: false, fast_check, until: Some(until), id, what, max_body, held: None });
+            // C61: a pressed deed keeps a copy until its write is granted, to wait again for a
+            // check if the epoch moves before it.
+            let unsent = what.holds_again().then(|| ask.copy());
+            live.flight.push(Flight { origin: at.clone(), epoch, expected, granted: false, fast_check, until: Some(until), id, what, max_body, held: None, unsent, reheld: 0 });
             if is_hello {
                 let state = self.origin_state_mut(&at);
                 state.hello = Some((id, until));
@@ -274,6 +280,7 @@ impl Client {
             flight.epoch = epoch;
             flight.until = Some(now.saturating_add(ask.within_ms).saturating_add(DISPATCH_ROOM_MS));
             ask.id = next;
+            flight.unsent = flight.what.holds_again().then(|| ask.copy());
             out.push(Do::Ask(ask));
             true
         });
@@ -295,6 +302,83 @@ impl Client {
                 out.push(Do::AppResult { request, result: AppResult::Unreachable });
             }
             self.failed_purpose(flight.what, Failure { how: How::Connect, inside: None, permission: None }, given);
+        }
+        // C61: late answers with no stamp are not taken.
+        self.settle_late(origin, None, out);
+    }
+
+    /// C61 (C2): the late answers with no stamp at this origin, settled by a check of it.
+    /// `named`: the backend the check named (`None`: it failed, or another server answered).
+    /// Ours: every receipt is taken, then every app call is answered as checked (so the app
+    /// reads its answer with the new life already in place). Otherwise nothing is taken, and
+    /// each call is not reached, or unsure if it was a deed written to the server. A sign-out
+    /// since: stopped.
+    pub(super) fn settle_late(&mut self, origin: &str, named: Option<BackendId>, out: &mut Vec<Do>) {
+        let generation = self.generation;
+        let at = canonical(origin);
+        let Some(live) = self.live.as_mut() else { return };
+        if !live.late.iter().any(|late| canonical(&late.origin) == at) {
+            return;
+        }
+        let (here, kept): (Vec<Late>, Vec<Late>) = std::mem::take(&mut live.late).into_iter().partition(|late| canonical(&late.origin) == at);
+        live.late = kept;
+        let ours = named.is_some() && live.saved.as_ref().is_some_and(|saved| canonical(&saved.nexus) == at && BackendId::from_hex(&saved.backend_id) == named);
+        let mut taken = true;
+        if ours {
+            for seen in here.iter().filter(|late| late.generation == generation).filter_map(|late| late.seen) {
+                taken &= self.absorb(seen, out);
+            }
+        }
+        for late in here {
+            let Some((request, unsure)) = late.request else { continue };
+            let result = if late.generation != generation {
+                AppResult::Stopped
+            } else if ours && taken {
+                AppResult::Checked
+            } else if unsure {
+                AppResult::Unsure
+            } else {
+                AppResult::Unreachable
+            };
+            out.push(Do::AppResult { request, result });
+        }
+    }
+
+    /// C61: every late answer waiting for a check is settled as not confirmed (Offline: no
+    /// check is coming).
+    fn settle_all_late(&mut self, out: &mut Vec<Do>) {
+        let origins: std::collections::BTreeSet<String> = self.live.as_ref()
+            .map(|live| live.late.iter().map(|late| canonical(&late.origin)).collect()).unwrap_or_default();
+        for origin in origins {
+            self.settle_late(&origin, None, out);
+        }
+    }
+
+    /// C61 (R5): a password change or a force out that was written, whose answer cannot be
+    /// read or never came. Whether it was done is not known, and the words say so; for a force
+    /// out the list is asked again, and shows it. Says whether `what` was one of them.
+    fn written_unconfirmed(&mut self, what: &Purpose, out: &mut Vec<Do>) -> bool {
+        match what {
+            Purpose::ChangePassword => {
+                self.set_password(PasswordState::CantReach, 0);
+                if let Some(live) = self.live.as_mut() {
+                    live.password.words = words::PASSWORD_UNCONFIRMED.to_owned();
+                }
+                true
+            }
+            Purpose::ForceOut { device, .. } => {
+                if let Some(live) = self.live.as_mut() {
+                    for row in live.devices.rows.iter_mut().filter(|row| row.id == *device) {
+                        row.working = false;
+                    }
+                    live.devices.words = words::devices(words::Devices::Unconfirmed);
+                }
+                if !self.ask_devices(0, None, true, out) && let Some(live) = self.live.as_mut() {
+                    live.check_due = true;
+                }
+                true
+            }
+            _ => false,
         }
     }
 
@@ -694,6 +778,12 @@ impl Client {
         self.forget_line_refusal();
         if let Some(live) = self.live.as_mut() {
             live.retain_flights(out, |flight| flight.what.parting());
+            // C61: late answers waiting for a check end with the account.
+            for late in std::mem::take(&mut live.late) {
+                if let Some((request, _)) = late.request {
+                    out.push(Do::AppResult { request, result: AppResult::Stopped });
+                }
+            }
             live.renewal = Renewal::default();
             live.devices = Devices::not_asked();
             live.password = PasswordShown::idle();
@@ -870,9 +960,18 @@ impl Client {
     }
 
     pub(super) fn cancel_ask(&mut self, ask: u64, given: &Given, out: &mut Vec<Do>) {
+        // A write refused because the epoch moved was held again at the grant (C61): this
+        // finds nothing, and the call waits for its check.
         let Some(flight) = self.take_flight(ask) else { return };
-        if let Purpose::App { request, .. } = flight.what {
-            out.push(Do::AppResult { request, result: AppResult::Unreachable });
+        if let Purpose::App { request, endpoint, .. } = flight.what {
+            let result = if flight.granted && endpoint.written_deed() { AppResult::Unsure } else { AppResult::Unreachable };
+            out.push(Do::AppResult { request, result });
+        }
+        if let Purpose::RecapNotice { scope, accept: true } = flight.what {
+            self.recap_accept_failed(scope);
+        }
+        if flight.granted && self.written_unconfirmed(&flight.what, out) {
+            return;
         }
         if flight.epoch == self.epoch(&flight.origin) {
             self.failed_purpose(flight.what, Failure { how: How::Connect, inside: None, permission: None }, given);
@@ -959,6 +1058,25 @@ impl Client {
             }
         }
         if !from.current {
+            // C61 (R1, R4): an answer to a call written before the epoch moved. Stamped by our
+            // backend, and naming this account, this backend and this restore number (checked
+            // above, and in `absorb`), its receipt is taken as a current one's would be: life
+            // only rises, so nothing of another account, server or restore can come of it, and
+            // a deed done is seen done. With no stamp, nothing is taken until a check of the
+            // origin names our backend.
+            if let Some(seen) = seen {
+                if from.stamp.is_some() && from.stamp == expected {
+                    if !self.absorb(seen, out) {
+                        return None;
+                    }
+                } else {
+                    let generation = self.generation;
+                    if let Some(live) = self.live.as_mut() {
+                        live.late.push(Late { origin: nexus.clone(), generation, seen: Some(seen), request: None });
+                    }
+                    self.ask_check(&nexus, out);
+                }
+            }
             return Some(outcome);
         }
         match &outcome {
@@ -1146,7 +1264,17 @@ impl Client {
                 if endpoint.sharing() && matches!(status, 404 | 405) && self.line_supported() {
                     self.check_line_hello(scope, out);
                 }
-                out.push(Do::AppResult { request, result });
+                // C61 (C2): a late answer with no stamp is given only once a check of the origin
+                // names our backend; its receipt waits with it (`common`).
+                if !current && body.1.is_none() && !endpoint.sharing() && result == AppResult::Checked {
+                    let generation = self.generation;
+                    if let Some(live) = self.live.as_mut() {
+                        live.late.push(Late { origin: origin.clone(), generation, seen: None, request: Some((request, endpoint.written_deed())) });
+                    }
+                    self.ask_check(&origin, out);
+                } else {
+                    out.push(Do::AppResult { request, result });
+                }
             }
         }
         self.settle(given, out);
@@ -1328,6 +1456,8 @@ impl Client {
                 _ => {}
             }
             if self.confirmed(&origin) == Some(hello.id) {
+                // C61: late answers first, so a call sent now meets the life they carried.
+                self.settle_late(&origin, Some(hello.id), out);
                 self.release_held(&origin, hello.id, out);
             }
         } else {
@@ -1390,6 +1520,10 @@ impl Client {
             live.form.words = words::different_server().to_owned();
             // Nothing can be asked of the old rows (C37's walk: they kept their Sign out buttons).
             live.devices = Devices::not_asked();
+        }
+        // C61: nothing unstamped is taken from this address now.
+        if let Some(origin) = self.active_origin().map(str::to_owned) {
+            self.settle_late(&origin, None, out);
         }
     }
 
@@ -1669,7 +1803,11 @@ impl Client {
         match outcome {
             Outcome::Done(ForcedOut { music_cut_off }, _) => gone(live, words::devices(words::Devices::ForcedOut { music_cut_off })),
             Outcome::Refused(Why::NoSuchDevice, _) => gone(live, words::devices(words::Devices::Gone)),
-            Outcome::Refused(..) | Outcome::Nothing => {
+            // C61 (R5): written, and the answer cannot be read.
+            Outcome::Nothing => {
+                self.written_unconfirmed(&Purpose::ForceOut { device, session }, out);
+            }
+            Outcome::Refused(..) => {
                 for row in live.devices.rows.iter_mut().filter(|row| row.id == device) {
                     row.working = false;
                 }
@@ -1686,7 +1824,11 @@ impl Client {
             Outcome::Refused(Why::PasswordNotAllowed, _) => self.set_password(PasswordState::NotAllowed, 0),
             Outcome::Refused(Why::Busy { seconds }, _) => self.set_password(PasswordState::Busy, seconds.unwrap_or(0)),
             Outcome::Refused(Why::TooManyTries { seconds }, _) => self.set_password(PasswordState::TooManyTries, seconds),
-            Outcome::Refused(..) | Outcome::Nothing => self.set_password(PasswordState::CantReach, 0),
+            // C61 (R5): written, and the answer cannot be read.
+            Outcome::Nothing => {
+                self.written_unconfirmed(&Purpose::ChangePassword, out);
+            }
+            Outcome::Refused(..) => self.set_password(PasswordState::CantReach, 0),
         }
     }
 
@@ -1696,20 +1838,28 @@ impl Client {
 
     pub(super) fn failed(&mut self, ask: u64, failure: Failure, given: &Given, out: &mut Vec<Do>) {
         let Some(flight) = self.take_flight(ask) else { return };
-        if let Purpose::App { request, .. } = flight.what {
-            out.push(Do::AppResult { request, result: AppResult::Unreachable });
+        if let Purpose::App { request, endpoint, .. } = flight.what {
+            // C61 (R5): a written delete that got no answer it could read may be done.
+            let result = if flight.granted && endpoint.written_deed() { AppResult::Unsure } else { AppResult::Unreachable };
+            out.push(Do::AppResult { request, result });
         }
         // C53: an Accept that did not reach the server says so; the next press asks again.
         if let Purpose::RecapNotice { scope, accept: true } = flight.what {
             self.recap_accept_failed(scope);
         }
         if flight.epoch != self.epoch(&flight.origin) {
-            self.stale_purpose(flight.what);
+            if !(flight.granted && self.written_unconfirmed(&flight.what, out)) {
+                self.stale_purpose(flight.what);
+            }
             return;
         }
         self.invalidate(&flight.origin);
         let check = matches!(flight.what, Purpose::Verify { .. });
         if flight.fast_check && failure.how == How::Timeout && self.retry_fast_reopen_check(&flight.origin, out) {
+            return;
+        }
+        if flight.granted && self.written_unconfirmed(&flight.what, out) {
+            self.unreached(given);
             return;
         }
         self.failed_purpose(flight.what, failure, given);
@@ -1802,6 +1952,8 @@ impl Client {
         if !on {
             return self.after_reach(given, out, Reached::OfflineOff);
         }
+        // C61: no check comes while Offline: late answers are not taken.
+        self.settle_all_late(out);
         let mut form = false;
         for state in self.origins.values_mut() {
             form |= state.sign_in.take().is_some();

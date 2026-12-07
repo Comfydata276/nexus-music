@@ -8,6 +8,9 @@ pub(super) const REOPEN_HELLO_MS: u64 = 3_000;
 // The transport's budget starts when it takes the effect. Bound effects that never get
 // there too, allowing for startup delay and collecting the child's output on desktop.
 pub(super) const DISPATCH_ROOM_MS: u64 = 7_000;
+/// C61: how many times one call may go back to wait for a check after its write was refused
+/// because the epoch moved. A server that keeps answering garbage cannot keep it waiting.
+pub(super) const REHOLD_MAX: u8 = 2;
 
 #[derive(Default)]
 pub(super) struct OriginState {
@@ -198,11 +201,75 @@ impl Client {
             self.invalidate(&origin);
         }
         if !self.waits_for(ask) {
+            self.hold_again(ask);
             return false;
         }
         if let Some(flight) = self.live.as_mut().and_then(|live| live.flight.iter_mut().find(|flight| flight.id == ask)) {
             flight.granted = true;
+            flight.unsent = None;
         }
         true
+    }
+
+    /// C61 (R2): a pressed deed refused at its write **only** because its origin's epoch moved,
+    /// or its backend is no longer confirmed (another call's answer could not be read), goes
+    /// back to wait for the check, as an ask held before it was handed out does (C37). Nothing
+    /// of it was written. Every other reason stands: Offline, no network, another server seen,
+    /// past its time, another session or life, the caller gone. Its caller hears nothing yet:
+    /// it is sent under a new number once a check names our backend ([`Client::release_held`]),
+    /// or fails with the check ([`Client::check_not_confirmed`]). A grant is not a step, so it
+    /// cannot ask the check itself: the check falls due a moment from now, and the driver's next
+    /// wake (or any step before it, [`Client::ask_for_held`]) asks it. Says whether it was held
+    /// again.
+    pub(super) fn hold_again(&mut self, ask: u64) -> bool {
+        let now = self.line_clock();
+        let Some(live) = self.live.as_ref() else { return false };
+        if live.offline || self.line_network_down || live.stranger || live.too_old.is_some() {
+            return false;
+        }
+        let Some(flight) = live.flight.iter().find(|flight| flight.id == ask && flight.held.is_none()) else { return false };
+        let Some(expected) = flight.expected else { return false };
+        let moved = flight.epoch != self.epoch(&flight.origin) || self.confirmed(&flight.origin) != Some(expected);
+        if !moved
+            || flight.granted
+            || flight.unsent.is_none()
+            || flight.reheld >= REHOLD_MAX
+            || flight.until.is_none_or(|until| now >= until)
+            || self.seen(&flight.origin).is_some_and(|seen| seen != expected)
+            || !self.may_hold_again(&flight.what)
+        {
+            return false;
+        }
+        let origin = flight.origin.clone();
+        let due = now.saturating_add(1);
+        // A recap Accept waits as C53 holds one: its status checked again in the new epoch,
+        // and sent only while it is still the one the person saw.
+        if matches!(flight.what, Purpose::RecapNotice { .. }) {
+            let held = self.hold_accept_again(ask);
+            if held {
+                self.check_later(&origin, due);
+            }
+            return held;
+        }
+        let Some(live) = self.live.as_mut() else { return false };
+        let Some(flight) = live.flight.iter_mut().find(|flight| flight.id == ask) else { return false };
+        let Some(unsent) = flight.unsent.take() else { return false };
+        flight.held = Some((origin.clone(), unsent));
+        flight.until = None;
+        flight.reheld += 1;
+        self.check_later(&origin, due);
+        true
+    }
+
+    /// C61: the call is still the present session's (and life's, for a call bound to it).
+    fn may_hold_again(&self, what: &Purpose) -> bool {
+        let Some(now) = self.app_session().filter(|now| !now.offline) else { return false };
+        match what {
+            Purpose::App { endpoint, scope, .. } => !endpoint.sharing() && now.scope.same_session(*scope)
+                && (!endpoint.life_bound() || now.scope.life == scope.life),
+            Purpose::RecapNotice { scope, accept: true } => now.scope == *scope,
+            Purpose::ChangePassword | Purpose::ForceOut { .. } => true,
+            _ => false,
+        }
     }
 }

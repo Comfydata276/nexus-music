@@ -288,6 +288,8 @@ pub(super) enum Devices {
     Failed,
     ForcedOut { music_cut_off: bool },
     Gone,
+    /// C61: a force out was sent and its answer could not be read.
+    Unconfirmed,
 }
 
 pub(super) fn devices(devices: Devices) -> String {
@@ -300,8 +302,14 @@ pub(super) fn devices(devices: Devices) -> String {
             "That device can no longer use Nexus Music. It still knows your music server's password: change that too.".to_owned()
         }
         Devices::Gone => "That device was already gone.".to_owned(),
+        Devices::Unconfirmed => {
+            "Your Nexus server's answer couldn't be read, so it isn't known whether that device was signed out. The list shows it once your server answers.".to_owned()
+        }
     }
 }
+
+/// C61 (R5): a password change was sent and its answer could not be read.
+pub(super) const PASSWORD_UNCONFIRMED: &str = "Your Nexus server's answer couldn't be read, so it isn't known whether your password changed. Next time you sign in, try the new one: if it doesn't work, your old one still does.";
 
 /// What an app's Connect says when it can't link (W28).
 pub(super) fn connect(reason: super::ConnectReason) -> &'static str {

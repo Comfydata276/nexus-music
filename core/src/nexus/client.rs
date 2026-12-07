@@ -843,6 +843,24 @@ pub struct Ask {
     pub app_request: Option<u64>,
 }
 
+impl Ask {
+    /// C61: a copy kept by the machine until the ask is granted its write (never handed out).
+    fn copy(&self) -> Ask {
+        let copy = |text: &Option<Hidden>| text.as_ref().map(|text| Hidden(Zeroizing::new(text.0.as_str().to_owned())));
+        Ask {
+            id: self.id,
+            generation: self.generation,
+            method: self.method,
+            url: self.url.clone(),
+            authorization: copy(&self.authorization),
+            body: copy(&self.body),
+            within_ms: self.within_ms,
+            max_body: self.max_body,
+            app_request: self.app_request,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Method {
@@ -1180,7 +1198,22 @@ struct Live {
     person_quick_ms: Option<u64>,
     /// When the session's check (a `hello` at the active address) was last asked (C32).
     verify_asked_ms: Option<u64>,
+    /// C61: late answers with no stamp, each waiting for a check of its origin.
+    late: Vec<Late>,
+}
 
+/// C61: an answer that came after its origin's epoch moved, with no stamp to say which backend
+/// wrote it. Nothing of it is taken, and an app call's result is not given, until a check of
+/// that origin names our backend; a check that does not ends the call as not reached.
+struct Late {
+    origin: String,
+    /// The generation it came under: a sign-out since ends it as stopped.
+    generation: u64,
+    /// Its receipt, absorbed once the check names our backend.
+    seen: Option<Seen>,
+    /// An app call's number, and whether it was a deed written to the server (then "unsure",
+    /// never "not reached", if the check fails).
+    request: Option<(u64, bool)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1204,6 +1237,12 @@ struct Flight {
     /// secret) and a fresh check of that origin is owed first (C37). Sent when a check of that
     /// origin names its backend; failed with it.
     held: Option<(String, Ask)>,
+    /// C61: a copy of a pressed deed's ask handed to the app and not yet granted its write: if
+    /// the write is refused only because the epoch moved, it is held again with this copy.
+    /// Dropped at the grant.
+    unsent: Option<Ask>,
+    /// C61: how many times it was held again.
+    reheld: u8,
 }
 
 enum Purpose {
@@ -1252,6 +1291,17 @@ impl Purpose {
     /// A sign-out being told: the one ask the fence does not reach.
     fn parting(&self) -> bool {
         matches!(self, Purpose::Tell { .. } | Purpose::Verify { .. })
+    }
+
+    /// C61: a deed a person pressed and waits on: refused at its write only because the epoch
+    /// moved, it waits for the check again instead of failing.
+    fn holds_again(&self) -> bool {
+        match self {
+            Purpose::App { endpoint, .. } => !endpoint.sharing(),
+            Purpose::RecapNotice { accept, .. } => *accept,
+            Purpose::ChangePassword | Purpose::ForceOut { .. } => true,
+            _ => false,
+        }
     }
 }
 
@@ -1529,6 +1579,24 @@ impl Client {
         self.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.id == ask && flight.held.is_none()))
     }
 
+    /// C61: the machine still holds this app call: out, held for a check (again, after a write
+    /// refused because the epoch moved), or its late answer waiting for a check. Its result
+    /// comes as [`Do::AppResult`]; **a driver whose ask was refused at the write does not end
+    /// the call itself while this is true.**
+    pub fn app_call_waiting(&self, request: u64) -> bool {
+        self.live.as_ref().is_some_and(|live| {
+            live.flight.iter().any(|flight| matches!(flight.what, Purpose::App { request: asked, .. } if asked == request))
+                || live.late.iter().any(|late| late.request.is_some_and(|(asked, _)| asked == request))
+        })
+    }
+
+    /// C61: this app call's ask was granted its write and is not answered yet: given up on now,
+    /// whether the server did it is not known.
+    pub fn app_call_written(&self, request: u64) -> bool {
+        self.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.granted
+            && matches!(flight.what, Purpose::App { request: asked, .. } if asked == request)))
+    }
+
     fn seen(&self, origin: &str) -> Option<BackendId> {
         self.origin_state(origin)?.seen
     }
@@ -1648,6 +1716,7 @@ impl Client {
             recheck: recheck::Recheck::default(),
             person_quick_ms: None,
             verify_asked_ms: None,
+            late: Vec::new(),
         };
         if live.form.state != SignInState::Idle {
             live.form.words = words::sign_in(live.form.state, live.app.kind, 0);
@@ -1704,7 +1773,9 @@ impl Client {
             }
             Happened::AppCancelled { request } => {
                 if let Some(live) = self.live.as_mut() {
+                    // A call held again is gone with its caller: never written after it (C61).
                     live.flight.retain(|flight| !matches!(flight.what, Purpose::App { request: pending, .. } if pending == request));
+                    live.late.retain(|late| late.request.is_none_or(|(pending, _)| pending != request));
                 }
             }
             Happened::Recap(event) => self.recap_input(event, &mut out),

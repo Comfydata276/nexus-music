@@ -541,6 +541,23 @@ impl Client {
         }
     }
 
+    /// C61 (R2): an Accept refused at its write only because the epoch moved (`hold_again`
+    /// checked that): nothing of it was written. It is held as C53 holds a press made while
+    /// the server is not confirmed: the status is checked in the new epoch, and the Accept
+    /// goes only while it is the one the person saw the notice under; the hold's limit runs
+    /// from when it was asked. Says whether it was held.
+    pub(super) fn hold_accept_again(&mut self, ask: u64) -> bool {
+        let now = self.line_clock();
+        let Some(live) = self.live.as_mut() else { return false; };
+        let Some(index) = live.flight.iter().position(|flight| flight.id == ask && flight.held.is_none()) else { return false; };
+        let Purpose::RecapNotice { scope, accept: true } = live.flight[index].what else { return false; };
+        let Some((_, shown)) = live.recap.accept_out.take_if(|(out, _)| *out == scope) else { return false; };
+        live.flight.remove(index);
+        let at_ms = live.recap.asked_at.unwrap_or(now);
+        live.recap.accept_held = Some(HeldAccept { scope, shown, at_ms });
+        true
+    }
+
     /// C53: a hold may still be sent: within its limit, and the dialog on screen.
     fn recap_hold_live(&self, held: &HeldAccept) -> bool {
         self.line_clock() < held.at_ms.saturating_add(RECAP_HOLD_MS)
@@ -675,7 +692,7 @@ impl Client {
         let pressed = held.map(|held| held.shown).or(sent.map(|(_, shown)| shown));
         // Past its limit, or the dialog off screen, at the answer: not held (C53).
         let live_held = held.filter(|held| self.recap_hold_live(held));
-        let ended = self.read_recap_notice(scope, live_held, status, body, from, given, out);
+        let ended = self.read_recap_notice(scope, accept, live_held, status, body, from, given, out);
         let Some(shown) = pressed else { return; };
         let quiet = match ended {
             NoticeEnd::Yes | NoticeEnd::Sent | NoticeEnd::HeldAgain => true,
@@ -687,11 +704,15 @@ impl Client {
         }
     }
 
-    fn read_recap_notice(&mut self, scope: AppScope, held: Option<HeldAccept>, status: u16, body: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) -> NoticeEnd {
+    fn read_recap_notice(&mut self, scope: AppScope, accept: bool, held: Option<HeldAccept>, status: u16, body: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) -> NoticeEnd {
         let reply = outcome(account::read_reply::<NoticeStatus>(status, body));
         let Some(Outcome::Done(status, seen)) = self.common(reply, from, given, out) else { return NoticeEnd::Nothing; };
-        if !from.current || self.recap_authority().is_none_or(|(current, _)| current != scope)
-            || (seen.restore, seen.life) != (scope.restore, scope.life) { return NoticeEnd::Nothing; }
+        // C61 (C4): a yes that came after the epoch moved is taken only under the owner's rule
+        // (nothing is recorded without a known yes from that person, for that account, that
+        // life and that notice): see `late_recap_yes`. Anything else late stays as C53 has it.
+        let late_yes = !from.current && accept && self.late_recap_yes(scope, from, &status, &seen);
+        if !late_yes && (!from.current || self.recap_authority().is_none_or(|(current, _)| current != scope)
+            || (seen.restore, seen.life) != (scope.restore, scope.life)) { return NoticeEnd::Nothing; }
         let Some(live) = &mut self.live else { return NoticeEnd::Nothing; };
         let (accepted, version) = (status.version >= recap::NOTICE_VERSION, status.version);
         live.recap.status = Some((scope, status));
@@ -726,6 +747,20 @@ impl Client {
             }
             _ => NoticeEnd::Status(version),
         }
+    }
+
+    /// C61 (C4): a late answer to an Accept is a known yes only when the answer itself says
+    /// so for this person: stamped by the backend the Accept went to, its receipt naming this
+    /// account, this restore number and this life, its status naming exactly the notice
+    /// version the Accept carried, and the session the Accept was pressed under still the
+    /// present one. Any one of them not so: not taken, and the dialog says it was not sent.
+    fn late_recap_yes(&self, scope: AppScope, from: AnswerContext, status: &NoticeStatus, seen: &Seen) -> bool {
+        from.stamp == Some(scope.backend)
+            && seen.backend == scope.backend
+            && seen.account == scope.account
+            && (seen.restore, seen.life) == (scope.restore, scope.life)
+            && status.version == recap::NOTICE_VERSION
+            && self.app_session().is_some_and(|now| now.scope == scope)
     }
 
     pub(super) fn answered_recap_events(&mut self, scope: AppScope, batch: Upload, status: u16, body: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) {

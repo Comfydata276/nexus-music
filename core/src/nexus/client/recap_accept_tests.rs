@@ -926,3 +926,74 @@ fn the_row_goes_to_the_phone_with_the_status() {
     assert_eq!(sent["row"], "offered");
     assert_eq!(sent["row_words"], words::RECAP_ROW_OFFERED);
 }
+
+/// C61: another call out at the same time (the stats), answered with a 404 page: the origin's
+/// epoch moves and the server is no longer confirmed.
+fn another_answer_unreadable(rig: &mut Rig) {
+    let scope = rig.client.app_session().unwrap().scope;
+    let stats = account::encode(&ev::StatsRequest::summary(scope.head())).unwrap();
+    let other = ask_to(&feature_post(rig, 9, scope, ev::STATS_PATH, &stats), ev::STATS_PATH).id;
+    rig.after(100, answered(other, (404, b"<html><body>Not Found</body></html>".to_vec())));
+    assert!(!rig.client.active_confirmed());
+}
+
+/// The Accept press, sent: its ask.
+fn accept_sent(rig: &mut Rig) -> u64 {
+    let out = rig.after(1_000, accept());
+    notice_asks(&out).into_iter().find(|(_, accept)| *accept).expect("the Accept, sent").0
+}
+
+/// C61 (C4), under the owner's rule: nothing is recorded without a known yes from that person,
+/// for that account, that life and that notice. An Accept written before another call's answer
+/// could not be read, its yes coming late: taken only when stamped by our server and naming
+/// this account, this life and exactly this notice version; any one not so, the dialog does not
+/// say accepted, and says it was not sent (one more press).
+#[test]
+fn a_late_yes_is_taken_only_naming_this_account_this_life_and_this_notice() {
+    let version = ev::recap::NOTICE_VERSION;
+    for (case, reply, stamp, taken) in [
+        ("ours", notice_for(version, account(), 1), Some(backend()), true),
+        ("no stamp", notice_for(version, account(), 1), None, false),
+        ("another account", notice_for(version, AccountId::new(999).unwrap(), 1), Some(backend()), false),
+        ("an older life", notice_for(version, account(), 0), Some(backend()), false),
+        ("an older notice", notice_for(version - 1, account(), 1), Some(backend()), false),
+    ] {
+        assert!(account::read_reply::<ev::recap::NoticeStatus>(reply.0, &reply.1).is_ok(), "{case}: a readable answer");
+        let mut rig = offered(0);
+        let sent = accept_sent(&mut rig);
+        assert!(rig.client.grant_ask(sent, rig.now), "{case}: written");
+        another_answer_unreadable(&mut rig);
+        rig.after(100, Happened::Answered { ask: sent, status: reply.0, body: AnswerBody::new(reply.1).with_backend(stamp) });
+        let view = rig.view();
+        assert_eq!(view.confirmed, taken, "{case}");
+        if taken {
+            assert!(view.notice.is_none() && !view.unreachable, "{case}");
+        } else {
+            assert!(view.notice.is_some() && view.unreachable && !view.accepting, "{case}: not accepted, and said so");
+        }
+    }
+}
+
+/// C61 (R2): an Accept not yet written when another call's answer could not be read is not
+/// failed at once: it is held as C53 holds a press made while the server is not confirmed. The
+/// server checked, the status checked in the new epoch, then the Accept goes, once.
+#[test]
+fn an_accept_not_yet_written_is_held_and_goes_once_the_server_is_checked() {
+    let mut rig = offered(0);
+    let sent = accept_sent(&mut rig);
+    another_answer_unreadable(&mut rig);
+    assert!(!rig.client.grant_ask(sent, rig.now), "refused at the write: the epoch moved");
+    assert!(rig.view().accepting, "still accepting, not failed");
+    let out = rig.after(1_500, Happened::AskCancelled { ask: sent });
+    assert!(rig.view().accepting && !rig.view().unreachable);
+    assert_eq!(accepts(&out), 0, "nothing sent before the server is checked");
+    let hello = ask_to(&out, proto::HELLO).id;
+    let out = rig.after(200, answered(hello, recap_hello()));
+    let status = check(&out);
+    let out = rig.after(200, answered(status, recap_notice(0, 1)));
+    let found = notice_asks(&out);
+    assert!(matches!(found.as_slice(), [(_, true)]), "the held Accept, sent once: {found:?}");
+    assert!(!rig.view().confirmed, "not before the server's yes");
+    rig.after(200, answered(found[0].0, recap_notice(ev::recap::NOTICE_VERSION, 1)));
+    assert!(rig.view().confirmed);
+}

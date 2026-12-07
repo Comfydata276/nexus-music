@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{self, NotAllowed, Password, Reply, Stamp};
-use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, stats};
+use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, Settled, StatsPage, StatsRequest, stats};
 use nexus_core::nexus::requests::TransportError;
 use slint::ComponentHandle;
 
@@ -20,6 +20,12 @@ enum Error {
     MissingRevision,
     AlreadyDeleted,
     Invalid,
+    /// C61 (R5): the delete went out, its answer could not be read, and the server, read again
+    /// within core's bound, still shows the history: said as what was seen.
+    NotYet,
+    /// C61 (R5): the delete went out, its answer could not be read, and the server could not
+    /// be asked whether it was done.
+    Unconfirmed,
 }
 
 impl From<TransportError> for Error {
@@ -49,7 +55,9 @@ impl Error {
             Self::Refused(account::Refusal::NotSignedIn(_)) | Self::Transport(TransportError::Stopped) => {
                 "Sign in again or turn off Offline mode to continue.".into()
             }
-            Self::Transport(TransportError::Unreachable) => "Couldn't reach your Nexus server.".into(),
+            Self::Transport(TransportError::Unreachable) => stats::NOT_DELETED_UNREACHABLE.into(),
+            Self::NotYet => stats::NOT_DELETED_YET.into(),
+            Self::Transport(TransportError::Unconfirmed) | Self::Unconfirmed => stats::DELETE_UNCONFIRMED.into(),
             Self::MissingRevision => "This Nexus server didn't provide the account revision needed to delete history.".into(),
             Self::AlreadyDeleted => "Your listening history was already deleted.".into(),
             Self::Invalid | Self::Refused(_) => "Your Nexus server couldn't complete this action. Try again.".into(),
@@ -365,7 +373,8 @@ fn start_delete(window: &ui::MainWindow, password: Password) {
         let result = delete(context, password);
         post(move |ctl| {
             let now = calls::current().filter(|now| now.same_session(context));
-            let confirmed = matches!((&result, now), (Ok(life), Some(now)) if now.life == *life);
+            // The life the server named is in place (or a later one): done, as on the good path.
+            let confirmed = matches!((&result, now), (Ok(life), Some(now)) if now.life >= *life);
             if confirmed {
                 ctl.clear_listening_history();
                 if let Some(Route::Stats(period)) = ctl.current_route() {
@@ -383,6 +392,8 @@ fn start_delete(window: &ui::MainWindow, password: Password) {
             if let Err(error) = result {
                 pane.set_result(error.words().into());
             } else {
+                // C61 (R1): the server said it was done; never closed without a word.
+                ctl.toast(stats::DELETED);
                 dismiss(&ctl.ui);
             }
         });
@@ -407,8 +418,33 @@ fn delete(context: Context, password: Password) -> Result<u64, Error> {
     let body = zeroize::Zeroizing::new(grant.body);
     let command = deletion.spend(grant.status, &body)?;
     drop(body);
-    let answer = calls::post(context, account::DELETE_LISTENING_DATA, command.bytes())?;
+    let answer = match calls::post(context, account::DELETE_LISTENING_DATA, command.bytes()) {
+        // C61 (R5): written, and its answer could not be read: the server is asked.
+        Err(TransportError::Unconfirmed) => return settle(context, &deletion),
+        answer => answer?,
+    };
     Ok(deletion.confirmed_life(answer.status, &answer.body)?)
+}
+
+/// C61 (R5): the delete's answer could not be read. The stats are read again (core holds each
+/// ask for its check of the server first); the account's life says whether it was done. Done:
+/// the new life, which core has taken from that same answer. The old life: read again within
+/// core's bound, then "nothing deleted yet" (what was seen). Not asked, or not readable: it
+/// could not be confirmed. Never a guess. Runs on the delete's own worker thread.
+fn settle(context: Context, deletion: &HistoryDeletion) -> Result<u64, Error> {
+    let ask = account::encode(&StatsRequest::summary(context.head())).map_err(|_| Error::Unconfirmed)?;
+    let mut read = 1;
+    loop {
+        let answer = calls::post(context, events::STATS_PATH, ask.bytes()).map_err(|_| Error::Unconfirmed)?;
+        match deletion.settle(read, answer.status, &answer.body) {
+            Ok(Settled::Deleted(life)) => return Ok(life),
+            // Core's bound: a few reads a moment apart before anything is said.
+            Ok(Settled::ReadAgain { after_ms }) => std::thread::sleep(Duration::from_millis(after_ms)),
+            Ok(Settled::NotYet) => return Err(Error::NotYet),
+            Err(_) => return Err(Error::Unconfirmed),
+        }
+        read += 1;
+    }
 }
 
 #[cfg(test)]

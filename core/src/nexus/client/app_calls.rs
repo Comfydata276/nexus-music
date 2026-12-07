@@ -58,6 +58,10 @@ pub enum AppResult {
     NotAvailable,
     /// This run has yet to verify the hello for the session's backend.
     HelloPending,
+    /// C61: a deed that changes data for good was written to the server, and its answer could
+    /// not be read, or never came. Whether it was done is not known: the app asks the server
+    /// (for a delete, the life tells), and never says done or not done on a guess.
+    Unsure,
 }
 
 #[derive(Clone, Copy)]
@@ -173,6 +177,12 @@ impl Endpoint {
 
     pub(super) fn life_bound(self) -> bool {
         matches!(self, Self::Grant | Self::Delete | Self::Sharing(_))
+    }
+
+    /// C61: once written, it may have changed data for good whatever came back: an answer
+    /// that cannot be read, or none, is [`AppResult::Unsure`], not "not reached".
+    pub(super) fn written_deed(self) -> bool {
+        matches!(self, Self::Delete)
     }
 }
 
@@ -298,6 +308,8 @@ impl Client {
         match self.common(answer, from, given, out) {
             None => AppResult::Stopped,
             Some(_) if !scoped || account_off => AppResult::Stopped,
+            // C61 (R5): the delete went out and its answer cannot be read: it may be done.
+            Some(Outcome::Nothing) if endpoint.written_deed() => AppResult::Unsure,
             Some(Outcome::Nothing) => AppResult::Invalid,
             Some(_) => AppResult::Checked,
         }

@@ -1873,7 +1873,14 @@ fn dispatch(ask: Ask) {
             Err(call::Unsent::Refused) => {
                 REFUSED_AT_SEND.fetch_add(1, Ordering::SeqCst);
                 note(format_args!("ask {id} refused at the send"));
-                stopped();
+                // C61: refused only because the epoch moved, the machine holds the call again
+                // for its check and answers it itself; it is not ended here.
+                tell(Happened::AskCancelled { ask: id });
+                if let Some(request) = app_request
+                    && !machine().client.app_call_waiting(request)
+                {
+                    app_calls::finish(request, core::AppResult::Stopped);
+                }
             }
             Err(call::Unsent::Failed(how)) => {
                 if registered() {

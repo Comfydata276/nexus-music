@@ -157,6 +157,27 @@ pub enum HistoryDeleteError {
     Refused(account::Refusal),
 }
 
+/// C61 (R5): how many times the stats are read after a delete whose answer could not be read,
+/// while the life has not moved, before anything is said; and the gap between two reads. A
+/// proxy may give up on the delete while the backend is still doing it, so one read showing the
+/// old life is not yet a fact: the bound gives it a few seconds to land.
+pub const SETTLE_READS: u32 = 3;
+pub const SETTLE_GAP_MS: u64 = 2_000;
+
+/// C61 (R5): what the server's own figures say of a delete whose answer could not be read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// The account's life moved past the one the delete was made under: it was done, and this
+    /// is the life now.
+    Deleted(u64),
+    /// The life is still the one the delete was made under, and core's bound allows another
+    /// read: read the stats again after this long, and say nothing yet.
+    ReadAgain { after_ms: u64 },
+    /// Still the same life at the last read the bound allows: the server shows nothing deleted
+    /// yet. Said as what was seen ([`stats::NOT_DELETED_YET`]), never as "nothing was deleted".
+    NotYet,
+}
+
 impl From<BadMessage> for HistoryDeleteError {
     fn from(_: BadMessage) -> Self {
         Self::Invalid
@@ -202,6 +223,25 @@ impl HistoryDeletion {
     pub fn confirmed_life(&self, status: u16, body: &[u8]) -> Result<u64, HistoryDeleteError> {
         match account::read_reply::<account::SignedOut>(status, body)? {
             Reply::Done { receipt, .. } if self.owns(&receipt.stamp) && receipt.stamp.life > self.life => Ok(receipt.stamp.life),
+            Reply::Refused(reason) => Err(HistoryDeleteError::Refused(reason)),
+            _ => Err(HistoryDeleteError::Invalid),
+        }
+    }
+
+    /// C61 (R5): the delete was written and its answer could not be read (the app call's result
+    /// was "unsure"). The app reads the stats again through the same session, and passes each
+    /// answer here with its read number (1 for the first). The account's life tells: moved past
+    /// the one the delete was made under, it was done. The same: read again, up to
+    /// [`SETTLE_READS`] reads [`SETTLE_GAP_MS`] apart, then "nothing deleted yet". Any other
+    /// answer settles nothing, and the app says it could not be confirmed.
+    pub fn settle(&self, read: u32, status: u16, body: &[u8]) -> Result<Settled, HistoryDeleteError> {
+        match read_stats_reply(status, body)? {
+            Reply::Done { receipt, .. } if self.owns(&receipt.stamp) && receipt.stamp.life > self.life => {
+                Ok(Settled::Deleted(receipt.stamp.life))
+            }
+            Reply::Done { receipt, .. } if self.owns(&receipt.stamp) && receipt.stamp.life == self.life => {
+                Ok(if read < SETTLE_READS { Settled::ReadAgain { after_ms: SETTLE_GAP_MS } } else { Settled::NotYet })
+            }
             Reply::Refused(reason) => Err(HistoryDeleteError::Refused(reason)),
             _ => Err(HistoryDeleteError::Invalid),
         }

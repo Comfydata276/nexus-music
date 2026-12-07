@@ -185,6 +185,8 @@ pub(super) fn finish(request: u64, result: AppResult) {
     let result = match (result, answer) {
         (AppResult::Checked, Some(answer)) => Ok(answer),
         (AppResult::Stopped, _) => Err(TransportError::Stopped),
+        // C61: written, and no answer could be read: the caller asks the server.
+        (AppResult::Unsure, _) => Err(TransportError::Unconfirmed),
         _ => Err(TransportError::Unreachable),
     };
     let _ = done.send(result);
@@ -212,8 +214,16 @@ fn post(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBoo
         }),
         Err(_) => {
             pending().remove(&request);
+            // C61: given up on after its write: whether it was done is not known.
+            let written = machine().client.app_call_written(request);
             tell(Happened::AppCancelled { request });
-            Err(if app_nexus_calls::active(context) { TransportError::Unreachable } else { TransportError::Stopped })
+            Err(if written {
+                TransportError::Unconfirmed
+            } else if app_nexus_calls::active(context) {
+                TransportError::Unreachable
+            } else {
+                TransportError::Stopped
+            })
         }
     }
 }

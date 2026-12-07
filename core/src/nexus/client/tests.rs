@@ -3429,6 +3429,9 @@ fn feature_post_and_completion_use_the_existing_json_entry() {
 #[path = "sharing_tests.rs"]
 mod sharing;
 
+#[path = "deed_tests.rs"]
+mod deeds;
+
 #[test]
 fn password_confirmation_is_live_and_requires_a_nonempty_exact_match() {
     use words::PasswordConfirmation as Confirmation;

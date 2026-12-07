@@ -490,7 +490,10 @@ impl Search {
                     self.covered[2] += 1;
                     self.check(self.rig.shown().password.state == PasswordState::Changed, "M1 carried-out password reply survives boundary");
                 }
-                Call::App(request) => self.check(app_result(&out, request) == Some(AppResult::Checked), "M1 carried-out app reply survives boundary"),
+                // C61 (C2): with no stamp, the result waits for a check of the origin, and is
+                // still held for it; stamped by ours, it is given at once.
+                Call::App(request) => self.check(app_result(&out, request) == Some(AppResult::Checked)
+                    || (stamp.is_none() && self.rig.client.app_call_waiting(request)), "M1 carried-out app reply survives boundary"),
                 _ => {}
             }
         }
