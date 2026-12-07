@@ -5,9 +5,11 @@
 //! and moves the lists last. It removes the record only once the move is settled: the setting
 //! names the folder the downloads are all in. A start that finds a record looks at where each
 //! of its files is now ([`Found`]) and [`decide`]s: finish the move, put it back, or leave the
-//! record (nothing can be done yet). While a record is not settled, the account's downloads
-//! [`Standing`] holds back what would change their list. Nothing here touches a file: the app
-//! does what the decision says, and removes the record after.
+//! record (nothing can be done yet). **A move is finished only when the list it carries has
+//! been found**: no list anywhere is never taken for nothing to carry. While a record is not
+//! settled, the account's downloads [`Standing`] holds back what would change their list, and
+//! the person may [`give_up`] the move instead of waiting. Nothing here touches a file: the
+//! app does what the decision says, and removes the record after.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,11 +28,9 @@ pub struct Record {
     pub previous: Option<String>,
     pub previous_shown: String,
     /// The files of the move, in the order they move (the songs, then the lists), with the
-    /// length each had as the move began.
+    /// length each had as the move began. (What the person has been told is kept beside it,
+    /// by reason: [`Why::key`].)
     pub files: Vec<Moving>,
-    /// The person has been told the move couldn't be settled (said once).
-    #[serde(default)]
-    pub told: bool,
 }
 
 /// One file of a move.
@@ -87,12 +87,13 @@ pub enum Side {
 
 /// What a start knows of a record: which folder the setting names; whether the record's
 /// folders are the ones its settings make (`to` the chosen folder's, `from` the one before's);
-/// which folder can't be read, if one can't; and where each file is now, in the record's order.
+/// which folders can't be read (none, one or both); and where each file is now, in the
+/// record's order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Look {
     pub setting: Setting,
     pub agrees: bool,
-    pub unreadable: Option<Side>,
+    pub unreadable: Vec<Side>,
     pub found: Vec<(String, Found)>,
 }
 
@@ -115,13 +116,16 @@ pub enum Decision {
     /// Move `moves` back into the old folder (the lists last); the setting names the old
     /// folder (as it does); then the record goes. What isn't the app's is left as it is.
     PutBack { moves: Vec<String>, because: Because },
-    /// Nothing is to be done but the record go: it is a past one's (the setting has left
-    /// both folders), or nothing had moved (each file is where the setting says).
+    /// Nothing is to be done but the record go: nothing had moved (each file is where the
+    /// setting says, the lists among them).
     Forget,
-    /// The record's folders aren't the ones the settings make: nothing is moved or removed,
-    /// and the record is set aside (said once).
+    /// The record's folders aren't the ones the settings make, or the setting names neither
+    /// (the settings lost meanwhile): nothing is moved or removed, and the record is set aside
+    /// (said once).
     Disagrees,
-    /// A folder can't be read (a drive not plugged in): the record stays for the next start.
+    /// A folder can't be read (a drive not plugged in), or the list the move carries is in
+    /// neither folder (the old folder made again empty, or its drive letter now another
+    /// card's): the record stays for the next start. The side named is the one to wait for.
     Wait(Side),
 }
 
@@ -139,14 +143,17 @@ pub fn lists_last(mut names: Vec<String>) -> Vec<String> {
 
 /// The decision, from what the start knows of the record.
 pub fn decide(look: &Look) -> Decision {
-    if look.setting == Setting::Other {
-        return Decision::Forget;
-    }
-    if !look.agrees {
+    if look.setting == Setting::Other || !look.agrees {
         return Decision::Disagrees;
     }
-    if let Some(side) = look.unreadable {
-        return Decision::Wait(side);
+    if let Some(side) = look.unreadable.first() {
+        return Decision::Wait(*side);
+    }
+    // The list the move carries goes last: until it arrives it is in the old folder. In
+    // neither, the old folder isn't the one the move left (C57-3 X1): nothing is finished,
+    // put back or forgotten on it.
+    if look.found.iter().any(|(name, at)| is_list(name) && *at == Found::Neither) {
+        return Decision::Wait(Side::From);
     }
     let names = |want: &dyn Fn(Found) -> bool| -> Vec<String> {
         lists_last(look.found.iter().filter(|(_, at)| want(*at)).map(|(name, _)| name.clone()).collect())
@@ -194,6 +201,36 @@ pub enum Why {
     Stuck { back: Option<String>, count: usize },
     /// Every file is in the new folder, but the setting naming it couldn't be saved.
     Unsaved,
+    /// The record is there and can't be read (cut short, or held by another program): which
+    /// move it is isn't known.
+    RecordUnread,
+}
+
+impl Why {
+    /// What the person was told, kept beside the record: told once for each reason, and again
+    /// only when the reason changes (C57-3 X3). The count of stuck files isn't a new reason.
+    pub fn key(&self) -> String {
+        match self {
+            Why::Unreachable { folder } => format!("unreachable {folder}"),
+            Why::Stuck { back: None, .. } => "stuck forward".into(),
+            Why::Stuck { back: Some(_), .. } => "stuck back".into(),
+            Why::Unsaved => "unsaved".into(),
+            Why::RecordUnread => "record unread".into(),
+        }
+    }
+
+    /// Whether to tell it, `told` the key of what was told last (if anything).
+    pub fn to_tell(&self, told: Option<&str>) -> bool {
+        told != Some(self.key().as_str())
+    }
+}
+
+/// Whether a start that goes to finish (or put back) a stopped move says so: not when what was
+/// told last is that its files stick (or its setting can't be saved), which this start most
+/// likely meets again. Then nothing is said unless it ends otherwise: finished, or stuck
+/// for another reason.
+pub fn says_finishing(told: Option<&str>) -> bool {
+    !matches!(told, Some(key) if key.starts_with("stuck") || key == "unsaved")
 }
 
 /// What is asked of the downloads.
@@ -214,7 +251,8 @@ impl Standing {
     /// or being finished, nothing that would write the list goes ahead: the list in the
     /// folder the setting names may be the shorter one, and the songs already moved would
     /// lose their entries (or be downloaded again). And a move never begins over another's
-    /// record.
+    /// record. (Another move asked for while one is unsettled is offered the way out instead,
+    /// `give_up`, when it can be taken.)
     pub fn refuses(&self, asked: Asked) -> Option<String> {
         match (self, asked) {
             (Standing::Settled, _) => None,
@@ -222,13 +260,18 @@ impl Standing {
                 Some(format!("Your downloads are still being moved to {chosen}. Choose the folder again when that's done."))
             }
             (Standing::Finishing { chosen }, _) => Some(format!("Your downloads are being moved to {chosen}. Try again when that's done.")),
+            (Standing::Unsettled { why: Why::RecordUnread, .. }, Asked::Move) => Some(
+                "The note of an unfinished move of your downloads can't be read, so nothing was moved. It is tried again when the app next starts.".into(),
+            ),
+            (Standing::Unsettled { why: Why::RecordUnread, .. }, _) => Some(
+                "Downloading and removing downloads wait: the note of an unfinished move of your downloads can't be read. It can be given up under Settings, Storage.".into(),
+            ),
             (Standing::Unsettled { chosen, why }, Asked::Move) => Some(format!(
                 "An earlier move of your downloads to {chosen} isn't finished yet, so nothing was moved. {}",
                 why.when()
             )),
-            (Standing::Unsettled { chosen, why }, _) => Some(format!(
-                "Downloading and removing downloads wait until the earlier move of your downloads to {chosen} is finished. {}",
-                why.when()
+            (Standing::Unsettled { chosen, .. }, _) => Some(format!(
+                "Downloading and removing downloads wait until your downloads' move to {chosen} is finished, or given up under Settings, Storage."
             )),
         }
     }
@@ -238,9 +281,10 @@ impl Standing {
         *self == Standing::Settled
     }
 
-    /// What the person is told, once, of a move the start couldn't settle. Short enough for a
-    /// toast's three lines with folders of a usual length: what is the matter, and when the
-    /// move is settled (what waits meanwhile is said when it is asked for).
+    /// What the person is told, once for each reason, of a move the start couldn't settle.
+    /// Short enough for a toast's three lines with folders of a usual length: what is the
+    /// matter, and when the move is settled (what waits meanwhile is said when it is asked
+    /// for, and the way out on Settings, Storage).
     pub fn told(&self) -> Option<String> {
         let Standing::Unsettled { chosen, why } = self else { return None };
         Some(match why {
@@ -259,7 +303,37 @@ impl Standing {
                 "Your downloads are all in {chosen}, but the setting that keeps them there couldn't be saved. {}",
                 why.when()
             ),
+            Why::RecordUnread => {
+                "The note of an unfinished move of your downloads can't be read, so downloading and removing downloads wait. It is tried again when the app next starts.".into()
+            }
         })
+    }
+
+    /// Settings, Storage's line for the downloads (C57-3 X5), `shown` what the list in hand
+    /// comes to ("9 songs, 30 MB", or empty for none): while a move is unfinished, said with
+    /// it, never a bare "Nothing downloaded". `None`: the plain line.
+    pub fn storage(&self, shown: &str) -> Option<String> {
+        let shown = if shown.is_empty() { "none shown" } else { shown };
+        match self {
+            Standing::Settled => None,
+            Standing::Finishing { chosen } => Some(format!("Being moved to {chosen}: {shown} so far")),
+            Standing::Unsettled { why: Why::RecordUnread, .. } => {
+                Some(format!("{shown} while the note of an unfinished move can't be read (Change gives the move up)"))
+            }
+            Standing::Unsettled { chosen, .. } => {
+                Some(format!("{shown} while the move to {chosen} is unfinished (Change gives it up)"))
+            }
+        }
+    }
+}
+
+impl Why {
+    /// When it is tried again: at a start, not before.
+    fn when(&self) -> String {
+        match self {
+            Why::Unreachable { folder } => format!("The move is finished when the app next starts with {folder} there."),
+            Why::Stuck { .. } | Why::Unsaved | Why::RecordUnread => "It is tried again when the app next starts.".to_string(),
+        }
     }
 }
 
@@ -278,14 +352,95 @@ impl Because {
     }
 }
 
-impl Why {
-    /// When it is tried again: at a start, not before.
-    fn when(&self) -> String {
-        match self {
-            Why::Unreachable { folder } => format!("The move is finished when the app next starts with {folder} there."),
-            Why::Stuck { .. } | Why::Unsaved => "It is tried again when the app next starts.".to_string(),
-        }
+/// What giving up an unsettled move leaves (C57-3 X2): the folder the downloads are kept in
+/// from then on, and how many of the move's songs stay listed as downloaded there (the list
+/// is found there, and so is the song's file) and how many don't (left where they are, in the
+/// other folder or nowhere: never deleted, and downloadable again).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GivingUp {
+    pub keep: Side,
+    pub listed: usize,
+    pub unlisted: usize,
+}
+
+/// What giving up `look`'s move leaves, or `None` when neither folder can be read (there is
+/// nowhere to keep them; the person is told the move waits). Kept: the folder the list is
+/// found in (the old first); with no list found, the new folder if it can be read (the moved
+/// songs are there), else the old.
+pub fn give_up(look: &Look) -> Option<GivingUp> {
+    let readable = |side: Side| !look.unreadable.contains(&side);
+    let is_index = |name: &str| is_list(name) && name.starts_with("index");
+    let list_at = |side: Side| {
+        look.found.iter().any(|(name, at)| {
+            is_index(name)
+                && match side {
+                    Side::From => matches!(at, Found::From | Found::Both { .. }),
+                    Side::To => matches!(at, Found::To | Found::Both { .. } | Found::Theirs),
+                }
+        })
+    };
+    let keep = if readable(Side::From) && list_at(Side::From) {
+        Side::From
+    } else if readable(Side::To) && list_at(Side::To) {
+        Side::To
+    } else if readable(Side::To) {
+        Side::To
+    } else if readable(Side::From) {
+        Side::From
+    } else {
+        return None;
+    };
+    let songs: Vec<Found> = look.found.iter().filter(|(name, _)| !is_list(name)).map(|(_, at)| *at).collect();
+    // What the app then lists: each song of the list whose file (of that name) is in the folder.
+    let there = |at: &Found| match keep {
+        Side::From => matches!(at, Found::From | Found::Both { .. }),
+        Side::To => matches!(at, Found::To | Found::Both { .. } | Found::Theirs),
+    };
+    let listed = if list_at(keep) { songs.iter().filter(|at| there(at)).count() } else { 0 };
+    Some(GivingUp { keep, listed, unlisted: songs.len() - listed })
+}
+
+/// "1 song", "2 songs".
+fn songs(count: usize) -> String {
+    if count == 1 { "1 song".into() } else { format!("{count} songs") }
+}
+
+impl GivingUp {
+    /// What will then be true, in the confirmation (built from what the app does): `from` and
+    /// `chosen` the move's folders as the person had and chose them.
+    pub fn said(&self, from: &str, chosen: &str) -> String {
+        let (kept, other) = match self.keep {
+            Side::From => (from, chosen),
+            Side::To => (chosen, from),
+        };
+        let listed = match self.listed {
+            0 => format!("Your downloads are kept in {kept}, and no song stays listed as downloaded."),
+            n => format!("Your downloads are kept in {kept}, and the {} there stay listed as downloaded.", songs(n)),
+        };
+        let unlisted = match (self.unlisted, self.keep) {
+            (0, _) => String::new(),
+            (n, Side::From) => format!(
+                " The {} already moved to {other} are left there and not deleted, but are no longer listed as downloaded (you can download them again).",
+                songs(n)
+            ),
+            (n, Side::To) => format!(
+                " The {} still in {other} are left there and not deleted, but are no longer listed as downloaded (you can download them again).",
+                songs(n)
+            ),
+        };
+        format!("{listed}{unlisted}")
     }
+}
+
+/// The same for a record that can't be read: the downloads stay in `kept` (the folder the
+/// setting names), the `listed` songs found there stay listed, and any the move had taken
+/// elsewhere aren't known by name.
+pub fn give_up_unread(listed: usize, kept: &str) -> String {
+    let listed = match listed {
+        0 => format!("Your downloads are kept in {kept}, and no song stays listed as downloaded."),
+        n => format!("Your downloads are kept in {kept}, and the {} there stay listed as downloaded.", songs(n)),
+    };
+    format!("{listed} Any the move had already taken to another folder are left there and not deleted, but are no longer listed as downloaded (you can download them again).")
 }
 
 #[cfg(test)]
@@ -301,7 +456,7 @@ mod tests {
     }
 
     fn look(setting: Setting, found: &[(&str, Found)]) -> Look {
-        Look { setting, agrees: true, unreadable: None, found: at(found) }
+        Look { setting, agrees: true, unreadable: vec![], found: at(found) }
     }
 
     #[test]
@@ -382,14 +537,92 @@ mod tests {
         assert_eq!(decide(&both), Decision::Disagrees);
     }
 
+    /// NOTE-6: a setting that names neither folder (the settings lost meanwhile) is said, as a
+    /// record that disagrees is, never forgotten in silence; a folder that can't be read waits.
     #[test]
-    fn a_record_the_setting_has_left_is_forgotten_and_one_that_cant_be_read_waits() {
-        assert_eq!(decide(&look(Setting::Other, &[("a.flac", Found::To)])), Decision::Forget);
+    fn a_record_the_setting_names_neither_folder_of_is_set_aside_and_one_that_cant_be_read_waits() {
+        assert_eq!(decide(&look(Setting::Other, &[("a.flac", Found::To)])), Decision::Disagrees);
         let mut wait = look(Setting::From, &[("a.flac", Found::To)]);
-        wait.unreadable = Some(Side::To);
+        wait.unreadable = vec![Side::To];
         assert_eq!(decide(&wait), Decision::Wait(Side::To));
-        wait.unreadable = Some(Side::From);
+        wait.unreadable = vec![Side::From];
         assert_eq!(decide(&wait), Decision::Wait(Side::From));
+        wait.unreadable = vec![Side::From, Side::To];
+        assert_eq!(decide(&wait), Decision::Wait(Side::From));
+    }
+
+    /// X1 (MUST-1): the old folder made again empty, or another card at its drive letter: the
+    /// songs moved are in the new folder, the rest and the list in neither. Nothing is finished
+    /// (or forgotten) on that: the move waits for the old folder.
+    #[test]
+    fn a_move_whose_list_is_in_neither_folder_waits_for_the_old_one() {
+        let found = [("a.flac", Found::To), ("b.flac", Found::Neither), ("collections-a.json", Found::Neither), ("index-a.json", Found::Neither)];
+        assert_eq!(decide(&look(Setting::From, &found)), Decision::Wait(Side::From));
+        // Nothing moved and no list either: not forgotten.
+        let none = [("b.flac", Found::Neither), ("index-a.json", Found::Neither)];
+        assert_eq!(decide(&look(Setting::From, &none)), Decision::Wait(Side::From));
+        // The list found (in the new folder: all moved, the setting not saved): finished.
+        let moved = [("a.flac", Found::To), ("index-a.json", Found::To)];
+        assert_eq!(decide(&look(Setting::From, &moved)), Decision::Finish { moves: vec![], drop_from: vec![] });
+    }
+
+    /// X3 (SHOULD-2): told once for each reason, again only when the reason changes; a start
+    /// that has told the files stick doesn't say "Finishing" each time.
+    #[test]
+    fn told_once_for_each_reason() {
+        let gone = Why::Unreachable { folder: "E:\\Music".into() };
+        assert!(gone.to_tell(None));
+        assert!(!gone.to_tell(Some(&gone.key())), "never again for the same reason");
+        let stuck = Why::Stuck { back: None, count: 2 };
+        assert!(stuck.to_tell(Some(&gone.key())), "the drive came back and a file stuck: said");
+        assert!(!Why::Stuck { back: None, count: 3 }.to_tell(Some(&stuck.key())), "the count isn't a new reason");
+        assert!(Why::Unreachable { folder: "D:\\Old".into() }.to_tell(Some(&gone.key())), "the other folder now: said");
+        assert!(Why::Stuck { back: Some("D:\\Old".into()), count: 1 }.to_tell(Some(&stuck.key())));
+        assert!(says_finishing(None) && says_finishing(Some(&gone.key())));
+        assert!(!says_finishing(Some(&stuck.key())) && !says_finishing(Some(&Why::Unsaved.key())));
+    }
+
+    /// X2 (SHOULD-1): giving up keeps the folder the list is in, lists the songs whose files
+    /// are there and says how many aren't; nowhere to keep them, it isn't offered.
+    #[test]
+    fn giving_up_keeps_the_folder_the_list_is_in_and_says_what_stays_listed() {
+        // The new folder gone: the old one, with its list, is kept; 2 moved songs unlisted.
+        let mut gone_new = look(Setting::From, &[("a.flac", Found::Neither), ("b.flac", Found::Neither), ("c.flac", Found::From), ("index-a.json", Found::From)]);
+        gone_new.unreadable = vec![Side::To];
+        let left = give_up(&gone_new).unwrap();
+        assert_eq!(left, GivingUp { keep: Side::From, listed: 1, unlisted: 2 });
+        let said = left.said("C:\\Downloads", "E:\\Music");
+        assert!(said.contains("kept in C:\\Downloads") && said.contains("the 1 song there stay listed"), "{said}");
+        assert!(said.contains("The 2 songs already moved to E:\\Music are left there and not deleted") && said.contains("no longer listed as downloaded"), "{said}");
+        // The old folder gone: the new one is kept, its songs unlisted (the list was in the old).
+        let mut gone_old = look(Setting::From, &[("a.flac", Found::To), ("b.flac", Found::Neither), ("index-a.json", Found::Neither)]);
+        gone_old.unreadable = vec![Side::From];
+        assert_eq!(give_up(&gone_old), Some(GivingUp { keep: Side::To, listed: 0, unlisted: 2 }));
+        assert!(give_up(&gone_old).unwrap().said("C:\\Downloads", "E:\\Music").contains("still in C:\\Downloads are left there"));
+        // All moved, the setting not saved: the new folder, everything listed.
+        let unsaved = look(Setting::From, &[("a.flac", Found::To), ("index-a.json", Found::To)]);
+        assert_eq!(give_up(&unsaved), Some(GivingUp { keep: Side::To, listed: 1, unlisted: 0 }));
+        // Neither can be read: not offered.
+        gone_old.unreadable = vec![Side::From, Side::To];
+        assert_eq!(give_up(&gone_old), None);
+        assert!(give_up_unread(3, "C:\\Downloads").contains("the 3 songs there stay listed"));
+    }
+
+    /// X4, X5: a record that can't be read holds as an unreachable folder does, said once;
+    /// Storage never says a bare "Nothing downloaded" while a move is unfinished.
+    #[test]
+    fn an_unread_record_holds_and_storage_says_the_move_is_unfinished() {
+        let unread = Standing::Unsettled { chosen: String::new(), why: Why::RecordUnread };
+        assert!(!unread.may_write_list());
+        for asked in [Asked::Download, Asked::Removal, Asked::Keep, Asked::Move] {
+            assert!(unread.refuses(asked).unwrap().contains("can't be read"), "{asked:?}");
+        }
+        assert!(unread.told().unwrap().contains("can't be read"));
+        let wait = Standing::Unsettled { chosen: "E:\\Music".into(), why: Why::Unreachable { folder: "E:\\Music".into() } };
+        let line = wait.storage("").unwrap();
+        assert!(line.contains("none shown while the move to E:\\Music is unfinished") && !line.contains("Nothing downloaded"), "{line}");
+        assert!(wait.storage("9 songs, 30 MB").unwrap().starts_with("9 songs, 30 MB while"));
+        assert_eq!(Standing::Settled.storage("9 songs, 30 MB"), None);
     }
 
     /// W3 (NOTE-3): the forward loop stops at the first file that can't move; the lists,
@@ -434,6 +667,9 @@ mod tests {
             }
         }
         assert!(Standing::Settled.may_write_list());
+        // Each fits a toast's three lines with folders of a usual length, and names the way out.
+        let said = stuck.refuses(Asked::Download).unwrap();
+        assert!(said.len() < 200 && said.contains("given up under Settings, Storage"), "{said}");
         for asked in [Asked::Download, Asked::Removal, Asked::Keep, Asked::Move] {
             assert_eq!(Standing::Settled.refuses(asked), None);
         }
@@ -463,7 +699,7 @@ mod tests {
     fn the_record_reads_back_as_written() {
         let record = Record {
             account: "x".into(), from: "/a".into(), to: "/b/x".into(), chosen: "/b".into(), previous: None, previous_shown: "/a".into(),
-            files: vec![Moving { name: "a.flac".into(), length: 3 }], told: false,
+            files: vec![Moving { name: "a.flac".into(), length: 3 }],
         };
         let text = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<Record>(&text).unwrap(), record);

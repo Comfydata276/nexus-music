@@ -1007,7 +1007,7 @@ pub fn clear_settings_leftovers(dir: &Path, account_file: &str, account_stem: &s
 /// own), and its two lists of downloads.
 pub fn clear_account_leftovers(paths: &Paths, downloads: &Path, account_stem: &str) {
     if let Some(dir) = paths.settings.parent() {
-        let names = ["pending", "queue", "queue-place", "history", "downloads-move"].map(|name| format!("{name}-{account_stem}"));
+        let names = ["pending", "queue", "queue-place", "history", "downloads-move", "downloads-move-told"].map(|name| format!("{name}-{account_stem}"));
         let own = |name: &str| names.iter().any(|stem| name == format!("{stem}.json"));
         let old: Vec<String> = names.iter().map(|stem| format!("{stem}.tmp")).collect();
         clear_leftovers(dir, own, &old);

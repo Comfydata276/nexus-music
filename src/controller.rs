@@ -1871,6 +1871,9 @@ impl Controller {
         // The songs kept from streaming are this person's and this music server's alone.
         self.song_cache.scope(&format!("{}\n{}\n{}", self.folder.borrow(), self.client().map(|c| c.server().to_string()).unwrap_or_default(), self.client().map(|c| c.username().to_string()).unwrap_or_default()));
         self.load_account();
+        // Settings, Storage says this account's folder and downloads from now (X5): the
+        // start-up's sync was before them.
+        self.sync_downloads();
         // Recently played is this person's. A legacy record predating a confirmed
         // listening deletion must not repopulate this device.
         let history = self.queue_files().map(|(_, _, path)| path);
@@ -1977,8 +1980,14 @@ impl Controller {
         if !account.is_empty() {
             config::clear_account_leftovers(&self.paths, &dir, &account);
         }
-        let mut downloads = crate::downloads::Downloads::load_beside(dir, &account, legacy, elsewhere.as_deref());
-        downloads.freeze(!self.move_standing.borrow().may_write_list());
+        // While a move is unsettled its folder is never made (X1): `load_beside`.
+        let settled = self.move_standing.borrow().may_write_list();
+        let mut downloads = if settled {
+            crate::downloads::Downloads::load_for(dir, &account, legacy)
+        } else {
+            crate::downloads::Downloads::load_beside(dir, &account, legacy, elsewhere.as_deref())
+        };
+        downloads.freeze(!settled);
         *self.downloads.borrow_mut() = downloads;
         self.sending.borrow_mut().clear();
         let held = self.pending_path().map(|path| {
