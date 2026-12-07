@@ -7,7 +7,8 @@ plays Long Hours, the phone follows it, and the person presses on the phone's No
 - R7: a Next held across a song change made on the PC (finger down, the PC's Ctrl+Right, finger
   up): nothing more is skipped, and the phone says once that the song changed.
 - R8: a queue row tapped during a chain: the PC's answers held, Next, then a row of the queue as
-  painted; the PC ends on the tapped song, nothing said.
+  painted; the PC ends on the tapped song, nothing said. If the PC's line closes while its answers
+  are held (the row reached past the PC's ~9 s link timeout), NOT RUN: the chain was not tried.
 
 The touches are made through the phone's kernel input device in one shell (walks/phone.py,
 `taps_apart`), so their spacing is the phone's own clock, not adb's. Verdicts: which song the PC
@@ -215,6 +216,14 @@ def presses_checks(w):
         ph.back()
         line = f"on {before}: sent {sent}; the PC plays {after or 'nothing'}; said {said or 'nothing'}"
         log(f"row in a chain: {line}")
+        # The kit holds the PC's answers until the row is tapped; when reading the queue takes
+        # long (7 Dec: the row tapped 11 s after Next, against 5 s), the PC's link gives up on its
+        # held frames after about 9 s and joins again, and the phone then rightly says it is
+        # waiting for the PC. The chain was never tried: no verdict, and the reason in the row.
+        closed = [f for f in frames_since(mark) if f.get("event") == "close" and f.get("lane") == "pc"]
+        if closed and (after != "Hour Four" or said):
+            raise NotRun(f"the PC's line closed while the kit held its answers (the row tapped too late, past "
+                         f"the PC's link timeout), so the chain was not tried: {line}")
         if after != "Hour Four" or said:
             raise Fail(line)
         return line

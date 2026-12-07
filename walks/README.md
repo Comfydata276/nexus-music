@@ -41,7 +41,9 @@ Exit status: 0 every check passed (a RECORD row, which only writes down what hap
 failure); 1 any failed or could not run; 2 wrong command; 3 could not start (two emulators
 already up on the machine, or inputs missing: every missing one is named at once, before anything
 starts); 5 the emulator image it would use is held (by another walk, `walks/line`, or any running
-container using that image folder): one line names the image and the holder, and nothing starts.
+container using that image folder), or its slice's Windows home is (another live run of the same
+`NEXUS_SLICE`, or that slice's Windows copy still running, kept or from an older kit): one line
+names it and the holder, and nothing starts.
 
 Run from a folder that is not a git checkout (an archive of `walks/`, as the nightly's launcher
 is), the backend image cannot be named from a commit: give `--server-image`, and the phone
@@ -93,7 +95,8 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   the phone said nothing; a second press refused, merged or lost fails the trial (one song
   skipped, or still playing), at 60 ms as at 300 ms (shown on 7 Dec against the phone build
   24a43a94, whose core still refused a second press at 60 ms: R1 and R4 FAIL); R7, a Next held across a song change made on the PC; R8, a queue row tapped
-  during a chain (the PC's answers held by `hold-pc-up`). The touches are written to the
+  during a chain (the PC's answers held by `hold-pc-up`; NOT RUN if the PC's line closes while
+  they are held, which happens when the row is reached past its ~9 s link timeout). The touches are written to the
   phone's main touchscreen device by the phone repo's tapper (`walks/tapper/tapper.c`, built
   with the NDK by `taps_apart` in its `walks/phone.py`), one process keeping the waits, so the
   spacing is the phone's clock (within about 1 ms), measured and written per trial. Each trial's line (spacing,
@@ -189,6 +192,22 @@ new image folder costs 1.2 GB of disk after its first boot and that first boot a
 (measured 7 Dec; later boots reuse it), and the emulator holds about 2.3 GB of memory while up.
 Two walks on one image folder cannot both run: the kit refuses the second (exit 5).
 
+**Windows homes belong to the run.** Each run's Windows copy has its own Wine home and profile,
+`<walks dir>/run-homes/<slice>-<run>/pc`, made when the run starts it and removed by that run's
+tear-down only; `walks/run --down` removes only its own slice's. A run holds its slice's lock
+(`run-homes/.<slice>.lock`, who holds it written in it) for its whole life, so a second run of the
+same slice stops at once (exit 5), naming the first. Runs of different slices on one walks folder
+never touch each other's homes. (Until 7 Dec every slice's home was `<walks dir>/homes/pc` and
+every tear-down deleted `homes/`: two slices walking at once wiped each other's profile. Kits
+older than this still do that to `homes/`, which this kit no longer uses.) The template Wine home
+in `<walks dir>/cache` is shared, and made by one run at a time.
+
+Two Windows copies busy at once (another walk's, or an emulator working beside it) make Wine's
+large-answer stall likelier: twice on 7 Dec, in about a dozen starts, a copy never took in the
+library's answer and its `pc` gate failed. The gate then says so ("the library's answer (search3)
+went out and Windows asked nothing of the library after it"); walk it again rather than read it
+as the app's.
+
 A run killed outright (SIGKILL) cannot tear down: `walks/run --down` clears what it left.
 
 The controls are files in `<state>/controls/` that the stand-ins read: `hold-<lane>-<side>` and
@@ -218,6 +237,7 @@ walks/kit/
   checks/presses.py        R0-R8 (presses in a row)
   checks/car.py            C1-C7 (the car, through the phone repository's car probe)
   image.py                 who holds an emulator image (the lock and the containers using it)
+  home.py                  each run's own Windows home, and its slice's lock
   standins/tap.py          live-line tap, holds and refusals         (X15 live-tap.py)
   standins/gate.py         music gate, holds and 404s                (X15 hold-relay.py, hold-lookup.py)
   standins/pacer.py        TLS records one at a time to Wine         (new; X16's finding)

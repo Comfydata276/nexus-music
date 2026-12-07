@@ -26,6 +26,7 @@ from checks.local import phone_checks, windows_checks
 from checks.recap import recap_checks
 from checks.car import car_checks
 from image import HELD, Held, ImageLock, emulator_cache
+import home
 from config import PC_NAME, PEOPLE, Run
 from breaks import BREAKS, put_in, scoped, take_out_all
 from walk import Walk, page, until
@@ -81,9 +82,20 @@ def main(argv=None):
             return say_and_exit(str(why) + ". Give this walk its own NEXUS_ANDROID_CACHE (walks/README.md, "
                                 "'A second walk beside another').", HELD)
 
+    # The slice's Windows home: another live run of this slice (or its kept Windows copy) has
+    # it, stop now, in one line (F). Held for the whole run; the home is this run's own.
+    try:
+        claim = home.HomeClaim(run).take(f"walks/run --set {args.which} (slice {run.slice}, ports {run.base})")
+    except Held as why:
+        if lock is not None:
+            lock.release()
+        return say_and_exit(str(why) + ". Give this walk its own NEXUS_SLICE (walks/README.md, "
+                            "'A second walk beside another').", HELD)
+
     out = run.root / "runs" / time.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True)
     run.run_dir = out
+    claim.write(run.homes)
     w = Walk(out=out, run=run, breaks=tuple(args.breaks), faults=scoped(args), args=args)
     times = {}
     phase = [time.monotonic()]
@@ -154,6 +166,7 @@ def main(argv=None):
             tear_down(w, run, use_phone, args)
         if lock is not None:
             lock.release()
+        claim.release()
         lap("tear-down")
     passed = sum(r.status == "PASS" for r in w.results)
     failed = sum(r.status == "FAIL" for r in w.results)
@@ -275,8 +288,26 @@ def windows_ready(pc, no_wait, recap="accept"):
     if not copy:
         have = pc.library_copy()
         return f"Windows' own copy of the library is not whole after 90 s: {have[0] if have else 0} of {N} songs" \
-               + ("" if have else " (no library.json)")
+               + ("" if have else " (no library.json)") + library_stall(pc.run)
     return None
+
+
+def library_stall(run):
+    """Words for a library copy that never came, from the music requests: a start that takes the
+    library in asks for the starred songs (getStarred2) within a second of the whole-library
+    answer (search3). Seen 7 Dec twice in about a dozen starts, each while another Wine copy and
+    an emulator were busy: search3 answered, nothing of the library asked after it, the copy never
+    written. The same shape as Wine's Schannel holding a record (memory
+    "wine-github-download-stall": the X15/X16 false linking faults), so probably the rig."""
+    try:
+        rows = [line.split() for line in (run.evidence / "music.log").read_text().splitlines()]
+    except OSError:
+        return ""
+    pc = [r[3] for r in rows if len(r) >= 4 and r[2] == "pc"]
+    if "search3" in pc and "getStarred2" not in pc[pc.index("search3"):]:
+        return ("; the library's answer (search3) went out and Windows asked nothing of the library after it "
+                "(no getStarred2): the shape of Wine holding a TLS record, probably the rig, not the app")
+    return ""
 
 
 def pc_plays(pc):
@@ -378,10 +409,10 @@ def keep_windows_logs(w):
 
 
 def clear(run):
-    """Controls removed, and the Windows home (its Wine copy) deleted: it is copied afresh."""
+    """Controls removed, and this run's own Windows home deleted (never another run's: home.py)."""
     import shutil
     shutil.rmtree(run.controls, ignore_errors=True)
-    shutil.rmtree(run.homes, ignore_errors=True)
+    home.remove_own(run)
 
 
 def say(line):
@@ -403,5 +434,6 @@ if __name__ == "__main__":
         if repo and (Path(repo) / "walks" / "emulator").exists():
             emulator(Path(repo), r, "down")
         clear(r)
+        home.remove_slice(r)
         sys.exit(0)
     sys.exit(main())

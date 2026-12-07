@@ -19,6 +19,7 @@ one home once, shuts Wine down cleanly, checks `system.reg` is whole, and copies
 import array
 import csv
 import io
+import fcntl
 import json
 import math
 import os
@@ -46,6 +47,15 @@ def template_home(run: Run, say=print):
     """A Wine home that Wine has started and shut down cleanly once (registry saved)."""
     image_id = sh("docker", "image", "inspect", "--format", "{{.Id}}", run.wine_image).stdout.decode().strip()
     template = run.cache / f"wine-template-{image_id.split(':')[-1][:12]}"
+    run.cache.mkdir(parents=True, exist_ok=True)
+    # Shared by every slice on this walks folder: made by one run at a time (another slice
+    # starting meanwhile waits here, then finds it made), never half-made under another's copy.
+    with open(run.cache / ".wine-template.lock", "a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return make_template(run, template, say)
+
+
+def make_template(run, template, say):
     if (template / "wine" / "system.reg").exists() and (template / "wine" / "system.reg").stat().st_size > 1_000_000:
         return template
     shutil.rmtree(template, ignore_errors=True)

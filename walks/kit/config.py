@@ -66,6 +66,9 @@ class Run:
     @property
     def library(self): return self.root / "library"
     @property
-    def homes(self): return self.root / "homes"
+    def homes(self):
+        """This run's own Windows homes (its copies' Wine homes and profiles): made by the run,
+        removed by its tear-down, never shared with another run or slice (home.py)."""
+        return self.root / "run-homes" / f"{self.slice}-{self.run_dir.name if self.run_dir else 'none'}"
     @property
     def cache(self): return self.root / "cache"           # kept between runs: template Wine home
