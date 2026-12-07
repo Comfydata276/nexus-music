@@ -26,7 +26,7 @@ from config import KIT, PEOPLE, Run
 NAVIDROME_IMAGE = library.NAVIDROME_IMAGE
 NGINX_IMAGE = "nginx:alpine"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-UNITS = ("tap", "gate", "pacer")
+UNITS = ("tap", "gate", "pacer", "deeds")   # deeds: the deeds set's own, started by its checks
 CONTAINERS = ("front", "backend", "nav")
 
 

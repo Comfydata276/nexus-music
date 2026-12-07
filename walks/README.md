@@ -5,7 +5,7 @@ machine, and one command that runs a set of checks unattended and writes one pag
 It replaces the per-experiment copies (X13 to X16) that each walk used to make afresh.
 
 ```
-walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car] [--break <fault>]...
+walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds] [--break <fault>]...
 walks/run --down          # tear down anything a --keep run left behind
 walks/line [--windows <commit>] [--phone <commit>] [--set everything|...]   # build both heads, run every set
 walks/faults --windows <exe> --apk <apk>             # every fault case; a table of what each did
@@ -56,7 +56,7 @@ and starts nothing.
 |---|---|
 | `--windows <exe>` | the portable exe to walk (required) |
 | `--apk <apk>` | the phone app; needed for `linking` and for the phone half of `local` |
-| `--set local\|linking\|presses\|all\|recap\|car` | which checks (default `all`; `presses`, `recap` (Windows only) and `car` are not in `all`; `walks/line`'s `everything` runs them all) |
+| `--set local\|linking\|presses\|all\|recap\|car\|deeds` | which checks (default `all`; `presses`, `recap` and `deeds` (Windows only) and `car` are not in `all`; `walks/line`'s `everything` runs them all) |
 | `--no-phone` | Windows only (the `local` set's W checks) |
 | `--only <ids>` | run only these checks of the set, e.g. `--only R0,R8` |
 | `--break <fault>` | break the thing under test on purpose (repeatable; see below) |
@@ -113,6 +113,19 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   first: one press with the backend paused (calls hang to their deadlines), which must end in
   words within the 60 s hold, with nothing accepted 20 s after the backend is back. Fault:
   `recap-accept-lost` (the clicks on Accept never arrive: R1 and R2 fail).
+
+- **deeds** (Windows only; C61): Delete history with the right password while the answers
+  around it are spoiled, through the deeds stand-in (`kit/standins/deeds.py`, port base+25), which
+  the set puts before the backend (the front's Nexus calls only) and takes out again after each
+  check. D1 and D2: the backend does the delete and its answer is held 8 s; meanwhile the next
+  other call (after Ctrl+Right starts a song; on the rig it was `/nexus/api/recent-starts`) is
+  answered with a 404 page (D1) or a proxy's 502 page (D2); the app must say the history was
+  deleted. D3: the delete is done and its own answer replaced by a
+  502 page; the app must find out from the server and say deleted. D4: the delete is answered
+  with a 502 page and never reaches the backend; the app must say "nothing deleted yet" (pictures
+  also at 820x560 and 1143x746), never deleted. Verdicts: the account's life and listening rows
+  in the backend's own data; the stand-in's `evidence/deeds.log` says what it did to each call.
+  A check where no other call came during the hold has no verdict (NOT RUN), never a pass.
 
 - **car** (the phone as Android Auto sees it; C1 to C8): the phone repository's car probe
   (`tools/carprobe`, driven by its `walks/car.py`), a separate app that connects to the phone

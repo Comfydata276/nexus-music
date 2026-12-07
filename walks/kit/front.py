@@ -28,11 +28,13 @@ def certificate(run: Run):
     return pem
 
 
-def config(run: Run, whole_frames: bool = False) -> str:
+def config(run: Run, whole_frames: bool = False, deeds: bool = False) -> str:
     """`whole_frames`: the live line's frames reach Wine as whole TLS records, as before F16
     (the `wine-whole-frames` break): a frame over about 1 KB is then held by Wine's Schannel
-    until more data comes."""
+    until more data comes. `deeds`: the Nexus calls (not sign-in, not the live line) go through
+    the deeds stand-in (`standins/deeds.py`, the deeds set) on their way to the backend."""
     b = run
+    nexus_upstream = b.deeds if deeds else b.backend
     # nginx writes an upgraded (websocket) connection's bytes as it reads them from upstream,
     # one TLS record per read: ssl_buffer_size does not apply there. Reading at most 512 bytes
     # at a time keeps every live-line record small enough for any read the Wine copy makes;
@@ -90,7 +92,7 @@ http {{
             proxy_buffering off;{live_records}
         }}
         location / {{{nexus}
-            proxy_pass http://127.0.0.1:{b.backend};
+            proxy_pass http://127.0.0.1:{nexus_upstream};
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $connection_upgrade;
             proxy_read_timeout 85s;

@@ -1,6 +1,6 @@
 """The one command: from nothing to one page of results, unattended. See walks/README.md.
 
-    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car] [--break <fault>]...
+    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds] [--break <fault>]...
 
 Brings up the stand-in servers, the Windows copy and (for any set but a Windows-only local
 one) the phone; waits until each is truly ready (signed in, its own copy of the library whole,
@@ -24,6 +24,7 @@ from checks.linking_more import linking_more_checks
 from checks.presses import presses_checks
 from checks.local import phone_checks, windows_checks
 from checks.recap import recap_checks
+from checks.deeds import deeds_checks
 from checks.car import car_checks
 from image import HELD, Held, ImageLock, emulator_cache
 import home
@@ -39,7 +40,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/run", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", required=True, type=Path, help="the Windows portable exe to walk")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
-    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap", "car"], dest="which")
+    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap", "car", "deeds"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
                         help="break the rig on purpose, to show the checks can fail")
     parser.add_argument("--server-image", default="", help="the Nexus backend image (default: built from this commit)")
@@ -127,6 +128,9 @@ def main(argv=None):
             sets.append(presses_checks(w))
         if args.which == "recap":
             sets.append(recap_checks(w))
+        if args.which == "deeds":
+            # (Not in "all": it puts a stand-in before the backend while it runs.)
+            sets.append(deeds_checks(w))
         if args.which == "car":
             sets.append(car_checks(w))
         for checks in sets:
