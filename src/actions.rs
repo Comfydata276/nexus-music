@@ -892,8 +892,9 @@ impl Controller {
                 self.with_songs(target, |ctl, songs| ctl.download_songs(songs))
             }
             ("remove-download", Target::Song { song, .. }) => {
-                self.remove_downloads(std::slice::from_ref(&song.id));
-                self.toast("Download removed");
+                if self.remove_downloads(std::slice::from_ref(&song.id)) {
+                    self.toast("Download removed");
+                }
             }
             ("pin", Target::Playlist { id, .. }) | ("unpin", Target::Playlist { id, .. }) => {
                 use nexus_core::step::Change;
@@ -1938,6 +1939,20 @@ mod recap_tests {
 
         crate::downloads::recap_test_complete_download(&ctl);
         assert_eq!(kinds(take(1)), ["download_added"]);
+        // C57-3 (W1b, W2): while a stopped move is being finished or can't be settled, a
+        // removal is held back (never asked, never done) and nothing new is downloaded.
+        for standing in [
+            nexus_core::moving::Standing::Finishing { chosen: "E:\\Music".into() },
+            nexus_core::moving::Standing::Unsettled { chosen: "E:\\Music".into(), why: nexus_core::moving::Why::Stuck { back: None, count: 1 } },
+        ] {
+            *ctl.move_standing.borrow_mut() = standing;
+            ctl.confirm_remove_downloads(vec!["downloaded".into()], None);
+            ctl.prompt_confirmed("");
+            ctl.download_songs(vec![song("held")]);
+            assert!(ctl.downloads.borrow().has("downloaded") && ctl.downloads.borrow().pending_count() == 0);
+            assert!(probe.actions().is_empty());
+        }
+        *ctl.move_standing.borrow_mut() = nexus_core::moving::Standing::Settled;
         ctl.confirm_remove_downloads(vec!["downloaded".into(), "downloaded".into()], None);
         assert!(probe.actions().is_empty());
         ctl.prompt_confirmed("");

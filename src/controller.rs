@@ -397,6 +397,10 @@ pub struct Controller {
     pub track_places: RefCell<HashMap<String, Vec<usize>>>,
     /// The downloads are on their way to another folder; nothing new is started meanwhile.
     pub moving_downloads: Cell<bool>,
+    /// How the signed-in account's downloads stand with a move of them that a start found
+    /// stopped (C57-3): while it is being finished or can't be settled, nothing that would
+    /// write their list goes ahead.
+    pub move_standing: RefCell<nexus_core::moving::Standing>,
     /// The mix made to rules whose menu is open.
     pub menu_rule: Cell<Option<u64>>,
     /// Legacy device-sync notices. Diagnostics drains these as typed counts on the window.
@@ -639,6 +643,7 @@ impl Controller {
             up_next_model: Rc::new(VecModel::default()),
             track_places: RefCell::default(),
             moving_downloads: Cell::new(false),
+            move_standing: RefCell::default(),
             menu_rule: Cell::new(None),
             said: RefCell::default(),
             startup_note: RefCell::new(startup_note),
@@ -1958,17 +1963,23 @@ impl Controller {
         let account = self.account();
         let legacy = self.legacy_folder.get();
         // A move of its downloads stopped part-way is settled first: it may change where they
-        // are (C57-3).
-        if !account.is_empty() {
-            self.settle_stopped_move(&account, legacy);
-        }
+        // are (C57-3). One that can't be settled yet leaves songs in its other folder: still
+        // the account's, and the list is not written meanwhile.
+        let elsewhere = if account.is_empty() {
+            *self.move_standing.borrow_mut() = nexus_core::moving::Standing::Settled;
+            None
+        } else {
+            self.settle_stopped_move(&account, legacy)
+        };
         let dir = self.downloads_dir_for(&account, legacy);
         // What writes killed part-way left of this account's: once, before anything of it is
         // written.
         if !account.is_empty() {
             config::clear_account_leftovers(&self.paths, &dir, &account);
         }
-        *self.downloads.borrow_mut() = crate::downloads::Downloads::load_for(dir, &account, legacy);
+        let mut downloads = crate::downloads::Downloads::load_beside(dir, &account, legacy, elsewhere.as_deref());
+        downloads.freeze(!self.move_standing.borrow().may_write_list());
+        *self.downloads.borrow_mut() = downloads;
         self.sending.borrow_mut().clear();
         let held = self.pending_path().map(|path| {
             // Before 0.29 there was one list for whoever was signed in: the carried-over
@@ -2757,6 +2768,7 @@ impl Controller {
             let folder = self.downloads_dir_for("", false);
             *downloads = crate::downloads::Downloads::load(folder, "");
         }
+        *self.move_standing.borrow_mut() = nexus_core::moving::Standing::Settled;
         self.fetch_ahead.want(Vec::new());
         self.pending.borrow_mut().clear();
         self.sending.borrow_mut().clear();
