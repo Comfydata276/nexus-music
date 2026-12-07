@@ -997,3 +997,82 @@ fn an_accept_not_yet_written_is_held_and_goes_once_the_server_is_checked() {
     rig.after(200, answered(found[0].0, recap_notice(ev::recap::NOTICE_VERSION, 1)));
     assert!(rig.view().confirmed);
 }
+
+/// The replacement Accept a held press sends once the server and the status are checked again.
+fn replacement_after_check(rig: &mut Rig, out: &[Do], check_after: u64, status_after: u64) -> u64 {
+    let hello = ask_to(out, proto::HELLO).id;
+    let out = rig.after(check_after, answered(hello, recap_hello()));
+    let status = check(&out);
+    let out = rig.after(status_after, answered(status, recap_notice(0, 1)));
+    notice_asks(&out).into_iter().find(|(_, accept)| *accept).expect("the replacement Accept").0
+}
+
+/// C61 (K4), the owner's rule: an Accept is written only while the press that asked for it is
+/// live. Accept, then Later (or the dialog gone) while it works: the replacement the press had
+/// asked for is refused at its write, nothing is accepted, and nothing goes later.
+#[test]
+fn an_accept_replacement_requested_after_later_is_refused_and_nothing_is_written() {
+    for end in ["Later", "Hidden"] {
+        let mut rig = offered(0);
+        let sent = accept_sent(&mut rig);
+        another_answer_unreadable(&mut rig);
+        assert!(!rig.client.grant_ask(sent, rig.now));
+        let out = rig.after(1_500, Happened::AskCancelled { ask: sent });
+        let replacement = replacement_after_check(&mut rig, &out, 200, 200);
+        rig.after(100, Happened::Recap(if end == "Later" { RecapInput::Later } else { RecapInput::Hidden }));
+        assert!(!rig.client.grant_ask(replacement, rig.now), "{end}: the replacement is never written");
+        let out = rig.after(100, Happened::AskCancelled { ask: replacement });
+        assert_eq!(accepts(&out), 0, "{end}");
+        assert!(!rig.view().confirmed && !rig.view().accepting, "{end}");
+        if end == "Hidden" {
+            rig.after(100, Happened::Recap(RecapInput::Shown));
+            assert!(rig.view().unreachable, "shown again, it says the Accept was not sent");
+            assert_eq!(rig.view().words, Some(words::RECAP_NOT_SENT));
+        }
+        let out = rig.after(RECAP_HOLD_MS + 10_000, Happened::Wake);
+        assert_eq!(accepts(&out), 0, "{end}: nothing goes later");
+        assert!(!rig.view().confirmed);
+    }
+}
+
+/// C61 (K3): the two-re-hold limit holds for the recap Accept as for the other deeds: the press's
+/// count survives the status round trip, and when it is spent the press ends in words.
+#[test]
+fn an_accept_goes_back_to_wait_at_most_twice_then_ends_in_words() {
+    let mut rig = offered(0);
+    let mut ask = accept_sent(&mut rig);
+    for round in 0..=super::super::confirmation::REHOLD_MAX {
+        another_answer_unreadable(&mut rig);
+        assert!(!rig.client.grant_ask(ask, rig.now), "round {round}");
+        let out = rig.after(1_500, Happened::AskCancelled { ask });
+        if round == super::super::confirmation::REHOLD_MAX {
+            assert_eq!(accepts(&out), 0);
+            assert!(!rig.view().accepting && rig.view().unreachable, "the press's budget is spent: said");
+            return;
+        }
+        assert!(rig.view().accepting, "round {round}: held again");
+        ask = replacement_after_check(&mut rig, &out, 200, 200);
+    }
+    unreachable!();
+}
+
+/// C61 (K3): the press's own deadline (a minute from the press) survives the round trip: a hold
+/// again after the Accept was asked does not start a new minute from the ask. Red before: the
+/// replacement was granted 61 s after the press.
+#[test]
+fn an_accept_held_again_keeps_the_deadline_of_its_press() {
+    let mut rig = cut();
+    let pressed = rig.now + 1_000;
+    let out = rig.after(1_000, accept());
+    let first = replacement_after_check(&mut rig, &out, 1_000, 18_000);
+    another_answer_unreadable(&mut rig);
+    assert!(!rig.client.grant_ask(first, rig.now));
+    let out = rig.after(1_500, Happened::AskCancelled { ask: first });
+    assert!(rig.view().accepting);
+    let replacement = replacement_after_check(&mut rig, &out, 9_000, 20_000);
+    assert!(rig.now < pressed + RECAP_HOLD_MS, "asked within the press's minute");
+    rig.now = pressed + RECAP_HOLD_MS + 1;
+    assert!(!rig.client.grant_ask(replacement, rig.now), "past the press's own minute");
+    rig.after(100, Happened::AskCancelled { ask: replacement });
+    assert!(!rig.view().accepting && rig.view().unreachable && !rig.view().confirmed, "ended, and said");
+}

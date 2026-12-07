@@ -224,7 +224,11 @@ mod guard_callers {
             ("App.sign-out(", &[("ui/pages.slint", 1)]),
             ("Settings.force-out(", &[("ui/pages.slint", 1)]),
             ("Listening.delete(", &[("ui/listening.slint", 1)]),
-            (".clear_listening_history(", &[("src/listening.rs", 1)]),
+            // C61 (K7): the delete's result clears the history of the account it was made for,
+            // through `clear_listening_history_of` (the current account's whole clear, or that
+            // account's plays alone once another is in): done, or done and signed out since.
+            (".clear_listening_history(", &[("src/controller.rs", 1)]),
+            (".clear_listening_history_of(", &[("src/listening.rs", 2)]),
             (".clear_upcoming_here(", &[("src/link.rs", 1), ("src/playback.rs", 1)]),
             ("LinkPress::Clear(", &[("src/playback.rs", 2)]),
         ];

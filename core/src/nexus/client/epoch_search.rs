@@ -182,7 +182,12 @@ fn epoch_fences_signed_in_and_note_writes_independently() {
                 });
             }
             assert!(!rig.client.grant_ask(queued[0], rig.now), "P1: the active origin changed");
-            assert_eq!(rig.client.grant_ask(queued[1], rig.now), !global, "P1: note origin independence");
+            if written_before {
+                // C61 (K10): a grant is a one-use permit.
+                assert!(!rig.client.grant_ask(queued[1], rig.now), "K10: a second grant is refused");
+            } else {
+                assert_eq!(rig.client.grant_ask(queued[1], rig.now), !global, "P1: note origin independence");
+            }
 
             // A stamped settlement of a granted write may settle at either epoch.
             // An unstamped settlement waits for a fresh check of its own origin.
@@ -275,6 +280,11 @@ struct Search {
     history: Vec<String>,
     errors: Vec<(&'static str, String)>,
     covered: [usize; 9],
+    /// C61 (K9): late answers with no stamp the machine parked, by call and origin, each owed
+    /// exactly one resolution after its origin's check (or that check's failure).
+    parked: Vec<(Call, usize)>,
+    /// How many results each app call has been given.
+    results: std::collections::BTreeMap<u64, usize>,
 }
 
 impl Search {
@@ -284,6 +294,49 @@ impl Search {
             origins: Default::default(), wire: Vec::new(), line: None, legacy_line: false,
             online: true, offline: false, next_request: 0,
             history: Vec::new(), errors: Vec::new(), covered: [0; 9],
+            parked: Vec::new(), results: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// K9: whether the machine holds a parked answer for this call at this origin.
+    fn parked_in_machine(&self, call: Call, origin: usize) -> bool {
+        self.rig.client.live.as_ref().is_some_and(|live| live.late.iter().any(|late| {
+            canonical(&late.origin) == canonical(ORIGINS[origin]) && late.deed.as_ref().is_some_and(|parked| match (call, &parked.what) {
+                (Call::App(request), Purpose::App { request: asked, .. }) => request == *asked && !parked.caller_gone,
+                (Call::Password, Purpose::ChangePassword) | (Call::ForceOut, Purpose::ForceOut { .. }) => true,
+                _ => false,
+            })
+        }))
+    }
+
+    /// K9: after every step: each app call has at most one result; a parked answer the machine
+    /// no longer holds was resolved in this step, exactly once.
+    fn settle_parked(&mut self, out: &[Do]) {
+        for thing in out {
+            if let Do::AppResult { request, .. } = thing {
+                *self.results.entry(*request).or_default() += 1;
+            }
+        }
+        let many = self.results.values().any(|count| *count > 1);
+        self.check(!many, "K9 one result per app call");
+        let parked = std::mem::take(&mut self.parked);
+        for (call, origin) in parked {
+            if self.parked_in_machine(call, origin) {
+                self.parked.push((call, origin));
+                continue;
+            }
+            let shown = self.rig.shown.clone();
+            let flying = |what: fn(&Purpose) -> bool| self.rig.client.live.as_ref().is_some_and(|live| live.waiting(what));
+            let resolved = match call {
+                Call::App(request) => out.iter().filter(|thing| matches!(thing, Do::AppResult { request: given, .. } if *given == request)).count() == 1
+                    || self.rig.client.app_session().is_none(),
+                Call::Password => shown.is_some_and(|shown| shown.password.state != PasswordState::Working)
+                    || flying(|what| matches!(what, Purpose::ChangePassword)),
+                Call::ForceOut => shown.is_some_and(|shown| shown.devices.rows.iter().all(|row| row.id != 9 || !row.working))
+                    || flying(|what| matches!(what, Purpose::ForceOut { .. })),
+                _ => true,
+            };
+            self.check(resolved, "K9 a parked answer is resolved exactly once after its check");
         }
     }
 
@@ -360,7 +413,7 @@ impl Search {
             let state = client.origins.get(origin);
             let held = client.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| {
                 flight.held.is_some() && flight.origin == origin
-            }));
+            }) || live.late.iter().any(|late| canonical(&late.origin) == canonical(origin)));
             let current = state.and_then(|state| state.hello).is_some_and(|(id, until)| {
                 until > now && client.live.as_ref().unwrap().flight.iter().any(|flight| {
                     flight.id == id && flight.epoch == client.epoch(origin)
@@ -386,6 +439,7 @@ impl Search {
         let update = self.rig.client.happened_with_line(event, self.rig.now, &given);
         let things = self.rig.take(update.things);
         self.take(&things, &update.effects);
+        self.settle_parked(&things);
         things
     }
 
@@ -486,14 +540,29 @@ impl Search {
         }
         if !current && signed_before && !ending && stamp != Some(other) {
             match ask.call {
-                Call::Password => {
+                // Stamped by ours: given at once, exactly as before C61.
+                Call::Password if stamp.is_some() => {
                     self.covered[2] += 1;
                     self.check(self.rig.shown().password.state == PasswordState::Changed, "M1 carried-out password reply survives boundary");
                 }
-                // C61 (C2): with no stamp, the result waits for a check of the origin, and is
-                // still held for it; stamped by ours, it is given at once.
-                Call::App(request) => self.check(app_result(&out, request) == Some(AppResult::Checked)
-                    || (stamp.is_none() && self.rig.client.app_call_waiting(request)), "M1 carried-out app reply survives boundary"),
+                Call::App(request) if stamp.is_some() => {
+                    self.check(app_result(&out, request) == Some(AppResult::Checked), "M1 carried-out app reply survives boundary");
+                }
+                // C61 (K1, K9): with no stamp, no verdict at once: the whole answer is parked for
+                // its own request and origin, and resolved once after the check (`settle_parked`).
+                Call::Password | Call::ForceOut | Call::App(_) => {
+                    let immediate = match ask.call {
+                        Call::App(request) => app_result(&out, request).is_some(),
+                        Call::Password => self.rig.shown().password.state != PasswordState::Working,
+                        _ => self.rig.shown().devices.rows.iter().any(|row| row.id == 9 && !row.working),
+                    };
+                    let parked = self.parked_in_machine(ask.call, ask.origin);
+                    self.check(!immediate && parked, "M1 an unstamped late reply is parked for its check, with no verdict");
+                    if parked {
+                        // Counted from this step on; this step's own results were counted.
+                        self.parked.push((ask.call, ask.origin));
+                    }
+                }
                 _ => {}
             }
         }
@@ -690,16 +759,25 @@ fn a_password_change_reports_success_after_a_line_loss() {
     assert!(!rig.client.active_confirmed());
 }
 
+/// C61 (K1): with no stamp, the success waits for a check of the address: the row stays
+/// "working" with the answer parked, and is shown signed out once the check names ours.
 #[test]
 fn a_force_out_reports_success_after_a_line_loss() {
     let (mut rig, permit) = enter_linked();
     let id = only_ask(&press_lined(&mut rig, Press::ForceOut { device: 9 })).id;
     assert!(rig.client.grant_ask(id, rig.now));
     break_line(&mut rig, permit);
-    reply(&mut rig, id, done(ForcedOut { music_cut_off: false }, receipt(4)), None);
+    let mut out = reply(&mut rig, id, done(ForcedOut { music_cut_off: false }, receipt(4)), None);
+    let row = rig.shown().devices.rows.iter().find(|row| row.id == 9).unwrap();
+    assert!(row.working && row.session.is_some(), "no verdict before the check");
+    assert!(!rig.client.active_confirmed());
+    if hello_at(&out, NEXUS).is_none() {
+        out = pass(&mut rig, HELLO_FLOOR_MS + 1);
+    }
+    let check = hello_at(&out, NEXUS).expect("a check of the address is asked");
+    reply(&mut rig, check, hello_from(backend(), &["accounts", proto::HAS_LIVE]), Some(backend()));
     let row = rig.shown().devices.rows.iter().find(|row| row.id == 9).unwrap();
     assert_eq!((row.session, row.working, row.can_force_out), (None, false, false));
-    assert!(!rig.client.active_confirmed());
 }
 
 fn requests_add(rig: &mut Rig, request: u64) -> Vec<Do> {

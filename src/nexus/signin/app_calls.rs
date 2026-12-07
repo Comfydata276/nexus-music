@@ -16,6 +16,10 @@ use crate::app_nexus_calls::{self, Context, Driver, TimedReply};
 static PUBLISHED: Mutex<(Option<AppSession>, bool)> = Mutex::new((None, false));
 static PENDING: LazyLock<Mutex<HashMap<u64, Pending>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
+/// C61 (K2): how much longer a call whose deed was written is waited for, past the 57 s: core's
+/// own limits end it well inside this (a parked answer's check, 18 s; a reconciliation, 10 s
+/// from its first read, which may wait 17 s for a check).
+const WRITTEN_GRACE_S: u64 = 60;
 
 struct Pending {
     context: Context,
@@ -177,16 +181,22 @@ pub(super) fn stage(request: u64, status: u16, body: &[u8], clock: Option<Observ
 
 pub(super) fn finish(request: u64, result: AppResult) {
     let Some(Pending { done, answer, context: owner, sharing }) = pending().remove(&request) else { return };
-    let result = if result == AppResult::Checked && (!app_nexus_calls::active(owner) || !permitted(sharing.as_ref())) {
-        AppResult::Stopped
-    } else {
-        result
+    // C61 (K7): permission to send is not permission to hear: an answer core checked for the
+    // session that made the call is delivered to it even if Offline was switched on since (or
+    // the session's check is under way again). Sharing's answers follow sharing's own permit.
+    let deliverable = match &sharing {
+        Some(_) => app_nexus_calls::active(owner) && permitted(sharing.as_ref()),
+        None => app_nexus_calls::owns(owner),
     };
+    let result = if result == AppResult::Checked && !deliverable { AppResult::Stopped } else { result };
     let result = match (result, answer) {
         (AppResult::Checked, Some(answer)) => Ok(answer),
         (AppResult::Stopped, _) => Err(TransportError::Stopped),
-        // C61: written, and no answer could be read: the caller asks the server.
+        // C61: written, and nothing core could read established whether it was done.
         (AppResult::Unsure, _) => Err(TransportError::Unconfirmed),
+        // C61 (K6): core's reconciliation of a written delete whose answer was lost.
+        (AppResult::NotYet, _) => Err(TransportError::NotYet),
+        (AppResult::Done { life }, _) => Err(TransportError::Done { life }),
         _ => Err(TransportError::Unreachable),
     };
     let _ = done.send(result);
@@ -207,7 +217,13 @@ fn post(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBoo
     // most `HELLO_WITHIN_MS` (10 s) for that hello, then the call's own limit (Requests' 35 s),
     // 45 s of the 57; the margin left for the rest is 12 s, less than before. A held call that
     // is dropped (another server found, the session ended) is answered at once by core.
-    match result.recv_timeout(Duration::from_secs(57)) {
+    let mut answer = result.recv_timeout(Duration::from_secs(57));
+    // C61 (K2): a deed written is core's to end, within its own limits (a late answer's check,
+    // a delete's reconciliation): this worker's limit never ends it as "not reached".
+    if answer.is_err() && machine().client.app_call_written(request) {
+        answer = result.recv_timeout(Duration::from_secs(WRITTEN_GRACE_S));
+    }
+    match answer {
         Ok(answer) => answer.map(|CheckedAnswer { status, mut body, clock }| TimedReply {
             reply: TransportReply { status, body: std::mem::take(&mut *body) },
             clock,

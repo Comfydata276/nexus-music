@@ -6,6 +6,7 @@
 
 use super::*;
 use super::super::confirmation::REHOLD_MAX;
+use super::super::parked::LATE_WITHIN_MS;
 
 /// Another call's answer that is not the backend's: a 404 page, a proxy's 502 page, a body cut
 /// short.
@@ -107,6 +108,50 @@ fn a_written_delete_is_done_and_its_new_life_taken_when_another_answer_cannot_be
     }
 }
 
+/// The lead's question (closing round): on the old build a delete whose late answer was dropped
+/// left core on the old life; a song started afterwards was journaled under it, and its rows
+/// were thrown away (never sent, no loss counted) when a later answer carried the new life. By
+/// design now: on every path that tells the app "deleted" (a late stamped answer, an unstamped
+/// one taken after its check, core's own read), the new life is kept and the journal moved to it
+/// BEFORE the app is told, so nothing recorded after the words can land under the old life.
+#[test]
+fn the_new_life_is_in_place_before_the_app_is_told_a_delete_was_done() {
+    let fence = |out: &[Do], result: AppResult, how: &str, rig: &Rig| {
+        let kept = index_of(out, |item| matches!(item, Do::Keep(Keep::Saved(saved)) if saved.life == 2));
+        let journal = index_of(out, |item| matches!(item, Do::Journal(JournalDo::LifeMoved { life: 2, .. })));
+        let told = index_of(out, |item| matches!(item, Do::AppResult { request: 1, result: given } if *given == result));
+        assert!(kept < journal && journal < told, "{how}: kept, then the journal moved, then the app told: {out:?}");
+        let journal = rig.client.live.as_ref().unwrap().journal().map(|(_, life)| life);
+        assert_eq!(journal, Some(2), "{how}: what is recorded from now on is under the new life");
+    };
+    for how in ["late, stamped", "late, unstamped, taken after the check", "own answer unreadable, core's read"] {
+        let mut rig = running(1);
+        let (scope, deletion) = deletion(&rig);
+        if how.starts_with("own") {
+            let (_, read) = unsure_delete(&mut rig, 0);
+            let out = answer_read(&mut rig, read, 2);
+            fence(&out, AppResult::Done { life: 2 }, how, &rig);
+            continue;
+        }
+        let out = feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion));
+        let delete = only_ask(&out).id;
+        assert!(write(&mut rig, delete));
+        another_answer_unreadable(&mut rig, scope, 2, (502, b"<html>Bad Gateway</html>".to_vec()));
+        if how == "late, stamped" {
+            let out = stamped(&mut rig, delete, done(SignedOut {}, at_life(2)));
+            fence(&out, AppResult::Checked, how, &rig);
+            continue;
+        }
+        rig.confirm = false;
+        let out = rig.reply(delete, done(SignedOut {}, at_life(2)));
+        let out = rig.pace(out);
+        assert_eq!(rig.client.live.as_ref().unwrap().journal().map(|(_, life)| life), Some(1), "{how}: not yet");
+        let check = ask_to(&out, proto::HELLO).id;
+        let out = rig.reply(check, hello_from(backend(), &["accounts"]));
+        fence(&out, AppResult::Checked, how, &rig);
+    }
+}
+
 /// C2: with no stamp, a late answer waits for a check of the address. Our server: taken, and the
 /// app told; another server, or none: nothing taken, and the app told it is not known (it was
 /// written).
@@ -136,7 +181,22 @@ fn an_unstamped_late_answer_waits_for_the_check_and_is_taken_only_if_it_names_ou
             assert_eq!(saved_life(&rig), 2);
             assert_eq!(rig.client.app_session().unwrap().scope.life, 2);
         } else {
-            assert_eq!(app_result(&out, 1), Some(AppResult::Unsure), "{named:?}: written, and not confirmed");
+            // K6: written, and not confirmed: core reconciles it. Another server at the address
+            // can be asked nothing (not known at once); with the check failed, core's reads
+            // find no answer by the limit: not known.
+            assert_eq!(saved_life(&rig), 1, "{named:?}: nothing of an unconfirmed answer is taken");
+            let mut out = out;
+            let result = loop {
+                if let Some(result) = app_result(&out, 1) {
+                    break result;
+                }
+                assert!(rig.client.app_call_written(1), "{named:?}: still written");
+                out = match asks(&out).into_iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+                    Some(check) => rig.fail(check, How::Connect),
+                    None => wake(&mut rig),
+                };
+            };
+            assert_eq!(result, AppResult::Unsure, "{named:?}: written, and not confirmed");
             assert_eq!(saved_life(&rig), 1, "{named:?}: nothing of an unconfirmed answer is taken");
         }
         assert!(!rig.client.app_call_waiting(1));
@@ -312,12 +372,22 @@ fn the_wrong_password_is_refused_in_words_and_nothing_is_deleted() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// R5: the delete's own answer cannot be read after it was written
+// R5, K6: the delete's own answer cannot be read after it was written: core reconciles it
 // ---------------------------------------------------------------------------------------------
 
-/// A delete written, whose own answer is a proxy page (case 0), cut (1) or a cut body (2):
-/// "unsure", with nothing taken on a guess.
-fn unsure_delete(rig: &mut Rig, case: usize) -> (AppScope, events::HistoryDeletion) {
+/// Core's own read of the stats for a reconciliation (it carries no app request).
+fn reconcile_read(out: &[Do]) -> Option<u64> {
+    asks(out).into_iter().find(|ask| ask.url.ends_with(events::STATS_PATH) && ask.app_request.is_none()).map(|ask| ask.id)
+}
+
+fn flight_until(rig: &Rig, ask: u64) -> u64 {
+    rig.client.live.as_ref().unwrap().flight.iter().find(|flight| flight.id == ask).and_then(|flight| flight.until).unwrap()
+}
+
+/// A delete written, whose own answer is a proxy page (case 0), cut (1), a cut body (2), or the
+/// server's "not dealt with", which it can say after saving the delete (3, K8): no verdict on a
+/// guess; the call is still written (K2), and core reads the stats itself. Gives core's read.
+fn unsure_delete(rig: &mut Rig, case: usize) -> (AppScope, u64) {
     let (scope, deletion) = deletion(rig);
     let out = feature_post(rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion));
     let delete = only_ask(&out).id;
@@ -325,103 +395,164 @@ fn unsure_delete(rig: &mut Rig, case: usize) -> (AppScope, events::HistoryDeleti
     let out = match case {
         0 => rig.reply(delete, (502, b"<html>Bad Gateway</html>".to_vec())),
         1 => rig.fail(delete, How::Cut),
-        _ => rig.reply(delete, (200, br#"{"done":{"result":{},"rec"#.to_vec())),
+        2 => rig.reply(delete, (200, br#"{"done":{"result":{},"rec"#.to_vec())),
+        _ => rig.reply(delete, refused(Refusal::NotDealtWith)),
     };
-    assert_eq!(app_result(&out, 1), Some(AppResult::Unsure), "case {case}: written, and not known");
+    assert_eq!(app_result(&out, 1), None, "case {case}: nothing said on a guess");
+    assert!(rig.client.app_call_written(1) && rig.client.app_call_waiting(1), "case {case}: still written, and waited on");
     assert_eq!(saved_life(rig), 1, "case {case}: nothing taken on a guess");
-    (scope, deletion)
+    let read = reconcile_read(&out).unwrap_or_else(|| panic!("case {case}: core reads the stats: {out:?}"));
+    (scope, read)
 }
 
-/// The app's read of the stats after an unsure delete (request `request`), answered by the
-/// server at `life`: what core makes of it, read number `read`.
-fn read_after(rig: &mut Rig, deletion: &events::HistoryDeletion, scope: AppScope, request: u64, read: u32, life: u64)
-    -> Result<events::Settled, events::HistoryDeleteError> {
-    let out = feature_post(rig, request, scope, events::STATS_PATH, &stats_body(scope));
-    let stats = ask_to(&out, events::STATS_PATH).id;
-    assert!(write(rig, stats));
-    let answer = done(page(), at_life(life));
-    let out = stamped(rig, stats, answer.clone());
-    assert_eq!(app_result(&out, request), Some(AppResult::Checked));
-    deletion.settle(read, answer.0, &answer.1)
+/// Core's read, written and answered by the server at `life`.
+fn answer_read(rig: &mut Rig, read: u64, life: u64) -> Vec<Do> {
+    assert!(write(rig, read));
+    stamped(rig, read, done(page(), at_life(life)))
 }
 
-/// Red before C61: a proxy page or a cut body for the delete itself was "invalid" or "not
-/// reached", which the apps said as "couldn't reach" or "couldn't complete": a guess. Now it is
-/// "unsure", the app reads the stats again (held for the check), and the life tells: moved,
-/// Done; not moved, read again within core's bound before anything is said.
+/// The driver's next wake, and what it asks.
+fn wake(rig: &mut Rig) -> Vec<Do> {
+    let at = rig.client.next_line_ms().expect("a wake is set");
+    assert!(at > rig.client.line_clock(), "P5: the wake is ahead");
+    rig.client.advance_line_clock(at);
+    rig.happen(Happened::Wake)
+}
+
+/// Red before C61: a proxy page, a cut answer, a cut body or "not dealt with" for the delete
+/// itself was said as "couldn't reach" or "couldn't complete": a guess. Now core reads the
+/// stats itself, and the life tells: moved, done, with the new life in place.
 #[test]
-fn a_delete_whose_own_answer_cannot_be_read_is_settled_by_the_life() {
-    for case in 0..3 {
+fn a_delete_whose_own_answer_cannot_be_read_is_reconciled_by_core() {
+    for case in 0..4 {
         let mut rig = running(1);
-        let (scope, deletion) = unsure_delete(&mut rig, case);
-        assert_eq!(read_after(&mut rig, &deletion, scope, 2, 1, 2), Ok(events::Settled::Deleted(2)), "case {case}");
+        let (_, read) = unsure_delete(&mut rig, case);
+        let out = answer_read(&mut rig, read, 2);
+        assert_eq!(app_result(&out, 1), Some(AppResult::Done { life: 2 }), "case {case}");
         assert_eq!(rig.client.app_session().unwrap().scope.life, 2, "case {case}: and the life is in place");
-
-        let mut rig = running(1);
-        let (scope, deletion) = unsure_delete(&mut rig, case);
-        assert_eq!(read_after(&mut rig, &deletion, scope, 2, 1, 1),
-            Ok(events::Settled::ReadAgain { after_ms: events::SETTLE_GAP_MS }), "case {case}: one read is not a fact");
-        assert_eq!(rig.client.app_session().unwrap().scope.life, 1);
+        assert!(!rig.client.app_call_written(1) && !rig.client.app_call_waiting(1), "case {case}: given, and over");
     }
 }
 
 /// The lead's case: the proxy gave up on the delete while the backend was still doing it. The
-/// first read still shows the old life; the delete lands before the second: Done.
+/// first read still shows the old life (nothing is said); the delete lands before the second:
+/// done.
 #[test]
 fn a_delete_that_lands_between_the_first_and_second_read_is_done() {
-    for case in 0..3 {
+    for case in 0..4 {
         let mut rig = running(1);
-        let (scope, deletion) = unsure_delete(&mut rig, case);
-        let first = read_after(&mut rig, &deletion, scope, 2, 1, 1);
-        let Ok(events::Settled::ReadAgain { after_ms }) = first else { panic!("case {case}: {first:?}") };
-        assert!(after_ms > 0 && after_ms <= 5_000, "case {case}: a moment, not a wait: {after_ms}");
-        rig.now += after_ms;
-        assert_eq!(read_after(&mut rig, &deletion, scope, 3, 2, 2), Ok(events::Settled::Deleted(2)), "case {case}");
-        assert_eq!(rig.client.app_session().unwrap().scope.life, 2, "case {case}");
+        let (_, read) = unsure_delete(&mut rig, case);
+        rig.confirm = false;
+        let out = answer_read(&mut rig, read, 1);
+        assert_eq!(app_result(&out, 1), None, "case {case}: one read is not a fact");
+        assert!(reconcile_read(&out).is_none(), "case {case}: the next read waits its gap");
+        let before = rig.client.line_clock();
+        let out = wake(&mut rig);
+        assert!(rig.client.line_clock() - before <= RECONCILE_GAP_MS, "case {case}: a moment, not a wait");
+        let read = reconcile_read(&out).unwrap_or_else(|| panic!("case {case}: {out:?}"));
+        let out = answer_read(&mut rig, read, 2);
+        assert_eq!(app_result(&out, 1), Some(AppResult::Done { life: 2 }), "case {case}");
     }
 }
 
-/// The read that never shows it: after core's bound of reads, all at the old life, the app is
-/// told "nothing deleted yet" (what was seen, and what to do), never "nothing was deleted";
-/// and the whole bound is a few seconds.
+/// K6: the reads that never show it end "nothing deleted yet" (what was seen), never "nothing
+/// was deleted", at ONE limit from the first read: with each read answered at once, and with
+/// each answered just inside its own wait (every wait cut to what is left of the limit).
 #[test]
-fn a_delete_the_reads_never_show_ends_in_what_was_seen() {
-    let mut rig = running(1);
-    let (scope, deletion) = unsure_delete(&mut rig, 0);
-    let mut waited = 0;
-    for read in 1..events::SETTLE_READS {
-        let settled = read_after(&mut rig, &deletion, scope, 1 + read as u64, read, 1);
-        let Ok(events::Settled::ReadAgain { after_ms }) = settled else { panic!("read {read}: {settled:?}") };
-        waited += after_ms;
-        rig.now += after_ms;
+fn a_delete_the_reads_never_show_ends_in_what_was_seen_at_one_limit() {
+    for just_inside in [false, true] {
+        let mut rig = running(1);
+        let (_, mut read) = unsure_delete(&mut rig, 1);
+        rig.confirm = false;
+        let first = rig.client.line_clock();
+        let mut reads = 1;
+        let result = loop {
+            let until = flight_until(&rig, read);
+            assert!(until <= first + RECONCILE_MS, "{just_inside}: read {reads}'s wait fits the one limit");
+            if just_inside {
+                rig.client.advance_line_clock(until - 1);
+            }
+            let out = answer_read(&mut rig, read, 1);
+            if let Some(result) = app_result(&out, 1) {
+                break result;
+            }
+            let out = wake(&mut rig);
+            match (reconcile_read(&out), app_result(&out, 1)) {
+                (Some(next), None) => {
+                    read = next;
+                    reads += 1;
+                }
+                (None, Some(result)) => break result,
+                other => panic!("{just_inside}: {other:?}"),
+            }
+        };
+        assert_eq!(result, AppResult::NotYet, "{just_inside}");
+        assert!(rig.client.line_clock() <= first + RECONCILE_MS, "{just_inside}: ended at the limit");
+        assert!(if just_inside { reads == 1 } else { (4..=6).contains(&reads) }, "{just_inside}: {reads} reads");
+        assert_eq!(saved_life(&rig), 1);
     }
-    let last = events::SETTLE_READS;
-    assert_eq!(read_after(&mut rig, &deletion, scope, 1 + last as u64, last, 1), Ok(events::Settled::NotYet));
-    assert!((2..=4).contains(&last) && waited <= 10_000, "a couple of reads, a few seconds: {last} reads, {waited} ms");
-    assert_eq!(saved_life(&rig), 1);
     assert!(events::stats::NOT_DELETED_YET.contains("nothing deleted yet"));
     assert!(!events::stats::NOT_DELETED_YET.contains("Nothing was deleted"));
 }
 
-/// R5 with the server out of reach: the stats asked after an unsure delete are not reached, and
-/// nothing is settled (the app says it could not be confirmed, never done or not done).
+/// K6: core holds the session's life as a number that only rises. Once another answer has shown
+/// the new life, the delete is done; the reconciliation's own read, answered last with the old
+/// body, takes nothing back and says nothing more.
 #[test]
-fn an_unsure_delete_with_the_server_out_of_reach_settles_nothing() {
+fn an_old_stats_body_read_last_never_takes_back_a_delete_core_has_seen() {
     let mut rig = running(1);
+    let (scope, read) = unsure_delete(&mut rig, 1);
+    assert!(write(&mut rig, read));
+    let out = feature_post(&mut rig, 2, scope, events::STATS_PATH, &stats_body(scope));
+    let page_read = asks(&out).into_iter().find(|ask| ask.app_request == Some(2)).unwrap().id;
+    assert!(write(&mut rig, page_read));
+    let out = stamped(&mut rig, page_read, done(page(), at_life(2)));
+    assert_eq!(app_result(&out, 1), Some(AppResult::Done { life: 2 }));
+    let out = stamped(&mut rig, read, done(page(), at_life(1)));
+    assert_eq!(app_result(&out, 1), None, "said once");
+    assert!(kept_saved(&out).iter().all(|saved| saved.life >= 2));
+    assert_eq!(saved_life(&rig), 2);
+}
+
+/// K6 with the server out of reach: every check fails, no read is ever answered, and the
+/// delete ends not known (never "nothing was deleted") at the one limit.
+#[test]
+fn an_unsure_delete_with_the_server_out_of_reach_ends_not_known_at_the_limit() {
+    let mut rig = running(1);
+    rig.confirm = false;
     let (scope, deletion) = deletion(&rig);
     let out = feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion));
     let delete = only_ask(&out).id;
     assert!(write(&mut rig, delete));
-    let out = rig.fail(delete, How::Timeout);
-    assert_eq!(app_result(&out, 1), Some(AppResult::Unsure));
-    rig.confirm = false;
-    let out = feature_post(&mut rig, 2, scope, events::STATS_PATH, &stats_body(scope));
-    let out = rig.pace(out);
-    let check = ask_to(&out, proto::HELLO).id;
-    let out = rig.fail(check, How::Connect);
-    assert_eq!(app_result(&out, 2), Some(AppResult::Unreachable));
-    assert_eq!(deletion.settle(1, 502, b"<html>Bad Gateway</html>"), Err(events::HistoryDeleteError::Invalid));
+    let first = rig.client.line_clock();
+    let mut out = rig.fail(delete, How::Timeout);
+    let result = loop {
+        if let Some(result) = app_result(&out, 1) {
+            break result;
+        }
+        assert!(rig.client.app_call_written(1), "written until its result is given (K2)");
+        out = match asks(&out).into_iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+            Some(check) => rig.fail(check, How::Connect),
+            None => wake(&mut rig),
+        };
+    };
+    assert_eq!(result, AppResult::Unsure);
+    assert!(rig.client.line_clock() <= first + RECONCILE_MS + HELLO_WITHIN_MS, "within the limit (a check out at its end)");
     assert_eq!(saved_life(&rig), 1);
+}
+
+/// K6, K7 in core: a reconciliation cut off (Offline switched on, the account signed out) ends
+/// not known at once: nothing is sent, and nothing is said done or not done.
+#[test]
+fn a_reconciliation_cut_off_ends_not_known() {
+    for cut in ["Offline", "sign-out"] {
+        let mut rig = running(1);
+        let (_, read) = unsure_delete(&mut rig, 0);
+        let out = rig.happen(if cut == "Offline" { Happened::Offline(true) } else { Happened::Pressed(Press::SignOut) });
+        assert_eq!(app_result(&out, 1), Some(AppResult::Unsure), "{cut:?}");
+        assert!(!write(&mut rig, read), "{cut:?}: its read is not written");
+        assert!(!rig.client.app_call_written(1));
+    }
 }
 
 /// Not written, no answer: not reached, as before (nothing was deleted).
@@ -638,7 +769,236 @@ fn the_json_bridge_says_whether_a_call_is_still_held_and_written() {
     assert!(write(&mut rig, delete));
     assert_eq!(ask(&mut rig.client), serde_json::json!({"waiting": true, "written": true}));
     let out = rig.fail(delete, How::Cut);
-    assert_eq!(app_result(&out, 1), Some(AppResult::Unsure));
+    // K2, K6: being reconciled, it is still waited on and written.
+    assert_eq!(app_result(&out, 1), None);
+    assert_eq!(ask(&mut rig.client), serde_json::json!({"waiting": true, "written": true}));
+    let read = reconcile_read(&out).unwrap();
+    let out = answer_read(&mut rig, read, 2);
+    assert_eq!(app_result(&out, 1), Some(AppResult::Done { life: 2 }));
     assert_eq!(serde_json::to_value(AppResult::Unsure).unwrap(), "unsure");
+    assert_eq!(serde_json::to_value(AppResult::NotYet).unwrap(), "not_yet");
+    assert_eq!(serde_json::to_value(AppResult::Done { life: 2 }).unwrap(), serde_json::json!({"done": {"life": 2}}));
     assert_eq!(ask(&mut rig.client), serde_json::json!({"waiting": false, "written": false}));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Closing round: K1 parked whole, K2 the parked lifecycle, K5 dropped held deeds, K8 "not dealt
+// with", K10 one grant
+// ---------------------------------------------------------------------------------------------
+
+/// A deed written, then another answer that is not the backend's, then the deed's own answer
+/// with no stamp. Gives what that answer brought; `rig.confirm` is off from here.
+fn late_unstamped(rig: &mut Rig, ask: u64, answer: (u16, Vec<u8>)) -> Vec<Do> {
+    let scope = rig.client.app_session().unwrap().scope;
+    assert!(write(rig, ask));
+    another_answer_unreadable(rig, scope, 90, (404, b"<html>Not Found</html>".to_vec()));
+    rig.confirm = false;
+    let out = rig.reply(ask, answer);
+    rig.pace(out)
+}
+
+fn check_in(out: &[Do]) -> u64 {
+    ask_to(out, proto::HELLO).id
+}
+
+/// K1: a password change's late answer with no stamp says nothing until the check: "working"
+/// while parked; ours named, "changed"; another server or none, not known (never "changed" and
+/// never "can't reach" on a guess).
+#[test]
+fn a_late_unstamped_password_answer_says_nothing_until_the_check() {
+    for named in [Some(backend()), Some(stranger()), None] {
+        let mut rig = running(1);
+        let change = ask_to(&rig.press(change_password()), account::CHANGE_PASSWORD).id;
+        let out = late_unstamped(&mut rig, change, done(PasswordChanged {}, receipt(1)));
+        assert_eq!(rig.shown().password.state, PasswordState::Working, "{named:?}: no verdict yet");
+        let check = check_in(&out);
+        match named {
+            Some(id) => rig.reply(check, hello_from(id, &["accounts"])),
+            None => rig.fail(check, How::Connect),
+        };
+        if named == Some(backend()) {
+            assert_eq!(rig.shown().password.state, PasswordState::Changed);
+        } else {
+            assert_eq!(rig.shown().password.words, words::PASSWORD_UNCONFIRMED, "{named:?}");
+        }
+    }
+}
+
+/// K1: the same for signing another device out: the row stays "working" while parked.
+#[test]
+fn a_late_unstamped_force_out_answer_says_nothing_until_the_check() {
+    for ours in [true, false] {
+        let mut rig = running(1);
+        let first = force_out(&mut rig);
+        let out = late_unstamped(&mut rig, first, done(ForcedOut { music_cut_off: false }, receipt(1)));
+        let row = |rig: &Rig| rig.shown().devices.rows.iter().find(|row| row.id == 4).cloned().unwrap();
+        assert!(row(&rig).working, "{ours}: no verdict yet");
+        let check = check_in(&out);
+        if ours {
+            rig.reply(check, hello());
+            assert_eq!(device_words(&rig), words::devices(words::Devices::ForcedOut { music_cut_off: false }));
+        } else {
+            rig.fail(check, How::Connect);
+            assert_eq!(device_words(&rig), words::devices(words::Devices::Unconfirmed));
+            assert!(!row(&rig).working);
+        }
+    }
+}
+
+/// SHOULD 2: two answers parked at one address are each settled on their own merits: one that
+/// cannot be taken (another account's) never stops the other's verdict.
+#[test]
+fn parked_answers_are_each_settled_on_their_own_merits() {
+    let mut rig = running(1);
+    let (scope, deletion) = deletion(&rig);
+    let change = ask_to(&rig.press(change_password()), account::CHANGE_PASSWORD).id;
+    assert!(write(&mut rig, change));
+    let out = feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion));
+    let delete = only_ask(&out).id;
+    let out = late_unstamped(&mut rig, delete, done(SignedOut {}, receipt_full(backend(), AccountId::new(999).unwrap(), 1, 2, 1)));
+    let check = check_in(&out);
+    rig.reply(change, done(PasswordChanged {}, receipt(1)));
+    let out = rig.reply(check, hello());
+    assert_eq!(rig.shown().password.state, PasswordState::Changed, "the password's own verdict");
+    assert_eq!(app_result(&out, 1), Some(AppResult::Stopped), "another account's answer is not this one's");
+    assert_eq!(saved_life(&rig), 1);
+}
+
+/// K2: a parked answer is never stranded. With its check never answered, the driver is woken
+/// for it, and it is settled (not known, then reconciled, for a delete) within its own limit
+/// and the reconciliation's; written all the while, never "not reached".
+#[test]
+fn a_parked_answer_with_no_answer_to_its_check_is_settled_by_its_limit() {
+    let mut rig = running(1);
+    let (_, deletion) = deletion(&rig);
+    let scope = rig.client.app_session().unwrap().scope;
+    let out = feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion));
+    let delete = only_ask(&out).id;
+    let parked_at = rig.client.line_clock();
+    let mut out = late_unstamped(&mut rig, delete, done(SignedOut {}, at_life(2)));
+    assert!(!rig.client.live.as_ref().unwrap().late.is_empty());
+    let result = loop {
+        if let Some(result) = app_result(&out, 1) {
+            break result;
+        }
+        assert!(rig.client.app_call_written(1));
+        let parked = !rig.client.live.as_ref().unwrap().late.is_empty();
+        assert!(!parked || rig.client.line_clock() < parked_at + LATE_WITHIN_MS + HELLO_FLOOR_MS * 4, "settled by its limit");
+        out = wake(&mut rig);
+    };
+    assert_eq!(result, AppResult::Unsure, "the check never came: not known");
+    assert_eq!(saved_life(&rig), 1);
+}
+
+/// K2: no network or Offline: no check is coming, and a parked password answer says at once that
+/// it could not be confirmed.
+#[test]
+fn a_parked_answer_is_settled_when_no_check_can_come() {
+    for cut in ["network", "Offline"] {
+        let mut rig = running(1);
+        let change = ask_to(&rig.press(change_password()), account::CHANGE_PASSWORD).id;
+        late_unstamped(&mut rig, change, done(PasswordChanged {}, receipt(1)));
+        rig.happen(if cut == "network" { Happened::Network { up: false } } else { Happened::Offline(true) });
+        assert_ne!(rig.shown().password.state, PasswordState::Working, "{cut}");
+        assert_eq!(rig.shown().password.words, words::PASSWORD_UNCONFIRMED, "{cut}");
+        assert!(rig.client.live.as_ref().unwrap().late.is_empty(), "{cut}");
+    }
+}
+
+/// K2: the app gave up on a parked delete: its receipt is still taken when the check names ours
+/// (and gives no result to a caller that is gone).
+#[test]
+fn a_parked_answer_whose_caller_gave_up_still_has_its_receipt_taken() {
+    let mut rig = running(1);
+    let (scope, deletion) = deletion(&rig);
+    let out = feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion));
+    let delete = only_ask(&out).id;
+    let out = late_unstamped(&mut rig, delete, done(SignedOut {}, at_life(2)));
+    let check = check_in(&out);
+    rig.happen(Happened::AppCancelled { request: 1 });
+    assert!(!rig.client.app_call_waiting(1) && !rig.client.app_call_written(1));
+    let out = rig.reply(check, hello());
+    assert_eq!(app_result(&out, 1), None);
+    assert_eq!(saved_life(&rig), 2, "the life it carried is taken");
+}
+
+/// K5: every way a held deed is dropped settles it on screen. Held (not written) when the
+/// network goes, or when the check names another server: the password sheet and the device row
+/// leave "working".
+#[test]
+fn a_held_deed_dropped_is_never_left_working() {
+    for how in ["network", "another server"] {
+        let mut rig = running(1);
+        let scope = rig.client.app_session().unwrap().scope;
+        let first = force_out(&mut rig);
+        assert!(write(&mut rig, first));
+        rig.reply(first, done(ForcedOut { music_cut_off: false }, receipt(1)));
+        let out = rig.press(Press::OpenDevices);
+        let list = ask_to(&out, account::LIST_DEVICES).id;
+        rig.reply(list, devices_body(1, vec![this_device(), device(5, Some(81), false)]));
+        another_answer_unreadable(&mut rig, scope, 2, (404, b"Not Found".to_vec()));
+        rig.confirm = false;
+        let out = rig.press(change_password());
+        assert_eq!(asks_to(&out, account::CHANGE_PASSWORD), 0, "{how}: held for the check");
+        let out = rig.press(Press::ForceOut { device: 5 });
+        assert_eq!(asks_to(&out, account::FORCE_OUT), 0, "{how}: held for the check");
+        assert_eq!(rig.shown().password.state, PasswordState::Working);
+        let check = rig.client.live.as_ref().unwrap().flight.iter().find(|flight| matches!(flight.what, Purpose::Verify { .. })).map(|flight| flight.id);
+        match how {
+            "network" => { rig.happen(Happened::Network { up: false }); }
+            _ => { rig.reply(check.unwrap(), hello_from(stranger(), &["accounts"])); }
+        }
+        assert_ne!(rig.shown().password.state, PasswordState::Working, "{how}: the sheet");
+        assert!(rig.shown().devices.rows.iter().all(|row| !row.working), "{how}: the row");
+        assert!(rig.client.live.as_ref().unwrap().flight.iter().all(|flight| flight.held.is_none()), "{how}: nothing held");
+    }
+}
+
+/// K8: for a deed written, "not dealt with" (which the server can say after saving it) is not a
+/// refusal: not known. A definite refusal (the wrong password, busy, too many tries) stays one.
+#[test]
+fn not_dealt_with_after_a_write_is_not_known_and_a_definite_refusal_stays_definite() {
+    let mut rig = running(1);
+    let change = ask_to(&rig.press(change_password()), account::CHANGE_PASSWORD).id;
+    assert!(write(&mut rig, change));
+    rig.reply(change, refused(Refusal::NotDealtWith));
+    assert_eq!(rig.shown().password.words, words::PASSWORD_UNCONFIRMED);
+
+    let mut rig = running(1);
+    let change = ask_to(&rig.press(change_password()), account::CHANGE_PASSWORD).id;
+    assert!(write(&mut rig, change));
+    rig.reply(change, refused(Refusal::NotAllowed(account::NotAllowed::WrongLogin)));
+    assert_eq!(rig.shown().password.state, PasswordState::WrongCurrent);
+
+    let mut rig = running(1);
+    let first = force_out(&mut rig);
+    assert!(write(&mut rig, first));
+    rig.reply(first, refused(Refusal::NotDealtWith));
+    assert_eq!(device_words(&rig), words::devices(words::Devices::Unconfirmed));
+
+    for definite in [Refusal::Busy { retry_after_seconds: None }, Refusal::NotAllowed(account::NotAllowed::Denied), Refusal::TooManyTries(Wait::new(3).unwrap())] {
+        let mut rig = running(1);
+        let (scope, deletion) = deletion(&rig);
+        let out = feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion));
+        let delete = only_ask(&out).id;
+        assert!(write(&mut rig, delete));
+        let what = format!("{definite:?}");
+        let out = rig.reply(delete, refused(definite));
+        assert_eq!(app_result(&out, 1), Some(AppResult::Checked), "{what}: the app reads the refusal");
+    }
+}
+
+/// K10: a grant is a one-use permit: a second for the same ask is refused, and the ask is still
+/// waited on once.
+#[test]
+fn a_second_grant_for_the_same_ask_is_refused() {
+    let mut rig = running(1);
+    let (scope, deletion) = deletion(&rig);
+    let out = feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion));
+    let delete = only_ask(&out).id;
+    assert!(write(&mut rig, delete));
+    assert!(!write(&mut rig, delete), "a second write of the same deed");
+    assert!(rig.client.knows_ask(delete));
+    let out = stamped(&mut rig, delete, done(SignedOut {}, at_life(2)));
+    assert_eq!(app_result(&out, 1), Some(AppResult::Checked));
 }

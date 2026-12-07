@@ -75,6 +75,12 @@ pub(crate) fn active(context: Context) -> bool {
     current().is_some_and(|now| !now.offline && now.verified && now.same_session(context))
 }
 
+/// C61 (K7): the session that made a call is still the one signed in (Offline or not, checked
+/// or not): an outcome already authorised for it may still be delivered to it.
+pub(crate) fn owns(context: Context) -> bool {
+    current().is_some_and(|now| now.same_session(context))
+}
+
 pub(crate) fn post(
     context: Context,
     path: &str,

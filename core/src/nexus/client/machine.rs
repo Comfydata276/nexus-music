@@ -42,21 +42,6 @@ impl Live {
         });
     }
 
-    /// Drops what is held, answering each held app call at once (M6): unreachable, or stopped
-    /// for sharing. A held telling's note is kept, to be told later.
-    pub(super) fn drop_held(&mut self, origin: Option<&str>, out: &mut Vec<Do>) {
-        self.flight.retain(|flight| {
-            if flight.held.is_none() || origin.is_some_and(|origin| flight.origin != origin) {
-                return true;
-            }
-            if let Purpose::App { request, endpoint, .. } = flight.what {
-                let result = if endpoint.sharing() { AppResult::Stopped } else { AppResult::Unreachable };
-                out.push(Do::AppResult { request, result });
-            }
-            false
-        });
-    }
-
     /// Where an ask of this kind goes, and the backend expected there (`None` for one that
     /// carries nothing secret, or whose own `hello` is the check).
     fn origin_for(&self, what: &Purpose) -> Option<(NexusOrigin, Option<(String, String)>)> {
@@ -185,6 +170,8 @@ impl Client {
                 let (within, max) = endpoint.limits();
                 (Method::Post, within, max)
             }
+            // K6: its wait is what is left of the reconciliation's one limit.
+            Purpose::Reconcile { within_ms, .. } => (Method::Post, *within_ms, events::STATS_REPLY_BYTES),
             _ => (Method::Post, CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
         };
         if (method == Method::Post) != body.is_some() {
@@ -213,7 +200,7 @@ impl Client {
             live.flight.push(Flight { origin: at.clone(), epoch, expected, granted: false, fast_check, until: None, id, what, max_body, held: Some((at.clone(), ask)), unsent: None, reheld: 0 });
             self.ask_check(&at, out);
         } else {
-            let room = if fast_check { 0 } else { DISPATCH_ROOM_MS };
+            let room = if fast_check || matches!(what, Purpose::Reconcile { .. }) { 0 } else { DISPATCH_ROOM_MS };
             let until = now.saturating_add(within_ms).saturating_add(room);
             // C61: a pressed deed keeps a copy until its write is granted, to wait again for a
             // check if the epoch moves before it.
@@ -241,6 +228,8 @@ impl Client {
         let Some(live) = self.live.as_ref() else { return };
         let origins: std::collections::BTreeSet<_> = live.flight.iter()
             .filter(|flight| flight.held.is_some()).map(|flight| flight.origin.clone())
+            // K2: a parked answer waits for a check too: one is out or asked for it.
+            .chain(live.late.iter().map(|late| late.origin.clone()))
             .chain(self.origins.iter().filter(|(_, state)| state.ending.is_some()).map(|(origin, _)| origin.clone()))
             .collect();
         for origin in origins {
@@ -261,24 +250,27 @@ impl Client {
     pub(super) fn release_held(&mut self, origin: &str, named: BackendId, out: &mut Vec<Do>) {
         let epoch = self.epoch(origin);
         let now = self.line_clock();
+        // K5: held for another backend than the one named: dropped, each saying so.
+        self.drop_held_where(out, |flight| flight.origin == origin && flight.expected != Some(named));
+        let reconcile_until = self.reconcile_deadline();
         let Some(live) = self.live.as_mut() else { return };
         let mut next = self.next_ask;
         live.flight.retain_mut(|flight| {
             if flight.origin != origin || flight.held.is_none() {
                 return true;
             }
-            if flight.expected != Some(named) {
-                if let Purpose::App { request, endpoint, .. } = flight.what {
-                    let result = if endpoint.sharing() { AppResult::Stopped } else { AppResult::Unreachable };
-                    out.push(Do::AppResult { request, result });
-                }
-                return false;
-            }
             let (_, mut ask) = flight.held.take().unwrap();
             next = next.wrapping_add(1);
             flight.id = next;
             flight.epoch = epoch;
             flight.until = Some(now.saturating_add(ask.within_ms).saturating_add(DISPATCH_ROOM_MS));
+            // K6: a reconciliation's read waits only for what is left of its one limit.
+            if let Purpose::Reconcile { within_ms, .. } = &mut flight.what {
+                let Some(deadline) = reconcile_until.filter(|deadline| *deadline > now) else { return false };
+                *within_ms = deadline - now;
+                ask.within_ms = deadline - now;
+                flight.until = Some(deadline);
+            }
             ask.id = next;
             flight.unsent = flight.what.holds_again().then(|| ask.copy());
             out.push(Do::Ask(ask));
@@ -301,63 +293,45 @@ impl Client {
             if let Purpose::App { request, .. } = flight.what {
                 out.push(Do::AppResult { request, result: AppResult::Unreachable });
             }
+            if let Purpose::RecapNotice { scope, accept: true } = flight.what {
+                self.recap_accept_failed(scope);
+            }
             self.failed_purpose(flight.what, Failure { how: How::Connect, inside: None, permission: None }, given);
         }
         // C61: late answers with no stamp are not taken.
-        self.settle_late(origin, None, out);
+        self.settle_late_unconfirmed(origin, out);
     }
 
-    /// C61 (C2): the late answers with no stamp at this origin, settled by a check of it.
-    /// `named`: the backend the check named (`None`: it failed, or another server answered).
-    /// Ours: every receipt is taken, then every app call is answered as checked (so the app
-    /// reads its answer with the new life already in place). Otherwise nothing is taken, and
-    /// each call is not reached, or unsure if it was a deed written to the server. A sign-out
-    /// since: stopped.
-    pub(super) fn settle_late(&mut self, origin: &str, named: Option<BackendId>, out: &mut Vec<Do>) {
-        let generation = self.generation;
-        let at = canonical(origin);
+    /// K5: drops what is held (at `origin`, or everywhere): nothing of it was written. Each
+    /// ends saying so: an app call unreachable (stopped for sharing), an Accept on its dialog,
+    /// a password change and a force out on their sheet and row, never left "working" with
+    /// nothing out. A held telling's note is kept, to be told later.
+    pub(super) fn drop_held(&mut self, origin: Option<&str>, out: &mut Vec<Do>) {
+        self.drop_held_where(out, |flight| origin.is_none_or(|origin| flight.origin == origin));
+    }
+
+    fn drop_held_where(&mut self, out: &mut Vec<Do>, which: impl Fn(&Flight) -> bool) {
         let Some(live) = self.live.as_mut() else { return };
-        if !live.late.iter().any(|late| canonical(&late.origin) == at) {
-            return;
-        }
-        let (here, kept): (Vec<Late>, Vec<Late>) = std::mem::take(&mut live.late).into_iter().partition(|late| canonical(&late.origin) == at);
-        live.late = kept;
-        let ours = named.is_some() && live.saved.as_ref().is_some_and(|saved| canonical(&saved.nexus) == at && BackendId::from_hex(&saved.backend_id) == named);
-        let mut taken = true;
-        if ours {
-            for seen in here.iter().filter(|late| late.generation == generation).filter_map(|late| late.seen) {
-                taken &= self.absorb(seen, out);
+        let (held, kept): (Vec<Flight>, Vec<Flight>) = std::mem::take(&mut live.flight).into_iter()
+            .partition(|flight| flight.held.is_some() && which(flight));
+        live.flight = kept;
+        for flight in held {
+            match flight.what {
+                Purpose::App { request, endpoint, .. } => {
+                    let result = if endpoint.sharing() { AppResult::Stopped } else { AppResult::Unreachable };
+                    out.push(Do::AppResult { request, result });
+                }
+                Purpose::RecapNotice { scope, accept: true } => self.recap_accept_failed(scope),
+                Purpose::Reconcile { request, .. } => self.reconcile_read_failed(request),
+                what => self.stale_purpose(what),
             }
-        }
-        for late in here {
-            let Some((request, unsure)) = late.request else { continue };
-            let result = if late.generation != generation {
-                AppResult::Stopped
-            } else if ours && taken {
-                AppResult::Checked
-            } else if unsure {
-                AppResult::Unsure
-            } else {
-                AppResult::Unreachable
-            };
-            out.push(Do::AppResult { request, result });
-        }
-    }
-
-    /// C61: every late answer waiting for a check is settled as not confirmed (Offline: no
-    /// check is coming).
-    fn settle_all_late(&mut self, out: &mut Vec<Do>) {
-        let origins: std::collections::BTreeSet<String> = self.live.as_ref()
-            .map(|live| live.late.iter().map(|late| canonical(&late.origin)).collect()).unwrap_or_default();
-        for origin in origins {
-            self.settle_late(&origin, None, out);
         }
     }
 
     /// C61 (R5): a password change or a force out that was written, whose answer cannot be
     /// read or never came. Whether it was done is not known, and the words say so; for a force
     /// out the list is asked again, and shows it. Says whether `what` was one of them.
-    fn written_unconfirmed(&mut self, what: &Purpose, out: &mut Vec<Do>) -> bool {
+    pub(super) fn written_unconfirmed(&mut self, what: &Purpose, out: &mut Vec<Do>) -> bool {
         match what {
             Purpose::ChangePassword => {
                 self.set_password(PasswordState::CantReach, 0);
@@ -778,12 +752,11 @@ impl Client {
         self.forget_line_refusal();
         if let Some(live) = self.live.as_mut() {
             live.retain_flights(out, |flight| flight.what.parting());
-            // C61: late answers waiting for a check end with the account.
-            for late in std::mem::take(&mut live.late) {
-                if let Some((request, _)) = late.request {
-                    out.push(Do::AppResult { request, result: AppResult::Stopped });
-                }
-            }
+        }
+        // C61: late answers waiting for a check end with the account: an app call stopped, a
+        // deed written not known (K7: never shown as the next account's work).
+        self.settle_all_late(out);
+        if let Some(live) = self.live.as_mut() {
             live.renewal = Renewal::default();
             live.devices = Devices::not_asked();
             live.password = PasswordShown::idle();
@@ -963,12 +936,15 @@ impl Client {
         // A write refused because the epoch moved was held again at the grant (C61): this
         // finds nothing, and the call waits for its check.
         let Some(flight) = self.take_flight(ask) else { return };
-        if let Purpose::App { request, endpoint, .. } = flight.what {
+        if let Purpose::App { request, endpoint, scope, .. } = flight.what {
             let result = if flight.granted && endpoint.written_deed() { AppResult::Unsure } else { AppResult::Unreachable };
-            out.push(Do::AppResult { request, result });
+            self.give_app_result(request, endpoint, scope, result, out);
         }
         if let Purpose::RecapNotice { scope, accept: true } = flight.what {
             self.recap_accept_failed(scope);
+        }
+        if let Purpose::Reconcile { request, .. } = flight.what {
+            self.reconcile_read_failed(request);
         }
         if flight.granted && self.written_unconfirmed(&flight.what, out) {
             return;
@@ -1070,11 +1046,7 @@ impl Client {
                         return None;
                     }
                 } else {
-                    let generation = self.generation;
-                    if let Some(live) = self.live.as_mut() {
-                        live.late.push(Late { origin: nexus.clone(), generation, seen: Some(seen), request: None });
-                    }
-                    self.ask_check(&nexus, out);
+                    self.park_receipt(nexus.clone(), seen, out);
                 }
             }
             return Some(outcome);
@@ -1109,7 +1081,7 @@ impl Client {
     /// and a later one means the data was put back. A music login's number above what is
     /// known is remembered, to be asked for once the answer's own part is done. Says
     /// whether the answer may be acted on.
-    fn absorb(&mut self, seen: Seen, out: &mut Vec<Do>) -> bool {
+    pub(super) fn absorb(&mut self, seen: Seen, out: &mut Vec<Do>) -> bool {
         let Some(live) = self.live.as_mut() else { return false };
         let Some(saved) = live.saved.as_mut() else { return false };
         if seen.restore < saved.restore {
@@ -1224,6 +1196,13 @@ impl Client {
                 self.heard_at(&origin);
             }
         }
+        // C61 (K1): a deed's or an app call's answer that came after the epoch moved, with no
+        // stamp: no verdict of it is given to anyone until a check of the origin names ours.
+        if !current && body.1.is_none() && what.parks_late() {
+            self.park(origin, what, status, bytes, out);
+            self.settle(given, out);
+            return;
+        }
         match what {
             Purpose::Hello(pending) => self.answered_hello(pending, status, bytes, body.1, given, out),
             Purpose::Verify { origin } => self.answered_verify(origin, status, bytes, body.1, given, out),
@@ -1264,18 +1243,9 @@ impl Client {
                 if endpoint.sharing() && matches!(status, 404 | 405) && self.line_supported() {
                     self.check_line_hello(scope, out);
                 }
-                // C61 (C2): a late answer with no stamp is given only once a check of the origin
-                // names our backend; its receipt waits with it (`common`).
-                if !current && body.1.is_none() && !endpoint.sharing() && result == AppResult::Checked {
-                    let generation = self.generation;
-                    if let Some(live) = self.live.as_mut() {
-                        live.late.push(Late { origin: origin.clone(), generation, seen: None, request: Some((request, endpoint.written_deed())) });
-                    }
-                    self.ask_check(&origin, out);
-                } else {
-                    out.push(Do::AppResult { request, result });
-                }
+                self.give_app_result(request, endpoint, scope, result, out);
             }
+            Purpose::Reconcile { request, .. } => self.answered_reconcile(request, status, bytes, from, given, out),
         }
         self.settle(given, out);
     }
@@ -1457,7 +1427,7 @@ impl Client {
             }
             if self.confirmed(&origin) == Some(hello.id) {
                 // C61: late answers first, so a call sent now meets the life they carried.
-                self.settle_late(&origin, Some(hello.id), out);
+                self.settle_late_confirmed(&origin, hello.id, given, out);
                 self.release_held(&origin, hello.id, out);
             }
         } else {
@@ -1499,7 +1469,9 @@ impl Client {
             live.stranger = true;
             // A refusal from it is not obeyed, and nothing held goes to it (C37).
             let moved = live.saved.as_ref().map(|saved| saved.nexus.clone());
-            live.drop_held(moved.as_deref(), out);
+            self.drop_held(moved.as_deref(), out);
+        }
+        if let Some(live) = self.live.as_mut() {
             // Already written calls can still carry back their own result.
             live.retain_flights(out, |flight| flight.granted || flight.what.parting());
             if !live.waiting(|what| matches!(what, Purpose::ChangePassword))
@@ -1523,7 +1495,7 @@ impl Client {
         }
         // C61: nothing unstamped is taken from this address now.
         if let Some(origin) = self.active_origin().map(str::to_owned) {
-            self.settle_late(&origin, None, out);
+            self.settle_late_unconfirmed(&origin, out);
         }
     }
 
@@ -1786,7 +1758,7 @@ impl Client {
         }
     }
 
-    fn answered_force_out(&mut self, device: u64, session: u64, outcome: Outcome<ForcedOut>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
+    pub(super) fn answered_force_out(&mut self, device: u64, session: u64, outcome: Outcome<ForcedOut>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
         let Some(outcome) = self.common(outcome, from, given, out) else { return };
         let Some(live) = self.live.as_mut() else { return };
         // Only a row still naming the session that was forced out: one listed since with a
@@ -1803,8 +1775,9 @@ impl Client {
         match outcome {
             Outcome::Done(ForcedOut { music_cut_off }, _) => gone(live, words::devices(words::Devices::ForcedOut { music_cut_off })),
             Outcome::Refused(Why::NoSuchDevice, _) => gone(live, words::devices(words::Devices::Gone)),
-            // C61 (R5): written, and the answer cannot be read.
-            Outcome::Nothing => {
+            // C61 (R5): written, and the answer cannot be read; (K8) or "not dealt with", which
+            // the server can say after saving it.
+            Outcome::Nothing | Outcome::Refused(Why::NotDealtWith, _) => {
                 self.written_unconfirmed(&Purpose::ForceOut { device, session }, out);
             }
             Outcome::Refused(..) => {
@@ -1816,7 +1789,7 @@ impl Client {
         }
     }
 
-    fn answered_change(&mut self, outcome: Outcome<PasswordChanged>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
+    pub(super) fn answered_change(&mut self, outcome: Outcome<PasswordChanged>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
         let Some(outcome) = self.common(outcome, from, given, out) else { return };
         match outcome {
             Outcome::Done(PasswordChanged {}, _) => self.set_password(PasswordState::Changed, 0),
@@ -1824,8 +1797,9 @@ impl Client {
             Outcome::Refused(Why::PasswordNotAllowed, _) => self.set_password(PasswordState::NotAllowed, 0),
             Outcome::Refused(Why::Busy { seconds }, _) => self.set_password(PasswordState::Busy, seconds.unwrap_or(0)),
             Outcome::Refused(Why::TooManyTries { seconds }, _) => self.set_password(PasswordState::TooManyTries, seconds),
-            // C61 (R5): written, and the answer cannot be read.
-            Outcome::Nothing => {
+            // C61 (R5): written, and the answer cannot be read; (K8) or "not dealt with", which
+            // the server can say after saving it.
+            Outcome::Nothing | Outcome::Refused(Why::NotDealtWith, _) => {
                 self.written_unconfirmed(&Purpose::ChangePassword, out);
             }
             Outcome::Refused(..) => self.set_password(PasswordState::CantReach, 0),
@@ -1838,10 +1812,14 @@ impl Client {
 
     pub(super) fn failed(&mut self, ask: u64, failure: Failure, given: &Given, out: &mut Vec<Do>) {
         let Some(flight) = self.take_flight(ask) else { return };
-        if let Purpose::App { request, endpoint, .. } = flight.what {
-            // C61 (R5): a written delete that got no answer it could read may be done.
+        if let Purpose::App { request, endpoint, scope, .. } = flight.what {
+            // C61 (R5): a written delete that got no answer it could read may be done (K6: it
+            // is reconciled).
             let result = if flight.granted && endpoint.written_deed() { AppResult::Unsure } else { AppResult::Unreachable };
-            out.push(Do::AppResult { request, result });
+            self.give_app_result(request, endpoint, scope, result, out);
+        }
+        if let Purpose::Reconcile { request, .. } = flight.what {
+            self.reconcile_read_failed(request);
         }
         // C53: an Accept that did not reach the server says so; the next press asks again.
         if let Purpose::RecapNotice { scope, accept: true } = flight.what {
@@ -1939,6 +1917,11 @@ impl Client {
             Purpose::Events { account, batch } => self.failed_events((account, batch.life()), given),
             // That attempt is spent; the next is the schedule's.
             Purpose::Diagnostics | Purpose::App { .. } | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. } => self.unreached(given),
+            // K6: the next read after the gap, within the reconciliation's one limit.
+            Purpose::Reconcile { request, .. } => {
+                self.unreached(given);
+                self.reconcile_read_failed(request);
+            }
         }
     }
 
@@ -1993,7 +1976,8 @@ impl Client {
                 Purpose::Tell { .. } => {}
                 Purpose::App { request, .. } => out.push(Do::AppResult { request, result: AppResult::Stopped }),
                 Purpose::Verify { .. } => live.flight.push(flight),
-                Purpose::Events { .. } | Purpose::Diagnostics | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. } => {}
+                // A read for a reconciliation not written: the reconciliation ends not known.
+                Purpose::Events { .. } | Purpose::Diagnostics | Purpose::RecapNotice { .. } | Purpose::RecapEvents { .. } | Purpose::Reconcile { .. } => {}
             }
         }
         live.sending.reset();

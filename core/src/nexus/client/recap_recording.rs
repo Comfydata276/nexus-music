@@ -169,8 +169,12 @@ struct HeldAccept {
     scope: AppScope,
     /// The account's notice status version the person saw the notice under.
     shown: u64,
-    /// When it was pressed, on the line's clock ([`RECAP_HOLD_MS`]).
+    /// When it was pressed, on the line's clock ([`RECAP_HOLD_MS`]): the press's own deadline
+    /// runs from here through every hold, ask and hold again (C61, K3).
     at_ms: u64,
+    /// C61 (K3): how many times the press's Accept went back to wait for a check after its
+    /// write was refused because the epoch moved ([`REHOLD_MAX`]).
+    reheld: u8,
 }
 
 /// How an answer to the notice ended (C53).
@@ -195,9 +199,10 @@ pub(super) struct RecapSending {
     status: Option<(AppScope, NoticeStatus)>,
     checked: Option<(AppScope, u64)>,
     accept_held: Option<HeldAccept>,
-    /// An Accept call that went for this session, with the status version it was pressed
-    /// under, not put off by Later since (C53): how it ends is said on the dialog.
-    accept_out: Option<(AppScope, u64)>,
+    /// An Accept call that went for this session, the press it was asked for (its status
+    /// version, deadline and count), not put off by Later since (C53): how it ends is said on
+    /// the dialog. C61 (K4): its write is granted only while this press is live.
+    accept_out: Option<HeldAccept>,
     /// The last Accept for this session ended without the server's yes, and why (C53).
     unreached: Option<(AppScope, Unsent)>,
     /// The dialog is not on screen, as the adapter last told (C53). Kept over sign-ins: it is
@@ -245,7 +250,7 @@ impl RecapSending {
     /// Offline turned on: as [`Self::pause`], and an Accept held or out ends saying Offline
     /// mode is on (C53).
     pub(super) fn went_offline(&mut self) {
-        let pressed = self.accept_held.map(|held| held.scope).or(self.accept_out.map(|(scope, _)| scope));
+        let pressed = self.accept_held.map(|held| held.scope).or(self.accept_out.map(|press| press.scope));
         self.pause();
         if let Some(scope) = pressed {
             self.unreached = Some((scope, Unsent::Offline));
@@ -394,6 +399,11 @@ impl Client {
                 if let Some(held) = live.recap.accept_held.take() {
                     live.recap.unreached = Some((held.scope, Unsent::NotSent));
                 }
+                // C61 (K4): the press ends with the dialog: an Accept made for it and not yet
+                // written never is; one written already is answered as it is.
+                if drop_unwritten_accepts(live) && let Some(press) = live.recap.accept_out.take() {
+                    live.recap.unreached = Some((press.scope, Unsent::NotSent));
+                }
             }
             RecapInput::Shown => live.recap.off_screen = false,
             _ if !live.recap.enabled => {}
@@ -414,6 +424,9 @@ impl Client {
                 live.recap.accept_held = None;
                 live.recap.accept_out = None;
                 live.recap.unreached = None;
+                // C61 (K4): Later ends the press, and every Accept made for it not yet written:
+                // none is written after it.
+                drop_unwritten_accepts(live);
             }
             RecapInput::Waiting { account, life, pending, from_sequence } => {
                 if live.journal() != Some((account, life)) { return; }
@@ -443,7 +456,7 @@ impl Client {
             live.recap.held = false;
         }
         if live.recap.checked != Some((scope, epoch)) {
-            self.ask_recap_notice(false, out);
+            self.ask_recap_notice(None, out);
             return;
         }
         let account = JournalAccount { backend_id: scope.backend, account: scope.account };
@@ -496,7 +509,7 @@ impl Client {
         if live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, accept: true } if *asked == scope)) {
             return;
         }
-        live.recap.accept_held = Some(HeldAccept { scope, shown, at_ms });
+        live.recap.accept_held = Some(HeldAccept { scope, shown, at_ms, reheld: 0 });
         if self.recap_authority().is_none() {
             self.person_waiting(out);
         }
@@ -530,7 +543,7 @@ impl Client {
         match self.recap_authority() {
             Some((scope, epoch)) => {
                 // Not yet checked in this epoch: `recap_due` asks the check, and its answer decides.
-                if scope == held.scope && checked == Some((scope, epoch)) && self.ask_recap_notice(true, out)
+                if scope == held.scope && checked == Some((scope, epoch)) && self.ask_recap_notice(Some(held), out)
                     && let Some(live) = self.live.as_mut()
                 {
                     live.recap.accept_held = None;
@@ -541,21 +554,34 @@ impl Client {
         }
     }
 
-    /// C61 (R2): an Accept refused at its write only because the epoch moved (`hold_again`
+    /// C61 (R2, K3): an Accept refused at its write only because the epoch moved (`hold_again`
     /// checked that): nothing of it was written. It is held as C53 holds a press made while
     /// the server is not confirmed: the status is checked in the new epoch, and the Accept
-    /// goes only while it is the one the person saw the notice under; the hold's limit runs
-    /// from when it was asked. Says whether it was held.
+    /// goes only while it is the one the person saw the notice under. The press keeps its
+    /// identity, its own deadline (from the press, [`RECAP_HOLD_MS`]) and its count through the
+    /// round trip: past either budget, or with the dialog gone, it is not held, and the press
+    /// ends in words (the write refused, the driver cancels it: `cancel_ask`). Says whether it
+    /// was held.
     pub(super) fn hold_accept_again(&mut self, ask: u64) -> bool {
         let now = self.line_clock();
         let Some(live) = self.live.as_mut() else { return false; };
         let Some(index) = live.flight.iter().position(|flight| flight.id == ask && flight.held.is_none()) else { return false; };
         let Purpose::RecapNotice { scope, accept: true } = live.flight[index].what else { return false; };
-        let Some((_, shown)) = live.recap.accept_out.take_if(|(out, _)| *out == scope) else { return false; };
+        let Some(press) = live.recap.accept_out.filter(|press| press.scope == scope) else { return false; };
+        if press.reheld >= super::confirmation::REHOLD_MAX || now >= press.at_ms.saturating_add(RECAP_HOLD_MS) || live.recap.off_screen {
+            return false;
+        }
+        live.recap.accept_out = None;
         live.flight.remove(index);
-        let at_ms = live.recap.asked_at.unwrap_or(now);
-        live.recap.accept_held = Some(HeldAccept { scope, shown, at_ms });
+        live.recap.accept_held = Some(HeldAccept { reheld: press.reheld + 1, ..press });
         true
+    }
+
+    /// C61 (K4): an Accept for `scope` may be written now: the press that asked for it is still
+    /// live (not ended by Later, its own deadline, or the dialog going off screen).
+    pub(super) fn accept_press_live(&self, scope: AppScope) -> bool {
+        let Some(live) = self.live.as_ref() else { return false; };
+        live.recap.accept_out.is_some_and(|press| press.scope == scope && self.recap_hold_live(&press))
     }
 
     /// C53: a hold may still be sent: within its limit, and the dialog on screen.
@@ -570,7 +596,7 @@ impl Client {
         let why = why.unwrap_or_else(|| self.recap_unsent_why());
         let Some(live) = self.live.as_mut() else { return; };
         live.recap.accept_held = live.recap.accept_held.filter(|held| held.scope != scope);
-        live.recap.accept_out = live.recap.accept_out.filter(|(out, _)| *out != scope);
+        live.recap.accept_out = live.recap.accept_out.filter(|press| press.scope != scope);
         live.recap.unreached = Some((scope, why));
     }
 
@@ -589,7 +615,7 @@ impl Client {
     /// failed (dropped unread: an answer after the connection changed, another server's
     /// answer, the session ended), ends without a yes: said on the dialog.
     fn settle_accept_out(&mut self) {
-        let Some((scope, _)) = self.live.as_ref().and_then(|live| live.recap.accept_out) else { return; };
+        let Some(scope) = self.live.as_ref().and_then(|live| live.recap.accept_out).map(|press| press.scope) else { return; };
         let out = self.live.as_ref().is_some_and(|live|
             live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, accept: true } if *asked == scope)));
         if !out {
@@ -599,7 +625,7 @@ impl Client {
 
     /// C53: an Accept call failed (no answer). Said on the dialog unless it was put off since.
     pub(super) fn recap_accept_failed(&mut self, scope: AppScope) {
-        if self.live.as_ref().is_some_and(|live| live.recap.accept_out.is_some_and(|(out, _)| out == scope)) {
+        if self.live.as_ref().is_some_and(|live| live.recap.accept_out.is_some_and(|press| press.scope == scope)) {
             self.recap_unsent(scope, None);
         }
     }
@@ -622,7 +648,9 @@ impl Client {
             || self.origin_state(origin).is_some_and(|state| state.hello.is_some() || state.verify_due.is_some())
     }
 
-    fn ask_recap_notice(&mut self, accept: bool, out: &mut Vec<Do>) -> bool {
+    /// `press`: an Accept, for that press; `None`: the notice's status.
+    fn ask_recap_notice(&mut self, press: Option<HeldAccept>, out: &mut Vec<Do>) -> bool {
+        let accept = press.is_some();
         let Some((scope, epoch)) = self.recap_authority() else { return false; };
         if self.live.as_ref().is_some_and(|live| live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { .. }))) {
             return false;
@@ -635,9 +663,8 @@ impl Client {
         if asked && let Some(live) = &mut self.live {
             live.recap.checked = Some((scope, epoch));
             live.recap.asked_at = Some(now);
-            if accept {
-                let shown = live.recap.status.as_ref().filter(|(owner, _)| *owner == scope).map_or(0, |(_, status)| status.version);
-                live.recap.accept_out = Some((scope, shown));
+            if let Some(press) = press {
+                live.recap.accept_out = Some(press);
             }
         }
         asked
@@ -688,8 +715,8 @@ impl Client {
     pub(super) fn answered_recap_notice(&mut self, scope: AppScope, accept: bool, status: u16, body: &[u8], from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
         // A held Accept waits for this answer only: taken here, whatever it says.
         let held = self.live.as_mut().and_then(|live| live.recap.accept_held.take_if(|held| held.scope == scope));
-        let sent = if accept { self.live.as_mut().and_then(|live| live.recap.accept_out.take_if(|(out, _)| *out == scope)) } else { None };
-        let pressed = held.map(|held| held.shown).or(sent.map(|(_, shown)| shown));
+        let sent = if accept { self.live.as_mut().and_then(|live| live.recap.accept_out.take_if(|press| press.scope == scope)) } else { None };
+        let pressed = held.map(|held| held.shown).or(sent.map(|press| press.shown));
         // Past its limit, or the dialog off screen, at the answer: not held (C53).
         let live_held = held.filter(|held| self.recap_hold_live(held));
         let ended = self.read_recap_notice(scope, accept, live_held, status, body, from, given, out);
@@ -738,7 +765,7 @@ impl Client {
         // different one is offered again (C53).
         match held {
             Some(held) if version == held.shown => {
-                if self.ask_recap_notice(true, out) {
+                if self.ask_recap_notice(Some(held), out) {
                     NoticeEnd::Sent
                 } else {
                     if let Some(live) = &mut self.live { live.recap.accept_held = Some(held); }
@@ -822,11 +849,19 @@ impl Client {
 impl Client {
     pub(super) fn recap_hold_for_test(&mut self, scope: AppScope, shown: u64, at_ms: u64) {
         if let Some(live) = self.live.as_mut() {
-            live.recap.accept_held = Some(HeldAccept { scope, shown, at_ms });
+            live.recap.accept_held = Some(HeldAccept { scope, shown, at_ms, reheld: 0 });
         }
     }
 
     pub(super) fn recap_holding_for_test(&self) -> bool {
         self.live.as_ref().is_some_and(|live| live.recap.accept_held.is_some())
     }
+}
+
+/// C61 (K4): every Accept not yet written is dropped (held, or handed to the app and not granted
+/// its write). Says whether one was.
+fn drop_unwritten_accepts(live: &mut Live) -> bool {
+    let before = live.flight.len();
+    live.flight.retain(|flight| flight.granted || !matches!(flight.what, Purpose::RecapNotice { accept: true, .. }));
+    live.flight.len() != before
 }

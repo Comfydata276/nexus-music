@@ -11,6 +11,8 @@ pub(super) const DISPATCH_ROOM_MS: u64 = 7_000;
 /// C61: how many times one call may go back to wait for a check after its write was refused
 /// because the epoch moved. A server that keeps answering garbage cannot keep it waiting.
 pub(super) const REHOLD_MAX: u8 = 2;
+/// K2: the most deeds remembered as written and not yet given their result.
+const WRITTEN_MAX: usize = 32;
 
 #[derive(Default)]
 pub(super) struct OriginState {
@@ -168,7 +170,9 @@ impl Client {
             }).min()
         };
         let expiry = self.live.as_ref().and_then(|live| live.flight.iter().filter_map(|flight| flight.until).min());
-        [pending, expiry].into_iter().flatten().min()
+        // K2: a parked answer's own limit wakes the driver, whatever else is quiet.
+        let late = self.late_due().map(|due| due.max(self.line_clock().saturating_add(1)));
+        [pending, expiry, late].into_iter().flatten().min()
     }
 
     pub(super) fn expire_quiet_origins(&mut self) {
@@ -190,6 +194,7 @@ impl Client {
         for ask in ids {
             self.failed(ask, Failure { how: How::Timeout, inside: None, permission: None }, given, out);
         }
+        self.expire_late(out);
     }
 
     /// Sample at the first write permit. A previously released ask can lose authority
@@ -200,13 +205,29 @@ impl Client {
         if let Some(origin) = self.expired_line_origin() {
             self.invalidate(&origin);
         }
+        // K10: a grant is a one-use permit: a second for the same ask is refused, and holds
+        // nothing again (it was written once already).
+        if self.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.id == ask && flight.granted)) {
+            return false;
+        }
         if !self.waits_for(ask) {
             self.hold_again(ask);
             return false;
         }
-        if let Some(flight) = self.live.as_mut().and_then(|live| live.flight.iter_mut().find(|flight| flight.id == ask)) {
+        let Some(live) = self.live.as_mut() else { return false };
+        if let Some(flight) = live.flight.iter_mut().find(|flight| flight.id == ask) {
             flight.granted = true;
             flight.unsent = None;
+            // K2: a deed written stays "written" until its result is given to the app.
+            if let Purpose::App { request, endpoint, .. } = flight.what
+                && endpoint.written_deed()
+                && !live.written.contains(&request)
+            {
+                if live.written.len() >= WRITTEN_MAX {
+                    live.written.remove(0);
+                }
+                live.written.push(request);
+            }
         }
         true
     }

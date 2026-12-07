@@ -48,6 +48,11 @@ pub const NOT_DELETED_YET: &str = "Your Nexus server shows nothing deleted yet. 
 /// C61 (R5): the delete went out, its answer could not be read, and the server could not be
 /// asked whether it was done.
 pub const DELETE_UNCONFIRMED: &str = "Your Nexus server couldn't confirm whether your listening history was deleted. When it's available, open Your stats: if your history is still there, delete it again.";
+/// C61 (K7): a delete made for an account signed out of (or replaced by another) since, said
+/// for that account and never as the next one's.
+pub const DELETED_SIGNED_OUT: &str = "The listening history of the account you signed out of was deleted.";
+pub const DELETE_SIGNED_OUT_UNCONFIRMED: &str = "You signed out before your Nexus server confirmed whether that account's listening history was deleted. Sign in to it again and open Your stats: if its history is still there, delete it again.";
+pub const NOT_DELETED_SIGNED_OUT: &str = "Nothing was deleted from the account you signed out of.";
 pub const ABOUT: &str = "These are song starts your Nexus server recorded across your devices. Listening time uses the time heard when a device records the end of a song.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

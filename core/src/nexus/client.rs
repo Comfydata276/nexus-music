@@ -157,6 +157,9 @@ pub use confirmation::HELLO_FLOOR_MS;
 mod recheck;
 pub use recheck::{RECHECK_FIRST_MS, RECHECK_MAX_MS, RECHECK_QUICK_FOR_MS, RECHECK_QUICK_MS, RECHECK_STRANGE_MAX_MS};
 mod sending;
+mod parked;
+mod reconcile;
+pub use reconcile::{RECONCILE_GAP_MS, RECONCILE_MS};
 mod recap_recording;
 pub use recap_recording::{RecapInput, RecapJournalDo, RecapRow, RecapStatus};
 pub mod words;
@@ -1200,20 +1203,41 @@ struct Live {
     verify_asked_ms: Option<u64>,
     /// C61: late answers with no stamp, each waiting for a check of its origin.
     late: Vec<Late>,
+    /// C61 (K2): app calls for a deed written to the server whose result the app has not been
+    /// given yet (the answer out, parked for a check, or being reconciled): given up on by the
+    /// app's own time limit, whether it was done is not known. A request leaves it when its
+    /// result is given or its caller goes.
+    written: Vec<u64>,
+    /// C61 (K6): a written delete whose answer was lost, being settled by reading the server.
+    reconcile: Option<reconcile::Reconcile>,
 }
 
 /// C61: an answer that came after its origin's epoch moved, with no stamp to say which backend
-/// wrote it. Nothing of it is taken, and an app call's result is not given, until a check of
-/// that origin names our backend; a check that does not ends the call as not reached.
+/// wrote it. Nothing of it is taken, and no verdict of it is given to anyone, until a check of
+/// that origin names our backend; a check that does not, or none by `until`, ends it as not
+/// confirmed (a deed written: not known; a read: not reached).
 struct Late {
     origin: String,
-    /// The generation it came under: a sign-out since ends it as stopped.
+    /// The generation it came under: a sign-out since ends it.
     generation: u64,
-    /// Its receipt, absorbed once the check names our backend.
+    /// The receipt of an answer whose own part was dealt with (absorbed once the check names
+    /// our backend).
     seen: Option<Seen>,
-    /// An app call's number, and whether it was a deed written to the server (then "unsure",
-    /// never "not reached", if the check fails).
-    request: Option<(u64, bool)>,
+    /// K1: the whole answer to a deed or an app call, given to its own handler only once the
+    /// check names our backend.
+    deed: Option<Parked>,
+    /// K2: the line's clock by which a check has settled it: past it, not confirmed.
+    until: u64,
+}
+
+/// C61 (K1): a late answer kept whole, as it came, for its purpose's own handler.
+struct Parked {
+    what: Purpose,
+    status: u16,
+    body: Zeroizing<Vec<u8>>,
+    /// The app call's caller is gone (it gave up): its receipt is still taken on a check that
+    /// names our backend, and no result is given.
+    caller_gone: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1270,6 +1294,9 @@ enum Purpose {
     /// The Diagnostics report (14.4).
     Diagnostics,
     App { request: u64, endpoint: app_calls::Endpoint, scope: AppScope, write: Option<super::write::Identity> },
+    /// C61 (K6): a read of the stats, to settle a written delete whose answer was lost; its
+    /// wait cut to what is left of the reconciliation's one limit.
+    Reconcile { request: u64, within_ms: u64 },
 }
 
 impl Purpose {
@@ -1567,6 +1594,9 @@ impl Client {
         }
         match flight.what {
             Purpose::App { endpoint, scope, .. } if endpoint.sharing() => self.sharing_current(scope),
+            // C61 (K4): an Accept only while the press that asked for it is live.
+            Purpose::RecapNotice { scope, accept: true } => self.recap_authority().is_some_and(|(current, _)| current == scope)
+                && self.accept_press_live(scope),
             Purpose::RecapNotice { scope, .. } => self.recap_authority().is_some_and(|(current, _)| current == scope),
             Purpose::RecapEvents { scope, .. } => self.recap_authority().is_some_and(|(current, _)| current == scope)
                 && self.recap_status().is_some_and(|status| status.confirmed),
@@ -1586,14 +1616,17 @@ impl Client {
     pub fn app_call_waiting(&self, request: u64) -> bool {
         self.live.as_ref().is_some_and(|live| {
             live.flight.iter().any(|flight| matches!(flight.what, Purpose::App { request: asked, .. } if asked == request))
-                || live.late.iter().any(|late| late.request.is_some_and(|(asked, _)| asked == request))
+                || live.late.iter().any(|late| late.parked_request() == Some(request))
+                || live.reconcile.as_ref().is_some_and(|reconcile| reconcile.request() == request)
         })
     }
 
-    /// C61: this app call's ask was granted its write and is not answered yet: given up on now,
-    /// whether the server did it is not known.
+    /// C61 (K2): this app call's deed was granted its write and its result has not been given:
+    /// its answer out, parked for a check, or being reconciled. Given up on now, whether the
+    /// server did it is not known. **A driver's own time limit does not end such a call as "not
+    /// reached"**; core gives its result within its own limits.
     pub fn app_call_written(&self, request: u64) -> bool {
-        self.live.as_ref().is_some_and(|live| live.flight.iter().any(|flight| flight.granted
+        self.live.as_ref().is_some_and(|live| live.written.contains(&request) || live.flight.iter().any(|flight| flight.granted
             && matches!(flight.what, Purpose::App { request: asked, .. } if asked == request)))
     }
 
@@ -1717,6 +1750,8 @@ impl Client {
             person_quick_ms: None,
             verify_asked_ms: None,
             late: Vec::new(),
+            written: Vec::new(),
+            reconcile: None,
         };
         if live.form.state != SignInState::Idle {
             live.form.words = words::sign_in(live.form.state, live.app.kind, 0);
@@ -1775,8 +1810,11 @@ impl Client {
                 if let Some(live) = self.live.as_mut() {
                     // A call held again is gone with its caller: never written after it (C61).
                     live.flight.retain(|flight| !matches!(flight.what, Purpose::App { request: pending, .. } if pending == request));
-                    live.late.retain(|late| late.request.is_none_or(|(pending, _)| pending != request));
+                    live.written.retain(|written| *written != request);
                 }
+                // K2: a parked answer's receipt is still taken on a check naming ours.
+                self.late_caller_gone(request);
+                self.reconcile_caller_gone(request);
             }
             Happened::Recap(event) => self.recap_input(event, &mut out),
             Happened::Pressed(press) => self.pressed(press, given, &mut out),
@@ -1803,8 +1841,10 @@ impl Client {
                 if was_down == up {
                     self.invalidate_origins();
                     self.reach_changed();
-                    if !up && let Some(live) = &mut self.live {
-                        live.drop_held(None, &mut out);
+                    if !up {
+                        self.drop_held(None, &mut out);
+                        // K2: no check comes with no network: nothing parked is taken.
+                        self.settle_all_late(&mut out);
                     }
                 }
                 if up {
@@ -1838,12 +1878,23 @@ impl Client {
             }
         }
         self.recap_due(given, &mut out);
+        self.reconcile_step(&mut out);
         // Nothing held waits with no check out to release or fail it (C37, the review's M5).
         self.ask_for_held(&mut out);
         self.flush_checks(&mut out);
         self.fence_line();
         self.show(given, &mut out);
+        self.results_given(&out);
         out
+    }
+
+    /// K2: an app call whose result is given is no longer one written and waiting.
+    fn results_given(&mut self, out: &[Do]) {
+        if let Some(live) = self.live.as_mut()
+            && !live.written.is_empty()
+        {
+            live.written.retain(|written| !out.iter().any(|thing| matches!(thing, Do::AppResult { request, .. } if request == written)));
+        }
     }
 
     pub fn is_signing_in(&self) -> bool {

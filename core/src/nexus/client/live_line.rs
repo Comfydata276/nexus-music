@@ -2068,7 +2068,7 @@ impl Client {
 
     pub fn next_line_ms(&self) -> Option<u64> {
         // The session's re-check is woken by the same timer (C29).
-        let recheck = [self.recheck_due(), self.recheck_checking_from(), self.confirmation_wake(), self.recap_hold_due()]
+        let recheck = [self.recheck_due(), self.recheck_checking_from(), self.confirmation_wake(), self.recap_hold_due(), self.reconcile_due()]
             .into_iter().flatten().min();
         let Some(policy) = self.line.policy.as_ref() else { return recheck };
         let at = self.line.at_ms;

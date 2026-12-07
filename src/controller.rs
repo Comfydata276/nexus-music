@@ -2879,6 +2879,17 @@ impl Controller {
         self.shared_session_changed();
     }
 
+    /// C61 (K7): a delete done for `owner`. Still the account signed in: as
+    /// [`Self::clear_listening_history`]. Signed out of since (or another account in): that
+    /// account's own plays on disk go, and nothing in hand is touched (it is not that account's).
+    pub(crate) fn clear_listening_history_of(self: &Rc<Self>, owner: crate::app_nexus_calls::JournalAccount, carried: bool) {
+        let now = crate::app_nexus_calls::current();
+        if now.is_some_and(|now| now.backend == owner.backend_id && now.account == owner.account) {
+            return self.clear_listening_history();
+        }
+        remove_account_plays(&self.saver, &self.paths, owner, carried, Some(chrono::Utc::now().timestamp()));
+    }
+
     /// The player lets go of the music login and the person's things in hand, **touching
     /// nothing on disk**: what was saved stays for that person's next sign-in (a hand-over of
     /// no music login, one not taken; W7c item 6).

@@ -58,10 +58,18 @@ pub enum AppResult {
     NotAvailable,
     /// This run has yet to verify the hello for the session's backend.
     HelloPending,
-    /// C61: a deed that changes data for good was written to the server, and its answer could
-    /// not be read, or never came. Whether it was done is not known: the app asks the server
-    /// (for a delete, the life tells), and never says done or not done on a guess.
+    /// C61: a deed that changes data for good was written to the server, its answer could not
+    /// be read or never came, and nothing since could establish whether it was done (for a
+    /// delete, core's reconciliation found no read it could trust within its limit, K6). Said
+    /// as not known, never done or not done on a guess.
     Unsure,
+    /// C61 (K6): a written delete whose answer was lost, and the life core holds for the
+    /// session has since moved past the one it was made under: it was done. The life now.
+    Done { life: u64 },
+    /// C61 (K6): a written delete whose answer was lost, and every read core trusted up to its
+    /// limit still showed the life it was made under: the server shows nothing deleted yet.
+    /// Said as what was seen, never as "nothing was deleted".
+    NotYet,
 }
 
 #[derive(Clone, Copy)]
@@ -310,6 +318,10 @@ impl Client {
             Some(_) if !scoped || account_off => AppResult::Stopped,
             // C61 (R5): the delete went out and its answer cannot be read: it may be done.
             Some(Outcome::Nothing) if endpoint.written_deed() => AppResult::Unsure,
+            // C61 (K8): "not dealt with" is the one refusal the server can give after it has
+            // saved the deed (its receipt is built after the save): for a deed written, not
+            // known. Every other refusal is given before anything is saved, and stands.
+            Some(Outcome::Refused(Why::NotDealtWith, _)) if endpoint.written_deed() => AppResult::Unsure,
             Some(Outcome::Nothing) => AppResult::Invalid,
             Some(_) => AppResult::Checked,
         }
