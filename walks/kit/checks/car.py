@@ -26,6 +26,12 @@ Four: its own order, which is not by title).
   song chosen in the car plays.
 - C7: the car's search finds the Copper songs; with the server out of reach, a search finds the
   downloaded Glasswork songs, from the phone.
+- C8: the car record (P77) in Settings, About, Diagnostics, What is sent: after a car session in
+  which the car probe connects and opens Home, and then one (the app running, in front) in which
+  the car is plugged in for 40 s and the probe never binds, the page's "Car" section shows both,
+  newest first: the second with "Car apps: NONE connected ..." and the line "in the car for 30 s
+  and no car app has connected ...", the first with the probe connected, the top folder and Home
+  asked for, and its end; and the app's detailed log under it.
 - C6 (a record, not a pass or fail): one-host linking, the PC playing and the phone following:
   what the car shows, and what Play and Next from the car do (the PC's sound, the phone's
   player, the phone's commands on the live line).
@@ -473,6 +479,111 @@ def car_checks(w):
             pass
         raise Record(record)
 
+    # ---- C8 (P77) ------------------------------------------------------------------------
+    PROBE = "org.medianexus.carprobe"
+    SILENT_FOR = 40           # s: the car plugged in with nothing bound (the record says so at 30 s)
+
+    def car_section():
+        """The Diagnostics page's "Car" section, as the person would read it."""
+        ph.home()
+        ph.tap("Home")
+        ph.tap("Settings", 6)
+        # The tabs scroll sideways, About last: the row swiped to its end first.
+        if ph.find("About", 2) is None:
+            tab = ph.find("Storage", 6)
+            if tab is not None:
+                _, y = ph.point(tab)
+                ph.sh(f"input swipe 900 {y} 100 {y} 300")
+                time.sleep(1)
+        ph.tap("About", 6)
+        time.sleep(1)
+        if ph.find("What is sent", 3) is None:
+            ph.sh("input swipe 500 1600 500 400 300")
+            time.sleep(1)
+        ph.tap("What is sent", 10)
+        node = ph.find("Car (kept on this phone", 15, contains=True)
+        text = (node.get("text") or "") if node is not None else ""
+        evidence("diagnostics-page.txt", text or "(no Car section on the page)")
+        ph.back()
+        time.sleep(.5)
+        ph.back()
+        return text
+
+    def sessions(text):
+        """The sessions in the section, newest first, each its own lines."""
+        out, current = [], None
+        for line in text.splitlines():
+            if line.startswith("  Session "):
+                current = [line]
+                out.append(current)
+            elif current is not None and line.startswith("    "):
+                current.append(line)
+            elif not line.startswith("    "):
+                current = None
+        return out
+
+    def stand_in(name):
+        """A debug build's stand-in for Android Auto (playback/DebugHosts): the app takes the
+        probe's car-connection answer as Android Auto's. A release build has none, and never
+        sees the rig's car (only Android Auto's own provider is believed)."""
+        said = ph.sh(f"am broadcast -n org.medianexus.music/.playback.DebugControl --es car_controller '{name}'")
+        return "car stand-in:" in said
+
+    def car_record():
+        if not stand_in(PROBE):
+            raise NotRun("the phone app is a release build: it believes only Android Auto's own car-connection "
+                         "provider, so it never sees the rig's car. Walk C8 with a debug build.")
+        try:
+            return car_record_seen()
+        finally:
+            stand_in(" ")
+
+    def car_record_seen():
+        car.connected(False)
+        time.sleep(3)
+        # One: the car plugged in, the probe connects and opens Home; unplugged.
+        ph.launch()
+        time.sleep(2)
+        car.connected(True)
+        time.sleep(2)
+        trip(["titles:root", "titles:home", "wait:2000"])
+        time.sleep(2)
+        car.connected(False)
+        time.sleep(3)
+        # Two: the car plugged in, the app running (in front), and nothing binds for 40 s.
+        ph.launch()
+        time.sleep(2)
+        car.connected(True)
+        time.sleep(SILENT_FOR)
+        car.connected(False)
+        time.sleep(3)
+        try:
+            text = car_section()
+        finally:
+            car.connected(True)
+        if not text:
+            raise Fail("no 'Car (kept on this phone ...' section on the Diagnostics page")
+        found = sessions(text)
+        if len(found) < 2:
+            raise Fail(f"{len(found)} car session(s) in the section, not at least 2: {text[:600]}")
+        silent, bound = "\n".join(found[0]), "\n".join(found[1])
+        wants = [
+            ("the silent session", silent, "Car apps: NONE connected to Nexus Music or asked for its library in this session"),
+            ("the silent session", silent, "no car app has connected to Nexus Music or asked for its library"),
+            ("the silent session", silent, "car session ended after"),
+            ("the probe's session", bound, f"connection from {PROBE}: let in"),
+            ("the probe's session", bound, f"the library's top folder asked for by {PROBE}"),
+            ("the probe's session", bound, f"folder Home asked for by {PROBE}: answered with"),
+            ("the probe's session", bound, "car session ended after"),
+            ("the page", text, "The app's detailed log, kept on this phone across updates"),
+        ]
+        missing = [f"{where}: {want!r}" for where, part, want in wants if want not in part]
+        if "no car app has connected" in bound:
+            missing.append("the probe's session says no car app connected")
+        if missing:
+            raise Fail(f"the Car section is not right ({'; '.join(missing)}): {text[:900]}")
+        return f"the Car section shows the silent session and the probe's, newest first: {found[0][0].strip()} / {found[1][0].strip()}"
+
     return [
         ("C1", "The car connects with the app not running: Home and Playlists", NEEDS, cold_home),
         ("C2", "Server out of reach as the car connects, back 45 s later: lists return by themselves (P73)", NEEDS, server_returns),
@@ -480,5 +591,6 @@ def car_checks(w):
         ("C4", "The order row in the car changes the order played", NEEDS, order_row),
         ("C5", "Offline: the car shows the downloads and plays one", NEEDS, offline_downloads),
         ("C7", "The car's search: online, and from the phone when offline", NEEDS, search),
+        ("C8", "The car record on the Diagnostics page: a session with the car app, and one where it never binds", NEEDS, car_record),
         ("C6", "Record: the car while the phone follows the PC (one-host linking)", NEEDS + ["pc", "linked"], following),
     ]

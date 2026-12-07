@@ -114,7 +114,7 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   words within the 60 s hold, with nothing accepted 20 s after the backend is back. Fault:
   `recap-accept-lost` (the clicks on Accept never arrive: R1 and R2 fail).
 
-- **car** (the phone as Android Auto sees it; C1 to C7): the phone repository's car probe
+- **car** (the phone as Android Auto sees it; C1 to C8): the phone repository's car probe
   (`tools/carprobe`, driven by its `walks/car.py`), a separate app that connects to the phone
   app's media service as Android Auto does, trusted as it is, with the car-connection provider
   saying a car is plugged in. The phone's screen is off and the app not in front. The server
@@ -127,7 +127,11 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   songs; choosing it and Title makes Play all go by title (put back afterwards). C5: Glasswork
   downloaded; the server out of reach for the whole check and the app not running as the car
   connects: Downloads lists it, Home lists it and no album with nothing to play, a downloaded
-  song plays. C7: the car's search, online and (server out of reach) from the phone. C6 is a
+  song plays. C7: the car's search, online and (server out of reach) from the phone. C8 (P77):
+  the car record on Settings, About, Diagnostics: a session in which the probe connects and
+  opens Home, then one of 40 s in which it never binds, read from the page's "Car" section
+  (the silent one says no car app connected or asked; needs a debug build, whose stand-in for
+  Android Auto takes the probe's car-connection answer; a release build gives NOT RUN). C6 is a
   **record**, not a pass or fail: the PC playing and the phone following, what the car shows
   and what its Play and Next do. Verdicts: the lists the car was given (with the phone's clock
   on every load of a folder it keeps open), the phone's media session and `dumpsys audio`, the
@@ -235,7 +239,7 @@ walks/kit/
   live.py                  what the live line's frames say (positions, ready)
   line.py, faults.py       walks/line and walks/faults
   checks/presses.py        R0-R8 (presses in a row)
-  checks/car.py            C1-C7 (the car, through the phone repository's car probe)
+  checks/car.py            C1-C8 (the car, through the phone repository's car probe)
   image.py                 who holds an emulator image (the lock and the containers using it)
   home.py                  each run's own Windows home, and its slice's lock
   standins/tap.py          live-line tap, holds and refusals         (X15 live-tap.py)
