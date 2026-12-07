@@ -353,7 +353,7 @@ impl LiveDevice {
         }
         let stop = self.host_rule_mut()?.stop_finished(act)?;
         self.sync_selection();
-        let said = stop.deliberate.then(|| self.say_move(words::MOVED_ELSEWHERE.into(), None, "", Some(crate::link::notice::Reason::here("moved-elsewhere"))));
+        let said = stop.lost.then(|| self.say_moved_elsewhere());
         Some((stop, said.into_iter().collect()))
     }
 
@@ -448,8 +448,9 @@ impl LiveDevice {
     /// intent to play ends here, as nobody's choice, and the stop is returned: the app fences
     /// its saved-queue writer for that activation, and only then writes "handed on" to disk.
     /// `latest_claim` is the line client's record ([`nexus_latest_claim`]), read now. A
-    /// deliberate start that lost (a stale take) says "The music moved somewhere else
-    /// meanwhile." (4.7).
+    /// deliberate start pressed here that lost (a stale take) says "Playback has moved to
+    /// another device." (4.7); a start the word had named the host, or one carried out for
+    /// another device, says nothing when it is stopped (C56).
     /// The stop is committed (retired, reported) only once the player's intent has ended; a
     /// stop the player declines stays due and is tried again on the next turn (review MUST 3).
     ///
@@ -617,7 +618,8 @@ impl LiveDevice {
         if let Some(act) = self.mint()
             && let Some(rule) = self.host_rule_mut()
         {
-            rule.activate(act, admitted_ms, deliberate, paused);
+            // Carried out for another device: if it loses, nobody here asked (C56).
+            rule.activate_carried(act, admitted_ms, deliberate, paused);
             // An `adopt` carried out is a move taken here: it must sound by its deadline.
             if matches!(command, Command::Adopt(_)) && let Some(side) = self.host.as_mut() {
                 // The sound is due 20 s after the loading began.

@@ -1572,14 +1572,6 @@ export component ConnectPanel inherits Rectangle {
         }
 
         if Linked.unlinked != "": Rectangle { vertical-stretch: 1; }
-
-        // A notice kept until read stays while Connect says why linking can't work (F16 M2).
-        if Linked.note != "" && (Linked.unlinked == "" || Linked.note-kept): Text {
-            text: Linked.note;
-            color: Theme.text;
-            font-size: 13px;
-            wrap: word-wrap;
-        }
     }
 }
 
@@ -1833,14 +1825,6 @@ export component HostConnectPanel inherits Rectangle {
         }
 
         if Linked.unlinked != "": Rectangle { vertical-stretch: 1; }
-
-        // A notice kept until read stays while Connect says why linking can't work (F16 M2).
-        if Linked.note != "" && (Linked.unlinked == "" || Linked.note-kept): Text {
-            text: Linked.note;
-            color: Theme.text;
-            font-size: 13px;
-            wrap: word-wrap;
-        }
     }
 }
 

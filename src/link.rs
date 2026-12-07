@@ -13,7 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::{Command, SourceList},
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressFailure, PressRefusalReason, PressResult, RemotePlayerFacts, LivePeer, LivePlayer, LiveRow, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
+    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressFailure, PressRefusalReason, PressResult, RemotePlayerFacts, LivePeer, LivePlayer, LiveTurn, Ready, SteeringFullDelay, SteeringSummary},
     host::{Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Against, Entry, Full, Handed, LiveAsk, SoundSample, Want},
     news::News,
@@ -166,10 +166,6 @@ pub(crate) struct Link {
     news: RefCell<News>,
     telling: RefCell<VecDeque<LivePeer>>,
     pub(crate) host: HostDrive,
-    /// The notice at the foot of Connect about something that just happened (core's `Say`):
-    /// its life is core's `Notes` (C36; W27's rules). The timer ends its reading time.
-    note: RefCell<Notes>,
-    note_is_press: Cell<bool>,
     /// The link outcome toast showing is a refusal kept until read (F16 closing round, S2).
     pub(crate) toast_kept: Cell<bool>,
     /// F16 second closing round (M2, M4): the press notice kept until read and what waits
@@ -178,7 +174,6 @@ pub(crate) struct Link {
     /// A press has read the kept notice in this turn of the event loop: the other paths the
     /// same press takes do not read again (which would take what it showed next unread).
     press_read: Cell<bool>,
-    note_timer: slint::Timer,
     look_timer: slint::Timer,
     look_wake: Cell<Option<u64>>,
     host_view_timer: slint::Timer,
@@ -231,8 +226,9 @@ fn write_refusals(lines: &VecDeque<String>) -> Vec<u8> {
     lines.iter().flat_map(|line| [line.as_str(), "\n"]).collect::<String>().into_bytes()
 }
 
-// Connect's notice and its life are core's (`nexus_core::link::notice`, C36; W27's rules).
-use nexus_core::link::notice::{KeptNotice, NoteDo, Notes, Said};
+// A notice's life (kept until read, what waits behind it) is core's (`nexus_core::link::notice`);
+// every notice is shown as the toast, never in Connect (C56).
+use nexus_core::link::notice::{KeptNotice, Said};
 
 impl Link {
     pub(crate) fn new() -> Self {
@@ -271,12 +267,9 @@ impl Link {
             news: RefCell::default(),
             telling: RefCell::default(),
             host: HostDrive::default(),
-            note: RefCell::default(),
-            note_is_press: Cell::new(false),
             toast_kept: Cell::new(false),
             kept: RefCell::default(),
             press_read: Cell::new(false),
-            note_timer: slint::Timer::default(),
             look_timer: slint::Timer::default(),
             look_wake: Cell::new(None),
             host_view_timer: slint::Timer::default(),
@@ -589,7 +582,7 @@ impl Controller {
                         self.link_press_notice(&said);
                     } else if let Some(show) = self.link.kept.borrow_mut().arrive(&said, crate::nexus::link_now_ms()) {
                         // (F16 M4: a notice kept until read is not replaced by this; it waits.)
-                        self.say_link_note(&show);
+                        // A toast, never a line in Connect (C56).
                         self.toast_note(show.words);
                     }
                 }
@@ -988,27 +981,6 @@ impl Controller {
         true
     }
 
-    /// A notice at the foot of Connect about something that just happened: shown for its
-    /// reading time once Connect shows it, and gone sooner when what it speaks of changes
-    /// (`Notes`, where every decision is made and tested).
-    fn say_link_note(self: &Rc<Self>, said: &Said) {
-        self.link.note_is_press.set(false);
-        let linked = self.ui.global::<ui::Linked>();
-        linked.set_note_kept(false);
-        linked.set_note(said.words.as_str().into());
-        let now_ms = crate::nexus::link_now_ms();
-        let rows = self.link.device.as_ref().map(|device| device.borrow().rows(now_ms, &authorized)).unwrap_or_default();
-        let player = self.ui.global::<ui::Player>();
-        let todo = self.link.note.borrow_mut().say_said(
-            said,
-            rows.iter().map(|row| (row.peer.device.get(), row.name.as_str(), row.about.as_str())),
-            (player.get_track_id().as_str(), player.get_playing()),
-            linked.get_open(),
-            now_ms,
-        );
-        self.apply_note(todo);
-    }
-
     /// A refusal core said (C36): one line in the trace, and kept for Diagnostics' linking
     /// part (on this PC only). Who decided it and its cause; the device by the name Connect
     /// shows; nothing else.
@@ -1065,87 +1037,9 @@ impl Controller {
         *self.link.refusals_file.borrow_mut() = file;
     }
 
-    /// Does what `Notes` decided.
-    fn apply_note(&self, todo: NoteDo) {
-        match todo {
-            NoteDo::Keep => {}
-            NoteDo::Clear => {
-                self.link.note_is_press.set(false);
-                self.link.note_timer.stop();
-                self.ui.global::<ui::Linked>().set_note("".into());
-                self.ui.global::<ui::Linked>().set_note_kept(false);
-            }
-            NoteDo::Timer(None) => self.link.note_timer.stop(),
-            NoteDo::Timer(Some((serial, ms))) => {
-                self.link.note_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(ms), move || {
-                    crate::controller::with(|ctl| {
-                        let todo = ctl.link.note.borrow_mut().ran_out(serial);
-                        ctl.apply_note(todo);
-                    });
-                });
-            }
-        }
-    }
-
-    /// A press (a choice in Connect, "Stop steering"): the note goes. A note kept until read
-    /// has been read by it (F16 M2): what waited behind it is shown.
-    fn clear_link_note(self: &Rc<Self>) {
-        if self.link.note.borrow().holds_until_read() {
-            return self.clear_host_press_notice();
-        }
-        self.hide_link_note();
-    }
-
-    fn hide_link_note(&self) {
-        let todo = self.link.note.borrow_mut().clear();
-        self.apply_note(todo);
-        // (Words set by anything else are not left behind either.)
-        if !self.ui.global::<ui::Linked>().get_note().is_empty() {
-            self.apply_note(NoteDo::Clear);
-        }
-    }
-
-    /// Connect was opened: a notice it has shown before goes; one said while it was closed is
-    /// shown now and read from now. A kept notice shown as a toast moves into Connect (F16 M2).
-    fn link_note_opened(self: &Rc<Self>) {
-        let kept = self.link.kept.borrow().kept().cloned();
-        if let Some(kept) = kept.filter(|_| self.link_toast_kept()) {
-            return self.show_press_notice(&kept);
-        }
-        let words = self.ui.global::<ui::Linked>().get_note();
-        let was_kept = self.link.note.borrow().holds_until_read();
-        let todo = self.link.note.borrow_mut().opened(&words);
-        self.apply_note(todo);
-        // (A kept note seen before is read the one way, through `KeptNotice::read`: S3.)
-        if was_kept && todo == NoteDo::Clear {
-            self.link_kept_read();
-        }
-    }
-
-    /// Connect was closed (F16 M2): a kept notice it showed has been read.
-    fn link_note_closed(self: &Rc<Self>) {
-        let todo = self.link.note.borrow_mut().closed();
-        if todo == NoteDo::Clear {
-            self.apply_note(todo);
-            crate::nexus::trace(format_args!("linking: kept notice read (Connect closed)"));
-            self.link_kept_read();
-        }
-    }
-
-    /// The notice goes as soon as what it speaks of has changed.
-    fn check_link_note(&self, rows: &[LiveRow], now_ms: u64) {
-        let player = self.ui.global::<ui::Player>();
-        let todo = self.link.note.borrow_mut().check(
-            rows.iter().map(|row| (row.peer.device.get(), row.about.as_str())),
-            (player.get_track_id().as_str(), player.get_playing()),
-            now_ms,
-        );
-        self.apply_note(todo);
-    }
-
     fn link_choose(self: &Rc<Self>, key: &str, pause: bool) {
         // Another device chosen: what was said of the last choice is past.
-        self.clear_link_note();
+        self.clear_host_press_notice();
         let peer = self.link.rows.borrow().iter().find(|(place, _)| key == place).map(|(_, peer)| *peer);
         let Some(peer) = peer else {
             if one_host() {
@@ -1186,7 +1080,7 @@ impl Controller {
     }
 
     pub(crate) fn link_let_go(self: &Rc<Self>) {
-        self.clear_link_note();
+        self.clear_host_press_notice();
         if !one_host() {
             self.link_turn(|device, _| {
                 device.let_go();
@@ -1217,7 +1111,6 @@ impl Controller {
             // (Nothing said under one account, kept or waiting, is shown under the next.)
             self.link.kept.borrow_mut().clear();
             self.hide_press_notice();
-            self.hide_link_note();
             self.link_let_go();
         }
         // Another account's refusals go with it (review M1): this account's are read. Followed
@@ -1278,13 +1171,8 @@ impl Controller {
             return;
         }
         let linked = self.ui.global::<ui::Linked>();
-        linked.on_opened(|| {
-            // Connect opened: a notice it showed before is not news; one said while it was
-            // closed is read from now.
-            crate::controller::with(|ctl| ctl.link_note_opened());
-            crate::nexus::request_link_devices();
-        });
-        linked.on_closed(|| { crate::controller::with(|ctl| ctl.link_note_closed()); });
+        // (Connect shows no notices: every one is the toast, open or closed, C56.)
+        linked.on_opened(crate::nexus::request_link_devices);
         linked.on_choose(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), false)); });
         linked.on_pause(|place| { crate::controller::with(|ctl| ctl.link_choose(place.as_str(), true)); });
         linked.on_stop_steering(|| { crate::controller::with(Controller::link_let_go); });
@@ -1292,7 +1180,7 @@ impl Controller {
         // the Settings switch.
         linked.on_offline_off(|| { crate::controller::with(|ctl| ctl.switch_offline(false)); });
         linked.on_play_here(|| {
-            crate::controller::with(|ctl| ctl.clear_link_note());
+            crate::controller::with(|ctl| ctl.clear_host_press_notice());
             crate::controller::with(|ctl| ctl.link_turn(|device, turn| {
                 let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
                 device.play_here(nonce, turn)
@@ -1404,7 +1292,6 @@ impl Controller {
                 name: row.name.as_str().into(), detail: detail(row.id, &row.name).into(),
                 about: words::NOT_HERE.into(), ..Default::default()
             }));
-        self.check_link_note(&rows, now_ms);
         if following_mode {
             let taking = device.borrow().take_under_way();
             let host_keys = self.show_host(host_view.as_ref(), summary.as_ref(), taking, &roster, &kinds, &detail);
@@ -2339,8 +2226,6 @@ fn undo_mark_file(path: &Path, stamp: &str, key: MarkKey, installed: &InstalledM
 #[cfg(test)]
 mod tests {
     use super::*;
-    // W27's cases, unedited, now run against core's `Notes` (C36): the old and new agree.
-    use nexus_core::link::notice::{MOVING_AT_MOST_MS, is_moving, reading_ms};
 
     #[test]
     fn c48_a_matching_list_press_falls_through_if_the_source_or_peer_is_gone() {
@@ -2548,12 +2433,46 @@ mod tests {
         assert!(read_refusals(b"").is_empty());
     }
 
+    /// C56: Connect draws no message of its own, in either form (steering's panel, one-host's
+    /// panel; wide beside the page or lying over it, the same component): every notice is the
+    /// toast. Every text Connect draws is one of these: its heading, its rows, and the standing
+    /// states (why linking can't work is `UnlinkedView`'s, kept as it was). A new text in either
+    /// panel, a note at its foot among them, fails here until it is looked at.
     #[test]
-    fn a_notice_is_read_for_eight_seconds_and_longer_for_longer_words() {
-        assert_eq!(reading_ms("Pocket Phone couldn't play that. Still playing here."), 8_000);
-        let long = "That hadn't reached Pocket Phone when checked. Still playing here; Pocket Phone may yet start.";
-        assert_eq!(reading_ms(long), 3_000 + 80 * long.chars().count() as u64);
-        assert_eq!(reading_ms(&"word ".repeat(100)), 20_000);
+    fn c56_connect_draws_no_message_line() {
+        let chrome = include_str!("../ui/chrome.slint");
+        let panel = |name: &str| {
+            let from = chrome.find(&format!("export component {name} inherits")).unwrap();
+            let rest = &chrome[from + 1..];
+            &chrome[from..from + 1 + rest.find("\ncomponent ").into_iter().chain(rest.find("\nexport component ")).min().unwrap()]
+        };
+        let texts = |body: &str| body.lines().map(str::trim).filter(|line| line.starts_with("text:")).map(str::to_owned).collect::<Vec<_>>();
+        let steer = [
+            "text: \"Connect\";", "text: \"Signed in as \" + Settings.nexus-signed-in-as;", "text: \"This PC\";",
+            "text: \"Steering \" + Linked.chosen-device",
+            "text: Linked.play-here-waiting == \"\" ? \"Play here\" : Linked.play-here-waiting;", "text: \"Stop steering\";",
+            "text: device.name;", "text: device.about;", "text: device.detail;", "text: device.update;",
+            "text: \"No other device is linked yet.\";",
+        ];
+        assert_eq!(texts(panel("ConnectPanel")), steer, "steering's Connect");
+        let host = [
+            "text: \"Connect\";", "text: \"Signed in as \" + Settings.nexus-signed-in-as;", "text: Linked.held-reason;",
+            "text: Linked.nothing-playing;", "text: Linked.plays-here;", "text: \"Play on\";",
+            "text: \"No other device is here just now.\";", "text: \"Not here just now\";",
+        ];
+        assert_eq!(texts(panel("HostConnectPanel")), host, "one-host Connect");
+        for slint in [chrome, include_str!("../ui/types.slint"), include_str!("../ui/app.slint")] {
+            assert!(!slint.contains("Linked.note") && !slint.contains("note-kept"), "no note for Connect to draw");
+        }
+        let linked = include_str!("../ui/types.slint");
+        let linked = &linked[linked.find("export global Linked {").unwrap()..];
+        let linked = &linked[..linked.find("\n}").unwrap()];
+        assert!(!linked.contains("property <string> note;"), "the Linked global holds no notice");
+        // The glue shows every press notice as the toast, Connect open or closed.
+        let glue = include_str!("link.rs");
+        let show = &glue[glue.rfind("fn show_press_notice(self: &Rc<Self>").unwrap()..];
+        let show = &show[..show.find("\n    }\n").unwrap()];
+        assert!(show.contains("self.toast_link_outcome(&said.words, said.reason.is_some());") && !show.contains("get_open"), "{show}");
     }
 
     /// W28, M3: Offline switched on while steering lets go of the device (steer mode only).
@@ -2567,130 +2486,6 @@ mod tests {
             ConnectShows::Reason(ConnectReason::Connecting), ConnectShows::Reason(ConnectReason::TooOld)] {
             assert!(!offline_lets_go(other, false, true), "{other:?}");
         }
-    }
-
-    const PHONE: u64 = 7;
-    const TABLET: u64 = 8;
-    const REFUSED: &str = "Pocket Phone couldn't play that. Still playing here.";
-
-    /// The list as `Notes` reads it: (device, name, about).
-    fn listed<'a>(phone: &'a str, tablet: &'a str) -> Vec<(u64, &'a str, &'a str)> {
-        vec![(PHONE, "Pocket Phone", phone), (TABLET, "Pocket Phone Mini", tablet)]
-    }
-
-    fn abouts<'a>(rows: &[(u64, &'a str, &'a str)]) -> Vec<(u64, &'a str)> {
-        rows.iter().map(|(device, _, about)| (*device, *about)).collect()
-    }
-
-    #[test]
-    fn a_notice_goes_when_what_it_speaks_of_changes_and_not_while_it_reports_it() {
-        let rows = listed("Playing Song A", "Nothing playing");
-        let here = ("s1", true);
-        let mut notes = Notes::default();
-        // Said with Connect open: its reading time runs from now.
-        assert_eq!(notes.say(REFUSED, rows.clone(), here, true, 1_000), NoteDo::Timer(Some((1, 8_000))));
-        // The device it names is the longest name the words contain: the phone, not the
-        // tablet whose name also starts "Pocket Phone".
-        assert_eq!(notes.note.as_ref().unwrap().about, Some((PHONE, "Playing Song A".into())));
-        // Unchanged: it stays (its reading time ends it).
-        assert_eq!(notes.check(abouts(&rows), here, 60_000), NoteDo::Keep);
-        // Within its first two seconds a change is the one it reports: it stays.
-        assert_eq!(notes.check(Vec::new(), ("s2", true), 2_500), NoteDo::Keep);
-        // Another device's change is not news about this one.
-        assert_eq!(notes.check(abouts(&listed("Playing Song A", "Playing Song C")), here, 4_000), NoteDo::Keep);
-        // A pause here is not news about another device.
-        assert_eq!(notes.check(abouts(&rows), ("s1", false), 4_000), NoteDo::Keep);
-        // The device's news growing old (core adds its age once it is 50 s old, and the age
-        // changes every second) is not the device doing something else (round 2, MUST 2).
-        for age in [50, 51, 52, 90] {
-            let old = format!("Playing Song A (as of {age} seconds ago)");
-            assert_eq!(notes.check(vec![(PHONE, old.as_str())], here, 4_000 + age), NoteDo::Keep, "{old}");
-        }
-        // The device gone from the list, or playing something else: it goes.
-        assert_eq!(notes.check(vec![(TABLET, "Nothing playing")], here, 4_000), NoteDo::Clear);
-        assert!(notes.note.is_none());
-        notes.say(REFUSED, rows.clone(), here, true, 10_000);
-        assert_eq!(notes.check(vec![(PHONE, "Playing Song B (as of 61 seconds ago)")], here, 14_000), NoteDo::Clear);
-        // Said when the device's news was already old, the same news later is still the same.
-        notes.say(REFUSED, vec![(PHONE, "Pocket Phone", "Paused on Song A (as of 55 seconds ago)")], here, true, 20_000);
-        assert_eq!(notes.check(vec![(PHONE, "Paused on Song A (as of 58 seconds ago)")], here, 23_000), NoteDo::Keep);
-        assert_eq!(notes.check(vec![(PHONE, "Paused on Song A")], here, 24_000), NoteDo::Keep);
-        // Other music here, or music started here: it goes.
-        assert_eq!(notes.check(vec![(PHONE, "Paused on Song A")], ("s2", true), 25_000), NoteDo::Clear);
-        notes.say(REFUSED, rows.clone(), ("s1", false), true, 30_000);
-        assert_eq!(notes.check(abouts(&rows), ("s1", true), 33_000), NoteDo::Clear);
-        // A notice naming no device in the list goes only by the player here and its time.
-        notes.say("Couldn't make random numbers, so linking is off.", rows.clone(), here, true, 40_000);
-        assert_eq!(notes.note.as_ref().unwrap().about, None);
-        assert_eq!(notes.check(Vec::new(), here, 44_000), NoteDo::Keep);
-    }
-
-    /// Round 2 (LATER 7): the life of a notice as the window lives it, step by step: the
-    /// timer of an earlier notice does not end a later one; a press clears; Connect opened
-    /// again clears a notice it has shown, and a notice said while it was closed is read
-    /// from when Connect shows it (LATER 6).
-    #[test]
-    fn a_notice_is_read_once_shown_and_its_timer_ends_only_itself() {
-        let rows = listed("Playing Song A", "Nothing playing");
-        let here = ("s1", true);
-        let mut notes = Notes::default();
-        assert_eq!(notes.say(REFUSED, rows.clone(), here, true, 0), NoteDo::Timer(Some((1, 8_000))));
-        let later = "That took too long to reach Pocket Phone, so nothing was moved. Still playing here.";
-        assert_eq!(notes.say(later, rows.clone(), here, true, 3_000), NoteDo::Timer(Some((2, reading_ms(later)))));
-        // The first notice's timer (stopped by the window, and guarded here) ends nothing.
-        assert_eq!(notes.ran_out(1), NoteDo::Keep);
-        assert!(notes.note.is_some());
-        assert_eq!(notes.ran_out(2), NoteDo::Clear);
-        assert_eq!(notes.ran_out(2), NoteDo::Keep);
-        // A press (another device, Play here, Stop steering, an account) clears it.
-        notes.say(REFUSED, rows.clone(), here, true, 20_000);
-        assert_eq!(notes.clear(), NoteDo::Clear);
-        assert_eq!(notes.clear(), NoteDo::Keep);
-        // Shown, then Connect closed and opened again: it was read; it goes.
-        notes.say(REFUSED, rows.clone(), here, true, 30_000);
-        assert_eq!(notes.opened(REFUSED), NoteDo::Clear);
-        // Said while Connect was closed: no reading time yet, however long it waits ...
-        assert_eq!(notes.say(REFUSED, rows.clone(), here, false, 40_000), NoteDo::Timer(None));
-        assert_eq!(notes.check(abouts(&rows), here, 400_000), NoteDo::Keep);
-        // ... Connect opened: it is shown, and read from now.
-        let serial = notes.serial;
-        assert_eq!(notes.opened(REFUSED), NoteDo::Timer(Some((serial, 8_000))));
-        // Opened again later: it has been read now.
-        assert_eq!(notes.opened(REFUSED), NoteDo::Clear);
-        // Unseen, it still goes if what it speaks of changes meanwhile.
-        notes.say(REFUSED, rows.clone(), here, false, 500_000);
-        assert_eq!(notes.check(vec![(PHONE, "Playing Song B")], here, 510_000), NoteDo::Clear);
-        assert_eq!(notes.opened(REFUSED), NoteDo::Keep);
-    }
-
-    /// Round 2 (LATER 3): "Moving … to <device>…" is a move in progress: it is not read out
-    /// and does not go by the device's line changing mid-move; it goes when the move's
-    /// outcome is said (which replaces it), by a press, or at the latest when a move must
-    /// have ended.
-    #[test]
-    fn a_move_in_progress_lasts_until_the_move_ends() {
-        let rows = listed("Playing Song A", "Nothing playing");
-        let here = ("s1", true);
-        let moving = words::moving("Pocket Phone");
-        assert!(is_moving(&moving));
-        assert!(is_moving(&words::moving("this computer")));
-        assert!(!is_moving(REFUSED));
-        assert!(!is_moving(&words::moving("")));
-        let mut notes = Notes::default();
-        assert_eq!(notes.say(&moving, rows.clone(), here, true, 0), NoteDo::Timer(Some((1, MOVING_AT_MOST_MS))));
-        assert!(MOVING_AT_MOST_MS > nexus_core::link::moving::MOVE_MS);
-        // Mid-move the phone takes the queue and this PC stops: still moving.
-        assert_eq!(notes.check(vec![(PHONE, "In the middle of something…")], ("s1", false), 12_000), NoteDo::Keep);
-        assert_eq!(notes.check(vec![(PHONE, "Playing Song A")], ("", false), 20_000), NoteDo::Keep);
-        // Connect opened mid-move: it stays.
-        assert_eq!(notes.opened(&moving), NoteDo::Keep);
-        // Said while Connect was closed, it is bounded all the same.
-        let mut closed = Notes::default();
-        assert_eq!(closed.say(&moving, rows.clone(), here, false, 0), NoteDo::Timer(Some((1, MOVING_AT_MOST_MS))));
-        // The outcome replaces it, and is read as any notice.
-        let outcome = "Playing on Pocket Phone.";
-        assert_eq!(notes.say(outcome, rows.clone(), here, true, 25_000), NoteDo::Timer(Some((2, 8_000))));
-        assert_eq!(notes.ran_out(1), NoteDo::Keep);
     }
 
     fn seen(playing: bool, queue: u64, act: Option<u64>) -> Seen {
@@ -3119,10 +2914,10 @@ mod tests {
     }
 
     /// F16 second closing round (M2, M3, M4) on Windows: a kept press notice stays until read
-    /// (a toast with "OK" and no timer; in Connect, read when Connect closes, and shown while
-    /// Connect says linking can't work), what arrives meanwhile waits and is shown after, an
-    /// app toast does not lose it, and a line closing while a take waits arms no wake at or
-    /// before now.
+    /// (a toast with "OK" and no timer, Connect open or closed: C56, Connect shows no notice
+    /// and opening or closing it reads nothing), what arrives meanwhile waits and is shown
+    /// after, an app toast does not lose it, and a line closing while a take waits arms no wake
+    /// at or before now.
     #[test]
     fn f16_a_kept_notice_stays_until_read_and_nothing_is_dropped() {
         with_player_window(|ctl| {
@@ -3144,18 +2939,16 @@ mod tests {
             toast.set_visible(false);       // (the app toast's own time ran out)
             ctl.link_reshow_kept();
             assert!(ctl.link_toast_kept() && toast.get_text().as_str() == kept.words, "the app toast did not lose it");
+            // C56: Connect opened and closed again reads nothing; the toast stays, with OK.
             linked.set_open(true);
-            ctl.link_note_opened();
-            assert!(!toast.get_visible(), "moved into Connect");
-            assert_eq!(linked.get_note().as_str(), kept.words);
-            assert!(linked.get_note_kept());
-            linked.set_unlinked("Can't reach your Nexus server.".into());
-            assert!(linked.get_note_kept(), "still shown while Connect says why");
-            linked.set_unlinked("".into());
+            assert!(ctl.link_toast_kept() && toast.get_text().as_str() == kept.words, "still the toast with Connect open");
+            ctl.link_press_notice(&plain);
+            assert_eq!(toast.get_text().as_str(), kept.words, "with Connect open, a plain notice waits too");
             linked.set_open(false);
-            ctl.link_note_closed();
-            assert!(linked.get_note().is_empty() && !linked.get_note_kept(), "read: Connect closed after showing it");
-            assert!(toast.get_visible() && toast.get_text().as_str() == plain.words, "what waited is shown now");
+            assert!(ctl.link_toast_kept() && toast.get_text().as_str() == kept.words, "Connect closed is not reading it");
+            ctl.link_toast_read();
+            assert!(toast.get_visible() && toast.get_text().as_str() == format!("{} {}", plain.words, plain.words),
+                "OK read it: what waited is shown now, as one ({})", toast.get_text());
             assert!(!ctl.link_toast_kept() && toast.get_action().is_empty());
 
             // The line closes while a take waits: no wake is armed at or before now.
@@ -3327,6 +3120,51 @@ mod tests {
                             let path = PathBuf::from(&folder).join(format!("{mode}-{width}x{height}-{label}.png"));
                             image::save_buffer(path, image.as_bytes(), width, height, image::ColorType::Rgba8).unwrap();
                         }
+                    }
+                }
+            }
+        });
+    }
+
+    /// C56: every notice is the toast with Connect open, at the owner's window sizes (820x560:
+    /// Connect lies over the page; 1143x746: beside it), and Connect has no line at its foot.
+    /// The toast stays clear of the panel. Pictures with NEXUS_C56_CAPTURES set.
+    #[test]
+    fn c56_notices_are_the_toast_with_connect_open() {
+        with_player_window(|ctl| {
+            let rig = C50Window::new(ctl, true);
+            let linked = ctl.ui.global::<ui::Linked>();
+            let toast = ctl.ui.global::<ui::Toast>();
+            // The longest name the server allows (128 bytes), made up.
+            let long_name = "Wren's Long Room Speaker by the Window over the Garden, the Second One from the Left of the Door, Bought Last Spring at the Mark";
+            assert!(long_name.len() <= nexus_core::nexus::account::NAME_MAX_BYTES && long_name.len() > 120);
+            let mut kept = Said::plain(words::MOVED_ELSEWHERE);
+            kept.reason = Some(nexus_core::link::notice::Reason::here("moved-elsewhere"));
+            let mut longest = Said::plain(&format!("The player on {long_name} changed before the request could be carried out. \
+                Check what\u{2019}s playing there and try again. Nothing was done."));
+            longest.reason = Some(nexus_core::link::notice::Reason::device(nexus_core::link::message::Why::Changed));
+            let longest_short = format!("The player on {} changed before the request could be carried out. \
+                Check what\u{2019}s playing there and try again. Nothing was done.", rig.host.name.as_str());
+            let mut longest_pocket = Said::plain(&longest_short);
+            longest_pocket.reason = longest.reason;
+            let cases = [("plain", Said::plain("Playing on Pocket.")), ("kept", kept), ("longest-pocket", longest_pocket), ("longest-name", longest)];
+            for (width, height) in [(820, 560), (1143, 746)] {
+                ctl.ui.window().set_size(slint::PhysicalSize::new(width, height));
+                linked.set_open(true);
+                rig.paint(200);
+                for (label, said) in &cases {
+                    ctl.link_kept_read();
+                    ctl.hide_press_notice();
+                    ctl.link.kept.borrow_mut().clear();
+                    ctl.link_press_notice(said);
+                    assert!(linked.get_open(), "Connect stays open");
+                    assert!(toast.get_visible() && toast.get_link_outcome(), "{label}: the toast, with Connect open");
+                    assert_eq!(toast.get_text().as_str(), said.words, "{label}: the same words");
+                    assert_eq!(toast.get_action().as_str(), if said.reason.is_some() { "OK" } else { "" }, "{label}");
+                    let image = ctl.ui.window().take_snapshot().unwrap();
+                    if let Some(folder) = std::env::var_os("NEXUS_C56_CAPTURES") {
+                        let path = PathBuf::from(&folder).join(format!("c56-{width}x{height}-{label}.png"));
+                        image::save_buffer(path, image.as_bytes(), width, height, image::ColorType::Rgba8).unwrap();
                     }
                 }
             }
@@ -3895,21 +3733,12 @@ impl Controller {
         }
     }
 
-    /// Shows a press notice: in Connect's note when Connect shows, else as a toast. One with a
-    /// reason is kept until read: no timer ends it, and the toast has "OK".
+    /// Shows a press notice as the toast, whether Connect is open or not: Connect draws no
+    /// notice of its own (C56). One with a reason is kept until read: no timer ends it, and
+    /// the toast has "OK".
     fn show_press_notice(self: &Rc<Self>, said: &Said) {
         self.hide_press_notice();
-        let linked = self.ui.global::<ui::Linked>();
-        if linked.get_open() && linked.get_unlinked().is_empty() && !self.mini_open.get() {
-            self.say_link_note(said);
-            self.link.note_is_press.set(!linked.get_note().is_empty());
-            if said.reason.is_some() {
-                self.link.note.borrow_mut().keep_until_read();
-                linked.set_note_kept(true);
-            }
-        } else {
-            self.toast_link_outcome(&said.words, said.reason.is_some());
-        }
+        self.toast_link_outcome(&said.words, said.reason.is_some());
     }
 
     /// Whether the toast shows the notice kept until read.
@@ -3946,13 +3775,11 @@ impl Controller {
         }
     }
 
-    /// After an app toast (a plain note, "Queue cleared"): the kept notice, not shown in
-    /// Connect, is shown again; an app toast never loses it.
+    /// After an app toast (a plain note, "Queue cleared"): the kept notice is shown again; an
+    /// app toast never loses it.
     pub(crate) fn link_reshow_kept(&self) {
         let Some(kept) = self.link.kept.borrow().kept().cloned() else { return };
-        let linked = self.ui.global::<ui::Linked>();
-        let in_connect = linked.get_open() && linked.get_note() == kept.words.as_str();
-        if !in_connect && !self.ui.global::<ui::Toast>().get_visible() {
+        if !self.ui.global::<ui::Toast>().get_visible() {
             self.toast_link_outcome(&kept.words, true);
         }
     }
@@ -3995,9 +3822,6 @@ impl Controller {
             toast.set_visible(false);
             toast.set_text("".into());
             self.sync_mini_link();
-        }
-        if self.link.note_is_press.get() {
-            self.hide_link_note();
         }
     }
 
@@ -4442,7 +4266,7 @@ impl Controller {
             host.seen.set(Some(Seen { playing: turn.player.facts().playing, act: None, ..seen }));
         }
         crate::nexus::trace(format_args!(
-            "one-host: stopped {} holding {} deliberate {}", stop.act.get(), stop.holding, stop.deliberate,
+            "one-host: stopped {} holding {} lost {}", stop.act.get(), stop.holding, stop.lost,
         ));
         let act = stop.act;
         post(move |ctl| ctl.link_host_handed_on(act));

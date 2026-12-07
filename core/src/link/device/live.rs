@@ -1252,6 +1252,15 @@ impl LiveDevice {
         self.say_recorded(said)
     }
 
+    /// "Playback has moved to another device." for a start pressed here that lost (4.7): kept
+    /// until read, and gone once this device plays, when it is no longer true (C56).
+    pub(super) fn say_moved_elsewhere(&self) -> LiveEffect {
+        let mut said = crate::link::notice::Said::plain(words::MOVED_ELSEWHERE);
+        said.reason = Some(crate::link::notice::Reason::here("moved-elsewhere"));
+        said.take_end = true;
+        self.say_recorded(said)
+    }
+
     fn say_recorded(&self, said: crate::link::notice::Said) -> LiveEffect {
         let effect = LiveEffect::Say(said.words.clone());
         let mut kept = self.said.borrow_mut();

@@ -320,9 +320,12 @@ export component MainWindow inherits Window {
     property <bool> panel-open: self.connect-open || (self.wide ? App.queue-open : App.queue-over);
     property <length> panel-width: clamp(self.width * 0.26, 280px, 360px);
     // With a side panel open (beside the page, or lying over it in a narrow window), the
-    // toast lives between the sidebar and the panel, the usual gap clear of each (W28).
+    // toast lives left of the panel, the usual gap clear of it (W28): between the sidebar and
+    // the panel in a wide window; in a narrow one, where that is too little room for the
+    // three lines of a link's notice (C56: Connect shows none of its own), from the window's
+    // left edge, over the sidebar.
     property <bool> toast-beside-panel: App.signed-in && self.panel-open;
-    property <length> toast-left: Theme.gap * 2 + self.side-width;
+    property <length> toast-left: self.wide ? Theme.gap * 2 + self.side-width : Theme.gap * 2;
     property <length> toast-right: self.width - self.panel-width - Theme.gap * 2;
     changed wide => {
         if self.wide {
@@ -343,9 +346,6 @@ export component MainWindow inherits Window {
     changed connect-there => {
         if !self.connect-there && KeyHome.in-connect {
             root.take-keys();
-        }
-        if !self.connect-there {
-            Linked.closed();
         }
     }
     property <int> connect-rows: Linked.play-on.length * 1000 + Linked.not-here.length;

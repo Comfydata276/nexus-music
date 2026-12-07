@@ -254,9 +254,11 @@ pub struct Stop {
     pub act: Act,
     /// It was only holding: drop the hold.
     pub holding: bool,
-    /// It was a deliberate start (a take, the offer, a pick held paused): it lost to a later
-    /// start elsewhere, and the device says so (4.7).
-    pub deliberate: bool,
+    /// It was a deliberate start pressed on this device (a take, the offer) that no word ever
+    /// named the host: it lost to a start elsewhere, and the device says so (4.7). Not one the
+    /// word named the host before (it had the music; a later move is what someone asked for),
+    /// nor one carried out for another device (nobody pressed here) (C56).
+    pub lost: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,10 +266,21 @@ struct Playing {
     act: Act,
     started_ms: u64,
     deliberate: bool,
+    /// Started by a press on this device, not by a command carried out for another (C56).
+    pressed_here: bool,
+    /// A word on the current line named this device the host under this activation (C56).
+    named: bool,
     sounding: bool,
     holding: bool,
     /// Started to sound and not paused since (C26): a start under way counts as its own.
     under_way: bool,
+}
+
+impl Playing {
+    /// Stopped now, it was a start pressed here that lost (4.7, C56): see [`Stop::lost`].
+    fn lost(&self) -> bool {
+        self.deliberate && self.pressed_here && !self.named
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,6 +450,11 @@ impl Rule {
                 }
                 // The first word, even after the five seconds, turns judging on.
                 current.judging = Judging::Yes;
+                if let Some(play) = self.play.as_mut()
+                    && word.device.is_some() && word.device == self.me && word.act == Some(play.act)
+                {
+                    play.named = true;
+                }
                 current.newest = Some(word);
                 self.dropped = None;
             }
@@ -471,9 +489,19 @@ impl Rule {
         if let Some(stop) = self.stopping.get() {
             self.commit_stop(stop);
         }
-        self.play = Some(Playing { act, started_ms, deliberate, sounding: false, holding: paused, under_way: !paused });
+        self.play = Some(Playing { act, started_ms, deliberate, pressed_here: true, named: false, sounding: false, holding: paused, under_way: !paused });
         if paused || self.reported {
             self.owe();
+        }
+    }
+
+    /// As [`Rule::activate`], for a command carried out here for another device (its `adopt`,
+    /// `start`, `play`): nobody pressed anything on this device, so if it loses, nothing is said
+    /// here (C56).
+    pub fn activate_carried(&mut self, act: Act, started_ms: u64, deliberate: bool, paused: bool) {
+        self.activate(act, started_ms, deliberate, paused);
+        if let Some(play) = self.play.as_mut() {
+            play.pressed_here = false;
         }
     }
 
@@ -686,7 +714,7 @@ impl Rule {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
-        let stop = Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate };
+        let stop = Stop { act: play.act, holding: play.holding && !play.sounding, lost: play.lost() };
         if play.sounding && word.device.is_some_and(|host| Some(host) != self.me)
             && latest_claim(current.id, play.act, ClaimHold::GiveWay) == Some(0)
         {
@@ -716,7 +744,7 @@ impl Rule {
         let word = current.newest.as_ref()?;
         let claim = latest_claim(current.id, play.act, ClaimHold::Bounded)?;
         let named = word.device.is_some() && word.device == self.me && word.act == Some(play.act);
-        (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, deliberate: play.deliberate })
+        (word.seen >= claim && !named).then_some(Stop { act: play.act, holding: play.holding && !play.sounding, lost: play.lost() })
     }
 
     /// The player's turn: checked again against the activation playing now. The stopped

@@ -127,10 +127,10 @@ fn a_device_stops_on_the_first_word_that_has_seen_its_claim() {
     assert_eq!(rule.due(&latest), None, "the word has not seen the claim");
     assert_eq!(rule.turn(&latest), None);
     hear(&mut rule, line(1), word(3, Some((PC, 77)), 4), 400);
-    assert_eq!(rule.due(&latest), Some(Stop { act: act(11), holding: false, deliberate: false }));
+    assert_eq!(rule.due(&latest), Some(Stop { act: act(11), holding: false, lost: false }));
     // Only on the player's turn.
     assert_eq!(rule.act(), Some(act(11)));
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false, deliberate: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false, lost: false }));
     assert_eq!(rule.act(), None);
     assert!(rule.retired(act(11)), "the writer is fenced for it");
     // It says it has nothing now.
@@ -183,7 +183,7 @@ fn a_hold_is_a_claim_and_a_stop_drops_it() {
     assert!(state.holding && !state.sounding && state.deliberate);
     assert_eq!(state.frame(2, 1_100).age_ms, Some(100), "the age from the press, at the write");
     hear(&mut rule, line(1), word(2, Some((PC, 77)), 2), 1_200);
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(5), holding: true, deliberate: true }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(5), holding: true, lost: true }));
 }
 
 /// Section 6: a word for a line that is no longer current.
@@ -509,7 +509,7 @@ fn a_stale_take_is_stopped_like_any_start() {
     rule.sounding(true);
     send(&mut rule, 2, 5_000);
     hear(&mut rule, line(1), word(3, Some((TABLET, 4)), 2), 5_100);
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, deliberate: true }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: true }));
 }
 
 /// Section 6: a give whose taker's word arrives before its answer. The giver stops by the
@@ -522,7 +522,7 @@ fn a_give_whose_takers_word_arrives_before_its_answer() {
     assert!(rule.may_give());
     // `adopt` sent to the PC. The PC carries it out and sounds; the judge's word arrives here.
     hear(&mut rule, line(1), word(3, Some((PC, 40)), 2), 900);
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false, deliberate: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false, lost: false }));
     // A press here meanwhile makes a newer activation.
     rule.activate(act(12), 1_000, false, false);
     rule.sounding(true);
@@ -548,7 +548,7 @@ fn a_paused_give_ends_the_old_hosting_by_the_word() {
     assert_eq!(rule.due(&latest), None);
     hear(&mut rule, line(1), word(3, Some((PC, 40)), 3), 900);
     // The latest claim was report 2 (sounding); report 3 was quiet.
-    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false, deliberate: false }));
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(11), holding: false, lost: false }));
     assert!(rule.retired(act(11)));
 }
 
@@ -736,4 +736,49 @@ fn abandoned_leave_keeps_the_sounding_start_on_the_same_account() {
     rule.heard(Heard::Ready(line(2)), 3);
     assert_eq!(rule.act(), Some(act(5)));
     assert!(rule.state().sounding);
+}
+
+/// C56: a deliberate start pressed here that a word named the host had the music; stopped
+/// later by a start elsewhere it did not lose, so nothing is to be said of it.
+#[test]
+fn a_take_named_the_host_has_not_lost_when_it_is_stopped_later() {
+    let mut rule = judged();
+    send(&mut rule, 1, 0);
+    rule.activate(act(9), 1_000, true, false);
+    rule.sounding(true);
+    send(&mut rule, 2, 1_100);
+    hear(&mut rule, line(1), word(3, Some((ME, 9)), 2), 1_200);
+    assert_eq!(rule.shown(), Shown::Here);
+    hear(&mut rule, line(1), word(4, Some((TABLET, 4)), 2), 60_000);
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: false }));
+}
+
+/// C56: a word naming this device under an older activation does not count for a new one.
+#[test]
+fn a_word_for_an_older_start_does_not_name_the_new_one() {
+    let mut rule = judged();
+    send(&mut rule, 1, 0);
+    rule.activate(act(8), 1_000, false, false);
+    rule.sounding(true);
+    send(&mut rule, 2, 1_100);
+    hear(&mut rule, line(1), word(3, Some((ME, 8)), 2), 1_200);
+    rule.activate(act(9), 2_000, true, false);
+    rule.sounding(true);
+    send(&mut rule, 3, 2_100);
+    hear(&mut rule, line(1), word(4, Some((TABLET, 4)), 3), 2_200);
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: true }));
+}
+
+/// C56: a deliberate start carried out here for another device (its `adopt`) that loses was
+/// nobody's press here: not lost, as far as this device's words go.
+#[test]
+fn a_carried_start_that_loses_was_not_lost_here() {
+    let mut rule = judged();
+    send(&mut rule, 1, 0);
+    rule.activate_carried(act(9), 1_000, true, false);
+    rule.sounding(true);
+    let state = send(&mut rule, 2, 1_100).expect("reported");
+    assert!(state.deliberate, "the judge still hears it as deliberate");
+    hear(&mut rule, line(1), word(3, Some((TABLET, 4)), 2), 1_200);
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: false }));
 }

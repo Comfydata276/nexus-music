@@ -316,6 +316,12 @@ mod tests {
         Tell { re: None, ok: None, why: None, device: [7; 16], name: "Study PC".into(), speaks: SPEAKS, at: At { generation: 4, minute: 0 }, busy: false, by: None, done: false, playing, title: "Harbour Lights".into(), artist: "The Tide".into(), steering: String::new(), full: None, queue: None }
     }
 
+    /// C56: the owner's words for a start here that lost to another device.
+    #[test]
+    fn a_start_that_lost_says_playback_has_moved_to_another_device() {
+        assert_eq!(MOVED_ELSEWHERE, "Playback has moved to another device.");
+    }
+
     #[test]
     fn what_a_device_is_doing_is_said_in_a_few_words() {
         assert_eq!(about(&state(true), 3), "Playing Harbour Lights");
@@ -487,8 +493,8 @@ pub fn trouble(trouble: super::host::Trouble, name: &str) -> String {
     }
 }
 
-/// A take that lost to a later start elsewhere (4.7).
-pub const MOVED_ELSEWHERE: &str = "The music moved somewhere else meanwhile.";
+/// A start pressed here that lost to a later start elsewhere (4.7; the owner's words, C56).
+pub const MOVED_ELSEWHERE: &str = "Playback has moved to another device.";
 
 /// Nothing in the player of the device picked from the list (3.1).
 pub fn nothing_to_play_on(name: &str) -> String {
