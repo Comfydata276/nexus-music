@@ -11,7 +11,7 @@ use slint::ComponentHandle;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
     SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
@@ -131,6 +131,20 @@ fn reframe() {
     }
 }
 
+/// The id `on_message` watches the window under.
+const SUBCLASS: usize = 0x4e46;
+
+/// Stops watching the window's messages, as the app ends and before the window is destroyed
+/// (C55): nothing of the app's runs for the messages of its destruction.
+pub fn uninstall() {
+    let hwnd = HWND(WINDOW.replace(0) as *mut _);
+    if !hwnd.is_invalid() {
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS);
+        }
+    }
+}
+
 /// Starts watching the window's messages. Returns false if that wasn't possible, in which
 /// case Windows' own title bar stays.
 pub fn install(ui: &crate::ui::MainWindow, enabled: bool) -> bool {
@@ -138,7 +152,7 @@ pub fn install(ui: &crate::ui::MainWindow, enabled: bool) -> bool {
     let Ok(handle) = window.window_handle() else { return false };
     let RawWindowHandle::Win32(win32) = handle.as_raw() else { return false };
     let hwnd = HWND(win32.hwnd.get() as *mut _);
-    if !unsafe { SetWindowSubclass(hwnd, Some(on_message), 0x4e46, 0) }.as_bool() {
+    if !unsafe { SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0) }.as_bool() {
         return false;
     }
     WINDOW.set(hwnd.0 as isize);

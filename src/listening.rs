@@ -141,6 +141,14 @@ pub(crate) fn install(window: &ui::MainWindow) {
     }));
 }
 
+/// The window's thread ends (C55): the refresh timer and what it holds go now, not with the
+/// thread's values after `main`.
+pub(crate) fn end_window_thread() {
+    TIMER.with(slint::Timer::stop);
+    DELETE_OWNER.with_borrow_mut(|owner| *owner = None);
+    READ.with_borrow_mut(|read| *read = None);
+}
+
 pub(crate) fn dismiss(window: &ui::MainWindow) {
     DELETE_OWNER.with_borrow_mut(|owner| *owner = None);
     let pane = window.global::<ui::Listening>();

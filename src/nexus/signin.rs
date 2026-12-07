@@ -1984,6 +1984,11 @@ fn hand_over(hand: Hand, cause: &Cause, sharing: Option<crate::sync::shared::Ent
 
 // ---- the screens ---------------------------------------------------------------------------------
 
+/// The window's thread ends (C55): the form's countdown goes now.
+pub(super) fn end_window_thread() {
+    drop(WAIT.with(|slot| slot.borrow_mut().take()));
+}
+
 thread_local! {
     /// The countdown the form shows for the core's "come back in N seconds".
     static WAIT: std::cell::RefCell<Option<slint::Timer>> = const { std::cell::RefCell::new(None) };

@@ -276,6 +276,14 @@ pub fn shutdown() {
     }
 }
 
+/// The window's thread ends (C55): its timers here, and what they hold, go now, not with the
+/// thread's values after `main`.
+pub fn end_window_thread() {
+    drop(RUNNING.with(|running| running.borrow_mut().take()));
+    drop(TRIGGER.with(|slot| slot.borrow_mut().take()));
+    signin::end_window_thread();
+}
+
 /// The account as the window publishes it now: empty when nobody is signed in.
 fn published(ui: &ui::MainWindow) -> String {
     let app = ui.global::<ui::App>();
@@ -847,5 +855,18 @@ mod tests {
         let (made, installed, shown) = (main.find("controller::Controller::install(window,"), main.find("nexus::install(&controller.ui);"), main.find("controller.ui.show()?;"));
         assert!(made.is_some() && installed > made && shown > installed, "main makes the component after the controller");
         assert!(include_str!("../../ui/app.slint").contains("property <string> account: App.nexus-on && App.signed-in ?"));
+    }
+
+    /// C55: `main` ends the window's thread after everything is saved and said, last of all:
+    /// the component's timers and slots, then the controller's (its watchers off the window,
+    /// its timers, the controller and the window let go), before `main` returns.
+    #[test]
+    fn main_ends_the_window_thread_last() {
+        let main = include_str!("../main.rs");
+        let tail = &main[main.find("slint::run_event_loop_until_quit()").unwrap()..];
+        let order = ["save_queue", "save_settings", "saver.flush", "journal::finish", "diagnostics::finish",
+            "nexus::shutdown();", "nexus::end_window_thread();", "controller::end_window_thread(controller)", "Ok(())"];
+        let at: Vec<usize> = order.iter().map(|step| tail.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
     }
 }

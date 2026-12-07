@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, ITaskbarList3, SetWindowSubclass, TBPF_NOPROGRESS, TBPF_NORMAL, THB_FLAGS, THB_ICON,
+    DefSubclassProc, ITaskbarList3, RemoveWindowSubclass, SetWindowSubclass, TBPF_NOPROGRESS, TBPF_NORMAL, THB_FLAGS, THB_ICON,
     THB_TOOLTIP, THBF_DISABLED, THBF_ENABLED, THBF_HIDDEN, THBN_CLICKED, THUMBBUTTON, TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -48,6 +48,9 @@ struct Bar {
 thread_local! {
     static BAR: RefCell<Option<Bar>> = const { RefCell::new(None) };
 }
+
+/// The id `on_message` watches the window under.
+const SUBCLASS: usize = 0x4e4d;
 
 /// The shapes, on a 32 by 32 grid.
 #[derive(Clone, Copy)]
@@ -260,8 +263,24 @@ pub fn install(ui: &crate::ui::MainWindow) {
         };
         bar.show();
         BAR.with(|slot| *slot.borrow_mut() = Some(bar));
-        let _ = SetWindowSubclass(hwnd, Some(on_message), 0x4e4d, 0);
+        let _ = SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0);
     }
+}
+
+/// Stops watching the window and lets go of the buttons. Called once as the app ends, while
+/// the window and this thread's values are whole, before the window is destroyed (C55): the
+/// messages a window gets as it is destroyed then never reach `on_message`. Before C55 the
+/// window outlived `BAR` (this thread's values go last-made first, and `BAR` is made after the
+/// controller that holds the window), so `on_message` met a `BAR` already gone and the app
+/// ended in a panic at every close.
+pub fn uninstall() {
+    let hwnd = BAR.with(|slot| slot.borrow().as_ref().map(|bar| bar.hwnd));
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS);
+        }
+    }
+    drop(BAR.with(|slot| slot.borrow_mut().take()));
 }
 
 /// Updates the play/pause and like buttons, and whether the buttons can be pressed.

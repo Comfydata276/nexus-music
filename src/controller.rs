@@ -25,6 +25,28 @@ thread_local! {
     static CONTROLLER: RefCell<Option<Rc<Controller>>> = const { RefCell::new(None) };
 }
 
+/// Ends the window's thread in order, as the app ends and before `main` returns (C55), while
+/// every value of this thread is whole; then nothing of the app's is left for the thread's
+/// values to drop after `main`, when they go last-made first and one may already be gone:
+/// 1. the taskbar buttons' and title bar's watchers come off the window, and the buttons go;
+/// 2. this thread's timers stop, and what they hold goes (the Nexus component's own are
+///    ended by `main` just before, as only `main` names it);
+/// 3. the controller is let go, the last holder of it: the window (destroyed now, with nothing
+///    of the app's watching its messages), the tray icon, the mini player and their timers.
+///
+/// Each step is immediate: nothing here waits. Says whether the controller was the last one
+/// (the window went here); false means something still holds it.
+pub fn end_window_thread(ctl: Rc<Controller>) -> bool {
+    #[cfg(windows)]
+    {
+        crate::taskbar::uninstall();
+        crate::frame::uninstall();
+    }
+    crate::listening::end_window_thread();
+    drop(CONTROLLER.with(|slot| slot.borrow_mut().take()));
+    Rc::into_inner(ctl).map(drop).is_some()
+}
+
 /// Runs `f` with the controller. Only meaningful on the UI thread.
 pub fn with<R>(f: impl FnOnce(&Rc<Controller>) -> R) -> Option<R> {
     let ctl = CONTROLLER.with(|slot| slot.borrow().clone());
@@ -5273,5 +5295,68 @@ mod account_play_tests {
             assert!(own_log.iter().all(|path| !path.exists()));
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct Software;
+
+    impl slint::platform::Platform for Software {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError> {
+            use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    /// Made after the controller, as the taskbar's buttons are: this thread's values go
+    /// last-made first, so this one goes before the controller's slot. As it goes it notes
+    /// whether the window is still there, that is whether the window's destruction (and every
+    /// message of it) would come after it.
+    struct MadeAfter(slint::Weak<ui::MainWindow>, Arc<Mutex<Option<bool>>>);
+
+    impl Drop for MadeAfter {
+        fn drop(&mut self) {
+            *self.1.lock().unwrap() = Some(self.0.upgrade().is_some());
+        }
+    }
+
+    thread_local! {
+        static MADE_AFTER: RefCell<Option<MadeAfter>> = const { RefCell::new(None) };
+    }
+
+    /// The window's thread, as the app runs it: the controller in its slot, a value made after
+    /// it, then the end of `main` (`end`), then the thread's own end.
+    fn window_alive_as_the_threads_values_go(end: fn(Rc<Controller>)) -> Option<bool> {
+        let seen = Arc::new(Mutex::new(None));
+        let noted = seen.clone();
+        std::thread::spawn(move || {
+            slint::platform::set_platform(Box::new(Software)).unwrap();
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-c55-end")));
+            let ctl = Controller::test_window(Paths::in_dir(&dir));
+            MADE_AFTER.with(|slot| *slot.borrow_mut() = Some(MadeAfter(ctl.ui.as_weak(), noted)));
+            end(ctl);
+        }).join().unwrap();
+        *seen.lock().unwrap()
+    }
+
+    /// C55: the window's thread ends before `main` returns, with nothing of the app's left for
+    /// the thread's values to drop: the controller's slot is empty, the controller is let go
+    /// by its last holder, and the window is gone before any value made after it goes. Red
+    /// before C55, where `main` only returned (the window outlived a value made after it, as
+    /// it outlived the taskbar's: the panic at every close).
+    #[test]
+    fn the_window_goes_before_main_returns_and_before_any_value_made_after_it() {
+        let as_before = window_alive_as_the_threads_values_go(drop);
+        assert_eq!(as_before, Some(true), "returning alone leaves the window to the thread's values");
+        let now = window_alive_as_the_threads_values_go(|ctl| {
+            assert!(with(|_| ()).is_some());
+            assert!(end_window_thread(ctl), "the controller is let go by its last holder");
+            assert!(with(|_| ()).is_none(), "the controller's slot is empty");
+        });
+        assert_eq!(now, Some(false), "the window went before the thread's values");
     }
 }

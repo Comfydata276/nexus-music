@@ -122,5 +122,12 @@ fn main() -> Result<(), slint::PlatformError> {
     diagnostics::finish(&controller);
     // What the Nexus server's component still has running is ended (at most two seconds).
     nexus::shutdown();
+    // The window's thread ends here, in order, while its values are whole: nothing of the
+    // app's is left for them to drop after `main` (C55). The component's timers and slots
+    // first, then the window's watchers, timers and the controller.
+    nexus::end_window_thread();
+    if !controller::end_window_thread(controller) {
+        nexus::trace(format_args!("the controller was still held as the app ended"));
+    }
     Ok(())
 }
