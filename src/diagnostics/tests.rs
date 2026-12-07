@@ -144,6 +144,36 @@ fn the_hook_writes_no_panic_payload_even_to_the_crash_log() -> std::io::Result<(
     Ok(())
 }
 
+// C54 closing round: crash places never take more than two files of the read window's size.
+// Past 64 KiB the file becomes `crash-places.old.log` (replacing an earlier one) and a new one
+// starts with the newest line.
+#[test]
+fn crash_places_are_kept_to_two_files_of_the_read_window() -> std::io::Result<()> {
+    let dir = TestFolder::new()?;
+    let log = dir.0.join("crash.log");
+    let dependency = Some(("/home/someone/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/i-slint-core-1.19.1/window.rs", 429));
+    let line = "1\tin i-slint-core 1.19.1 window.rs:1: earlier\n";
+    let full = line.repeat(CRASH_WINDOW as usize / line.len() + 1);
+    assert!(full.len() as u64 > CRASH_WINDOW);
+    fs::write(places_path(&log), &full)?;
+    fs::write(old_places_path(&log), "an earlier old file\n")?;
+    append_fault(&log, AT as u64 * 1_000, dependency, "index out of bounds: the len is 3 but the index is 5")?;
+    assert_eq!(fs::read_to_string(old_places_path(&log))?, full, "the full file became the old one, replacing the earlier");
+    let new = fs::read_to_string(places_path(&log))?;
+    assert_eq!(new, "1700000000000\tin i-slint-core 1.19.1 window.rs:429: index out of bounds: the len is 3 but the index is 5\n");
+    // Under the limit, it is added to as before.
+    append_fault(&log, AT as u64 * 1_000 + 1, dependency, "explicit panic")?;
+    assert_eq!(fs::read_to_string(places_path(&log))?.lines().count(), 2);
+    assert_eq!(fs::read_to_string(old_places_path(&log))?, full);
+    // Exactly at the limit is not past it.
+    let exact = "x".repeat(CRASH_WINDOW as usize);
+    fs::write(places_path(&log), &exact)?;
+    append_fault(&log, AT as u64 * 1_000 + 2, dependency, "explicit panic")?;
+    assert!(fs::read_to_string(places_path(&log))?.starts_with(&exact));
+    assert_eq!(fs::read_to_string(old_places_path(&log))?, full);
+    Ok(())
+}
+
 // C54: a panic inside Rust's standard library (here an assertion in `step_by`, raised in std's
 // own file, not the caller's) is recorded as "other" in the crash log as before, and beside it
 // with the crate, the compiler's version, the path inside the crate and the line, never a

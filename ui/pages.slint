@@ -2894,6 +2894,7 @@ export component SettingsPage inherits Rectangle {
 
                     // ---- About ----
                     if Settings.tab == 5 && !root.show-report: VerticalLayout {
+                        init => { Settings.recap-row-wanted(); }
                         SettingRow {
                             title: "Nexus Music " + App.app-version;
                             detail: Settings.update-status;

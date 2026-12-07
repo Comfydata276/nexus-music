@@ -25,6 +25,11 @@ pub const RECAP_ROW_OFFERED: &str = "New recording notice. Read it when you are 
 pub const RECAP_ROW_ACCEPTED: &str = "Yearly recap recording accepted.";
 /// The same row while core does not yet know which (C54; the phone's words).
 pub const RECAP_ROW_CHECKING: &str = "Checking for a recording notice…";
+/// The same row while nothing is known and Offline mode is on (C54 closing round).
+pub const RECAP_ROW_OFFLINE: &str = "Offline mode is on. Turn it off to check for a recording notice.";
+/// The same row while nothing is known and the server could not be asked or gave no answer
+/// core could use; it asks again the next time it comes into view (C54 closing round).
+pub const RECAP_ROW_UNREACHED: &str = "Couldn't reach your Nexus server.";
 
 /// The live feedback and submit decision shared by both password-choosing forms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

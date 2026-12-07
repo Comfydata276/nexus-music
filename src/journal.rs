@@ -968,6 +968,8 @@ pub(crate) mod tests {
             let status = RecapStatus {
                 account: self.scope.owner().unwrap(), life: self.scope.life, confirmed,
                 notice: None, accepting: !confirmed, account_full: false, unreachable: false, words: None,
+                row: if confirmed { nexus_core::nexus::client::RecapRow::Accepted } else { nexus_core::nexus::client::RecapRow::Checking },
+                row_words: "",
             };
             recap_confirmed(Some(&status));
         }

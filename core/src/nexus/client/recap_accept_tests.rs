@@ -742,3 +742,187 @@ fn a_press_while_off_screen_is_refused_and_a_press_once_shown_again_works() {
     let out = rig.after(200, answered(status, recap_notice(0, 1)));
     assert!(matches!(notice_asks(&out).as_slice(), [(_, true)]), "the press once shown is sent");
 }
+
+// ---------------------------------------------------------------------------------------
+// C54 closing round: the Settings row's state is asked when wanted, and "checking" ends
+// ---------------------------------------------------------------------------------------
+
+use super::super::recap_recording::{RecapRow, RECAP_WANTED_MS};
+
+fn wanted() -> Happened {
+    Happened::Recap(RecapInput::Wanted)
+}
+
+/// Signed in, the server confirmed, the first check of the notice's state out and not yet
+/// answered. Returns the check's id.
+fn unanswered() -> (Rig, u64) {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    rig.client.advance_line_clock(rig.now);
+    let start = rig.start(Kept { saved: Some(saved(4)), device_secret: Some(our_key()), ..Kept::default() });
+    rig.happen(Happened::Recap(RecapInput::Enable));
+    let out = rig.reply(ask_to(&start, proto::HELLO).id, recap_hello());
+    let notice = ask_to(&out, ev::recap::NOTICE_PATH).id;
+    if let Some(devices) = asks(&out).iter().find(|ask| ask.url.ends_with(account::LIST_DEVICES)).map(|ask| ask.id) {
+        rig.reply(devices, devices_body(4, vec![this_device()]));
+    }
+    rig.confirm = false;
+    rig.now = rig.now.max(rig.client.line_clock());
+    (rig, notice)
+}
+
+fn row(rig: &Rig) -> RecapRow {
+    let view = rig.view();
+    assert_eq!(view.row, view.row(), "one row");
+    view.row
+}
+
+/// Rule 1: "wanted" asks the notice's state at most once per 15 s of the last ask, never
+/// beside an ask already out, never while signed out or Offline. Red without the change:
+/// "wanted" asked nothing at all (no such input), so the first assertion fails.
+#[test]
+fn the_row_wanted_asks_at_most_once_per_15_s_and_never_beside_an_ask_out() {
+    let mut rig = offered(0);
+    // 20 s after the start's check: asked now.
+    let first = check(&rig.after(0, wanted()));
+    let asked = rig.now;
+    assert_eq!(row(&rig), RecapRow::Offered, "what is known stays while it is asked");
+    // Wanted again while that ask is out: nothing beside it.
+    assert!(notice_asks(&rig.after(1_000, wanted())).is_empty(), "never beside an ask already out");
+    rig.after(500, answered(first, recap_notice(0, 1)));
+    // Within 15 s of the last ask: nothing, however often the row comes into view.
+    for _ in 0..6 {
+        assert!(notice_asks(&rig.after(2_000, wanted())).is_empty(), "paced: at most once per 15 s");
+    }
+    rig.now = asked + RECAP_WANTED_MS - 1;
+    assert!(notice_asks(&rig.happen_lined(wanted())).is_empty(), "1 ms short of 15 s");
+    rig.now = asked + RECAP_WANTED_MS;
+    let second = check(&rig.happen_lined(wanted()));
+    rig.after(200, answered(second, recap_notice(0, 1)));
+    // No timer of its own: with nothing wanted, nothing is asked over minutes.
+    for _ in 0..12 {
+        assert!(notice_asks(&rig.after(20_000, Happened::Tick)).is_empty(), "core runs no poll of its own");
+    }
+    // Offline: nothing asked, whatever is wanted.
+    rig.after(1_000, Happened::Offline(true));
+    for _ in 0..3 {
+        assert!(asks(&rig.after(20_000, wanted())).is_empty(), "never while Offline");
+    }
+    // Signed out: nothing asked.
+    let mut rig = offered(0);
+    rig.press(Press::SignOut);
+    for _ in 0..3 {
+        assert!(notice_asks(&rig.after(20_000, wanted())).is_empty(), "never while signed out");
+    }
+}
+
+/// Rule 3: accepted on another device while this one says "New recording notice…": the row
+/// says accepted within one ask of coming into view, on the server's yes. Red without the
+/// change: the row stayed offered (nothing asked) until Read or a reconnect.
+#[test]
+fn accepted_on_another_device_shows_within_one_ask_of_the_row_coming_into_view() {
+    let mut rig = offered(0);
+    assert_eq!((row(&rig), row(&rig).words()), (RecapRow::Offered, words::RECAP_ROW_OFFERED));
+    let ask = check(&rig.after(0, wanted()));
+    rig.after(300, answered(ask, recap_notice(ev::recap::NOTICE_VERSION, 1)));
+    let view = rig.view();
+    assert!(view.confirmed && view.notice.is_none());
+    assert_eq!((view.row, view.row.words()), (RecapRow::Accepted, words::RECAP_ROW_ACCEPTED));
+}
+
+/// Rule 2: "checking" always ends, in core's words: no answer, any answer core cannot use,
+/// Offline switched on before the first answer, a server too new. Each re-asks the next time
+/// the row comes into view, and only Offered and Accepted have anything to read. Red without
+/// the change: each stayed "Checking for a recording notice…" with Read greyed.
+#[test]
+fn checking_ends_in_cores_words_for_each_way_the_first_check_can_end() {
+    let (rig, _) = unanswered();
+    assert_eq!(row(&rig), RecapRow::Checking, "an ask out: checking");
+    assert!(!row(&rig).readable());
+
+    let mut endings: Vec<(String, Rig)> = Vec::new();
+    for (case, answer) in not_a_status().into_iter()
+        .chain([("a refusal passed through", refused(Refusal::NotAllowed(NotAllowed::NoSuchDevice)))])
+        .chain([("another account's status", notice_for(0, other_account(), 1))])
+    {
+        let (mut rig, ask) = unanswered();
+        rig.after(300, answered(ask, answer));
+        endings.push((case.to_owned(), rig));
+    }
+    let (mut rig, ask) = unanswered();
+    rig.after(15_000, failed(ask));
+    endings.push(("no answer".to_owned(), rig));
+    for (case, mut rig) in endings {
+        let view = rig.view();
+        assert_eq!((view.row, view.row.words()), (RecapRow::Unreached, words::RECAP_ROW_UNREACHED), "{case}: {view:?}");
+        assert!(!view.row.readable() && !view.confirmed && view.notice.is_none(), "{case}");
+        // Re-asked the next time the row comes into view (15 s after the last ask): the
+        // notice's state, or the server's own check first if its yes went with the answer.
+        let out = rig.after(RECAP_WANTED_MS, wanted());
+        let out = match asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+            Some(hello) => {
+                assert_eq!(row(&rig), RecapRow::Checking, "{case}: the server's check out");
+                rig.after(300, answered(hello, recap_hello()))
+            }
+            None => out,
+        };
+        let again = check(&out);
+        assert_eq!(row(&rig), RecapRow::Checking, "{case}: asked again");
+        rig.after(300, answered(again, recap_notice(0, 1)));
+        assert_eq!(row(&rig), RecapRow::Offered, "{case}: then known");
+    }
+
+    // Offline switched on before the first answer: says so, asks nothing, and checks again
+    // when it is off.
+    let (mut rig, _) = unanswered();
+    rig.after(500, Happened::Offline(true));
+    assert_eq!((row(&rig), row(&rig).words()), (RecapRow::Offline, words::RECAP_ROW_OFFLINE));
+    assert!(asks(&rig.after(20_000, wanted())).is_empty());
+    assert_eq!(row(&rig), RecapRow::Offline);
+
+    // A server too new for this copy: said so.
+    let (mut rig, ask) = unanswered();
+    rig.after(300, answered(ask, refused(Refusal::NotAllowed(NotAllowed::Incompatible { speaks: Speaks::new(7, 9).unwrap() }))));
+    assert_eq!((row(&rig), row(&rig).words()), (RecapRow::TooOld, words::RECAP_TOO_OLD));
+}
+
+/// Rule 4: an answer core cannot use never moves the row, least of all towards accepted:
+/// offered stays offered and accepted stays accepted; another life's or account's yes is no
+/// yes. Red if an unusable answer cleared or set the state.
+#[test]
+fn an_unusable_answer_leaves_the_rows_state_as_it_was() {
+    for known in [0, ev::recap::NOTICE_VERSION] {
+        let cases = not_a_status().into_iter()
+            .chain([("a refusal passed through", refused(Refusal::NotAllowed(NotAllowed::NoSuchDevice)))])
+            .chain([("another account's yes", notice_for(ev::recap::NOTICE_VERSION, other_account(), 1))]);
+        for (case, answer) in cases {
+            let mut rig = offered(known);
+            let before = rig.view();
+            let ask = check(&rig.after(0, wanted()));
+            rig.after(300, answered(ask, answer));
+            let after = rig.view();
+            assert_eq!((after.row, after.confirmed, after.notice), (before.row, before.confirmed, before.notice), "{case}, known {known}");
+        }
+        // A yes stamped with a later life moves the account to that life: the earlier life's
+        // state goes with it and the new life's is asked; it is no yes for either.
+        let mut rig = offered(known);
+        let ask = check(&rig.after(0, wanted()));
+        rig.after(300, answered(ask, notice_for(ev::recap::NOTICE_VERSION, account(), 2)));
+        let view = rig.view();
+        assert!(!view.confirmed && view.row != RecapRow::Accepted, "a later life's yes, known {known}: {view:?}");
+        // And by no answer at all.
+        let mut rig = offered(known);
+        let before = rig.view().row;
+        let ask = check(&rig.after(0, wanted()));
+        rig.after(15_000, failed(ask));
+        assert_eq!(rig.view().row, before, "no answer, known {known}");
+    }
+}
+
+/// The phone reads the row from the status sent to it: its state and words.
+#[test]
+fn the_row_goes_to_the_phone_with_the_status() {
+    let rig = offered(0);
+    let sent = serde_json::to_value(rig.view()).unwrap();
+    assert_eq!(sent["row"], "offered");
+    assert_eq!(sent["row_words"], words::RECAP_ROW_OFFERED);
+}

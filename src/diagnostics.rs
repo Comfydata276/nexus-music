@@ -426,7 +426,14 @@ fn append_fault(log: &Path, at: u64, location: Option<(&str, u32)>, message: &st
         && SourceFile::from_location(path, env!("CARGO_MANIFEST_DIR")) == SourceFile::Other
     {
         let said = place::describe(path, number, message, env!("CARGO_MANIFEST_DIR"), env!("CARGO_PKG_VERSION"), env!("NEXUS_RUST_VERSION"));
-        fs::OpenOptions::new().create(true).append(true).open(places_path(log))?
+        let places = places_path(log);
+        // Never more than two files of the read window's size: past it, the file becomes the
+        // old one (replacing any earlier) and a new one starts. A size look and a rename, no
+        // lock and nothing that can panic, as safe in the hook as the write itself.
+        if fs::metadata(&places).is_ok_and(|kept| kept.len() > CRASH_WINDOW) {
+            let _ = fs::rename(&places, old_places_path(log));
+        }
+        fs::OpenOptions::new().create(true).append(true).open(&places)?
             .write_all(format!("{at}\t{said}\n").as_bytes())?;
     }
     Ok(())
@@ -435,6 +442,11 @@ fn append_fault(log: &Path, at: u64, location: Option<(&str, u32)>, message: &st
 /// C54: where panics outside the app's listed files were, beside the crash log.
 fn places_path(log: &Path) -> std::path::PathBuf {
     log.with_file_name("crash-places.log")
+}
+
+/// The one earlier file of crash places, past the read window (C54).
+fn old_places_path(log: &Path) -> std::path::PathBuf {
+    log.with_file_name("crash-places.old.log")
 }
 
 const UNKNOWN_OS: Version = Version { major: 0, minor: 0, patch: 0 };

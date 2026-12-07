@@ -441,6 +441,7 @@ enum EventIn {
     InUse(bool),
     RecapEnable {},
     RecapRefresh {},
+    RecapWanted {},
     RecapAccept {},
     RecapLater {},
     RecapHidden {},
@@ -688,6 +689,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
         },
         EventIn::RecapEnable {} => Happened::Recap(RecapInput::Enable),
         EventIn::RecapRefresh {} => Happened::Recap(RecapInput::Refresh),
+        EventIn::RecapWanted {} => Happened::Recap(RecapInput::Wanted),
         EventIn::RecapAccept {} => Happened::Recap(RecapInput::Accept),
         EventIn::RecapLater {} => Happened::Recap(RecapInput::Later),
         EventIn::RecapHidden {} => Happened::Recap(RecapInput::Hidden),
@@ -835,6 +837,8 @@ mod tests {
         assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Hidden))));
         let input = serde_json::from_str::<EventIn>(r#"{"recap_shown":{}}"#).unwrap();
         assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Shown))));
+        let input = serde_json::from_str::<EventIn>(r#"{"recap_wanted":{}}"#).unwrap();
+        assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Wanted))));
     }
 
     #[test]

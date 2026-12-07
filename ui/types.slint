@@ -722,6 +722,9 @@ export global Settings {
     in property <bool> recap-row-readable;
     in property <bool> listening-history-full;
     callback read-recap-notice();
+    // The About section came into view: core asks for the notice's state on its own pacing
+    // (C54). Says only "wanted"; no timer here.
+    callback recap-row-wanted();
     in property <string> nexus-who;
     // The same account as Connect names it: the email, or the name when there is none.
     in property <string> nexus-signed-in-as;

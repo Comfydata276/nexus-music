@@ -24,6 +24,12 @@ pub enum RecapInput {
     Hidden,
     /// The dialog is on screen again: a press counts from here (C53).
     Shown,
+    /// The notice's state is wanted now: the row that leads to it came into view (Settings
+    /// or its section shown, or the window back in front with it showing). Core asks the
+    /// server again on its own pacing: at most once per [`RECAP_WANTED_MS`], never beside an
+    /// ask already out, never while signed out, Offline or with nothing to ask (C54). The
+    /// adapter runs no timer or poll of its own for it.
+    Wanted,
     Waiting { account: JournalAccount, life: u64, pending: u64, from_sequence: u64 },
     Read { read: u64, account: JournalAccount, life: u64, rows: Vec<Row> },
 }
@@ -60,20 +66,38 @@ pub struct RecapStatus {
     /// [`words::RECAP_STRANGER`], [`words::RECAP_TOO_OLD`], [`words::RECAP_NOT_SENT`]);
     /// `None` for nothing.
     pub words: Option<&'static str>,
+    /// What the one Settings row leading to the notice says (C54).
+    pub row: RecapRow,
+    /// Its words, [`RecapRow::words`], for an app that shows core's own.
+    pub row_words: &'static str,
 }
 
 /// C54: what the one Settings row that leads to the recap notice says, and so which form of
 /// the notice it opens. From core's state alone: accepted only on the server's confirmed yes
 /// for this account and life, offered only while the server says this account has not taken
 /// the current notice, and checking until one of those is known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// While neither is known, the row says why, and "checking" only while an ask is out or about
+/// to go: it always ends (C54 closing round). Only `Offered` and `Accepted` have a notice to
+/// open; the others re-ask the next time the row comes into view ([`RecapInput::Wanted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RecapRow {
-    /// Neither is known yet: there is nothing to read in either form.
+    /// An ask for the notice's state is out or about to go.
     Checking,
     /// Not accepted: the row says so and opens the notice with Later and Accept.
     Offered,
     /// Accepted: the row says so and opens the accepted text with Done.
     Accepted,
+    /// Not known, and Offline mode is on: nothing is asked until it is off.
+    Offline,
+    /// Not known: the last ask had no answer core could use, or the server cannot be asked
+    /// now (no network, no answer to the session's check).
+    Unreached,
+    /// Not known: another server answers at the address, so nothing is sent to it.
+    Stranger,
+    /// Not known: this copy of the app is too old for the server.
+    TooOld,
 }
 
 impl RecapRow {
@@ -82,21 +106,27 @@ impl RecapRow {
             Self::Checking => words::RECAP_ROW_CHECKING,
             Self::Offered => words::RECAP_ROW_OFFERED,
             Self::Accepted => words::RECAP_ROW_ACCEPTED,
+            Self::Offline => words::RECAP_ROW_OFFLINE,
+            Self::Unreached => words::RECAP_ROW_UNREACHED,
+            Self::Stranger => words::RECAP_STRANGER,
+            Self::TooOld => words::RECAP_TOO_OLD,
         }
+    }
+
+    /// Whether the row has a notice to open (Read pressable).
+    pub fn readable(self) -> bool {
+        matches!(self, Self::Offered | Self::Accepted)
     }
 }
 
 impl RecapStatus {
     pub fn row(&self) -> RecapRow {
-        if self.confirmed {
-            RecapRow::Accepted
-        } else if self.notice.is_some() {
-            RecapRow::Offered
-        } else {
-            RecapRow::Checking
-        }
+        self.row
     }
 }
+
+/// C54 closing round: the least time between two asks a [`RecapInput::Wanted`] starts.
+pub const RECAP_WANTED_MS: u64 = 15_000;
 
 /// C53: the longest an Accept is held from its press. Not sent by then, it is dropped and the
 /// dialog says the server could not be reached.
@@ -173,6 +203,9 @@ pub(super) struct RecapSending {
     /// The dialog is not on screen, as the adapter last told (C53). Kept over sign-ins: it is
     /// the window's state, not the session's.
     off_screen: bool,
+    /// When the notice's state was last asked (an ask that went), on the line's clock: a
+    /// [`RecapInput::Wanted`] starts no ask within [`RECAP_WANTED_MS`] of it (C54).
+    asked_at: Option<u64>,
     waiting: Option<Waiting>,
     reading: Option<(u64, u64)>,
     next: Option<u64>,
@@ -277,15 +310,39 @@ impl Client {
             || live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, accept: true } if *asked == scope));
         let unsent = live.recap.unreached.filter(|(owner, _)| !accepting && *owner == scope).map(|(_, why)| why);
         let unreachable = unsent.is_some();
+        let confirmed = current.is_some_and(|status| status.version >= recap::NOTICE_VERSION);
+        let asking = live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, .. } if *asked == scope));
+        let authority = self.recap_authority();
+        // The server's own check out for this session's address: the ask follows its answer.
+        let verifying = authority.is_none()
+            && live.waiting(|purpose| matches!(purpose, Purpose::Verify { origin: asked } if asked == at));
+        // "Checking" only while an ask is out, or goes in this same step; it always ends.
+        let row = match () {
+            _ if confirmed => RecapRow::Accepted,
+            _ if notice.is_some() => RecapRow::Offered,
+            _ if live.offline => RecapRow::Offline,
+            _ if asking || verifying => RecapRow::Checking,
+            _ if live.stranger => RecapRow::Stranger,
+            _ if live.too_old.is_some() => RecapRow::TooOld,
+            // Askable and not yet asked in this epoch: `recap_due` asks in this same step.
+            _ if authority.is_some_and(|(_, epoch)| live.recap.checked != Some((scope, epoch))) => RecapRow::Checking,
+            // Nothing out or due, and nothing known: the last ask had no answer core could use
+            // (no answer, a refusal, unreadable, another account's), or the server cannot be
+            // asked now. An unusable answer never moves a known state; it lands here only
+            // while nothing is known.
+            _ => RecapRow::Unreached,
+        };
         Some(RecapStatus {
             account: JournalAccount { backend_id: scope.backend, account: scope.account },
             life: scope.life,
-            confirmed: current.is_some_and(|status| status.version >= recap::NOTICE_VERSION),
+            confirmed,
             notice,
             accepting,
             account_full: current.is_some_and(|status| status.account_full),
             unreachable: notice.is_some() && unreachable,
             words: notice.and_then(|_| if accepting { Some(words::RECAP_ACCEPTING) } else { unsent.map(Unsent::words) }),
+            row,
+            row_words: row.words(),
         })
     }
 
@@ -317,6 +374,18 @@ impl Client {
     }
 
     pub(super) fn recap_input(&mut self, input: RecapInput, out: &mut Vec<Do>) {
+        let now = self.line_clock();
+        let signed_in = self.app_session().is_some();
+        let askable = signed_in && self.recap_authority().is_some();
+        if matches!(input, RecapInput::Wanted) && signed_in && !askable && !self.line_network_down
+            && self.live.as_ref().is_some_and(|live| live.recap.enabled && live.recap.offer.is_some())
+        {
+            // The server's yes is not held now (a cut call, an unusable answer): asking for it
+            // is the person's waiting, at most one check per 15 s (C32); the notice's state is
+            // asked when it answers. Nothing while Offline, at a stranger or too old.
+            self.person_waiting(out);
+            return;
+        }
         let Some(live) = &mut self.live else { return; };
         match input {
             RecapInput::Enable => live.recap.enabled = true,
@@ -329,6 +398,13 @@ impl Client {
             RecapInput::Shown => live.recap.off_screen = false,
             _ if !live.recap.enabled => {}
             RecapInput::Refresh => live.recap.checked = None,
+            RecapInput::Wanted => {
+                let asking = live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { .. }));
+                let paced = live.recap.asked_at.is_some_and(|at| now < at.saturating_add(RECAP_WANTED_MS));
+                if askable && !asking && !paced {
+                    live.recap.checked = None;
+                }
+            }
             RecapInput::Accept => {
                 if self.recap_status().is_some_and(|view| view.notice.is_some()) {
                     self.accept_recap_notice(out);
@@ -538,8 +614,10 @@ impl Client {
         let request = NoticeRequest { head, version: accept.then_some(recap::NOTICE_VERSION) };
         let Some(body) = hidden(account::encode(&request)) else { return false; };
         let asked = self.ask(Purpose::RecapNotice { scope, accept }, recap::NOTICE_PATH, Some(&session), Some(body), out);
+        let now = self.line_clock();
         if asked && let Some(live) = &mut self.live {
             live.recap.checked = Some((scope, epoch));
+            live.recap.asked_at = Some(now);
             if accept {
                 let shown = live.recap.status.as_ref().filter(|(owner, _)| *owner == scope).map_or(0, |(_, status)| status.version);
                 live.recap.accept_out = Some((scope, shown));

@@ -773,6 +773,22 @@ pub fn install(ui: &ui::MainWindow) {
         }
         tell(Happened::Recap(RecapInput::Refresh));
     });
+    // C54: the row came into view, or the window came back to the front with it showing.
+    // Only says "wanted"; core paces the asks.
+    ui.global::<ui::Settings>().on_recap_row_wanted(|| tell(Happened::Recap(RecapInput::Wanted)));
+    {
+        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+        let weak = ui.as_weak();
+        ui.window().on_winit_window_event(move |_, event| {
+            if matches!(event, WindowEvent::Focused(true))
+                && let Some(ui) = weak.upgrade()
+                && recap_row_in_view(&ui.global::<ui::App>().get_route(), ui.global::<ui::Settings>().get_tab())
+            {
+                tell(Happened::Recap(RecapInput::Wanted));
+            }
+            EventResult::Propagate
+        });
+    }
     let weak = ui.as_weak();
     app_global.on_sign_out(move || {
         let window = weak.clone();
@@ -1510,10 +1526,18 @@ fn recap_row_shown(row: Option<RecapRow>) -> RecapRowShown {
     let accepted = account::Notice::RECAP_TEXT.split_once("\n\n").map_or("", |(_, body)| body);
     RecapRowShown {
         words: row.map_or("", RecapRow::words),
-        readable: matches!(row, Some(RecapRow::Offered | RecapRow::Accepted)),
+        readable: row.is_some_and(RecapRow::readable),
         accepted: if row == Some(RecapRow::Accepted) { accepted } else { "" },
     }
 }
+
+/// Whether the window shows the About section, where the recap row is (C54).
+fn recap_row_in_view(route: &str, tab: i32) -> bool {
+    route == "settings" && tab == ABOUT_TAB
+}
+
+/// Settings' About section, as `ui/pages.slint` numbers it.
+const ABOUT_TAB: i32 = 5;
 
 #[derive(Debug, PartialEq, Eq)]
 enum RecapOpens { Offered, Accepted, Nothing }
@@ -1522,7 +1546,7 @@ fn read_opens(row: Option<RecapRow>) -> RecapOpens {
     match row {
         Some(RecapRow::Offered) => RecapOpens::Offered,
         Some(RecapRow::Accepted) => RecapOpens::Accepted,
-        Some(RecapRow::Checking) | None => RecapOpens::Nothing,
+        _ => RecapOpens::Nothing,
     }
 }
 
@@ -2104,6 +2128,26 @@ mod tests {
         assert_eq!(read_opens(Some(RecapRow::Accepted)), RecapOpens::Accepted);
         assert_eq!(read_opens(Some(RecapRow::Checking)), RecapOpens::Nothing);
         assert_eq!(read_opens(None), RecapOpens::Nothing);
+        // C54 closing round: the endings of "checking" are core's words, with nothing to read.
+        for row in [RecapRow::Offline, RecapRow::Unreached, RecapRow::Stranger, RecapRow::TooOld] {
+            let shown = recap_row_shown(Some(row));
+            assert_eq!((shown.words, shown.readable, shown.accepted), (row.words(), false, ""), "{row:?}");
+            assert_eq!(read_opens(Some(row)), RecapOpens::Nothing, "{row:?}");
+        }
+    }
+
+    /// C54 closing round: the About section coming into view, or the window coming to the
+    /// front with it showing, only says "wanted"; core paces the asks. No timer here.
+    #[test]
+    fn the_about_section_in_view_only_says_wanted() {
+        assert!(recap_row_in_view("settings", ABOUT_TAB));
+        assert!(!recap_row_in_view("settings", 0) && !recap_row_in_view("home", ABOUT_TAB));
+        let pages = include_str!("../../ui/pages.slint");
+        let about = &pages[pages.find("if Settings.tab == 5 && !root.show-report: VerticalLayout {").expect("About is tab 5")..];
+        assert!(about.lines().nth(1).unwrap().contains("init => { Settings.recap-row-wanted(); }"));
+        let glue = include_str!("signin.rs");
+        let wanted = glue.matches("RecapInput::Wanted").count();
+        assert_eq!(wanted, 2 + 1, "forwarded from the section and the window's focus, and named in this test");
     }
 
     fn setting_row<'a>(page: &'a str, title: &str) -> &'a str {

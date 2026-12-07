@@ -19,6 +19,7 @@ nexus-core = { path = "core" }
 slint = { version = "1.19", default-features = false, features = [
     "std", "backend-winit", "renderer-skia", "renderer-software",
     "accessibility", "compat-1-2", "system-tray", "raw-window-handle-06",
+    "unstable-winit-030",
 ] }
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip", "json"] }
 native-tls = "0.2"
