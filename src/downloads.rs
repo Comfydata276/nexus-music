@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use slint::ComponentHandle;
 
+use nexus_core::moving::{self, Asked, Decision, Found, GivingUp, Look, Moving, Record, Setting, Side, Standing, Why};
+
 use crate::diagnostics::{self, FaultPlace, FaultShape, Line, Note};
 use crate::controller::{Controller, Route, post};
 use crate::pages::{PageData, PlaySource};
@@ -68,6 +70,9 @@ pub struct Downloads {
     /// Whose downloads these are (see `account`): each account has its own list, in the same
     /// folder, so signing in as someone else doesn't show the last person's.
     account: String,
+    /// A move of them is unsettled or being finished (C57-3): the list and the playlists kept
+    /// downloaded are not written, so a shorter list is never saved over the fuller one.
+    frozen: bool,
     next_attempt: u64,
     /// Songs whose download the music server's refusal of the login stopped (design 6.3):
     /// not failed, but held, and asked for once more under a renewed login.
@@ -138,6 +143,15 @@ impl Downloads {
     /// had before, carried over: the review's MUST 14).
     pub fn load_for(dir: PathBuf, account: &str, legacy: bool) -> Downloads {
         let _ = fs::create_dir_all(&dir);
+        Self::load_beside(dir, account, legacy, None)
+    }
+
+    /// The same, while a move of them is unsettled (C57-3): **`dir` is never made** (it may be
+    /// a folder that can't be reached now: made again empty, the move would be taken for one
+    /// with nothing left to carry, X1); the list is read from `elsewhere` (the move's other
+    /// folder) when it isn't in `dir`; and a song the list names that is in `elsewhere`, not in
+    /// `dir`, is still downloaded, there. The list is frozen meanwhile (`freeze`).
+    pub fn load_beside(dir: PathBuf, account: &str, legacy: bool, elsewhere: Option<&Path>) -> Downloads {
         if !account.is_empty() && legacy {
             // Before 0.29 there was one list for whoever was signed in. It becomes the list
             // of the first account to sign in after updating.
@@ -148,14 +162,26 @@ impl Downloads {
                 }
             }
         }
-        let (mut entries, unreadable): (Vec<Entry>, bool) = match fs::read(index_file(&dir, account)) {
+        // The list where it is: in `dir`, else (a move unsettled) in the other folder.
+        let read_list = |file: fn(&Path, &str) -> PathBuf| match (fs::read(file(&dir, account)), elsewhere) {
+            (Err(error), Some(other)) if error.kind() == std::io::ErrorKind::NotFound || !dir.is_dir() => fs::read(file(other, account)),
+            (read, _) => read,
+        };
+        let (mut entries, unreadable): (Vec<Entry>, bool) = match read_list(index_file) {
             _ if account.is_empty() => (Vec::new(), false),
             Ok(bytes) => serde_json::from_slice(&bytes).map_or((Vec::new(), true), |entries| (entries, false)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
             Err(_) => (Vec::new(), true),
         };
-        // Trust the folder over the index: a file deleted by hand is simply not downloaded.
-        entries.retain(|entry| dir.join(&entry.file).is_file());
+        // Trust the folder over the index: a file deleted by hand is simply not downloaded. (Or
+        // in a stopped move's other folder.)
+        let place = |entry: &Entry| -> Option<PathBuf> {
+            if dir.join(&entry.file).is_file() {
+                return Some(dir.join(&entry.file));
+            }
+            elsewhere.filter(|_| plain_name(&entry.file)).map(|other| other.join(&entry.file)).filter(|there| there.is_file())
+        };
+        entries.retain(|entry| place(entry).is_some());
         // Fetches that were cut short by the app closing: only of the shapes the app writes
         // (`<id>.<extension>.<attempt>.part`, since 0.29), or a bare `<file>.part` (before)
         // for a file the list names. A browser's unfinished `….part` there is the person's.
@@ -165,9 +191,13 @@ impl Downloads {
                 let _ = fs::remove_file(stale.path());
             }
         }
-        let files = entries.iter().map(|e| (e.song.id.clone(), e.file.clone())).collect();
-        let arrived = entries.iter().map(|e| (e.song.id.clone(), arrival(&dir, e))).collect();
-        let collections = fs::read(collections_file(&dir, account))
+        // A name in the folder; the whole path of one in the other (`path_of` joins it whole).
+        let files = entries
+            .iter()
+            .map(|e| (e.song.id.clone(), if dir.join(&e.file).is_file() { e.file.clone() } else { place(e).map_or_else(|| e.file.clone(), |at| at.display().to_string()) }))
+            .collect();
+        let arrived = entries.iter().map(|e| (e.song.id.clone(), arrival(place(e).as_deref().and_then(Path::parent).unwrap_or(&dir), e))).collect();
+        let collections = read_list(collections_file)
             .ok()
             .filter(|_| !account.is_empty())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -183,6 +213,7 @@ impl Downloads {
             unsaved: false,
             unreadable,
             account: account.to_string(),
+            frozen: false,
             next_attempt: 0,
             held: Vec::new(),
             failed: Vec::new(),
@@ -196,7 +227,7 @@ impl Downloads {
     /// Writes the list: flushed when a batch is over, or after a removal (`Durable`); in
     /// passing while a batch is arriving.
     fn save(&mut self, durable: crate::config::Durable) {
-        if self.account.is_empty() {
+        if self.account.is_empty() || self.frozen {
             return;
         }
         // Only a list that is on the disk is no longer due (and one that isn't is tried
@@ -210,6 +241,23 @@ impl Downloads {
             }
         }
         self.saved_at = std::time::Instant::now();
+    }
+
+    /// While a move of them is unsettled or being finished (C57-3), their list is not written
+    /// (`Standing::may_write_list`); nor is anything removed from it.
+    pub fn freeze(&mut self, frozen: bool) {
+        self.frozen = frozen;
+    }
+
+    /// Writes the list as it now reads, flushed (a move given up: the songs whose files are in
+    /// the folder). False when it couldn't be written.
+    pub fn write_list(&mut self) -> bool {
+        if self.account.is_empty() || self.frozen {
+            return false;
+        }
+        self.unsaved = true;
+        self.save(crate::config::Durable::Flushed);
+        !self.unsaved
     }
 
     /// Whether the downloads can be moved, as their list stands: never one that couldn't be
@@ -244,6 +292,9 @@ impl Downloads {
     /// Removes downloads the person asked to: the list saved once for all of them, flushed
     /// (it is their press).
     pub fn remove_many(&mut self, ids: &[String]) {
+        if self.frozen {
+            return;
+        }
         for id in ids {
             self.remove(id);
         }
@@ -254,7 +305,7 @@ impl Downloads {
 
     /// Keeps no playlist downloaded any more: saved once (the person's "Remove all").
     fn forget_collections(&mut self) {
-        if self.collections.is_empty() {
+        if self.collections.is_empty() || self.frozen {
             return;
         }
         self.collections.clear();
@@ -264,6 +315,9 @@ impl Downloads {
     }
 
     fn keep_collection(&mut self, id: &str, keep: bool) {
+        if self.frozen {
+            return;
+        }
         self.collections.retain(|c| c != id);
         if keep {
             self.collections.push(id.to_string());
@@ -463,6 +517,9 @@ fn expected_bytes(song: &Song, quality: u32) -> u64 {
 /// folder. Nothing else there is the app's: the folder may be one of the person's own.
 pub struct Plan {
     pub names: Vec<std::ffi::OsString>,
+    /// Each file's length as planned, in the order of `names` (the move's record keeps them:
+    /// only a file of that length in the new folder is the app's own, C57-3).
+    pub lengths: Vec<u64>,
     /// How much the files come to, for the room check.
     pub bytes: u64,
 }
@@ -490,7 +547,6 @@ pub fn plan(dir: &Path) -> Plan {
 /// `plan`, of `only` that account's list, its playlists kept downloaded and the files its
 /// list names, when given (W7c item 5: a move acts on the signed-in account's alone).
 fn plan_of(dir: &Path, only: Option<&str>) -> Plan {
-    let plain = |name: &str| !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\']) && Path::new(name).file_name().is_some_and(|only| only == name);
     let mut names: Vec<std::ffi::OsString> = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -506,7 +562,7 @@ fn plan_of(dir: &Path, only: Option<&str>) -> Plan {
         let Ok(entries) = fs::read(entry.path()).map(|bytes| serde_json::from_slice::<Vec<Entry>>(&bytes)) else { continue };
         let Ok(entries) = entries else { continue };
         names.push(entry.file_name());
-        names.extend(entries.into_iter().map(|entry| entry.file).filter(|file| plain(file) && dir.join(file).is_file()).map(Into::into));
+        names.extend(entries.into_iter().map(|entry| entry.file).filter(|file| plain_name(file) && dir.join(file).is_file()).map(Into::into));
         let collections = if account.is_empty() { "collections.json".to_string() } else { format!("collections-{account}.json") };
         if fs::read(dir.join(&collections)).is_ok_and(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).is_ok()) {
             names.push(collections.into());
@@ -514,8 +570,106 @@ fn plan_of(dir: &Path, only: Option<&str>) -> Plan {
     }
     names.sort();
     names.dedup();
-    let bytes = names.iter().filter_map(|name| fs::metadata(dir.join(name)).ok()).map(|meta| meta.len()).sum();
-    Plan { names, bytes }
+    // The lists last (C57-3): until they arrive, the old folder's list names every song.
+    names.sort_by_key(|name| moving::is_list(&name.to_string_lossy()));
+    let lengths: Vec<u64> = names.iter().map(|name| fs::metadata(dir.join(name)).map_or(0, |meta| meta.len())).collect();
+    let bytes = lengths.iter().sum();
+    Plan { names, lengths, bytes }
+}
+
+/// A plain file name: no folder in it, not `.` or `..`.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\']) && Path::new(name).file_name().is_some_and(|only| only == name)
+}
+
+/// Where the record of a move of `account`'s downloads is kept while it is under way (C57-3):
+/// beside the settings.
+pub fn move_record_file(settings: &Path, account: &str) -> PathBuf {
+    settings.with_file_name(format!("downloads-move-{account}.json"))
+}
+
+/// What the person was last told of `account`'s unsettled move (`Why::key`), kept beside its
+/// record, apart from it: a record that can't be read is never written over (C57-3 X3, X4).
+pub fn move_told_file(settings: &Path, account: &str) -> PathBuf {
+    settings.with_file_name(format!("downloads-move-told-{account}.json"))
+}
+
+fn told_of(settings: &Path, account: &str) -> Option<String> {
+    fs::read(move_told_file(settings, account)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok())
+}
+
+/// The record and what was told of it go: the move is settled (or given up, or set aside).
+fn forget_told(settings: &Path, account: &str) {
+    let _ = crate::config::remove_surely(&move_told_file(settings, account));
+}
+
+/// Where one of a stopped move's files is now (C57-3), `recorded` its length as the move
+/// began. Only a file counts: a folder or a link of the name is someone else's, and the move
+/// to that name is refused when tried.
+fn found_at(from: &Path, to: &Path, name: &str, recorded: u64) -> Found {
+    let length = |dir: &Path| fs::symlink_metadata(dir.join(name)).ok().filter(|meta| meta.is_file()).map(|meta| meta.len());
+    moving::found(length(from), length(to), recorded)
+}
+
+/// The folder an account's downloads are in with its setting for them `setting` (none: the
+/// PC's or the app's own place).
+fn dir_with(settings: &crate::config::Settings, default: &Path, account: &str, legacy: bool, setting: Option<&String>) -> PathBuf {
+    let mut settings = settings.clone();
+    match setting {
+        Some(chosen) => settings.downloads_dirs.insert(account.to_string(), chosen.clone()),
+        None => settings.downloads_dirs.remove(account),
+    };
+    account_dir(&settings, default, account, legacy)
+}
+
+/// What a start knows of a move's record it finds (C57-3), by the settings as they are now:
+/// which of its folders the setting names; whether its folders are the ones its settings make
+/// (`to` the chosen folder's, `from` the one before's); which can't be read; and where each
+/// of its files is now.
+fn look_at(record: &Record, settings: &crate::config::Settings, default: &Path, legacy: bool) -> Look {
+    let now = account_dir(settings, default, &record.account, legacy);
+    let made = (
+        dir_with(settings, default, &record.account, legacy, Some(&record.chosen)),
+        dir_with(settings, default, &record.account, legacy, record.previous.as_ref()),
+    );
+    look_in(record, &now, &made)
+}
+
+/// The same, the setting naming `now`, and `made` the folders the record's settings make (to,
+/// from).
+fn look_in(record: &Record, now: &Path, made: &(PathBuf, PathBuf)) -> Look {
+    let (from, to) = (Path::new(&record.from), Path::new(&record.to));
+    let setting = if now == to { Setting::To } else if now == from { Setting::From } else { Setting::Other };
+    let agrees = to == made.0 && from == made.1;
+    let unreadable = [(Side::From, from), (Side::To, to)].into_iter().filter(|(_, dir)| fs::read_dir(dir).is_err()).map(|(side, _)| side).collect();
+    let found = record.files.iter().filter(|file| plain_name(&file.name)).map(|file| (file.name.clone(), found_at(from, to, &file.name, file.length))).collect();
+    Look { setting, agrees, unreadable, found }
+}
+
+/// Moves `names` from one folder into the other in their order, as a move does each file,
+/// stopping at the first that can't be (`moving::carry`): how many didn't move (that one and
+/// those after it). For finishing, or putting back, a move a start found stopped (C57-3).
+fn carry(from: &Path, to: &Path, names: &[String], steps: &MoveSteps) -> usize {
+    match moving::carry(names, |name| move_one(&from.join(name), &to.join(name), steps)) {
+        Some(stuck) => names.len() - stuck,
+        None => 0,
+    }
+}
+
+/// A give-up asked for (C57-3 X2): of a record that was read, with what giving it up was
+/// said to leave; or of one that can't be read.
+pub(crate) enum GiveUp {
+    Record { record: Record, left: GivingUp },
+    Unread { account: String },
+}
+
+impl GiveUp {
+    fn account(&self) -> &str {
+        match self {
+            GiveUp::Record { record, .. } => &record.account,
+            GiveUp::Unread { account } => account,
+        }
+    }
 }
 
 /// How a move of the downloads went.
@@ -561,20 +715,14 @@ pub fn move_folder_by(from: &Path, to: &Path, plan: &Plan, steps: &MoveSteps) ->
     if taken > 0 {
         return Moved::Taken(taken);
     }
-    let mut moved: Vec<&std::ffi::OsString> = Vec::new();
-    let mut stuck = 0;
-    for name in &plan.names {
-        if move_one(&from.join(name), &to.join(name), steps) {
-            moved.push(name);
-        } else {
-            stuck += 1;
-        }
-    }
-    if stuck == 0 {
-        return Moved::All(moved.len());
-    }
-    let left = moved.iter().filter(|name| !move_one(&to.join(name), &from.join(name), steps)).count();
-    if left == 0 { Moved::Back { stuck, of: plan.names.len() } } else { Moved::Split { left } }
+    // Stopping at the first that can't be moved (C57-3, NOTE-3): the lists are last, and
+    // nothing after a stuck file is moved only to be brought back.
+    let names: Vec<String> = plan.names.iter().map(|name| name.to_string_lossy().into_owned()).collect();
+    let Some(stuck) = moving::carry(&names, |name| move_one(&from.join(name), &to.join(name), steps)) else {
+        return Moved::All(names.len());
+    };
+    let left = names[..stuck].iter().filter(|name| !move_one(&to.join(name), &from.join(name), steps)).count();
+    if left == 0 { Moved::Back { stuck: 1, of: names.len() } } else { Moved::Split { left } }
 }
 
 /// Moves one file to a name nothing has: by renaming, or else (another drive) by copying.
@@ -768,7 +916,26 @@ impl Controller {
 
     /// Marks a playlist as kept downloaded (or no longer).
     pub fn keep_downloaded(&self, id: &str, keep: bool) {
+        // Said by the download or removal it goes with, which waits too.
+        if self.downloads_held(Asked::Keep, true) {
+            return;
+        }
         self.downloads.borrow_mut().keep_collection(id, keep);
+    }
+
+    /// Whether `asked` waits (said unless `quiet`): while the downloads are being moved, or a
+    /// move of them that a start found stopped is being finished or can't be settled yet
+    /// (C57-3). Their list is not written meanwhile: a song the move has in its other folder
+    /// would lose its entry, or be downloaded again.
+    pub(crate) fn downloads_held(&self, asked: Asked, quiet: bool) -> bool {
+        let said = self.move_standing.borrow().refuses(asked).or_else(|| {
+            self.moving_downloads.get().then(|| "The downloads are being moved to another folder. Try again when that's done.".to_string())
+        });
+        let Some(said) = said else { return false };
+        if !quiet {
+            self.toast(said);
+        }
+        true
     }
 
     /// Downloads whatever has been added to the playlists that are kept downloaded.
@@ -799,10 +966,7 @@ impl Controller {
     /// `quiet` skips the messages: used when topping up in the background.
     fn download_songs_with(self: &Rc<Self>, songs: Vec<Song>, quiet: bool) {
         let Some(client) = self.client() else { return };
-        if self.moving_downloads.get() {
-            if !quiet {
-                self.toast("The downloads are being moved to another folder. Try again when that's done.");
-            }
+        if self.downloads_held(Asked::Download, quiet) {
             return;
         }
         let quality = self.settings.borrow().download_quality;
@@ -1022,8 +1186,12 @@ impl Controller {
         self.sync_downloads();
     }
 
-    /// Deletes these songs' saved copies, and stops any that are still on their way.
-    pub fn remove_downloads(self: &Rc<Self>, ids: &[String]) {
+    /// Deletes these songs' saved copies, and stops any that are still on their way. False
+    /// (and said) when removals wait (`downloads_held`).
+    pub fn remove_downloads(self: &Rc<Self>, ids: &[String]) -> bool {
+        if self.downloads_held(Asked::Removal, false) {
+            return false;
+        }
         let observed = crate::journal::ActionTime::now();
         let kept: Vec<_> = if observed.is_some() {
             let downloads = self.downloads.borrow();
@@ -1041,6 +1209,7 @@ impl Controller {
             }
         }
         self.cancel_downloads(ids);
+        true
     }
 
     /// Moves the signed-in person's downloads into `chosen` (a folder of their own inside it:
@@ -1052,6 +1221,15 @@ impl Controller {
         let owner = self.account();
         if owner.is_empty() {
             return;
+        }
+        // Never over an earlier move's record (C57-3, W1a): it would be lost, and with it the
+        // songs it has in its other folder.
+        if self.move_held() {
+            return;
+        }
+        let record_file = move_record_file(&self.paths.settings, &owner);
+        if fs::symlink_metadata(&record_file).is_ok() {
+            return self.toast("An earlier move of your downloads isn't finished yet, so nothing was moved. It is tried again when the app next starts.");
         }
         let legacy = self.legacy_folder();
         let from = self.downloads.borrow().dir.clone();
@@ -1091,21 +1269,63 @@ impl Controller {
                 size_label(free)
             ));
         }
+        // On the disk before the first file moves (C57-3): what a start finds stopped part-way
+        // by a close, a kill or a power cut, it finishes (`settle_stopped_move`).
+        let (previous, previous_shown) = {
+            let settings = self.settings.borrow();
+            let previous = settings.downloads_dirs.get(&owner).cloned();
+            let shown = previous.clone().or_else(|| Some(settings.downloads_dir.clone()).filter(|dir| !dir.is_empty()));
+            (previous, shown.unwrap_or_else(|| self.paths.downloads.display().to_string()))
+        };
+        let record = Record {
+            account: owner.clone(),
+            from: from.display().to_string(),
+            to: folder.display().to_string(),
+            chosen: chosen.display().to_string(),
+            previous,
+            previous_shown,
+            files: plan
+                .names
+                .iter()
+                .zip(&plan.lengths)
+                .map(|(name, length)| Moving { name: name.to_string_lossy().into_owned(), length: *length })
+                .collect(),
+        };
+        forget_told(&self.paths.settings, &owner);
+        if serde_json::to_vec(&record).map_err(std::io::Error::other).and_then(|bytes| crate::config::write_surely(&record_file, &bytes)).is_err() {
+            diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+            return self.toast("Nothing was moved: the note the app keeps of a move, to finish it if the app is stopped part-way, couldn't be saved first.");
+        }
         self.moving_downloads.set(true);
         self.toast(format!("Moving your downloads to {}…", folder.display()));
-        let turn = self.turn.get();
         std::thread::spawn(move || {
             let moved = move_folder_by(&from, &folder, &plan, &MOVING);
+            // Settled here unless all moved: all in the old folder again (nothing moved, or put
+            // back), or split as the person is told, the app staying on the old folder. All
+            // moved, the record goes once the setting naming the new folder is on the disk.
+            if !matches!(moved, Moved::All(_)) {
+                let _ = crate::config::remove_surely(&record_file);
+            }
             post(move |ctl| {
                 ctl.moving_downloads.set(false);
-                // Still the turn the move was begun in: what it comes to is shown.
-                let shown = ctl.turn.get() == turn && ctl.account() == owner;
+                if ctl.account() == owner {
+                    // (A start that found its record meanwhile, signed out and in again, took
+                    // it for one being finished.)
+                    *ctl.move_standing.borrow_mut() = Standing::Settled;
+                    ctl.downloads.borrow_mut().freeze(false);
+                }
+                // Still that account's downloads in hand (signed out and in again meanwhile,
+                // too: NOTE-2): what it comes to is shown, and the list read from where it is.
+                let shown = ctl.account() == owner;
                 match moved {
                     Moved::All(_) => {
                         diagnostics::observe(Line::Note(Note::DownloadsFolderChanged));
                         // For the account it was begun for alone, whoever is in now.
                         ctl.settings.borrow_mut().downloads_dirs.insert(owner.clone(), chosen.display().to_string());
                         let saved = ctl.settings.borrow().save_surely(&ctl.paths.settings);
+                        if saved {
+                            let _ = crate::config::remove_surely(&record_file);
+                        }
                         if !shown {
                             return;
                         }
@@ -1113,11 +1333,10 @@ impl Controller {
                         if saved {
                             ctl.toast(format!("Your downloads are now in {}", folder.display()));
                         } else {
+                            // The record stays, and the next start finishes it; the list in
+                            // the new folder is not written meanwhile.
                             diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
-                            ctl.toast(format!(
-                                "Your downloads have moved to {}, but the setting that says so couldn't be saved. If they aren't shown after the app next starts, choose that folder again under Settings, Storage.",
-                                folder.display()
-                            ));
+                            ctl.unsettled(&owner, record.chosen.clone(), Why::Unsaved);
                         }
                     }
                     _ if !shown => return,
@@ -1150,6 +1369,315 @@ impl Controller {
         });
     }
 
+    /// A move of `account`'s downloads that a close, a kill or a power cut stopped part-way
+    /// (its record is still there) is settled, before the account's downloads are read
+    /// (C57-3): finished, or put back if a file not of the app's has its name in the new
+    /// folder, or forgotten if nothing had moved. **Finished only when the list it carries is
+    /// found** (X1). A record whose folders aren't the ones its settings make (or that the
+    /// setting names neither of) moves nothing and is set aside (said once). Files still to
+    /// move are moved on a thread, downloads and removals waiting meanwhile as during a move.
+    /// One that can't be settled now (a folder can't be reached, its list is in neither, a
+    /// file is stuck, the record can't be read) keeps its record for the next start (**not**
+    /// tried before then, unless the person gives it up: `offer_give_up`), the person is told
+    /// once for each reason, and nothing writes the list meanwhile (`move_standing`). The
+    /// move's other folder is given back while songs of the list may be in it, for the list to
+    /// be read with (`Downloads::load_beside`).
+    pub(crate) fn settle_stopped_move(&self, account: &str, legacy: bool) -> Option<PathBuf> {
+        *self.move_standing.borrow_mut() = Standing::Settled;
+        let record_file = move_record_file(&self.paths.settings, account);
+        let record = match fs::read(&record_file) {
+            Ok(bytes) => serde_json::from_slice::<Record>(&bytes).ok().filter(|record| record.account == account),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            // There, and can't be read now (another program holding it): as one cut short.
+            Err(_) => None,
+        };
+        let Some(record) = record else {
+            // Held as a folder that can't be reached is (X4): which move it is isn't known,
+            // so nothing writes the list; tried again at the next start, or given up.
+            diagnostics::fault(FaultPlace::Downloads, FaultShape::Read);
+            self.unsettled(account, String::new(), Why::RecordUnread);
+            return None;
+        };
+        let (from, to) = (PathBuf::from(&record.from), PathBuf::from(&record.to));
+        let look = look_at(&record, &self.settings.borrow(), &self.paths.downloads, legacy);
+        // The folder the list isn't read from: the songs of it already moved are there.
+        let elsewhere = if look.setting == Setting::To { from.clone() } else { to.clone() };
+        if self.moving_downloads.get() {
+            // Being finished already (signed out and in again meanwhile): that goes on.
+            *self.move_standing.borrow_mut() = Standing::Finishing { chosen: record.chosen.clone() };
+            return Some(elsewhere);
+        }
+        let (forward, moves, drop_from, because) = match moving::decide(&look) {
+            Decision::Forget => {
+                let _ = crate::config::remove_surely(&record_file);
+                forget_told(&self.paths.settings, account);
+                return None;
+            }
+            Decision::Disagrees => {
+                diagnostics::fault(FaultPlace::Downloads, FaultShape::Read);
+                let _ = crate::config::set_aside(&record_file);
+                forget_told(&self.paths.settings, account);
+                self.toast_note(format!(
+                    "A note of an earlier move of your downloads to {} doesn't match your settings, so nothing was moved by it. Any songs it had moved are still in {}, and the rest in {}.",
+                    record.chosen, record.chosen, record.previous_shown
+                ));
+                return None;
+            }
+            Decision::Wait(side) => {
+                diagnostics::fault(FaultPlace::Downloads, FaultShape::Read);
+                // Named as the person chose it: the new folder's place, the one before, or both.
+                let why = Why::waiting(&look, side, &record.previous_shown, &record.chosen);
+                self.unsettled(account, record.chosen.clone(), why);
+                return Some(elsewhere);
+            }
+            Decision::Finish { moves, drop_from } => (true, moves, drop_from, None),
+            Decision::PutBack { moves, because } => (false, moves, Vec::new(), Some(because)),
+        };
+        if moves.is_empty() {
+            for name in &drop_from {
+                let _ = fs::remove_file(from.join(name));
+            }
+            if !self.stopped_move_settled(&record, forward) {
+                self.unsettled(account, record.chosen.clone(), Why::Unsaved);
+                return Some(elsewhere);
+            }
+            return None;
+        }
+        *self.move_standing.borrow_mut() = Standing::Finishing { chosen: record.chosen.clone() };
+        self.moving_downloads.set(true);
+        // Not said again at each start that meets the same stuck file (X3).
+        if moving::says_finishing(told_of(&self.paths.settings, account).as_deref()) {
+            self.toast(if forward {
+                format!("Finishing the move of your downloads to {}, stopped part-way when the app last ended…", record.chosen)
+            } else {
+                format!("Putting your downloads back in {}: their move was stopped part-way when the app last ended…", record.previous_shown)
+            });
+        }
+        std::thread::spawn(move || {
+            let stuck = if forward { carry(&from, &to, &moves, &MOVING) } else { carry(&to, &from, &moves, &MOVING) };
+            if stuck == 0 {
+                for name in &drop_from {
+                    let _ = fs::remove_file(from.join(name));
+                }
+            }
+            post(move |ctl| {
+                ctl.moving_downloads.set(false);
+                let owner = record.account.clone();
+                // Still that account's downloads in hand: how they stand is theirs.
+                let ours = ctl.account() == owner;
+                if stuck > 0 {
+                    // The record stays: tried again at the next start.
+                    diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+                    if ours {
+                        let back = (!forward).then(|| record.previous_shown.clone());
+                        ctl.unsettled(&owner, record.chosen.clone(), Why::Stuck { back, count: stuck });
+                    }
+                    return;
+                }
+                let settled = ctl.stopped_move_settled(&record, forward);
+                if !ours {
+                    return;
+                }
+                if !settled {
+                    return ctl.unsettled(&owner, record.chosen.clone(), Why::Unsaved);
+                }
+                *ctl.move_standing.borrow_mut() = Standing::Settled;
+                *ctl.downloads.borrow_mut() = Downloads::load_for(ctl.downloads_dir_for(&owner, ctl.legacy_folder()), &owner, ctl.legacy_folder());
+                ctl.toast(match because {
+                    None => format!("Your downloads are now in {}: their move, stopped part-way when the app last ended, is finished.", record.chosen),
+                    Some(because) => because.said(&record.chosen, &record.previous_shown),
+                });
+                ctl.sync_downloads();
+                ctl.rebuild_tracks();
+            });
+        });
+        Some(elsewhere)
+    }
+
+    /// A move that can't be settled now: its record stays for the next start, nothing writes
+    /// the list meanwhile, and the person is told why: once for each reason (X3), what was
+    /// told kept beside the record (`move_told_file`).
+    fn unsettled(&self, account: &str, chosen: String, why: Why) {
+        let told = told_of(&self.paths.settings, account);
+        let key = why.key();
+        let tell = why.to_tell(told.as_deref());
+        let standing = Standing::Unsettled { chosen, why };
+        if tell {
+            if let Some(said) = standing.told() {
+                self.toast_note(said);
+                let kept = serde_json::to_vec(&key).map_err(std::io::Error::other).and_then(|bytes| crate::config::write_surely(&move_told_file(&self.paths.settings, account), &bytes));
+                if kept.is_err() {
+                    diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+                }
+            }
+        }
+        *self.move_standing.borrow_mut() = standing;
+        self.downloads.borrow_mut().freeze(true);
+    }
+
+    /// Every file of a stopped move is where it ends: forward, the setting names the new
+    /// folder and is saved surely; then the record goes. False when the setting couldn't be
+    /// saved: the record is kept, for the next start.
+    fn stopped_move_settled(&self, record: &Record, forward: bool) -> bool {
+        let record_file = move_record_file(&self.paths.settings, &record.account);
+        if forward && self.settings.borrow().downloads_dirs.get(&record.account) != Some(&record.chosen) {
+            self.settings.borrow_mut().downloads_dirs.insert(record.account.clone(), record.chosen.clone());
+            if !self.settings.borrow().save_surely(&self.paths.settings) {
+                diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+                return false;
+            }
+            diagnostics::observe(Line::Note(Note::DownloadsFolderChanged));
+        }
+        let _ = crate::config::remove_surely(&record_file);
+        forget_told(&self.paths.settings, &record.account);
+        true
+    }
+
+    /// Another move asked for (Settings, Storage: Change) while one is unsettled or being
+    /// finished: the way out is offered (X2), or what waits is said. True: nothing more is
+    /// done for the press.
+    pub(crate) fn move_held(self: &Rc<Self>) -> bool {
+        let standing = self.move_standing.borrow().clone();
+        match standing {
+            Standing::Settled => false,
+            Standing::Finishing { .. } => {
+                if let Some(said) = standing.refuses(Asked::Move) {
+                    self.toast(said);
+                }
+                true
+            }
+            Standing::Unsettled { .. } => {
+                self.offer_give_up();
+                true
+            }
+        }
+    }
+
+    /// What giving up the signed-in account's unsettled move would leave, and the words
+    /// saying it; `None` (and said) when it can't be given up now: neither of its folders can
+    /// be read.
+    fn give_up_plan(&self) -> Option<(GiveUp, String)> {
+        let account = self.account();
+        let legacy = self.legacy_folder();
+        let record_file = move_record_file(&self.paths.settings, &account);
+        let record = fs::read(&record_file).ok().and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok()).filter(|record| record.account == account);
+        let Some(record) = record else {
+            let kept = self.downloads.borrow().dir.clone();
+            // Never made here: a folder that can't be reached is no place to keep them.
+            if !kept.is_dir() {
+                self.toast(format!("The note of an unfinished move of your downloads can't be read, and {} can't be reached now, so the move can't be given up yet. It is tried again when the app next starts.", kept.display()));
+                return None;
+            }
+            let listed = self.downloads.borrow().downloaded_count();
+            let said = format!(
+                "The note of an unfinished move of your downloads can't be read.\n\nIf it is given up: {}",
+                moving::give_up_unread(listed, &kept.display().to_string())
+            );
+            return Some((GiveUp::Unread { account }, said));
+        };
+        let look = look_at(&record, &self.settings.borrow(), &self.paths.downloads, legacy);
+        let Some(left) = moving::give_up(&look) else {
+            self.toast(format!(
+                "Your downloads' move to {} isn't finished, and neither {} nor {} can be reached now, so it can't be given up either. It is tried again when the app next starts.",
+                record.chosen, record.previous_shown, record.chosen
+            ));
+            return None;
+        };
+        // Y2: the folders back meanwhile, a start settles it whole; said first.
+        let restart = match &*self.move_standing.borrow() {
+            Standing::Unsettled { why, .. } => moving::on_restart(why, &look, &record.previous_shown, &record.chosen),
+            _ => None,
+        };
+        let said = format!(
+            "Your downloads' move to {} isn't finished.{}\n\nIf it is given up: {}",
+            record.chosen,
+            restart.map(|said| format!(" {said}")).unwrap_or_default(),
+            left.said(&record.previous_shown, &record.chosen)
+        );
+        Some((GiveUp::Record { record, left }, said))
+    }
+
+    /// The way out of a move that may never be finished (C57-3 X2): a confirmation that says
+    /// what will then be true; "Keep waiting" first.
+    pub(crate) fn offer_give_up(self: &Rc<Self>) {
+        let Some((plan, said)) = self.give_up_plan() else { return };
+        self.confirm_action("Give up the unfinished move?", &said, "Give up the move", move |ctl| ctl.give_up_move(plan));
+        self.ui.global::<ui::Prompt>().set_cancel_label("Keep waiting".into());
+    }
+
+    /// Gives up the unfinished move, whole or not at all, deleting no file: the setting names
+    /// the folder kept (saved surely), then the record is set aside (kept, beside the
+    /// settings), the hold lifts, and the list in the kept folder is written as it now reads:
+    /// the songs whose files are there. If anything has changed since it was asked, or a step
+    /// can't be done, nothing is given up (the setting put back as it was).
+    fn give_up_move(self: &Rc<Self>, plan: GiveUp) {
+        let account = self.account();
+        if !matches!(*self.move_standing.borrow(), Standing::Unsettled { .. }) || plan.account() != account {
+            return;
+        }
+        let legacy = self.legacy_folder();
+        let record_file = move_record_file(&self.paths.settings, &account);
+        let before = self.settings.borrow().downloads_dirs.get(&account).cloned();
+        let put_back_setting = |ctl: &Rc<Self>| {
+            match &before {
+                Some(dir) => ctl.settings.borrow_mut().downloads_dirs.insert(account.clone(), dir.clone()),
+                None => ctl.settings.borrow_mut().downloads_dirs.remove(&account),
+            };
+            ctl.settings.borrow().save_surely(&ctl.paths.settings)
+        };
+        if let GiveUp::Record { record, left } = &plan {
+            let look = look_at(record, &self.settings.borrow(), &self.paths.downloads, legacy);
+            if moving::give_up(&look) != Some(*left) {
+                return self.toast("Your downloads' folders have changed since, so nothing was given up. Press Change again to see what giving up would do now.");
+            }
+            let setting = match left.keep {
+                Side::From => record.previous.clone(),
+                Side::To => Some(record.chosen.clone()),
+            };
+            if setting != before {
+                match &setting {
+                    Some(dir) => self.settings.borrow_mut().downloads_dirs.insert(account.clone(), dir.clone()),
+                    None => self.settings.borrow_mut().downloads_dirs.remove(&account),
+                };
+                if !self.settings.borrow().save_surely(&self.paths.settings) {
+                    put_back_setting(self);
+                    diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+                    return self.toast("The setting for where your downloads are couldn't be saved, so the move wasn't given up.");
+                }
+            }
+        }
+        if matches!(plan, GiveUp::Unread { .. }) && !self.downloads.borrow().dir.is_dir() {
+            return self.toast("Your downloads folder can't be reached now, so the move wasn't given up.");
+        }
+        if crate::config::set_aside(&record_file).is_none() {
+            if !put_back_setting(self) {
+                diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+            }
+            diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+            return self.toast("The app's note of the move couldn't be put aside, so the move wasn't given up.");
+        }
+        forget_told(&self.paths.settings, &account);
+        if self.settings.borrow().downloads_dirs.get(&account) != before.as_ref() {
+            diagnostics::observe(Line::Note(Note::DownloadsFolderChanged));
+        }
+        *self.move_standing.borrow_mut() = Standing::Settled;
+        let kept = self.downloads_dir_for(&account, legacy);
+        // Named as the person chose it (NOTE-4), the account's own folder if the record isn't known.
+        let kept_shown = match &plan {
+            GiveUp::Record { record, left } if left.keep == Side::From => record.previous_shown.clone(),
+            GiveUp::Record { record, .. } => record.chosen.clone(),
+            GiveUp::Unread { .. } => kept.display().to_string(),
+        };
+        let mut downloads = Downloads::load_for(kept.clone(), &account, legacy);
+        if !downloads.write_list() {
+            diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+        }
+        *self.downloads.borrow_mut() = downloads;
+        self.sync_downloads();
+        self.rebuild_tracks();
+        self.toast(format!("The unfinished move was given up. Your downloads are kept in {kept_shown}."));
+    }
+
     /// Has another go at the songs that couldn't be downloaded.
     pub fn retry_downloads(self: &Rc<Self>) {
         let songs: Vec<Song> = self.downloads.borrow().failed.iter().map(|(song, _)| song.clone()).collect();
@@ -1159,6 +1687,9 @@ impl Controller {
     }
 
     pub fn confirm_remove_all_downloads(&self) {
+        if self.downloads_held(Asked::Removal, false) {
+            return;
+        }
         let downloads = self.downloads.borrow();
         let Some(message) = crate::confirmation::download_removal_text(
             true, downloads.downloaded_count(), downloads.total_bytes(), downloads.pending_count(), !downloads.collections.is_empty(),
@@ -1172,16 +1703,23 @@ impl Controller {
     }
 
     fn remove_all_downloads(self: &Rc<Self>) {
+        if self.downloads_held(Asked::Removal, false) {
+            return;
+        }
         let ids: Vec<String> = {
             let downloads = self.downloads.borrow();
             downloads.song_refs().chain(downloads.held.iter()).map(|song| song.id.clone()).collect()
         };
         self.downloads.borrow_mut().forget_collections();
-        self.remove_downloads(&ids);
-        self.toast("Downloads removed");
+        if self.remove_downloads(&ids) {
+            self.toast("Downloads removed");
+        }
     }
 
     pub fn confirm_remove_downloads(&self, mut ids: Vec<String>, collection: Option<String>) {
+        if self.downloads_held(Asked::Removal, false) {
+            return;
+        }
         ids.sort_unstable();
         ids.dedup();
         let downloads = self.downloads.borrow();
@@ -1203,11 +1741,16 @@ impl Controller {
             &message,
             "Remove downloads",
             move |ctl| {
+                // (Asked again: a move may have begun to be finished meanwhile.)
+                if ctl.downloads_held(Asked::Removal, false) {
+                    return;
+                }
                 if let Some(id) = &collection {
                     ctl.keep_downloaded(id, false);
                 }
-                ctl.remove_downloads(&ids);
-                ctl.toast("Removed from downloads");
+                if ctl.remove_downloads(&ids) {
+                    ctl.toast("Removed from downloads");
+                }
             },
         );
     }
@@ -1290,7 +1833,10 @@ impl Controller {
         };
         self.ui.global::<ui::App>().set_download_status(status.into());
         let settings = self.ui.global::<ui::Settings>();
-        settings.set_downloads_summary(downloads.summary().into());
+        // While a move is unfinished, said with it (X5): never a bare "Nothing downloaded".
+        let shown = if downloads.is_empty() { String::new() } else { downloads.summary() };
+        let summary = self.move_standing.borrow().storage(&shown).unwrap_or_else(|| downloads.summary());
+        settings.set_downloads_summary(summary.into());
         settings.set_downloads_folder(downloads.dir.display().to_string().into());
         settings.set_downloads_folder_custom(downloads.dir != account_dir(&crate::config::Settings::default(), &self.paths.downloads, &downloads.account, self.legacy_folder()));
         drop(downloads);
@@ -1661,6 +2207,273 @@ mod tests {
         for dir in ["copy", "copy-to", "copy2", "copy2-to"] {
             let _ = fs::remove_dir_all(folder(dir));
         }
+    }
+
+    #[test]
+    fn a_move_takes_the_songs_first_and_the_lists_last() {
+        // C57-3: a song whose name sorts after the list's moved after it, and a kill between
+        // left the old folder with songs and no list (nothing downloaded at the next start).
+        let from = their_folder("order");
+        fs::write(from.join("index-someone.json"), list(&[entry("a", "a.flac", 3), entry("b", "b.flac", 3), entry("z", "z.flac", 3)])).unwrap();
+        fs::write(from.join("z.flac"), b"zed").unwrap();
+        let planned: Vec<String> = plan(&from).names.into_iter().map(|name| name.to_string_lossy().into_owned()).collect();
+        assert_eq!(planned, ["a.flac", "b.flac", "z.flac", "collections-someone.json", "index-someone.json"]);
+        let _ = fs::remove_dir_all(from.parent().unwrap());
+    }
+
+    fn record_of(from: &Path, to: &Path) -> Record {
+        let planned = plan(from);
+        let files = planned.names.iter().zip(&planned.lengths).map(|(name, length)| Moving { name: name.to_string_lossy().into_owned(), length: *length }).collect();
+        Record {
+            account: "someone".into(), from: from.display().to_string(), to: to.display().to_string(), chosen: "chosen".into(),
+            previous: None, previous_shown: from.display().to_string(), files,
+        }
+    }
+
+    /// What a start decides of `record`, the setting naming `now` and the record's folders the
+    /// ones its settings make.
+    fn stopped_move(record: &Record, now: &Path) -> Decision {
+        moving::decide(&look_in(record, now, &(PathBuf::from(&record.to), PathBuf::from(&record.from))))
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_move_stopped_part_way_is_finished_at_the_next_start() {
+        // Killed after the first song: the record says what was moving, and the next start
+        // (the setting still naming the old folder) moves the rest, the lists last.
+        let (from, to) = (their_folder("killed"), folder("killed-to"));
+        let record = record_of(&from, &to);
+        let killed = MoveSteps { rename: |from, to| if from.ends_with("b.flac") { panic!("killed") } else { fs::rename(from, to) }, ..MOVING };
+        let planned = plan(&from);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| move_folder_by(&from, &to, &planned, &killed))).is_err());
+        let Decision::Finish { moves, drop_from } = stopped_move(&record, &from) else { panic!("{:?}", stopped_move(&record, &from)) };
+        assert_eq!((moves.clone(), drop_from), (strings(&["b.flac", "collections-someone.json", "index-someone.json"]), vec![]));
+        assert_eq!(carry(&from, &to, &moves, &MOVING), 0);
+        assert_eq!(names(&to), APPS);
+        assert_eq!(names(&from), THEIRS);
+        // All there now (a close's case: moved, the setting never saved): only the setting is
+        // left to do, from either folder the setting may name.
+        assert_eq!(stopped_move(&record, &from), Decision::Finish { moves: vec![], drop_from: vec![] });
+        assert_eq!(stopped_move(&record, &to), Decision::Finish { moves: vec![], drop_from: vec![] });
+        // A setting that names neither (the settings lost meanwhile): set aside and said, never
+        // forgotten in silence (NOTE-6).
+        assert_eq!(stopped_move(&record, Path::new("/elsewhere")), Decision::Disagrees);
+        for dir in ["killed", "killed-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    #[test]
+    fn a_stopped_move_that_had_not_begun_or_cant_be_looked_at_is_left_as_it_is() {
+        let (from, to) = (their_folder("unbegun"), folder("unbegun-to"));
+        let record = record_of(&from, &to);
+        // Nothing moved (or all put back): nothing is moved after all.
+        assert_eq!(stopped_move(&record, &from), Decision::Forget);
+        // The new folder not there (a drive not plugged in): the record waits.
+        let _ = fs::remove_dir_all(&to);
+        fs::rename(from.join("a.flac"), std::env::temp_dir().join(format!("nexus-downloads-test-{}-aside.flac", std::process::id()))).unwrap();
+        assert_eq!(stopped_move(&record, &from), Decision::Wait(Side::To));
+        let _ = fs::remove_file(std::env::temp_dir().join(format!("nexus-downloads-test-{}-aside.flac", std::process::id())));
+        let _ = fs::remove_dir_all(folder("unbegun"));
+    }
+
+    #[test]
+    fn a_copy_cut_after_its_naming_loses_its_old_copy_and_someone_elses_file_puts_the_move_back() {
+        // Across drives, stopped between the copy's naming and the first's going: whole in
+        // both. The old copy goes, nothing is copied again.
+        let (from, to) = (their_folder("both"), folder("both-to"));
+        let record = record_of(&from, &to);
+        fs::copy(from.join("a.flac"), to.join("a.flac")).unwrap();
+        assert_eq!(stopped_move(&record, &from), Decision::Finish { moves: strings(&["b.flac", "collections-someone.json", "index-someone.json"]), drop_from: strings(&["a.flac"]) });
+        // A file of someone else's with a song's name appears in the new folder: never
+        // written over; what had moved goes back, and that file stays.
+        let (from, to) = (their_folder("theirs"), folder("theirs-to"));
+        let record = record_of(&from, &to);
+        fs::rename(from.join("a.flac"), to.join("a.flac")).unwrap();
+        fs::write(to.join("b.flac"), b"someone else's, longer").unwrap();
+        let Decision::PutBack { moves, because: moving::Because::Theirs } = stopped_move(&record, &from) else { panic!("{:?}", stopped_move(&record, &from)) };
+        assert_eq!(moves, strings(&["a.flac"]));
+        assert_eq!(carry(&to, &from, &moves, &MOVING), 0);
+        assert_eq!(fs::read(to.join("b.flac")).unwrap(), b"someone else's, longer");
+        assert_eq!(fs::read(from.join("b.flac")).unwrap(), b"two");
+        assert!(from.join("a.flac").is_file() && !to.join("a.flac").exists());
+        // W3 (NOTE-1): a file in the new folder as long as the old one is *now*, but not as
+        // long as the record has it, is not the app's copy: the old one is not removed.
+        let (from, to) = (their_folder("grown"), folder("grown-to"));
+        let record = record_of(&from, &to);
+        fs::write(from.join("a.flac"), b"one, rewritten since").unwrap();
+        fs::write(to.join("a.flac"), b"one, rewritten since").unwrap();
+        assert!(matches!(stopped_move(&record, &from), Decision::Forget), "nothing of the app's moved");
+        fs::rename(from.join("b.flac"), to.join("b.flac")).unwrap();
+        assert!(matches!(stopped_move(&record, &from), Decision::PutBack { .. }), "{:?}", stopped_move(&record, &from));
+        for dir in ["both", "both-to", "theirs", "theirs-to", "grown", "grown-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    #[test]
+    fn carrying_stops_at_the_first_file_that_cant_move_and_says_how_many_are_left() {
+        let (from, to) = (their_folder("carry"), folder("carry-to"));
+        fs::write(to.join("b.flac"), b"in the way").unwrap();
+        let moves = strings(&["a.flac", "b.flac", "index-someone.json"]);
+        assert_eq!(carry(&from, &to, &moves, &MOVING), 2);
+        assert!(to.join("a.flac").is_file() && from.join("index-someone.json").is_file());
+        for dir in ["carry", "carry-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    /// W3 (NOTE-3): a move stops at the first file that can't be moved; nothing after it (the
+    /// lists least of all) is moved only to be brought back.
+    #[test]
+    fn a_move_stops_at_the_first_file_that_cant_be_moved() {
+        thread_local!(static TRIED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) });
+        let (from, to) = (their_folder("first-stuck"), folder("first-stuck-to"));
+        let stuck = MoveSteps {
+            rename: |from, to| {
+                TRIED.with_borrow_mut(|tried| tried.push(from.file_name().unwrap().to_string_lossy().into_owned()));
+                if from.ends_with("a.flac") && to.to_string_lossy().contains("first-stuck-to") { Err(std::io::Error::other("no")) } else { fs::rename(from, to) }
+            },
+            flush: |_| Err(std::io::Error::other("no")),
+            ..MOVING
+        };
+        let before = names(&from);
+        assert_eq!(move_folder_by(&from, &to, &plan(&from), &stuck), Moved::Back { stuck: 1, of: 4 });
+        assert_eq!(TRIED.with_borrow(|tried| tried.clone()), ["a.flac"], "nothing tried after the stuck one");
+        assert_eq!(names(&from), before);
+        for dir in ["first-stuck", "first-stuck-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    /// W2 (NOTE-2): a record's folders are checked against the settings: `to` the chosen
+    /// folder's account folder, `from` the one the setting before made.
+    #[test]
+    fn a_records_folders_are_checked_against_the_settings() {
+        let (default, chosen) = (folder("check-default"), folder("check-chosen"));
+        let settings = crate::config::Settings::default();
+        let (from, to) = (default.join("someone"), chosen.join("someone"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir_all(&to).unwrap();
+        let record = Record {
+            account: "someone".into(), from: from.display().to_string(), to: to.display().to_string(), chosen: chosen.display().to_string(),
+            previous: None, previous_shown: default.display().to_string(), files: vec![Moving { name: "a.flac".into(), length: 3 }],
+        };
+        fs::write(to.join("a.flac"), b"one").unwrap();
+        let look = look_at(&record, &settings, &default, false);
+        assert!(look.agrees && look.setting == Setting::From, "{look:?}");
+        assert!(matches!(moving::decide(&look), Decision::Finish { .. }));
+        // `to` not the chosen folder's: nothing is moved or removed by it.
+        let mut wrong = record.clone();
+        wrong.chosen = default.display().to_string();
+        assert_eq!(moving::decide(&look_at(&wrong, &settings, &default, false)), Decision::Disagrees);
+        // `from` not what the setting before made.
+        let mut wrong = record.clone();
+        wrong.previous = Some(chosen.display().to_string());
+        assert_eq!(moving::decide(&look_at(&wrong, &settings, &default, false)), Decision::Disagrees);
+        for dir in ["check-default", "check-chosen"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    /// W1b: while a move is unsettled, the list is read beside its other folder (a song moved
+    /// already is still downloaded, there) and is never written: not by a removal, not by a
+    /// playlist kept, not by a save. (A playlist let go, `forget_collections`, has the same
+    /// guard; it is called by "Remove all" alone, which the audit counts.)
+    #[test]
+    fn a_list_read_beside_an_unsettled_move_keeps_the_moved_songs_and_is_not_written() {
+        let (from, to) = (their_folder("beside"), folder("beside-to"));
+        fs::rename(from.join("a.flac"), to.join("a.flac")).unwrap();
+        let list_before = fs::read(from.join("index-someone.json")).unwrap();
+        let mut downloads = Downloads::load_beside(from.clone(), "someone", false, Some(&to));
+        assert!(downloads.has("a") && downloads.has("b"));
+        assert_eq!(downloads.path_of("a").unwrap(), to.join("a.flac"));
+        assert_eq!(downloads.path_of("b").unwrap(), from.join("b.flac"));
+        downloads.freeze(true);
+        downloads.remove_many(&["b".into()]);
+        downloads.keep_collection("p", true);
+        downloads.unsaved = true;
+        downloads.save_if_due(true);
+        assert!(downloads.has("b") && from.join("b.flac").is_file());
+        assert_eq!(fs::read(from.join("index-someone.json")).unwrap(), list_before);
+        assert_eq!(fs::read(from.join("collections-someone.json")).unwrap(), br#"["liked"]"#);
+        // Read the plain way, the moved song is not downloaded (the shorter list a save would
+        // have written over the fuller one).
+        assert!(!Downloads::load_for(from.clone(), "someone", false).has("a"));
+        for dir in ["beside", "beside-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    /// X1 (MUST-1): the old folder renamed away, or made again empty, at a start: never made by
+    /// the reading of an unsettled list, and the move waits for it; back, it finishes whole.
+    #[test]
+    fn an_old_folder_that_cant_be_reached_is_never_made_and_the_move_waits_for_it() {
+        let (from, to) = (their_folder("old-gone"), folder("old-gone-to"));
+        let record = record_of(&from, &to);
+        fs::rename(from.join("a.flac"), to.join("a.flac")).unwrap();
+        let away = from.parent().unwrap().join("away");
+        fs::rename(&from, &away).unwrap();
+        // Read while unsettled: the old folder is not made.
+        let downloads = Downloads::load_beside(from.clone(), "someone", false, Some(&to));
+        assert!(!from.exists(), "the old folder was made again");
+        assert!(downloads.is_empty(), "the list is in the old folder: nothing to read");
+        assert_eq!(stopped_move(&record, &from), Decision::Wait(Side::From));
+        // Made again empty (another card at its letter): still waits, nothing finished.
+        fs::create_dir_all(&from).unwrap();
+        assert_eq!(stopped_move(&record, &from), Decision::Wait(Side::From));
+        // Back: the rest moves, the lists last.
+        fs::remove_dir(&from).unwrap();
+        fs::rename(&away, &from).unwrap();
+        let Decision::Finish { moves, .. } = stopped_move(&record, &from) else { panic!("{:?}", stopped_move(&record, &from)) };
+        assert_eq!(moves, strings(&["b.flac", "collections-someone.json", "index-someone.json"]));
+        // Both folders gone at once: waits, for the old one first.
+        let to_away = from.parent().unwrap().join("to-away");
+        fs::rename(&from, &away).unwrap();
+        fs::rename(&to, &to_away).unwrap();
+        assert_eq!(stopped_move(&record, &from), Decision::Wait(Side::From));
+        for dir in ["old-gone", "old-gone-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    /// NOTE-3: with the setting still on the old folder and the list already in the new one (a
+    /// setting that couldn't be saved), the list is read from there and its songs play.
+    #[test]
+    fn an_unsettled_list_is_read_from_the_other_folder_when_it_is_there() {
+        let (from, to) = (folder("list-there"), their_folder("list-there-to"));
+        let downloads = Downloads::load_beside(from.clone(), "someone", false, Some(&to));
+        assert!(downloads.has("a") && downloads.has("b"));
+        assert_eq!(downloads.path_of("a").unwrap(), to.join("a.flac"));
+        for dir in ["list-there", "list-there-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    /// C57-3: the record of a move is on the disk before anything of it moves, and the start
+    /// settles one before the account's downloads are read.
+    #[test]
+    fn the_record_is_written_before_the_move_and_settled_before_the_downloads_are_read() {
+        fn body<'a>(source: &'a str, name: &str) -> &'a str {
+            let start = source.find(&format!("fn {name}(")).unwrap();
+            let end = source[start..].find("\n    }\n").map_or(source.len(), |at| start + at);
+            &source[start..end]
+        }
+        let moving = body(include_str!("downloads.rs"), "move_downloads");
+        let written = moving.find("write_surely(&record_file").unwrap();
+        assert!(written < moving.find("std::thread::spawn").unwrap() && written < moving.find("move_folder_by(").unwrap());
+        assert!(moving.find("save_surely(").unwrap() < moving.rfind("remove_surely(&record_file)").unwrap());
+        let loading = body(include_str!("controller.rs"), "load_account");
+        assert!(loading.find("settle_stopped_move(").unwrap() < loading.find("Downloads::load_beside(").unwrap());
+        // Read beside the move's other folder, and frozen as the move stands.
+        assert!(loading.find("Downloads::load_beside(").unwrap() < loading.find(".freeze(!settled)").unwrap());
+        // And the account's Storage line is brought up to date after it (X5).
+        let entering = body(include_str!("controller.rs"), "enter");
+        assert!(entering.find("self.load_account();").unwrap() < entering.find("self.sync_downloads();").unwrap());
+        assert!(loading.find("settle_stopped_move(").unwrap() < loading.find("clear_account_leftovers(").unwrap());
     }
 
     #[test]

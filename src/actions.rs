@@ -892,8 +892,9 @@ impl Controller {
                 self.with_songs(target, |ctl, songs| ctl.download_songs(songs))
             }
             ("remove-download", Target::Song { song, .. }) => {
-                self.remove_downloads(std::slice::from_ref(&song.id));
-                self.toast("Download removed");
+                if self.remove_downloads(std::slice::from_ref(&song.id)) {
+                    self.toast("Download removed");
+                }
             }
             ("pin", Target::Playlist { id, .. }) | ("unpin", Target::Playlist { id, .. }) => {
                 use nexus_core::step::Change;
@@ -1208,6 +1209,10 @@ impl Controller {
 
     /// Asks which folder downloads should be kept in, then moves them there.
     pub fn change_downloads_folder(self: &Rc<Self>) {
+        // A move unsettled: the way out is offered instead (C57-3 X2).
+        if self.move_held() {
+            return;
+        }
         #[cfg(windows)]
         match crate::picker::pick_folder(&self.ui, "Choose a folder for downloads") {
             Some(Some(folder)) => return self.move_downloads(folder),
@@ -1938,11 +1943,43 @@ mod recap_tests {
 
         crate::downloads::recap_test_complete_download(&ctl);
         assert_eq!(kinds(take(1)), ["download_added"]);
+        // C57-3 (W1b, W2): while a stopped move is being finished or can't be settled, a
+        // removal is held back (never asked, never done) and nothing new is downloaded.
+        for standing in [
+            nexus_core::moving::Standing::Finishing { chosen: "E:\\Music".into() },
+            nexus_core::moving::Standing::Unsettled { chosen: "E:\\Music".into(), why: nexus_core::moving::Why::Stuck { back: None, count: 1 } },
+        ] {
+            *ctl.move_standing.borrow_mut() = standing;
+            ctl.confirm_remove_downloads(vec!["downloaded".into()], None);
+            ctl.prompt_confirmed("");
+            ctl.download_songs(vec![song("held")]);
+            assert!(ctl.downloads.borrow().has("downloaded") && ctl.downloads.borrow().pending_count() == 0);
+            assert!(probe.actions().is_empty());
+        }
+        *ctl.move_standing.borrow_mut() = nexus_core::moving::Standing::Settled;
         ctl.confirm_remove_downloads(vec!["downloaded".into(), "downloaded".into()], None);
         assert!(probe.actions().is_empty());
         ctl.prompt_confirmed("");
         assert_eq!(kinds(take(1)), ["download_removed"]);
         ctl.confirm_remove_downloads(vec!["downloaded".into()], None);
+        assert!(probe.actions().is_empty());
+        // X2, X4: a move's record that can't be read: Change offers to give it up ("Keep
+        // waiting" first); given up, the record is set aside (not deleted) and the hold lifts.
+        let record_file = crate::downloads::move_record_file(&ctl.paths.settings, &ctl.account());
+        std::fs::write(&record_file, b"{cut sh").unwrap();
+        *ctl.move_standing.borrow_mut() = nexus_core::moving::Standing::Unsettled {
+            chosen: String::new(), why: nexus_core::moving::Why::RecordUnread,
+        };
+        ctl.change_downloads_folder();
+        let prompt = ctl.ui.global::<crate::ui::Prompt>();
+        assert_eq!((prompt.get_title().as_str(), prompt.get_cancel_label().as_str(), prompt.get_confirm_label().as_str()),
+            ("Give up the unfinished move?", "Keep waiting", "Give up the move"));
+        assert!(prompt.get_message().contains("can't be read"));
+        ctl.prompt_confirmed("");
+        assert_eq!(*ctl.move_standing.borrow(), nexus_core::moving::Standing::Settled);
+        assert!(!record_file.exists());
+        assert!(std::fs::read_dir(record_file.parent().unwrap()).unwrap().flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".damaged-")), "set aside, not deleted");
         assert!(probe.actions().is_empty());
 
         ctl.toggle_song_star(&song("queued"));

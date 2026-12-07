@@ -31,20 +31,51 @@ thread_local! {
 /// 1. the taskbar buttons' and title bar's watchers come off the window, and the buttons go;
 /// 2. this thread's timers stop, and what they hold goes (the Nexus component's own are
 ///    ended by `main` just before, as only `main` names it);
-/// 3. the controller is let go, the last holder of it: the window (destroyed now, with nothing
-///    of the app's watching its messages), the tray icon, the mini player and their timers.
+/// 3. the controller is let go, the last holder of it: the Slint window, the tray icon, the
+///    mini player and their timers.
+///
+/// What this does not do: destroy the Windows window. Dropping the Slint window only has winit
+/// post the window's own destroy message (winit 0.30's `Window::drop`); the window itself lives
+/// on until something takes in its messages or the process ends. That is safe because by then
+/// the app's two hooks are off the window and the controller's slot is empty, and winit's
+/// handler of window events was cleared when the loop ended: no app or Slint code runs for a
+/// message that arrives after this.
 ///
 /// Each step is immediate: nothing here waits. Says whether the controller was the last one
-/// (the window went here); false means something still holds it.
+/// (its Slint window went here); false means something still holds it.
 pub fn end_window_thread(ctl: Rc<Controller>) -> bool {
     #[cfg(windows)]
     {
         crate::taskbar::uninstall();
         crate::frame::uninstall();
+        crate::session::uninstall();
     }
     crate::listening::end_window_thread();
     drop(CONTROLLER.with(|slot| slot.borrow_mut().take()));
     Rc::into_inner(ctl).map(drop).is_some()
+}
+
+/// Puts the window's watchers on (`session`, then the title bar's, `frame`) once the window is
+/// there: it is made as the event loop starts, and a start slower than the first try left both
+/// off for the whole run before C57-2 (no title bar of the app's own, and nothing saved when
+/// Windows ended the session). Tried every 60 ms, for about 10 s.
+#[cfg(windows)]
+fn watch_window(tries: u32, session: bool, frame: bool) {
+    slint::Timer::single_shot(std::time::Duration::from_millis(60), move || {
+        with(|ctl| {
+            let session = session || crate::session::install(&ctl.ui);
+            let frame = frame || {
+                let own = !ctl.settings.borrow().standard_title_bar;
+                let installed = crate::frame::install(&ctl.ui, own);
+                crate::frame::set_scale(ctl.ui.window().scale_factor());
+                ctl.ui.global::<ui::App>().set_custom_frame(installed && own);
+                installed
+            };
+            if !(session && frame) && tries < 160 {
+                watch_window(tries + 1, session, frame);
+            }
+        });
+    });
 }
 
 /// Runs `f` with the controller. Only meaningful on the UI thread.
@@ -366,6 +397,10 @@ pub struct Controller {
     pub track_places: RefCell<HashMap<String, Vec<usize>>>,
     /// The downloads are on their way to another folder; nothing new is started meanwhile.
     pub moving_downloads: Cell<bool>,
+    /// How the signed-in account's downloads stand with a move of them that a start found
+    /// stopped (C57-3): while it is being finished or can't be settled, nothing that would
+    /// write their list goes ahead.
+    pub move_standing: RefCell<nexus_core::moving::Standing>,
     /// The mix made to rules whose menu is open.
     pub menu_rule: Cell<Option<u64>>,
     /// Legacy device-sync notices. Diagnostics drains these as typed counts on the window.
@@ -608,6 +643,7 @@ impl Controller {
             up_next_model: Rc::new(VecModel::default()),
             track_places: RefCell::default(),
             moving_downloads: Cell::new(false),
+            move_standing: RefCell::default(),
             menu_rule: Cell::new(None),
             said: RefCell::default(),
             startup_note: RefCell::new(startup_note),
@@ -1108,16 +1144,10 @@ impl Controller {
         slint::Timer::single_shot(Duration::from_millis(50), || {
             with(|ctl| ctl.apply_theme());
         });
-        // Take over the title bar, once there is a window to take it over from.
+        // Watch for Windows ending the session, and take over the title bar, once there is a
+        // window to do it on: tried until there is (C57-2).
         #[cfg(windows)]
-        slint::Timer::single_shot(Duration::from_millis(60), || {
-            with(|ctl| {
-                let own = !ctl.settings.borrow().standard_title_bar;
-                let installed = crate::frame::install(&ctl.ui, own);
-                crate::frame::set_scale(ctl.ui.window().scale_factor());
-                ctl.ui.global::<ui::App>().set_custom_frame(installed && own);
-            });
-        });
+        watch_window(0, false, false);
         // Likewise the buttons on the taskbar thumbnail.
         #[cfg(windows)]
         slint::Timer::single_shot(Duration::from_millis(400), || {
@@ -1423,10 +1453,19 @@ impl Controller {
     }
 
     pub fn quit(self: &Rc<Self>) {
-        // One-host mode: the line says `leaving` first, bounded, so followers show nobody at
-        // once rather than holding this computer for ten seconds (MUST 6). The windows go at
-        // once; the app ends behind them when the line has closed.
+        // One-host mode: the line says `leaving` first, so followers show nobody at once
+        // rather than holding this computer for ten seconds (MUST 6). The windows go at once;
+        // the app ends behind them as soon as the line has closed, bounded. Only the word is
+        // handed over here: the wait for the line is a timer, which can't tick before this
+        // returns.
         self.link_host_leave_then(true, Controller::finish_quit);
+        // So what is local is on the disk before anything waits on another device or the
+        // server (C57): the queue (its writer waited for), the settings and the downloads'
+        // list. The end in `main` writes them once more, after the last of playback.
+        self.save_queue();
+        self.save_settings();
+        self.downloads.borrow_mut().save_if_due(true);
+        self.saver.flush();
     }
 
     fn finish_quit(self: &Rc<Self>) {
@@ -1441,13 +1480,25 @@ impl Controller {
         let _ = slint::quit_event_loop();
     }
 
+    /// Windows ends the session (`session`): it may end the process as soon as this returns,
+    /// and `main`'s end never runs, so everything a close saves is saved here (C57-2). What
+    /// can't be had again comes first, in milliseconds: the word to the line, then what is
+    /// local, as `quit` has it, and the journal's last records. Then what waits on others, each
+    /// bounded: the line's close (at most 2 s; it ends as soon as the line has closed) and the
+    /// diagnostics' last checkpoint (at most 5 s). (The Nexus server's helpers are ended after
+    /// this, by `session`, as `main` ends them: at most 2 s each.)
     #[cfg(windows)]
     pub(crate) fn end_windows_session(self: &Rc<Self>) {
-        // Windows ends the process when this returns: the leave is waited for here, bounded.
-        self.link_host_leave();
-        self.finish_quit();
+        let waits = self.link_host_leave_word();
+        self.save_queue();
+        self.save_settings();
+        self.downloads.borrow_mut().save_if_due(true);
         self.saver.flush();
         crate::journal::finish();
+        self.link_host_leave_wait(waits);
+        self.finish_quit();
+        self.saver.flush();
+        diagnostics::finish(self);
     }
 
     // ---- updates -------------------------------------------------------------------------------
@@ -1659,9 +1710,12 @@ impl Controller {
                         return;
                     }
                 };
-                // The installer closes the app as it starts, maybe before the save at the
-                // end of `main`: the settings are on the disk first, as 0.40.10 had them.
+                // The settings are on the disk first, as 0.40.10 had them.
                 ctl.save_settings();
+                // Started while the app is fully alive, so that however its end goes the
+                // installer is already running. The installer waits for the end (its saves,
+                // the journal, the goodbye) before it replaces anything, and ends a copy still
+                // running after its bound (installer/nexus-music.nsi, C57).
                 match crate::update::run_installer(&path) {
                     // The installer replaces the program and opens the new version.
                     Ok(()) => ctl.quit(),
@@ -1817,6 +1871,9 @@ impl Controller {
         // The songs kept from streaming are this person's and this music server's alone.
         self.song_cache.scope(&format!("{}\n{}\n{}", self.folder.borrow(), self.client().map(|c| c.server().to_string()).unwrap_or_default(), self.client().map(|c| c.username().to_string()).unwrap_or_default()));
         self.load_account();
+        // Settings, Storage says this account's folder and downloads from now (X5): the
+        // start-up's sync was before them.
+        self.sync_downloads();
         // Recently played is this person's. A legacy record predating a confirmed
         // listening deletion must not repopulate this device.
         let history = self.queue_files().map(|(_, _, path)| path);
@@ -1908,13 +1965,30 @@ impl Controller {
     fn load_account(&self) {
         let account = self.account();
         let legacy = self.legacy_folder.get();
+        // A move of its downloads stopped part-way is settled first: it may change where they
+        // are (C57-3). One that can't be settled yet leaves songs in its other folder: still
+        // the account's, and the list is not written meanwhile.
+        let elsewhere = if account.is_empty() {
+            *self.move_standing.borrow_mut() = nexus_core::moving::Standing::Settled;
+            None
+        } else {
+            self.settle_stopped_move(&account, legacy)
+        };
         let dir = self.downloads_dir_for(&account, legacy);
         // What writes killed part-way left of this account's: once, before anything of it is
         // written.
         if !account.is_empty() {
             config::clear_account_leftovers(&self.paths, &dir, &account);
         }
-        *self.downloads.borrow_mut() = crate::downloads::Downloads::load_for(dir, &account, legacy);
+        // While a move is unsettled its folder is never made (X1): `load_beside`.
+        let settled = self.move_standing.borrow().may_write_list();
+        let mut downloads = if settled {
+            crate::downloads::Downloads::load_for(dir, &account, legacy)
+        } else {
+            crate::downloads::Downloads::load_beside(dir, &account, legacy, elsewhere.as_deref())
+        };
+        downloads.freeze(!settled);
+        *self.downloads.borrow_mut() = downloads;
         self.sending.borrow_mut().clear();
         let held = self.pending_path().map(|path| {
             // Before 0.29 there was one list for whoever was signed in: the carried-over
@@ -2703,6 +2777,7 @@ impl Controller {
             let folder = self.downloads_dir_for("", false);
             *downloads = crate::downloads::Downloads::load(folder, "");
         }
+        *self.move_standing.borrow_mut() = nexus_core::moving::Standing::Settled;
         self.fetch_ahead.want(Vec::new());
         self.pending.borrow_mut().clear();
         self.sending.borrow_mut().clear();
@@ -5144,6 +5219,51 @@ mod person_waiting_tests {
         source[start..end].to_owned()
     }
 
+    /// C57: at a close, the `leaving` word is handed to the line first (the phone is told at
+    /// once), then what is local is written (and the queue's writer waited for) in the same
+    /// turn of the window's thread; the wait for the line is a timer, so it comes after them,
+    /// never before.
+    #[test]
+    fn a_quit_saves_what_is_local_before_it_waits_on_the_line() {
+        let quit = body(include_str!("controller.rs"), "quit");
+        let order = ["self.link_host_leave_then(", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
+            "self.saver.flush();"];
+        let at: Vec<usize> = order.iter().map(|step| quit.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
+        // The leave waits only by a timer on this thread: nothing in it sleeps or blocks.
+        let leave = body(include_str!("link.rs"), "link_host_leave_then");
+        assert!(leave.contains("timer.start(slint::TimerMode::Repeated"), "the wait is a timer");
+        assert!(!leave.contains("sleep(") && !leave.contains("recv("), "nothing in it waits");
+    }
+
+    /// C57-2: when Windows ends the session, everything a close saves is saved before the
+    /// handler returns (`main`'s end never runs): the word first, what is local and the
+    /// journal next, then the bounded waits. It is watched on its own, not by the title bar's
+    /// watcher, and both are put on whenever the window is there, not only at 60 ms.
+    #[test]
+    fn a_session_end_saves_what_a_close_saves_and_is_watched_on_its_own() {
+        let end = body(include_str!("controller.rs"), "end_windows_session");
+        let order = ["self.link_host_leave_word();", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
+            "self.saver.flush();", "crate::journal::finish();", "self.link_host_leave_wait(", "self.finish_quit();",
+            "diagnostics::finish(self);"];
+        let at: Vec<usize> = order.iter().map(|step| end.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
+        assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
+        // What `main` does after the event loop, the session's end does too.
+        let main = include_str!("main.rs");
+        let tail = &main[main.find("slint::run_event_loop_until_quit()").unwrap()..main.find("if !controller::end_window_thread(").unwrap()];
+        for step in ["save_queue()", "save_settings()", "save_if_due(true)", "saver.flush()", "journal::finish()", "diagnostics::finish("] {
+            assert!(tail.contains(step) && end.contains(step), "{step}");
+        }
+        // And the component's helpers ended after, from the watcher, as `main` ends them.
+        let session = include_str!("session.rs");
+        let (handled, helpers) = (session.find("ctl.end_windows_session()").unwrap(), session.find("::shutdown();").unwrap());
+        assert!(handled < helpers && tail.contains("::shutdown();"));
+        let frame = include_str!("frame.rs");
+        assert!(!frame.contains("WM_ENDSESSION") && !frame.contains("WM_QUERYENDSESSION"), "not the title bar's watcher");
+        let watch = body(include_str!("controller.rs"), "watch_window");
+        assert!(watch.contains("crate::session::install(") && watch.contains("watch_window(tries + 1"), "tried again until the window is there");
+    }
+
     /// C32, C34: the person waiting is said at presses (any page opened, moved to in history
     /// or refreshed, which includes the few one-shot navigations an answer makes: `enter`,
     /// Home's fall-back to Downloads, the import report, a deleted playlist; Connect opened; the
@@ -5322,8 +5442,9 @@ mod end_tests {
 
     /// Made after the controller, as the taskbar's buttons are: this thread's values go
     /// last-made first, so this one goes before the controller's slot. As it goes it notes
-    /// whether the window is still there, that is whether the window's destruction (and every
-    /// message of it) would come after it.
+    /// whether the Slint window is still there, that is whether the controller and its window
+    /// would be let go only after it. (A software window here; on Windows the window's own
+    /// destruction is only posted by winit, see `end_window_thread`.)
     struct MadeAfter(slint::Weak<ui::MainWindow>, Arc<Mutex<Option<bool>>>);
 
     impl Drop for MadeAfter {
@@ -5353,11 +5474,13 @@ mod end_tests {
 
     /// C55: the window's thread ends before `main` returns, with nothing of the app's left for
     /// the thread's values to drop: the controller's slot is empty, the controller is let go
-    /// by its last holder, and the window is gone before any value made after it goes. Red
-    /// before C55, where `main` only returned (the window outlived a value made after it, as
-    /// it outlived the taskbar's: the panic at every close).
+    /// by its last holder, and its Slint window is gone before any value made after it goes.
+    /// The first half shows the shape before C55 (`main` only returned: the controller and its
+    /// window outlived a value made after them); it is a demonstration that leans on the
+    /// thread's last-made-first order, not a guard of the fix. The Windows half (the hooks off,
+    /// `BAR` empty) is in `taskbar`'s and `frame`'s own Windows-target tests.
     #[test]
-    fn the_window_goes_before_main_returns_and_before_any_value_made_after_it() {
+    fn the_controller_and_its_slint_window_go_before_main_returns_and_before_any_value_made_after_it() {
         let as_before = window_alive_as_the_threads_values_go(drop);
         assert_eq!(as_before, Some(true), "returning alone leaves the window to the thread's values");
         let now = window_alive_as_the_threads_values_go(|ctl| {

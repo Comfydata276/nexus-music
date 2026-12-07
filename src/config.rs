@@ -836,6 +836,15 @@ pub fn write_surely(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_whole(path, bytes, Durable::Flushed, &REPLACING).map(drop)
 }
 
+/// Removes a file (none there is as good), its going made to outlast a power cut as a write's
+/// is: the folder synced on Linux; on Windows that is the file system's own (`sync_folder`).
+pub fn remove_surely(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => sync_folder(path),
+    }
+}
+
 /// `write_whole`, over whatever has the name, not waiting for the disk (`Durable::InPassing`).
 pub fn write_in_passing(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_whole(path, bytes, Durable::InPassing, &REPLACING).map(drop)
@@ -998,7 +1007,7 @@ pub fn clear_settings_leftovers(dir: &Path, account_file: &str, account_stem: &s
 /// own), and its two lists of downloads.
 pub fn clear_account_leftovers(paths: &Paths, downloads: &Path, account_stem: &str) {
     if let Some(dir) = paths.settings.parent() {
-        let names = ["pending", "queue", "queue-place", "history"].map(|name| format!("{name}-{account_stem}"));
+        let names = ["pending", "queue", "queue-place", "history", "downloads-move", "downloads-move-told"].map(|name| format!("{name}-{account_stem}"));
         let own = |name: &str| names.iter().any(|stem| name == format!("{stem}.json"));
         let old: Vec<String> = names.iter().map(|stem| format!("{stem}.tmp")).collect();
         clear_leftovers(dir, own, &old);

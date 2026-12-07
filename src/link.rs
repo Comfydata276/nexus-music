@@ -4177,12 +4177,20 @@ impl Controller {
         }
     }
 
-    /// Quit or sign-out (MUST 6): core's `leaving` state goes to the line, which writes it,
-    /// bounded, and closes; this waits for that close at most [`LEAVE_MS`]. Nothing to wait for
-    /// with no line (Offline, signed out, switch off). Safe twice.
+    /// Windows ending the session (C57-2), in two halves so that what is local is saved
+    /// between them: core's `leaving` state goes to the line, which writes it, bounded, and
+    /// closes. True when it is worth waiting for that (`link_host_leave_wait`). Nothing to wait
+    /// for with no line (Offline, signed out, switch off). Safe twice.
     #[cfg_attr(not(windows), allow(dead_code))] // Windows session end only.
-    pub(crate) fn link_host_leave(&self) {
-        if !self.link_host_leave_start() {
+    pub(crate) fn link_host_leave_word(&self) -> bool {
+        self.link_host_leave_start()
+    }
+
+    /// Waits for the line to close after the word, at most [`LEAVE_MS`]; ends as soon as it
+    /// has. Nothing when there was nothing to wait for.
+    #[cfg_attr(not(windows), allow(dead_code))] // Windows session end only.
+    pub(crate) fn link_host_leave_wait(&self, waits: bool) {
+        if !waits {
             return;
         }
         let until = crate::nexus::link_now_ms().saturating_add(LEAVE_MS);

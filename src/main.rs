@@ -47,6 +47,8 @@ mod plays;
 mod pool;
 mod saver;
 mod search;
+#[cfg(windows)]
+mod session;
 mod songcache;
 mod subsonic;
 mod sync;

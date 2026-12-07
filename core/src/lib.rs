@@ -21,6 +21,7 @@ pub mod lidarr;
 pub mod link;
 pub mod listenbrainz;
 pub mod model;
+pub mod moving;
 pub mod musicbrainz;
 pub mod nexus;
 pub mod notes;

@@ -15,7 +15,7 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS,
     SM_CXPADDEDBORDER, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetWindowPos, WM_ENDSESSION, WM_NCCALCSIZE, WM_NCHITTEST, WM_QUERYENDSESSION,
+    SetWindowPos, WM_NCCALCSIZE, WM_NCHITTEST,
 };
 
 /// Where things are in the top bar, in the interface's own units.
@@ -61,13 +61,7 @@ unsafe extern "system" fn on_message(
     if message == WM_ACTIVATE && wparam.0 & 0xffff != 0 && crate::nexus::shared_state_enabled() {
         crate::controller::post(|ctl| ctl.refresh_shared());
     }
-    if message == WM_QUERYENDSESSION {
-        return LRESULT(1);
-    }
-    if message == WM_ENDSESSION && wparam.0 != 0 {
-        crate::controller::with(|ctl| ctl.end_windows_session());
-        return LRESULT(0);
-    }
+    // (Windows ending the session is watched on its own: `session`, C57-2.)
     let layout = LAYOUT.get();
     if !layout.enabled {
         return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
@@ -134,15 +128,12 @@ fn reframe() {
 /// The id `on_message` watches the window under.
 const SUBCLASS: usize = 0x4e46;
 
-/// Stops watching the window's messages, as the app ends and before the window is destroyed
-/// (C55): nothing of the app's runs for the messages of its destruction.
-pub fn uninstall() {
+/// Stops watching the window's messages, as the app ends and before the controller (and with
+/// it the window) is let go (C55): nothing of the app's runs for a message the window gets
+/// after this. Says whether the watching was taken off (false if it was never on).
+pub fn uninstall() -> bool {
     let hwnd = HWND(WINDOW.replace(0) as *mut _);
-    if !hwnd.is_invalid() {
-        unsafe {
-            let _ = RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS);
-        }
-    }
+    !hwnd.is_invalid() && unsafe { RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS) }.as_bool()
 }
 
 /// Starts watching the window's messages. Returns false if that wasn't possible, in which
@@ -180,4 +171,28 @@ pub fn set_scale(scale: f32) {
     let mut layout = LAYOUT.get();
     layout.scale = scale.max(0.25);
     LAYOUT.set(layout);
+}
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+    use windows::core::w;
+
+    /// C55, on Windows itself: `uninstall` takes the title bar's watching off the window
+    /// (Windows says it was there and is now gone) and forgets the window.
+    #[test]
+    fn uninstall_takes_the_watching_off() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 200, 100, None, None, None, None).expect("a window");
+            assert!(SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool());
+            WINDOW.set(hwnd.0 as isize);
+            assert!(uninstall(), "Windows took the watching off");
+            assert_eq!(WINDOW.get(), 0, "the window is forgotten");
+            assert!(!RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS).as_bool(), "and it is not on any more");
+            assert!(!uninstall(), "a second end finds nothing");
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }
