@@ -7,9 +7,10 @@ Controls (files in the control folder; each is used once, then removed by this s
 
 - `deed-hold`: the next delete is passed to the backend at once (so it is done) and its answer
   is held for the number of seconds in the file before it goes back;
-- `deed-spoil-404` or `deed-spoil-502`: while a delete's answer is held, the first other call
-  (not the check, not a step of the delete, not the live line) is answered with a 404 page or
-  a proxy's 502 page, without reaching the backend;
+- `deed-spoil-404`, `deed-spoil-502` or `deed-spoil-cut`: while a delete's answer is held, the
+  first other call (not the check, not a step of the delete, not the live line) is answered with
+  a 404 page or a proxy's 502 page (each declaring its true length), or a body cut short (a 200
+  declaring more than it sends, then the connection closed), without reaching the backend;
 - `deed-own-502-done`: the next delete is passed to the backend (so it is done) and its
   answer replaced by a proxy's 502 page;
 - `deed-own-502-unsent`: the next delete is answered with a proxy's 502 page and never
@@ -31,12 +32,26 @@ DELETE = "/nexus/api/delete-listening-data"
 # The check and the delete's own steps are never the "other call".
 NOT_OTHER = ("/nexus/api/hello", DELETE, "/nexus/api/grant", "/nexus/api/events/stats", "/nexus/api/live",
              "/nexus/api/signin")
+
+
+def page(status, content_type, body, declared=None):
+    """A whole answer: `declared` is the length it claims (its true length unless a cut is meant)."""
+    length = len(body) if declared is None else declared
+    return (f"HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\n"
+            "Connection: close\r\n\r\n").encode() + body
+
+
 PAGES = {
-    "404": b"HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: 45\r\nConnection: close\r\n\r\n"
-           b"<html><body><h1>Not Found</h1></body></html>",
-    "502": b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: 58\r\nConnection: close\r\n\r\n"
-           b"<html><head><title>502 Bad Gateway</title></head></html>",
+    # C61 (K11): each page declares its true length, so the app reads it whole.
+    "404": page("404 Not Found", "text/html", b"<html><body><h1>Not Found</h1></body></html>"),
+    "502": page("502 Bad Gateway", "text/html", b"<html><head><title>502 Bad Gateway</title></head></html>"),
+    # A body cut short is its own check: it claims more than it sends, then the line closes.
+    "cut": page("200 OK", "application/json", b'{"done":{"result":{"starts":0,"rec', declared=512),
 }
+for _kind, _answer in PAGES.items():
+    _head, _body = _answer.split(b"\r\n\r\n", 1)
+    _declared = int(_head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
+    assert (_declared > len(_body)) if _kind == "cut" else (_declared == len(_body)), (_kind, _declared, len(_body))
 holding = {"on": False}
 
 
@@ -58,7 +73,7 @@ def take(name):
 
 def spoil():
     """The page the next other call is answered with ("404" or "502"), if one is asked for."""
-    for kind in ("404", "502"):
+    for kind in ("404", "502", "cut"):
         if take(f"deed-spoil-{kind}") is not None:
             return kind
     return None
@@ -146,3 +161,4 @@ async def main():
         await server.serve_forever()
 
 asyncio.run(main())
+
