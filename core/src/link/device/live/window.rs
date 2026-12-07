@@ -9,7 +9,8 @@
 //! Both are plain values an app holds one of and asks at every paint, so the phone's bridge can
 //! call them as the Windows app does.
 
-use super::{LivePeer, RemoteView, SteeringSummary, SummaryOverFull};
+use super::{LivePeer, PressResult, RemoteView, SteeringSummary, SummaryOverFull};
+use crate::nexus::line::Nonce;
 use crate::link::message::{Against, SoundSample, SoundStatus};
 
 /// How long a Full stays painted under a summary of the same player. In the C58 films the
@@ -67,12 +68,20 @@ pub struct ClockShown {
 #[derive(Debug, Clone, Copy)]
 struct SeekAsked {
     to: f64,
-    against: Against,
+    nonce: Nonce,
     at_ms: u64,
+    /// The seek was carried out: Some(the player's version painted when its answer came).
+    done_over: Option<Option<Against>>,
 }
 
 /// The bar's clock in the window. The app tells it what it drew and what was pressed here, and
 /// asks it where the clock stands at each paint in the window.
+///
+/// A seek pressed here stands for that seek only. The place asked for is let go when the
+/// player's own place is heard after the press, when the seek is refused or comes to nothing,
+/// when anything else is pressed here, when a summary or Full of a version other than the one
+/// painted at the seek's own answer is painted, and at the bound; it is never carried into a
+/// later window.
 #[derive(Debug, Clone, Default)]
 pub struct WindowClock {
     drawn: Option<(f64, u64)>,
@@ -85,15 +94,43 @@ impl WindowClock {
         self.drawn = Some((position, now_ms));
     }
 
-    /// A seek to `to` was pressed here, on the player's version `against` (the Full painted).
-    pub fn seek_asked(&mut self, to: f64, against: Against, now_ms: u64) {
-        self.asked = Some(SeekAsked { to, against, at_ms: now_ms });
+    /// A seek to `to` was pressed here, handed to core as the press `nonce`.
+    pub fn seek_asked(&mut self, to: f64, nonce: Nonce, now_ms: u64) {
+        self.asked = Some(SeekAsked { to, nonce, at_ms: now_ms, done_over: None });
     }
 
-    /// A Full of the player's version `against` is painted with no summary ahead of it: a seek
-    /// asked on an earlier version has its answer.
-    pub fn full_painted(&mut self, against: Against) {
-        if self.asked.is_some_and(|asked| asked.against != against) {
+    /// Anything other than a seek was pressed here on the player: a seek asked before it no
+    /// longer says where the clock stands.
+    pub fn pressed(&mut self) {
+        self.asked = None;
+    }
+
+    /// What came of a press, as core gives it ([`PressResult::from_effect`]), with the player's
+    /// version painted now (the summary's when one is ahead, else the Full's). The seek asked
+    /// here, carried out: it stands until another version is painted; refused, replaced or
+    /// lost: it is let go.
+    pub fn settled(&mut self, result: &PressResult, painted: Option<Against>) {
+        let Some(asked) = self.asked.as_mut() else { return };
+        match *result {
+            PressResult::CarriedOut { id, .. } if id.nonce == asked.nonce => {
+                asked.done_over.get_or_insert(painted);
+            }
+            PressResult::ReadAnswered { id } | PressResult::NotDelivered { id } | PressResult::Unknown { id }
+                if id.nonce == asked.nonce => self.asked = None,
+            PressResult::Refused { nonce, .. } | PressResult::Replaced { nonce } | PressResult::RoutedHere { nonce }
+                if nonce == asked.nonce => self.asked = None,
+            _ => {}
+        }
+    }
+
+    /// At every paint: the player's version painted (the summary's when one is ahead, else the
+    /// Full's) and the sound sample heard for it at `heard_ms`. The player's own place heard
+    /// after the seek, or a version after the one its answer came over, lets the seek go.
+    pub fn painted(&mut self, against: Against, sound: Option<SoundSample>, heard_ms: u64) {
+        let Some(asked) = self.asked else { return };
+        let placed = sound.is_some_and(|sample| sample.position_ms.is_some()) && heard_ms > asked.at_ms;
+        let moved_on = asked.done_over.is_some_and(|over| over != Some(against));
+        if placed || moved_on {
             self.asked = None;
         }
     }
@@ -101,8 +138,8 @@ impl WindowClock {
     /// Where the clock stands now in the window, and whether it runs:
     ///
     /// * **The same song** (`SameEntry`): the player's own place when a sound sample for the
-    ///   summary's version carries one. Otherwise: after a seek pressed here, the place asked
-    ///   for; after a sample with no place (a seek carried out there on its own, or sound not
+    ///   summary's version carries one. Otherwise: while a seek pressed here stands (see the
+    ///   type), the place asked for; after a sample with no place (a seek carried out there on its own, or sound not
     ///   yet started), where it was drawn; paused, where it was drawn; playing, on from where
     ///   it was drawn. Never the Full's stored place, which is from before the press.
     /// * **Another song among the rows** (`Moved { row: Some }`): the sample's place when it has

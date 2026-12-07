@@ -530,7 +530,11 @@ export global Linked {
     // This device is the host.
     in property <bool> host-here;
     // `HostView.line`: "Playing on {name}" while another device is the host; else empty.
+    // While a press waits it is "{name} · {status}", and `device-status` is the status alone.
     in property <string> device-line;
+    // The status part of `device-line` ("Starting…", "Waiting for the device…"); else empty.
+    // Where the whole line does not fit, the line under the song shows this alone (C58 V6).
+    in property <string> device-status;
     // `HostView.dim`: the transport and strip are held while waiting for a connection.
     in property <bool> dimmed;
     in property <bool> following-host;

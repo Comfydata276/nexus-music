@@ -571,6 +571,7 @@ impl Controller {
     }
 
     fn link_effects(self: &Rc<Self>, effects: Vec<LiveEffect>) {
+        self.link_clock_settled(&effects);
         if one_host() {
             self.link.host_presses.borrow_mut().receipts(&effects);
             self.link_show_press_outcomes();
@@ -775,12 +776,11 @@ impl Controller {
     }
 
     fn link_press_view_from(self: &Rc<Self>, view: Option<&RemoteView>, press: Press, slider: bool) {
-        // A seek pressed here: the bar's clock stands at the place asked for in a window that
-        // follows, until the player says where it is (core's `WindowClock`).
-        if let (Press::Seek(to), Some(view)) = (press, view) {
-            self.link.window_clock.borrow_mut().seek_asked(to, view.against, crate::nexus::link_now_ms());
-        }
-        let remember_slider = |device: &LiveDevice, nonce| {
+        // A seek pressed here: the bar's clock stands at the place asked for, for that seek
+        // only; any other press lets it go (core's `WindowClock`).
+        let remember_slider = |device: &LiveDevice, nonce, now_ms| {
+            let mut clock = self.link.window_clock.borrow_mut();
+            if let Press::Seek(to) = press { clock.seek_asked(to, nonce, now_ms) } else { clock.pressed() }
             if slider {
                 self.link.slider_press.set(device.selected_peer().map(|peer| (peer, nonce)));
             }
@@ -794,7 +794,7 @@ impl Controller {
         if one_host() {
             let aim = self.link.shown_summary.borrow().as_ref().map(SteeringSummary::aim);
             return self.link_user_host_press(host_press_name(press), |device, turn, nonce| {
-                remember_slider(device, nonce);
+                remember_slider(device, nonce, turn.now_ms);
                 if matches!(press, Press::Next | Press::Play(_) | Press::Toggle) || aim.is_some() && press == Press::Previous {
                     let mut effects = device.press_on_host_player(view, aim.as_ref(), press, nonce, turn);
                     effects.extend(due_looks(device, turn));
@@ -809,7 +809,7 @@ impl Controller {
             nonce().map_or_else(
                 || vec![LiveEffect::Say(words::no_random(Here::Pc))],
                 |nonce| {
-                    remember_slider(device, nonce);
+                    remember_slider(device, nonce, turn.now_ms);
                     if let Some(aim) = aim.as_ref().filter(|_| matches!(press, Press::Next | Press::Previous | Press::Play(_) | Press::Toggle)) {
                         device.press_on_summary(aim, press, nonce, turn)
                     } else {
@@ -1391,6 +1391,7 @@ impl Controller {
             global.set_can_set_volume(!steering || volume_painted(view.as_ref(), summary.is_some(), kept, fresh_volume));
             if !sound_words.is_empty() && let Some(name) = host_view.as_ref().and_then(|host| host.host_name.as_deref()) {
                 global.set_device_line(format!("{name} · {sound_words}").into());
+                global.set_device_status(sound_words.into());
             }
             self.show_link_rest(view, summary, kept, None, facts, now_ms, steering, before);
             if steering && let Some(playing) = press_waiting.playing { self.show_playing(playing); }
@@ -1497,6 +1498,7 @@ impl Controller {
             global.set_host_name("".into());
             global.set_host_here(false);
             global.set_device_line("".into());
+            global.set_device_status("".into());
             global.set_dimmed(false);
             global.set_held_reason("".into());
             global.set_playing_on(ui::HostDevice::default());
@@ -1547,6 +1549,7 @@ impl Controller {
         global.set_host_name(lines.host_name.into());
         global.set_host_here(lines.host_here);
         global.set_device_line(lines.device_line.into());
+        global.set_device_status("".into());
         global.set_dimmed(lines.dimmed);
         global.set_held_reason(if lines.dimmed { held_words(self.is_offline()).into() } else { "".into() });
         global.set_playing_on(playing_on);
@@ -1707,6 +1710,9 @@ impl Controller {
         let confirmed_playing = facts.sound.map_or_else(|| summary.as_ref().map_or_else(
             || shown.as_ref().is_some_and(|view| view.confirmed_playing), |summary| summary.playing,
         ), |sound| sound.status == nexus_core::link::message::SoundStatus::Playing);
+        if let Some(against) = summary.as_ref().map(|summary| summary.against).or_else(|| shown.as_ref().map(|view| view.against)) {
+            self.link.window_clock.borrow_mut().painted(against, facts.sound, facts.heard_ms);
+        }
         let position = match (&summary, view) {
             // The window: core's clock, from what was drawn, never the Full's stored place.
             (Some(summary), Some(_)) => {
@@ -1716,9 +1722,6 @@ impl Controller {
             (Some(_), None) => 0.0,
             (None, None) => 0.0,
             (None, Some(view)) => {
-                if let Some(full) = shown.as_ref() {
-                    self.link.window_clock.borrow_mut().full_painted(full.against);
-                }
                 facts.sound.map_or_else(|| view.position(now_ms), |sound| nexus_core::link::sound::position(
                     sound, view.position(facts.heard_ms),
                     view.full.now.as_ref().map_or(0.0, |entry| f64::from(entry.duration)),
@@ -4075,6 +4078,7 @@ mod tests {
                     player.set_track(ui::Track { title: title.into(), artist: "Wren".into(), ..Default::default() });
                     let shot = |line: bool, known: bool, name: &str| {
                         linked.set_device_line(if line { "Hallway Speaker · Starting…" } else { "" }.into());
+                        linked.set_device_status(if line { "Starting…" } else { "" }.into());
                         linked.set_like_known(known);
                         c58_shot(ctl, &format!("v6-{label}-{name}"))
                     };
@@ -4097,6 +4101,104 @@ mod tests {
                     eprintln!("{width}x{height} {label}: heart at x {}..{} with and without the line; the line within x {}..{}",
                         with_line.0, with_line.2, changed.0, changed.2);
                 }
+            }
+        });
+    }
+
+    /// C58 V6, the ruling after it: where the whole "<device> · <status>" does not fit the
+    /// song's column (its measured width, not the window's size), the line shows the status
+    /// alone, drawn as a line of just those words would be; where it fits, the whole line,
+    /// unchanged. Nothing else in the bar differs either way. A 30-character device name at
+    /// 1143x746 and "Waiting for the device…" at 820x560 as pictures.
+    #[test]
+    fn c58_the_line_shows_the_status_alone_where_the_whole_line_does_not_fit() {
+        with_player_window(|ctl| {
+            let player = ctl.ui.global::<ui::Player>();
+            let linked = ctl.ui.global::<ui::Linked>();
+            linked.set_one_host(true);
+            linked.set_following_host(true);
+            linked.set_no_strip(true);
+            linked.set_like_known(true);
+            player.set_has_track(true);
+            let long_title = "The Longest Song Title Anyone Put on a Record, Part Two";
+            // (size, title, device, status, the whole line fits)
+            let cases = [
+                ((820, 560), "Rain", "Hallway Speaker", "Starting…", false),
+                ((820, 560), long_title, "Hallway Speaker", "Starting…", false),
+                ((820, 560), "Rain", "Hallway Speaker", "Waiting for the device…", false),
+                ((1143, 746), long_title, "Hallway Speaker", "Starting…", true),
+                ((1143, 746), long_title, "Upstairs Hallway Speaker, East", "Starting…", false),
+            ];
+            for ((width, height), title, device, status, fits) in cases {
+                ctl.ui.window().set_size(slint::PhysicalSize::new(width, height));
+                let bar = (height - 100)..height;
+                player.set_track(ui::Track { title: title.into(), artist: "Wren".into(), ..Default::default() });
+                linked.set_host_name(device.into());
+                let shot = |line: &str, alone: &str, label: &str| {
+                    linked.set_device_line(line.into());
+                    linked.set_device_status(alone.into());
+                    c58_shot(ctl, label)
+                };
+                let whole = format!("{device} · {status}");
+                let name = format!("v6-status-{}-{}", if title == "Rain" { "short" } else { "long" },
+                    if device.len() > 20 { "long-device" } else if status.starts_with("Waiting") { "waiting" } else { "line" });
+                let shown = shot(&whole, status, &name);
+                // The same line with no status to fall back on: the whole line, cut to fit.
+                let whole_only = shot(&whole, "", "unsaved");
+                let status_only = shot(status, "", "unsaved");
+                let case = format!("{width}x{height} {title:.8} {device} · {status}");
+                if fits {
+                    assert_eq!(c58_differs(&shown, &whole_only, bar.clone()), None, "{case}: the whole line fits and is shown whole");
+                    assert!(c58_differs(&shown, &status_only, bar.clone()).is_some(), "{case}: the status alone where the whole line fits");
+                } else {
+                    assert_eq!(c58_differs(&shown, &status_only, bar.clone()), None, "{case}: not the status alone");
+                    let changed = c58_differs(&shown, &whole_only, bar.clone()).expect("the cut whole line differs from the status alone");
+                    // Only the line itself differs: it stays in the song's column, left of the heart.
+                    assert!(changed.2 < width / 2 - 24, "{case}: more than the line changed: {changed:?}");
+                }
+            }
+        });
+    }
+
+    /// C58 V9: this PC playing its own music has the bar it had before the slice. The song's
+    /// column takes the format line's width as it did, with no minimum, and the format is not
+    /// cut: the heart and the label stand where dc1687b drew them, measured there with this
+    /// same test's shots (the whole bar matched pixel for pixel too).
+    #[test]
+    fn c58_the_local_bar_keeps_its_places_as_before_the_slice() {
+        with_player_window(|ctl| {
+            let player = ctl.ui.global::<ui::Player>();
+            player.set_has_track(true);
+            let long = "The Longest Song Title Anyone Put on a Record, Part Two";
+            let flac = "FLAC · 24-bit · 96 kHz · Exclusive";
+            // (size, title, format, dc1687b's heart box, dc1687b's label box)
+            type Box4 = Option<(u32, u32, u32, u32)>;
+            let cases: [((u32, u32), &str, &str, Box4, Box4); 8] = [
+                ((820, 560), "Rain", flac, Some((205, 512, 221, 525)), Some((78, 512, 221, 542))),
+                ((820, 560), "Rain", "MP3 · 320 kbps", Some((177, 512, 193, 525)), Some((78, 512, 193, 544))),
+                ((820, 560), "Rain", "", Some((129, 512, 145, 525)), None),
+                ((820, 560), long, flac, Some((205, 512, 221, 525)), Some((78, 534, 179, 542))),
+                ((1143, 746), "Rain", flac, Some((264, 698, 280, 711)), Some((78, 698, 280, 728))),
+                ((1143, 746), "Rain", "MP3 · 320 kbps", Some((177, 698, 193, 711)), Some((78, 698, 193, 730))),
+                ((1143, 746), "Rain", "", Some((129, 698, 145, 711)), None),
+                ((1143, 746), long, flac, Some((296, 698, 312, 711)), Some((78, 720, 240, 728))),
+            ];
+            for ((width, height), title, format, heart_before, label_before) in cases {
+                ctl.ui.window().set_size(slint::PhysicalSize::new(width, height));
+                let bar = (height - 100)..height;
+                let track = |starred| ui::Track { title: title.into(), artist: "Wren".into(), starred, ..Default::default() };
+                player.set_lossless(format.starts_with("FLAC"));
+                player.set_format(format.into());
+                player.set_track(track(false));
+                let shown = c58_shot(ctl, &format!("v9-local-{}-{}", if title == long { "long" } else { "short" }, format.len()));
+                player.set_track(track(true));
+                let liked = c58_shot(ctl, "unsaved");
+                player.set_track(track(false));
+                player.set_format("".into());
+                let no_format = c58_shot(ctl, "unsaved");
+                let case = format!("{width}x{height} {title:.8} {format:?}");
+                assert_eq!(c58_differs_in(&shown, &liked, bar.clone(), 0..(width / 2 - 24)), heart_before, "{case}: the heart");
+                assert_eq!(c58_differs(&shown, &no_format, bar.clone()), label_before, "{case}: the format label");
             }
         });
     }
@@ -4641,9 +4743,21 @@ impl Controller {
         }
     }
 
+    /// What came of presses, for a seek asked here (core's `WindowClock`), against the player's
+    /// version painted now.
+    fn link_clock_settled(&self, effects: &[LiveEffect]) {
+        let painted = self.link.shown_summary.borrow().as_ref().map(|summary| summary.against)
+            .or_else(|| self.link.shown.borrow().as_ref().map(|view| view.against));
+        let mut clock = self.link.window_clock.borrow_mut();
+        for result in effects.iter().filter_map(PressResult::from_effect) {
+            clock.settled(&result, painted);
+        }
+    }
+
     fn link_show_press_outcomes(self: &Rc<Self>) {
         let Some(device) = &self.link.device else { return };
         let outcomes = std::mem::take(&mut *device.outcomes.borrow_mut());
+        self.link_clock_settled(&outcomes);
         let messages = self.link.host_presses.borrow_mut().settle(outcomes);
         if !messages.is_empty() {
             self.say_host_press(messages.join(" "));

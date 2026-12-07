@@ -97,46 +97,137 @@ fn a_play_stands_until_the_sound_starts_then_runs_on_from_where_it_was_drawn() {
         ClockShown { position: DRAWN + 2.0, running: true });
 }
 
+/// A seek pressed on the PC (`nonce(key)`) and carried out by the phone, the clock told of it as
+/// the app tells it: asked, then what came of it with the version painted at its answer.
+fn seek_carried(pc: &mut Node, phone: &mut Node, clock: &mut WindowClock, to: f64, key: u8, at: u64) -> RemoteView {
+    let before = pc.view(at).unwrap();
+    let ask = take_send(&mut pc.turn(at, |device, turn| device.press_on_player(Some(&before), Press::Seek(to), nonce(key), turn)));
+    clock.seek_asked(to, nonce(key), at);
+    let jobs = phone.receive(&pc.own, ask, at + 1);
+    let answer = take_send(&mut phone.finish(work(&jobs), at + 2));
+    let effects = pc.receive(&phone.own, answer, at + 3);
+    let results: Vec<_> = effects.iter().filter_map(PressResult::from_effect).collect();
+    assert!(results.iter().any(|result| matches!(result, PressResult::CarriedOut { id, .. } if id.nonce == nonce(key))), "{effects:?}");
+    for result in &results {
+        clock.settled(result, Some(before.against));
+    }
+    pc.view(at + 3).unwrap()
+}
+
 #[test]
-fn a_seek_in_steer_mode_opens_no_window() {
-    // The seek changes no version: the Full stays current, with the seek projected on it, and
-    // the bar is painted from it (no summary).
+fn a_seek_in_steer_mode_opens_no_window_and_moves_the_version_by_one() {
+    // The seek is carried out there and moves the player's version on by one, as every press
+    // carried out does; its answer, exact for a seek, brings the Full to that version with the
+    // seek's place in it. The bar is painted from it (no summary).
     let (mut pc, mut phone) = steered(false);
     let before = pc.view(AT).unwrap();
-    let ask = take_send(&mut pc.turn(AT, |device, turn| device.press_on_player(Some(&before), Press::Seek(100.0), nonce(40), turn)));
-    let jobs = phone.receive(&pc.own, ask, AT + 1);
-    let answer = take_send(&mut phone.finish(work(&jobs), AT + 2));
-    pc.receive(&phone.own, answer, AT + 3);
-    let view = pc.view(AT + 3).unwrap();
+    let view = seek_carried(&mut pc, &mut phone, &mut WindowClock::default(), 100.0, 40, AT);
     assert!(pc.device.steering_presentation(Some(&view), AT + 3, &|_, _| true).0.is_none());
+    assert_eq!(view.against.queue_number, before.against.queue_number);
+    assert_eq!(view.against.at.generation, before.against.at.generation + 1);
+    assert_eq!(view.player.position(AT + 3), 100.0);
 }
 
 #[test]
 fn a_seek_pressed_here_stands_at_the_place_asked_until_the_player_says_where() {
-    // The window opened by a press carried out there (core's own stale view), with a seek
-    // pressed here on the version painted before it.
+    // A seek pressed here, its answer not yet in, and a window opened by a press carried out
+    // there (core's own stale view).
     let (mut pc, mut phone) = steered(false);
-    let before = pc.view(AT).unwrap();
     let mut clock = clock_drawn();
-    clock.seek_asked(100.0, before.against, AT);
+    clock.seek_asked(100.0, nonce(39), AT);
     let (view, summary, facts) = carried(&mut pc, &mut phone, Press::Play(false), AT);
     let over = summary.over_full(&view);
     assert_eq!(over, SummaryOverFull::SameEntry);
+    clock.painted(summary.against, facts.sound, facts.heard_ms);
     for later in [0, 3_000] {
         assert_eq!(clock.shown(over, &summary, facts.sound, facts.heard_ms, 230.0, AT + 3 + later),
             ClockShown { position: 100.0, running: false });
     }
-    // The player's own place comes: the clock follows it.
+    // The player's own place comes: the clock follows it, and the seek no longer stands.
     let sample = SoundSample { status: SoundStatus::Playing, position_ms: Some(100_200) };
+    clock.painted(summary.against, Some(sample), AT + 5);
     assert_eq!(clock.shown(over, &summary, Some(sample), AT + 5, 230.0, AT + 1_005),
         ClockShown { position: 101.2, running: true });
-    // A Full of another version is painted: the seek asked has its answer.
-    clock.full_painted(summary.against);
     assert_eq!(clock.shown(over, &summary, None, 0, 230.0, AT + 1_005).position, DRAWN);
+    // A place heard before the press is not the player's answer to it.
+    let mut early = clock_drawn();
+    early.seek_asked(100.0, nonce(39), AT);
+    early.painted(summary.against, Some(sample), AT - 1);
+    assert_eq!(early.shown(over, &summary, None, 0, 230.0, AT + 1_005).position, 100.0);
     // A seek asked long ago is not waited on.
     let mut old = clock_drawn();
-    old.seek_asked(100.0, before.against, AT);
+    old.seek_asked(100.0, nonce(39), AT);
     assert_eq!(old.shown(over, &summary, None, 0, 230.0, AT + 10_000).position, DRAWN);
+}
+
+#[test]
+fn a_pause_after_a_seek_answered_stops_where_drawn_not_at_the_place_asked() {
+    // The seek is carried out and its Full painted; the clock runs on from the place asked.
+    // Then the phone pauses on its own, sending no place: the clock stops where it was drawn.
+    let (mut pc, mut phone) = steered(false);
+    let mut clock = WindowClock::default();
+    let seeked = seek_carried(&mut pc, &mut phone, &mut clock, 100.0, 41, AT);
+    clock.painted(seeked.against, None, 0);
+    clock.drew(seeked.player.position(AT + 3), AT + 3);
+    clock.drew(103.0, AT + 3_003);
+    let (view, summary, facts) = carried(&mut pc, &mut phone, Press::Play(false), AT + 3_010);
+    assert!(facts.sound.is_none());
+    clock.painted(summary.against, facts.sound, facts.heard_ms);
+    let over = summary.over_full(&view);
+    assert_eq!(over, SummaryOverFull::SameEntry);
+    assert_eq!(clock.shown(over, &summary, facts.sound, facts.heard_ms, 230.0, AT + 3_100),
+        ClockShown { position: 103.0, running: false });
+}
+
+#[test]
+fn a_seek_refused_stands_for_nothing() {
+    let (mut pc, mut phone) = steered(false);
+    let before = pc.view(AT).unwrap();
+    let mut clock = clock_drawn();
+    clock.seek_asked(100.0, nonce(42), AT);
+    // Another press's outcome is not this seek's.
+    clock.settled(&PressResult::Refused { peer: None, line: None, nonce: nonce(43), reason: PressFailure::Remote(Why::Late), announced: true }, Some(before.against));
+    let (view, summary, facts) = carried(&mut pc, &mut phone, Press::Play(false), AT);
+    let over = summary.over_full(&view);
+    assert_eq!(clock.shown(over, &summary, facts.sound, facts.heard_ms, 230.0, AT + 100).position, 100.0);
+    for refused in [
+        PressResult::Refused { peer: None, line: None, nonce: nonce(42), reason: PressFailure::Remote(Why::Late), announced: true },
+        PressResult::Refused { peer: None, line: None, nonce: nonce(42), reason: PressFailure::BeforeSend(PressRefusalReason::OlderView), announced: false },
+        PressResult::Replaced { nonce: nonce(42) },
+    ] {
+        let mut clock = clock_drawn();
+        clock.seek_asked(100.0, nonce(42), AT);
+        clock.settled(&refused, Some(before.against));
+        clock.painted(summary.against, facts.sound, facts.heard_ms);
+        assert_eq!(clock.shown(over, &summary, facts.sound, facts.heard_ms, 230.0, AT + 100),
+            ClockShown { position: DRAWN, running: false }, "{refused:?}");
+    }
+}
+
+#[test]
+fn a_song_restarted_after_a_seek_holds_where_drawn_not_at_the_place_asked() {
+    // The same song started again with no place yet (repeat-one there, or Previous): a
+    // version after the seek's answer, or a press here.
+    let restarting = SoundSample { status: SoundStatus::Starting, position_ms: None };
+    for pressed_here in [false, true] {
+        let (mut pc, mut phone) = steered(false);
+        let mut clock = WindowClock::default();
+        let seeked = seek_carried(&mut pc, &mut phone, &mut clock, 100.0, 44, AT);
+        clock.painted(seeked.against, None, 0);
+        clock.drew(104.0, AT + 4_000);
+        if pressed_here {
+            clock.pressed();
+        }
+        let (view, summary, _) = carried(&mut pc, &mut phone, Press::Play(false), AT + 4_010);
+        let again = SteeringSummary { playing: true, ..summary };
+        if !pressed_here {
+            clock.painted(again.against, Some(restarting), AT + 4_013);
+        }
+        let over = again.over_full(&view);
+        assert_eq!(over, SummaryOverFull::SameEntry);
+        assert_eq!(clock.shown(over, &again, Some(restarting), AT + 4_013, 230.0, AT + 4_100),
+            ClockShown { position: 104.0, running: false }, "pressed here: {pressed_here}");
+    }
 }
 
 #[test]

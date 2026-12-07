@@ -2524,6 +2524,59 @@ fn s39_same_version_sounding_brief_keeps_full_details_and_seek_evidence() {
     assert_eq!(answer(&reply), Some(LiveAnswer::Done));
 }
 
+/// C58 V8: in one-host mode as in steer mode a seek carried out moves the player's version on
+/// by one; the clock's seek stands until a version after its answer is painted, then not again.
+#[test]
+fn c58_a_seek_in_one_host_moves_the_version_by_one_and_stands_only_for_itself() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let act = host.host_here();
+    follower.word(Some((host.me(), act)), 0);
+    look(&mut follower, &mut host, 200);
+    let before = follower.device.view(NOW, &|_, _| true).unwrap();
+    let mut clock = WindowClock::default();
+    clock.drew(30.0, NOW);
+    let mut sent = follower.turn(NOW + 150, |device, turn|
+        device.press_on_player(Some(&before), Press::Seek(25.0), nonce(201), turn));
+    clock.seek_asked(25.0, nonce(201), NOW + 150);
+    let (id, command) = work(&host.receive_at(&pc(), take_send(&mut sent), NOW + 151));
+    assert_eq!(command, Command::Seek { to: 25.0 });
+    let mut reply = host.turn(NOW + 152, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+    assert_eq!(answer(&reply), Some(LiveAnswer::Done));
+    assert_eq!(host.against().at.generation, before.against.at.generation + 1, "the host's version");
+    let effects = follower.receive_at(&host.own.clone(), take_send(&mut reply), NOW + 153);
+    let results: Vec<_> = effects.iter().filter_map(PressResult::from_effect).collect();
+    assert!(results.iter().any(|result| matches!(result, PressResult::CarriedOut { id, .. } if id.nonce == nonce(201))), "{effects:?}");
+    for result in &results {
+        clock.settled(result, Some(before.against));
+    }
+    let summary = |against| SteeringSummary { peer: before.peer, against, title: String::new(), artist: String::new(), playing: false, entry: None };
+    // Until a later version is painted, the place asked stands in a window.
+    clock.painted(before.against, None, 0);
+    assert_eq!(clock.shown(SummaryOverFull::SameEntry, &summary(before.against), None, 0, 230.0, NOW + 160).position, 25.0);
+    // The player pauses there, sending no place, before the seek's Full is in (the follower
+    // asks for it with a look): the window stands where drawn, not at the place asked.
+    let mut early = clock.clone();
+    early.drew(26.0, NOW + 1_160);
+    let mut paused_there = before.against;
+    paused_there.at.generation += 2;
+    early.painted(paused_there, None, 0);
+    assert_eq!(early.shown(SummaryOverFull::SameEntry, &summary(paused_there), None, 0, 230.0, NOW + 1_200),
+        ClockShown { position: 26.0, running: false });
+    look_at(&mut follower, &mut host, 202, NOW + 200);
+    let after = follower.device.view(NOW + 200, &|_, _| true).unwrap();
+    assert_eq!(after.against.queue_number, before.against.queue_number);
+    assert_eq!(after.against.at.generation, before.against.at.generation + 1, "the follower's Full");
+    clock.painted(after.against, None, 0);
+    clock.drew(27.0, NOW + 2_200);
+    // A Pause there that sends no place, in a window within the seek's bound: where drawn.
+    let mut paused = after.against;
+    paused.at.generation += 1;
+    clock.painted(paused, None, 0);
+    assert_eq!(clock.shown(SummaryOverFull::SameEntry, &summary(paused), None, 0, 230.0, NOW + 2_300),
+        ClockShown { position: 27.0, running: false });
+}
+
 #[test]
 fn s39_a_waiting_seek_uses_the_latest_gesture_on_that_same_view() {
     let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);

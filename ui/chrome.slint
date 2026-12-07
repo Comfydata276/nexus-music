@@ -2035,15 +2035,19 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            // The song's column is as wide as the wider of its title and artist, never narrower
-            // than `song-min`: the line under them (the format, or the device and its status)
-            // is cut to the column, so its coming and going moves nothing, the heart least of
-            // all (C58 V6).
-            if Player.has-track: VerticalLayout {
+            // The song's column is as wide as the widest of its title, its artist and the line
+            // under them when that line is this PC's own (the format, or a wait), as it always
+            // was. While this PC follows another device the line is the device and its status
+            // instead: it never widens the column, the column is at least `song-min`, and the
+            // line is cut to the column, so its coming and going moves nothing, the heart least
+            // of all (C58 V6, V9).
+            if Player.has-track: song-column := VerticalLayout {
                 property <length> song-min: 150px;
+                property <bool> following: !now-format.own-line;
                 alignment: center;
                 spacing: 3px;
-                width: min(max(now-title.preferred-width, now-artist.preferred-width, self.song-min), max(60px, root.side - 56px - 14px - 14px - 32px - 8px));
+                width: min(max(now-title.preferred-width, now-artist.preferred-width, self.following ? self.song-min : 0px, own-measure.preferred-width),
+                    max(60px, root.side - 56px - 14px - 14px - 32px - 8px));
 
                 now-title := LinkText {
                     text: Player.track.title;
@@ -2078,11 +2082,19 @@ export component PlayerBar inherits Rectangle {
                     property <bool> show-link-line: Linked.no-strip || (Linked.held-reason != "" && Linked.trouble != "");
                     property <bool> steer-cue: !Linked.one-host && Linked.steering != "" && Linked.press-waiting;
                     property <color> ink: self.elsewhere ? Theme.accent-bright : self.waiting != "" ? Theme.muted : Player.lossless ? Theme.accent-bright : Theme.faint;
+                    // The line is this PC's own: its format or a wait, nothing of another device.
+                    property <bool> own-line: !self.elsewhere && Linked.ordinary-remote-sound == "" && Linked.steering == "";
+                    property <string> own-words: self.waiting != "" ? self.waiting : Player.format;
+                    // "<device> · <status>" whole when its measured width fits the column; else
+                    // the status alone, the useful part, cut only if even that does not fit
+                    // (C58 V6). The column's width never hangs on this line.
+                    property <bool> line-fits: line-measure.preferred-width <= song-column.width;
+                    property <string> device-words: self.line-fits || Linked.device-status == "" ? Linked.device-line : Linked.device-status;
                     text: self.elsewhere && Linked.held-reason != "" ? (self.show-link-line ? Linked.held-reason : "")
                         : Linked.ordinary-remote-sound != "" && Linked.transport-waiting != "" ? Linked.transport-waiting
-                        : self.elsewhere ? (self.show-link-line || Linked.remote-sound != "" ? Linked.device-line : "")
+                        : self.elsewhere ? (self.show-link-line || Linked.remote-sound != "" ? self.device-words : "")
                         : Linked.ordinary-remote-sound != "" ? Linked.ordinary-remote-sound
-                        : Linked.steering != "" ? (Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status) : self.waiting != "" ? self.waiting : Player.format;
+                        : Linked.steering != "" ? (Linked.steering-status == "" ? "Steering " + Linked.steering : Linked.steering-status) : self.own-words;
                     color: self.steer-cue ? transparent : self.ink;
                     opacity: self.elsewhere && Linked.dimmed ? 0.5 : 1;
                     font-size: 11px;
@@ -2090,7 +2102,29 @@ export component PlayerBar inherits Rectangle {
                     max-height: self.elsewhere ? 14px : 26px;
                     wrap: Linked.steering != "" ? word-wrap : no-wrap;
                     overflow: elide;
-                    accessible-label: self.steer-cue ? Linked.remote-sound : self.elsewhere || Linked.steering != "" ? self.text : self.waiting != "" ? self.waiting : "Audio format: " + Player.format;
+                    // The status shown alone is read out with its device.
+                    accessible-label: self.steer-cue ? Linked.remote-sound
+                        : self.elsewhere && Linked.device-status != "" && self.text == Linked.device-status ? Linked.device-line
+                        : self.elsewhere || Linked.steering != "" ? self.text : self.waiting != "" ? self.waiting : "Audio format: " + Player.format;
+
+                    // Unseen measures, laying out nothing: the whole device line, and the line
+                    // when it is this PC's own (its width is the column's, as it always was).
+                    line-measure := Text {
+                        visible: false;
+                        text: Linked.device-line;
+                        font-size: now-format.font-size;
+                        font-weight: now-format.font-weight;
+                        wrap: no-wrap;
+                        overflow: elide;
+                    }
+                    own-measure := Text {
+                        visible: false;
+                        text: now-format.own-line ? now-format.own-words : "";
+                        font-size: now-format.font-size;
+                        font-weight: now-format.font-weight;
+                        wrap: no-wrap;
+                        overflow: elide;
+                    }
 
                     // The normal text still sizes the bar. Lay the one-line
                     // cue over its space without changing its wrapping.
