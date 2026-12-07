@@ -1,13 +1,15 @@
 """The one command: from nothing to one page of results, unattended. See walks/README.md.
 
-    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all] [--break <fault>]...
+    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car] [--break <fault>]...
 
 Brings up the stand-in servers, the Windows copy and (for any set but a Windows-only local
 one) the phone; waits until each is truly ready (signed in, its own copy of the library whole,
 linked), each with a deadline; runs the checks; writes `report.md` (one row per check) in a
 new folder under <walks dir>/runs/; tears everything down, after a failure or an interrupt
-too. Exit 0 only if every check passed; 1 if any failed or could not run; 2 for a wrong
-command; 3 if it could not start (no emulator slot, no image, no exe)."""
+too. Exit 0 only if every check passed (a RECORD row counts as no failure); 1 if any failed or
+could not run; 2 for a wrong command; 3 if it could not start (no emulator slot, an input
+missing: every missing input is named at once, before anything starts); 5 if the emulator image
+it would use is held by another walk or container (one line names both)."""
 import argparse
 import os
 import signal
@@ -22,6 +24,8 @@ from checks.linking_more import linking_more_checks
 from checks.presses import presses_checks
 from checks.local import phone_checks, windows_checks
 from checks.recap import recap_checks
+from checks.car import car_checks
+from image import HELD, Held, ImageLock, emulator_cache
 from config import PC_NAME, PEOPLE, Run
 from breaks import BREAKS, put_in, scoped, take_out_all
 from walk import Walk, page, until
@@ -34,12 +38,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/run", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", required=True, type=Path, help="the Windows portable exe to walk")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
-    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap"], dest="which")
+    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap", "car"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
                         help="break the rig on purpose, to show the checks can fail")
     parser.add_argument("--server-image", default="", help="the Nexus backend image (default: built from this commit)")
     parser.add_argument("--phone-repo", type=Path, default=Path(os.environ.get("NEXUS_PHONE_REPO", "")),
                         help="the phone repository (its walks/ drives the phone); or NEXUS_PHONE_REPO")
+    parser.add_argument("--probe", type=Path, help="the car probe APK (car set; default: the phone repository's "
+                        "tools/carprobe build, or NEXUS_CAR_PROBE)")
     parser.add_argument("--no-phone", action="store_true", help="local set: Windows only")
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end (for looking)")
     parser.add_argument("--only", default="", help="only these checks of the set, in the set's order (L13,L14,L16)")
@@ -48,22 +54,32 @@ def main(argv=None):
     only = {c.strip() for c in args.only.split(",") if c.strip()}
 
     run = Run(server_image=args.server_image)
-    use_phone = args.which in ("linking", "presses", "all") or (args.which == "local" and not args.no_phone)
+    use_phone = args.which in ("linking", "presses", "all", "car") or (args.which == "local" and not args.no_phone)
     if use_phone and not args.apk:
         parser.error("--apk is needed for this set (or --set local --no-phone)")
-    for path in [args.windows] + ([args.apk] if use_phone else []):
-        if not path.is_file():
-            return say_and_exit(f"no such file: {path}", 3)
+    missing = preflight(args, run, use_phone)
+    if missing:
+        # Every input that is missing, in one go, before anything has started (D).
+        print("walk: not started; these are needed first:", file=sys.stderr)
+        for line in missing:
+            print(f"walk:   - {line}", file=sys.stderr)
+        return 3
+    lock = None
     if use_phone:
-        phone_walks = args.phone_repo / "walks"
-        if not (phone_walks / "phone.py").is_file():
-            return say_and_exit("the phone repository's walks/ is needed: give --phone-repo or NEXUS_PHONE_REPO", 3)
-        sys.path.insert(0, str(phone_walks))
+        sys.path.insert(0, str(args.phone_repo / "walks"))
         emulators = [n for n in rig.sh("docker", "ps", "--format", "{{.Names}}").stdout.split()
                      if n.startswith("nexus-emu-") and n != f"nexus-emu-{run.slice}-phone"]
         if len(emulators) >= 2:
             return say_and_exit(f"two emulators are running already ({', '.join(emulators)}); "
                                 "at most two on this machine. Not started.", 3)
+        # The image this walk's emulator would start from: held by another walk or container,
+        # stop now, in one line (C). Held for the whole run, so nothing starts on it meanwhile.
+        try:
+            lock = ImageLock(emulator_cache(run)).take(
+                f"walks/run --set {args.which} (slice {run.slice}, ports {run.base})", f"nexus-emu-{run.slice}-phone")
+        except Held as why:
+            return say_and_exit(str(why) + ". Give this walk its own NEXUS_ANDROID_CACHE (walks/README.md, "
+                                "'A second walk beside another').", HELD)
 
     out = run.root / "runs" / time.strftime("%Y%m%d-%H%M%S")
     out.mkdir(parents=True)
@@ -99,6 +115,8 @@ def main(argv=None):
             sets.append(presses_checks(w))
         if args.which == "recap":
             sets.append(recap_checks(w))
+        if args.which == "car":
+            sets.append(car_checks(w))
         for checks in sets:
             checks = [c for c in checks if not only or c[0] in only]
             for turn in range(1, max(1, args.repeat) + 1):
@@ -134,12 +152,16 @@ def main(argv=None):
             note.append("Left running (--keep): tear down with `walks/run --down`.")
         else:
             tear_down(w, run, use_phone, args)
+        if lock is not None:
+            lock.release()
         lap("tear-down")
     passed = sum(r.status == "PASS" for r in w.results)
     failed = sum(r.status == "FAIL" for r in w.results)
     rig_rows = sum(r.rig for r in w.results)
     not_run = sum(r.status == "NOT RUN" and not r.rig for r in w.results)
-    summary = (f"{passed} passed, {failed} failed, {not_run} not run, {rig_rows} rig, of {len(w.results)} checks"
+    recorded = sum(r.status == "RECORD" for r in w.results)
+    summary = (f"{passed} passed, {failed} failed, {not_run} not run, {rig_rows} rig, {recorded} recorded, "
+               f"of {len(w.results)} checks"
                f" — {args.which} set, Windows {args.windows.name}" + (f", phone {args.apk.name}" if use_phone else "")
                + (f"; broken on purpose: {', '.join(args.breaks)}" if args.breaks else "")
                + (f"; only {args.only}" if only else "") + (f", {args.repeat} times" if args.repeat > 1 else ""))
@@ -148,7 +170,54 @@ def main(argv=None):
     faults = [f"Broken on purpose: {name}: {BREAKS[name].what}" for name in args.breaks]
     report = page(out, w.results, "Walk " + out.name, summary, times, gates + faults + note)
     say(f"walk: {summary}\nwalk: {report}")
-    return 0 if w.results and passed == len(w.results) else 1
+    return 0 if w.results and passed + recorded == len(w.results) else 1
+
+
+def preflight(args, run, use_phone):
+    """Every input this run needs that is missing, as plain lines (none: all there)."""
+    import subprocess
+    missing = []
+    if not args.windows.is_file():
+        missing.append(f"the Windows exe: no such file {args.windows}")
+    if use_phone and args.apk and not args.apk.is_file():
+        missing.append(f"the phone APK: no such file {args.apk}")
+    phone_walks = args.phone_repo / "walks" if str(args.phone_repo) not in ("", ".") else None
+    if use_phone and (phone_walks is None or not (phone_walks / "phone.py").is_file()):
+        missing.append("the phone repository (its walks/ drives the phone): give --phone-repo <dir> or set "
+                       "NEXUS_PHONE_REPO" + (f" ({args.phone_repo} has no walks/phone.py)" if phone_walks else ""))
+    if args.which == "car":
+        if phone_walks is not None and (phone_walks / "phone.py").is_file() and not (phone_walks / "car.py").is_file():
+            missing.append(f"the car driver: {phone_walks / 'car.py'} is not there (a phone repository from before "
+                           "the car set)")
+        probe = car_probe(args)
+        if probe is None or not probe.is_file():
+            missing.append("the car probe APK: give --probe <apk> or NEXUS_CAR_PROBE, or build it in the phone "
+                           "repository (scripts/dx ./gradlew --no-daemon -p tools :carprobe:assembleDebug, through "
+                           "build-turn)" + (f"; {probe} is not there" if probe else ""))
+    if not args.server_image:
+        head = subprocess.run(["git", "-C", str(rig.KIT), "rev-parse", "--short=7", "HEAD"], capture_output=True, text=True)
+        if head.returncode:
+            missing.append(f"the backend image: give --server-image <image> (this kit, {rig.KIT.parent}, is not in a "
+                           "git checkout, so no image can be named from its commit)")
+        else:
+            args.server_image = f"nexus-music-server:build-{head.stdout.strip()}"
+            run.server_image = args.server_image
+    if args.server_image and subprocess.run(["docker", "image", "inspect", args.server_image],
+                                            capture_output=True).returncode:
+        missing.append(f"the backend image {args.server_image} is not on this machine (build it through build-turn: "
+                       "docker build -f server/Dockerfile -t <image> .)")
+    return missing
+
+
+def car_probe(args):
+    """The car probe APK: --probe, NEXUS_CAR_PROBE, or the phone repository's own build."""
+    if args.probe:
+        return args.probe
+    if os.environ.get("NEXUS_CAR_PROBE"):
+        return Path(os.environ["NEXUS_CAR_PROBE"])
+    if str(args.phone_repo) in ("", "."):
+        return None
+    return args.phone_repo / "tools" / "carprobe" / "build" / "outputs" / "apk" / "debug" / "carprobe-debug.apk"
 
 
 def bring_up(w, run, args, use_phone, out):
@@ -157,6 +226,9 @@ def bring_up(w, run, args, use_phone, out):
     if w.gates["servers"] is not None:
         return
     w.song_ids = rig.song_ids(run)
+    if args.which == "car":
+        # Liked songs and a playlist on the server before either app signs in.
+        w.gate("car-library", lambda: setattr(w, "car_library", rig.car_library(run)))
     put_in(w, args, "start")                    # after rig.up, which makes the controls afresh
 
     w.pc = Windows(run, args.windows)
@@ -174,8 +246,22 @@ def bring_up(w, run, args, use_phone, out):
         w.phone = Phone(run.slice)
         if w.gate("emulator", lambda: emulator(args.phone_repo, run, "up")):
             w.gate("phone", lambda: phone_ready(w, args.apk, "no-wait" in args.breaks))
-            if args.which in ("linking", "presses", "all") and w.gates.get("pc") is None and w.gates.get("phone") is None:
+            if args.which in ("linking", "presses", "all", "car") and w.gates.get("pc") is None and w.gates.get("phone") is None:
                 w.gate("linked", lambda: linked(w))
+            if args.which == "car" and w.gates.get("phone") is None:
+                w.gate("car", lambda: car_ready(w, args))
+
+
+def car_ready(w, args):
+    """The car probe installed and trusted as Android Auto is, and the phone told a car is
+    plugged in (Android Auto's car-connection provider: projecting)."""
+    from car import Car
+    if w.gates.get("car-library") is not None:
+        return "the server's Liked songs and playlist were not made: " + w.gates["car-library"]
+    w.car = Car(w.phone, car_probe(args))
+    w.car.install()
+    w.car.connected(True)
+    return None
 
 
 def windows_ready(pc, no_wait, recap="accept"):

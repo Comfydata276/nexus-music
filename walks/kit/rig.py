@@ -193,7 +193,7 @@ def tls_answers(run, port):
 def subsonic(run, method, **params):
     from urllib.parse import urlencode
     user, password = PEOPLE["wren"]["music"]
-    query = urlencode(dict(u=user, p=password, v="1.16.1", c="walk", f="json", **params))
+    query = urlencode(dict(u=user, p=password, v="1.16.1", c="walk", f="json", **params), doseq=True)
     answer = json.loads(get(f"http://127.0.0.1:{run.navidrome}/rest/{method}?{query}"))["subsonic-response"]
     if answer.get("status") != "ok":
         raise RigError(f"{method}: {answer.get('error')}")
@@ -210,6 +210,26 @@ def song_ids(run):
     """Title -> Navidrome id, for every song of the walk library."""
     found = subsonic(run, "search3", query="", songCount=500, albumCount=0, artistCount=0)
     return {song["title"]: song["id"] for song in found["searchResult3"].get("song", [])}
+
+
+# The car set's lists on the server (checks/car.py): Liked songs, and a playlist in an order of
+# its own (not by title, not by album), so that an order chosen in the car shows.
+CAR_LIKED = ["Hour Two", "Copper Four", "Glass Lantern"]
+CAR_PLAYLIST = ("Night Drive", ["Copper Three", "Hour Two", "Glass Meadow", "Copper One", "Hour Four"])
+
+
+def car_library(run):
+    """Stars CAR_LIKED and makes the playlist, as Wren (the music login both apps use); returns
+    the playlist's id and the albums' ids by name."""
+    ids = song_ids(run)
+    for title in CAR_LIKED:
+        subsonic(run, "star", id=ids[title])
+    name, titles = CAR_PLAYLIST
+    subsonic(run, "createPlaylist", name=name, songId=[ids[t] for t in titles])
+    found = subsonic(run, "getPlaylists")["playlists"].get("playlist", [])
+    playlist = next(p["id"] for p in found if p["name"] == name)
+    albums = subsonic(run, "getAlbumList2", type="alphabeticalByName", size=50)["albumList2"].get("album", [])
+    return {"playlist": playlist, "albums": {a["name"]: a["id"] for a in albums}}
 
 
 def accounts(run, setup_output):

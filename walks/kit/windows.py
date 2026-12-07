@@ -129,6 +129,16 @@ class Sound(threading.Thread):
         return titles.pop()
 
 
+def until_true(test, seconds, step=0.3):
+    end = time.monotonic() + seconds
+    while True:
+        if test():
+            return True
+        if time.monotonic() > end:
+            return False
+        time.sleep(step)
+
+
 class Windows:
     """One copy of the Windows app."""
 
@@ -247,14 +257,26 @@ class Windows:
 
     PLACE = (4, 30)      # where Wine puts the window at start; every position the kit uses assumes it
 
+    def window(self):
+        """The app's main window: (id, x, y, width, height), or None. Found by its class (Wine
+        names it after the exe, `app.exe` here), the largest such window: never by its title,
+        which is the song's while one plays ("Hour One - Slow Signal")."""
+        said = self.cmd("bash", "-c", "for w in $(xdotool search --onlyvisible --class '^app\\.exe$'); do "
+                        "xdotool getwindowgeometry --shell $w; echo; done", check=False).stdout.decode()
+        found = []
+        for block in said.split("\n\n"):
+            place = dict(line.split("=", 1) for line in block.split() if "=" in line)
+            if place.get("WINDOW") and place.get("WIDTH"):
+                found.append((place["WINDOW"], int(place["X"]), int(place["Y"]), int(place["WIDTH"]), int(place["HEIGHT"])))
+        return max(found, key=lambda f: f[3] * f[4]) if found else None
+
     def pin(self):
         """Puts the window back where it starts if it has moved (once seen 30 px lower, which
         made every click miss), and says so in the steps."""
-        said = self.cmd("bash", "-c", "xdotool search --name '^Nexus Music$' getwindowgeometry --shell %1",
-                        check=False).stdout.decode()
-        place = dict(line.split("=", 1) for line in said.split() if "=" in line)
-        if not place.get("X"):
+        found = self.window()
+        if not found:
             return
+        place = dict(WINDOW=found[0], X=found[1], Y=found[2])
         at = (int(place["X"]), int(place["Y"]))
         if at != self.PLACE:
             self.note(f"(the window had moved to {at[0]},{at[1]}: put back at {self.PLACE[0]},{self.PLACE[1]})")
@@ -431,9 +453,18 @@ class Windows:
         return " ".join(w[4] for w in sorted(words, key=lambda w: w[0])).strip()
 
     def resize(self, width, height):
-        """The window's size, as a person drags it (its place kept)."""
+        """The window's size, as a person drags it (its place kept). Checked afterwards: a size
+        that did not take is the kit's failure, said, never a picture at the wrong size."""
+        found = self.window()
+        if not found:
+            raise WindowsError("no Windows window to resize")
         self.note(f"window size {width}x{height}")
-        self.cmd("bash", "-c", f"xdotool search --name '^Nexus Music$' windowsize %1 {width} {height}", check=False)
+        self.cmd("xdotool", "windowsize", found[0], str(width), str(height), check=False)
+        size = until_true(lambda: (now := self.window()) and (now[3], now[4]) == (width, height), 5)
+        if not size:
+            now = self.window()
+            raise WindowsError(f"the window did not take the size {width}x{height} (it is {now[3]}x{now[4]})" if now
+                               else "the window went while being resized")
         time.sleep(1.5)
 
     def attach(self):

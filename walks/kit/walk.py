@@ -3,8 +3,9 @@ its evidence is), the readiness gates it needs, and waiting with a deadline.
 
 A check is a function that does what a person would and returns one line of what it saw. It
 says FAIL by raising `Fail`; it says NOT RUN by raising `NotRun` (something it needs before
-its press was not so: that is never a pass). A gate that was not reached makes every check
-that needs it NOT RUN, with the gate's own reason."""
+its press was not so: that is never a pass); a check that only writes down what happens (what is
+right there is not known yet) ends by raising `Record`: RECORD, counted apart, never a failure.
+A gate that was not reached makes every check that needs it NOT RUN, with the gate's own reason."""
 import json
 import time
 import traceback
@@ -18,6 +19,10 @@ class Fail(Exception):
 
 class NotRun(Exception):
     pass
+
+
+class Record(Exception):
+    """What was seen, kept as a record: no verdict either way."""
 
 
 @dataclass
@@ -37,6 +42,8 @@ class Walk:
     run: object = None              # config.Run
     pc: object = None               # windows.Windows
     phone: object = None            # the phone repository's walks/phone.Phone
+    car: object = None              # the phone repository's walks/car.Car (the car set)
+    car_library: dict = None        # the car set's lists on the server (rig.car_library)
     gates: dict = field(default_factory=dict)    # name -> None (reached) or the reason it was not
     results: list = field(default_factory=list)
     breaks: tuple = ()
@@ -86,6 +93,8 @@ class Walk:
                 result.status, result.seen = "FAIL", str(why)
             except NotRun as why:
                 result.status, result.seen = "NOT RUN", str(why)
+            except Record as what:
+                result.status, result.seen = "RECORD", str(what)
             except Exception as error:  # noqa: BLE001 - the driver failed: the check did not run
                 result.status, result.seen = "NOT RUN", f"the kit could not do it: {type(error).__name__}: {error}"
                 (folder / "traceback.txt").write_text(traceback.format_exc())
@@ -159,7 +168,7 @@ class Walk:
             rows = [f"{t - begun:7.2f} {frames:6d} {level:.4f} {hz or 0:6.1f}"
                     for t, frames, level, hz in list(sound.samples) if t >= begun - 1]
             (folder / "pc-sound.txt").write_text("seconds frames level hertz\n" + "\n".join(rows) + "\n")
-        if result.status != "PASS":
+        if result.status not in ("PASS", "RECORD"):
             for label, device in (("pc", self.pc), ("phone", self.phone)):
                 try:
                     if device is not None and device.running():

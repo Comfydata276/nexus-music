@@ -5,9 +5,9 @@ machine, and one command that runs a set of checks unattended and writes one pag
 It replaces the per-experiment copies (X13 to X16) that each walk used to make afresh.
 
 ```
-walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap] [--break <fault>]...
+walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car] [--break <fault>]...
 walks/run --down          # tear down anything a --keep run left behind
-walks/line [--windows <commit>] [--phone <commit>]   # build both lines' heads as a beta, run all
+walks/line [--windows <commit>] [--phone <commit>] [--set everything|...]   # build both heads, run every set
 walks/faults --windows <exe> --apk <apk>             # every fault case; a table of what each did
 ```
 
@@ -37,8 +37,16 @@ GitHub's API are all stand-ins or refusals on 127.0.0.1, under made-up names
 6. **Tear-down**, also after a failure, Ctrl+C, SIGTERM or SIGHUP: the Windows container, the
    emulator, the units, the containers, the volumes, the Wine copy and the controls.
 
-Exit status: 0 every check passed; 1 any failed or could not run; 2 wrong command; 3 could not
-start (two emulators already up on the machine, image or file missing).
+Exit status: 0 every check passed (a RECORD row, which only writes down what happened, is no
+failure); 1 any failed or could not run; 2 wrong command; 3 could not start (two emulators
+already up on the machine, or inputs missing: every missing one is named at once, before anything
+starts); 5 the emulator image it would use is held (by another walk, `walks/line`, or any running
+container using that image folder): one line names the image and the holder, and nothing starts.
+
+Run from a folder that is not a git checkout (an archive of `walks/`, as the nightly's launcher
+is), the backend image cannot be named from a commit: give `--server-image`, and the phone
+repository with `--phone-repo` or `NEXUS_PHONE_REPO`. Without them the run names both, together,
+and starts nothing.
 
 ## Options
 
@@ -46,10 +54,11 @@ start (two emulators already up on the machine, image or file missing).
 |---|---|
 | `--windows <exe>` | the portable exe to walk (required) |
 | `--apk <apk>` | the phone app; needed for `linking` and for the phone half of `local` |
-| `--set local\|linking\|presses\|all\|recap` | which checks (default `all`; `presses` is not in `all`; `recap` is Windows only and not in `all`) |
+| `--set local\|linking\|presses\|all\|recap\|car` | which checks (default `all`; `presses`, `recap` (Windows only) and `car` are not in `all`; `walks/line`'s `everything` runs them all) |
 | `--no-phone` | Windows only (the `local` set's W checks) |
 | `--only <ids>` | run only these checks of the set, e.g. `--only R0,R8` |
 | `--break <fault>` | break the thing under test on purpose (repeatable; see below) |
+| `--probe <apk>` | the car probe for the `car` set (or `NEXUS_CAR_PROBE`; default the phone repository's own build, `tools/carprobe/build/outputs/apk/debug/carprobe-debug.apk`) |
 | `--server-image <image>` | backend image (default `nexus-music-server:build-<commit>`; it is never built here: build through the queue, `build-turn`) |
 | `--phone-repo <dir>` | the phone repository (or `NEXUS_PHONE_REPO`) |
 | `--keep` | leave everything running for a look; `walks/run --down` clears it |
@@ -76,10 +85,14 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   phone's Songs page; remove from queue; seek after next; an offline phone; a frozen PC and
   what the phone offers; the phone linking while the PC already plays ("Playing on Porch" within
   15 s, screenshot kept); sign out and in; the PC closed.
-- **presses** (the phone's P70, core's C50; one-host builds): R0, the kit's own check that a
-  written tap lands (it opens the queue); R1 to R6, Next, Next and Next then
-  Pause on the phone's Now Playing with the two fingers going down 60, 150 and 300 ms apart,
-  five trials each; R7, a Next held across a song change made on the PC; R8, a queue row tapped
+- **presses** (the phone's P70, core's C50 and its quick-press rule C52; one-host builds): R0,
+  the kit's own check that a written tap lands (it opens the queue); R1 to R6, Next, Next and
+  Next then Pause on the phone's Now Playing with the two fingers going down 60, 150 and 300 ms
+  apart, five trials each. Every press counts at every spacing: a trial passes only if Next,
+  Next skipped two songs (with the PC sounding) or Next then Pause paused on the next song, and
+  the phone said nothing; a second press refused, merged or lost fails the trial (one song
+  skipped, or still playing), at 60 ms as at 300 ms (shown on 7 Dec against the phone build
+  24a43a94, whose core still refused a second press at 60 ms: R1 and R4 FAIL); R7, a Next held across a song change made on the PC; R8, a queue row tapped
   during a chain (the PC's answers held by `hold-pc-up`). The touches are written to the
   phone's main touchscreen device by the phone repo's tapper (`walks/tapper/tapper.c`, built
   with the NDK by `taps_apart` in its `walks/phone.py`), one process keeping the waits, so the
@@ -97,6 +110,25 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   first: one press with the backend paused (calls hang to their deadlines), which must end in
   words within the 60 s hold, with nothing accepted 20 s after the backend is back. Fault:
   `recap-accept-lost` (the clicks on Accept never arrive: R1 and R2 fail).
+
+- **car** (the phone as Android Auto sees it; C1 to C7): the phone repository's car probe
+  (`tools/carprobe`, driven by its `walks/car.py`), a separate app that connects to the phone
+  app's media service as Android Auto does, trusted as it is, with the car-connection provider
+  saying a car is plugged in. The phone's screen is off and the app not in front. The server
+  holds Liked songs (3) and the playlist Night Drive for it. C1: with the app not running, the
+  car's tabs, Home (Liked songs, the albums under Recently added) and Playlists within 10 s.
+  C2 (P73): the music server paused as the car connects and held 45 s, Home kept open: Home
+  first shows only what is on the phone, then the server's lists by themselves within 20 s of
+  its return, the screen still asleep. C3: a song chosen in Night Drive plays on the phone;
+  the car's Next and Pause. C4: the "Order: ..." row at the top of Night Drive and of Liked
+  songs; choosing it and Title makes Play all go by title (put back afterwards). C5: Glasswork
+  downloaded; the server out of reach for the whole check and the app not running as the car
+  connects: Downloads lists it, Home lists it and no album with nothing to play, a downloaded
+  song plays. C7: the car's search, online and (server out of reach) from the phone. C6 is a
+  **record**, not a pass or fail: the PC playing and the phone following, what the car shows
+  and what its Play and Next do. Verdicts: the lists the car was given (with the phone's clock
+  on every load of a folder it keeps open), the phone's media session and `dumpsys audio`, the
+  music gate's `music.log`. About ten minutes.
 
 Verdicts come from what an app cannot fake by drawing: Windows' **sound** (Wine's ALSA output
 is written to a file; each walk song's tone names it, its level gives the volume), its saved
@@ -116,6 +148,12 @@ tap, garbled typing, or a press let through while the sender's frames are held).
 kind shows a check judges what the app did, not what the kit pressed. Every fault in force is
 written into the evidence of each check it touched and on the page.
 
+The car set's faults: `car-liked-gone` (C1: the server's Liked songs emptied before sign-in),
+`car-next-lost` (C3), `car-order-lost` (C4: the choice of Title never arrives),
+`car-picks-undownloaded` (C5: the chosen downloaded song arrives as one not downloaded) and
+`car-search-garbled` (C7). C2's own proof is a build: it fails on the phone build before P73
+(33656420) and passes on bfde860b.
+
 `walks/faults` runs every case (eight runs, faults grouped so they do not meet) and writes
 `<walks dir>/faults/<time>/faults.md`: check, fault, result, expected, as expected?. Exit 0
 only if every row is as expected.
@@ -127,13 +165,29 @@ only if every row is as expected.
 (or the commits given), builds them as a beta is built with one-host linking on (Windows
 `scripts/package-windows --one-host`; the APK `assembleRelease -PnexusChannel=beta
 -PnexusOneHost=true`, signed with a throwaway debug key it makes itself, never the release key),
-builds the backend image from the Windows commit, runs the full set with each commit's own kit
-(`--own-kit` uses this checkout's), writes `<windows8>-<phone8>.md` there and appends one line
-to the build board. Builds go through `build-turn` (slice `walks`) and are kept per commit; a
+builds the backend image from the Windows commit, and the car probe from the phone kit's
+`tools/carprobe` (kept per digest of its sources), runs the sets with each commit's own kit
+(`--own-kit` uses this checkout's and `NEXUS_PHONE_REPO`'s), writes `<windows8>-<phone8>.md` there
+and appends one line to the build board. `--set` takes `local`, `linking`, `all`, `presses`,
+`recap`, `car` or `everything` (the default: `all`, `presses`, `car`, `recap`, one after another,
+the emulator kept from set to set and stopped before `recap`); the page has a table of each
+set's counts and the total, each set's own page under it, and a set that could not run says why
+in one line (as does the board line). `everything` takes about an hour with the builds reused. Builds go through `build-turn` (slice `walks`) and are kept per commit; a
 second run on the same commits builds nothing. Safe with no one watching: one run at a time (a
 lock), all waiting inside, a free emulator slot waited for up to `--slot-wait` minutes (then
 "NOT RUN: no emulator slot", never a fail), less than 25 GB free refused, everything torn down
-on any exit. Exit 0 all passed; 1 a check failed or did not run; 4 nothing ran.
+on any exit. It also holds its emulator image (`<line dir>/emulator`, the lock file
+`.walks-image.lock`) for the whole run, with who holds it written in it: any other walk pointed
+at that image stops at once and says so. Exit 0 all passed; 1 a check failed or did not run; 4
+nothing ran.
+
+**A second walk beside another** (the nightly, or an engineer's): give it its own image folder
+(`NEXUS_ANDROID_CACHE=<a folder of yours>`; `walks/emulator up` links it to the shared SDK),
+its own ports (`NEXUS_WALK_PORTS`, 100 apart from the others; `NEXUS_EMU_PORT`, an even port
+5554 to 5584 not in use), its own run folder (`NEXUS_WALKS_DIR`) and its own `NEXUS_SLICE`. A
+new image folder costs 1.2 GB of disk after its first boot and that first boot about 65 s
+(measured 7 Dec; later boots reuse it), and the emulator holds about 2.3 GB of memory while up.
+Two walks on one image folder cannot both run: the kit refuses the second (exit 5).
 
 A run killed outright (SIGKILL) cannot tear down: `walks/run --down` clears what it left.
 
@@ -162,12 +216,15 @@ walks/kit/
   live.py                  what the live line's frames say (positions, ready)
   line.py, faults.py       walks/line and walks/faults
   checks/presses.py        R0-R8 (presses in a row)
+  checks/car.py            C1-C7 (the car, through the phone repository's car probe)
+  image.py                 who holds an emulator image (the lock and the containers using it)
   standins/tap.py          live-line tap, holds and refusals         (X15 live-tap.py)
   standins/gate.py         music gate, holds and 404s                (X15 hold-relay.py, hold-lookup.py)
   standins/pacer.py        TLS records one at a time to Wine         (new; X16's finding)
 ```
 
-The phone driver and the emulator bring-up live in the phone repository's `walks/`.
+The phone driver, the car driver (`walks/car.py`) and the emulator bring-up live in the phone
+repository's `walks/`; the car probe in its `tools/carprobe`.
 
 ## Wine quirks the kit handles
 
@@ -196,15 +253,21 @@ The phone driver and the emulator bring-up live in the phone repository's `walks
 
 - **The window now and then sits 30 px lower than where Wine put it.** Every position the kit
   clicks assumes (4,30), so the driver moves it back before each screen read (and says so).
+- **The window's title is the song's while one plays** ("Hour One - Slow Signal"). The kit
+  finds the window by its class (Wine names it after the exe: `app.exe`), never by its title,
+  and a resize is checked afterwards (a size that did not take is said, never a picture at the
+  wrong size).
 
 After every run Windows' own logs (`wine.log`, the profile's `data/` logs) are copied into
 `evidence/windows/`.
 
 ## Not covered (still a walk by an agent)
 
-Real Windows (not Wine), a real phone and Android Auto, sound quality, two PCs, offline and
-downloads, requests (Lidarr), jams, first-run screens, small window sizes, and anything that
-needs looking at a picture to judge.
+Real Windows (not Wine), a real phone, a real head unit and Android Auto itself (the car set
+stands in with the car probe: what the car is given and what the phone does, not how a head unit
+draws it), sound quality, two PCs, downloads beyond one album, requests (Lidarr), jams,
+first-run screens, small window sizes (beyond the recap pictures), and anything that needs
+looking at a picture to judge.
 
 ## House rules it keeps
 

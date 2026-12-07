@@ -186,6 +186,35 @@ def front_frames(whole):
     return change
 
 
+def car_step(match, to="drop"):
+    """A step of the car probe (walks/car.py's hook) that never reaches the app (`to` "drop"), or
+    reaches it as another step (`to` a function of the walk giving the step). `match`: the
+    step's start (e.g. "next", "find:copper")."""
+    def apply(w, args):
+        def hook(kind, step):
+            if not step.startswith(match):
+                return None
+            return "drop" if to == "drop" else to(w)
+        w.car.hook = hook
+
+    def undo(w, args):
+        if getattr(w, "car", None) is not None:
+            w.car.hook = None
+    return apply, undo
+
+
+def unstar_liked(w, args):
+    import rig
+    ids = rig.song_ids(w.run)
+    for title in rig.CAR_LIKED:
+        rig.subsonic(w.run, "unstar", id=ids[title])
+
+
+def an_undownloaded_song(w):
+    """Hour One, chosen as from Long Hours' list (as a car still showing an older list would)."""
+    return f"media:track/0/{w.song_ids['Hour One']}/album/{w.car_library['albums']['Long Hours']}"
+
+
 def missing_song(w, args):
     control(f"refuse-{w.song_ids['Hour One']}")[0](w, args)
 
@@ -265,6 +294,18 @@ BREAKS = {
                          *press("phone", "tap", "Remove from queue")),
     "link-down-held": Break("L31: what the PC tells the phone is held back while the phone links", ("L31",),
                             {"L31": "FAIL"}, *control("hold-phone-down"), armed=True),
+    # -- the car set (checks/car.py) ------------------------------------------------------
+    "car-liked-gone": Break("C1: before the phone signs in, the server's Liked songs are emptied (unstarred): "
+                            "Home's Liked songs is not the 3 songs C1 expects", "start", {"C1": "FAIL"},
+                            unstar_liked),
+    "car-next-lost": Break("C3: the car's Next never reaches the app", ("C3",), {"C3": "FAIL"}, *car_step("next")),
+    "car-order-lost": Break("C4: the car's choice of Title in the order row never reaches the app", ("C4",),
+                            {"C4": "FAIL"}, *car_step("open:order/")),
+    "car-picks-undownloaded": Break("C5: the car's choice of a downloaded song reaches the app as Hour One (not "
+                                    "downloaded), as from an older list", ("C5",), {"C5": "FAIL"},
+                                    *car_step("choose:downloads-album/", an_undownloaded_song)),
+    "car-search-garbled": Break("C7: the car's search words reach the app as other letters", ("C7",),
+                                {"C7": "FAIL"}, *car_step("find:copper", lambda w: "find:qzxv")),
     "close-unheard": Break("L29: what reaches the phone is held back while the PC closes", ("L29",), {"L29": "FAIL"},
                            *control("hold-phone-down")),
 }
