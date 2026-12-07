@@ -134,15 +134,12 @@ fn reframe() {
 /// The id `on_message` watches the window under.
 const SUBCLASS: usize = 0x4e46;
 
-/// Stops watching the window's messages, as the app ends and before the window is destroyed
-/// (C55): nothing of the app's runs for the messages of its destruction.
-pub fn uninstall() {
+/// Stops watching the window's messages, as the app ends and before the controller (and with
+/// it the window) is let go (C55): nothing of the app's runs for a message the window gets
+/// after this. Says whether the watching was taken off (false if it was never on).
+pub fn uninstall() -> bool {
     let hwnd = HWND(WINDOW.replace(0) as *mut _);
-    if !hwnd.is_invalid() {
-        unsafe {
-            let _ = RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS);
-        }
-    }
+    !hwnd.is_invalid() && unsafe { RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS) }.as_bool()
 }
 
 /// Starts watching the window's messages. Returns false if that wasn't possible, in which
@@ -180,4 +177,28 @@ pub fn set_scale(scale: f32) {
     let mut layout = LAYOUT.get();
     layout.scale = scale.max(0.25);
     LAYOUT.set(layout);
+}
+
+#[cfg(test)]
+mod end_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+    use windows::core::w;
+
+    /// C55, on Windows itself: `uninstall` takes the title bar's watching off the window
+    /// (Windows says it was there and is now gone) and forgets the window.
+    #[test]
+    fn uninstall_takes_the_watching_off() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("frame test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 200, 100, None, None, None, None).expect("a window");
+            assert!(SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool());
+            WINDOW.set(hwnd.0 as isize);
+            assert!(uninstall(), "Windows took the watching off");
+            assert_eq!(WINDOW.get(), 0, "the window is forgotten");
+            assert!(!RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS).as_bool(), "and it is not on any more");
+            assert!(!uninstall(), "a second end finds nothing");
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }

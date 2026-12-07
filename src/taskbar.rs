@@ -225,13 +225,17 @@ pub fn install(ui: &crate::ui::MainWindow) {
     let window = ui.window().window_handle();
     let Ok(handle) = window.window_handle() else { return };
     let RawWindowHandle::Win32(win32) = handle.as_raw() else { return };
-    let hwnd = HWND(win32.hwnd.get() as *mut _);
+    install_on(HWND(win32.hwnd.get() as *mut _));
+}
+
+/// Sets the buttons up for the window `hwnd` and watches its messages. Says whether it did.
+fn install_on(hwnd: HWND) -> bool {
     unsafe {
         let Ok(list) = CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER) else {
-            return;
+            return false;
         };
         if list.HrInit().is_err() {
-            return;
+            return false;
         }
         let light = light_taskbar();
         let (Some(previous), Some(play), Some(pause), Some(next), Some(like), Some(liked_icon)) = (
@@ -242,7 +246,7 @@ pub fn install(ui: &crate::ui::MainWindow) {
             make_icon(Glyph::Like, light),
             make_icon(Glyph::Liked, light),
         ) else {
-            return;
+            return false;
         };
         let button_created = RegisterWindowMessageW(w!("TaskbarButtonCreated"));
         let mut bar = Bar {
@@ -263,24 +267,22 @@ pub fn install(ui: &crate::ui::MainWindow) {
         };
         bar.show();
         BAR.with(|slot| *slot.borrow_mut() = Some(bar));
-        let _ = SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0);
+        SetWindowSubclass(hwnd, Some(on_message), SUBCLASS, 0).as_bool()
     }
 }
 
 /// Stops watching the window and lets go of the buttons. Called once as the app ends, while
-/// the window and this thread's values are whole, before the window is destroyed (C55): the
-/// messages a window gets as it is destroyed then never reach `on_message`. Before C55 the
-/// window outlived `BAR` (this thread's values go last-made first, and `BAR` is made after the
-/// controller that holds the window), so `on_message` met a `BAR` already gone and the app
-/// ended in a panic at every close.
-pub fn uninstall() {
+/// this thread's values are whole and before the controller (and with it the window) is let
+/// go (C55): no message the window gets after this reaches `on_message`. Before C55 `BAR` went
+/// in the thread's teardown, after `main`, before the controller's slot (this thread's values
+/// go last-made first, and `BAR` is made after the controller), and a message that still
+/// reached `on_message` then met a `BAR` already gone: the panic at every close under Wine.
+/// Says whether the watching was taken off (false if it was never on).
+pub fn uninstall() -> bool {
     let hwnd = BAR.with(|slot| slot.borrow().as_ref().map(|bar| bar.hwnd));
-    if let Some(hwnd) = hwnd {
-        unsafe {
-            let _ = RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS);
-        }
-    }
+    let removed = hwnd.is_some_and(|hwnd| unsafe { RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS) }.as_bool());
     drop(BAR.with(|slot| slot.borrow_mut().take()));
+    removed
 }
 
 /// Updates the play/pause and like buttons, and whether the buttons can be pressed.
@@ -320,4 +322,30 @@ pub fn set_progress(fraction: Option<f32>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+
+    /// C55, on Windows itself: as the app ends, `uninstall` takes the watching off the window
+    /// (Windows says it was there and is now gone) and leaves `BAR` empty, so nothing of the
+    /// taskbar's runs for any message the window gets after that.
+    #[test]
+    fn uninstall_takes_the_watching_off_and_leaves_no_buttons() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("taskbar test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 200, 100, None, None, None, None).expect("a window");
+            assert!(install_on(hwnd), "the buttons were set up and the window watched");
+            assert!(BAR.with(|slot| slot.borrow().is_some()));
+            assert!(uninstall(), "Windows took the watching off");
+            assert!(BAR.with(|slot| slot.borrow().is_none()), "no buttons are left");
+            assert!(!RemoveWindowSubclass(hwnd, Some(on_message), SUBCLASS).as_bool(), "and it is not on any more");
+            assert!(!uninstall(), "a second end finds nothing");
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }

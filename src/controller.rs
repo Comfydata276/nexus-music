@@ -31,11 +31,18 @@ thread_local! {
 /// 1. the taskbar buttons' and title bar's watchers come off the window, and the buttons go;
 /// 2. this thread's timers stop, and what they hold goes (the Nexus component's own are
 ///    ended by `main` just before, as only `main` names it);
-/// 3. the controller is let go, the last holder of it: the window (destroyed now, with nothing
-///    of the app's watching its messages), the tray icon, the mini player and their timers.
+/// 3. the controller is let go, the last holder of it: the Slint window, the tray icon, the
+///    mini player and their timers.
+///
+/// What this does not do: destroy the Windows window. Dropping the Slint window only has winit
+/// post the window's own destroy message (winit 0.30's `Window::drop`); the window itself lives
+/// on until something takes in its messages or the process ends. That is safe because by then
+/// the app's two hooks are off the window and the controller's slot is empty, and winit's
+/// handler of window events was cleared when the loop ended: no app or Slint code runs for a
+/// message that arrives after this.
 ///
 /// Each step is immediate: nothing here waits. Says whether the controller was the last one
-/// (the window went here); false means something still holds it.
+/// (its Slint window went here); false means something still holds it.
 pub fn end_window_thread(ctl: Rc<Controller>) -> bool {
     #[cfg(windows)]
     {
@@ -5322,8 +5329,9 @@ mod end_tests {
 
     /// Made after the controller, as the taskbar's buttons are: this thread's values go
     /// last-made first, so this one goes before the controller's slot. As it goes it notes
-    /// whether the window is still there, that is whether the window's destruction (and every
-    /// message of it) would come after it.
+    /// whether the Slint window is still there, that is whether the controller and its window
+    /// would be let go only after it. (A software window here; on Windows the window's own
+    /// destruction is only posted by winit, see `end_window_thread`.)
     struct MadeAfter(slint::Weak<ui::MainWindow>, Arc<Mutex<Option<bool>>>);
 
     impl Drop for MadeAfter {
@@ -5353,11 +5361,13 @@ mod end_tests {
 
     /// C55: the window's thread ends before `main` returns, with nothing of the app's left for
     /// the thread's values to drop: the controller's slot is empty, the controller is let go
-    /// by its last holder, and the window is gone before any value made after it goes. Red
-    /// before C55, where `main` only returned (the window outlived a value made after it, as
-    /// it outlived the taskbar's: the panic at every close).
+    /// by its last holder, and its Slint window is gone before any value made after it goes.
+    /// The first half shows the shape before C55 (`main` only returned: the controller and its
+    /// window outlived a value made after them); it is a demonstration that leans on the
+    /// thread's last-made-first order, not a guard of the fix. The Windows half (the hooks off,
+    /// `BAR` empty) is in `taskbar`'s and `frame`'s own Windows-target tests.
     #[test]
-    fn the_window_goes_before_main_returns_and_before_any_value_made_after_it() {
+    fn the_controller_and_its_slint_window_go_before_main_returns_and_before_any_value_made_after_it() {
         let as_before = window_alive_as_the_threads_values_go(drop);
         assert_eq!(as_before, Some(true), "returning alone leaves the window to the thread's values");
         let now = window_alive_as_the_threads_values_go(|ctl| {
