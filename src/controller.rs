@@ -1927,6 +1927,11 @@ impl Controller {
     fn load_account(&self) {
         let account = self.account();
         let legacy = self.legacy_folder.get();
+        // A move of its downloads stopped part-way is settled first: it may change where they
+        // are (C57-3).
+        if !account.is_empty() {
+            self.settle_stopped_move(&account, legacy);
+        }
         let dir = self.downloads_dir_for(&account, legacy);
         // What writes killed part-way left of this account's: once, before anything of it is
         // written.

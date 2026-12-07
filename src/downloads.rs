@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use slint::ComponentHandle;
 
+use nexus_core::moving::{self, Decision, Found, Record, Setting};
+
 use crate::diagnostics::{self, FaultPlace, FaultShape, Line, Note};
 use crate::controller::{Controller, Route, post};
 use crate::pages::{PageData, PlaySource};
@@ -490,7 +492,6 @@ pub fn plan(dir: &Path) -> Plan {
 /// `plan`, of `only` that account's list, its playlists kept downloaded and the files its
 /// list names, when given (W7c item 5: a move acts on the signed-in account's alone).
 fn plan_of(dir: &Path, only: Option<&str>) -> Plan {
-    let plain = |name: &str| !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\']) && Path::new(name).file_name().is_some_and(|only| only == name);
     let mut names: Vec<std::ffi::OsString> = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -506,7 +507,7 @@ fn plan_of(dir: &Path, only: Option<&str>) -> Plan {
         let Ok(entries) = fs::read(entry.path()).map(|bytes| serde_json::from_slice::<Vec<Entry>>(&bytes)) else { continue };
         let Ok(entries) = entries else { continue };
         names.push(entry.file_name());
-        names.extend(entries.into_iter().map(|entry| entry.file).filter(|file| plain(file) && dir.join(file).is_file()).map(Into::into));
+        names.extend(entries.into_iter().map(|entry| entry.file).filter(|file| plain_name(file) && dir.join(file).is_file()).map(Into::into));
         let collections = if account.is_empty() { "collections.json".to_string() } else { format!("collections-{account}.json") };
         if fs::read(dir.join(&collections)).is_ok_and(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).is_ok()) {
             names.push(collections.into());
@@ -514,8 +515,53 @@ fn plan_of(dir: &Path, only: Option<&str>) -> Plan {
     }
     names.sort();
     names.dedup();
+    // The lists last (C57-3): until they arrive, the old folder's list names every song.
+    names.sort_by_key(|name| moving::is_list(&name.to_string_lossy()));
     let bytes = names.iter().filter_map(|name| fs::metadata(dir.join(name)).ok()).map(|meta| meta.len()).sum();
     Plan { names, bytes }
+}
+
+/// A plain file name: no folder in it, not `.` or `..`.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\']) && Path::new(name).file_name().is_some_and(|only| only == name)
+}
+
+/// Where the record of a move of `account`'s downloads is kept while it is under way (C57-3):
+/// beside the settings.
+pub fn move_record_file(settings: &Path, account: &str) -> PathBuf {
+    settings.with_file_name(format!("downloads-move-{account}.json"))
+}
+
+/// Where one of a stopped move's files is now (C57-3). Only a file counts: a folder or a link
+/// of the name is someone else's, and the move to that name is refused when tried.
+fn found_at(from: &Path, to: &Path, name: &str) -> Found {
+    let length = |dir: &Path| fs::symlink_metadata(dir.join(name)).ok().filter(|meta| meta.is_file()).map(|meta| meta.len());
+    match (length(from), length(to)) {
+        (Some(old), Some(new)) => Found::Both { same_length: old == new },
+        (Some(_), None) => Found::From,
+        (None, Some(_)) => Found::To,
+        (None, None) => Found::Neither,
+    }
+}
+
+/// What a start does with a move's record it finds (C57-3), the account's downloads being in
+/// `now` by its settings: from where each of the record's files is now.
+fn stopped_move(record: &Record, now: &Path) -> Decision {
+    let (from, to) = (Path::new(&record.from), Path::new(&record.to));
+    let setting = if now == to { Setting::To } else if now == from { Setting::From } else { Setting::Other };
+    let readable = fs::read_dir(from).is_ok() && fs::read_dir(to).is_ok();
+    let found: Vec<(String, Found)> = record.names.iter().filter(|name| plain_name(name)).map(|name| (name.clone(), found_at(from, to, name))).collect();
+    moving::decide(setting, readable, &found)
+}
+
+/// Moves `names` from one folder into the other in their order, as a move does each file,
+/// stopping at the first that can't be: how many didn't move (that one and those after it).
+/// For finishing, or putting back, a move a start found stopped (C57-3).
+fn carry(from: &Path, to: &Path, names: &[String], steps: &MoveSteps) -> usize {
+    match names.iter().position(|name| !move_one(&from.join(name), &to.join(name), steps)) {
+        Some(stuck) => names.len() - stuck,
+        None => 0,
+    }
 }
 
 /// How a move of the downloads went.
@@ -1091,11 +1137,31 @@ impl Controller {
                 size_label(free)
             ));
         }
+        // On the disk before the first file moves (C57-3): what a start finds stopped part-way
+        // by a close, a kill or a power cut, it finishes (`settle_stopped_move`).
+        let record = Record {
+            account: owner.clone(),
+            from: from.display().to_string(),
+            to: folder.display().to_string(),
+            chosen: chosen.display().to_string(),
+            names: plan.names.iter().map(|name| name.to_string_lossy().into_owned()).collect(),
+        };
+        let record_file = move_record_file(&self.paths.settings, &owner);
+        if serde_json::to_vec(&record).map_err(std::io::Error::other).and_then(|bytes| crate::config::write_surely(&record_file, &bytes)).is_err() {
+            diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+            return self.toast("Nothing was moved: the note the app keeps of a move, to finish it if the app is stopped part-way, couldn't be saved first.");
+        }
         self.moving_downloads.set(true);
         self.toast(format!("Moving your downloads to {}…", folder.display()));
         let turn = self.turn.get();
         std::thread::spawn(move || {
             let moved = move_folder_by(&from, &folder, &plan, &MOVING);
+            // Settled here unless all moved: all in the old folder again (nothing moved, or put
+            // back), or split as the person is told, the app staying on the old folder. All
+            // moved, the record goes once the setting naming the new folder is on the disk.
+            if !matches!(moved, Moved::All(_)) {
+                let _ = crate::config::remove_surely(&record_file);
+            }
             post(move |ctl| {
                 ctl.moving_downloads.set(false);
                 // Still the turn the move was begun in: what it comes to is shown.
@@ -1106,6 +1172,9 @@ impl Controller {
                         // For the account it was begun for alone, whoever is in now.
                         ctl.settings.borrow_mut().downloads_dirs.insert(owner.clone(), chosen.display().to_string());
                         let saved = ctl.settings.borrow().save_surely(&ctl.paths.settings);
+                        if saved {
+                            let _ = crate::config::remove_surely(&record_file);
+                        }
                         if !shown {
                             return;
                         }
@@ -1148,6 +1217,101 @@ impl Controller {
                 ctl.rebuild_tracks();
             });
         });
+    }
+
+    /// A move of `account`'s downloads that a close, a kill or a power cut stopped part-way
+    /// (its record is still there) is settled, before the account's downloads are read
+    /// (C57-3): finished, or put back if a file of someone else's has its name in the new
+    /// folder, or forgotten if nothing had moved or the setting has since left both folders.
+    /// The record stays while a folder can't be read. Files still to move are moved on a
+    /// thread, downloads waiting meanwhile as during a move.
+    pub(crate) fn settle_stopped_move(&self, account: &str, legacy: bool) {
+        let record_file = move_record_file(&self.paths.settings, account);
+        let record = match fs::read(&record_file) {
+            Ok(bytes) => serde_json::from_slice::<Record>(&bytes).ok().filter(|record| record.account == account),
+            // None; or it can't be read now, and is tried at the next start.
+            Err(_) => return,
+        };
+        let Some(record) = record else {
+            // The app writes it whole: not one of its own.
+            diagnostics::fault(FaultPlace::Downloads, FaultShape::Read);
+            let _ = crate::config::set_aside(&record_file);
+            return;
+        };
+        let (from, to) = (PathBuf::from(&record.from), PathBuf::from(&record.to));
+        let (forward, moves, drop_from) = match stopped_move(&record, &self.downloads_dir_for(account, legacy)) {
+            Decision::Wait => return diagnostics::fault(FaultPlace::Downloads, FaultShape::Read),
+            Decision::Forget => {
+                let _ = crate::config::remove_surely(&record_file);
+                return;
+            }
+            Decision::Finish { moves, drop_from } => (true, moves, drop_from),
+            Decision::PutBack { moves } => (false, moves, Vec::new()),
+        };
+        if moves.is_empty() {
+            for name in &drop_from {
+                let _ = fs::remove_file(from.join(name));
+            }
+            return self.stopped_move_settled(record, forward);
+        }
+        self.moving_downloads.set(true);
+        self.toast(if forward {
+            format!("Finishing the move of your downloads to {}, stopped part-way when the app last ended…", record.to)
+        } else {
+            format!("Putting your downloads back in {}: their move was stopped part-way when the app last ended…", record.from)
+        });
+        let turn = self.turn.get();
+        std::thread::spawn(move || {
+            let stuck = if forward { carry(&from, &to, &moves, &MOVING) } else { carry(&to, &from, &moves, &MOVING) };
+            if stuck == 0 {
+                for name in &drop_from {
+                    let _ = fs::remove_file(from.join(name));
+                }
+            }
+            post(move |ctl| {
+                ctl.moving_downloads.set(false);
+                let owner = record.account.clone();
+                let shown = ctl.turn.get() == turn && ctl.account() == owner;
+                if stuck > 0 {
+                    // The record stays: tried again at the next start.
+                    diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+                    if shown {
+                        ctl.toast(format!(
+                            "The move of your downloads to {} was stopped part-way when the app last ended, and {stuck} of its files couldn't be moved to finish it. It will be tried again when the app next starts.",
+                            record.to
+                        ));
+                    }
+                    return;
+                }
+                let to = record.to.clone();
+                ctl.stopped_move_settled(record, forward);
+                if shown {
+                    *ctl.downloads.borrow_mut() = Downloads::load_for(ctl.downloads_dir_for(&owner, ctl.legacy_folder()), &owner, ctl.legacy_folder());
+                    ctl.toast(if forward {
+                        format!("Your downloads are now in {to}: their move, stopped part-way when the app last ended, is finished.")
+                    } else {
+                        "Your downloads' move, stopped part-way when the app last ended, has been put back: a file of the same name had appeared in the new folder.".to_string()
+                    });
+                    ctl.sync_downloads();
+                    ctl.rebuild_tracks();
+                }
+            });
+        });
+    }
+
+    /// Every file of a stopped move is where it ends: forward, the setting names the new
+    /// folder and is saved surely; then the record goes (kept if the setting couldn't be saved,
+    /// for the next start).
+    fn stopped_move_settled(&self, record: Record, forward: bool) {
+        let record_file = move_record_file(&self.paths.settings, &record.account);
+        if forward && self.settings.borrow().downloads_dirs.get(&record.account) != Some(&record.chosen) {
+            self.settings.borrow_mut().downloads_dirs.insert(record.account.clone(), record.chosen.clone());
+            if !self.settings.borrow().save_surely(&self.paths.settings) {
+                return diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
+            }
+            diagnostics::observe(Line::Note(Note::DownloadsFolderChanged));
+        }
+        let _ = crate::config::remove_surely(&record_file);
     }
 
     /// Has another go at the songs that couldn't be downloaded.
@@ -1661,6 +1825,121 @@ mod tests {
         for dir in ["copy", "copy-to", "copy2", "copy2-to"] {
             let _ = fs::remove_dir_all(folder(dir));
         }
+    }
+
+    #[test]
+    fn a_move_takes_the_songs_first_and_the_lists_last() {
+        // C57-3: a song whose name sorts after the list's moved after it, and a kill between
+        // left the old folder with songs and no list (nothing downloaded at the next start).
+        let from = their_folder("order");
+        fs::write(from.join("index-someone.json"), list(&[entry("a", "a.flac", 3), entry("b", "b.flac", 3), entry("z", "z.flac", 3)])).unwrap();
+        fs::write(from.join("z.flac"), b"zed").unwrap();
+        let planned: Vec<String> = plan(&from).names.into_iter().map(|name| name.to_string_lossy().into_owned()).collect();
+        assert_eq!(planned, ["a.flac", "b.flac", "z.flac", "collections-someone.json", "index-someone.json"]);
+        let _ = fs::remove_dir_all(from.parent().unwrap());
+    }
+
+    fn record_of(from: &Path, to: &Path) -> Record {
+        let names = plan(from).names.iter().map(|name| name.to_string_lossy().into_owned()).collect();
+        Record { account: "someone".into(), from: from.display().to_string(), to: to.display().to_string(), chosen: "chosen".into(), names }
+    }
+
+    fn strings(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn a_move_stopped_part_way_is_finished_at_the_next_start() {
+        // Killed after the first song: the record says what was moving, and the next start
+        // (the setting still naming the old folder) moves the rest, the lists last.
+        let (from, to) = (their_folder("killed"), folder("killed-to"));
+        let record = record_of(&from, &to);
+        let killed = MoveSteps { rename: |from, to| if from.ends_with("b.flac") { panic!("killed") } else { fs::rename(from, to) }, ..MOVING };
+        let planned = plan(&from);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| move_folder_by(&from, &to, &planned, &killed))).is_err());
+        let Decision::Finish { moves, drop_from } = stopped_move(&record, &from) else { panic!("{:?}", stopped_move(&record, &from)) };
+        assert_eq!((moves.clone(), drop_from), (strings(&["b.flac", "collections-someone.json", "index-someone.json"]), vec![]));
+        assert_eq!(carry(&from, &to, &moves, &MOVING), 0);
+        assert_eq!(names(&to), APPS);
+        assert_eq!(names(&from), THEIRS);
+        // All there now (a close's case: moved, the setting never saved): only the setting is
+        // left to do, from either folder the setting may name.
+        assert_eq!(stopped_move(&record, &from), Decision::Finish { moves: vec![], drop_from: vec![] });
+        assert_eq!(stopped_move(&record, &to), Decision::Finish { moves: vec![], drop_from: vec![] });
+        // A setting since chosen elsewhere: the record is a past one's.
+        assert_eq!(stopped_move(&record, Path::new("/elsewhere")), Decision::Forget);
+        for dir in ["killed", "killed-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    #[test]
+    fn a_stopped_move_that_had_not_begun_or_cant_be_looked_at_is_left_as_it_is() {
+        let (from, to) = (their_folder("unbegun"), folder("unbegun-to"));
+        let record = record_of(&from, &to);
+        // Nothing moved (or all put back): nothing is moved after all.
+        assert_eq!(stopped_move(&record, &from), Decision::Forget);
+        // The new folder not there (a drive not plugged in): the record waits.
+        let _ = fs::remove_dir_all(&to);
+        fs::rename(from.join("a.flac"), std::env::temp_dir().join(format!("nexus-downloads-test-{}-aside.flac", std::process::id()))).unwrap();
+        assert_eq!(stopped_move(&record, &from), Decision::Wait);
+        let _ = fs::remove_file(std::env::temp_dir().join(format!("nexus-downloads-test-{}-aside.flac", std::process::id())));
+        let _ = fs::remove_dir_all(folder("unbegun"));
+    }
+
+    #[test]
+    fn a_copy_cut_after_its_naming_loses_its_old_copy_and_someone_elses_file_puts_the_move_back() {
+        // Across drives, stopped between the copy's naming and the first's going: whole in
+        // both. The old copy goes, nothing is copied again.
+        let (from, to) = (their_folder("both"), folder("both-to"));
+        let record = record_of(&from, &to);
+        fs::copy(from.join("a.flac"), to.join("a.flac")).unwrap();
+        assert_eq!(stopped_move(&record, &from), Decision::Finish { moves: strings(&["b.flac", "collections-someone.json", "index-someone.json"]), drop_from: strings(&["a.flac"]) });
+        // A file of someone else's with a song's name appears in the new folder: never
+        // written over; what had moved goes back, and that file stays.
+        let (from, to) = (their_folder("theirs"), folder("theirs-to"));
+        let record = record_of(&from, &to);
+        fs::rename(from.join("a.flac"), to.join("a.flac")).unwrap();
+        fs::write(to.join("b.flac"), b"someone else's, longer").unwrap();
+        let Decision::PutBack { moves } = stopped_move(&record, &from) else { panic!("{:?}", stopped_move(&record, &from)) };
+        assert_eq!(moves, strings(&["a.flac"]));
+        assert_eq!(carry(&to, &from, &moves, &MOVING), 0);
+        assert_eq!(fs::read(to.join("b.flac")).unwrap(), b"someone else's, longer");
+        assert_eq!(fs::read(from.join("b.flac")).unwrap(), b"two");
+        assert!(from.join("a.flac").is_file() && !to.join("a.flac").exists());
+        for dir in ["both", "both-to", "theirs", "theirs-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    #[test]
+    fn carrying_stops_at_the_first_file_that_cant_move_and_says_how_many_are_left() {
+        let (from, to) = (their_folder("carry"), folder("carry-to"));
+        fs::write(to.join("b.flac"), b"in the way").unwrap();
+        let moves = strings(&["a.flac", "b.flac", "index-someone.json"]);
+        assert_eq!(carry(&from, &to, &moves, &MOVING), 2);
+        assert!(to.join("a.flac").is_file() && from.join("index-someone.json").is_file());
+        for dir in ["carry", "carry-to"] {
+            let _ = fs::remove_dir_all(folder(dir));
+        }
+    }
+
+    /// C57-3: the record of a move is on the disk before anything of it moves, and the start
+    /// settles one before the account's downloads are read.
+    #[test]
+    fn the_record_is_written_before_the_move_and_settled_before_the_downloads_are_read() {
+        fn body<'a>(source: &'a str, name: &str) -> &'a str {
+            let start = source.find(&format!("fn {name}(")).unwrap();
+            let end = source[start..].find("\n    }\n").map_or(source.len(), |at| start + at);
+            &source[start..end]
+        }
+        let moving = body(include_str!("downloads.rs"), "move_downloads");
+        let written = moving.find("write_surely(&record_file").unwrap();
+        assert!(written < moving.find("std::thread::spawn").unwrap() && written < moving.find("move_folder_by(").unwrap());
+        assert!(moving.find("save_surely(").unwrap() < moving.rfind("remove_surely(&record_file)").unwrap());
+        let loading = body(include_str!("controller.rs"), "load_account");
+        assert!(loading.find("settle_stopped_move(").unwrap() < loading.find("Downloads::load_for(").unwrap());
+        assert!(loading.find("settle_stopped_move(").unwrap() < loading.find("clear_account_leftovers(").unwrap());
     }
 
     #[test]
