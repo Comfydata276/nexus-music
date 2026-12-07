@@ -1240,7 +1240,7 @@ impl Controller {
     fn paint_link(self: &Rc<Self>, now_ms: u64, following_mode: bool, authorized: &dyn Fn(LivePeer, u64) -> bool) {
         let Some(device) = &self.link.device else { return };
         let global = self.ui.global::<ui::Linked>();
-        let (rows, selection, selected, view, summary, steering_words, measured_volume) = {
+        let (rows, selection, selected, view, summary, steering_words, measured_volume, fresh_volume) = {
             let device = device.borrow();
             let pending_slider = self.link.slider_press.get()
                 .and_then(|(peer, nonce)| device.pending_absolute_volume(peer, nonce, now_ms, authorized));
@@ -1251,7 +1251,8 @@ impl Controller {
             let view = device.view(now_ms, authorized);
             let (summary, steering_words) = device.steering_presentation(view.as_ref(), now_ms, authorized);
             (device.rows(now_ms, authorized), device.steering().map(str::to_owned),
-                device.selected_peer(), view, summary, steering_words, device.steering_volume(now_ms, authorized))
+                device.selected_peer(), view, summary, steering_words, device.steering_volume(now_ms, authorized),
+                device.fresh_can_set_volume(now_ms, authorized))
         };
         // Copies: the one-host view below reads the link while these are in use.
         let roster = self.link.devices.borrow().clone();
@@ -1348,7 +1349,7 @@ impl Controller {
             global.set_play_here_waiting(if waiting { "Waiting for the host’s queue.".into() } else { "".into() });
             global.set_transport_waiting("".into());
             global.set_steering_status("".into());
-            global.set_can_set_volume(!steering || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume));
+            global.set_can_set_volume(!steering || volume_painted(view.as_ref(), summary.as_ref(), fresh_volume));
             if !sound_words.is_empty() && let Some(name) = host_view.as_ref().and_then(|host| host.host_name.as_deref()) {
                 global.set_device_line(format!("{name} · {sound_words}").into());
             }
@@ -1378,7 +1379,7 @@ impl Controller {
         global.set_transport_waiting(steering_words.transport.into());
         global.set_steering_status(steering_words.status.into());
         global.set_can_set_volume(!steering || measured_volume.map_or_else(
-            || summary.is_none() && view.as_ref().is_some_and(|view| view.can_set_volume),
+            || volume_painted(view.as_ref(), summary.as_ref(), fresh_volume),
             |(_, can_set)| can_set,
         ));
         self.show_link_rest(view, summary, measured_volume.map(|(level, _)| level), facts, now_ms, steering, before);
@@ -1875,6 +1876,15 @@ fn over_full(view: Option<&RemoteView>, summary: &SteeringSummary) -> SummaryOve
 fn painted_full<'a>(view: Option<&'a RemoteView>, summary: Option<&SteeringSummary>) -> Option<&'a Full> {
     view.filter(|_| summary.is_none_or(|summary| over_full(view, summary) != SummaryOverFull::Not))
         .map(|view| &view.player.full)
+}
+
+/// The volume control is drawn with the painted Full: still the last one under a summary of
+/// the same player (C58), so it does not vanish, nor the bar's buttons move, for that moment.
+/// Under a summary, whether it can be set is the newest state's word (`fresh`): core marks the
+/// kept Full stale and judges a volume press on that state, not on the Full.
+fn volume_painted(view: Option<&RemoteView>, summary: Option<&SteeringSummary>, fresh: Option<bool>) -> bool {
+    painted_full(view, summary).is_some()
+        && if summary.is_some() { fresh.unwrap_or(false) } else { view.is_some_and(|view| view.can_set_volume) }
 }
 
 fn changed_link_rows(old: Option<&Full>, new: Option<&Full>) -> (bool, bool) {
@@ -3608,6 +3618,28 @@ mod tests {
                 c58_paint_full(ctl, &full, true);
             }
         });
+    }
+
+    /// C58: the volume control stays under a summary of the same player (it vanished, and the
+    /// bar's buttons to its left moved right, for that moment); not under another player's.
+    #[test]
+    fn c58_the_volume_stays_under_a_summary_of_the_same_player() {
+        let full = c58_full("Copper One", &["Copper Two"], 7);
+        let summary = |device: u64| SteeringSummary {
+            peer: LivePeer { device: DeviceId::new(device).unwrap(), ..full.peer },
+            against: Against { at: nexus_core::link::message::At { generation: 8, minute: 0 }, queue_number: 1 },
+            title: "Copper Two".into(), artist: "Wren".into(), playing: true, entry: Some("copper-two".into()),
+        };
+        assert!(volume_painted(Some(&full), None, None));
+        // Core marks the kept Full stale (its volume not to be set); the newest state says.
+        let stale = RemoteView { stale: true, can_set_volume: false, ..full.clone() };
+        assert!(volume_painted(Some(&stale), Some(&summary(2)), Some(true)), "the same player's summary");
+        assert!(!volume_painted(Some(&stale), Some(&summary(2)), Some(false)), "a newest state whose volume cannot be set");
+        assert!(!volume_painted(Some(&stale), Some(&summary(2)), None), "no newest state heard");
+        assert!(!volume_painted(Some(&stale), Some(&summary(3)), Some(true)), "another player's summary");
+        assert!(!volume_painted(None, Some(&summary(2)), Some(true)));
+        let fixed = RemoteView { can_set_volume: false, ..full.clone() };
+        assert!(!volume_painted(Some(&fixed), None, Some(true)), "a player whose volume cannot be set");
     }
 
     /// C58: in the window, the kept rows take no press that core would judge on the older view

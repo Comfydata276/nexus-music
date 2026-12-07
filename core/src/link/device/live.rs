@@ -1615,6 +1615,13 @@ impl LiveDevice {
         Some((level, can_set))
     }
 
+    /// Whether the selected player's newest state lets its volume be set (C58). While its Full is
+    /// owed, `view()` marks the last Full stale and unable to take a volume; the newest state
+    /// still says, and a volume press is judged on that state, not on the Full.
+    pub fn fresh_can_set_volume(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<bool> {
+        self.fresh_selected(now_ms, authorized).map(|heard| heard.state.can_set_volume)
+    }
+
     /// The latest absolute target for another key press. The rendered slider
     /// still shows the measured level on peers that return measurements.
     pub fn volume_key_base(&self, now_ms: u64, authorized: &dyn Fn(LivePeer, u64) -> bool) -> Option<f64> {
