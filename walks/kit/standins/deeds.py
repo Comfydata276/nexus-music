@@ -18,7 +18,8 @@ Controls (files in the control folder; each is used once, then removed by this s
 - `rows-away` (C63): the next batch of listening rows is answered with a proxy's 502 page and
   never reaches the backend; then, for the number of seconds in the file, every call (the
   check too; not the live line) is answered with that page, as an owner's proxy does while the
-  server behind it is away.
+  server behind it is away. `rows-away-json` (F2) does the same with a proxy's complete JSON
+  error (a 404 with a JSON error object) in place of the 502 page.
 
     deeds.py <state folder> <listen port> <backend port>
 """
@@ -49,6 +50,7 @@ PAGES = {
     # C61 (K11): each page declares its true length, so the app reads it whole.
     "404": page("404 Not Found", "text/html", b"<html><body><h1>Not Found</h1></body></html>"),
     "502": page("502 Bad Gateway", "text/html", b"<html><head><title>502 Bad Gateway</title></head></html>"),
+    "json404": page("404 Not Found", "application/json", b'{"error":"Not Found","status":404}'),
     # A body cut short is its own check: it claims more than it sends, then the line closes.
     "cut": page("200 OK", "application/json", b'{"done":{"result":{"starts":0,"rec', declared=512),
 }
@@ -58,7 +60,7 @@ for _kind, _answer in PAGES.items():
     assert (_declared > len(_body)) if _kind == "cut" else (_declared == len(_body)), (_kind, _declared, len(_body))
 holding = {"on": False}
 ROWS = ("/nexus/api/events/send", "/nexus/api/events/send/recap")
-away = {"until": 0.0}
+away = {"until": 0.0, "page": "502"}
 
 
 def log(line):
@@ -75,6 +77,14 @@ def take(name):
         return text
     except FileNotFoundError:
         return None
+
+
+def rows_away():
+    """(seconds away, page) if the next batch of rows is to be answered with a proxy's page."""
+    for name, kind in (("rows-away", "502"), ("rows-away-json", "json404")):
+        if (seconds := take(name)) is not None:
+            return float(seconds or 0), kind
+    return None
 
 
 def spoil():
@@ -126,13 +136,13 @@ async def relay(reader, writer):
     path = (first[1] if len(first) > 1 else "/").split("?", 1)[0]
     upgrade = any(row.lower().startswith(b"upgrade:") for row in head.split(b"\r\n"))
     try:
-        if path in ROWS and (seconds := take("rows-away")) is not None:
-            away["until"] = time.time() + float(seconds or 0)
-            log(f"{path} rows batch answered with a 502 page, not sent to the backend; away {float(seconds or 0):.0f} s")
-            writer.write(PAGES["502"])
+        if path in ROWS and (asked := rows_away()):
+            away["until"], away["page"] = time.time() + asked[0], asked[1]
+            log(f"{path} rows batch answered with a {asked[1]} page, not sent to the backend; away {asked[0]:.0f} s")
+            writer.write(PAGES[asked[1]])
         elif not upgrade and time.time() < away["until"]:
-            log(f"{path} answered with a 502 page (away)")
-            writer.write(PAGES["502"])
+            log(f"{path} answered with a {away['page']} page (away)")
+            writer.write(PAGES[away["page"]])
         elif path == DELETE and take("deed-own-502-unsent") is not None:
             log(f"{path} answered with a 502 page, not sent to the backend")
             writer.write(PAGES["502"])

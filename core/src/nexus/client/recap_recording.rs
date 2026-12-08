@@ -694,8 +694,9 @@ impl Client {
         self.person_waiting(out);
     }
 
-    /// C63: an unreadable answer or a cut call at the session's address: rows waiting may ask
-    /// the check until the server is confirmed again.
+    /// C63: an unreadable answer, a cut call, or any answer `common` rejects (F2: a proxy's JSON
+    /// error too) at the session's address: rows waiting may ask the check until the server is
+    /// confirmed again.
     pub(super) fn rows_owe_check(&mut self, origin: &str) {
         if self.active_origin() == Some(origin)
             && let Some(live) = self.live.as_mut()

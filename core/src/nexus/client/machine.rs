@@ -1064,6 +1064,8 @@ impl Client {
             }
             Outcome::Nothing | Outcome::Refused(Why::NotDealtWith | Why::Malformed, None) => {
                 self.invalidate(&nexus);
+                // F2: any answer rejected here (a proxy's JSON error too) owes waiting rows the check.
+                self.rows_owe_check(&nexus);
                 self.unreached(given);
             }
             _ => self.reached(),

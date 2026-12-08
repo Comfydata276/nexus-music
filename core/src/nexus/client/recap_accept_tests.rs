@@ -1115,10 +1115,15 @@ fn proxy_page() -> (u16, Vec<u8>) {
     (502, b"<html><body>Bad Gateway</body></html>".to_vec())
 }
 
+/// C61 (F2): a proxy's complete JSON error: readable, and still no answer of the server's.
+fn json_404() -> (u16, Vec<u8>) {
+    (404, br#"{"error":"Not Found","status":404}"#.to_vec())
+}
+
 /// C63: answers everything `out` asks, as the server does at this time: the proxy's page until
 /// `back`, then the server. Rows are read from either journal as asked. Gives the time a batch
 /// of rows was sent, if one was.
-fn serve(rig: &mut Rig, out: Vec<Do>, back: u64, checks: &mut Vec<u64>) -> Option<u64> {
+fn serve(rig: &mut Rig, page: fn() -> (u16, Vec<u8>), out: Vec<Do>, back: u64, checks: &mut Vec<u64>) -> Option<u64> {
     let mut todo = out;
     for _ in 0..64 {
         let mut next = Vec::new();
@@ -1126,11 +1131,11 @@ fn serve(rig: &mut Rig, out: Vec<Do>, back: u64, checks: &mut Vec<u64>) -> Optio
             match thing {
                 Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => {
                     checks.push(rig.now);
-                    let reply = if rig.now >= back { recap_hello() } else { proxy_page() };
+                    let reply = if rig.now >= back { recap_hello() } else { page() };
                     next.extend(rig.after(50, answered(ask.id, reply)));
                 }
                 Do::Ask(ask) if ask.url.ends_with(ev::recap::NOTICE_PATH) => {
-                    let reply = if rig.now >= back { recap_notice(4, 1) } else { proxy_page() };
+                    let reply = if rig.now >= back { recap_notice(4, 1) } else { page() };
                     next.extend(rig.after(50, answered(ask.id, reply)));
                 }
                 Do::Ask(ask) if ask.url.ends_with(ev::recap::PATH) || ask.url.ends_with(ev::SEND_PATH) => return Some(rig.now),
@@ -1162,6 +1167,19 @@ fn serve(rig: &mut Rig, out: Vec<Do>, back: u64, checks: &mut Vec<u64>) -> Optio
 /// before: nothing asked the server by itself, and the rows waited for a press.
 #[test]
 fn waiting_rows_reach_the_server_within_half_a_minute_of_its_return_with_nothing_pressed() {
+    rows_reach_the_server_after(proxy_page);
+}
+
+/// C61 (F2): the same after a complete JSON error from a proxy for the rows' own batch (HTTP 404
+/// with a JSON error object): core rejects it and takes the confirmation away, and the rows ask
+/// the check themselves within the pace. Red before: only an unreadable page or a cut call made
+/// them ask, and they waited for unrelated work.
+#[test]
+fn waiting_rows_ask_the_check_themselves_after_a_json_error_for_their_batch() {
+    rows_reach_the_server_after(json_404);
+}
+
+fn rows_reach_the_server_after(page: fn() -> (u16, Vec<u8>)) {
     for legacy in [false, true] {
         for away_ms in [0, 12_000, 47_000, 200_000, 20 * 60_000] {
             let case = format!("legacy {legacy}, away {away_ms} ms");
@@ -1177,15 +1195,15 @@ fn waiting_rows_reach_the_server_within_half_a_minute_of_its_return_with_nothing
                 send_recap_row(&mut rig)
             };
             let mut checks = Vec::new();
-            let out = rig.after(100, answered(first, proxy_page()));
+            let out = rig.after(100, answered(first, page()));
             assert!(!rig.client.active_confirmed(), "{case}: the page cleared the server's confirmation");
-            let page = rig.now;
-            let back = page + away_ms;
-            let mut sent = serve(&mut rig, out, back, &mut checks);
+            let paged = rig.now;
+            let back = paged + away_ms;
+            let mut sent = serve(&mut rig, page, out, back, &mut checks);
             while sent.is_none() && rig.now < back + 120_000 {
                 let Some(wake) = rig.client.next_line_ms().filter(|wake| *wake > rig.now) else { break };
                 let out = rig.after(wake - rig.now, Happened::Wake);
-                sent = serve(&mut rig, out, back, &mut checks);
+                sent = serve(&mut rig, page, out, back, &mut checks);
             }
             let sent = sent.unwrap_or_else(|| panic!("{case}: the rows never went (checks at {checks:?}, now {})", rig.now));
             assert!(sent <= back + 31_000, "{case}: sent {} ms after the server was back", sent - back);

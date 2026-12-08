@@ -82,7 +82,7 @@ def deeds_checks(w):
 
     def clear_controls():
         for name in ("deed-hold", "deed-spoil-404", "deed-spoil-502", "deed-spoil-cut", "deed-own-502-done",
-                     "deed-own-502-unsent", "rows-away"):
+                     "deed-own-502-unsent", "rows-away", "rows-away-json"):
             (w.run.controls / name).unlink(missing_ok=True)
 
     def logged(since, words):
@@ -425,9 +425,9 @@ def deeds_checks(w):
                 route(False)
         return check
 
-    def rows_after_a_proxy_page(id, away_s):
-        """C63: the rows' batch answered with a proxy's page, then `away_s` of every call so
-        answered; from the page on nothing is touched."""
+    def rows_after_a_proxy_page(id, away_s, kind="rows-away"):
+        """C63: the rows' batch answered with a proxy's page (`rows-away-json`, F2: its complete
+        JSON 404), then `away_s` of every call so answered; from the page on nothing is touched."""
         def check():
             folder = w.out / "evidence" / id
             folder.mkdir(parents=True, exist_ok=True)
@@ -435,11 +435,11 @@ def deeds_checks(w):
             route(True)
             try:
                 clear_controls()
-                control("rows-away", str(away_s))
+                control(kind, str(away_s))
                 since = time.time()
                 # A song started makes rows, sent soon after: the one press, before the page.
                 pc.key("ctrl+Right", "next (a song started, so its rows are sent)")
-                paged = until(lambda: logged(since, "rows batch answered with a 502 page"), 90, 0.5)
+                paged = until(lambda: logged(since, "rows batch answered with a"), 90, 0.5)
                 if not paged:
                     raise NotRun("no batch of rows came within 90 s of a song started")
                 paged_at = float(paged.split(" ", 1)[0])
@@ -635,6 +635,8 @@ def deeds_checks(w):
              rows_after_a_proxy_page("D7", 45)),
             ("D8", "Windows: rows answered with a proxy page once, nothing touched, arrive", ["pc"],
              rows_after_a_proxy_page("D8", 0)),
+            ("D9", "Windows: rows answered with a proxy's JSON 404, the server away 20 s, nothing touched, arrive",
+             ["pc"], rows_after_a_proxy_page("D9", 20, "rows-away-json")),
             ("H0", "Windows: the recap notice's Accept at sign-in, server healthy", ["pc"], accepted_at_sign_in),
             ("H1", "Windows: a delete that works, server healthy", ["pc"], delete_that_works),
             ("H2", "Windows: another device signed out, server healthy", ["pc"], other_device_signed_out),
