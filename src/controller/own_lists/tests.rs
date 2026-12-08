@@ -2717,3 +2717,108 @@ fn c66_an_unlike_between_a_readings_ask_and_its_answer_is_taken_at_the_next_read
     rig.until("the unlike at the next reading", |_| !row_heart(&rig, "birch"));
     assert!(!ctl.ui.global::<ui::Player>().get_track().starred);
 }
+
+/// C66 R3 (X19 fault 4): a removal the server does not answer shows as taken out (with Undo)
+/// until the limit, then puts the song back with words, 20 s from the press. Its answer coming
+/// just after (done after all) says nothing more: the playlist is read again from the server
+/// and shows what it has. On 5f83bc1 the words came at 30.5 s, the client's own limit.
+#[test]
+fn c66_a_removal_not_answered_ends_in_words_at_the_limit_and_a_late_answer_says_nothing_twice() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+    rig.hold("/rest/getPlaylist", usize::MAX);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let first = rig.held("/rest/getPlaylist");
+    assert_eq!(rig.shown(), ids(&["alder", "cedar"]));
+    assert!(rig.toast().contains("Removed from the playlist"), "{}", rig.toast());
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS - 1_000);
+    ctl.edits_due();
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder", "cedar"]), "still waiting before the limit");
+    rig.later(1_000);
+    ctl.edits_due();
+    rig.settle();
+    assert_eq!(rig.toast(), "Not removed from the playlist. The server didn't answer in time.");
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "back where it was");
+    assert!(ctl.undo.borrow().is_none(), "no Undo left");
+    // The server answers just after, and carries the removal out.
+    ctl.ui.global::<ui::Toast>().set_text("".into());
+    let reads = rig.asked("/rest/getPlaylist");
+    rig.stop("/rest/getPlaylist");
+    rig.release(first, Release::Answer);
+    // (And the reading asked at the limit, from before the removal was done.)
+    rig.release_all("/rest/getPlaylist", Release::Answer);
+    rig.until("done on the server", |_| rig.lib().playlist == ids(&["alder", "cedar"]));
+    rig.until("the server's truth read again and drawn", |_| rig.shown() == ids(&["alder", "cedar"]));
+    rig.settle();
+    assert!(rig.asked("/rest/getPlaylist") > reads, "read again after the late answer");
+    assert_eq!(rig.shown(), ids(&["alder", "cedar"]), "no older reading drawn over it");
+    assert_eq!(rig.toast(), "", "nothing said twice");
+}
+
+/// C66 R3: an add whose duplicate check the server does not answer ends in words at the same
+/// limit (on 5f83bc1, 61 s: the check and the add each waited the client's 30 s), nothing is
+/// added, and the check answering late adds nothing and says nothing.
+#[test]
+fn c66_an_add_whose_check_is_not_answered_ends_in_words_at_the_limit() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    rig.hold("/rest/getPlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("cedar")]);
+    let check = rig.held("/rest/getPlaylist");
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS);
+    ctl.edits_due();
+    rig.settle();
+    assert_eq!(rig.toast(), "Not added to “Porch”. The server didn't answer in time.");
+    assert_eq!(rig.shown(), ids(&["alder"]));
+    ctl.ui.global::<ui::Toast>().set_text("".into());
+    rig.release(check, Release::Answer);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/updatePlaylist"), 0, "not added after the words");
+    assert_eq!(rig.toast(), "", "nothing said twice");
+}
+
+/// C66 R3: an add whose check answered but whose write is not answered ends at the limit counted
+/// from the press (not from the write): the song comes out again with words; the write answered
+/// just after (done after all) says nothing more, and the playlist read again shows it.
+#[test]
+fn c66_an_add_whose_write_is_not_answered_ends_at_the_limit_from_the_press() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("cedar")]);
+    let write = rig.held("/rest/updatePlaylist");
+    assert_eq!(rig.shown(), ids(&["alder", "cedar"]), "in at once");
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS);
+    ctl.edits_due();
+    rig.settle();
+    assert_eq!(rig.toast(), "Not added to “Porch”. The server didn't answer in time.");
+    assert_eq!(rig.shown(), ids(&["alder"]), "out again");
+    ctl.ui.global::<ui::Toast>().set_text("".into());
+    rig.release(write, Release::Answer);
+    rig.until("the server's truth read again and drawn", |_| rig.shown() == ids(&["alder", "cedar"]));
+    rig.settle();
+    assert_eq!(rig.toast(), "", "nothing said twice");
+}
+
+/// C66 R3: an edit waiting at sign-out ends in no words under the next account.
+#[test]
+fn c66_an_edit_waiting_at_sign_out_says_nothing_after() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("cedar")]);
+    let write = rig.held("/rest/updatePlaylist");
+    ctl.leave("");
+    ctl.ui.global::<ui::Toast>().set_text("".into());
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS);
+    ctl.edits_due();
+    rig.release(write, Release::Answer);
+    rig.settle();
+    assert_eq!(rig.toast(), "");
+}

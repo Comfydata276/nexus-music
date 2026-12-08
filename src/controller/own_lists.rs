@@ -75,6 +75,12 @@ pub struct OwnLists {
     sidebar_wake_ms: std::cell::Cell<Option<u64>>,
     /// The reads of copies on disk under way, by list.
     cold: RefCell<HashMap<String, Cold>>,
+    /// The playlist edits made here still waiting on the server, each with what is done and
+    /// said if it has not answered by the limit (C66), and when the next one is due.
+    edit_limits: RefCell<rule::EditLimits>,
+    at_limit: RefCell<HashMap<u64, AtLimit>>,
+    edit_timer: slint::Timer,
+    edit_due_ms: std::cell::Cell<Option<u64>>,
     /// Moves the lists' clock on, in tests.
     #[cfg(test)]
     pub(crate) shift_ms: std::cell::Cell<u64>,
@@ -82,6 +88,12 @@ pub struct OwnLists {
     #[cfg(test)]
     pub(crate) disk_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// What a playlist edit still waiting does and says at the limit.
+pub(crate) type AtLimit = Box<dyn FnOnce(&Rc<Controller>)>;
+
+/// The words a playlist edit ends in when the server has not answered by the limit (C66).
+pub(crate) const NO_ANSWER: &str = "The server didn't answer in time.";
 
 #[derive(Debug, Clone)]
 struct Shown {
@@ -202,6 +214,10 @@ impl Default for OwnLists {
             sidebar_wake: slint::Timer::default(),
             sidebar_wake_ms: Default::default(),
             cold: RefCell::default(),
+            edit_limits: RefCell::default(),
+            at_limit: RefCell::default(),
+            edit_timer: slint::Timer::default(),
+            edit_due_ms: Default::default(),
             #[cfg(test)]
             shift_ms: Default::default(),
             #[cfg(test)]
@@ -418,6 +434,76 @@ impl Controller {
             self.own_lists.sidebar_wake.stop();
             self.sidebar_woken();
         }
+    }
+
+    /// A playlist edit pressed here begins waiting on the server: it ends in words by
+    /// `EDIT_LIMIT_MS` from now, by `at_limit` if nothing else has ended it (C66).
+    pub(crate) fn edit_waits(&self, at_limit: AtLimit) -> u64 {
+        let number = self.own_lists.edit_limits.borrow_mut().start(self.list_now_ms());
+        self.own_lists.at_limit.borrow_mut().insert(number, at_limit);
+        self.arm_edit_timer();
+        number
+    }
+
+    /// What the edit `number` does at the limit is now `at_limit` (its next step has begun).
+    pub(crate) fn edit_on_limit(&self, number: u64, at_limit: AtLimit) {
+        if self.own_lists.edit_limits.borrow().waits(number) {
+            self.own_lists.at_limit.borrow_mut().insert(number, at_limit);
+        }
+    }
+
+    /// The edit `number` has not been ended by the limit.
+    pub(crate) fn edit_still_waits(&self, number: u64) -> bool {
+        self.own_lists.edit_limits.borrow().waits(number)
+    }
+
+    /// The server answered the edit `number` (or it needs it no more): true while the limit
+    /// has not ended it. Answered after (late), the server's truth for `key` is read again and
+    /// nothing more is said: the words were said at the limit.
+    pub(crate) fn edit_answered(self: &Rc<Self>, number: u64, key: &str) -> bool {
+        self.own_lists.at_limit.borrow_mut().remove(&number);
+        if self.own_lists.edit_limits.borrow_mut().answered(number) {
+            return true;
+        }
+        self.list_outdated(key);
+        self.sidebar_changed();
+        false
+    }
+
+    /// The edits the server has not answered by the limit end in words.
+    pub(crate) fn edits_due(self: &Rc<Self>) {
+        self.own_lists.edit_due_ms.set(None);
+        let due = self.own_lists.edit_limits.borrow_mut().due(self.list_now_ms());
+        for number in due {
+            let at_limit = self.own_lists.at_limit.borrow_mut().remove(&number);
+            if let Some(at_limit) = at_limit {
+                at_limit(self);
+            }
+        }
+        self.arm_edit_timer();
+    }
+
+    fn arm_edit_timer(&self) {
+        let Some(at) = self.own_lists.edit_limits.borrow().next_ms() else {
+            self.own_lists.edit_timer.stop();
+            return self.own_lists.edit_due_ms.set(None);
+        };
+        if self.own_lists.edit_due_ms.get() == Some(at) {
+            return;
+        }
+        self.own_lists.edit_due_ms.set(Some(at));
+        let wait = at.saturating_sub(self.list_now_ms()).max(LEAST_WAIT_MS);
+        self.own_lists.edit_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(wait), || {
+            with(|ctl| ctl.edits_due());
+        });
+    }
+
+    /// The account is being left: no edit waiting for it ends in words under the next.
+    pub(crate) fn forget_edits(&self) {
+        self.own_lists.edit_limits.borrow_mut().forget();
+        self.own_lists.at_limit.borrow_mut().clear();
+        self.own_lists.edit_timer.stop();
+        self.own_lists.edit_due_ms.set(None);
     }
 
     /// An own change to `key` the kept copy does not draw by itself was taken by the server:

@@ -522,3 +522,49 @@ fn a_playlist_no_longer_listed_is_retired_and_a_changed_one_is_followed() {
     assert!(!listing_differs(Some(("Porch", 3)), ("Porch", 3)));
     assert!(!listing_differs(None, ("Porch", 3)), "not listed: nothing to follow");
 }
+
+/// C66 (X19, fault 4): a held remove (one request, then the client's 30 s) and a held add (a
+/// look at the playlist, then the write: twice that) both end by the same limit, 20 s from the
+/// press, however many requests the edit made on the way.
+#[test]
+fn c66_an_add_and_a_remove_both_end_at_the_limit_from_the_press() {
+    let mut limits = EditLimits::default();
+    let remove = limits.start(1_000);
+    let add = limits.start(1_500);
+    assert_eq!(limits.next_ms(), Some(1_000 + EDIT_LIMIT_MS));
+    // The add's look at the playlist answered in time: it carries on, under the same limit.
+    assert!(limits.waits(add));
+    assert!(limits.due(1_000 + EDIT_LIMIT_MS - 1).is_empty());
+    assert_eq!(limits.due(1_000 + EDIT_LIMIT_MS), vec![remove]);
+    assert!(!limits.waits(remove));
+    assert_eq!(limits.next_ms(), Some(1_500 + EDIT_LIMIT_MS), "the add's limit counts from its press");
+    assert_eq!(limits.due(60_000), vec![add]);
+    assert_eq!(limits.next_ms(), None);
+    assert!(limits.due(120_000).is_empty(), "each is said once");
+}
+
+/// C66: an answer in time ends the edit (no limit for it after); one that comes just after the
+/// limit spoke is late: not taken, and the limit is not said twice.
+#[test]
+fn c66_an_answer_just_after_the_limit_is_late_and_nothing_is_said_twice() {
+    let mut limits = EditLimits::default();
+    let in_time = limits.start(0);
+    assert!(limits.answered(in_time));
+    assert!(limits.due(EDIT_LIMIT_MS).is_empty(), "answered: no limit");
+    let held = limits.start(0);
+    assert_eq!(limits.due(EDIT_LIMIT_MS), vec![held]);
+    assert!(!limits.answered(held), "the answer 1 ms after the limit is late");
+    assert!(!limits.answered(held));
+    assert!(limits.due(EDIT_LIMIT_MS + 1).is_empty());
+}
+
+/// C66: sign-out: an edit of the last account is neither answered nor said to have failed.
+#[test]
+fn c66_sign_out_forgets_the_edits_waiting() {
+    let mut limits = EditLimits::default();
+    let edit = limits.start(0);
+    limits.forget();
+    assert!(limits.due(EDIT_LIMIT_MS).is_empty());
+    assert!(!limits.answered(edit));
+    assert!(limits.start(0) > edit, "numbers are never handed out twice");
+}

@@ -516,6 +516,65 @@ pub fn backoff_ms(failures: u32) -> u64 {
     LOOK_EVERY_MS.saturating_mul(1 << failures.saturating_sub(1).min(8)).min(BACKOFF_MAX_MS)
 }
 
+/// How long a playlist edit made here waits for the server before it is said not to have been
+/// made (C66): counted from the press, whatever requests the edit makes on the way (an add's look
+/// at what the playlist holds, then its write), so an add and a remove end in words by the same
+/// limit. Inside the client's own wait for an answer (30 s), which no longer decides it.
+pub const EDIT_LIMIT_MS: u64 = 20_000;
+
+/// The playlist edits made here still waiting for the server (C66). Each ends once: by its
+/// answer in time, or at its limit ([`EditLimits::due`]), when the app says it was not made and
+/// puts back what it showed. An answer after that is not taken as the edit's: the playlist is
+/// read again for what the server has, and nothing more is said.
+#[derive(Debug, Clone, Default)]
+pub struct EditLimits {
+    serial: u64,
+    /// The edits waiting, by number: when each one's limit passes.
+    waiting: HashMap<u64, u64>,
+}
+
+impl EditLimits {
+    /// An edit pressed at `now_ms` starts to wait: its number.
+    pub fn start(&mut self, now_ms: u64) -> u64 {
+        self.serial += 1;
+        self.waiting.insert(self.serial, now_ms.saturating_add(EDIT_LIMIT_MS));
+        self.serial
+    }
+
+    /// Whether the edit `number` still waits: what it hears is its own (a step on the way, such
+    /// as an add's look at the playlist, may carry on).
+    pub fn waits(&self, number: u64) -> bool {
+        self.waiting.contains_key(&number)
+    }
+
+    /// The edit's answer has come: true if in time (the edit ends with it); false if its limit
+    /// already said it was not made (the answer is late: only the server's truth is read again).
+    pub fn answered(&mut self, number: u64) -> bool {
+        self.waiting.remove(&number).is_some()
+    }
+
+    /// The edits whose limit has passed at `now_ms`, oldest first: each to be said not made,
+    /// once. Their answers are not taken after this.
+    pub fn due(&mut self, now_ms: u64) -> Vec<u64> {
+        let mut due: Vec<u64> = self.waiting.iter().filter(|(_, at)| now_ms >= **at).map(|(number, _)| *number).collect();
+        due.sort_unstable();
+        for number in &due {
+            self.waiting.remove(number);
+        }
+        due
+    }
+
+    /// When the next limit passes, if any edit waits.
+    pub fn next_ms(&self) -> Option<u64> {
+        self.waiting.values().min().copied()
+    }
+
+    /// Another account's turn: no edit of the last one is answered or said to have failed.
+    pub fn forget(&mut self) {
+        self.waiting.clear();
+    }
+}
+
 /// The order of every copy of a list written to memory or disk, keyed by what the copy belongs
 /// to: the account (its folder of kept pages, the same after signing out and back in) and the
 /// list. Each write is handed a number before it is queued, and made only if no newer one was

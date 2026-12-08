@@ -1079,6 +1079,14 @@ impl Controller {
         let observed = crate::journal::ActionTime::now();
         // A reading of the playlist asked meanwhile may not have this edit (C59).
         self.list_changing(&format!("playlist:{id}"));
+        // Not answered by the limit, it ends as a refusal would (C66).
+        let number = self.edit_waits({
+            let (id, undo) = (id.clone(), undo.clone());
+            Box::new(move |ctl| {
+                ctl.list_changed(&format!("playlist:{id}"));
+                ctl.playlist_edit_failed(&id, undo, own_lists::NO_ANSWER);
+            })
+        });
         self.playlist_pool.spawn(move || {
             let result = carry_out(&client, &id, &expected, &edit);
             if let (Ok(Outcome::Done { before, .. }), Some(observed)) = (&result, &observed) {
@@ -1099,8 +1107,11 @@ impl Controller {
                     return;
                 }
                 let key = format!("playlist:{id}");
-                ctl.list_changed(&key);
-                let showing = ctl.current_route() == Some(Route::Playlist(id.clone()));
+                // (Answered after the limit, only the server's truth is read again.)
+                let late = !ctl.edit_answered(number, &key);
+                if !late {
+                    ctl.list_changed(&key);
+                }
                 // The person's own change, taken by the server: what it added is dated, and
                 // what it took out is told to the other devices. (Only what the change itself
                 // did: whatever else the playlist gained meanwhile is not this PC's to date.)
@@ -1112,6 +1123,9 @@ impl Controller {
                         None => added.edited(&id, &before, &edit, at),
                     });
                 }
+                if late {
+                    return;
+                }
                 match result {
                     // It may have changed elsewhere, and its length and running time on the page
                     // want bringing up to date: the page as kept stays (it shows the edit),
@@ -1120,6 +1134,7 @@ impl Controller {
                     // Nothing was sent. The page already shows the change, so it goes back to
                     // what the server has, and there's nothing to undo.
                     Ok(Outcome::HidesSongs) => {
+                        let showing = ctl.current_route() == Some(Route::Playlist(id.clone()));
                         let mut undo = ctl.undo.borrow_mut();
                         if undo.as_ref().is_some_and(|(_, undo)| undo.playlist() == Some(id.as_str())) {
                             *undo = None;
@@ -1131,31 +1146,38 @@ impl Controller {
                             ctl.refresh();
                         }
                     }
-                    // Not taken (D1): what the edit changed is put back wherever it shows, and
-                    // only that; the copy stays, and is read again when it can be.
-                    Err(e) if undo.is_some() => {
-                        let undo = undo.expect("matched");
-                        let removal = matches!(undo, own_lists::ListEdit::PutBack(_));
-                        // (Nothing to take back any more: it is back.)
-                        let mut kept = ctl.undo.borrow_mut();
-                        if kept.as_ref().is_some_and(|(_, undo)| undo.playlist() == Some(id.as_str())) {
-                            *kept = None;
-                        }
-                        drop(kept);
-                        ctl.playlist_edited_here(&id, undo);
-                        ctl.list_outdated(&key);
-                        ctl.toast(if removal { format!("Not removed from the playlist. {e}") } else { format!("That didn't save. {e}") });
-                    }
-                    Err(e) => {
-                        ctl.invalidate(&key);
-                        ctl.toast(format!("That didn't save. {e}"));
-                        if showing {
-                            ctl.refresh();
-                        }
-                    }
+                    Err(e) => ctl.playlist_edit_failed(&id, undo, &e.to_string()),
                 }
             });
         });
+    }
+
+    /// A playlist edit made here was not taken, or not answered by the limit (`why`).
+    fn playlist_edit_failed(self: &Rc<Self>, id: &str, undo: Option<own_lists::ListEdit>, why: &str) {
+        let key = format!("playlist:{id}");
+        match undo {
+            // Not taken (D1): what the edit changed is put back wherever it shows, and only
+            // that; the copy stays, and is read again when it can be.
+            Some(undo) => {
+                let removal = matches!(undo, own_lists::ListEdit::PutBack(_));
+                // (Nothing to take back any more: it is back.)
+                let mut kept = self.undo.borrow_mut();
+                if kept.as_ref().is_some_and(|(_, undo)| undo.playlist() == Some(id)) {
+                    *kept = None;
+                }
+                drop(kept);
+                self.playlist_edited_here(id, undo);
+                self.list_outdated(&key);
+                self.toast(if removal { format!("Not removed from the playlist. {why}") } else { format!("That didn't save. {why}") });
+            }
+            None => {
+                self.invalidate(&key);
+                self.toast(format!("That didn't save. {why}"));
+                if self.current_route() == Some(Route::Playlist(id.to_string())) {
+                    self.refresh();
+                }
+            }
+        }
     }
 
     /// Takes back a clear while its toast is visible, or a playlist edit from the last minute.
@@ -2948,6 +2970,7 @@ impl Controller {
         // is not taken for the next account's (`turn`). Likes not yet known to be on the
         // server are written down under it first, to be checked at its next sign-in.
         self.leave_likes();
+        self.forget_edits();
         self.turn.set(self.turn.get().wrapping_add(1));
         self.new_list_turn();
         {

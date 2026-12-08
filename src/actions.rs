@@ -1327,7 +1327,7 @@ impl Controller {
             PromptAction::Confirm(action) => action.apply(self.turn.get(), self),
             PromptAction::AddDuplicates { playlist_id, fresh, .. } => {
                 if !fresh.is_empty() {
-                    self.add_songs_to_playlist(playlist_id, fresh);
+                    self.add_songs_to_playlist(playlist_id, fresh, None);
                 }
             }
             PromptAction::RequestAlbum { connection, album, title } => self.request_album(connection, album, title),
@@ -1502,20 +1502,29 @@ impl Controller {
             return;
         }
         let id = playlist_id.clone();
+        // The add ends in words by the limit from this press, check and add together (C66).
+        let name = self.listening_playlist_name(&playlist_id).unwrap_or_else(|| "playlist".into());
+        let number = self.edit_waits(Box::new(move |ctl| ctl.toast(format!("Not added to “{name}”. {}", crate::controller::own_lists::NO_ANSWER))));
         self.request(
             move |client| client.playlist(&id),
             move |ctl, result| {
+                // (Answered after the limit said it was not added: nothing was.)
+                if !ctl.edit_still_waits(number) {
+                    return;
+                }
                 // If the playlist can't be read, add without the check: the add itself will
                 // report whatever is wrong.
-                let Ok(playlist) = result else { return ctl.add_songs_to_playlist(playlist_id, songs) };
+                let Ok(playlist) = result else { return ctl.add_songs_to_playlist(playlist_id, songs, Some(number)) };
                 // Note what's in it now, so the songs about to be added can be told apart.
                 ctl.notice_added(&playlist_id, &playlist.songs);
                 let present: std::collections::HashSet<&str> = playlist.songs.iter().map(|s| s.id.as_str()).collect();
                 let fresh: Vec<Song> = songs.iter().filter(|s| !present.contains(s.id.as_str())).cloned().collect();
                 let repeats = songs.len() - fresh.len();
                 if repeats == 0 {
-                    return ctl.add_songs_to_playlist(playlist_id, songs);
+                    return ctl.add_songs_to_playlist(playlist_id, songs, Some(number));
                 }
+                // (A question now: the add begins again from its answer.)
+                ctl.edit_answered(number, &format!("playlist:{playlist_id}"));
                 let name = &playlist.name;
                 // The cautious answer is the highlighted one, as it is in Spotify.
                 let (title, message, add, skip) = match (songs.len(), fresh.len()) {
@@ -1536,8 +1545,13 @@ impl Controller {
     }
 
     /// The songs go in at once, wherever the playlist is shown, and the server is told (B2).
-    fn add_songs_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>) {
+    /// Not answered by the limit (`limit`, begun at the press, or now), they come out again with
+    /// words (C66).
+    fn add_songs_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>, limit: Option<u64>) {
         if self.refuse_playlist_edit_offline() {
+            if let Some(number) = limit {
+                self.edit_answered(number, &format!("playlist:{playlist_id}"));
+            }
             return;
         }
         let known_name = self.listening_playlist_name(&playlist_id);
@@ -1551,6 +1565,17 @@ impl Controller {
         self.sidebar_changing();
         self.playlist_edited_here(&playlist_id, crate::controller::own_lists::ListEdit::Append(songs));
         let undo = (playlist_id.clone(), ids.clone());
+        let at_limit: crate::controller::own_lists::AtLimit = {
+            let (playlist_id, ids, key, name) = (playlist_id.clone(), ids.clone(), key.clone(), name.clone());
+            Box::new(move |ctl| ctl.not_added(&playlist_id, ids, &key, &name, crate::controller::own_lists::NO_ANSWER))
+        };
+        let number = match limit {
+            Some(number) => {
+                self.edit_on_limit(number, at_limit);
+                number
+            }
+            None => self.edit_waits(at_limit),
+        };
         self.request(
             move |client| {
                 client.add_to_playlist(&playlist_id, &ids)?;
@@ -1566,6 +1591,11 @@ impl Controller {
                         added.record(&playlist_id, &ids, at);
                         true
                     });
+                    // (Answered after the limit said it was not added: the server's truth is
+                    // read again, and nothing more said.)
+                    if !ctl.edit_answered(number, &key) {
+                        return;
+                    }
                     ctl.list_changed(&key);
                     ctl.toast(format!("Added to “{name}”"));
                     // The playlist as kept (with the songs in) stays, and is asked for again:
@@ -1574,19 +1604,25 @@ impl Controller {
                     ctl.sidebar_changed();
                 }
                 Err(e) => {
-                    // Not added (D1): the songs come out again wherever they went in (the rows,
-                    // the count, the queue, both copies), and nothing else that changed
-                    // meanwhile; the copy as it was stays, and is read again when it can be
-                    // (if the add was done after all, that reading shows it).
-                    let (playlist_id, ids) = undo;
-                    ctl.playlist_edited_here(&playlist_id, crate::controller::own_lists::ListEdit::Unappend(ids));
-                    ctl.list_changed(&key);
-                    ctl.list_outdated(&key);
-                    ctl.sidebar_changed();
-                    ctl.toast(format!("Not added to “{name}”. {e}"));
+                    if ctl.edit_answered(number, &key) {
+                        let (playlist_id, ids) = undo;
+                        ctl.not_added(&playlist_id, ids, &key, &name, &e.to_string());
+                    }
                 }
             },
         );
+    }
+
+    /// Not added (D1), or not answered by the limit: the songs come out again wherever they
+    /// went in (the rows, the count, the queue, both copies), and nothing else that changed
+    /// meanwhile; the copy as it was stays, and is read again when it can be (if the add was
+    /// done after all, that reading shows it).
+    pub(crate) fn not_added(self: &Rc<Self>, playlist_id: &str, ids: Vec<String>, key: &str, name: &str, why: &str) {
+        self.playlist_edited_here(playlist_id, crate::controller::own_lists::ListEdit::Unappend(ids));
+        self.list_changed(key);
+        self.list_outdated(key);
+        self.sidebar_changed();
+        self.toast(format!("Not added to “{name}”. {why}"));
     }
 
     /// Takes songs out of the playlist on screen. They disappear at once; the server is told
@@ -1887,7 +1923,7 @@ impl Controller {
                 // For this question the second button is an answer, not a way out: add them
                 // all, repeats included.
                 if let Some(PromptAction::AddDuplicates { playlist_id, all, .. }) = action {
-                    ctl.add_songs_to_playlist(playlist_id, all);
+                    ctl.add_songs_to_playlist(playlist_id, all, None);
                 }
             });
         });
@@ -1965,7 +2001,7 @@ mod recap_tests {
         *ctl.prompt.borrow_mut() = Some(PromptAction::RenamePlaylist("p".into()));
         ctl.prompt_confirmed("Renamed");
         assert_eq!(kinds(take(1)), ["playlist_renamed"]);
-        ctl.add_songs_to_playlist("p".into(), vec![song("added")]);
+        ctl.add_songs_to_playlist("p".into(), vec![song("added")], None);
         assert_eq!(take(1)[0]["song_ids"], serde_json::json!(["added"]));
         let expected = vec!["present".into()];
         ctl.edit_playlist("p".into(), expected.clone(),
