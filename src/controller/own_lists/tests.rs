@@ -49,6 +49,8 @@ struct Library {
     /// Another account's ("other") liked songs.
     other_liked: Vec<String>,
     playlist: Vec<String>,
+    /// The songs of the album "a".
+    album: Vec<String>,
     name: String,
     deleted: bool,
     /// Requests by path ("/rest/getStarred2"), counted.
@@ -100,6 +102,11 @@ impl Library {
             "/rest/getPlaylists" if self.deleted => Reply::Ok(r#""playlists":{"playlist":[]}"#.into()),
             "/rest/getPlaylists" => Reply::Ok(format!(
                 r#""playlists":{{"playlist":[{{"id":"p","name":"{}","songCount":{}}}]}}"#, self.name, self.playlist.len()
+            )),
+            "/rest/getAlbum" => Reply::Ok(format!(
+                r#""album":{{"id":"a","name":"Field","songCount":{},"song":[{}]}}"#,
+                self.album.len(),
+                self.album.iter().map(|id| entries(&[id.clone()], self.liked.contains(id))).collect::<Vec<_>>().join(",")
             )),
             "/rest/getSong" => {
                 let liked = self.liked.iter().any(|liked| liked == id);
@@ -2607,4 +2614,106 @@ fn c65_the_song_changing_while_its_reading_is_out_changes_nothing_on_the_new_one
     rig.until("Birch read once Alder's answer is in", |_| rig.asked("/rest/getSong") == songs + 1);
     rig.until("Birch's heart from its own reading", |_| player.get_track().starred);
     assert_eq!(ctl.heart_known("alder"), None, "the old song's answer was not taken");
+}
+
+/// The song `id` on the player bar, as a followed device's song is put there.
+fn on_bar(ctl: &Rc<Controller>, id: &str) {
+    let song = Song { id: id.into(), title: title(id), artist: "Wren".into(), ..Default::default() };
+    let player = ctl.ui.global::<ui::Player>();
+    player.set_track_id(id.into());
+    player.set_track(ctl.track_row(&song));
+}
+
+/// The heart drawn on the row of `id` in the list on screen.
+fn row_heart(rig: &Rig, id: &str) -> bool {
+    rig.ctl.tracks_model.row_data(rig.row_of(id)).expect("the row").starred
+}
+
+/// C66 R1 (X19 fault 5): an album page left open while the bar follows the phone: a like and an
+/// unlike pressed on the phone's Now Playing just after the bar's reading of that song reach the
+/// page's row hearts once the song leaves the bar (its reading as it leaves), without the page
+/// being opened again and without a reading of Liked songs. On 5f83bc1 the row stayed empty
+/// for over 3 minutes: the like was made ~0.2 s after the song's only reading, and the next one
+/// was dropped as the song left the bar.
+#[test]
+fn c66_an_open_album_pages_hearts_follow_likes_made_elsewhere_after_the_bars_reading() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder", "birch", "cedar"]);
+    rig.open_read(Route::Album("a".into()), &["alder", "birch", "cedar"]);
+    let lists = rig.asked("/rest/getStarred2");
+    let songs = || rig.asked("/rest/getSong");
+    for (like, next) in [(true, "cedar"), (false, "alder")] {
+        on_bar(ctl, "birch");
+        let asked = songs();
+        ctl.bar_heart_look();
+        rig.until("the bar's song read", |_| songs() == asked + 1);
+        rig.settle();
+        // (The song before, on the bar long enough, is read as it leaves too.)
+        let asked = songs();
+        // Pressed on the phone just after that reading.
+        if like { rig.lib().liked = ids(&["birch"]) } else { rig.lib().liked.clear() }
+        rig.later(26_000);
+        on_bar(ctl, next);
+        ctl.bar_heart_look();
+        rig.until("the open page's row follows the phone", |_| row_heart(&rig, "birch") == like);
+        rig.until("the new song and the one that left both read", |_| songs() == asked + 2);
+        rig.settle();
+        assert_eq!(songs(), asked + 2, "one reading each");
+        assert!(!row_heart(&rig, next));
+        rig.later(31_000);
+    }
+    assert_eq!(rig.asked("/rest/getStarred2"), lists, "no reading of the whole of Liked songs");
+}
+
+/// C66 R1, hostile: the album page is opened while the first reading of Liked songs is still out
+/// (asked before the phone's like): the like learned as the song leaves the bar shows on the
+/// row, and that older reading, answered after, does not turn it back.
+#[test]
+fn c66_an_album_page_opened_before_the_first_liked_reading_keeps_a_like_learned_meanwhile() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder", "birch"]);
+    rig.hold("/rest/getStarred2", 1);
+    let ticket = ctl.list_ask(LIKED, Moment::Hearts).expect("a first reading");
+    ctl.read_list(Route::Liked, LIKED.to_string(), ticket, Stage::of(ticket, Stage::List));
+    let first = rig.held("/rest/getStarred2");
+    rig.open_read(Route::Album("a".into()), &["alder", "birch"]);
+    on_bar(ctl, "birch");
+    ctl.bar_heart_look();
+    rig.until("the bar's song read", |_| rig.asked("/rest/getSong") == 1);
+    rig.settle();
+    rig.lib().liked = ids(&["birch"]);
+    rig.later(26_000);
+    on_bar(ctl, "alder");
+    ctl.bar_heart_look();
+    rig.until("the row follows the phone", |_| row_heart(&rig, "birch"));
+    rig.release(first, Release::Answer);
+    rig.settle();
+    assert!(row_heart(&rig, "birch"), "a reading asked before the like never turns the row back");
+    assert_eq!(ctl.heart_known("birch"), Some(true));
+}
+
+/// C66, hostile: the phone unlikes the bar's song between a reading's ask and its answer: the
+/// answer (liked, as the server stood when asked) is drawn, and the next reading, at the pace,
+/// takes the unlike; the heart is not left liked.
+#[test]
+fn c66_an_unlike_between_a_readings_ask_and_its_answer_is_taken_at_the_next_reading() {
+    let rig = Rig::new(&["birch"], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder", "birch"]);
+    rig.open_read(Route::Album("a".into()), &["alder", "birch"]);
+    assert!(row_heart(&rig, "birch"));
+    on_bar(ctl, "birch");
+    rig.hold("/rest/getSong", 1);
+    ctl.bar_heart_look();
+    let reading = rig.held("/rest/getSong");
+    rig.lib().liked.clear();
+    rig.release(reading, Release::Answer);
+    rig.settle();
+    assert!(row_heart(&rig, "birch"), "as the server stood when asked");
+    rig.later(31_000);
+    ctl.bar_heart_look();
+    rig.until("the unlike at the next reading", |_| !row_heart(&rig, "birch"));
+    assert!(!ctl.ui.global::<ui::Player>().get_track().starred);
 }

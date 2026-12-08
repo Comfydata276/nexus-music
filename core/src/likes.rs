@@ -493,6 +493,12 @@ impl Likes {
 /// no more than about this far behind the server.
 pub const BAR_HEART_EVERY_MS: u64 = crate::own_lists::LOOK_EVERY_MS;
 
+/// A song that leaves the bar this long or more after its last reading was asked is read once
+/// more (C66): a like made elsewhere while it was there (a phone's heart pressed just after
+/// Next, after the song's first reading) is not lost with it. One on the bar less long than
+/// this (songs skipped through) is not.
+pub const LEFT_AFTER_MS: u64 = 2_000;
+
 /// A reading of one song asked for the bar's heart: hand its number back with the answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SongAsk {
@@ -513,6 +519,8 @@ pub struct SongAsk {
 ///   song gone from the bar, asked before Offline mode was switched on, or under another account
 ///   ([`BarHeart::forget`]) changes nothing. (Whether it may turn the heart is
 ///   [`Likes::read_song`]'s to say.)
+/// * the song that last left the bar [`LEFT_AFTER_MS`] or more after its last reading is read
+///   once more, after the bar's own (C66); its answer is taken for it, wherever it is drawn.
 #[derive(Debug, Clone, Default)]
 pub struct BarHeart {
     serial: u64,
@@ -520,8 +528,11 @@ pub struct BarHeart {
     song: Option<String>,
     /// When it was last asked about since it came to the bar.
     asked_ms: Option<u64>,
-    /// The reading out: its number, its song, and when it was asked.
-    out: Option<(u64, String, u64)>,
+    /// The reading out: its number, its song, when it was asked, and whether it is the reading
+    /// of a song that left the bar.
+    out: Option<(u64, String, u64, bool)>,
+    /// The song that left the bar owed one more reading (C66).
+    left: Option<String>,
     failures: u32,
     backoff_until_ms: Option<u64>,
     offline: bool,
@@ -536,8 +547,14 @@ impl BarHeart {
     /// whether the app is offline. Returns the reading to ask now, if one is due.
     pub fn look(&mut self, now_ms: u64, song: Option<&str>, shown: bool, offline: bool) -> Option<SongAsk> {
         if self.song.as_deref() != song {
-            self.song = song.map(str::to_string);
+            let old = std::mem::replace(&mut self.song, song.map(str::to_string));
+            if old.is_some() && self.asked_ms.is_some_and(|at| now_ms.saturating_sub(at) >= LEFT_AFTER_MS) {
+                self.left = old;
+            }
             self.asked_ms = None;
+        }
+        if self.left.is_some() && self.left == self.song {
+            self.left = None;
         }
         if offline && !self.offline {
             // No answer to a reading asked before now is taken.
@@ -546,35 +563,39 @@ impl BarHeart {
             self.asked_ms = None;
         }
         self.offline = offline;
-        let id = self.song.clone()?;
         if offline || !shown {
             return None;
         }
-        if let Some((_, _, at)) = self.out {
+        if let Some((_, _, at, _)) = self.out {
             if now_ms.saturating_sub(at) < crate::own_lists::ASK_LOST_MS {
                 return None;
             }
             self.out = None;
         }
-        if self.backoff_until_ms.is_some_and(|until| now_ms < until)
-            || self.asked_ms.is_some_and(|at| now_ms.saturating_sub(at) < BAR_HEART_EVERY_MS)
-        {
+        if self.backoff_until_ms.is_some_and(|until| now_ms < until) {
             return None;
         }
+        let due = self.asked_ms.is_none_or(|at| now_ms.saturating_sub(at) >= BAR_HEART_EVERY_MS);
+        let (id, leaving) = match self.song.clone().filter(|_| due) {
+            Some(id) => {
+                self.asked_ms = Some(now_ms);
+                (id, false)
+            }
+            None => (self.left.take()?, true),
+        };
         self.serial += 1;
-        self.asked_ms = Some(now_ms);
-        self.out = Some((self.serial, id.clone(), now_ms));
+        self.out = Some((self.serial, id.clone(), now_ms, leaving));
         Some(SongAsk { number: self.serial, id })
     }
 
     /// The reading numbered `number` came back at `now_ms`: the song's like (None: it could not
     /// be read). Returns the song and its like to take, if the reading is the one out and its
-    /// song is still on the bar.
+    /// song is still on the bar, or it was the reading of a song that left the bar.
     pub fn answered(&mut self, now_ms: u64, number: u64, liked: Option<bool>) -> Option<(String, bool)> {
         if self.out.as_ref().is_none_or(|(out, ..)| *out != number) {
             return None;
         }
-        let (_, id, _) = self.out.take()?;
+        let (_, id, _, leaving) = self.out.take()?;
         let Some(liked) = liked else {
             self.failures += 1;
             self.backoff_until_ms = Some(now_ms.saturating_add(crate::own_lists::backoff_ms(self.failures)));
@@ -582,17 +603,19 @@ impl BarHeart {
         };
         self.failures = 0;
         self.backoff_until_ms = None;
-        (self.song.as_deref() == Some(id.as_str())).then_some((id, liked))
+        (leaving || self.song.as_deref() == Some(id.as_str())).then_some((id, liked))
     }
 
     /// When the app is next to [`BarHeart::look`], if at all: never with no song on the bar, the
     /// window not shown, or offline.
     pub fn next_ms(&self, now_ms: u64, shown: bool, offline: bool) -> Option<u64> {
-        if self.song.is_none() || !shown || offline {
+        if (self.song.is_none() && self.left.is_none()) || !shown || offline {
             return None;
         }
         let mut at = match (&self.out, self.asked_ms) {
-            (Some((_, _, asked)), _) => asked.saturating_add(crate::own_lists::ASK_LOST_MS),
+            (Some((_, _, asked, _)), _) => asked.saturating_add(crate::own_lists::ASK_LOST_MS),
+            // (A song that left the bar is read as soon as nothing is out.)
+            (None, _) if self.left.is_some() => now_ms,
             (None, Some(asked)) => asked.saturating_add(BAR_HEART_EVERY_MS),
             (None, None) => now_ms,
         };
