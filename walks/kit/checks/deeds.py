@@ -14,8 +14,9 @@ answers around it are spoiled, as an owner's proxy can:
 - D6: the delete is done and its answer held back; meanwhile the network is cut (the pacer, the
   Wine copy's only way to the servers, stopped: every connection closed, every new one refused,
   as when the Wi-Fi drops). The delete was written and its result lost (K2, K5): the app must
-  end in words that say it is not known ("couldn't confirm"), never "nothing was deleted", and
-  never stay at "Deleting…".
+  end in words that say it is not known ("couldn't confirm"), or that it was done when another
+  answer had already told core the life moved; never "nothing was deleted", and never stay at
+  "Deleting…".
 
 Each check after the first also shows that a song started after a delete is recorded: its
 `history()` needs listening rows on the server within 60 s of a song starting (the closing
@@ -219,6 +220,32 @@ def deeds_checks(w):
             time.sleep(0.2)
         return None, last, seconds
 
+    def cancel_place():
+        """The sheet's Cancel: read (loosely: the reading may keep an edge of the button on the
+        word), or else placed from the sheet's last line of words. The sheet is centred in the
+        window, 580 px wide; Cancel sits 207 px left of its right edge, 43 px below its last
+        line (measured on the rig's pictures)."""
+        words = middle_tsv()
+        read = next(((x, y) for x, y, found in words if "ancel" in found), None)
+        if read:
+            return read
+        # The sheet's own lines: from its "Enter your Nexus password…" line down, each next
+        # line within 90 px of the last (the field, read or not, then the words under it); the page's words
+        # below the sheet lie further off (93 px on the rig).
+        rows = sorted({y for x, y, found in words if 300 <= x <= 850
+                       and found.strip("|()….") not in ("Delete", "history", "Deleting")})
+        enter = next((y for x, y, found in words if found == "Enter" and 300 <= x <= 850), None)
+        if enter is None:
+            return (659, 479)
+        last = enter
+        for y in rows:
+            if y <= last:
+                continue
+            if y - last > 90:
+                break
+            last = y
+        return (575 + 290 - 207, last + 43)
+
     def close_dialog():
         # After the pictures at other sizes the window is drawn again: a moment before reading,
         # then Cancel until the sheet is gone (one reading can miss the sheet or its button).
@@ -226,9 +253,7 @@ def deeds_checks(w):
         for _ in range(4):
             if not until(password_open, 2, 0.5):
                 return
-            cancel = place_big("Cancel")
-            if cancel:
-                pc.click(cancel, "Cancel")
+            pc.click(cancel_place(), "Cancel")
             if until(lambda: not password_open(), 5, 0.5):
                 return
         pc.note("(the delete's sheet would not close with Cancel: the next check finds it open)")
@@ -307,9 +332,13 @@ def deeds_checks(w):
                     raise Fail("the backend did not delete: " + seen)
                 if what is None:
                     raise Fail("the delete was written and the network cut; the app said nothing within 45 s: " + seen)
-                if what != "unconfirmed":
-                    raise Fail("the delete was written and its result lost; the app did not say it is not known: "
-                               + seen)
+                # The truth either way: "couldn't confirm" (nothing told core the life moved), or
+                # "deleted" when another answer had already carried the new life to core before
+                # the cut (core then knows it was done). Never a guess of "nothing deleted",
+                # "couldn't reach", or a sheet closed with no words.
+                if what not in ("unconfirmed", "done"):
+                    raise Fail("the delete was written and its result lost; the app said neither that it is not "
+                               "known nor that it was done: " + seen)
                 return seen
             finally:
                 if cut:
@@ -354,7 +383,9 @@ def deeds_checks(w):
                         raise Fail("the backend deleted, the delete's own answer was a 502 page, and the app did not "
                                    "say it was deleted: " + seen)
                 else:
-                    if after != before or left != had:
+                    # Rows may rise meanwhile (the song playing is recorded): only a moved life or
+                    # fewer rows would be the delete's doing.
+                    if after != before or left < had:
                         raise Fail("the backend changed though the delete never reached it: " + seen)
                     if what != "not yet":
                         raise Fail("the delete never reached the backend, and the app did not say what it saw "

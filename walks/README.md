@@ -133,8 +133,9 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   A check where no other call came during the hold has no verdict (NOT RUN), never a pass.
   D6: the delete is done and its answer held; meanwhile the network is cut (the pacer stopped,
   so every connection of the Wine copy closes and new ones are refused, as when the Wi-Fi
-  drops); the app must say it couldn't confirm the delete, never "nothing was deleted", and
-  never stay at "Deleting…". Every check after the first also needs listening rows on the
+  drops); the app must say it couldn't confirm the delete (or that it was deleted, when another
+  answer had already carried the new life to core), never "nothing was deleted", and never stay
+  at "Deleting…". Every check after the first also needs listening rows on the
   server within 60 s of a song starting after the previous delete (NOT RUN otherwise).
 
 - **car** (the phone as Android Auto sees it; C1 to C8): the phone repository's car probe
