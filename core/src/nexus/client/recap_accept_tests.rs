@@ -56,7 +56,13 @@ impl Rig {
 /// The notice's status answered (`version`), the server confirmed, 20 s on. From here the rig
 /// answers nothing by itself.
 fn offered(version: u64) -> Rig {
+    offered_skewed(version, 0)
+}
+
+/// `offered`, the wall clock `wall_skew` ms from the line's throughout.
+fn offered_skewed(version: u64, wall_skew: i64) -> Rig {
     let mut rig = Rig::new(DeviceKind::Pc);
+    rig.wall_skew = wall_skew;
     // The line's clock and the rig's together from the start, as the apps drive core.
     rig.client.advance_line_clock(rig.now);
     let start = rig.start(Kept { saved: Some(saved(4)), device_secret: Some(our_key()), ..Kept::default() });
@@ -1167,7 +1173,7 @@ fn serve(rig: &mut Rig, page: fn() -> (u16, Vec<u8>), out: Vec<Do>, back: u64, c
 /// before: nothing asked the server by itself, and the rows waited for a press.
 #[test]
 fn waiting_rows_reach_the_server_within_half_a_minute_of_its_return_with_nothing_pressed() {
-    rows_reach_the_server_after(proxy_page);
+    rows_reach_the_server_after(proxy_page, 0);
 }
 
 /// C61 (F2): the same after a complete JSON error from a proxy for the rows' own batch (HTTP 404
@@ -1176,14 +1182,46 @@ fn waiting_rows_reach_the_server_within_half_a_minute_of_its_return_with_nothing
 /// them ask, and they waited for unrelated work.
 #[test]
 fn waiting_rows_ask_the_check_themselves_after_a_json_error_for_their_batch() {
-    rows_reach_the_server_after(json_404);
+    rows_reach_the_server_after(json_404, 0);
 }
 
-fn rows_reach_the_server_after(page: fn() -> (u16, Vec<u8>)) {
+/// C61 (F3): the recap rows' retry is kept on the wall clock (as it is taken) and wakes core on
+/// the line's. Their batch answered "busy" with the server still confirmed (nothing else wakes
+/// core), and the two clocks the same or an hour apart either way: the rows go again at their
+/// retry, 30 s on. Red before: the wall time was handed out as a line time, an hour late (wall
+/// ahead) or never (wall behind). The rows' return after a proxy's page holds with them apart.
+#[test]
+fn the_recap_rows_retry_wakes_core_on_the_lines_clock_when_the_wall_clock_differs() {
+    for skew in [-3_600_000, 0, 3_600_000] {
+        let case = format!("wall {skew:+} ms");
+        let mut rig = offered_skewed(4, skew);
+        rig.after(1_000, Happened::EventsWaiting { account: ours(), life: 1, pending: 0, from_sequence: 1 });
+        rig.after(0, recap_waiting());
+        let first = send_recap_row(&mut rig);
+        let out = rig.after(100, answered(first, refused(Refusal::Busy { retry_after_seconds: None })));
+        assert!(rig.client.active_confirmed(), "{case}: busy is the server answering");
+        let busy = rig.now;
+        let mut checks = Vec::new();
+        let mut sent = serve(&mut rig, proxy_page, out, 0, &mut checks);
+        while sent.is_none() && rig.now < busy + 2 * 3_600_000 {
+            let Some(wake) = rig.client.next_line_ms().filter(|wake| *wake > rig.now) else { break };
+            let out = rig.after(wake - rig.now, Happened::Wake);
+            sent = serve(&mut rig, proxy_page, out, 0, &mut checks);
+        }
+        let sent = sent.unwrap_or_else(|| panic!("{case}: the rows never went again (now +{} ms)", rig.now - busy));
+        assert!((busy + 30_000..=busy + 31_000).contains(&sent), "{case}: sent again {} ms after busy", sent - busy);
+        assert!(checks.is_empty(), "{case}: no check was owed: {checks:?}");
+    }
+    for skew in [3_600_000, -3_600_000] {
+        rows_reach_the_server_after(proxy_page, skew);
+    }
+}
+
+fn rows_reach_the_server_after(page: fn() -> (u16, Vec<u8>), wall_skew: i64) {
     for legacy in [false, true] {
         for away_ms in [0, 12_000, 47_000, 200_000, 20 * 60_000] {
-            let case = format!("legacy {legacy}, away {away_ms} ms");
-            let mut rig = offered(4);
+            let case = format!("legacy {legacy}, away {away_ms} ms, wall {wall_skew:+} ms");
+            let mut rig = offered_skewed(4, wall_skew);
             let first = if legacy {
                 let out = rig.after(1_000, Happened::EventsWaiting { account: ours(), life: 1, pending: 1, from_sequence: 1 });
                 let (read, _, life) = read_asked(&out).expect("a read");

@@ -185,15 +185,18 @@ struct Rig {
     /// other things, with the server ours and up); C37's own tests turn it off and answer,
     /// fail or hold that check by hand.
     confirm: bool,
+    /// How far the wall clock (`Given::now_ms`) is from the line's (`now`): none but in tests of
+    /// the two clocks apart (C61 F3).
+    wall_skew: i64,
 }
 
 impl Rig {
     fn new(kind: DeviceKind) -> Rig {
-        Rig { client: Client::default(), kind, now: START_MS, log: Vec::new(), shown: None, handed: 0, confirm: true }
+        Rig { client: Client::default(), kind, now: START_MS, log: Vec::new(), shown: None, handed: 0, confirm: true, wall_skew: 0 }
     }
 
     fn given(&self) -> Given {
-        Given { now_ms: self.now, local_offset_minutes: 600, random: Some(Random::new([0x42; 32])) }
+        Given { now_ms: self.now.saturating_add_signed(self.wall_skew), local_offset_minutes: 600, random: Some(Random::new([0x42; 32])) }
     }
 
     fn take(&mut self, mut out: Vec<Do>) -> Vec<Do> {

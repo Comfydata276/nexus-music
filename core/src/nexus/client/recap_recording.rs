@@ -654,7 +654,11 @@ impl Client {
         // C63: rows held after a batch's answer are sent again at their retry, woken for it
         // rather than left for the app's tick or the next press.
         // Once passed, it is taken when the server's yes is held again; it wakes nothing more.
-        let retry = live.recap.retry_at.filter(|at| live.recap.held && *at > self.line_clock() && self.recap_rows_waiting());
+        // F3: the retry is on the wall clock (`given.now_ms`, as `recap_due` takes it); the wake
+        // is on the line's, through the two last noted together.
+        let retry = live.recap.retry_at.filter(|_| live.recap.held && self.recap_rows_waiting())
+            .and_then(|at| self.line_wall.map(|(wall, line)| line.saturating_add(at.saturating_sub(wall))))
+            .filter(|at| *at > self.line_clock());
         accept.into_iter().chain(retry).min()
     }
 
