@@ -889,12 +889,12 @@ impl Controller {
                 chosen.dedup_by(|a, b| a.id == b.id);
                 debug_assert_eq!(chosen.len(), ids.len());
                 self.set_song_stars(chosen, like);
-                self.toast(match (changed, like) {
+                self.toast(self.like_words(match (changed, like) {
                     (1, true) => "1 song added to Liked songs".to_string(),
                     (n, true) => format!("{n} songs added to Liked songs"),
                     (1, false) => "1 song removed from Liked songs".to_string(),
                     (n, false) => format!("{n} songs removed from Liked songs"),
-                });
+                }));
             }
             ("remove-playlist", Target::Songs { playlist: Some((playlist, chosen)), .. }) => {
                 self.remove_chosen_from_playlist(playlist.clone(), chosen)
@@ -1761,7 +1761,7 @@ impl Controller {
         }
         let starred = !self.is_starred(song);
         self.press_likes(std::slice::from_ref(song), starred);
-        self.toast(if starred { "Added to Liked songs" } else { "Removed from Liked songs" });
+        self.toast(self.like_words(if starred { "Added to Liked songs" } else { "Removed from Liked songs" }.to_string()));
     }
 
     /// Likes or unlikes these songs. Liked songs shows it at once, open or not, online or

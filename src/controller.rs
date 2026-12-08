@@ -5398,7 +5398,7 @@ mod person_waiting_tests {
     #[test]
     fn a_session_end_saves_what_a_close_saves_and_is_watched_on_its_own() {
         let end = body(include_str!("controller.rs"), "end_windows_session");
-        let order = ["self.link_host_leave_word();", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
+        let order = ["self.link_host_leave_word();", "self.likes_exit();", "self.write_lists_now();", "self.save_queue();", "self.save_settings();", ".save_if_due(true);",
             "self.saver.flush();", "crate::journal::finish();", "self.link_host_leave_wait(", "self.finish_quit();",
             "diagnostics::finish(self);"];
         let at: Vec<usize> = order.iter().map(|step| end.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
@@ -5406,8 +5406,16 @@ mod person_waiting_tests {
         // What `main` does after the event loop, the session's end does too.
         let main = include_str!("main.rs");
         let tail = &main[main.find("slint::run_event_loop_until_quit()").unwrap()..main.find("if !controller::end_window_thread(").unwrap()];
-        for step in ["save_queue()", "save_settings()", "save_if_due(true)", "saver.flush()", "journal::finish()", "diagnostics::finish("] {
+        for step in ["likes_exit()", "write_lists_now()", "save_queue()", "save_settings()", "save_if_due(true)", "saver.flush()",
+            "journal::finish()", "diagnostics::finish("] {
             assert!(tail.contains(step) && end.contains(step), "{step}");
+        }
+        // Quit, the session's end and `main`'s end write down the likes not yet on the server and
+        // the own lists' copies waiting, before the queue (C59 A2-1, A2-7).
+        let quit = body(include_str!("controller.rs"), "quit");
+        for text in [quit.as_str(), end.as_str(), tail] {
+            let (likes, lists, queue) = (text.find("likes_exit()"), text.find("write_lists_now()"), text.find("save_queue()"));
+            assert!(likes.is_some() && likes < lists && lists < queue, "likes, lists, then the queue");
         }
         // And the component's helpers ended after, from the watcher, as `main` ends them.
         let session = include_str!("session.rs");

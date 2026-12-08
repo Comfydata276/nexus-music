@@ -249,6 +249,7 @@ impl Rig {
                 job();
             }
             self.ctl.write_lists_due();
+            self.ctl.sidebar_wake_due();
         }
     }
 
@@ -260,6 +261,7 @@ impl Rig {
                 job();
             }
             self.ctl.write_lists_due();
+            self.ctl.sidebar_wake_due();
         }
     }
 
@@ -1463,5 +1465,140 @@ fn c59_a2_measure_long_lists_on_disk() {
         let press = started.elapsed();
         rig.until("the press settled", |ctl| !ctl.like_pending(&format!("press-{place}")));
         eprintln!("a like on Liked songs of 20,000 ({place}): {press:?} on the window's thread");
+    }
+}
+
+/// R1 (the last replay's MUST 1): a press made in Offline mode is shown as not saved yet at once,
+/// on the bar and on every row already drawn, and the words said at the press do not claim it is
+/// saved. On 6d5ee33 the bar and the row showed a full heart with no sign, and "Added to Liked
+/// songs", though nothing was sent.
+#[test]
+fn c59_r1_an_offline_press_shows_not_saved_yet_on_the_bar_and_every_row_at_once() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    let player = ctl.ui.global::<ui::Player>();
+    player.set_track_id("alder".into());
+    player.set_track(ctl.track_row(&song("alder")));
+    ctl.set_offline_mode(true);
+    // (Offline mode opens Downloads: back to the playlist, drawn from its kept copy.)
+    rig.open(Route::Playlist("p".into()));
+    rig.until("the playlist drawn", |_| rig.shown() == ids(&["alder", "birch"]));
+    rig.settle();
+    ctl.toggle_song_star(&song("alder"));
+    let row = ctl.tracks_model.row_data(rig.row_of("alder")).unwrap();
+    assert!(row.starred && row.star_pending, "the row drawn before the press: {row:?}");
+    let track = player.get_track();
+    assert!(track.starred && track.star_pending, "the bar");
+    assert!(rig.toast().contains("not saved yet"), "the words: {}", rig.toast());
+    rig.settle();
+    assert_eq!(rig.asked("/rest/star"), 0, "nothing sent in Offline mode");
+}
+
+/// R2 (the last replay's MUST 2): a Ctrl+R pressed while slow readings are out, and those
+/// readings fail once: the Ctrl+R is still done, as a Ctrl+R, without waiting out the back-off
+/// and with nothing else touched; the side bar and the page come right. On 6d5ee33 the owed
+/// readings were held behind the back-off with nothing to wake them.
+#[test]
+fn c59_r2_a_ctrl_r_owed_behind_failed_readings_is_still_done() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    let name = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| p.name.clone());
+    rig.hold("/rest/getPlaylists", 1);
+    rig.hold("/rest/getPlaylist", 1);
+    rig.later(31_000);
+    ctl.came_to_front();
+    let side = rig.held("/rest/getPlaylists");
+    let page = rig.held("/rest/getPlaylist");
+    {
+        let mut library = rig.lib();
+        library.name = "Veranda".into();
+        library.playlist.push("cedar".into());
+    }
+    ctl.refresh();
+    rig.release(side, Release::Garbage);
+    rig.release(page, Release::Garbage);
+    rig.until("the side bar right", |_| name().as_deref() == Some("Veranda"));
+    rig.until("the page right", |_| rig.shown() == ids(&["alder", "cedar"]));
+    assert!(!ctl.unreachable.get());
+}
+
+/// R2: an automatic side bar reading owed while one is out, and that one fails: it is asked by
+/// itself once the back-off allows, without the window being brought to the front again. On
+/// 6d5ee33 nothing woke for it, and the side bar kept the old name.
+#[test]
+fn c59_r2_an_owed_side_bar_reading_held_back_by_a_failure_is_asked_once_the_back_off_allows() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open(Route::Settings);
+    rig.settle();
+    let name = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| p.name.clone());
+    rig.hold("/rest/getPlaylists", 1);
+    rig.later(31_000);
+    ctl.came_to_front();
+    let first = rig.held("/rest/getPlaylists");
+    rig.lib().name = "Veranda".into();
+    // The server back: a reading of the side bar is owed while one is out.
+    ctl.lists_back_online();
+    rig.release(first, Release::Garbage);
+    rig.settle();
+    assert_ne!(name().as_deref(), Some("Veranda"), "asked inside the back-off");
+    let asked = rig.asked("/rest/getPlaylists");
+    rig.later(31_000);
+    rig.until("asked by itself once the back-off allows", |_| name().as_deref() == Some("Veranda"));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylists"), asked + 1);
+}
+
+/// R3 (the last replay's MUST 3): Ctrl+R while a list's copy is still being read from the disk
+/// never leaves "This list isn't kept on this PC" or a network error standing over the copy that
+/// then comes: it is drawn when it comes, and online the forced reading still goes out. On
+/// 6d5ee33 the error stayed and the copy was not drawn until the page was opened again.
+#[test]
+fn c59_r3_ctrl_r_while_a_copy_is_read_from_the_disk_draws_it_when_it_comes_online() {
+    ctrl_r_during_a_cold_read(false);
+}
+
+/// R3, in Offline mode.
+#[test]
+fn c59_r3_ctrl_r_while_a_copy_is_read_from_the_disk_draws_it_when_it_comes_offline() {
+    ctrl_r_during_a_cold_read(true);
+}
+
+fn ctrl_r_during_a_cold_read(offline: bool) {
+    {
+        let rig = Rig::new(&[], &["alder", "birch"]);
+        let ctl = &rig.ctl;
+        let route = Route::Playlist("p".into());
+        rig.open_read(route.clone(), &["alder", "birch"]);
+        rig.until("the copy on disk", |_| rig.on_disk("playlist:p") == Some(ids(&["alder", "birch"])));
+        rig.open(Route::Settings);
+        ctl.cache.borrow_mut().clear();
+        if offline {
+            ctl.set_offline_mode(true);
+            rig.settle();
+        }
+        let asked = rig.asked("/rest/getPlaylist");
+        if !offline {
+            rig.hold("/rest/getPlaylist", 1);
+        }
+        let gate = rig.hold_disk();
+        rig.open(route.clone());
+        ctl.refresh();
+        if !offline {
+            let forced = rig.held("/rest/getPlaylist");
+            rig.release(forced, Release::Garbage);
+        }
+        rig.settle();
+        let view = ctl.ui.global::<ui::View>();
+        assert_eq!(view.get_error(), "", "offline {offline}: said while its copy is coming");
+        drop(gate);
+        rig.until("the copy drawn when it came", |_| rig.shown() == ids(&["alder", "birch"]) && !view.get_loading());
+        rig.settle();
+        assert_eq!(view.get_error(), "", "offline {offline}: an error left over the copy");
+        if !offline {
+            assert_eq!(rig.asked("/rest/getPlaylist"), asked + 1, "the forced reading went out");
+        }
     }
 }

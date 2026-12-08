@@ -446,3 +446,27 @@ fn an_own_change_to_the_playlists_voids_side_bar_readings_asked_before_it_and_on
     assert!(lists.owed_now(SIDEBAR), "and the side bar is read again at once");
     assert!(lists.ask(SIDEBAR, Moment::Changed, 10, IN_VIEW).is_some());
 }
+
+#[test]
+fn a_ctrl_r_owed_behind_a_failed_reading_is_asked_at_once_and_an_automatic_one_wakes_after_the_back_off() {
+    // Ctrl+R while a reading is out, and that reading fails.
+    let mut lists = Lists::new();
+    let first = lists.ask(SIDEBAR, Moment::Front, 0, IN_VIEW).expect("asked");
+    lists.started(SIDEBAR, first, 0);
+    assert!(lists.ask(SIDEBAR, Moment::Forced, 10, IN_VIEW).is_none(), "one out at a time");
+    assert!(lists.failed(SIDEBAR, first, 20));
+    assert!(lists.owed_forced(SIDEBAR), "the person's Ctrl+R is owed");
+    let again = lists.ask(SIDEBAR, Moment::Forced, 20, IN_VIEW).expect("a Ctrl+R is not held behind the back-off");
+    assert!(again.forced());
+    // An automatic reading owed (an own change answered while one was out), and that one fails.
+    let mut lists = Lists::new();
+    let first = lists.ask(SIDEBAR, Moment::Front, 0, IN_VIEW).expect("asked");
+    lists.started(SIDEBAR, first, 0);
+    assert!(lists.ask(SIDEBAR, Moment::Changed, 10, IN_VIEW).is_none());
+    assert!(lists.failed(SIDEBAR, first, 20));
+    assert!(!lists.owed_forced(SIDEBAR));
+    assert!(lists.ask(SIDEBAR, Moment::Changed, 30, IN_VIEW).is_none(), "held back by the back-off");
+    let wake = lists.owed_wake_ms(SIDEBAR, 30).expect("a wake for it");
+    assert!(lists.ask(SIDEBAR, Moment::Changed, wake, IN_VIEW).is_some(), "asked by itself once the back-off allows");
+    assert_eq!(lists.owed_wake_ms(SIDEBAR, wake), None);
+}

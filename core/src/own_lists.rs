@@ -285,6 +285,20 @@ impl Lists {
         self.reads.get(key).is_some_and(|reads| reads.again && reads.out.is_none() && reads.changing == 0 && !reads.gone)
     }
 
+    /// Whether the reading owed for `key` is the person's: a Ctrl+R pressed while one was out.
+    /// It is asked as a Ctrl+R is, whatever the back-off (R2).
+    pub fn owed_forced(&self, key: &str) -> bool {
+        self.owed_now(key) && self.reads.get(key).is_some_and(|reads| reads.forced_owed)
+    }
+
+    /// When a reading owed for `key`, held back by the back-off after a failed one, may be asked
+    /// by itself: the app wakes then and asks it, without waiting for the person (R2). None if
+    /// none is owed or nothing holds it back.
+    pub fn owed_wake_ms(&self, key: &str, now_ms: u64) -> Option<u64> {
+        let reads = self.reads.get(key).filter(|_| self.owed_now(key))?;
+        reads.backoff_until_ms.filter(|&until| until > now_ms)
+    }
+
     /// The ask for `ticket` has been taken up by its thread at `now_ms`: it is on the wire, and
     /// the reading it brings is the server's as of about then.
     pub fn started(&mut self, key: &str, ticket: Ticket, now_ms: u64) {

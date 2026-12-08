@@ -65,6 +65,9 @@ pub struct OwnLists {
     write_due: std::cell::Cell<Option<Instant>>,
     /// The thread that reads and writes the copies on disk, one at a time and in order.
     disk: Pool,
+    /// Wakes for the side bar's owed reading once the back-off allows (R2), and when.
+    sidebar_wake: slint::Timer,
+    sidebar_wake_ms: std::cell::Cell<Option<u64>>,
     /// The reads of copies on disk under way, by list.
     cold: RefCell<HashMap<String, Cold>>,
     /// Moves the lists' clock on, in tests.
@@ -107,6 +110,8 @@ impl Default for OwnLists {
             write_timer: slint::Timer::default(),
             write_due: Default::default(),
             disk: Pool::new("lists-disk", 1, false),
+            sidebar_wake: slint::Timer::default(),
+            sidebar_wake_ms: Default::default(),
             cold: RefCell::default(),
             #[cfg(test)]
             shift_ms: Default::default(),
@@ -225,6 +230,8 @@ impl Controller {
         self.own_lists.lists.borrow_mut().new_turn(self.turn.get());
         *self.own_lists.shown.borrow_mut() = None;
         self.own_lists.timer.stop();
+        self.own_lists.sidebar_wake.stop();
+        self.own_lists.sidebar_wake_ms.set(None);
         // (A read of the last account's copies still under way is not taken: `turn`.)
         self.own_lists.cold.borrow_mut().clear();
     }
@@ -251,20 +258,56 @@ impl Controller {
     /// as nothing stands in its way, without the person doing anything (A2-5). A page's is
     /// asked while it is on screen in a shown window (else when next opened or brought to the
     /// front); the side bar's in a shown window (else on coming back).
+    /// A Ctrl+R owed is done as a Ctrl+R, whatever the back-off; an automatic one held back by
+    /// the back-off after a failed reading is asked by itself once that allows (R2): a page's at
+    /// its check, the side bar's at a wake of its own.
     fn ask_owed(self: &Rc<Self>, key: &str) {
-        if !self.own_lists.lists.borrow().owed_now(key) {
+        let (owed, forced) = {
+            let lists = self.own_lists.lists.borrow();
+            (lists.owed_now(key), lists.owed_forced(key))
+        };
+        if !owed {
             return;
         }
+        let moment = if forced { Moment::Forced } else { Moment::Changed };
         if key == SIDEBAR {
-            if let Some(ticket) = self.list_ask(SIDEBAR, Moment::Changed) {
-                self.read_sidebar(ticket);
+            match self.list_ask(SIDEBAR, moment) {
+                Some(ticket) => self.read_sidebar(ticket),
+                None => self.arm_sidebar_wake(),
             }
         } else if let Some(route) = own_route(key)
-            && let Some(ticket) = self.list_ask(key, Moment::Changed)
+            && let Some(ticket) = self.list_ask(key, moment)
         {
             self.read_list(route, key.to_string(), ticket, Stage::of(ticket, Stage::List));
         }
         self.arm_list_check();
+    }
+
+    /// Wakes when the side bar's owed reading may be asked by itself (the back-off after a
+    /// failed one is over), if one is owed.
+    fn arm_sidebar_wake(&self) {
+        let now = self.list_now_ms();
+        let Some(at) = self.own_lists.lists.borrow().owed_wake_ms(SIDEBAR, now) else { return };
+        self.own_lists.sidebar_wake_ms.set(Some(at));
+        let wait = at.saturating_sub(now).max(LEAST_WAIT_MS);
+        self.own_lists.sidebar_wake.start(slint::TimerMode::SingleShot, Duration::from_millis(wait), || {
+            with(|ctl| ctl.sidebar_woken());
+        });
+    }
+
+    fn sidebar_woken(self: &Rc<Self>) {
+        self.own_lists.sidebar_wake_ms.set(None);
+        self.ask_owed(SIDEBAR);
+    }
+
+    /// As `sidebar_wake` would, once due on the lists' clock (the tests' loop runs no Slint
+    /// timers).
+    #[cfg(test)]
+    pub(crate) fn sidebar_wake_due(self: &Rc<Self>) {
+        if self.own_lists.sidebar_wake_ms.get().is_some_and(|at| self.list_now_ms() >= at) {
+            self.own_lists.sidebar_wake.stop();
+            self.sidebar_woken();
+        }
     }
 
     /// An own change to `key` the kept copy does not draw by itself was taken by the server:
@@ -584,8 +627,17 @@ impl Controller {
                 }
             }
         }
-        *self.own_lists.shown.borrow_mut() = Some(Shown { key: key.clone(), drawn, scroll, waiting: false });
+        // A Ctrl+R while its copy is still being read from the disk: the copy is drawn when it
+        // comes, and the reading asked for goes out meanwhile (R3).
+        let waiting = !drawn && self.own_lists.cold.borrow().contains_key(&key);
+        *self.own_lists.shown.borrow_mut() = Some(Shown { key: key.clone(), drawn, scroll, waiting });
         self.ask_shown(route, key, force, drawn);
+    }
+
+    /// The page on screen is `key`'s, and its copy on disk is being read to draw it: nothing
+    /// says it is not there before that read is in (R3).
+    fn disk_copy_coming(&self, key: &str) -> bool {
+        self.own_lists.shown.borrow().as_ref().is_some_and(|shown| shown.key == key && shown.waiting)
     }
 
     /// The server asked for the own list on screen as `Lists::ask` decides, once what is kept
@@ -607,7 +659,7 @@ impl Controller {
                 view.set_loading(false);
                 view.set_error("This playlist has been deleted.".into());
             }
-            None if !drawn && self.is_offline() => {
+            None if !drawn && self.is_offline() && !self.disk_copy_coming(&key) => {
                 view.set_loading(false);
                 view.set_error("This list isn't kept on this PC, and the server can't be reached.".into());
             }
@@ -693,7 +745,7 @@ impl Controller {
                     }
                     let on_screen = self.on_screen_key().as_deref() == Some(key);
                     let drawn = self.own_lists.shown.borrow().as_ref().is_some_and(|shown| shown.drawn);
-                    if on_screen && !drawn {
+                    if on_screen && !drawn && !self.disk_copy_coming(key) {
                         let view = self.ui.global::<ui::View>();
                         view.set_loading(false);
                         view.set_error(error.to_string().into());

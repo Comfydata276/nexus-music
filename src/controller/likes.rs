@@ -71,6 +71,17 @@ impl Controller {
         // Lists of liked albums are out of date (Liked songs holds songs only).
         self.invalidate("albums:");
         self.like_acts(acts);
+        // The press itself shows whether it is on the server yet, wherever its heart is drawn
+        // (an offline press, held, sends nothing that would show it).
+        for song in songs {
+            self.song_like_sign(&song.id);
+        }
+    }
+
+    /// What is said at a press: offline (or with the server out of reach) it is not saved yet,
+    /// and the words say so.
+    pub(crate) fn like_words(&self, words: String) -> String {
+        if self.is_offline() { format!("{words} (not saved yet)") } else { words }
     }
 
     /// Whether the server is not yet known to have the newest press for the song `id`.
