@@ -15,6 +15,10 @@ Controls (files in the control folder; each is used once, then removed by this s
   answer replaced by a proxy's 502 page;
 - `deed-own-502-unsent`: the next delete is answered with a proxy's 502 page and never
   reaches the backend.
+- `rows-away` (C63): the next batch of listening rows is answered with a proxy's 502 page and
+  never reaches the backend; then, for the number of seconds in the file, every call (the
+  check too; not the live line) is answered with that page, as an owner's proxy does while the
+  server behind it is away.
 
     deeds.py <state folder> <listen port> <backend port>
 """
@@ -53,6 +57,8 @@ for _kind, _answer in PAGES.items():
     _declared = int(_head.split(b"Content-Length: ")[1].split(b"\r\n")[0])
     assert (_declared > len(_body)) if _kind == "cut" else (_declared == len(_body)), (_kind, _declared, len(_body))
 holding = {"on": False}
+ROWS = ("/nexus/api/events/send", "/nexus/api/events/send/recap")
+away = {"until": 0.0}
 
 
 def log(line):
@@ -120,7 +126,14 @@ async def relay(reader, writer):
     path = (first[1] if len(first) > 1 else "/").split("?", 1)[0]
     upgrade = any(row.lower().startswith(b"upgrade:") for row in head.split(b"\r\n"))
     try:
-        if path == DELETE and take("deed-own-502-unsent") is not None:
+        if path in ROWS and (seconds := take("rows-away")) is not None:
+            away["until"] = time.time() + float(seconds or 0)
+            log(f"{path} rows batch answered with a 502 page, not sent to the backend; away {float(seconds or 0):.0f} s")
+            writer.write(PAGES["502"])
+        elif not upgrade and time.time() < away["until"]:
+            log(f"{path} answered with a 502 page (away)")
+            writer.write(PAGES["502"])
+        elif path == DELETE and take("deed-own-502-unsent") is not None:
             log(f"{path} answered with a 502 page, not sent to the backend")
             writer.write(PAGES["502"])
         elif path == DELETE and take("deed-own-502-done") is not None:

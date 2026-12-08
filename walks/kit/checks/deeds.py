@@ -22,15 +22,28 @@ Each check after the first also shows that a song started after a delete is reco
 `history()` needs listening rows on the server within 60 s of a song starting (the closing
 round's question on the old build, where D3 found none after D2).
 
-All go through the deeds stand-in (`standins/deeds.py`), put before the backend for this set
-only. Verdicts come from what the app cannot fake by drawing: the backend's own record of the
+- D7, D8 (C63): a song started, and the batch of its listening rows answered with a proxy's 502
+  page; then every call answered with that page for 45 s (D7) or none (D8), and nothing touched.
+  The rows must be on the server within about half a minute of it being reachable again. The
+  checks seen meanwhile are written down: the rows' own pace (one per 15 s) is the core test's
+  to show (`waiting_rows_reach_the_server_within_half_a_minute_of_its_return_with_nothing_pressed`),
+  since other work held for the check (the Requests list's poll) asks for one too, and the
+  stand-in cannot tell who asked.
+- H0 to H4 (the second closing round): the deeds with the server healthy, straight to the
+  backend: the recap notice's Accept at sign-in (H0), a delete that works (H1), another device
+  signed out (H2: a made-up phone signed in through the API), sign out and in again (H3), and the
+  password changed (H4: last, since the password then differs). Run them by themselves
+  (`--only H0,H1,H2,H3,H4`).
+
+All but H0 to H4 go through the deeds stand-in (`standins/deeds.py`), put before the backend for
+this set only. Verdicts come from what the app cannot fake by drawing: the backend's own record of the
 account's life and listening rows. The screen is read for the words the app says."""
 import subprocess
 import time
 
 import rig
 from checks.recap import backend_data
-from config import PEOPLE
+from config import PC_NAME, PEOPLE
 from walk import Fail, NotRun, until
 from windows import SIZE
 
@@ -69,7 +82,7 @@ def deeds_checks(w):
 
     def clear_controls():
         for name in ("deed-hold", "deed-spoil-404", "deed-spoil-502", "deed-spoil-cut", "deed-own-502-done",
-                     "deed-own-502-unsent"):
+                     "deed-own-502-unsent", "rows-away"):
             (w.run.controls / name).unlink(missing_ok=True)
 
     def logged(since, words):
@@ -124,8 +137,9 @@ def deeds_checks(w):
         text = screen_text()
         return "Confirm your password" in text or "password to delete your listening history" in text
 
-    def open_delete():
-        """Settings (Ctrl+,), its Account section, Delete history…, then the password typed."""
+    def on_account(labels, what):
+        """Settings (Ctrl+,), its Account section, and the first of `labels` found on it
+        (scrolled to if it must be): its place."""
         pc.key("Escape")
         # Ctrl+, opens Settings, or leaves it when it is open: pressed until its heading shows.
         sections = (260, 40, 900, 200)
@@ -148,33 +162,47 @@ def deeds_checks(w):
         if not storage:
             raise NotRun("Settings did not open (no sections read) after Ctrl+,")
         def found():
-            # The label ends in "…", which the reading keeps on the word (or reads as "...").
             lines = pc.ocr()
-            return next(filter(None, (pc.words(label, box=pc.PAGE, lines=lines) for label in
-                                      ("Delete history…", "Delete history...", "Delete history"))), None)
+            return next(filter(None, (pc.words(label, box=pc.PAGE, lines=lines) for label in labels)), None)
         button = found()
-        if not button:
+        lines = pc.ocr()
+        # Already on the Account section (its chip, once selected, is seldom read): its rows say so.
+        on_page = any(pc.words(label, box=pc.PAGE, lines=lines) for label in
+                      ("Change password", "Listening history", "Your devices", "Nexus server", "Device name"))
+        if not button and not on_page:
             # The chips are not all read every time (a selected one seldom): Account is placed
             # from whichever is, as the row lays them out (middles 82 px after Storage, 77 before
-            # About).
-            lines = pc.ocr()
+            # About, 331 after Appearance).
             chip = pc.words("Account", box=sections, lines=lines)
             if not chip and (near := pc.words("About", box=sections, lines=lines)):
                 chip = (near[0] - 77, near[1])
             if not chip and (near := pc.words("Storage", box=sections, lines=lines)):
                 chip = (near[0] + 82, near[1])
+            if not chip and (near := pc.words("Appearance", box=sections, lines=lines)):
+                chip = (near[0] + 331, near[1])
             if not chip:
                 raise NotRun("could not place Settings' Account section")
             pc.click(chip, "Settings: Account")
             button = until(found, 6, 0.5)
-        for _ in range(4):
-            if button:
-                break
-            # The row may be below the fold at a small size: the wheel, over the page.
-            pc.cmd("xdotool", "mousemove", "550", "400", "click", "--repeat", "5", "5", check=False)
-            button = until(found, 3, 0.5)
+        button = button or scrolled_to(found)
         if not button:
-            raise NotRun("no Delete history in Settings, Account")
+            raise NotRun(f"no {what} in Settings, Account")
+        return button
+
+    def scrolled_to(found):
+        """`found()` once the page is scrolled to it: down first (a row below the fold at a small
+        size), then up (a row above the place the page was left at)."""
+        for wheel in ("5", "4"):
+            for _ in range(5):
+                pc.cmd("xdotool", "mousemove", "550", "400", "click", "--repeat", "4", wheel, check=False)
+                if (button := until(found, 2, 0.5)):
+                    return button
+        return None
+
+    def open_delete():
+        """Settings (Ctrl+,), its Account section, Delete history…, then the password typed."""
+        # The label ends in "…", which the reading keeps on the word (or reads as "...").
+        button = on_account(("Delete history…", "Delete history...", "Delete history"), "Delete history")
         pc.click(button, "Delete history…")
         # First "Delete your listening history?" with its own Delete history, then the password.
         title = until(lambda: pc.words("Delete your listening"), 6, 0.5)   # ("history?": the "?" stays on the word)
@@ -397,6 +425,200 @@ def deeds_checks(w):
                 route(False)
         return check
 
+    def rows_after_a_proxy_page(id, away_s):
+        """C63: the rows' batch answered with a proxy's page, then `away_s` of every call so
+        answered; from the page on nothing is touched."""
+        def check():
+            folder = w.out / "evidence" / id
+            folder.mkdir(parents=True, exist_ok=True)
+            history()
+            route(True)
+            try:
+                clear_controls()
+                control("rows-away", str(away_s))
+                since = time.time()
+                # A song started makes rows, sent soon after: the one press, before the page.
+                pc.key("ctrl+Right", "next (a song started, so its rows are sent)")
+                paged = until(lambda: logged(since, "rows batch answered with a 502 page"), 90, 0.5)
+                if not paged:
+                    raise NotRun("no batch of rows came within 90 s of a song started")
+                paged_at = float(paged.split(" ", 1)[0])
+                had = rows()
+                back = paged_at + away_s
+                pc.note(f"the rows' batch answered with a proxy page ({away_s} s away); nothing is touched from here")
+                arrived = until(lambda: rows() > had, away_s + 90, 1)
+                arrived_at = time.time()
+                pc.shot(folder / "1-after.png")
+                lines = log.read_text().splitlines() if log.exists() else []
+                checks = [float(line.split(" ", 1)[0]) - paged_at for line in lines
+                          if float(line.split(" ", 1)[0]) >= paged_at and "/nexus/api/hello" in line]
+                gaps = [round(b - a, 1) for a, b in zip(checks, checks[1:])]
+                seen = (f"rows {had} → {rows()}; checks at +{', +'.join(f'{c:.1f}' for c in checks) or 'none'} s "
+                        f"after the page; ")
+                if not arrived:
+                    raise Fail(seen + f"no rows reached the server within {away_s + 90} s of the page, nothing touched")
+                seen += f"rows on the server {arrived_at - back:.1f} s after it was reachable again"
+                if arrived_at - back > 35:
+                    raise Fail(seen + " (more than about half a minute)")
+                return seen + (f"; gaps between checks {gaps} s" if gaps else "")
+            finally:
+                clear_controls()
+                route(False)
+        return check
+
+    # -- the deeds with the server healthy (H0 to H4) -------------------------------------
+    def query(sql, *params):
+        return backend_data(w, sql, *params)
+
+    def sessions_named(name):
+        return query("SELECT count(*) FROM sessions s JOIN devices d ON d.id = s.device JOIN accounts a "
+                     "ON a.number = d.account WHERE a.email = ? AND d.name = ?", email, name)[0][0]
+
+    def this_session():
+        found = query("SELECT s.id FROM sessions s JOIN devices d ON d.id = s.device JOIN accounts a "
+                      "ON a.number = d.account WHERE a.email = ? AND d.name = ?", email, PC_NAME)
+        return found[0][0] if found else None
+
+    def say_within(seconds, *wanted):
+        """The first of `wanted` read on the page within `seconds` (the page, then the middle)."""
+        def read():
+            text = pc.text() + " " + screen_text()
+            return next((words for words in wanted if words.lower() in text.lower()), None)
+        return until(read, seconds, 0.5)
+
+    def danger_prompt(what, title):
+        """A danger prompt (its `title` read first) answered as a person does with the keyboard:
+        Tab selects its button, Return presses it."""
+        if not until(lambda: pc.words(title), 6, 0.5):
+            raise NotRun(f"no prompt \"{title}\" for {what}")
+        time.sleep(0.5)
+        pc.key("Tab", f"{what}: select its button")
+        pc.key("Return", what)
+
+    def accepted_at_sign_in():
+        version = query("SELECT recap_notice_version FROM accounts WHERE email = ?", email)[0][0]
+        if not version:
+            raise Fail(f"the recap notice's Accept at sign-in, server healthy: the server's record says {version!r}")
+        return f"the server's record says notice version {version} accepted (pressed at sign-in, server healthy)"
+
+    def delete_that_works():
+        folder = w.out / "evidence" / "H1"
+        folder.mkdir(parents=True, exist_ok=True)
+        history()
+        before, had = life(), rows()
+        open_delete()
+        pc.key("Return", "Delete history")
+        what, words, took = said(45)
+        pc.shot(folder / "1-said.png")
+        after, left = life(), rows()
+        seen = f"life {before} → {after}, rows {had} → {left}; the app: {what} {words[:120]!r} {took:.1f} s after the press"
+        close_dialog()
+        if not (after > before and left == 0):
+            raise Fail("the backend did not delete: " + seen)
+        if what != "done":
+            raise Fail("deleted, and the app did not say so: " + seen)
+        return seen
+
+    def other_device_signed_out():
+        folder = w.out / "evidence" / "H2"
+        folder.mkdir(parents=True, exist_ok=True)
+        # Another device, signed in as an app signs in (the kit's own "Walk kit" sign-ins are
+        # the admin page's, which the app's list does not show): a made-up phone.
+        import secrets
+        other = "Walk phone"
+        try:
+            rig.post(f"http://127.0.0.1:{w.run.backend}/nexus/api/signin",
+                     {"credential": {"password": {"email": email, "password": PEOPLE["wren"]["password"]}},
+                      "device_secret": secrets.token_hex(32), "device_name": other, "device_kind": "phone",
+                      "app_version": "0.9.10", "speaks": [1, 1], "restore": None}, rig.HEADERS)
+        except rig.RigError as error:
+            raise NotRun(f"could not sign in another device: {error}")
+        before = sessions_named(other)
+        if before < 1:
+            raise NotRun("the other device holds no session on the server")
+        show = on_account(("Your devices",), "Your devices")
+        lines = pc.ocr()
+        beside = (show[0], show[1] - 20, 1280, show[1] + 20)
+        button = next(filter(None, (pc.words(label, box=beside, lines=lines) for label in ("Refresh", "Show"))), None)
+        if button:
+            pc.click(button, "Your devices: Show")
+        rows_found = until(lambda: pc.words(other, box=pc.PAGE), 10, 0.5) \
+            or scrolled_to(lambda: pc.words(other, box=pc.PAGE))
+        if not rows_found:
+            raise NotRun(f"the device list shows no \"{other}\" row")
+        pc.shot(folder / "1-list.png")
+        lines = pc.ocr()
+        outs = [(row[i][0] + row[i][2] // 2, row[i][1] + row[i][3] // 2) for row in lines for i in range(len(row) - 1)
+                if row[i][4] == "Sign" and row[i + 1][4].startswith("out")]
+        near = [point for point in outs if abs(point[1] - rows_found[1]) <= 30]
+        if not near:
+            raise NotRun(f"no Sign out beside the \"{other}\" row at {rows_found} (Sign outs read at {outs})")
+        pc.click(near[0], f"Sign out ({other})")
+        danger_prompt("the other device's Sign out", "Sign out")
+        gone = until(lambda: sessions_named(other) < before, 30, 1)
+        pc.shot(folder / "2-after.png")
+        seen = f"{other} sessions {before} → {sessions_named(other)}"
+        if not gone:
+            raise Fail("the other device is still signed in on the server 30 s after Sign out: " + seen)
+        return seen + "; this PC still signed in: " + str(this_session() is not None)
+
+    def sign_out_and_in():
+        folder = w.out / "evidence" / "H3"
+        folder.mkdir(parents=True, exist_ok=True)
+        first = this_session()
+        if first is None:
+            raise NotRun("this PC holds no session on the server")
+        button = on_account(("Sign out",), "Sign out")
+        pc.click(button, "Settings: Sign out")
+        danger_prompt("Sign out", "Sign out of this PC?")
+        form = until(lambda: pc.words("Sign in to Nexus Music"), 30, 0.5)
+        pc.shot(folder / "1-signed-out.png")
+        gone = until(lambda: this_session() is None, 20, 1)
+        if not form:
+            raise Fail("no sign-in form within 30 s of Sign out: " + pc.text()[:160])
+        if not gone:
+            raise Fail("signed out on the screen, and the server still holds this PC's session")
+        pc.sign_in()
+        second = this_session()
+        pc.shot(folder / "2-signed-in.png")
+        if second is None or second == first:
+            raise Fail(f"signed in again, and the server's session is {second!r} (before {first!r})")
+        pc.key("Escape")
+        pc.open_album("Long Hours")
+        pc.play_row("Hour One")
+        if not until(lambda: pc.sounding(1), 15):
+            raise Fail("signed in again, and no sound 15 s after a double-click on Hour One")
+        return f"session {first} → none → {second}; the library and a song play after"
+
+    def password_changed():
+        folder = w.out / "evidence" / "H4"
+        folder.mkdir(parents=True, exist_ok=True)
+        changes = query("SELECT password_changes FROM accounts WHERE email = ?", email)[0][0]
+        row = on_account(("Change password",), "Change password")
+        lines = pc.ocr()
+        change = pc.words("Change", box=(row[0] + 120, row[1] - 20, 1280, row[1] + 20), lines=lines)
+        pc.click(change or (row[0] + 560, row[1]), "Change password: Change")
+        current = until(lambda: pc.words("Current password", box=pc.PAGE), 6, 0.5)
+        if not current:
+            raise NotRun("the password form did not open")
+        pc.click((current[0], current[1] + 30), "the current password field")
+        pc.type(PEOPLE["wren"]["password"], secret=True)
+        new = "another walk password 2"
+        for _ in range(2):
+            pc.key("Tab", "the next field")
+            pc.type(new, secret=True)
+        pc.shot(folder / "1-form.png")
+        pc.key("Return", "Change password")
+        words = say_within(30, "password is changed", "couldn't", "isn't known", "wasn't changed", "not changed")
+        pc.shot(folder / "2-said.png")
+        after = query("SELECT password_changes FROM accounts WHERE email = ?", email)[0][0]
+        seen = f"password changes {changes} → {after}; the app: {words!r}"
+        if after <= changes:
+            raise Fail("the server's password did not change: " + seen)
+        if words != "password is changed":
+            raise Fail("changed, and the app did not say so: " + seen)
+        return seen
+
     return [("D1", "Windows: a delete done while another call's answer is a 404 page", ["pc"],
              written_while_another_is_spoiled("D1", "404")),
             ("D2", "Windows: a delete done while another call's answer is a proxy's 502 page", ["pc"],
@@ -408,4 +630,13 @@ def deeds_checks(w):
             ("D5", "Windows: a delete done while another call's answer is a body cut short", ["pc"],
              written_while_another_is_spoiled("D5", "cut")),
             ("D6", "Windows: a delete done whose answer is lost to a network cut says it is not known", ["pc"],
-             network_cut_while_held("D6"))]
+             network_cut_while_held("D6")),
+            ("D7", "Windows: rows answered with a proxy page, the server away 45 s, nothing touched, arrive", ["pc"],
+             rows_after_a_proxy_page("D7", 45)),
+            ("D8", "Windows: rows answered with a proxy page once, nothing touched, arrive", ["pc"],
+             rows_after_a_proxy_page("D8", 0)),
+            ("H0", "Windows: the recap notice's Accept at sign-in, server healthy", ["pc"], accepted_at_sign_in),
+            ("H1", "Windows: a delete that works, server healthy", ["pc"], delete_that_works),
+            ("H2", "Windows: another device signed out, server healthy", ["pc"], other_device_signed_out),
+            ("H3", "Windows: sign out and sign in again, server healthy", ["pc"], sign_out_and_in),
+            ("H4", "Windows: change password, server healthy (last)", ["pc"], password_changed)]
