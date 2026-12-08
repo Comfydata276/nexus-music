@@ -65,42 +65,76 @@ fn a_stale_result_changes_nothing() {
     assert_eq!(likes.shown("alder"), Some(true));
 }
 
+fn check(acts: &[Act]) -> u64 {
+    match acts {
+        [.., Act::Check { check, .. }] => *check,
+        other => panic!("expected a read-back, got {other:?}"),
+    }
+}
+
 #[test]
 fn an_unknown_result_is_settled_against_the_server_before_anything_else() {
     let mut likes = Likes::new();
     let (first, _) = send(&likes.press("alder", true, false));
     likes.press("alder", false, false);
-    assert_eq!(likes.result("alder", first, Outcome::Unknown), vec![Act::Check { id: "alder".into() }]);
-    // A press meanwhile sends nothing: the check is first.
-    assert_eq!(likes.press("alder", true, false), vec![Act::Check { id: "alder".into() }]);
-    // The check could not be made: still pending, nothing claimed.
-    assert!(likes.checked("alder", None).is_empty());
-    assert!(likes.pending("alder"));
-    // The server has the like (the unknown write did reach it): nothing more to send.
-    assert_eq!(likes.checked("alder", Some(true)), vec![Act::Settled { id: "alder".into(), liked: true }]);
+    // Not known: written down, and read back.
+    let acts = likes.result("alder", first, Outcome::Unknown);
+    assert_eq!(acts[0], Act::Save);
+    let one = check(&acts);
+    assert!(likes.is_written("alder"));
+    // A press meanwhile waits for the read-back out: no second one, and it is written down.
+    assert_eq!(likes.press("alder", true, false), vec![Act::Save]);
+    // The server has the like (the unknown write did reach it): nothing more to send, and
+    // nothing left written down.
+    assert_eq!(likes.checked("alder", one, Some(true)), vec![Act::Settled { id: "alder".into(), liked: true }, Act::Save]);
+    assert!(likes.written().is_empty());
 
     let (write, _) = send(&likes.press("birch", true, false));
-    likes.result("birch", write, Outcome::Unknown);
+    let one = check(&likes.result("birch", write, Outcome::Unknown));
     // The server does not have it: sent again.
-    let (again, liked) = send(&likes.checked("birch", Some(false)));
+    let (again, liked) = send(&likes.checked("birch", one, Some(false)));
     assert!(liked && again > write);
+}
+
+#[test]
+fn only_the_newest_read_back_settles_and_a_failed_one_is_asked_again_after_a_back_off() {
+    let mut likes = Likes::new();
+    let (write, _) = send(&likes.press("alder", true, false));
+    let one = check(&likes.result("alder", write, Outcome::Unknown));
+    // The read-back fails: asked again after the lists' back-off, not left dimmed for good.
+    assert_eq!(likes.checked("alder", one, None), vec![Act::CheckLater { id: "alder".into(), after_ms: 30_000 }]);
+    // A press while it waits sends nothing and asks nothing.
+    assert_eq!(likes.press("alder", false, false), vec![Act::Save]);
+    let two = check(&likes.retry_check("alder"));
+    assert!(two > one);
+    // The first read-back's late reply settles nothing.
+    assert!(likes.checked("alder", one, Some(false)).is_empty());
+    assert!(likes.pending("alder"));
+    // Failed again: the back-off doubles.
+    assert_eq!(likes.checked("alder", two, None), vec![Act::CheckLater { id: "alder".into(), after_ms: 60_000 }]);
+    // The server there again asks at once, without waiting.
+    let three = check(&likes.reconnected());
+    assert!(likes.retry_check("alder").is_empty(), "the back-off's own retry finds it asked");
+    let (_, liked) = send(&likes.checked("alder", three, Some(true)));
+    assert!(!liked, "the newest press, an unlike, goes");
 }
 
 #[test]
 fn offline_the_newest_press_is_held_and_sent_when_the_server_is_back() {
     let mut likes = Likes::new();
-    assert_eq!(likes.press("alder", true, true), vec![Act::Hold { id: "alder".into(), liked: true }]);
-    assert_eq!(likes.press("alder", false, true), vec![Act::Hold { id: "alder".into(), liked: false }]);
-    assert_eq!(likes.owed(), vec![("alder".into(), false)]);
+    assert_eq!(likes.press("alder", true, true), vec![Act::Save]);
+    assert_eq!(likes.press("alder", false, true), vec![Act::Save]);
+    assert_eq!(likes.written(), vec![("alder".into(), false)]);
     // Only the newest press is sent (what the server has is not assumed from the heart).
     let (write, liked) = send(&likes.reconnected());
     assert!(!liked);
-    assert_eq!(likes.result("alder", write, Outcome::Done), vec![Act::Settled { id: "alder".into(), liked: false }]);
+    assert_eq!(likes.result("alder", write, Outcome::Done), vec![Act::Settled { id: "alder".into(), liked: false }, Act::Save]);
+    assert!(likes.written().is_empty());
 
     likes.press("birch", true, true);
     let (write, liked) = send(&likes.reconnected());
     assert!(liked);
-    assert_eq!(likes.result("birch", write, Outcome::Refused), vec![Act::Back { id: "birch".into(), liked: false }]);
+    assert_eq!(likes.result("birch", write, Outcome::Refused), vec![Act::Back { id: "birch".into(), liked: false }, Act::Save]);
 }
 
 #[test]
@@ -108,9 +142,61 @@ fn a_press_written_down_before_a_restart_is_checked_against_the_server_first() {
     let mut likes = Likes::new();
     likes.restore("alder", true);
     assert!(likes.pending("alder"));
-    assert_eq!(likes.reconnected(), vec![Act::Check { id: "alder".into() }]);
-    let (_, liked) = send(&likes.checked("alder", Some(false)));
+    let one = check(&likes.reconnected());
+    let (_, liked) = send(&likes.checked("alder", one, Some(false)));
     assert!(liked);
+}
+
+#[test]
+fn quitting_with_an_unlike_waiting_behind_a_like_writes_the_unlike_down() {
+    // Like, unlike before the like answers, Quit: the unlike is what a restart settles.
+    let mut likes = Likes::new();
+    send(&likes.press("alder", true, false));
+    assert!(likes.press("alder", false, false).is_empty());
+    assert!(likes.written().is_empty());
+    assert!(likes.exit());
+    assert_eq!(likes.written(), vec![("alder".into(), false)]);
+    // The restart: read back first (the like committed meanwhile), then the unlike goes.
+    let mut after = Likes::new();
+    after.restore("alder", false);
+    let one = check(&after.reconnected());
+    let (_, liked) = send(&after.checked("alder", one, Some(true)));
+    assert!(!liked);
+}
+
+#[test]
+fn a_press_that_replaces_one_written_down_is_written_and_settling_clears_it() {
+    // Like offline, reconnect, unlike while the replayed like is out, both settle: nothing is
+    // left written down to send the old like again after a restart.
+    let mut likes = Likes::new();
+    assert_eq!(likes.press("alder", true, true), vec![Act::Save]);
+    let (like, _) = send(&likes.reconnected());
+    assert_eq!(likes.press("alder", false, false), vec![Act::Save], "the unlike replaces the like written down");
+    assert_eq!(likes.written(), vec![("alder".into(), false)]);
+    let (unlike, liked) = send(&likes.result("alder", like, Outcome::Done));
+    assert!(!liked);
+    assert_eq!(likes.result("alder", unlike, Outcome::Done), vec![Act::Settled { id: "alder".into(), liked: false }, Act::Save]);
+    assert!(likes.written().is_empty());
+    assert!(!likes.exit());
+}
+
+#[test]
+fn the_server_back_while_a_write_is_out_sends_the_newest_press_when_it_is_in_either_order() {
+    // Like (out, slow), Offline on, unlike, Offline off, then the like's answer.
+    let mut likes = Likes::new();
+    let (like, _) = send(&likes.press("alder", true, false));
+    assert_eq!(likes.press("alder", false, true), vec![Act::Save]);
+    assert!(likes.reconnected().is_empty(), "the like is still out");
+    let (_, liked) = send(&likes.result("alder", like, Outcome::Done));
+    assert!(!liked, "the unlike goes as soon as the like is in");
+
+    // The same with the answer before Offline off.
+    let mut likes = Likes::new();
+    let (like, _) = send(&likes.press("birch", true, false));
+    likes.press("birch", false, true);
+    assert!(likes.result("birch", like, Outcome::Done).is_empty(), "offline: held");
+    let (_, liked) = send(&likes.reconnected());
+    assert!(!liked);
 }
 
 #[test]

@@ -7,6 +7,11 @@
 //!
 //! The closing round's tests (named `c59_closing_…`) hold and release the real callbacks in the
 //! orders the reader named; each fails on 3871d3b.
+//!
+//! Part A2's tests (named `c59_a2_…`) do the same for the replay of b72f739. A restart is
+//! `Rig::restart`: what the app's end does (Quit, the end of `main`, a Windows session end: each
+//! calls `likes_exit` and `write_lists_now`), then a new window over the same folder, signed in
+//! as the same person.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -243,6 +248,7 @@ impl Rig {
             if let Ok(job) = self.event_loop.jobs.recv_timeout(Duration::from_millis(10)) {
                 job();
             }
+            self.ctl.write_lists_due();
         }
     }
 
@@ -253,6 +259,7 @@ impl Rig {
             if let Ok(job) = self.event_loop.jobs.recv_timeout(Duration::from_millis(10)) {
                 job();
             }
+            self.ctl.write_lists_due();
         }
     }
 
@@ -340,6 +347,47 @@ impl Rig {
 
     fn toast(&self) -> String {
         self.ctl.ui.global::<ui::Toast>().get_text().to_string()
+    }
+
+    /// The app ends as Quit (or a Windows session end) ends it, and starts again over the same
+    /// folder, signed in as the same person: what the last run had on its way is never answered
+    /// to this one.
+    fn restart(&mut self) {
+        self.settle();
+        self.ctl.likes_exit();
+        self.ctl.write_lists_now();
+        let turn = self.ctl.turn.get();
+        self.ctl.release_test_window();
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&self.folder));
+        ctl.turn.set(turn.wrapping_add(1));
+        ctl.new_list_turn();
+        ctl.set_test_client(Client::new(&self.address, "fixture", "fixture"));
+        ctl.ui.show().unwrap();
+        // As signing in does: the presses written down read back, and Liked songs' copy.
+        ctl.load_account();
+        ctl.preload_lists();
+        self.ctl = ctl;
+    }
+
+    /// The presses written down in the file of what waits.
+    fn written_down(&self) -> Vec<(String, bool)> {
+        let Some(path) = self.ctl.pending_path() else { return Vec::new() };
+        crate::offline::load_pending(&path)
+            .into_iter()
+            .filter_map(|change| match change {
+                crate::offline::Pending::Star { id, starred, .. } => Some((id, starred)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Holds the copies' own thread until the sender is dropped or sent to, as a slow disk.
+    fn hold_disk(&self) -> std::sync::mpsc::Sender<()> {
+        let (gate, wait) = std::sync::mpsc::channel::<()>();
+        self.ctl.own_lists.disk.spawn(move || {
+            let _ = wait.recv();
+        });
+        gate
     }
 }
 
@@ -609,9 +657,12 @@ fn c59_likes_made_while_a_large_liked_songs_is_on_disk_only_all_go_into_it() {
     rig.until("in memory with every like", |_| rig.kept(LIKED) == Some(want.clone()));
     rig.until("on disk with every like", |_| rig.on_disk(LIKED) == Some(want.clone()));
     ctl.cache.borrow_mut().clear();
+    // (Read away from the window's thread, A2-7: drawn as soon as it is in, and the server is
+    // asked then.)
+    let reads = rig.asked("/rest/getStarred2");
     rig.open(Route::Liked);
-    assert!(!ctl.ui.global::<ui::View>().get_loading(), "a blank panel while a large copy is read");
-    assert_eq!(rig.shown(), want);
+    assert_eq!(rig.asked("/rest/getStarred2"), reads, "asked before the copy on disk was read");
+    rig.until("drawn from the copy on disk", |_| rig.shown() == want);
 }
 
 /// Rule 5: Ctrl+R still reads the page again at once, whatever its age.
@@ -784,8 +835,7 @@ fn c59_closing_an_old_accounts_reading_is_never_kept_for_the_next() {
     let loading = ctl.ui.global::<ui::View>().get_loading();
     assert!(loading || rig.shown() != ids(&["alder"]), "the last account's list shown as this one's");
     rig.until("this account's own list", |_| rig.shown() == ids(&["oak"]));
-    rig.settle();
-    assert_eq!(rig.on_disk(LIKED), Some(ids(&["oak"])));
+    rig.until("this account's own list on disk", |_| rig.on_disk(LIKED) == Some(ids(&["oak"])));
 }
 
 /// A4 (MUST 4): a reading on its way when the playlist is deleted here does not make its copy
@@ -1025,22 +1075,393 @@ fn c59_closing_a_reopen_within_five_seconds_does_not_miss_a_change() {
     rig.until("the change read once the reading is 5 s old", |_| rig.shown() == ids(&["zelkova", "alder"]));
 }
 
-/// A4 (SHOULD 2): a list grown past what is kept on disk (3 MiB) takes its old copy off the
-/// disk, rather than leave a list older than the one known; opened again after a restart it
-/// is read from the server. On 3871d3b the old copy stayed.
+// ---- part A2: the replay of b72f739 -------------------------------------------------------
+
+/// A2-1 (MUST 1): like, then unlike before the like is answered, then Quit; the like is
+/// carried out after the app has gone; at the restart the server ends unliked, the heart is
+/// empty and nothing stays written down. On b72f739 nothing was written down at Quit (and a
+/// press replacing one written down was not), so the server kept the like.
 #[test]
-fn c59_closing_a_list_grown_past_the_size_kept_leaves_no_old_copy_on_disk() {
-    let rig = Rig::new(&[], &["alder", "birch"]);
+fn c59_a2_quit_with_an_unlike_behind_a_like_on_its_way_ends_unliked_after_a_restart() {
+    let mut rig = Rig::new(&["alder"], &[]);
+    rig.open_read(Route::Liked, &["alder"]);
+    let birch = song("birch");
+    rig.hold("/rest/star", 1);
+    rig.ctl.toggle_song_star(&birch);
+    let like = rig.held("/rest/star");
+    rig.ctl.toggle_song_star(&birch);
+    rig.restart();
+    assert_eq!(rig.written_down(), vec![("birch".to_string(), false)], "the unlike written down at Quit");
+    rig.release(like, Release::Answer);
+    rig.until("the like carried out after Quit", |_| rig.liked_on_server().contains(&"birch".to_string()));
+    rig.ctl.check_connection();
+    rig.until("the server ends unliked", |_| !rig.liked_on_server().contains(&"birch".to_string()));
+    rig.until("settled", |ctl| !ctl.like_pending("birch"));
+    rig.settle();
+    assert!(!rig.ctl.is_starred(&birch), "the heart");
+    assert!(rig.written_down().is_empty(), "a settled press left on disk");
+    assert_eq!(rig.liked_on_server(), ids(&["alder"]));
+}
+
+/// A2-1 (MUST 1): like in Offline mode (written down), back online (the like goes out),
+/// unlike while it is out, both settle, restart: the old like is never sent again. On b72f739
+/// the unlike replaced the written like in memory only, and the file kept the like, which the
+/// restart sent again.
+#[test]
+fn c59_a2_an_offline_like_replayed_then_unliked_is_not_sent_again_after_a_restart() {
+    let mut rig = Rig::new(&["alder"], &[]);
+    rig.open_read(Route::Liked, &["alder"]);
+    let birch = song("birch");
+    rig.ctl.set_offline_mode(true);
+    rig.ctl.toggle_song_star(&birch);
+    assert_eq!(rig.written_down(), vec![("birch".to_string(), true)], "the offline like written down");
+    rig.hold("/rest/star", 1);
+    rig.ctl.set_offline_mode(false);
+    let like = rig.held("/rest/star");
+    rig.ctl.toggle_song_star(&birch);
+    assert_eq!(rig.written_down(), vec![("birch".to_string(), false)], "the unlike replaced the written like on disk");
+    rig.release(like, Release::Answer);
+    rig.until("both settled", |ctl| !ctl.like_pending("birch") && !rig.liked_on_server().contains(&"birch".to_string()));
+    rig.settle();
+    assert!(rig.written_down().is_empty(), "a settled press left on disk");
+    let sent = rig.asked("/rest/star") + rig.asked("/rest/unstar");
+    rig.restart();
+    rig.ctl.check_connection();
+    rig.settle();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/star") + rig.asked("/rest/unstar"), sent, "a press sent again after the restart");
+    assert_eq!(rig.liked_on_server(), ids(&["alder"]));
+    assert!(!rig.ctl.is_starred(&birch));
+}
+
+/// A2-2 (MUST 2): like on the bar online with its answer slow, Offline on, unlike on the bar,
+/// Offline off, and only then the like's answer: the unlike goes out and nothing stays dimmed.
+/// On b72f739 coming back skipped the song (its write was out) and the like's answer did not
+/// send the held unlike: it stayed unsent and dimmed.
+#[test]
+fn c59_a2_an_unlike_made_offline_behind_a_slow_like_is_sent_when_its_answer_comes_after_coming_back() {
+    let rig = Rig::new(&["alder"], &[]);
     let ctl = &rig.ctl;
-    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
-    rig.until("the copy on disk", |_| rig.on_disk(PLAYLIST) == Some(ids(&["alder", "birch"])));
-    let many: Vec<String> = (0..20_000).map(|n| format!("track{n:05}")).collect();
-    rig.lib().playlist = many.clone();
+    rig.open_read(Route::Liked, &["alder"]);
+    {
+        let mut playback = ctl.playback.borrow_mut();
+        playback.queue = vec![song("birch")];
+        playback.order = vec![0];
+        playback.cursor = 0;
+    }
+    rig.hold("/rest/star", 1);
+    ctl.toggle_current_star();
+    let like = rig.held("/rest/star");
+    ctl.set_offline_mode(true);
+    ctl.toggle_current_star();
+    ctl.set_offline_mode(false);
+    rig.until("back online", |ctl| !ctl.is_offline());
+    rig.settle();
+    rig.release(like, Release::Answer);
+    rig.until("the unlike sent and taken", |_| rig.asked("/rest/unstar") == 1 && rig.liked_on_server() == ids(&["alder"]));
+    rig.until("nothing dimmed", |ctl| !ctl.like_pending("birch"));
+}
+
+/// A2-2 (MUST 2): the same with the like's answer in while still offline, before Offline off.
+#[test]
+fn c59_a2_an_unlike_made_offline_behind_a_slow_like_is_sent_when_its_answer_comes_before_coming_back() {
+    let rig = Rig::new(&["alder"], &[]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Liked, &["alder"]);
+    {
+        let mut playback = ctl.playback.borrow_mut();
+        playback.queue = vec![song("birch")];
+        playback.order = vec![0];
+        playback.cursor = 0;
+    }
+    rig.hold("/rest/star", 1);
+    ctl.toggle_current_star();
+    let like = rig.held("/rest/star");
+    ctl.set_offline_mode(true);
+    ctl.toggle_current_star();
+    rig.release(like, Release::Answer);
+    rig.until("the like carried out", |_| rig.liked_on_server().contains(&"birch".to_string()));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/unstar"), 0, "sent while offline");
+    ctl.set_offline_mode(false);
+    rig.until("the unlike sent and taken", |_| rig.asked("/rest/unstar") == 1 && rig.liked_on_server() == ids(&["alder"]));
+    rig.until("nothing dimmed", |ctl| !ctl.like_pending("birch"));
+}
+
+/// A2-3 (MUST 3): a like with no answer is read back; a press made while the read-back is out
+/// waits for it; a failed read-back is asked again after the lists' back-off (the timer's call,
+/// made here at once); the newest press is what the server ends with. On b72f739 a failed
+/// read-back was dropped and the song stayed unsent until a reconnect.
+#[test]
+fn c59_a2_a_failed_read_back_is_asked_again_and_a_press_meanwhile_waits_for_it() {
+    let rig = Rig::new(&["alder"], &[]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Liked, &["alder"]);
+    let birch = song("birch");
+    rig.hold("/rest/star", 1);
+    rig.hold("/rest/getSong", 1);
+    ctl.toggle_song_star(&birch);
+    let like = rig.held("/rest/star");
+    rig.release(like, Release::DoneThenGarbage);
+    let check = rig.held("/rest/getSong");
+    ctl.toggle_song_star(&birch);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/unstar"), 0, "a press sent while the read-back was out");
+    rig.release(check, Release::Refuse(0));
+    rig.until("asked again after a back-off", |ctl| ctl.likes.retries.borrow().contains_key("birch"));
+    assert_eq!(rig.asked("/rest/unstar"), 0, "sent without knowing what the server has");
+    ctl.retry_like_check("birch");
+    rig.until("the server ends unliked", |_| rig.asked("/rest/unstar") == 1 && rig.liked_on_server() == ids(&["alder"]));
+    rig.until("nothing dimmed", |ctl| !ctl.like_pending("birch"));
+}
+
+/// A2-4 (MUST 4): a reading that fails while a like is on its way (an answer to it would have
+/// been passed over) changes nothing a person sees and nothing that paces later asks: no
+/// "can't reach", no back-off; its slot is freed and the list is asked again as soon as the
+/// like is answered. On b72f739 it backed off (and could say the server can't be reached).
+#[test]
+fn c59_a2_a_failed_reading_that_would_have_been_passed_over_changes_nothing() {
+    let rig = Rig::new(&["alder"], &[]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Liked, &["alder"]);
+    rig.hold("/rest/star", 1);
+    ctl.toggle_song_star(&song("birch"));
+    let like = rig.held("/rest/star");
+    let reads = rig.asked("/rest/getStarred2");
+    rig.hold("/rest/getStarred2", 1);
     rig.later(31_000);
     ctl.own_list_tick();
-    rig.until("the long list read", |_| rig.shown().len() == many.len());
+    let reading = rig.held("/rest/getStarred2");
+    rig.release(reading, Release::Garbage);
     rig.settle();
+    assert!(!ctl.unreachable.get(), "\"can't reach\" from a failure that would have been passed over");
+    assert_eq!(ctl.ui.global::<ui::View>().get_error(), "", "an error painted");
+    rig.release(like, Release::Answer);
+    rig.until("asked again at once, without a back-off", |_| rig.asked("/rest/getStarred2") == reads + 2);
     rig.settle();
-    assert_eq!(rig.on_disk(PLAYLIST), None, "an old copy left on disk");
-    assert_eq!(rig.kept(PLAYLIST).map(|kept| kept.len()), Some(many.len()), "kept in memory");
+    assert_eq!(rig.shown(), ids(&["birch", "alder"]));
+}
+
+/// A2-5 (MUST 5): the window comes to the front with a slow side bar reading out; the playlist
+/// is renamed here and the rename is done; then the old reading arrives. The new name stays,
+/// and the side bar is right after one further reading. On b72f739 the old reading was taken
+/// and the side bar went back to the old name.
+#[test]
+fn c59_a2_a_side_bar_reading_from_before_a_rename_here_is_not_taken() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    ctl.wire_actions();
+    rig.open(Route::Settings);
+    rig.settle();
+    let name = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| p.name.clone());
+    let reads = rig.asked("/rest/getPlaylists");
+    rig.hold("/rest/getPlaylists", 1);
+    ctl.came_to_front();
+    let old = rig.held("/rest/getPlaylists");
+    ctl.open_menu(Target::Playlist { id: "p".into(), name: "Porch".into() }, "Porch", Vec::new(), 0., 0.);
+    ctl.menu_activated("rename");
+    ctl.ui.global::<ui::Prompt>().invoke_confirmed("Veranda".into());
+    rig.until("renamed on the server", |_| rig.lib().name == "Veranda");
+    rig.settle();
+    rig.release(old, Release::Answer);
+    rig.settle();
+    assert_ne!(name().as_deref(), Some("Porch"), "the old reading was taken");
+    rig.until("one further reading, and the side bar right", |_| {
+        rig.asked("/rest/getPlaylists") == reads + 2 && name().as_deref() == Some("Veranda")
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylists"), reads + 2);
+    assert_eq!(name().as_deref(), Some("Veranda"));
+}
+
+/// A2-5 (MUST 5): Ctrl+R pressed while a look at the playlist is out is owed, and once that
+/// look ends it does everything Ctrl+R does: the suggestions are asked for again too. On
+/// b72f739 the owed reading was only a look (no suggestions).
+#[test]
+fn c59_a2_ctrl_r_during_a_reading_reloads_the_suggestions_once_it_ends() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    let similar = rig.asked("/rest/getSimilarSongs2");
+    assert!(similar > 0, "the first opening asked for suggestions");
+    rig.hold("/rest/getPlaylist", 1);
+    rig.later(31_000);
+    ctl.own_list_tick();
+    let look = rig.held("/rest/getPlaylist");
+    rig.lib().playlist.push("cedar".into());
+    ctl.refresh();
+    rig.release(look, Release::Answer);
+    rig.until("Ctrl+R made whole once the look ended", |_| {
+        rig.asked("/rest/getSimilarSongs2") > similar && rig.shown() == ids(&["alder", "cedar"])
+    });
+}
+
+/// A2-6 (MUST 7): signing out and back in as the same person shares one order for the copies on
+/// disk: a write queued before is not made over a newer one queued after, and a copy read
+/// from the disk behind them is the newest. On b72f739 each sign-in had its own order, and the
+/// older write could land last.
+#[test]
+fn c59_a2_signing_out_and_back_in_keeps_one_order_for_the_copies_on_disk() {
+    let rig = Rig::new(&["alder"], &[]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Liked, &["alder"]);
+    rig.until("the copy on disk", |_| rig.on_disk(LIKED) == Some(ids(&["alder"])));
+    let page = |list: &[&str]| PageData { songs: list.iter().map(|id| song(id)).collect(), liked_songs: true, ..ctl.page.borrow().clone() };
+    let gate = rig.hold_disk();
+    ctl.keep_list(LIKED, &page(&["birch", "alder"]));
+    ctl.own_lists.write_due.set(Some(Instant::now()));
+    ctl.write_lists_due();
+    // Out and back in as the same person: a new turn, the same folder.
+    ctl.turn.set(ctl.turn.get() + 1);
+    ctl.new_list_turn();
+    ctl.keep_list(LIKED, &page(&["cedar", "alder"]));
+    ctl.own_lists.write_due.set(Some(Instant::now()));
+    ctl.write_lists_due();
+    ctl.cache.borrow_mut().clear();
+    assert!(ctl.read_kept(LIKED, None));
+    drop(gate);
+    rig.until("the copy read back", |_| rig.kept(LIKED).is_some());
+    assert_eq!(rig.kept(LIKED), Some(ids(&["cedar", "alder"])), "read back");
+    rig.settle();
+    assert_eq!(rig.on_disk(LIKED), Some(ids(&["cedar", "alder"])), "an older write made last");
+}
+
+/// A2-6 (MUST 7): a copy read from the disk at a cold open is taken only by the rule every
+/// writer goes by: one handed over while it was being read is newer, and the older copy on
+/// disk is never drawn or kept.
+#[test]
+fn c59_a2_a_copy_read_from_the_disk_is_not_taken_over_a_newer_one() {
+    let rig = Rig::new(&["birch", "alder"], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().liked = ids(&["alder"]);
+    rig.open_read(Route::Liked, &["alder"]);
+    rig.until("the copy on disk", |_| rig.on_disk(LIKED) == Some(ids(&["alder"])));
+    rig.lib().liked = ids(&["birch", "alder"]);
+    rig.open(Route::Settings);
+    ctl.cache.borrow_mut().clear();
+    let gate = rig.hold_disk();
+    rig.hold("/rest/getStarred2", 1);
+    rig.open(Route::Liked);
+    let page = PageData { songs: vec![song("birch"), song("alder")], liked_songs: true, title: "Liked songs".into(), ..Default::default() };
+    ctl.keep_list(LIKED, &page);
+    drop(gate);
+    rig.until("the read done, and the page drawn", |ctl| ctl.own_lists.cold.borrow().is_empty() && !ctl.ui.global::<ui::View>().get_loading());
+    assert_eq!(rig.shown(), ids(&["birch", "alder"]), "the older copy on disk drawn");
+    assert_eq!(rig.kept(LIKED), Some(ids(&["birch", "alder"])), "the older copy on disk kept");
+    rig.release_all("/rest/getStarred2", Release::Answer);
+}
+
+fn many(count: usize, prefix: &str) -> Vec<String> {
+    (0..count).map(|n| format!("{prefix}{n:05}")).collect()
+}
+
+/// A2-7: a Liked songs of 20,000 songs is kept whatever its length, and opens in Offline mode
+/// after a restart, read away from the window's thread. On b72f739 its copy was over 3 MiB and
+/// not kept: "This list isn't kept on this PC".
+#[test]
+fn c59_a2_twenty_thousand_liked_songs_are_kept_and_open_offline_after_a_restart() {
+    let all = many(20_000, "song");
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    let mut rig = Rig::new(&refs, &[]);
+    rig.open(Route::Liked);
+    rig.until("the long list read", |_| rig.shown().len() == all.len());
+    rig.until("its copy on disk", |_| rig.on_disk(LIKED).is_some_and(|kept| kept.len() == all.len()));
+    let file = rig.ctl.pages_dir().unwrap().join(file_name(LIKED));
+    assert!(std::fs::metadata(&file).unwrap().len() > 3 * 1024 * 1024, "over the old bound");
+    rig.restart();
+    rig.ctl.set_offline_mode(true);
+    rig.settle();
+    // (At the start of a session it is read into memory as the account is entered; here the
+    // read from disk at the opening itself is tried too.)
+    rig.until("read into memory at the start", |_| rig.kept(LIKED).is_some_and(|kept| kept.len() == all.len()));
+    rig.ctl.cache.borrow_mut().clear();
+    rig.open(Route::Liked);
+    rig.until("opened in Offline mode", |_| rig.shown() == all && !rig.ctl.ui.global::<ui::View>().get_loading());
+    assert_eq!(rig.ctl.ui.global::<ui::View>().get_error(), "");
+}
+
+/// A2-7: quick likes on a long Liked songs rewrite its copy once per burst, not once per press,
+/// and the copy ends as the last press left it.
+#[test]
+fn c59_a2_quick_likes_on_a_long_list_write_its_copy_once_per_burst() {
+    let all = many(3_000, "song");
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    let rig = Rig::new(&refs, &[]);
+    let ctl = &rig.ctl;
+    rig.open(Route::Liked);
+    rig.until("the long list read", |_| rig.shown().len() == all.len());
+    rig.until("its copy on disk", |_| rig.on_disk(LIKED).is_some_and(|kept| kept.len() == all.len()));
+    let before = ctl.own_lists.disk_writes.load(std::sync::atomic::Ordering::SeqCst);
+    let extra = many(20, "new");
+    for id in &extra {
+        ctl.toggle_song_star(&song(id));
+    }
+    let mut want: Vec<String> = extra.iter().rev().cloned().collect();
+    want.extend(all.iter().cloned());
+    rig.until("the copy on disk as the last press left it", |_| rig.on_disk(LIKED) == Some(want.clone()));
+    rig.settle();
+    let writes = ctl.own_lists.disk_writes.load(std::sync::atomic::Ordering::SeqCst) - before;
+    assert!(writes <= 2, "{writes} writes for 20 quick presses");
+}
+
+/// A2-7: how long a long list's copy takes to write and read back, and a like on a Liked songs
+/// of 20,000 songs on the window's thread. Run by hand, in release:
+/// `cargo test --release -p nexus-music --bin nexus-music -- c59_a2_measure --ignored --nocapture`
+#[test]
+#[ignore]
+fn c59_a2_measure_long_lists_on_disk() {
+    let realistic = |n: usize| Song {
+        id: format!("a1b2c3d4e5f6a7b8c9d0e1f2{n:08}"),
+        title: format!("A Fairly Ordinary Song Title {n}"),
+        album: format!("An Album Called Something Long {}", n / 12),
+        artist: "Wren and the Lanterns".into(),
+        display_artist: "Wren and the Lanterns".into(),
+        album_id: format!("b2c3d4e5f6a7b8c9d0e1f2a3{:08}", n / 12),
+        artist_id: "c3d4e5f6a7b8c9d0e1f2a3b4".into(),
+        cover_art: format!("al-b2c3d4e5f6a7b8c9d0e1f2a3{:08}_0", n / 12),
+        track: (n % 12) as u32 + 1,
+        year: 2019,
+        duration: 215,
+        suffix: "flac".into(),
+        size: 31_457_280,
+        bit_rate: 1011,
+        genre: "Indie Folk".into(),
+        starred: Some("2026-12-01T09:00:00Z".into()),
+        created: "2026-11-02T10:11:12Z".into(),
+        ..Default::default()
+    };
+    let folder = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-c59-measure")));
+    for count in [5_000, 20_000] {
+        let page = PageData { songs: (0..count).map(realistic).collect(), liked_songs: true, ..Default::default() };
+        let file = folder.join(format!("liked-{count}.json"));
+        let started = Instant::now();
+        assert!(store_page_within(&file, &page, None));
+        let write = started.elapsed();
+        let bytes = std::fs::metadata(&file).unwrap().len();
+        let started = Instant::now();
+        let (_, read) = read_page(&file).unwrap();
+        let cold = started.elapsed();
+        assert_eq!(read.songs.len(), count);
+        eprintln!("{count} songs: {:.1} MiB on disk, written in {write:?}, read back in {cold:?}", bytes as f64 / 1048576.0);
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+    let all = many(20_000, "song");
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    let rig = Rig::new(&refs, &[]);
+    let ctl = &rig.ctl;
+    rig.open(Route::Liked);
+    rig.until("the long list read", |_| rig.shown().len() == all.len());
+    rig.until("its copy on disk", |_| rig.on_disk(LIKED).is_some_and(|kept| kept.len() == all.len()));
+    rig.settle();
+    for (place, open) in [("on screen", true), ("not on screen", false)] {
+        if !open {
+            rig.open(Route::Settings);
+            rig.settle();
+        }
+        let started = Instant::now();
+        ctl.toggle_song_star(&song(&format!("press-{place}")));
+        let press = started.elapsed();
+        rig.until("the press settled", |ctl| !ctl.like_pending(&format!("press-{place}")));
+        eprintln!("a like on Liked songs of 20,000 ({place}): {press:?} on the window's thread");
+    }
 }

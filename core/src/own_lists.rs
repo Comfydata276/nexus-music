@@ -89,12 +89,19 @@ pub struct Ticket {
     turn: u64,
     number: u64,
     at_ms: u64,
+    forced: bool,
 }
 
 impl Ticket {
     /// The account turn it was made under.
     pub fn turn(&self) -> u64 {
         self.turn
+    }
+
+    /// Whether this reading is one the person asked for (Ctrl+R, now or while another reading
+    /// was out): it does all a Ctrl+R does (a page's suggestions are read again too).
+    pub fn forced(&self) -> bool {
+        self.forced
     }
 }
 
@@ -130,6 +137,9 @@ struct Reads {
     /// The serial when the person last asked for a reading while one was out: only an answer
     /// asked after that settles it.
     wanted_after: u64,
+    /// The person pressed Ctrl+R while a reading was out: the reading asked again for it does all
+    /// a Ctrl+R does.
+    forced_owed: bool,
     /// Opened or brought to the front within [`FRESH_MS`] of the reading: asked once it is that
     /// old.
     owed: bool,
@@ -215,6 +225,9 @@ impl Lists {
                         reads.again = true;
                         reads.wanted_after = serial;
                     }
+                    if moment == Moment::Forced {
+                        reads.forced_owed = true;
+                    }
                     return None;
                 }
             }
@@ -251,16 +264,25 @@ impl Lists {
                 reads.again || age.is_none_or(|age| age >= LOOK_EVERY_MS) || (reads.owed && age.is_some_and(|age| age >= FRESH_MS))
             }
         };
-        due.then(|| self.asking(key, now_ms))
+        due.then(|| self.asking(key, now_ms, moment == Moment::Forced))
     }
 
-    fn asking(&mut self, key: &str, now_ms: u64) -> Ticket {
+    fn asking(&mut self, key: &str, now_ms: u64, forced: bool) -> Ticket {
         self.serial += 1;
-        let ticket = Ticket { turn: self.turn, number: self.serial, at_ms: now_ms };
+        let (turn, number) = (self.turn, self.serial);
         let reads = self.reads(key);
+        let forced = forced || std::mem::take(&mut reads.forced_owed);
+        let ticket = Ticket { turn, number, at_ms: now_ms, forced };
         reads.out = Some(Out { ticket, started_ms: None });
         reads.owed = false;
         ticket
+    }
+
+    /// Whether a reading of `key` is owed now (the person, or an own change, asked for one while
+    /// one was out, or an answer was passed over) and nothing stands in its way: none is out and
+    /// no own change is on its way. The app asks for it at once (A2-5).
+    pub fn owed_now(&self, key: &str) -> bool {
+        self.reads.get(key).is_some_and(|reads| reads.again && reads.out.is_none() && reads.changing == 0 && !reads.gone)
     }
 
     /// The ask for `ticket` has been taken up by its thread at `now_ms`: it is on the wire, and
@@ -332,19 +354,33 @@ impl Lists {
         true
     }
 
-    /// The ask for `ticket` came to nothing (no answer, or an error): nothing is asked by
-    /// itself until the back-off has passed.
-    pub fn failed(&mut self, key: &str, ticket: Ticket, now_ms: u64) {
+    /// The ask for `ticket` came to nothing (no answer, or an error). Its slot is freed. Returns
+    /// whether the failure counts: only one whose answer would have been taken, had it come,
+    /// changes anything (the back-off, and what the person is shown or told); one that would
+    /// have been passed over changes nothing.
+    pub fn failed(&mut self, key: &str, ticket: Ticket, now_ms: u64) -> bool {
         if ticket.turn != self.turn {
-            return;
+            return false;
+        }
+        {
+            let reads = self.reads(key);
+            if reads.out.is_some_and(|out| out.ticket == ticket) {
+                reads.out = None;
+            }
+        }
+        let reads = &self.reads[key];
+        if ticket.number <= reads.taken || self.passed(reads, ticket) {
+            return false;
         }
         let reads = self.reads(key);
-        if reads.out.is_some_and(|out| out.ticket == ticket) {
-            reads.out = None;
+        if reads.changing > 0 || reads.settled > ticket.number {
+            // As an answer would have been: passed over, and asked again.
+            reads.again = true;
+            return false;
         }
         reads.failures += 1;
-        let wait = LOOK_EVERY_MS.saturating_mul(1 << (reads.failures - 1).min(8)).min(BACKOFF_MAX_MS);
-        reads.backoff_until_ms = Some(now_ms.saturating_add(wait));
+        reads.backoff_until_ms = Some(now_ms.saturating_add(backoff_ms(reads.failures)));
+        true
     }
 
     /// The server answered `ticket` saying the list is not there. Returns whether that is to be
@@ -453,29 +489,41 @@ impl Lists {
     }
 }
 
-/// The order of every copy of a list written to memory or disk, for an account and a list.
-/// Each write is handed a number before it is queued, and made only if no newer one was handed
-/// over since; a list taken out (deleted, or dropped) refuses every write queued before.
-/// Shared with the thread that writes the copies.
+/// How long nothing is asked by itself after `failures` failed asks in a row: from
+/// [`LOOK_EVERY_MS`], doubling, up to [`BACKOFF_MAX_MS`]. (A like's failed read-back waits the
+/// same.)
+pub fn backoff_ms(failures: u32) -> u64 {
+    LOOK_EVERY_MS.saturating_mul(1 << failures.saturating_sub(1).min(8)).min(BACKOFF_MAX_MS)
+}
+
+/// The order of every copy of a list written to memory or disk, keyed by what the copy belongs
+/// to: the account (its folder of kept pages, the same after signing out and back in) and the
+/// list. Each write is handed a number before it is queued, and made only if no newer one was
+/// handed over since; a list taken out (deleted, or dropped) refuses every write queued before;
+/// and a copy read from the disk is taken only if nothing has been handed over since the read
+/// began and every copy handed over is on the disk ([`Copies::read_fits`]). Shared with the
+/// thread that writes the copies.
 #[derive(Debug, Clone, Default)]
-pub struct Copies(Arc<Mutex<HashMap<(u64, String), Slot>>>);
+pub struct Copies(Arc<Mutex<HashMap<(String, String), Slot>>>);
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Slot {
     newest: u64,
+    /// The newest number whose write (or removal) has been made on the disk.
+    written: u64,
     retired: bool,
 }
 
 impl Copies {
-    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, String), Slot>> {
+    fn slots(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), Slot>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// A number for a copy of `key` about to be written, or None if the list was retired (a
     /// deleted playlist: no copy of it is made again).
-    pub fn hand(&self, turn: u64, key: &str) -> Option<u64> {
+    pub fn hand(&self, owner: &str, key: &str) -> Option<u64> {
         let mut slots = self.slots();
-        let slot = slots.entry((turn, key.to_string())).or_default();
+        let slot = slots.entry((owner.to_string(), key.to_string())).or_default();
         if slot.retired {
             return None;
         }
@@ -484,27 +532,34 @@ impl Copies {
     }
 
     /// Whether the copy numbered `number` is still the newest of `key`: only then is it written.
-    pub fn newest(&self, turn: u64, key: &str, number: u64) -> bool {
-        self.slots().get(&(turn, key.to_string())).is_some_and(|slot| !slot.retired && slot.newest == number)
+    pub fn newest(&self, owner: &str, key: &str, number: u64) -> bool {
+        self.slots().get(&(owner.to_string(), key.to_string())).is_some_and(|slot| !slot.retired && slot.newest == number)
+    }
+
+    /// The write (or removal) numbered `number` of `key` was made on the disk.
+    pub fn wrote(&self, owner: &str, key: &str, number: u64) {
+        let mut slots = self.slots();
+        let slot = slots.entry((owner.to_string(), key.to_string())).or_default();
+        slot.written = slot.written.max(number);
     }
 
     /// The copies of `key` are dropped: every write queued before now is skipped. Returns the
     /// fence's own number: a removal of the copy on disk queued with it is made only while
     /// [`Copies::newest`] holds for it (no newer copy handed over since).
-    pub fn fence(&self, turn: u64, key: &str) -> u64 {
+    pub fn fence(&self, owner: &str, key: &str) -> u64 {
         let mut slots = self.slots();
-        let slot = slots.entry((turn, key.to_string())).or_default();
+        let slot = slots.entry((owner.to_string(), key.to_string())).or_default();
         slot.newest += 1;
         slot.newest
     }
 
-    /// [`Copies::fence`] for every list of the turn whose key starts with `prefix` and has had
+    /// [`Copies::fence`] for every list of the owner whose key starts with `prefix` and has had
     /// a copy handed over: each with its fence's number.
-    pub fn fence_prefix(&self, turn: u64, prefix: &str) -> Vec<(String, u64)> {
+    pub fn fence_prefix(&self, owner: &str, prefix: &str) -> Vec<(String, u64)> {
         let mut slots = self.slots();
         let mut fenced: Vec<(String, u64)> = slots
             .iter_mut()
-            .filter(|((of, key), _)| *of == turn && key.starts_with(prefix))
+            .filter(|((of, key), _)| of == owner && key.starts_with(prefix))
             .map(|((_, key), slot)| {
                 slot.newest += 1;
                 (key.clone(), slot.newest)
@@ -515,9 +570,24 @@ impl Copies {
     }
 
     /// `key` is gone for good (a deleted playlist): nothing queued before or handed after is
-    /// written.
-    pub fn retire(&self, turn: u64, key: &str) {
-        self.slots().entry((turn, key.to_string())).or_default().retired = true;
+    /// written, and no copy of it is read from the disk.
+    pub fn retire(&self, owner: &str, key: &str) {
+        self.slots().entry((owner.to_string(), key.to_string())).or_default().retired = true;
+    }
+
+    /// A read of the copy of `key` on the disk is beginning: the number to hand back to
+    /// [`Copies::read_fits`] with what it read.
+    pub fn reading(&self, owner: &str, key: &str) -> u64 {
+        self.slots().get(&(owner.to_string(), key.to_string())).map_or(0, |slot| slot.newest)
+    }
+
+    /// Whether a copy read from the disk, begun at `seen`, may be taken (kept in memory and
+    /// drawn): nothing handed over or dropped since, every copy handed over already on the disk,
+    /// and the list not retired. Else the disk may hold an older copy than the newest known.
+    pub fn read_fits(&self, owner: &str, key: &str, seen: u64) -> bool {
+        self.slots().get(&(owner.to_string(), key.to_string())).is_none_or(|slot| {
+            !slot.retired && slot.newest == seen && slot.written >= slot.newest
+        })
     }
 }
 

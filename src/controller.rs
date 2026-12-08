@@ -1559,7 +1559,11 @@ impl Controller {
         self.link_host_leave_then(true, Controller::finish_quit);
         // So what is local is on the disk before anything waits on another device or the
         // server (C57): the queue (its writer waited for), the settings and the downloads'
-        // list. The end in `main` writes them once more, after the last of playback.
+        // list. The end in `main` writes them once more, after the last of playback. Likes not
+        // yet known to be on the server are written down too (C59 A2-1), and the copies of
+        // the own lists still waiting are written (A2-7).
+        self.likes_exit();
+        self.write_lists_now();
         self.save_queue();
         self.save_settings();
         self.downloads.borrow_mut().save_if_due(true);
@@ -1588,6 +1592,8 @@ impl Controller {
     #[cfg(windows)]
     pub(crate) fn end_windows_session(self: &Rc<Self>) {
         let waits = self.link_host_leave_word();
+        self.likes_exit();
+        self.write_lists_now();
         self.save_queue();
         self.save_settings();
         self.downloads.borrow_mut().save_if_due(true);
@@ -1967,6 +1973,7 @@ impl Controller {
         // A new account's turn: what was begun for the one before is not taken for this one.
         self.turn.set(self.turn.get().wrapping_add(1));
         self.new_list_turn();
+        self.preload_lists();
         // The songs kept from streaming are this person's and this music server's alone.
         self.song_cache.scope(&format!("{}\n{}\n{}", self.folder.borrow(), self.client().map(|c| c.server().to_string()).unwrap_or_default(), self.client().map(|c| c.username().to_string()).unwrap_or_default()));
         self.load_account();
@@ -4244,6 +4251,24 @@ impl Controller {
         self.follow_playing_playlist();
     }
 
+    /// A playlist renamed here, taken by the server: the side bar shows the new name at once
+    /// (its next reading brings the rest).
+    pub(crate) fn playlist_renamed_here(&self, id: &str, name: &str) {
+        let changed = {
+            let mut playlists = self.playlists.borrow_mut();
+            match playlists.iter_mut().find(|p| p.id == id) {
+                Some(p) if p.name != name => {
+                    p.name = name.to_string();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            self.show_playlists();
+        }
+    }
+
     /// If the playlist the queue is playing from has gained or lost songs (added from another
     /// page, or on another device), fetches it so the queue can follow.
     fn follow_playing_playlist(self: &Rc<Self>) {
@@ -5085,28 +5110,34 @@ fn fetch_whole(client: &Client, route: &Route, file: &std::path::Path) -> ApiRes
 }
 
 pub(crate) fn store_page(file: &std::path::Path, page: &PageData) {
+    store_page_within(file, page, Some(DISK_PAGE_LIMIT));
+}
+
+/// Writes a page's copy to disk, if it is no longer than `limit` (the person's own lists have
+/// none: C59 A2-7). Returns whether the disk now holds what it should for it (its copy; or
+/// none, for a page never kept or one too long).
+pub(crate) fn store_page_within(file: &std::path::Path, page: &PageData, limit: Option<usize>) -> bool {
     // A page made from what's already on this PC is quicker made again than read back.
     if page.local {
-        return;
+        return false;
     }
     // The page of a playlist the app keeps for itself holds, as its comment, what the app
     // keeps there: for one of them that is a secret. It is never written to disk.
     if page.playlist.as_ref().is_some_and(|playlist| !nexus_core::playlists::page_may_be_kept(&playlist.name, &playlist.comment)) {
-        return;
+        return true;
     }
-    let Ok(json) = serde_json::to_vec(page) else { return };
+    let Ok(json) = serde_json::to_vec(page) else { return false };
     // Too large to keep: the copy there goes too, rather than stay behind as a list older than
     // the one now known (the page is then read from the server when opened, C59).
-    if json.len() > DISK_PAGE_LIMIT {
-        let _ = std::fs::remove_file(file);
-        return;
+    if limit.is_some_and(|limit| json.len() > limit) {
+        return std::fs::remove_file(file).is_ok() || !file.exists();
     }
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     // Replaced whole or not at all: written beside it and renamed over it, so a write cut
     // short leaves the copy before it (C59).
-    let _ = config::write_whole(file, &json, config::Durable::InPassing, &config::REPLACING);
+    config::write_whole(file, &json, config::Durable::InPassing, &config::REPLACING).is_ok()
 }
 
 /// An account as the names of its lists of downloads and what waits to be sent have it.

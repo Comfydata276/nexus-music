@@ -1342,6 +1342,8 @@ impl Controller {
                 let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
                 let label = name.clone();
                 let observed = crate::journal::ActionTime::now();
+                // A side bar reading asked meanwhile does not have it (C59 A2-5).
+                self.sidebar_changing();
                 self.request(
                     move |client| {
                         let playlist = client.create_playlist(&name, &ids)?;
@@ -1361,7 +1363,10 @@ impl Controller {
                             ctl.toast(format!("Created “{label}”"));
                             ctl.sidebar_changed();
                         }
-                        Err(e) => ctl.toast(e.to_string()),
+                        Err(e) => {
+                            ctl.sidebar_changed();
+                            ctl.toast(e.to_string());
+                        }
                     },
                 );
             }
@@ -1376,8 +1381,11 @@ impl Controller {
                 let key = format!("playlist:{id}");
                 let prior_name = self.listening_playlist_name(&id);
                 let observed = crate::journal::ActionTime::now();
-                // A reading of the playlist asked meanwhile may have the old name (C59).
+                // A reading of the playlist, or of the side bar, asked meanwhile may have the
+                // old name (C59).
                 self.list_changing(&key);
+                self.sidebar_changing();
+                let renamed = (id.clone(), name.clone());
                 self.request(
                     move |client| {
                         client.rename_playlist(&id, &name)?;
@@ -1390,10 +1398,15 @@ impl Controller {
                         ctl.list_changed(&key);
                         match result {
                             Ok(()) => {
+                                // The side bar has the new name at once, and is read again.
+                                ctl.playlist_renamed_here(&renamed.0, &renamed.1);
                                 ctl.list_outdated(&key);
                                 ctl.sidebar_changed();
                             }
-                            Err(e) => ctl.toast(e.to_string()),
+                            Err(e) => {
+                                ctl.sidebar_changed();
+                                ctl.toast(e.to_string());
+                            }
                         }
                     },
                 );
@@ -1406,6 +1419,7 @@ impl Controller {
         let page = Route::Playlist(id.clone());
         let name = self.listening_playlist_name(&id);
         let observed = crate::journal::ActionTime::now();
+        self.sidebar_changing();
         self.request(
             move |client| {
                 client.delete_playlist(&id)?;
@@ -1433,7 +1447,10 @@ impl Controller {
                         ctl.navigate(Route::Home);
                     }
                 }
-                Err(e) => ctl.toast(e.to_string()),
+                Err(e) => {
+                    ctl.sidebar_changed();
+                    ctl.toast(e.to_string());
+                }
             },
         );
     }
@@ -1482,8 +1499,10 @@ impl Controller {
         let observed = crate::journal::ActionTime::now();
         let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
         let key = format!("playlist:{playlist_id}");
-        // A reading of the playlist asked meanwhile may not have these songs (C59).
+        // A reading of the playlist, or of the side bar (its count), asked meanwhile may not
+        // have these songs (C59).
         self.list_changing(&key);
+        self.sidebar_changing();
         self.request(
             move |client| {
                 client.add_to_playlist(&playlist_id, &ids)?;
@@ -1508,6 +1527,7 @@ impl Controller {
                 }
                 Err(e) => {
                     ctl.list_changed(&key);
+                    ctl.sidebar_changed();
                     ctl.toast(e.to_string());
                 }
             },

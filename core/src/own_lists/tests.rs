@@ -260,36 +260,75 @@ fn a_reading_ahead_of_a_click_is_made_only_for_a_list_with_nothing_kept() {
     read(&mut lists, 2_000);
 }
 
+/// Two accounts' folders of kept pages.
+const A: &str = "pages/wren";
+const B: &str = "pages/alder";
+
 #[test]
 fn copies_are_written_newest_only_and_never_after_the_list_is_retired() {
     let copies = Copies::default();
-    let first = copies.hand(1, "playlist:p").unwrap();
-    let second = copies.hand(1, "playlist:p").unwrap();
-    assert!(!copies.newest(1, "playlist:p", first));
-    assert!(copies.newest(1, "playlist:p", second));
+    let first = copies.hand(A, "playlist:p").unwrap();
+    let second = copies.hand(A, "playlist:p").unwrap();
+    assert!(!copies.newest(A, "playlist:p", first));
+    assert!(copies.newest(A, "playlist:p", second));
     // Another account's copy of the same list is its own.
-    let theirs = copies.hand(2, "playlist:p").unwrap();
-    assert!(copies.newest(2, "playlist:p", theirs) && copies.newest(1, "playlist:p", second));
+    let theirs = copies.hand(B, "playlist:p").unwrap();
+    assert!(copies.newest(B, "playlist:p", theirs) && copies.newest(A, "playlist:p", second));
     // Dropped: what was queued is skipped; the removal queued with the fence is made while
     // nothing newer was handed over.
-    let fence = copies.fence(1, "playlist:p");
-    assert!(!copies.newest(1, "playlist:p", second));
-    assert!(copies.newest(1, "playlist:p", fence));
-    let after = copies.hand(1, "playlist:p").unwrap();
-    assert!(!copies.newest(1, "playlist:p", fence), "a copy handed after the fence is not removed");
-    assert!(copies.newest(1, "playlist:p", after));
-    // Dropped by a prefix: each list of the turn with a copy, with its own fence.
-    let other = copies.hand(1, "playlist:q").unwrap();
-    let fenced = copies.fence_prefix(1, "playlist:");
+    let fence = copies.fence(A, "playlist:p");
+    assert!(!copies.newest(A, "playlist:p", second));
+    assert!(copies.newest(A, "playlist:p", fence));
+    let after = copies.hand(A, "playlist:p").unwrap();
+    assert!(!copies.newest(A, "playlist:p", fence), "a copy handed after the fence is not removed");
+    assert!(copies.newest(A, "playlist:p", after));
+    // Dropped by a prefix: each list of the account with a copy, with its own fence.
+    let other = copies.hand(A, "playlist:q").unwrap();
+    let fenced = copies.fence_prefix(A, "playlist:");
     assert_eq!(fenced.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["playlist:p", "playlist:q"]);
-    assert!(!copies.newest(1, "playlist:q", other) && !copies.newest(1, "playlist:p", after));
-    assert!(fenced.iter().all(|(key, fence)| copies.newest(1, key, *fence)));
-    assert!(copies.newest(2, "playlist:p", theirs), "another account's is left alone");
+    assert!(!copies.newest(A, "playlist:q", other) && !copies.newest(A, "playlist:p", after));
+    assert!(fenced.iter().all(|(key, fence)| copies.newest(A, key, *fence)));
+    assert!(copies.newest(B, "playlist:p", theirs), "another account's is left alone");
     // Deleted: nothing queued or handed after is written.
-    let third = copies.hand(1, "playlist:p").unwrap();
-    copies.retire(1, "playlist:p");
-    assert!(!copies.newest(1, "playlist:p", third));
-    assert_eq!(copies.hand(1, "playlist:p"), None);
+    let third = copies.hand(A, "playlist:p").unwrap();
+    copies.retire(A, "playlist:p");
+    assert!(!copies.newest(A, "playlist:p", third));
+    assert_eq!(copies.hand(A, "playlist:p"), None);
+}
+
+#[test]
+fn signing_out_and_back_in_shares_one_order_for_the_same_files() {
+    // A write queued before the sign-out, and the same account's newer one after it: the older
+    // is never made after the newer (the order is the account's and the list's, not the turn's).
+    let copies = Copies::default();
+    let before = copies.hand(A, "playlist:p").unwrap();
+    // (signed out, and back in to the same account)
+    let after = copies.hand(A, "playlist:p").unwrap();
+    assert!(!copies.newest(A, "playlist:p", before));
+    assert!(copies.newest(A, "playlist:p", after));
+    // Deleted after signing back in: the queued write from before is not made either.
+    copies.retire(A, "playlist:p");
+    assert!(!copies.newest(A, "playlist:p", before) && !copies.newest(A, "playlist:p", after));
+}
+
+#[test]
+fn a_copy_read_from_the_disk_is_taken_only_if_nothing_newer_is_known() {
+    let copies = Copies::default();
+    // Nothing ever handed over: the disk's copy is the newest there is.
+    let seen = copies.reading(A, "liked");
+    assert!(copies.read_fits(A, "liked", seen));
+    // A copy handed over while the read was going on: the read is not taken.
+    let seen = copies.reading(A, "liked");
+    let number = copies.hand(A, "liked").unwrap();
+    assert!(!copies.read_fits(A, "liked", seen));
+    // Handed over before the read, and not yet on the disk: not taken either.
+    let seen = copies.reading(A, "liked");
+    assert!(!copies.read_fits(A, "liked", seen));
+    copies.wrote(A, "liked", number);
+    assert!(copies.read_fits(A, "liked", seen));
+    // Retired: never.
+    copies.retire(A, "liked");
+    assert!(!copies.read_fits(A, "liked", copies.reading(A, "liked")));
 }
 
 #[test]
@@ -355,4 +394,55 @@ fn a_selection_follows_its_songs() {
     // A chosen song that went is let go.
     let gone = ["a", "b", "x"];
     assert_eq!(places_of(&gone, &chosen), Vec::<usize>::new());
+}
+
+#[test]
+fn a_failure_that_would_have_been_passed_over_changes_nothing_but_frees_its_slot() {
+    let mut lists = Lists::new();
+    let ticket = lists.ask(L, Moment::Forced, 0, IN_VIEW).expect("asked");
+    // Offline on and off: an answer to it would not be taken; nor is its failure counted.
+    lists.offline(true);
+    lists.offline(false);
+    assert!(!lists.failed(L, ticket, 10));
+    assert!(lists.ask(L, Moment::Forced, 20, IN_VIEW).is_some(), "no back-off, and its slot is free");
+    // A failure that counts backs off.
+    let mut lists = Lists::new();
+    let ticket = lists.ask(L, Moment::Forced, 0, IN_VIEW).expect("asked");
+    assert!(lists.failed(L, ticket, 10));
+    assert!(lists.ask(L, Moment::Tick, 20, IN_VIEW).is_none());
+    // One asked before an own change was answered: passed over as an answer would be.
+    let mut lists = Lists::new();
+    let ticket = lists.ask(L, Moment::Forced, 0, IN_VIEW).expect("asked");
+    lists.changing(L);
+    lists.changed(L);
+    assert!(!lists.failed(L, ticket, 10));
+    assert!(lists.owed_now(L), "and asked again");
+}
+
+#[test]
+fn ctrl_r_during_a_reading_is_owed_and_made_whole_once_that_reading_ends() {
+    let mut lists = Lists::new();
+    let tick = lists.ask(L, Moment::Opened, 0, IN_VIEW).expect("asked");
+    assert!(!tick.forced());
+    assert!(lists.ask(L, Moment::Forced, 10, IN_VIEW).is_none(), "one out");
+    assert!(!lists.owed_now(L));
+    assert!(lists.answered(L, tick));
+    assert!(lists.owed_now(L), "owed as soon as the reading is in");
+    let again = lists.ask(L, Moment::Changed, 20, IN_VIEW).expect("asked");
+    assert!(again.forced(), "it does all a Ctrl+R does");
+    assert!(lists.answered(L, again));
+    assert!(!lists.owed_now(L));
+}
+
+#[test]
+fn an_own_change_to_the_playlists_voids_side_bar_readings_asked_before_it_and_one_is_made_after() {
+    let mut lists = Lists::new();
+    let old = lists.ask(SIDEBAR, Moment::Front, 0, IN_VIEW).expect("asked");
+    lists.changing(SIDEBAR);
+    // The change's own reading is owed while one is out.
+    assert!(lists.ask(SIDEBAR, Moment::Changed, 5, IN_VIEW).is_none());
+    lists.changed(SIDEBAR);
+    assert!(!lists.answered(SIDEBAR, old), "the old name is not taken");
+    assert!(lists.owed_now(SIDEBAR), "and the side bar is read again at once");
+    assert!(lists.ask(SIDEBAR, Moment::Changed, 10, IN_VIEW).is_some());
 }

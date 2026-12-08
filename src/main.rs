@@ -113,6 +113,9 @@ fn main() -> Result<(), slint::PlatformError> {
     // The loop is ended explicitly (see `Controller::quit`): with a tray icon present it
     // would otherwise outlive the window.
     slint::run_event_loop_until_quit()?;
+    // Likes not yet known to be on the server, written down for the next start (C59 A2-1).
+    controller.likes_exit();
+    controller.write_lists_now();
     // Remember where playback was for next time.
     controller.save_queue();
     // The last write of the settings, and the one that waits for the disk.

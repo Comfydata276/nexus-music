@@ -11,8 +11,11 @@
 //! * a refusal of an older press never undoes a newer one; a refusal of the newest press puts
 //!   every heart and list back, and the person is told once;
 //! * a write whose result is not known is checked against the server before anything more is
-//!   sent; meanwhile, and while offline, the newest press is written down (the file of what
-//!   waits) so a restart keeps it.
+//!   sent (each check numbered, one at a time, asked again after a back-off if it fails);
+//! * what must survive a restart is written down in the file of what waits, as the ledger says
+//!   (`Act::Save`): the newest press whenever it replaces one written down, whenever its result
+//!   is not known, offline, and for every song not yet known to be on the server when the app
+//!   ends ([`Controller::likes_exit`]); a press settled leaves nothing there to send again.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,6 +36,8 @@ pub struct LikeLedger {
     presses: RefCell<HashMap<String, Press>>,
     /// The words of the last refusal, to tell the person.
     refusal: RefCell<Option<String>>,
+    /// A failed read-back's retry, by song, after its back-off.
+    pub(crate) retries: RefCell<HashMap<String, slint::Timer>>,
 }
 
 #[derive(Clone)]
@@ -41,7 +46,8 @@ pub(crate) struct Press {
     pub(crate) change: Pending,
     /// The song, to draw it in Liked songs (None for a press read back at start-up).
     pub(crate) song: Option<Song>,
-    /// Written down in the file of what waits (offline, or its result was not known).
+    /// Written down in the file of what waits at some point (offline, its result not known, the
+    /// app ended): for the recap, which notes a press held.
     pub(crate) held: bool,
 }
 
@@ -52,10 +58,11 @@ impl Controller {
         let mut acts = Vec::new();
         for song in songs {
             let id = song.id.clone();
+            let held = self.likes.presses.borrow().get(&id).is_some_and(|press| press.held);
             self.likes.presses.borrow_mut().insert(id.clone(), Press {
                 change: Pending::star("id", id.clone(), liked),
                 song: Some(song.clone()),
-                held: false,
+                held,
             });
             acts.extend(self.likes.likes.borrow_mut().press(&id, liked, offline));
             self.apply_star("id", &id, liked);
@@ -83,14 +90,34 @@ impl Controller {
             .collect()
     }
 
-    /// The presses written down, to keep in the file of what waits.
+    /// The presses written down, to keep in the file of what waits: the newest per song, as the
+    /// ledger says.
     pub(crate) fn held_likes(&self) -> Vec<Pending> {
-        let mut held: Vec<(String, Pending)> = self.likes.presses.borrow().iter()
-            .filter(|(_, press)| press.held)
-            .map(|(id, press)| (id.clone(), press.change.clone()))
-            .collect();
-        held.sort_by(|a, b| a.0.cmp(&b.0));
-        held.into_iter().map(|(_, change)| change).collect()
+        let presses = self.likes.presses.borrow();
+        self.likes.likes.borrow().written().into_iter()
+            .map(|(id, liked)| match presses.get(&id) {
+                Some(press) if matches!(press.change, Pending::Star { starred, .. } if starred == liked) => press.change.clone(),
+                _ => Pending::star("id", id, liked),
+            })
+            .collect()
+    }
+
+    /// The app is ending (Quit, the end of `main`, Windows ending the session): every press not
+    /// yet known to be on the server is written down, waiting for the disk, so a restart settles
+    /// it against the server and the last press is what the server ends with.
+    pub(crate) fn likes_exit(&self) {
+        if self.likes.likes.borrow_mut().exit() {
+            self.mark_written();
+            self.save_pending(Durable::Flushed);
+        }
+    }
+
+    /// Notes, for the recap, which pending presses have been written down.
+    fn mark_written(&self) {
+        let likes = self.likes.likes.borrow();
+        for (id, press) in self.likes.presses.borrow_mut().iter_mut() {
+            press.held |= likes.is_written(id);
+        }
     }
 
     /// A press written down before (read back with the account): held until the server is
@@ -105,12 +132,12 @@ impl Controller {
     /// The account is being left: every press not yet known to be on the server is written
     /// down under it (checked against the server at its next sign-in), and none is kept.
     pub(crate) fn leave_likes(&self) {
-        for press in self.likes.presses.borrow_mut().values_mut() {
-            press.held = true;
-        }
+        self.likes.likes.borrow_mut().exit();
+        self.mark_written();
         self.save_pending(Durable::Flushed);
         self.likes.likes.borrow_mut().forget();
         self.likes.presses.borrow_mut().clear();
+        self.likes.retries.borrow_mut().clear();
     }
 
     /// The server is there again: what was held is sent, what was not known is checked.
@@ -120,6 +147,7 @@ impl Controller {
     }
 
     fn like_acts(self: &Rc<Self>, acts: Vec<Act>) {
+        self.mark_written();
         let mut save = false;
         let mut backs: Vec<(String, bool, Option<Song>)> = Vec::new();
         let mut signs: Vec<String> = Vec::new();
@@ -129,32 +157,27 @@ impl Controller {
                     signs.push(id.clone());
                     self.send_like(id, write, liked);
                 }
-                Act::Check { id } => {
+                Act::Check { id, check } => {
                     signs.push(id.clone());
-                    self.check_like(id);
+                    self.check_like(id, check);
                 }
-                Act::Hold { id, .. } => {
-                    if let Some(press) = self.likes.presses.borrow_mut().get_mut(&id) {
-                        press.held = true;
-                    }
-                    signs.push(id);
-                    save = true;
-                }
+                Act::CheckLater { id, after_ms } => self.retry_like_check_after(id, after_ms),
+                Act::Save => save = true,
                 Act::Settled { id, liked } => {
                     if let Some(press) = self.likes.presses.borrow_mut().remove(&id) {
-                        save |= press.held;
                         if matches!(press.change, Pending::Star { starred, .. } if starred == liked) {
                             press.change.record(press.held);
                         }
                     }
+                    self.likes.retries.borrow_mut().remove(&id);
                     signs.push(id);
                 }
                 Act::Back { id, liked } => {
                     let press = self.likes.presses.borrow_mut().remove(&id);
                     if let Some(press) = &press {
-                        save |= press.held;
                         press.change.refused();
                     }
+                    self.likes.retries.borrow_mut().remove(&id);
                     backs.push((id, liked, press.and_then(|press| press.song)));
                 }
             }
@@ -180,6 +203,28 @@ impl Controller {
         }
     }
 
+    /// A failed read-back of `id` is asked again after `after_ms`, while the app is online (the
+    /// server being there again asks it anyway).
+    fn retry_like_check_after(self: &Rc<Self>, id: String, after_ms: u64) {
+        let timer = slint::Timer::default();
+        let asked = id.clone();
+        timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(after_ms), move || {
+            let asked = asked.clone();
+            super::with(move |ctl| ctl.retry_like_check(&asked));
+        });
+        self.likes.retries.borrow_mut().insert(id, timer);
+    }
+
+    /// The back-off after a failed read-back of `id` is over.
+    pub(crate) fn retry_like_check(self: &Rc<Self>, id: &str) {
+        self.likes.retries.borrow_mut().remove(id);
+        if self.is_offline() {
+            return;
+        }
+        let acts = self.likes.likes.borrow_mut().retry_check(id);
+        self.like_acts(acts);
+    }
+
     fn send_like(self: &Rc<Self>, id: String, write: u64, liked: bool) {
         // A reading of Liked songs asked meanwhile may not have it, and is not taken.
         self.list_changing(LIKED);
@@ -195,11 +240,8 @@ impl Controller {
                         Outcome::Refused
                     }
                     Err(error) => {
-                        // Not known whether it was done: written down until it is checked.
-                        if let Some(press) = ctl.likes.presses.borrow_mut().get_mut(&id) {
-                            press.held = true;
-                        }
-                        ctl.save_pending(Durable::Flushed);
+                        // Not known whether it was done: the ledger has it written down until
+                        // it is checked.
                         if matches!(error, ApiError::Network(_)) && !ctl.settings.borrow().offline {
                             ctl.set_unreachable(true);
                         }
@@ -212,7 +254,7 @@ impl Controller {
         );
     }
 
-    fn check_like(self: &Rc<Self>, id: String) {
+    fn check_like(self: &Rc<Self>, id: String, check: u64) {
         let asked = id.clone();
         self.request(
             move |client| client.song(&asked),
@@ -223,7 +265,7 @@ impl Controller {
                     Err(ApiError::Server { code: 70, .. }) => Some(false),
                     Err(_) => None,
                 };
-                let acts = ctl.likes.likes.borrow_mut().checked(&id, server);
+                let acts = ctl.likes.likes.borrow_mut().checked(&id, check, server);
                 ctl.like_acts(acts);
             },
         );

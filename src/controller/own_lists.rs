@@ -10,7 +10,11 @@
 //!   before that the account's turn is checked.
 //! * Every copy written (memory and disk) is the newest for its account and list
 //!   (`Copies`); a deleted playlist's is never written again, and a copy on disk is
-//!   replaced whole or not at all.
+//!   replaced whole or not at all. The copies on disk are read and written by one thread of
+//!   their own, in order, never on the window's thread, whatever a list's length; a burst of
+//!   changes is written once, as the last one left it ([`Controller::keep_list`]); and a copy
+//!   read from the disk is taken only by the rule every writer goes by
+//!   ([`Controller::read_kept`]).
 //! * A like or unlike made here is drawn at once in Liked songs, on screen and in its kept
 //!   copies ([`Controller::liked_here`]); any reading of Liked songs has the presses not yet on
 //!   the server put over it.
@@ -19,13 +23,16 @@
 //!   ([`Controller::take_list_in`]).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use nexus_core::own_lists::{self as rule, Copies, Edit, Lists, Moment, Seen, Ticket, SIDEBAR};
 use slint::{ComponentHandle as _, Model as _};
 
-use super::{Controller, Route, file_name, post, read_page, store_page, with};
+use super::{Controller, Route, file_name, post, read_page, store_page_within, with};
+use crate::pool::Pool;
 use crate::pages::PageData;
 use crate::subsonic::{ApiError, Song};
 use crate::ui;
@@ -37,6 +44,11 @@ pub(crate) const LIKED: &str = "liked";
 /// The quickest the check comes round again, so a reading due "now" that is not asked (one is
 /// on its way to its thread) cannot spin.
 const LEAST_WAIT_MS: u64 = 250;
+/// How long after a change to a list its copy on disk is written: changes made meanwhile go
+/// into the one write (C59 A2-7).
+const WRITE_AFTER_MS: u64 = 500;
+/// The longest the end of the app waits for the copies still to be written.
+const WRITE_WAIT_AT_EXIT: Duration = Duration::from_secs(10);
 
 pub struct OwnLists {
     lists: RefCell<Lists>,
@@ -46,9 +58,21 @@ pub struct OwnLists {
     shown: RefCell<Option<Shown>>,
     timer: slint::Timer,
     epoch: Instant,
+    /// The copies waiting to be written, by account and list: each the newest handed over.
+    writes: RefCell<HashMap<(String, String), (PathBuf, PageData, u64)>>,
+    write_timer: slint::Timer,
+    /// When `write_timer` is due (the tests' loop runs no Slint timers: it writes then).
+    write_due: std::cell::Cell<Option<Instant>>,
+    /// The thread that reads and writes the copies on disk, one at a time and in order.
+    disk: Pool,
+    /// The reads of copies on disk under way, by list.
+    cold: RefCell<HashMap<String, Cold>>,
     /// Moves the lists' clock on, in tests.
     #[cfg(test)]
     pub(crate) shift_ms: std::cell::Cell<u64>,
+    /// How many copies have been written to disk, in tests.
+    #[cfg(test)]
+    pub(crate) disk_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +81,18 @@ struct Shown {
     drawn: bool,
     /// Where the page opens once drawn (a visit back keeps its place).
     scroll: f32,
+    /// Its copy on disk is being read: the server is asked once that is in.
+    waiting: bool,
+}
+
+/// A read of a copy on disk under way.
+#[derive(Debug)]
+struct Cold {
+    owner: String,
+    /// `Copies::reading` as it began.
+    seen: u64,
+    /// Likes and unlikes made here meanwhile, put into it when it is in.
+    edits: Vec<(String, bool, Option<Song>)>,
 }
 
 impl Default for OwnLists {
@@ -67,8 +103,15 @@ impl Default for OwnLists {
             shown: RefCell::default(),
             timer: slint::Timer::default(),
             epoch: Instant::now(),
+            writes: RefCell::default(),
+            write_timer: slint::Timer::default(),
+            write_due: Default::default(),
+            disk: Pool::new("lists-disk", 1, false),
+            cold: RefCell::default(),
             #[cfg(test)]
             shift_ms: Default::default(),
+            #[cfg(test)]
+            disk_writes: Default::default(),
         }
     }
 }
@@ -130,6 +173,14 @@ enum Stage {
     Whole,
 }
 
+impl Stage {
+    /// How much to read for `ticket`: all of it when the person asked for it (a Ctrl+R, now or
+    /// pressed while another reading was out), else `usual`.
+    fn of(ticket: Ticket, usual: Stage) -> Stage {
+        if ticket.forced() { Stage::Whole } else { usual }
+    }
+}
+
 impl Controller {
     /// The lists' clock, in milliseconds.
     pub(crate) fn list_now_ms(&self) -> u64 {
@@ -162,9 +213,11 @@ impl Controller {
         self.own_lists.lists.borrow_mut().ask(key, moment, now, seen)
     }
 
-    fn list_failed(&self, key: &str, ticket: Ticket) {
+    /// The ask for `ticket` came to nothing. Returns whether that counts (an answer to it would
+    /// have been taken): only then is anything shown, told or backed off (A2-4).
+    fn list_failed(&self, key: &str, ticket: Ticket) -> bool {
         let now = self.list_now_ms();
-        self.own_lists.lists.borrow_mut().failed(key, ticket, now);
+        self.own_lists.lists.borrow_mut().failed(key, ticket, now)
     }
 
     /// A new account's turn: nothing asked, read or drawn for the last one counts.
@@ -172,6 +225,8 @@ impl Controller {
         self.own_lists.lists.borrow_mut().new_turn(self.turn.get());
         *self.own_lists.shown.borrow_mut() = None;
         self.own_lists.timer.stop();
+        // (A read of the last account's copies still under way is not taken: `turn`.)
+        self.own_lists.cold.borrow_mut().clear();
     }
 
     /// Offline mode was switched on or off: on, nothing is asked, and no answer on its way is
@@ -186,9 +241,30 @@ impl Controller {
         self.own_lists.lists.borrow_mut().changing(key);
     }
 
-    /// The server has answered an own change to `key`.
-    pub(crate) fn list_changed(&self, key: &str) {
+    /// The server has answered an own change to `key`: a reading owed meanwhile is asked now.
+    pub(crate) fn list_changed(self: &Rc<Self>, key: &str) {
         self.own_lists.lists.borrow_mut().changed(key);
+        self.ask_owed(key);
+    }
+
+    /// A reading of `key` owed (asked for while one was out, or one passed over) is asked as soon
+    /// as nothing stands in its way, without the person doing anything (A2-5). A page's is
+    /// asked while it is on screen in a shown window (else when next opened or brought to the
+    /// front); the side bar's in a shown window (else on coming back).
+    fn ask_owed(self: &Rc<Self>, key: &str) {
+        if !self.own_lists.lists.borrow().owed_now(key) {
+            return;
+        }
+        if key == SIDEBAR {
+            if let Some(ticket) = self.list_ask(SIDEBAR, Moment::Changed) {
+                self.read_sidebar(ticket);
+            }
+        } else if let Some(route) = own_route(key)
+            && let Some(ticket) = self.list_ask(key, Moment::Changed)
+        {
+            self.read_list(route, key.to_string(), ticket, Stage::of(ticket, Stage::List));
+        }
+        self.arm_list_check();
     }
 
     /// An own change to `key` the kept copy does not draw by itself was taken by the server:
@@ -200,7 +276,7 @@ impl Controller {
         if let Some(route) = own_route(key)
             && let Some(ticket) = self.list_ask(key, Moment::Changed)
         {
-            self.read_list(route, key.to_string(), ticket, Stage::List);
+            self.read_list(route, key.to_string(), ticket, Stage::of(ticket, Stage::List));
         }
         self.arm_list_check();
     }
@@ -208,35 +284,39 @@ impl Controller {
     /// The playlist `key` was deleted: its copies go, and none is made again.
     pub(crate) fn list_deleted(self: &Rc<Self>, key: &str) {
         self.own_lists.lists.borrow_mut().deleted(key);
-        let turn = self.turn.get();
-        self.own_lists.copies.retire(turn, key);
         self.cache.borrow_mut().remove(key);
-        if let Some(dir) = self.pages_dir() {
-            let file = dir.join(file_name(key));
+        let Some((owner, dir)) = self.list_owner() else { return };
+        self.own_lists.copies.retire(&owner, key);
+        let file = dir.join(file_name(key));
+        // (Behind any write of it already under way, on the same thread; none queued is made.)
+        self.own_lists.disk.spawn(move || {
             let _ = std::fs::remove_file(&file);
-            // (Behind any write of it already under way, on the same thread.)
-            self.quick_pool.spawn(move || {
-                let _ = std::fs::remove_file(&file);
-            });
-        }
+        });
+    }
+
+    /// Whom the copies kept now belong to (the account's folder of kept pages: the same
+    /// after signing out and back in), and that folder.
+    fn list_owner(&self) -> Option<(String, PathBuf)> {
+        let dir = self.pages_dir()?;
+        Some((dir.to_string_lossy().into_owned(), dir))
     }
 
     /// The kept copies of the own lists under `prefix` are dropped (`Controller::invalidate`):
     /// no write queued before now is made, and a write under way when they were dropped is
     /// taken off the disk after it.
     pub(super) fn lists_dropped(&self, prefix: &str) {
-        let Some(dir) = self.pages_dir() else { return };
-        let (turn, copies) = (self.turn.get(), self.own_lists.copies.clone());
-        let mut fenced = copies.fence_prefix(turn, prefix);
+        let Some((owner, dir)) = self.list_owner() else { return };
+        let copies = self.own_lists.copies.clone();
+        let mut fenced = copies.fence_prefix(&owner, prefix);
         if own_route(prefix).is_some() && !fenced.iter().any(|(key, _)| key == prefix) {
-            fenced.push((prefix.to_string(), copies.fence(turn, prefix)));
+            fenced.push((prefix.to_string(), copies.fence(&owner, prefix)));
         }
         for (key, fence) in fenced {
-            let file = dir.join(file_name(&key));
-            let copies = copies.clone();
-            self.quick_pool.spawn(move || {
-                if copies.newest(turn, &key, fence) {
+            let (file, copies, owner) = (dir.join(file_name(&key)), copies.clone(), owner.clone());
+            self.own_lists.disk.spawn(move || {
+                if copies.newest(&owner, &key, fence) {
                     let _ = std::fs::remove_file(&file);
+                    copies.wrote(&owner, &key, fence);
                 }
             });
         }
@@ -249,9 +329,17 @@ impl Controller {
         }
     }
 
-    /// An own change to the playlists was made: the side bar is read in a shown window (or on
-    /// coming back to it).
+    /// An own change to the playlists (a rename, a new one, a deletion, songs added) is on its
+    /// way to the server: no side bar reading asked before its answer is taken.
+    pub(crate) fn sidebar_changing(&self) {
+        self.list_changing(SIDEBAR);
+    }
+
+    /// An own change to the playlists was answered (done or refused; or made by an import):
+    /// every side bar reading asked before now is passed over, and the side bar is read again
+    /// in a shown window (or on coming back to it), at once or as soon as the reading out ends.
     pub(crate) fn sidebar_changed(self: &Rc<Self>) {
+        self.list_changed(SIDEBAR);
         if let Some(ticket) = self.list_ask(SIDEBAR, Moment::Changed) {
             self.read_sidebar(ticket);
         }
@@ -273,8 +361,11 @@ impl Controller {
                             ctl.playlists_arrived(playlists);
                         }
                     }
-                    Err(_) => ctl.list_failed(SIDEBAR, ticket),
+                    Err(_) => {
+                        ctl.list_failed(SIDEBAR, ticket);
+                    }
                 }
+                ctl.ask_owed(SIDEBAR);
             });
         });
     }
@@ -285,7 +376,7 @@ impl Controller {
         if let Some(route) = own_route(key)
             && let Some(ticket) = self.list_ask(key, Moment::Changed)
         {
-            self.read_list(route, key.to_string(), ticket, Stage::List);
+            self.read_list(route, key.to_string(), ticket, Stage::of(ticket, Stage::List));
         }
     }
 
@@ -295,7 +386,7 @@ impl Controller {
         if let Some(route) = own_route(key)
             && let Some(ticket) = self.list_ask(key, Moment::Playing)
         {
-            self.read_list(route, key.to_string(), ticket, Stage::List);
+            self.read_list(route, key.to_string(), ticket, Stage::of(ticket, Stage::List));
         }
     }
 
@@ -336,7 +427,7 @@ impl Controller {
             return self.own_lists.timer.stop();
         };
         if let Some(ticket) = self.list_ask(&key, Moment::Tick) {
-            self.read_list(route, key, ticket, Stage::List);
+            self.read_list(route, key, ticket, Stage::of(ticket, Stage::List));
         }
         self.arm_list_check();
     }
@@ -350,7 +441,7 @@ impl Controller {
         if let (Some(route), Some(key)) = (self.current_route(), self.on_screen_key())
             && let Some(ticket) = self.list_ask(&key, Moment::Front)
         {
-            self.read_list(route, key, ticket, Stage::List);
+            self.read_list(route, key, ticket, Stage::of(ticket, Stage::List));
         }
         self.arm_list_check();
     }
@@ -364,23 +455,104 @@ impl Controller {
         if let (Some(route), Some(key)) = (self.current_route(), self.on_screen_key())
             && let Some(ticket) = self.list_ask(&key, Moment::Changed)
         {
-            self.read_list(route, key, ticket, Stage::List);
+            self.read_list(route, key, ticket, Stage::of(ticket, Stage::List));
         }
         self.arm_list_check();
     }
 
-    /// The copy of `key` kept on this PC, and its age: from memory, else from disk, whatever
-    /// its size (so opening it never shows a blank panel first).
+    /// The copy of `key` kept in memory, and its age. (One on disk only is read away from this
+    /// thread: [`Controller::read_kept`].)
     pub(crate) fn kept_list(&self, key: &str) -> Option<(Duration, PageData)> {
-        if let Some((at, data)) = self.cache.borrow().get(key) {
-            return Some((at.elapsed(), data.clone()));
-        }
+        let (at, data) = self.cache.borrow().get(key).cloned()?;
+        Some((at.elapsed(), data))
+    }
+
+    /// Starts reading the copy of `key` on disk into memory, on the copies' own thread, unless
+    /// one is under way; `edit`, a like or unlike made here, goes into it when it is in.
+    /// Returns whether a read is under way.
+    pub(crate) fn read_kept(&self, key: &str, edit: Option<(String, bool, Option<Song>)>) -> bool {
         if self.own_lists.lists.borrow().is_gone(key) {
-            return None;
+            return false;
         }
-        let (age, data) = read_page(&self.pages_dir()?.join(file_name(key)))?;
-        self.remember(key, Instant::now().checked_sub(age).unwrap_or_else(Instant::now), data.clone());
-        Some((age, data))
+        let Some((owner, dir)) = self.list_owner() else { return false };
+        let mut cold = self.own_lists.cold.borrow_mut();
+        if let Some(read) = cold.get_mut(key) {
+            read.edits.extend(edit);
+            return true;
+        }
+        let seen = self.own_lists.copies.reading(&owner, key);
+        cold.insert(key.to_string(), Cold { owner, seen, edits: edit.into_iter().collect() });
+        let (file, key, turn) = (dir.join(file_name(key)), key.to_string(), self.turn.get());
+        self.own_lists.disk.spawn(move || {
+            let read = read_page(&file);
+            post(move |ctl| ctl.kept_read(&key, turn, read));
+        });
+        true
+    }
+
+    /// Liked songs' copy on disk, read into memory as an account is entered: opening it then
+    /// shows it at once.
+    pub(crate) fn preload_lists(&self) {
+        if self.kept_list(LIKED).is_none() {
+            self.read_kept(LIKED, None);
+        }
+    }
+
+    /// A read of the copy of `key` on disk is in: taken (with the likes made meanwhile put
+    /// into it) only if no copy was handed over or dropped since it began and every one handed
+    /// over is on the disk (`Copies::read_fits`): else the disk may hold an older one. The page
+    /// waiting for it is drawn from it, and the server asked.
+    fn kept_read(self: &Rc<Self>, key: &str, turn: u64, read: Option<(Duration, PageData)>) {
+        if self.turn.get() != turn {
+            return;
+        }
+        let Some(cold) = self.own_lists.cold.borrow_mut().remove(key) else { return };
+        let fits = self.own_lists.copies.read_fits(&cold.owner, key, cold.seen) && !self.cache.borrow().contains_key(key);
+        let kept = match read.filter(|_| fits) {
+            Some((age, mut data)) => {
+                let mut edited = false;
+                for (id, liked, song) in &cold.edits {
+                    edited |= edit_liked(&mut data, id, *liked, song.as_ref());
+                }
+                if edited {
+                    self.keep_list(key, &data);
+                    Some((Duration::ZERO, data))
+                } else {
+                    self.remember(key, Instant::now().checked_sub(age).unwrap_or_else(Instant::now), data.clone());
+                    Some((age, data))
+                }
+            }
+            // (A copy handed over since is in memory: the newest known.)
+            None => self.kept_list(key),
+        };
+        let shown = self.own_lists.shown.borrow().clone().filter(|shown| shown.key == key && shown.waiting);
+        let Some(shown) = shown else { return };
+        let Some(route) = own_route(key).filter(|route| self.current_route().as_ref() == Some(route)) else { return };
+        let mut drawn = shown.drawn;
+        if !drawn && let Some(kept) = kept {
+            self.draw_kept(key, kept, shown.scroll);
+            drawn = true;
+        }
+        if let Some(shown) = self.own_lists.shown.borrow_mut().as_mut() {
+            shown.drawn = drawn;
+            shown.waiting = false;
+        }
+        self.ask_shown(route, key.to_string(), false, drawn);
+    }
+
+    /// Draws a kept copy of `key` (Liked songs with the presses not yet on the server put
+    /// over it), and notes its age.
+    fn draw_kept(self: &Rc<Self>, key: &str, (age, mut data): (Duration, PageData), scroll: f32) {
+        if key == LIKED {
+            self.put_likes_over(&mut data);
+        }
+        self.apply_page(data, scroll);
+        let view = self.ui.global::<ui::View>();
+        view.set_loading(false);
+        let now = self.list_now_ms();
+        if let Some(at) = now.checked_sub(u64::try_from(age.as_millis()).unwrap_or(u64::MAX)) {
+            self.own_lists.lists.borrow_mut().kept_from(key, at);
+        }
     }
 
     /// Opens (or, with `force`, reloads) the own list `route`: its kept copy at once if there
@@ -392,27 +564,34 @@ impl Controller {
         let mut drawn = force && was.as_ref().is_some_and(|shown| shown.drawn);
         if !force {
             match self.kept_list(&key) {
-                Some((age, mut data)) => {
-                    if key == LIKED {
-                        self.put_likes_over(&mut data);
-                    }
-                    self.apply_page(data, scroll);
-                    let now = self.list_now_ms();
-                    if let Some(at) = now.checked_sub(u64::try_from(age.as_millis()).unwrap_or(u64::MAX)) {
-                        self.own_lists.lists.borrow_mut().kept_from(&key, at);
-                    }
+                Some(kept) => {
+                    self.draw_kept(&key, kept, scroll);
                     drawn = true;
                 }
-                None => match hint {
-                    Some(hint) => self.apply_page(hint, 0.0),
-                    None => {
-                        view.set_loading(true);
-                        view.set_scroll_y(0.0);
+                None => {
+                    match hint {
+                        Some(hint) => self.apply_page(hint, 0.0),
+                        None => {
+                            view.set_loading(true);
+                            view.set_scroll_y(0.0);
+                        }
                     }
-                },
+                    // A copy on disk only: drawn once read, and the server asked then.
+                    if self.read_kept(&key, None) {
+                        *self.own_lists.shown.borrow_mut() = Some(Shown { key, drawn: false, scroll, waiting: true });
+                        return;
+                    }
+                }
             }
         }
-        *self.own_lists.shown.borrow_mut() = Some(Shown { key: key.clone(), drawn, scroll });
+        *self.own_lists.shown.borrow_mut() = Some(Shown { key: key.clone(), drawn, scroll, waiting: false });
+        self.ask_shown(route, key, force, drawn);
+    }
+
+    /// The server asked for the own list on screen as `Lists::ask` decides, once what is kept
+    /// of it is drawn (`drawn`) or known not to be there.
+    fn ask_shown(self: &Rc<Self>, route: Route, key: String, force: bool, drawn: bool) {
+        let view = self.ui.global::<ui::View>();
         if drawn {
             view.set_error("".into());
         }
@@ -421,7 +600,7 @@ impl Controller {
         let gone = self.own_lists.lists.borrow().is_gone(&key);
         match self.list_ask(&key, moment) {
             Some(ticket) => {
-                let stage = if force || !drawn { Stage::Whole } else { Stage::List };
+                let stage = if force || !drawn { Stage::Whole } else { Stage::of(ticket, Stage::List) };
                 self.read_list(route, key, ticket, stage);
             }
             None if !drawn && gone => {
@@ -441,7 +620,10 @@ impl Controller {
     /// Reads the own list `route` for `ticket`, away from this thread; every part of the answer
     /// is put to the one decision before it is drawn, kept or handed to the queue.
     fn read_list(self: &Rc<Self>, route: Route, key: String, ticket: Ticket, stage: Stage) {
-        let Some(client) = self.client() else { return self.list_failed(&key, ticket) };
+        let Some(client) = self.client() else {
+            self.list_failed(&key, ticket);
+            return;
+        };
         let turn = self.turn.get();
         self.api_pool.spawn(move || {
             {
@@ -504,8 +686,8 @@ impl Controller {
                 let gone = matches!(route, Route::Playlist(_)) && matches!(error, ApiError::Server { code: 70, .. });
                 if gone && self.own_lists.lists.borrow_mut().gone(key, ticket) {
                     self.playlist_gone(key);
-                } else {
-                    self.list_failed(key, ticket);
+                } else if self.list_failed(key, ticket) {
+                    // (A failure an answer to which would not have been taken changes nothing.)
                     if matches!(error, ApiError::Network(_)) && !self.settings.borrow().offline {
                         self.set_unreachable(true);
                     }
@@ -519,6 +701,7 @@ impl Controller {
                 }
             }
         }
+        self.ask_owed(key);
         self.arm_list_check();
     }
 
@@ -588,18 +771,59 @@ impl Controller {
 
     /// Keeps a copy of a list: in memory now, and on disk unless a newer copy is handed over
     /// before its turn (or the list was deleted).
+    /// The copy on disk is written `WRITE_AFTER_MS` after the first change of a burst, as the
+    /// last one left it, on the copies' own thread, whatever its length (C59 A2-7).
     pub(crate) fn keep_list(&self, key: &str, page: &PageData) {
-        let turn = self.turn.get();
-        let Some(number) = self.own_lists.copies.hand(turn, key) else { return };
+        let Some((owner, dir)) = self.list_owner() else { return };
+        let Some(number) = self.own_lists.copies.hand(&owner, key) else { return };
         self.remember(key, Instant::now(), page.clone());
-        let Some(dir) = self.pages_dir() else { return };
-        let (file, page, copies, key) = (dir.join(file_name(key)), page.clone(), self.own_lists.copies.clone(), key.to_string());
-        self.quick_pool.spawn(move || {
-            // (One thread writes them: checking first is enough.)
-            if copies.newest(turn, &key, number) {
-                store_page(&file, &page);
-            }
+        self.own_lists.writes.borrow_mut().insert((owner, key.to_string()), (dir.join(file_name(key)), page.clone(), number));
+        if !self.own_lists.write_timer.running() {
+            self.own_lists.write_due.set(Some(Instant::now() + Duration::from_millis(WRITE_AFTER_MS)));
+            self.own_lists.write_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(WRITE_AFTER_MS), || {
+                with(|ctl| ctl.write_lists());
+            });
+        }
+    }
+
+    /// Hands the copies waiting to their thread: each is written only if it is still the
+    /// newest of its list (one thread writes them, in order: checking first is enough).
+    fn write_lists(&self) {
+        self.own_lists.write_due.set(None);
+        let writes: Vec<_> = self.own_lists.writes.borrow_mut().drain().collect();
+        for ((owner, key), (file, page, number)) in writes {
+            let copies = self.own_lists.copies.clone();
+            #[cfg(test)]
+            let counted = self.own_lists.disk_writes.clone();
+            self.own_lists.disk.spawn(move || {
+                if copies.newest(&owner, &key, number) && store_page_within(&file, &page, None) {
+                    copies.wrote(&owner, &key, number);
+                    #[cfg(test)]
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+    }
+
+    /// As `write_timer` would, once due (the tests' loop runs no Slint timers).
+    #[cfg(test)]
+    pub(crate) fn write_lists_due(&self) {
+        if self.own_lists.write_due.get().is_some_and(|due| Instant::now() >= due) {
+            self.own_lists.write_timer.stop();
+            self.write_lists();
+        }
+    }
+
+    /// The app is ending: the copies waiting are written now, and the end waits for them (and
+    /// any write under way) on their thread, bounded.
+    pub(crate) fn write_lists_now(&self) {
+        self.own_lists.write_timer.stop();
+        self.write_lists();
+        let (done, wait) = std::sync::mpsc::channel();
+        self.own_lists.disk.spawn(move || {
+            let _ = done.send(());
         });
+        let _ = wait.recv_timeout(WRITE_WAIT_AT_EXIT);
     }
 
     /// Draws a new reading of the list on screen, keeping what the person is looking at: the
@@ -648,9 +872,13 @@ impl Controller {
                 self.take_list_in(page);
             }
         }
-        // The kept copy, read from disk now if not in memory (an opening straight after then
-        // has the edit). Nothing kept: the next reading has it, with the presses put over it.
-        let Some((_, mut page)) = self.kept_list(LIKED) else { return };
+        // The kept copy; one on disk only is read away from this thread and the edit put into
+        // it then (an opening meanwhile waits for it). Nothing kept: the next reading has it,
+        // with the presses put over it.
+        let Some((_, mut page)) = self.kept_list(LIKED) else {
+            self.read_kept(LIKED, Some((id.to_string(), liked, song)));
+            return;
+        };
         if edit_liked(&mut page, id, liked, song.as_ref()) {
             if !on_screen {
                 self.source_list_now(LIKED, &page.songs);
