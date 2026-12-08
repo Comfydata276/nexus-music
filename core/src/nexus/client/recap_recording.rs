@@ -650,7 +650,58 @@ impl Client {
         let held = live.recap.accept_held.map(|held| held.at_ms);
         let ungranted = live.recap.accept_out.filter(|press| live.flight.iter().any(|flight| !flight.granted
             && matches!(flight.what, Purpose::RecapNotice { scope, accept: true } if scope == press.scope))).map(|press| press.at_ms);
-        held.into_iter().chain(ungranted).min().map(|at_ms| at_ms.saturating_add(RECAP_HOLD_MS))
+        let accept = held.into_iter().chain(ungranted).min().map(|at_ms| at_ms.saturating_add(RECAP_HOLD_MS));
+        // C63: rows held after a batch's answer are sent again at their retry, woken for it
+        // rather than left for the app's tick or the next press.
+        // Once passed, it is taken when the server's yes is held again; it wakes nothing more.
+        let retry = live.recap.retry_at.filter(|at| live.recap.held && *at > self.line_clock() && self.recap_rows_waiting());
+        accept.into_iter().chain(retry).min()
+    }
+
+    /// C63: rows of the recap journal waiting to be sent for the signed-in account, in its life.
+    fn recap_rows_waiting(&self) -> bool {
+        let Some(live) = self.live.as_ref() else { return false };
+        let Some((account, life)) = live.journal() else { return false };
+        live.recap.enabled
+            && live.recap.waiting.is_some_and(|waiting| (waiting.account, waiting.life) == (account, life) && waiting.pending > 0)
+    }
+
+    /// C63: **listening rows waiting ask the server's check themselves, at most once per 15 s.**
+    /// After an unreadable answer (or a cut call) the server's confirmation is gone and its
+    /// backend is still the one seen this run, so the session's re-check series does not run
+    /// (C29) and nothing else asks the server by itself: the rows waited for a press. Rows
+    /// waiting to be sent are a person waiting for the server (C32): the check is asked at once
+    /// if none is out and none was asked in the last 15 s, else it is due 15 s after the last
+    /// one, woken by the line's `next_ms`. So a play is on the server within about half a
+    /// minute of the server being reachable again, with nothing pressed. Nothing while Offline,
+    /// with no network, at a stranger, too old, or while confirmed.
+    ///
+    /// Only after an unreadable answer or a cut call (`rows_owe_check`), until the server is
+    /// confirmed again: a confirmation that lapsed by quiet time alone is asked again by what
+    /// needs it, as before, so rows the server deferred are not sent again every five minutes.
+    pub(super) fn rows_wait_for_server(&mut self, out: &mut Vec<Do>) {
+        if self.active_confirmed() {
+            if let Some(live) = self.live.as_mut() {
+                live.rows_check_owed = false;
+            }
+            return;
+        }
+        if self.line_network_down || !self.may_send() || !self.live.as_ref().is_some_and(|live| live.rows_check_owed)
+            || !(self.recap_rows_waiting() || self.legacy_rows_waiting())
+        {
+            return;
+        }
+        self.person_waiting(out);
+    }
+
+    /// C63: an unreadable answer or a cut call at the session's address: rows waiting may ask
+    /// the check until the server is confirmed again.
+    pub(super) fn rows_owe_check(&mut self, origin: &str) {
+        if self.active_origin() == Some(origin)
+            && let Some(live) = self.live.as_mut()
+        {
+            live.rows_check_owed = true;
+        }
     }
 
     /// A `hello` at the session's address is out or due: the server's yes may be asked when it

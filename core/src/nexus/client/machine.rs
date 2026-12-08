@@ -1184,6 +1184,7 @@ impl Client {
         if !current && body.1.is_none() && what.parks_late() {
             if unreadable {
                 self.invalidate(&origin);
+                self.rows_owe_check(&origin);
             }
             self.park(origin, what, status, bytes, out);
             self.settle(given, out);
@@ -1205,6 +1206,7 @@ impl Client {
         if !matches!(what, Purpose::Hello(_) | Purpose::Verify { .. }) {
             if unreadable {
                 self.invalidate(&origin);
+                self.rows_owe_check(&origin);
             } else if current && expected.is_some() {
                 self.heard_at(&origin);
             }
@@ -1922,6 +1924,7 @@ impl Client {
             return;
         }
         self.invalidate(&flight.origin);
+        self.rows_owe_check(&flight.origin);
         let check = matches!(flight.what, Purpose::Verify { .. });
         if flight.fast_check && failure.how == How::Timeout && self.retry_fast_reopen_check(&flight.origin, out) {
             return;

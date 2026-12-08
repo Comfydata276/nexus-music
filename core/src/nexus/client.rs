@@ -1226,6 +1226,9 @@ struct Live {
     recheck: recheck::Recheck,
     /// When the person's waiting last began a quick phase of the re-check (C32).
     person_quick_ms: Option<u64>,
+    /// C63: an unreadable answer or a cut call at the active address cleared the server's
+    /// confirmation, and it has not been confirmed since: rows waiting may ask the check.
+    rows_check_owed: bool,
     /// When the session's check (a `hello` at the active address) was last asked (C32).
     verify_asked_ms: Option<u64>,
     /// C61: late answers with no stamp, each waiting for a check of its origin.
@@ -1784,6 +1787,7 @@ impl Client {
             diagnostics,
             recheck: recheck::Recheck::default(),
             person_quick_ms: None,
+            rows_check_owed: false,
             verify_asked_ms: None,
             late: Vec::new(),
             password_written: false,
@@ -1920,6 +1924,7 @@ impl Client {
             }
         }
         self.recap_due(given, &mut out);
+        self.rows_wait_for_server(&mut out);
         self.reconcile_step(&mut out);
         // Nothing held waits with no check out to release or fail it (C37, the review's M5).
         self.ask_for_held(&mut out);

@@ -1108,3 +1108,91 @@ fn a_released_accept_not_yet_granted_ends_at_its_press_deadline() {
 fn flight_until_of(rig: &Rig, ask: u64) -> u64 {
     rig.client.live.as_ref().unwrap().flight.iter().find(|flight| flight.id == ask).and_then(|flight| flight.until).unwrap()
 }
+
+/// C63: what a test server at the session's address answers while the server behind its proxy
+/// is away.
+fn proxy_page() -> (u16, Vec<u8>) {
+    (502, b"<html><body>Bad Gateway</body></html>".to_vec())
+}
+
+/// C63: answers everything `out` asks, as the server does at this time: the proxy's page until
+/// `back`, then the server. Rows are read from either journal as asked. Gives the time a batch
+/// of rows was sent, if one was.
+fn serve(rig: &mut Rig, out: Vec<Do>, back: u64, checks: &mut Vec<u64>) -> Option<u64> {
+    let mut todo = out;
+    for _ in 0..64 {
+        let mut next = Vec::new();
+        for thing in &todo {
+            match thing {
+                Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => {
+                    checks.push(rig.now);
+                    let reply = if rig.now >= back { recap_hello() } else { proxy_page() };
+                    next.extend(rig.after(50, answered(ask.id, reply)));
+                }
+                Do::Ask(ask) if ask.url.ends_with(ev::recap::NOTICE_PATH) => {
+                    let reply = if rig.now >= back { recap_notice(4, 1) } else { proxy_page() };
+                    next.extend(rig.after(50, answered(ask.id, reply)));
+                }
+                Do::Ask(ask) if ask.url.ends_with(ev::recap::PATH) || ask.url.ends_with(ev::SEND_PATH) => return Some(rig.now),
+                Do::Journal(JournalDo::ReadEvents { read, life, .. }) => {
+                    let (read, life) = (*read, *life);
+                    next.extend(rig.after(0, Happened::EventsRead { read, account: ours(), life, events: vec![placed(1)] }));
+                }
+                _ => {}
+            }
+        }
+        for effect in rig.client.take_recap_journal() {
+            if let RecapJournalDo::Read { read, .. } = effect {
+                next.extend(rig.after(0, Happened::Recap(RecapInput::Read { read, account: ours(), life: 1, rows: vec![recap_row()] })));
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        todo = next;
+    }
+    None
+}
+
+/// C63: after an unreadable answer (a proxy's page for the rows' own batch), listening rows
+/// waiting ask core's check themselves, never two within 15 s, so the rows are on the server
+/// within about half a minute of it being reachable again, with nothing pressed and only the
+/// line's own wake driving core. Either journal's rows (the play log, and the recap form's),
+/// the server back at once, within the 30 s retry, after it, and after a long time away. Red
+/// before: nothing asked the server by itself, and the rows waited for a press.
+#[test]
+fn waiting_rows_reach_the_server_within_half_a_minute_of_its_return_with_nothing_pressed() {
+    for legacy in [false, true] {
+        for away_ms in [0, 12_000, 47_000, 200_000, 20 * 60_000] {
+            let case = format!("legacy {legacy}, away {away_ms} ms");
+            let mut rig = offered(4);
+            let first = if legacy {
+                let out = rig.after(1_000, Happened::EventsWaiting { account: ours(), life: 1, pending: 1, from_sequence: 1 });
+                let (read, _, life) = read_asked(&out).expect("a read");
+                let out = rig.after(0, Happened::EventsRead { read, account: ours(), life, events: vec![placed(1)] });
+                ask_to(&out, ev::SEND_PATH).id
+            } else {
+                rig.after(1_000, Happened::EventsWaiting { account: ours(), life: 1, pending: 0, from_sequence: 1 });
+                rig.after(0, recap_waiting());
+                send_recap_row(&mut rig)
+            };
+            let mut checks = Vec::new();
+            let out = rig.after(100, answered(first, proxy_page()));
+            assert!(!rig.client.active_confirmed(), "{case}: the page cleared the server's confirmation");
+            let page = rig.now;
+            let back = page + away_ms;
+            let mut sent = serve(&mut rig, out, back, &mut checks);
+            while sent.is_none() && rig.now < back + 120_000 {
+                let Some(wake) = rig.client.next_line_ms().filter(|wake| *wake > rig.now) else { break };
+                let out = rig.after(wake - rig.now, Happened::Wake);
+                sent = serve(&mut rig, out, back, &mut checks);
+            }
+            let sent = sent.unwrap_or_else(|| panic!("{case}: the rows never went (checks at {checks:?}, now {})", rig.now));
+            assert!(sent <= back + 31_000, "{case}: sent {} ms after the server was back", sent - back);
+            assert!(checks.windows(2).all(|pair| pair[1] - pair[0] >= RECHECK_QUICK_MS), "{case}: at most one check per 15 s: {checks:?}");
+            if away_ms > 30_000 {
+                assert!(checks.len() >= 2, "{case}: asked again while away: {checks:?}");
+            }
+        }
+    }
+}

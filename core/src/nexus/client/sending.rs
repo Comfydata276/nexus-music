@@ -152,6 +152,15 @@ impl Client {
             && BackendId::from_hex(&saved.backend_id).is_some_and(|expected| self.seen(&saved.nexus) == Some(expected))
     }
 
+    /// C63: rows of the play log waiting to be sent for the signed-in account, in its life
+    /// (none once the recap form has taken over and this log is drained).
+    pub(super) fn legacy_rows_waiting(&self) -> bool {
+        let Some(live) = self.live.as_ref() else { return false };
+        let Some((account, life)) = live.journal() else { return false };
+        !(live.recap.enabled && live.sending.drained)
+            && live.sending.waiting.is_some_and(|waiting| waiting.account == account && waiting.life == life && waiting.pending > 0)
+    }
+
     pub(super) fn next_read(&mut self) -> u64 {
         self.next_read = self.next_read.wrapping_add(1).max(1);
         self.next_read
