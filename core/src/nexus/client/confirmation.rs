@@ -10,9 +10,7 @@ pub(super) const REOPEN_HELLO_MS: u64 = 3_000;
 pub(super) const DISPATCH_ROOM_MS: u64 = 7_000;
 /// C61: how many times one call may go back to wait for a check after its write was refused
 /// because the epoch moved. A server that keeps answering garbage cannot keep it waiting.
-pub(super) const REHOLD_MAX: u8 = 2;
-/// K2: the most deeds remembered as written and not yet given their result.
-const WRITTEN_MAX: usize = 32;
+pub const REHOLD_MAX: u8 = 2;
 
 #[derive(Default)]
 pub(super) struct OriginState {
@@ -218,15 +216,18 @@ impl Client {
         if let Some(flight) = live.flight.iter_mut().find(|flight| flight.id == ask) {
             flight.granted = true;
             flight.unsent = None;
-            // K2: a deed written stays "written" until its result is given to the app.
-            if let Purpose::App { request, endpoint, .. } = flight.what
-                && endpoint.written_deed()
-                && !live.written.contains(&request)
-            {
-                if live.written.len() >= WRITTEN_MAX {
-                    live.written.remove(0);
+            match flight.what {
+                // K2, L2: a deed written stays "written" until the app has taken its result.
+                Purpose::App { request, endpoint, .. } if endpoint.written_deed() => {
+                    if let Some(call) = self.calls.get_mut(&request) {
+                        call.written = true;
+                    }
                 }
-                live.written.push(request);
+                // L3: what a password change or a force out that ends with nothing behind it
+                // says depends on whether it was written.
+                Purpose::ChangePassword => live.password_written = true,
+                Purpose::ForceOut { device, .. } if !live.force_written.contains(&device) => live.force_written.push(device),
+                _ => {}
             }
         }
         true

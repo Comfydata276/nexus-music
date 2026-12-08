@@ -878,7 +878,7 @@ impl Client {
         }
     }
 
-    fn set_password(&mut self, state: PasswordState, wait_s: u64) {
+    pub(super) fn set_password(&mut self, state: PasswordState, wait_s: u64) {
         if let Some(live) = self.live.as_mut() {
             live.password.state = state;
             live.password.wait_s = (wait_s > 0).then_some(wait_s);
@@ -1176,6 +1176,19 @@ impl Client {
             return;
         }
         let from = AnswerContext { current, stamp: body.1 };
+        let unreadable = (300..400).contains(&status) || status >= 500 || serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err();
+        // C61 (K1, MUST 3): a deed's or an app call's answer that came after the epoch moved,
+        // with no stamp: no verdict of it is given to anyone until a check of the origin names
+        // ours. A terminal one ("this session has ended", "data put back") too: its ending and
+        // the deed's verdict wait for that check (`late_given`), and are not obeyed otherwise.
+        if !current && body.1.is_none() && what.parks_late() {
+            if unreadable {
+                self.invalidate(&origin);
+            }
+            self.park(origin, what, status, bytes, out);
+            self.settle(given, out);
+            return;
+        }
         if let Outcome::Refused(why @ (Why::SessionEnded | Why::DataPutBack), _) =
             outcome(account::read_reply::<SignedOut>(status, bytes))
             && let Some(backend) = expected
@@ -1190,18 +1203,11 @@ impl Client {
             return;
         }
         if !matches!(what, Purpose::Hello(_) | Purpose::Verify { .. }) {
-            if (300..400).contains(&status) || status >= 500 || serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_err() {
+            if unreadable {
                 self.invalidate(&origin);
             } else if current && expected.is_some() {
                 self.heard_at(&origin);
             }
-        }
-        // C61 (K1): a deed's or an app call's answer that came after the epoch moved, with no
-        // stamp: no verdict of it is given to anyone until a check of the origin names ours.
-        if !current && body.1.is_none() && what.parks_late() {
-            self.park(origin, what, status, bytes, out);
-            self.settle(given, out);
-            return;
         }
         match what {
             Purpose::Hello(pending) => self.answered_hello(pending, status, bytes, body.1, given, out),
@@ -1759,7 +1765,15 @@ impl Client {
     }
 
     pub(super) fn answered_force_out(&mut self, device: u64, session: u64, outcome: Outcome<ForcedOut>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
-        let Some(outcome) = self.common(outcome, from, given, out) else { return };
+        // L3: its own "too old" is the server's definite refusal: not signed out. Any other
+        // answer dealt with in `common` leaves nothing behind it: settled by the sweep.
+        let too_old = from.current && matches!(outcome, Outcome::Refused(Why::Incompatible { .. }, _));
+        let Some(outcome) = self.common(outcome, from, given, out) else {
+            if too_old {
+                self.force_out_refused(device, words::Devices::NotSignedOut);
+            }
+            return;
+        };
         let Some(live) = self.live.as_mut() else { return };
         // Only a row still naming the session that was forced out: one listed since with a
         // newer session is another sign-in, and is left as it is.
@@ -1780,17 +1794,37 @@ impl Client {
             Outcome::Nothing | Outcome::Refused(Why::NotDealtWith, _) => {
                 self.written_unconfirmed(&Purpose::ForceOut { device, session }, out);
             }
-            Outcome::Refused(..) => {
-                for row in live.devices.rows.iter_mut().filter(|row| row.id == device) {
-                    row.working = false;
-                }
-                live.devices.words = words::devices(words::Devices::CantReach);
+            // L5: any other refusal is the server's, given before anything was done: said as
+            // a refusal, never as "can't be reached".
+            Outcome::Refused(why, _) => {
+                let said = match why {
+                    Why::Busy { seconds } => words::Devices::Busy { seconds: seconds.unwrap_or(0) },
+                    Why::AccountOff => words::Devices::AccountOff,
+                    _ => words::Devices::NotSignedOut,
+                };
+                self.force_out_refused(device, said);
             }
         }
     }
 
+    /// A force out not done: its row stops working, and the list says why.
+    pub(super) fn force_out_refused(&mut self, device: u64, said: words::Devices) {
+        let Some(live) = self.live.as_mut() else { return };
+        for row in live.devices.rows.iter_mut().filter(|row| row.id == device) {
+            row.working = false;
+        }
+        live.devices.words = words::devices(said);
+    }
+
     pub(super) fn answered_change(&mut self, outcome: Outcome<PasswordChanged>, from: AnswerContext, given: &Given, out: &mut Vec<Do>) {
-        let Some(outcome) = self.common(outcome, from, given, out) else { return };
+        // L3: as for a force out, its own "too old" is a definite refusal.
+        let too_old = from.current && matches!(outcome, Outcome::Refused(Why::Incompatible { .. }, _));
+        let Some(outcome) = self.common(outcome, from, given, out) else {
+            if too_old {
+                self.set_password(PasswordState::NotChanged, 0);
+            }
+            return;
+        };
         match outcome {
             Outcome::Done(PasswordChanged {}, _) => self.set_password(PasswordState::Changed, 0),
             Outcome::Refused(Why::WrongLogin | Why::Denied, _) => self.set_password(PasswordState::WrongCurrent, 0),
@@ -1802,8 +1836,64 @@ impl Client {
             Outcome::Nothing | Outcome::Refused(Why::NotDealtWith, _) => {
                 self.written_unconfirmed(&Purpose::ChangePassword, out);
             }
-            Outcome::Refused(..) => self.set_password(PasswordState::CantReach, 0),
+            // L5: the server answered and refused it: said as a refusal, never "can't reach".
+            Outcome::Refused(Why::AccountOff, _) => self.set_password(PasswordState::AccountOff, 0),
+            Outcome::Refused(..) => self.set_password(PasswordState::NotChanged, 0),
         }
+    }
+
+    /// C61 (L3): after every step. A deed shown as working (a password change, a device row's
+    /// force out, an Accept; a delete is an app call, settled by `settle_calls`) always has
+    /// work behind it: a flight, out or held, or a parked answer. Whatever took that work away
+    /// (the compatibility fence, a terminal or foreign answer, a parked answer for another
+    /// restore or account, a dropped hold, anything else), the deed is settled here, in words:
+    /// not known where it was written, not done where it was not.
+    pub(super) fn settle_orphan_deeds(&mut self, out: &mut Vec<Do>) {
+        self.settle_accept_out();
+        let Some(live) = self.live.as_ref() else { return };
+        let behind = |which: &dyn Fn(&Purpose) -> bool| live.flight.iter().any(|flight| which(&flight.what))
+            || live.late.iter().any(|late| late.deed.as_ref().is_some_and(|parked| which(&parked.what)));
+        let password = (live.password.state == PasswordState::Working && !behind(&|what| matches!(what, Purpose::ChangePassword)))
+            .then_some(live.password_written);
+        let rows: Vec<(u64, u64, bool)> = live.devices.rows.iter()
+            .filter(|row| row.working && !behind(&|what| matches!(what, Purpose::ForceOut { device, .. } if *device == row.id)))
+            .map(|row| (row.id, row.session.unwrap_or(0), live.force_written.contains(&row.id))).collect();
+        match password {
+            Some(true) => { self.written_unconfirmed(&Purpose::ChangePassword, out); }
+            Some(false) => self.set_password(PasswordState::NotChanged, 0),
+            None => {}
+        }
+        for (device, session, written) in rows {
+            if !(written && self.written_unconfirmed(&Purpose::ForceOut { device, session }, out)) {
+                self.force_out_refused(device, words::Devices::NotSignedOut);
+            }
+        }
+        let Some(live) = self.live.as_mut() else { return };
+        if live.password.state != PasswordState::Working {
+            live.password_written = false;
+        }
+        let rows = &live.devices.rows;
+        live.force_written.retain(|device| rows.iter().any(|row| row.id == *device && row.working));
+    }
+
+    /// L3: a deed shown as working with nothing behind it, for the model search's property.
+    #[cfg(test)]
+    pub(super) fn orphan_deed(&self) -> Option<&'static str> {
+        let live = self.live.as_ref()?;
+        let behind = |which: &dyn Fn(&Purpose) -> bool| live.flight.iter().any(|flight| which(&flight.what))
+            || live.late.iter().any(|late| late.deed.as_ref().is_some_and(|parked| which(&parked.what)));
+        if live.password.state == PasswordState::Working && !behind(&|what| matches!(what, Purpose::ChangePassword)) {
+            return Some("password");
+        }
+        if live.devices.rows.iter().any(|row| row.working && !behind(&|what| matches!(what, Purpose::ForceOut { device, .. } if *device == row.id))) {
+            return Some("device row");
+        }
+        let accepting = self.recap_status().is_some_and(|status| status.accepting);
+        let accept_behind = self.recap_holding_for_test() || behind(&|what| matches!(what, Purpose::RecapNotice { accept: true, .. }));
+        if accepting && !accept_behind {
+            return Some("accept");
+        }
+        self.calls.iter().find(|(request, call)| call.result.is_none() && !self.app_call_waiting(**request)).map(|_| "app call")
     }
 
     // -----------------------------------------------------------------------------------

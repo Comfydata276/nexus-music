@@ -476,7 +476,12 @@ fn a_delete_whose_own_answer_cannot_be_read_is_reconciled_by_core() {
         let out = answer_read(&mut rig, read, 2);
         assert_eq!(app_result(&out, 1), Some(AppResult::Done { life: 2 }), "case {case}");
         assert_eq!(rig.client.app_session().unwrap().scope.life, 2, "case {case}: and the life is in place");
-        assert!(!rig.client.app_call_written(1) && !rig.client.app_call_waiting(1), "case {case}: given, and over");
+        // L2: given, and nothing more is done for it; written, and the result, kept until the app
+        // says it has it.
+        assert!(!rig.client.app_call_waiting(1), "case {case}: given");
+        assert!(rig.client.app_call_written(1) && rig.client.app_call_result(1) == Some(AppResult::Done { life: 2 }), "case {case}: kept");
+        rig.happen(Happened::AppTaken { request: 1 });
+        assert!(!rig.client.app_call_written(1) && rig.client.app_call_result(1).is_none(), "case {case}: taken, and over");
     }
 }
 
@@ -597,7 +602,8 @@ fn a_reconciliation_cut_off_ends_not_known() {
         let out = rig.happen(if cut == "Offline" { Happened::Offline(true) } else { Happened::Pressed(Press::SignOut) });
         assert_eq!(app_result(&out, 1), Some(AppResult::Unsure), "{cut:?}");
         assert!(!write(&mut rig, read), "{cut:?}: its read is not written");
-        assert!(!rig.client.app_call_written(1));
+        // L2: kept for the app (even signed out since) until it says it has the result.
+        assert!(rig.client.app_call_written(1) && rig.client.app_call_result(1) == Some(AppResult::Unsure), "{cut:?}");
     }
 }
 
@@ -639,25 +645,29 @@ fn a_late_answer_never_moves_another_accounts_servers_or_restores_life() {
     assert!(kept_saved(&out).is_empty());
     assert!(rig.client.app_session().is_none());
 
-    // Another account named in the receipt.
+    // Another account named in the receipt. L3 (MUST 3): a written delete whose answer cannot
+    // be taken for its scope is not known, never "not done": reconciled.
     let mut rig = running(1);
     let delete = written(&mut rig);
     let out = stamped(&mut rig, delete, done(SignedOut {}, receipt_full(backend(), AccountId::new(999).unwrap(), 1, 2, 1)));
-    assert_eq!(app_result(&out, 1), Some(AppResult::Stopped));
+    assert_eq!(app_result(&out, 1), None);
+    assert!(reconcile_read(&out).is_some() && rig.client.app_call_waiting(1), "reconciled: {out:?}");
     assert_eq!(saved_life(&rig), 1);
 
     // An older restore number: not this backend's present.
     let mut rig = running(1);
     let delete = written(&mut rig);
     let out = stamped(&mut rig, delete, done(SignedOut {}, receipt_full(backend(), account(), 0, 2, 1)));
-    assert_eq!(app_result(&out, 1), Some(AppResult::Stopped));
+    assert_eq!(app_result(&out, 1), None);
+    assert!(reconcile_read(&out).is_some() && rig.client.app_call_waiting(1), "reconciled: {out:?}");
     assert_eq!(saved_life(&rig), 1);
 
     // A newer restore number: the data was put back; the session goes, the life does not move.
+    // Not known (the reconciliation is cut off with the session).
     let mut rig = running(1);
     let delete = written(&mut rig);
     let out = stamped(&mut rig, delete, done(SignedOut {}, receipt_full(backend(), account(), 2, 2, 1)));
-    assert_eq!(app_result(&out, 1), Some(AppResult::Stopped));
+    assert_eq!(app_result(&out, 1), Some(AppResult::Unsure));
     assert!(kept_saved(&out).iter().all(|saved| saved.life == 1));
 
     // Another server's stamp on the answer.
@@ -824,6 +834,12 @@ fn the_json_bridge_says_whether_a_call_is_still_held_and_written() {
     assert_eq!(serde_json::to_value(AppResult::Unsure).unwrap(), "unsure");
     assert_eq!(serde_json::to_value(AppResult::NotYet).unwrap(), "not_yet");
     assert_eq!(serde_json::to_value(AppResult::Done { life: 2 }).unwrap(), serde_json::json!({"done": {"life": 2}}));
+    // L2: written until the app says it has the result.
+    assert_eq!(ask(&mut rig.client), serde_json::json!({"waiting": false, "written": true}));
+    let now = rig.client.line_clock();
+    let taken = serde_json::json!({"happened": {"event": {"app_taken": {"request": 1}}, "given": {"now_ms": now}}});
+    let answer: serde_json::Value = serde_json::from_slice(&rig.client.call_json(taken.to_string().as_bytes())).unwrap();
+    assert!(answer.get("error").is_none(), "{answer}");
     assert_eq!(ask(&mut rig.client), serde_json::json!({"waiting": false, "written": false}));
 }
 
@@ -906,7 +922,9 @@ fn parked_answers_are_each_settled_on_their_own_merits() {
     rig.reply(change, done(PasswordChanged {}, receipt(1)));
     let out = rig.reply(check, hello());
     assert_eq!(rig.shown().password.state, PasswordState::Changed, "the password's own verdict");
-    assert_eq!(app_result(&out, 1), Some(AppResult::Stopped), "another account's answer is not this one's");
+    // L3: another account's answer is not this one's: the delete is not known, and reconciled.
+    assert_eq!(app_result(&out, 1), None, "another account's answer is not this one's");
+    assert!(reconcile_read(&out).is_some() && rig.client.app_call_waiting(1), "reconciled: {out:?}");
     assert_eq!(saved_life(&rig), 1);
 }
 
@@ -961,8 +979,10 @@ fn a_parked_answer_whose_caller_gave_up_still_has_its_receipt_taken() {
     let delete = only_ask(&out).id;
     let out = late_unstamped(&mut rig, delete, done(SignedOut {}, at_life(2)));
     let check = check_in(&out);
-    rig.happen(Happened::AppCancelled { request: 1 });
-    assert!(!rig.client.app_call_waiting(1) && !rig.client.app_call_written(1));
+    // L2: the caller giving up settles the call at once (written: not known), for it to read.
+    let out = rig.happen(Happened::AppCancelled { request: 1 });
+    assert_eq!(app_result(&out, 1), Some(AppResult::Unsure));
+    assert!(!rig.client.app_call_waiting(1) && rig.client.app_call_result(1) == Some(AppResult::Unsure));
     let out = rig.reply(check, hello());
     assert_eq!(app_result(&out, 1), None);
     assert_eq!(saved_life(&rig), 2, "the life it carried is taken");
@@ -1047,4 +1067,204 @@ fn a_second_grant_for_the_same_ask_is_refused() {
     assert!(rig.client.knows_ask(delete));
     let out = stamped(&mut rig, delete, done(SignedOut {}, at_life(2)));
     assert_eq!(app_result(&out, 1), Some(AppResult::Checked));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Second closing round: L1 to L5 in core
+// ---------------------------------------------------------------------------------------------
+
+/// L1, L2: core is the only owner of a call's completion. Every call gets exactly one result,
+/// kept with whether its deed was written until the app says it took it; the caller giving up
+/// settles an unsettled call (written: not known; not written: not reached); a machine stopped
+/// for good settles what is left (written: not known; else stopped), for the driver to hand on;
+/// and a call some remover forgot is settled by the sweep, never left for a driver to end.
+#[test]
+fn every_call_gets_exactly_one_result_kept_until_the_app_takes_it() {
+    // The caller gives up: not written, not reached.
+    let mut rig = running(1);
+    let scope = rig.client.app_session().unwrap().scope;
+    feature_post(&mut rig, 1, scope, events::STATS_PATH, &stats_body(scope));
+    let out = rig.happen(Happened::AppCancelled { request: 1 });
+    assert_eq!(app_result(&out, 1), Some(AppResult::Unreachable));
+    assert_eq!(rig.client.app_call_result(1), Some(AppResult::Unreachable), "kept for the caller to read");
+    let out = rig.happen(Happened::AppCancelled { request: 1 });
+    assert_eq!(app_result(&out, 1), None, "one result, once");
+    rig.happen(Happened::AppTaken { request: 1 });
+    assert_eq!(rig.client.app_call_result(1), None, "taken: forgotten");
+
+    // A remover that took the flight and gave nothing: the sweep settles it in the next step.
+    let mut rig = running(1);
+    feature_post(&mut rig, 2, scope, events::STATS_PATH, &stats_body(scope));
+    rig.client.live.as_mut().unwrap().flight.retain(|flight| !matches!(flight.what, Purpose::App { .. }));
+    let out = rig.happen(Happened::Tick);
+    assert_eq!(app_result(&out, 2), Some(AppResult::Unreachable));
+    assert_eq!(rig.client.orphan_deed(), None);
+
+    // Stopped for good: a delete written is not known; a read, stopped. Both handed on.
+    let mut rig = running(1);
+    let (scope, deletion) = deletion(&rig);
+    let delete = only_ask(&feature_post(&mut rig, 3, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion))).id;
+    assert!(write(&mut rig, delete));
+    feature_post(&mut rig, 4, scope, events::STATS_PATH, &stats_body(scope));
+    rig.client.stop();
+    assert_eq!(rig.client.app_results(), vec![(3, AppResult::Unsure), (4, AppResult::Stopped)]);
+    assert!(rig.client.app_call_written(3), "written, until taken");
+}
+
+/// The driver's time limit with a result core decided and the worker yet to hand it on (L2,
+/// MUST 4): the result is there to read, and the deed is still known written; nothing makes it
+/// "not reached". Red before: `results_given` cleared "written" at emission, and the caller's
+/// limit said "nothing was deleted".
+#[test]
+fn a_result_decided_and_not_yet_handed_on_is_read_at_the_callers_limit() {
+    let mut rig = running(1);
+    let (scope, deletion) = deletion(&rig);
+    let delete = only_ask(&feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion))).id;
+    assert!(write(&mut rig, delete));
+    let out = stamped(&mut rig, delete, done(SignedOut {}, at_life(2)));
+    assert_eq!(app_result(&out, 1), Some(AppResult::Checked));
+    // The worker has not handed it on; the caller's limit comes.
+    assert!(rig.client.app_call_written(1) && rig.client.app_call_result(1) == Some(AppResult::Checked));
+    let out = rig.happen(Happened::AppCancelled { request: 1 });
+    assert_eq!(app_result(&out, 1), None, "nothing new decided");
+    assert_eq!(rig.client.app_call_result(1), Some(AppResult::Checked), "the caller reads what core decided");
+    // Signed out of since: still that result, for that account.
+    rig.press(Press::SignOut);
+    assert_eq!(rig.client.app_call_result(1), Some(AppResult::Checked));
+}
+
+fn incompatible() -> (u16, Vec<u8>) {
+    refused(Refusal::NotAllowed(account::NotAllowed::Incompatible { speaks: Speaks::new(7, 9).unwrap() }))
+}
+
+/// Held after an unreadable answer, then released by the matching check: a password change and
+/// a force out, each sent again under a new number (not written yet). Returns their new asks.
+fn released_deeds(rig: &mut Rig) -> (u64, u64) {
+    let scope = rig.client.app_session().unwrap().scope;
+    let out = rig.press(Press::OpenDevices);
+    let list = ask_to(&out, account::LIST_DEVICES).id;
+    rig.reply(list, devices_body(1, vec![this_device(), device(4, Some(80), false)]));
+    another_answer_unreadable(rig, scope, 2, (404, b"Not Found".to_vec()));
+    rig.confirm = false;
+    let held = rig.press(change_password());
+    assert_eq!(asks_to(&held, account::CHANGE_PASSWORD), 0);
+    rig.press(Press::ForceOut { device: 4 });
+    let check = rig.client.live.as_ref().unwrap().flight.iter().find(|flight| matches!(flight.what, Purpose::Verify { .. })).map(|flight| flight.id).unwrap();
+    let out = rig.reply(check, hello());
+    (ask_to(&out, account::CHANGE_PASSWORD).id, ask_to(&out, account::FORCE_OUT).id)
+}
+
+/// L3 (MUST 7): a deed shown as working always has work behind it. A password change and a force
+/// out released from hold, and the compatibility fence (another call's current "too old")
+/// retiring them before they are written: each says not done. Written first: not known. The
+/// deed's own "too old": not done. Red before: both stayed "working" with nothing out.
+#[test]
+fn a_deed_whose_work_goes_at_the_compatibility_fence_is_settled_in_words() {
+    for written in [false, true] {
+        let mut rig = running(1);
+        let scope = rig.client.app_session().unwrap().scope;
+        let (change, force) = released_deeds(&mut rig);
+        if written {
+            assert!(write(&mut rig, change) && write(&mut rig, force));
+        }
+        let read = ask_to(&feature_post(&mut rig, 5, scope, events::STATS_PATH, &stats_body(scope)), events::STATS_PATH).id;
+        rig.reply(read, incompatible());
+        assert_eq!(rig.client.orphan_deed(), None, "{written}: nothing working with nothing behind it");
+        let row = rig.shown().devices.rows.iter().find(|row| row.id == 4).cloned().unwrap();
+        assert!(!row.working, "{written}");
+        if written {
+            assert_eq!(rig.shown().password.words, words::PASSWORD_UNCONFIRMED);
+            assert_eq!(device_words(&rig), words::devices(words::Devices::Unconfirmed));
+        } else {
+            assert_eq!(rig.shown().password.state, PasswordState::NotChanged);
+            assert_eq!(device_words(&rig), words::devices(words::Devices::NotSignedOut));
+        }
+    }
+    // The deed's own "too old": a definite refusal.
+    let mut rig = running(1);
+    let (change, force) = released_deeds(&mut rig);
+    assert!(write(&mut rig, change));
+    rig.reply(change, incompatible());
+    assert_eq!(rig.shown().password.state, PasswordState::NotChanged);
+    let _ = force;
+    assert_eq!(rig.client.orphan_deed(), None);
+}
+
+/// MUST 3: a written deed's late answer with no stamp that says "this session has ended" is
+/// parked like any other: no verdict and no ending until the check. Ours named: not done, and
+/// the ending obeyed. The check failing: not known (a delete reconciled), never "stopped".
+/// Red before: the delete was ended "stopped" and the sheet "can't reach" at once.
+#[test]
+fn a_late_unstamped_ending_waits_for_the_check_like_any_late_answer() {
+    for ours in [true, false] {
+        let mut rig = running(1);
+        let change = ask_to(&rig.press(change_password()), account::CHANGE_PASSWORD).id;
+        let out = late_unstamped(&mut rig, change, refused(Refusal::NotSignedIn(account::NotSignedIn::SessionEnded)));
+        assert_eq!(rig.shown().password.state, PasswordState::Working, "{ours}: no verdict yet");
+        assert!(rig.client.app_session().is_some(), "{ours}: not signed out on an unstamped word");
+        let check = check_in(&out);
+        if ours {
+            rig.reply(check, hello());
+            assert!(rig.client.app_session().is_none(), "the ending, ours, obeyed");
+        } else {
+            rig.fail(check, How::Connect);
+            assert_eq!(rig.shown().password.words, words::PASSWORD_UNCONFIRMED);
+            assert!(rig.client.app_session().is_some());
+        }
+    }
+    for ours in [true, false] {
+        let mut rig = running(1);
+        let (scope, deletion) = deletion(&rig);
+        let delete = only_ask(&feature_post(&mut rig, 1, scope, account::DELETE_LISTENING_DATA, &delete_body(&deletion))).id;
+        let out = late_unstamped(&mut rig, delete, refused(Refusal::NotSignedIn(account::NotSignedIn::SessionEnded)));
+        assert_eq!(app_result(&out, 1), None, "{ours}: no verdict yet");
+        let check = check_in(&out);
+        if ours {
+            let out = rig.reply(check, hello());
+            assert_eq!(app_result(&out, 1), Some(AppResult::Stopped), "refused by ours: not done");
+        } else {
+            rig.fail(check, How::Connect);
+            assert!(rig.client.app_call_result(1).is_none_or(|result| result == AppResult::Unsure), "not known");
+            assert_ne!(rig.client.app_call_result(1), Some(AppResult::Stopped));
+        }
+    }
+}
+
+/// MUST 3 (second half), L3: a parked password answer for an older restore, then a check naming
+/// ours: the answer is not this restore's, and the change was written: not known. Red before:
+/// "working" for good.
+#[test]
+fn a_parked_answer_for_another_restore_settles_its_deed_as_not_known() {
+    let mut rig = running(1);
+    let change = ask_to(&rig.press(change_password()), account::CHANGE_PASSWORD).id;
+    let out = late_unstamped(&mut rig, change, done(PasswordChanged {}, receipt_full(backend(), account(), 0, 1, 1)));
+    rig.reply(check_in(&out), hello());
+    assert_ne!(rig.shown().password.state, PasswordState::Working);
+    assert_eq!(rig.shown().password.words, words::PASSWORD_UNCONFIRMED);
+    assert_eq!(rig.client.orphan_deed(), None);
+}
+
+/// L5 (SHOULD 2): a definite refusal by a server that answered is said as a refusal on the row
+/// and the sheet, never as "can't be reached".
+#[test]
+fn a_definite_refusal_is_said_as_one_on_the_device_row_and_the_password_sheet() {
+    let cases = [
+        (Refusal::Busy { retry_after_seconds: Wait::new(4) }, words::devices(words::Devices::Busy { seconds: 4 })),
+        (Refusal::NotAllowed(account::NotAllowed::AccountOff), words::devices(words::Devices::AccountOff)),
+        (Refusal::NotAllowed(account::NotAllowed::Denied), words::devices(words::Devices::NotSignedOut)),
+    ];
+    for (refusal, said) in cases {
+        let mut rig = running(1);
+        let first = force_out(&mut rig);
+        assert!(write(&mut rig, first));
+        rig.reply(first, refused(refusal));
+        assert_eq!(device_words(&rig), said);
+        assert_ne!(device_words(&rig), words::devices(words::Devices::CantReach));
+    }
+    let mut rig = running(1);
+    let change = ask_to(&rig.press(change_password()), account::CHANGE_PASSWORD).id;
+    assert!(write(&mut rig, change));
+    rig.reply(change, refused(Refusal::NotAllowed(account::NotAllowed::AccountOff)));
+    assert_eq!(rig.shown().password.state, PasswordState::AccountOff);
+    assert_eq!(rig.shown().password.words, words::password(PasswordState::AccountOff, 0, false));
 }

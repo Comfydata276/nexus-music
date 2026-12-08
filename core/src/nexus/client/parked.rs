@@ -85,7 +85,7 @@ impl Client {
                 self.absorb(seen, out);
             }
             if let Some(parked) = late.deed {
-                self.late_given(parked, named, given, out);
+                self.late_given(&late.origin, parked, named, given, out);
             }
         }
     }
@@ -140,9 +140,21 @@ impl Client {
     }
 
     /// A parked answer's verdict, now that a check named our backend.
-    fn late_given(&mut self, parked: Parked, named: BackendId, given: &Given, out: &mut Vec<Do>) {
+    fn late_given(&mut self, origin: &str, parked: Parked, named: BackendId, given: &Given, out: &mut Vec<Do>) {
         let from = AnswerContext { current: false, stamp: Some(named) };
         let Parked { what, status, body, caller_gone } = parked;
+        // MUST 3: a terminal answer ("this session has ended", "data put back"), now known to
+        // be our server's: the deed was refused, not done, and the ending is obeyed, as a late
+        // one stamped by ours would be.
+        if let Outcome::Refused(why @ (Why::SessionEnded | Why::DataPutBack), _) = outcome(account::read_reply::<SignedOut>(status, &body)) {
+            match what {
+                Purpose::App { request, .. } if !caller_gone => out.push(Do::AppResult { request, result: AppResult::Stopped }),
+                Purpose::App { .. } => {}
+                what => self.stale_terminal(what),
+            }
+            self.terminal_reply(origin, named, Some(named), Ending::Session(why), out);
+            return;
+        }
         match what {
             Purpose::ForceOut { device, session } => {
                 let outcome = outcome(account::read_reply::<ForcedOut>(status, &body));
@@ -158,6 +170,15 @@ impl Client {
                     self.give_app_result(request, endpoint, scope, result, out);
                 }
             }
+            _ => {}
+        }
+    }
+
+    /// MUST 3: a password change or a force out our server refused with an ending: not done.
+    fn stale_terminal(&mut self, what: Purpose) {
+        match what {
+            Purpose::ChangePassword => self.set_password(PasswordState::NotChanged, 0),
+            Purpose::ForceOut { device, .. } => self.force_out_refused(device, super::words::Devices::NotSignedOut),
             _ => {}
         }
     }

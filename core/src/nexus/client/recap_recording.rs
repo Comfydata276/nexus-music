@@ -447,6 +447,7 @@ impl Client {
         if let Some(live) = &mut self.live {
             live.recap.storage_held_now = false;
         }
+        self.expire_ungranted_accept();
         self.settle_accept_out();
         self.keep_held_accept(out);
         let Some((scope, epoch)) = self.recap_authority() else { return; };
@@ -614,7 +615,7 @@ impl Client {
     /// C53: an Accept call that went and is no longer out, but was neither answered here nor
     /// failed (dropped unread: an answer after the connection changed, another server's
     /// answer, the session ended), ends without a yes: said on the dialog.
-    fn settle_accept_out(&mut self) {
+    pub(super) fn settle_accept_out(&mut self) {
         let Some(scope) = self.live.as_ref().and_then(|live| live.recap.accept_out).map(|press| press.scope) else { return; };
         let out = self.live.as_ref().is_some_and(|live|
             live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { scope: asked, accept: true } if *asked == scope)));
@@ -630,10 +631,26 @@ impl Client {
         }
     }
 
-    /// When a held Accept reaches its limit, for the line's `next_ms`.
+    /// C61 (L4): an Accept handed to the app and not yet granted its write ends at its press's
+    /// own deadline, not the transport's: retired then (its grant is refused, nothing of it
+    /// was written), and the dialog says so then (`settle_accept_out`).
+    fn expire_ungranted_accept(&mut self) {
+        let now = self.line_clock();
+        let Some(live) = self.live.as_mut() else { return; };
+        let Some(press) = live.recap.accept_out else { return; };
+        if now < press.at_ms.saturating_add(RECAP_HOLD_MS) { return; }
+        live.flight.retain(|flight| flight.granted
+            || !matches!(flight.what, Purpose::RecapNotice { scope, accept: true } if scope == press.scope));
+    }
+
+    /// When a held Accept, or one handed out and not yet granted, reaches its press's limit,
+    /// for the line's `next_ms`.
     pub(super) fn recap_hold_due(&self) -> Option<u64> {
-        let held = self.live.as_ref()?.recap.accept_held?;
-        Some(held.at_ms.saturating_add(RECAP_HOLD_MS))
+        let live = self.live.as_ref()?;
+        let held = live.recap.accept_held.map(|held| held.at_ms);
+        let ungranted = live.recap.accept_out.filter(|press| live.flight.iter().any(|flight| !flight.granted
+            && matches!(flight.what, Purpose::RecapNotice { scope, accept: true } if scope == press.scope))).map(|press| press.at_ms);
+        held.into_iter().chain(ungranted).min().map(|at_ms| at_ms.saturating_add(RECAP_HOLD_MS))
     }
 
     /// A `hello` at the session's address is out or due: the server's yes may be asked when it

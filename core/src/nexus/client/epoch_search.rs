@@ -256,6 +256,38 @@ impl Origin {
     }
 }
 
+/// C61 (L6): how the step that settles a parked answer settled it: a check naming our backend,
+/// anything else at its origin (another server, a failed check, the cut-off: Offline, no
+/// network, its own limit), or the session gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resolve { Ours, NotOurs, Gone }
+
+/// C61 (L6): the verdict an app call must get, exactly once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Want {
+    Exactly(AppResult),
+    /// A written delete with no answer core could take: not known (or what its reconciliation
+    /// read), never "not done".
+    NotKnown,
+    /// A read with no answer core could take: not reached, or stopped with the session.
+    NotReached,
+}
+
+impl Want {
+    fn allows(self, result: AppResult) -> bool {
+        match self {
+            Want::Exactly(want) => result == want,
+            Want::NotKnown => matches!(result, AppResult::Unsure | AppResult::NotYet | AppResult::Done { .. }),
+            Want::NotReached => matches!(result, AppResult::Unreachable | AppResult::Stopped),
+        }
+    }
+}
+
+/// C61 (L6): a parked answer, by identity: its call, its origin, and whether its body was an
+/// ending ("this session has ended").
+#[derive(Clone, Copy, Debug)]
+struct ParkedDeed { call: Call, origin: usize, ending: bool }
+
 struct RandomSteps(u64);
 
 impl RandomSteps {
@@ -280,11 +312,24 @@ struct Search {
     history: Vec<String>,
     errors: Vec<(&'static str, String)>,
     covered: [usize; 9],
-    /// C61 (K9): late answers with no stamp the machine parked, by call and origin, each owed
-    /// exactly one resolution after its origin's check (or that check's failure).
-    parked: Vec<(Call, usize)>,
+    /// C61 (K9, L6): late answers with no stamp the machine parked, each owed exactly one
+    /// verdict after its origin's check (or that check's failure, or the cut-off).
+    parked: Vec<ParkedDeed>,
     /// How many results each app call has been given.
     results: std::collections::BTreeMap<u64, usize>,
+    /// L6: the verdict each settled parked app call must get, until it gets it.
+    want: std::collections::BTreeMap<u64, Want>,
+    /// L6: how the step under way settles what is parked.
+    resolving: Resolve,
+    /// L6: deletes posted, by request: the life they were made under.
+    deletes: std::collections::BTreeMap<u64, u64>,
+    /// L6: verdicts compared, by how they were settled (ours, not ours, gone) and terminal ones.
+    verdicts: [usize; 4],
+    /// L6: the directed driver's stamp (none, another server's, ours) and body for the next
+    /// delivery, in place of the random ones.
+    force: Option<(usize, bool)>,
+    /// L3: the directed driver's next delivery answers "too old" (the compatibility fence).
+    fence: bool,
 }
 
 impl Search {
@@ -295,6 +340,8 @@ impl Search {
             online: true, offline: false, next_request: 0,
             history: Vec::new(), errors: Vec::new(), covered: [0; 9],
             parked: Vec::new(), results: std::collections::BTreeMap::new(),
+            want: std::collections::BTreeMap::new(), resolving: Resolve::NotOurs,
+            deletes: std::collections::BTreeMap::new(), verdicts: [0; 4], force: None, fence: false,
         }
     }
 
@@ -309,34 +356,83 @@ impl Search {
         }))
     }
 
-    /// K9: after every step: each app call has at most one result; a parked answer the machine
-    /// no longer holds was resolved in this step, exactly once.
+    /// K9, L6: after every step: each app call has at most one result, and one a verdict was
+    /// owed is the verdict it should get; a parked answer the machine no longer holds was settled
+    /// in this step, and its verdict is the one its identity and the way it was settled call for:
+    /// ours named, its own body's (a terminal one: not done, and the ending obeyed); anything
+    /// else, not known for a deed written, not reached for a read; the session gone, not done.
+    /// L3: no deed is ever shown working with nothing behind it.
     fn settle_parked(&mut self, out: &[Do]) {
         for thing in out {
-            if let Do::AppResult { request, .. } = thing {
+            if let Do::AppResult { request, result } = thing {
                 *self.results.entry(*request).or_default() += 1;
+                if let Some(want) = self.want.remove(request) {
+                    self.check(want.allows(*result), "L6 a parked app call gets the verdict it should");
+                }
             }
         }
         let many = self.results.values().any(|count| *count > 1);
         self.check(!many, "K9 one result per app call");
+        let orphan = self.rig.client.orphan_deed();
+        self.check(orphan.is_none(), "L3 no deed working with nothing behind it");
         let parked = std::mem::take(&mut self.parked);
-        for (call, origin) in parked {
-            if self.parked_in_machine(call, origin) {
-                self.parked.push((call, origin));
+        for deed in parked {
+            if self.parked_in_machine(deed.call, deed.origin) {
+                self.parked.push(deed);
                 continue;
             }
-            let shown = self.rig.shown.clone();
-            let flying = |what: fn(&Purpose) -> bool| self.rig.client.live.as_ref().is_some_and(|live| live.waiting(what));
-            let resolved = match call {
-                Call::App(request) => out.iter().filter(|thing| matches!(thing, Do::AppResult { request: given, .. } if *given == request)).count() == 1
-                    || self.rig.client.app_session().is_none(),
-                Call::Password => shown.is_some_and(|shown| shown.password.state != PasswordState::Working)
-                    || flying(|what| matches!(what, Purpose::ChangePassword)),
-                Call::ForceOut => shown.is_some_and(|shown| shown.devices.rows.iter().all(|row| row.id != 9 || !row.working))
-                    || flying(|what| matches!(what, Purpose::ForceOut { .. })),
-                _ => true,
+            let how = match self.resolving {
+                Resolve::Ours => Resolve::Ours,
+                _ if self.rig.client.app_session().is_none() => Resolve::Gone,
+                how => how,
             };
-            self.check(resolved, "K9 a parked answer is resolved exactly once after its check");
+            self.verdicts[match how { Resolve::Ours => 0, Resolve::NotOurs => 1, Resolve::Gone => 2 }] += 1;
+            if deed.ending && how == Resolve::Ours {
+                self.verdicts[3] += 1;
+            }
+            let shown = self.rig.shown.clone().unwrap();
+            let row = shown.devices.rows.iter().find(|row| row.id == 9).cloned();
+            match deed.call {
+                Call::App(request) => {
+                    let delete = self.deletes.contains_key(&request);
+                    let want = match (how, deed.ending, delete) {
+                        (Resolve::Ours, true, _) => Want::Exactly(AppResult::Stopped),
+                        (Resolve::Ours, false, _) => Want::Exactly(AppResult::Checked),
+                        (_, _, true) => Want::NotKnown,
+                        (_, _, false) => Want::NotReached,
+                    };
+                    let given = out.iter().find_map(|thing| match thing {
+                        Do::AppResult { request: asked, result } if *asked == request => Some(*result),
+                        _ => None,
+                    });
+                    match given {
+                        Some(result) => self.check(want.allows(result), "L6 a parked app call gets the verdict it should"),
+                        // A delete not known goes to its reconciliation: its result comes later.
+                        None if want == Want::NotKnown => { self.want.insert(request, want); }
+                        None => self.check(false, "L6 a parked app call is settled in the step that settles it"),
+                    }
+                }
+                Call::Password => {
+                    let ok = match (how, deed.ending) {
+                        (Resolve::Ours, false) => shown.password.state == PasswordState::Changed,
+                        (Resolve::NotOurs, _) => shown.password.words == words::PASSWORD_UNCONFIRMED,
+                        _ => shown.password.state != PasswordState::Working,
+                    };
+                    self.check(ok, "L6 a parked password change gets the verdict it should");
+                }
+                Call::ForceOut => {
+                    let ok = match (how, deed.ending) {
+                        (Resolve::Ours, false) => row.is_none_or(|row| !row.working && row.session.is_none()),
+                        (Resolve::NotOurs, _) => self.rig.client.live.as_ref().is_some_and(|live| live.devices.words == words::devices(words::Devices::Unconfirmed)),
+                        _ => row.is_none_or(|row| !row.working),
+                    };
+                    self.check(ok, "L6 a parked force out gets the verdict it should");
+                }
+                _ => {}
+            }
+            if deed.ending && how == Resolve::Ours {
+                self.check(self.rig.client.app_session().is_none(), "L6 a terminal answer ours: the ending obeyed");
+            }
         }
     }
 
@@ -440,6 +536,7 @@ impl Search {
         let things = self.rig.take(update.things);
         self.take(&things, &update.effects);
         self.settle_parked(&things);
+        self.resolving = Resolve::NotOurs;
         things
     }
 
@@ -478,13 +575,24 @@ impl Search {
         let ask = self.wire.swap_remove(index);
         let ours = ask.target.unwrap_or_else(|| self.origins[ask.origin].confirmed.unwrap_or(backend()));
         let other = if ours == backend() { stranger() } else { backend() };
-        let stamp = match self.rng.pick(5) { 0 => None, 1 => Some(other), _ => Some(ours) };
-        let ending = self.rng.pick(7) == 0 && !matches!(ask.call, Call::Hello | Call::SignIn | Call::Other);
+        let (stamp, ending) = match self.force.take() {
+            Some((stamp, ending)) => ([None, Some(other), Some(ours)][stamp], ending),
+            None => {
+                let stamp = match self.rng.pick(5) { 0 => None, 1 => Some(other), _ => Some(ours) };
+                (stamp, self.rng.pick(7) == 0 && !matches!(ask.call, Call::Hello | Call::SignIn | Call::Other))
+            }
+        };
         let current = ask.written == Some(self.origins[ask.origin].epoch);
         let live = self.rig.client.knows_ask(ask.id);
         let signed_before = self.rig.client.app_session().is_some();
+        // L3: "too old" on a read is the compatibility fence: it retires every deed not yet
+        // written, and whatever is shown working must still be settled in words.
+        let fence = std::mem::take(&mut self.fence)
+            || (matches!(ask.call, Call::App(request) if !self.deletes.contains_key(&request)) && self.rng.pick(4) == 0);
         let (status, body) = if ending {
             session_ended()
+        } else if fence {
+            refused(Refusal::NotAllowed(account::NotAllowed::Incompatible { speaks: Speaks::new(7, 9).unwrap() }))
         } else {
             match ask.call {
                 Call::Hello => hello_from(stamp.unwrap_or(ours), &["accounts", proto::HAS_LIVE]),
@@ -493,15 +601,30 @@ impl Search {
                 Call::Password => done(PasswordChanged {}, receipt(4)),
                 Call::ForceOut => done(ForcedOut { music_cut_off: false }, receipt(4)),
                 Call::Note => done(SignedOut {}, receipt_full(ours, account(), 1, 1, 4)),
+                // L6: a delete's own answer: done, at the next life.
+                Call::App(request) if self.deletes.contains_key(&request) => {
+                    done(SignedOut {}, receipt_full(ours, account(), 1, self.deletes[&request] + 1, 4))
+                }
                 _ => refused(Refusal::Busy { retry_after_seconds: Wait::new(2) }),
             }
         };
         self.history.push(format!("deliver {:?} {} after boundary={} stamp={stamp:?} ending={ending}", ask.call, ask.id, !current));
+        // L6: a check, current, naming the session's backend settles what is parked as ours.
+        if ask.call == Call::Hello {
+            let names = stamp.unwrap_or(ours);
+            let session = self.rig.client.app_session().map(|session| session.scope.backend);
+            self.resolving = if live && current && session == Some(names) { Resolve::Ours } else { Resolve::NotOurs };
+        }
         let model = &mut self.origins[ask.origin];
         let pending = model.pending_ending;
         if live && ask.call == Call::Hello && current {
             model.confirmed = Some(stamp.unwrap_or(ours));
             model.heard_at = self.rig.now;
+        } else if live && stamp.is_none() && ending && !current && signed_before
+            && matches!(ask.call, Call::Password | Call::ForceOut | Call::App(_)) {
+            // C61 (MUST 3): a late ending with no stamp is parked like any late answer: the origin
+            // keeps its confirmation, and the ending waits for the check.
+            model.pending_ending = Some(ask.call);
         } else if live && (stamp == Some(other) || (stamp.is_none() && (ending || ask.call == Call::Note))) {
             model.boundary();
             if stamp.is_none() {
@@ -538,7 +661,7 @@ impl Search {
                 _ => {}
             }
         }
-        if !current && signed_before && !ending && stamp != Some(other) {
+        if !current && signed_before && stamp != Some(other) && (!ending || stamp.is_none()) {
             match ask.call {
                 // Stamped by ours: given at once, exactly as before C61.
                 Call::Password if stamp.is_some() => {
@@ -548,6 +671,7 @@ impl Search {
                 Call::App(request) if stamp.is_some() => {
                     self.check(app_result(&out, request) == Some(AppResult::Checked), "M1 carried-out app reply survives boundary");
                 }
+                // A terminal one with no stamp is parked too (MUST 3): checked below.
                 // C61 (K1, K9): with no stamp, no verdict at once: the whole answer is parked for
                 // its own request and origin, and resolved once after the check (`settle_parked`).
                 Call::Password | Call::ForceOut | Call::App(_) => {
@@ -560,7 +684,7 @@ impl Search {
                     self.check(!immediate && parked, "M1 an unstamped late reply is parked for its check, with no verdict");
                     if parked {
                         // Counted from this step on; this step's own results were counted.
-                        self.parked.push((ask.call, ask.origin));
+                        self.parked.push(ParkedDeed { call: ask.call, origin: ask.origin, ending });
                     }
                 }
                 _ => {}
@@ -572,7 +696,56 @@ impl Search {
         }
     }
 
+    fn post_stats(&mut self) {
+        let scope = self.rig.client.app_session().unwrap().scope;
+        self.next_request += 1;
+        let body = account::encode(&events::StatsRequest { head: scope.head(), after: None }).unwrap();
+        self.event(Happened::AppPost { request: self.next_request, scope, path: events::STATS_PATH.into(), body: Typed::new(std::str::from_utf8(body.bytes()).unwrap()) });
+    }
+
+    /// L6: a delete, as both apps make it, from the stats page and its stamp.
+    fn post_delete(&mut self) {
+        let scope = self.rig.client.app_session().unwrap().scope;
+        self.next_request += 1;
+        let stamp = receipt_full(scope.backend, scope.account, scope.restore, scope.life, 4).stamp;
+        let page = events::StatsPage { starts: 0, recent: Vec::new(), next: None, account_revision: Some(9) };
+        let deletion = events::HistoryDeletion::new(scope.head(), &stamp, &page, account::RequestId::new(self.next_request).unwrap()).unwrap();
+        let (status, body) = done(account::GrantIssued { grant: account::GrantSecret::from_bytes([4; 32]) }, receipt_full(scope.backend, scope.account, scope.restore, scope.life, 4));
+        let body = deletion.spend(status, &body).unwrap();
+        self.deletes.insert(self.next_request, scope.life);
+        self.event(Happened::AppPost { request: self.next_request, scope, path: account::DELETE_LISTENING_DATA.into(), body: Typed::new(std::str::from_utf8(body.bytes()).unwrap()) });
+    }
+
+    /// L6: the wire entry for a call at an origin, if it is on the wire.
+    fn on_wire(&self, call: impl Fn(Call) -> bool, origin: usize) -> Option<usize> {
+        self.wire.iter().position(|ask| call(ask.call) && ask.origin == origin)
+    }
+
+    /// L6: delivers every check now on the wire at the first origin, stamped as given.
+    fn answer_checks(&mut self, stamp: usize) {
+        while let Some(index) = self.on_wire(|call| call == Call::Hello, 0) {
+            self.force = Some((stamp, false));
+            self.deliver(index);
+        }
+    }
+
+    /// L6: brings a check onto the wire at the first origin, waiting its floor if it must.
+    fn bring_check(&mut self) -> bool {
+        for _ in 0..4 {
+            if self.on_wire(|call| call == Call::Hello, 0).is_some() {
+                return true;
+            }
+            self.rig.now += HELLO_FLOOR_MS + 1;
+            self.event(Happened::Wake);
+            if self.on_wire(|call| call == Call::Hello, 0).is_none() {
+                self.event(Happened::Look { origin: NEXUS.to_owned() });
+            }
+        }
+        false
+    }
+
     fn step(&mut self) {
+        self.resolving = Resolve::NotOurs;
         let action = self.rng.pick(36);
         let index = self.rng.pick(self.wire.len().max(1));
         let scope = self.rig.client.app_session().map(|session| session.scope);
@@ -603,12 +776,7 @@ impl Search {
                 self.event(if action == 22 { Happened::Network { up: self.online } } else { Happened::Offline(self.offline) });
             }
             24 if scope.is_some() => { self.event(Happened::Pressed(Press::ForceOut { device: 9 })); }
-            25 if scope.is_some() => {
-                let scope = scope.unwrap();
-                self.next_request += 1;
-                let body = account::encode(&events::StatsRequest { head: scope.head(), after: None }).unwrap();
-                self.event(Happened::AppPost { request: self.next_request, scope, path: events::STATS_PATH.into(), body: Typed::new(std::str::from_utf8(body.bytes()).unwrap()) });
-            }
+            25 if scope.is_some() => self.post_stats(),
             26 if scope.is_some() => {
                 let scope = scope.unwrap();
                 self.line(LineEvent::Configure { scope, steering: true, sharing: false, eligible_until_ms: Some(u64::MAX), cursors: LineCursors::default() });
@@ -652,7 +820,9 @@ impl Search {
                 }
             }
             30 => { self.event(Happened::Pressed(Press::OpenDevices)); }
+            32 if scope.is_some() => self.post_delete(),
             31 if scope.is_some() => {
+                self.resolving = Resolve::Gone;
                 self.offline = false;
                 let origin = usize::from(self.rig.client.active_origin() == Some(OTHER));
                 self.origins[origin].boundary();
@@ -689,6 +859,7 @@ impl Search {
 fn origin_confirmation_search() {
     let mut errors = std::collections::BTreeMap::new();
     let mut covered = [0; 9];
+    let mut verdicts = [0; 4];
     for seed in 1..=1_200 {
         let mut search = Search::new(seed);
         search.start(seed as usize % 3);
@@ -700,17 +871,159 @@ fn origin_confirmation_search() {
         search.event(Happened::Wake);
         let retired = search.wire.iter().all(|ask| !search.rig.client.knows_ask(ask.id));
         search.check(retired, "P6 a registered transport expires after its deadline");
+        // L6: the cut-off drives every verdict still owed through to its one result.
+        let owed = search.want.is_empty();
+        search.check(owed, "L6 every parked app call gets its verdict by the cut-off");
+        for (sum, count) in verdicts.iter_mut().zip(search.verdicts) { *sum += count; }
         for (property, trace) in search.errors {
             errors.entry(property).or_insert((seed, trace));
         }
         for (sum, count) in covered.iter_mut().zip(search.covered) { *sum += count; }
     }
     eprintln!("epoch search: 1,200 × 80; foreign password/sign-in, old password, legacy verdict, resume, legacy/foreign upgrade, legacy End, quiet expiries: {covered:?}");
+    eprintln!("epoch search verdicts: parked settled ours, not ours, session gone, terminal ours: {verdicts:?}");
     assert!(covered.into_iter().all(|count| count > 0), "missing search coverage: {covered:?}");
     for (property, (seed, trace)) in &errors {
         eprintln!("{property}, seed {seed}: {trace}");
     }
     assert!(errors.is_empty(), "epoch search found {:?}", errors.keys().collect::<Vec<_>>());
+}
+
+/// C61 (L6, L3): every deed the machine parks (password, device row, a read, a delete), with
+/// its own body or an ending, written and then answered late with no stamp, driven through each
+/// way its parked answer can be settled: a check naming ours, a check naming another server, a
+/// failed check, the cut-off by Offline, its own limit, and sign-out. `settle_parked` compares
+/// the one result each gets with the verdict its identity calls for, terminal ones included, and
+/// checks after every step that no deed is shown working with nothing behind it.
+#[test]
+fn every_parked_deed_gets_its_verdict_however_it_is_settled() {
+    let mut errors = std::collections::BTreeMap::new();
+    let mut verdicts = [0; 4];
+    let mut driven = 0;
+    for deed in 0..4 {
+        for ending in [false, true] {
+            for settle in 0..7 {
+                let case = (deed * 100 + usize::from(ending) * 10 + settle) as u64;
+                let mut search = Search::new(case + 1);
+                search.start(2);
+                search.answer_checks(2);
+                while let Some(index) = search.on_wire(|call| call == Call::Devices, 0) {
+                    search.force = Some((2, false));
+                    search.deliver(index);
+                }
+                match deed {
+                    0 => { search.event(Happened::Pressed(change_password())); }
+                    1 => { search.event(Happened::Pressed(Press::ForceOut { device: 9 })); }
+                    2 => search.post_stats(),
+                    _ => search.post_delete(),
+                }
+                let wanted = |call: Call| match deed {
+                    0 => call == Call::Password,
+                    1 => call == Call::ForceOut,
+                    _ => matches!(call, Call::App(_)),
+                };
+                let index = search.on_wire(wanted, 0);
+                search.check(index.is_some(), "L6 the deed reaches the wire");
+                if let Some(index) = index {
+                    let written = search.write(index);
+                    search.check(written, "L6 the deed is written");
+                    for origin in &mut search.origins { origin.boundary(); }
+                    search.event(RESUME);
+                    let index = search.on_wire(wanted, 0).unwrap();
+                    search.force = Some((0, ending));
+                    search.deliver(index);
+                    if search.parked.is_empty() {
+                        search.check(false, "L6 the late answer is parked");
+                    } else {
+                        match settle {
+                            0 | 1 => {
+                                let brought = search.bring_check();
+                                search.check(brought, "L6 a check is asked for what is parked");
+                                search.answer_checks(if settle == 0 { 2 } else { 1 });
+                            }
+                            2 => {
+                                if search.bring_check() {
+                                    let index = search.on_wire(|call| call == Call::Hello, 0).unwrap();
+                                    let ask = search.wire.swap_remove(index);
+                                    search.event(Happened::Failed { ask: ask.id, failure: Failure { how: How::Connect, inside: None, permission: None } });
+                                }
+                            }
+                            3 => {
+                                for origin in &mut search.origins { origin.boundary(); }
+                                search.event(Happened::Offline(true));
+                            }
+                            6 => {
+                                // Another read's current "too old": the compatibility fence.
+                                search.answer_checks(2);
+                                search.post_stats();
+                                let before = search.verdicts;
+                                if let Some(index) = search.wire.iter().rposition(|ask| matches!(ask.call, Call::App(_))) {
+                                    search.force = Some((2, false));
+                                    search.fence = true;
+                                    search.deliver(index);
+                                }
+                                let _ = before;
+                            }
+                            4 => {
+                                for _ in 0..8 {
+                                    search.rig.now += 30_000;
+                                    search.event(Happened::Wake);
+                                }
+                            }
+                            _ => {
+                                search.resolving = Resolve::Gone;
+                                search.event(Happened::Pressed(Press::SignOut));
+                            }
+                        }
+                        // The fence leaves a parked answer parked (it is work behind its deed).
+                        let settled = search.parked.is_empty() || settle == 6;
+                        search.check(settled, "L6 what is parked is settled");
+                    }
+                }
+                search.event(Happened::Offline(true));
+                search.rig.now += SIGN_IN_WITHIN_MS + DISPATCH_ROOM_MS + 1;
+                search.event(Happened::Wake);
+                let owed = search.want.is_empty();
+                search.check(owed, "L6 every parked app call gets its verdict by the cut-off");
+                for (sum, count) in verdicts.iter_mut().zip(search.verdicts) { *sum += count; }
+                driven += 1;
+                for (property, trace) in search.errors {
+                    errors.entry(property).or_insert((case, trace));
+                }
+            }
+        }
+    }
+    // L3: deeds on the wire and not yet written when the fence comes: their work goes, and each
+    // must be settled in words in that same step (checked after every step by `settle_parked`).
+    let mut fenced = 0;
+    for deed in 0..2 {
+        let mut search = Search::new(900 + deed as u64);
+        search.start(2);
+        search.answer_checks(2);
+        while let Some(index) = search.on_wire(|call| call == Call::Devices, 0) {
+            search.force = Some((2, false));
+            search.deliver(index);
+        }
+        search.event(Happened::Pressed(if deed == 0 { change_password() } else { Press::ForceOut { device: 9 } }));
+        search.post_stats();
+        let read = search.on_wire(|call| matches!(call, Call::App(_)), 0).unwrap();
+        search.force = Some((2, false));
+        search.fence = true;
+        search.deliver(read);
+        let gone = search.on_wire(|call| matches!(call, Call::Password | Call::ForceOut), 0)
+            .is_none_or(|index| !search.rig.client.knows_ask(search.wire[index].id));
+        fenced += usize::from(gone);
+        for (property, trace) in search.errors {
+            errors.entry(property).or_insert((900 + deed as u64, trace));
+        }
+    }
+    assert_eq!(fenced, 2, "both deeds reach the fence unwritten and are retired by it");
+    eprintln!("parked deeds driven: {driven}; settled ours, not ours, session gone, terminal ours: {verdicts:?}");
+    for (property, (case, trace)) in &errors {
+        eprintln!("{property}, case {case}: {trace}");
+    }
+    assert!(errors.is_empty(), "parked deeds: {:?}", errors.keys().collect::<Vec<_>>());
+    assert!(verdicts.into_iter().all(|count| count > 0), "missing verdict coverage: {verdicts:?}");
 }
 
 fn enter_linked() -> (Rig, LinePermit) {

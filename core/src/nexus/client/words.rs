@@ -177,6 +177,8 @@ pub(super) fn password(state: PasswordState, wait_s: u64, offline: bool) -> Stri
         PasswordState::TooManyTries => too_many_tries(wait_s),
         PasswordState::CantReach if offline => "Offline mode is on. Turn it off to change your password.".to_owned(),
         PasswordState::CantReach => "Your Nexus server can't be reached. Try again when it can.".to_owned(),
+        PasswordState::AccountOff => "This account is switched off, so your password wasn't changed. Ask whoever runs your Nexus server.".to_owned(),
+        PasswordState::NotChanged => "Your password wasn't changed. Try again in a moment.".to_owned(),
     }
 }
 
@@ -290,6 +292,12 @@ pub(super) enum Devices {
     Gone,
     /// C61: a force out was sent and its answer could not be read.
     Unconfirmed,
+    /// C61 (L5): the server answered, busy.
+    Busy { seconds: u64 },
+    /// C61 (L5): the server answered: this account is switched off.
+    AccountOff,
+    /// C61 (L3, L5): not signed out: the server answered and refused it, or it was never written.
+    NotSignedOut,
 }
 
 pub(super) fn devices(devices: Devices) -> String {
@@ -302,6 +310,9 @@ pub(super) fn devices(devices: Devices) -> String {
             "That device can no longer use Nexus Music. It still knows your music server's password: change that too.".to_owned()
         }
         Devices::Gone => "That device was already gone.".to_owned(),
+        Devices::Busy { seconds } => format!("{} That device wasn't signed out.", busy(seconds)),
+        Devices::AccountOff => "This account is switched off, so that device wasn't signed out. Ask whoever runs your Nexus server.".to_owned(),
+        Devices::NotSignedOut => "That device wasn't signed out. Try again in a moment.".to_owned(),
         Devices::Unconfirmed => {
             "Your Nexus server's answer couldn't be read, so it isn't known whether that device was signed out. The list shows it once your server answers.".to_owned()
         }

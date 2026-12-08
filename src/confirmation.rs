@@ -219,15 +219,17 @@ mod guard_callers {
             (".delete_saved_preset(", &[("src/controller.rs", 1)]),
             (".keep_preset(", &[("src/controller.rs", 2)]),
             (".export_playlist_to(", &[("src/actions.rs", 3)]),
-            ("Press::SignOut", &[("src/nexus/signin.rs", 2)]),
+            // The press itself, and tests (C61, L1: two sign out under a late answer).
+            ("Press::SignOut", &[("src/nexus/signin.rs", 4)]),
             ("Press::ForceOut", &[("src/nexus/signin.rs", 1)]),
             ("App.sign-out(", &[("ui/pages.slint", 1)]),
             ("Settings.force-out(", &[("ui/pages.slint", 1)]),
             ("Listening.delete(", &[("ui/listening.slint", 1)]),
-            // C61 (K7): the delete's result clears the history of the account it was made for,
-            // through `clear_listening_history_of` (the current account's whole clear, or that
-            // account's plays alone once another is in): done, or done and signed out since.
-            (".clear_listening_history(", &[("src/controller.rs", 1)]),
+            // C61 (K7, L2): the delete's result clears the history of the account it was made
+            // for, through `clear_listening_history_of` (the whole clear of what is in hand when
+            // it is that account's, or that account's files alone once it is not): done, or done
+            // and signed out since.
+            (".clear_history_in_hand(", &[("src/controller.rs", 1)]),
             (".clear_listening_history_of(", &[("src/listening.rs", 2)]),
             (".clear_upcoming_here(", &[("src/link.rs", 1), ("src/playback.rs", 1)]),
             ("LinkPress::Clear(", &[("src/playback.rs", 2)]),

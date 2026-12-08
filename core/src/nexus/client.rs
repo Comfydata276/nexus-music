@@ -153,7 +153,7 @@ pub use live_line::{
 mod machine;
 mod confirmation;
 use confirmation::{DISPATCH_ROOM_MS, Ending, OriginState};
-pub use confirmation::HELLO_FLOOR_MS;
+pub use confirmation::{HELLO_FLOOR_MS, REHOLD_MAX};
 mod recheck;
 pub use recheck::{RECHECK_FIRST_MS, RECHECK_MAX_MS, RECHECK_QUICK_FOR_MS, RECHECK_QUICK_MS, RECHECK_STRANGE_MAX_MS};
 mod sending;
@@ -519,8 +519,12 @@ pub enum Happened {
     Pressed(Press),
     /// Start one typed feature POST. The caller's request number only correlates effects.
     AppPost { request: u64, scope: AppScope, path: String, body: Typed },
-    /// The caller stopped waiting. An ask still waiting at the send is retired.
+    /// The caller stops waiting (its own time limit). An ask still waiting at the send is
+    /// retired; a call core has not settled yet is settled now, in this step (a deed written:
+    /// not known), and its result is kept for the caller to read ([`Client::app_call_result`]).
     AppCancelled { request: u64 },
+    /// C61 (L2): the app has taken delivery of this call's result: core forgets the call.
+    AppTaken { request: u64 },
     /// An answer came back to an ask: its status and its whole body, as the transport read
     /// it (never more than the ask's `max_body`; a body cut short is [`How::Cut`] instead).
     /// A redirect is handed in as it came: it is never followed.
@@ -583,6 +587,7 @@ impl fmt::Debug for Happened {
             Happened::Recap(event) => f.debug_tuple("Recap").field(event).finish(),
             Happened::AppPost { request, scope, path, .. } => f.debug_struct("AppPost").field("request", request).field("scope", scope).field("path", path).finish(),
             Happened::AppCancelled { request } => f.debug_struct("AppCancelled").field("request", request).finish(),
+            Happened::AppTaken { request } => f.debug_struct("AppTaken").field("request", request).finish(),
             Happened::Pressed(press) => f.debug_tuple("Pressed").field(press).finish(),
             Happened::Answered { ask, status, body } => f.debug_struct("Answered").field("ask", ask).field("status", status).field("body", body).finish(),
             Happened::AskCancelled { ask } => f.debug_tuple("AskCancelled").field(ask).finish(),
@@ -1111,6 +1116,10 @@ pub enum PasswordState {
     Busy,
     TooManyTries,
     CantReach,
+    /// C61 (L5): the server answered and refused: this account is switched off.
+    AccountOff,
+    /// C61 (L3, L5): not changed: the server answered and refused it, or it was never written.
+    NotChanged,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1142,7 +1151,25 @@ pub struct Client {
     network_came_back: bool,
     line_hello: Vec<(String, BackendId)>,
     overview_hello: Vec<(String, BackendId)>,
+    /// C61 (L1, L2): every app call from its post until the app has taken its result. Core is
+    /// the only owner of a call's completion: each gets exactly one result, and it is kept
+    /// here, with whether the call's deed was written, until the app says it has it. Lasts
+    /// across `stop` (a result decided for an account is delivered for it, whatever since).
+    calls: std::collections::BTreeMap<u64, AppCall>,
 }
+
+/// C61 (L1, L2): what core knows of one app call until the app has its result.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AppCall {
+    sharing: bool,
+    /// Its deed was granted its write (a delete): given up on, whether it was done is not known.
+    written: bool,
+    /// The one result core gave it.
+    result: Option<AppResult>,
+}
+
+/// The most calls kept at once; past it the oldest already settled are let go.
+const CALLS_MAX: usize = 64;
 
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1203,11 +1230,10 @@ struct Live {
     verify_asked_ms: Option<u64>,
     /// C61: late answers with no stamp, each waiting for a check of its origin.
     late: Vec<Late>,
-    /// C61 (K2): app calls for a deed written to the server whose result the app has not been
-    /// given yet (the answer out, parked for a check, or being reconciled): given up on by the
-    /// app's own time limit, whether it was done is not known. A request leaves it when its
-    /// result is given or its caller goes.
-    written: Vec<u64>,
+    /// C61 (L3): the password change in hand was granted its write.
+    password_written: bool,
+    /// C61 (L3): the devices whose force out in hand was granted its write.
+    force_written: Vec<u64>,
     /// C61 (K6): a written delete whose answer was lost, being settled by reading the server.
     reconcile: Option<reconcile::Reconcile>,
 }
@@ -1621,13 +1647,23 @@ impl Client {
         })
     }
 
-    /// C61 (K2): this app call's deed was granted its write and its result has not been given:
-    /// its answer out, parked for a check, or being reconciled. Given up on now, whether the
-    /// server did it is not known. **A driver's own time limit does not end such a call as "not
-    /// reached"**; core gives its result within its own limits.
+    /// C61 (K2, L2): this app call's deed was granted its write, until the app has taken the
+    /// call's result. **A driver's own time limit does not end such a call as "not reached"**;
+    /// core gives its result within its own limits, and it is kept until the app takes it.
     pub fn app_call_written(&self, request: u64) -> bool {
-        self.live.as_ref().is_some_and(|live| live.written.contains(&request) || live.flight.iter().any(|flight| flight.granted
-            && matches!(flight.what, Purpose::App { request: asked, .. } if asked == request)))
+        self.calls.get(&request).is_some_and(|call| call.written)
+    }
+
+    /// C61 (L2): the one result core gave this call, until the app says it has taken it: a
+    /// caller's own time limit reads it rather than deciding anything itself.
+    pub fn app_call_result(&self, request: u64) -> Option<AppResult> {
+        self.calls.get(&request).and_then(|call| call.result)
+    }
+
+    /// C61 (L1): every result core has given and the app has not yet said it took: what a
+    /// driver delivers when the machine stops for good (nothing else will).
+    pub fn app_results(&self) -> Vec<(u64, AppResult)> {
+        self.calls.iter().filter_map(|(request, call)| Some((*request, call.result?))).collect()
     }
 
     fn seen(&self, origin: &str) -> Option<BackendId> {
@@ -1750,7 +1786,8 @@ impl Client {
             person_quick_ms: None,
             verify_asked_ms: None,
             late: Vec::new(),
-            written: Vec::new(),
+            password_written: false,
+            force_written: Vec::new(),
             reconcile: None,
         };
         if live.form.state != SignInState::Idle {
@@ -1784,6 +1821,11 @@ impl Client {
             self.generation = self.generation.wrapping_add(1);
         }
         self.shown = None;
+        // L1: nothing is left without a result when the machine stops: a deed written, not
+        // known; anything else, stopped. Read with `app_results`.
+        for call in self.calls.values_mut().filter(|call| call.result.is_none()) {
+            call.result = Some(if call.written { AppResult::Unsure } else { AppResult::Stopped });
+        }
     }
 
     /// **Happened**: tell the machine, and be told what to do. Before `start` and after
@@ -1793,10 +1835,18 @@ impl Client {
         self.advance_line_clock(self.line_clock_by_wall(given.now_ms));
         self.note_line_wall(given.now_ms);
         self.expire_authority(given, &mut out);
+        if let Happened::AppPost { request, path, .. } = &event {
+            let sharing = app_calls::Endpoint::sharing_path(path);
+            self.calls.insert(*request, AppCall { sharing, written: false, result: None });
+        }
         if self.live.is_none() {
-            if let Happened::AppPost { request, .. } = event {
-                out.push(Do::AppResult { request, result: AppResult::Stopped });
+            match event {
+                Happened::AppPost { request, .. } => out.push(Do::AppResult { request, result: AppResult::Stopped }),
+                Happened::AppCancelled { request } => self.app_cancelled(request, &mut out),
+                Happened::AppTaken { request } => { self.calls.remove(&request); }
+                _ => {}
             }
+            self.settle_calls(&mut out);
             return out;
         }
         match event {
@@ -1806,16 +1856,8 @@ impl Client {
                     out.push(Do::AppResult { request, result });
                 }
             }
-            Happened::AppCancelled { request } => {
-                if let Some(live) = self.live.as_mut() {
-                    // A call held again is gone with its caller: never written after it (C61).
-                    live.flight.retain(|flight| !matches!(flight.what, Purpose::App { request: pending, .. } if pending == request));
-                    live.written.retain(|written| *written != request);
-                }
-                // K2: a parked answer's receipt is still taken on a check naming ours.
-                self.late_caller_gone(request);
-                self.reconcile_caller_gone(request);
-            }
+            Happened::AppCancelled { request } => self.app_cancelled(request, &mut out),
+            Happened::AppTaken { request } => { self.calls.remove(&request); }
             Happened::Recap(event) => self.recap_input(event, &mut out),
             Happened::Pressed(press) => self.pressed(press, given, &mut out),
             Happened::ResponseHead { ask, backend } => { self.reject_foreign_answer(ask, Some(backend), given, &mut out); }
@@ -1883,18 +1925,76 @@ impl Client {
         self.ask_for_held(&mut out);
         self.flush_checks(&mut out);
         self.fence_line();
+        // L3: no deed is left "working" with nothing behind it.
+        self.settle_orphan_deeds(&mut out);
         self.show(given, &mut out);
-        self.results_given(&out);
+        self.settle_calls(&mut out);
         out
     }
 
-    /// K2: an app call whose result is given is no longer one written and waiting.
-    fn results_given(&mut self, out: &[Do]) {
-        if let Some(live) = self.live.as_mut()
-            && !live.written.is_empty()
-        {
-            live.written.retain(|written| !out.iter().any(|thing| matches!(thing, Do::AppResult { request, .. } if request == written)));
+    /// C61 (L2): the caller gives up on a call. Nothing more is written for it, and a parked
+    /// answer's receipt is still taken on a check naming ours (K2), but no more is read for it.
+    /// Not settled yet, it is settled now: a deed written, not known (never "not reached");
+    /// else not reached, or stopped for sharing or a session gone. The result is kept for
+    /// the caller to read.
+    fn app_cancelled(&mut self, request: u64, out: &mut Vec<Do>) {
+        if let Some(live) = self.live.as_mut() {
+            // A call held again is gone with its caller: never written after it (C61).
+            live.flight.retain(|flight| !matches!(flight.what, Purpose::App { request: pending, .. } if pending == request));
         }
+        self.late_caller_gone(request);
+        self.reconcile_caller_gone(request);
+        if let Some(call) = self.calls.get(&request).filter(|call| call.result.is_none()).copied() {
+            out.push(Do::AppResult { request, result: self.orphan_result(call) });
+        }
+    }
+
+    /// The result of a call with nothing left behind it, that nothing gave a result.
+    fn orphan_result(&self, call: AppCall) -> AppResult {
+        match () {
+            _ if call.written => AppResult::Unsure,
+            _ if call.sharing || self.app_session().is_none() => AppResult::Stopped,
+            _ => AppResult::Unreachable,
+        }
+    }
+
+    /// C61 (L1): after every step. Each result given is kept with its call, once: a second for
+    /// the same call is not given. A call that nothing holds any more (no flight, held or out;
+    /// no parked answer; no reconciliation) and that no remover gave a result is given one now:
+    /// every call gets exactly one, so no driver ever ends one itself.
+    fn settle_calls(&mut self, out: &mut Vec<Do>) {
+        if self.calls.is_empty() {
+            return;
+        }
+        out.retain(|thing| {
+            let Do::AppResult { request, result } = thing else { return true };
+            let Some(call) = self.calls.get_mut(request) else { return true };
+            if call.result.is_some() {
+                return false;
+            }
+            call.result = Some(*result);
+            true
+        });
+        let orphans: Vec<(u64, AppCall)> = self.calls.iter()
+            .filter(|(request, call)| call.result.is_none() && !self.holds_call(**request))
+            .map(|(request, call)| (*request, *call)).collect();
+        for (request, call) in orphans {
+            let result = self.orphan_result(call);
+            if let Some(call) = self.calls.get_mut(&request) {
+                call.result = Some(result);
+            }
+            out.push(Do::AppResult { request, result });
+        }
+        while self.calls.len() > CALLS_MAX {
+            let Some(oldest) = self.calls.iter().find(|(_, call)| call.result.is_some()).map(|(request, _)| *request) else { break };
+            self.calls.remove(&oldest);
+        }
+    }
+
+    /// Something still holds this call: a flight (out or held), a parked answer owing it a
+    /// result, or its reconciliation.
+    fn holds_call(&self, request: u64) -> bool {
+        self.app_call_waiting(request)
     }
 
     pub fn is_signing_in(&self) -> bool {

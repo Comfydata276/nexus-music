@@ -1076,3 +1076,35 @@ fn an_accept_held_again_keeps_the_deadline_of_its_press() {
     rig.after(100, Happened::AskCancelled { ask: replacement });
     assert!(!rig.view().accepting && rig.view().unreachable && !rig.view().confirmed, "ended, and said");
 }
+
+/// C61 (L4, MUST 2): an Accept the status check released, handed to the app and not yet granted
+/// its write (held in dispatch, or connecting), ends at its press's own minute: core wakes for
+/// it, retires it, and the notice says so then, with nothing from the transport. Its grant
+/// afterwards is refused. Red before: "Accepting…" for the transport's longer wait.
+#[test]
+fn a_released_accept_not_yet_granted_ends_at_its_press_deadline() {
+    let mut rig = cut();
+    let pressed = rig.now + 1_000;
+    let out = rig.after(1_000, accept());
+    // Released late in the minute (after one hold again), so the transport's own limit falls
+    // well past the press's.
+    let first = replacement_after_check(&mut rig, &out, 1_000, 18_000);
+    another_answer_unreadable(&mut rig);
+    assert!(!rig.client.grant_ask(first, rig.now));
+    let out = rig.after(1_500, Happened::AskCancelled { ask: first });
+    let replacement = replacement_after_check(&mut rig, &out, 9_000, 20_000);
+    assert!(flight_until_of(&rig, replacement) > pressed + RECAP_HOLD_MS, "the transport would wait past the minute");
+    assert!(rig.view().accepting, "released, connecting");
+    let wake = rig.client.next_line_ms().expect("a wake is set");
+    assert!(wake <= pressed + RECAP_HOLD_MS, "woken for the press's minute, not the transport's: {wake} vs {}", pressed + RECAP_HOLD_MS);
+    rig.now = pressed + RECAP_HOLD_MS;
+    let out = rig.happen_lined(Happened::Wake);
+    assert_eq!(accepts(&out), 0);
+    assert!(!rig.view().accepting && rig.view().unreachable && !rig.view().confirmed, "ended at the press's minute, and said");
+    assert!(!rig.client.grant_ask(replacement, rig.now), "never written after it");
+    assert_eq!(rig.client.orphan_deed(), None);
+}
+
+fn flight_until_of(rig: &Rig, ask: u64) -> u64 {
+    rig.client.live.as_ref().unwrap().flight.iter().find(|flight| flight.id == ask).and_then(|flight| flight.until).unwrap()
+}

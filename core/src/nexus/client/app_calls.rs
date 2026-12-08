@@ -179,6 +179,11 @@ impl Endpoint {
         }
     }
 
+    /// Whether a call to `path` is sharing's (its result follows sharing's permit).
+    pub(super) fn sharing_path(path: &str) -> bool {
+        Self::at(path).is_some_and(Self::sharing)
+    }
+
     pub(super) fn sharing(self) -> bool {
         matches!(self, Self::Sharing(_))
     }
@@ -313,7 +318,13 @@ impl Client {
             return AppResult::Stopped;
         }
         let account_off = endpoint.sharing() && matches!(answer, Outcome::Refused(Why::AccountOff, _));
+        // L3: a written deed's own "too old" is the server's definite refusal: the app reads it.
+        let too_old = from.current && matches!(answer, Outcome::Refused(Why::Incompatible { .. }, _));
         match self.common(answer, from, given, out) {
+            None if endpoint.written_deed() && too_old => AppResult::Checked,
+            // L3 (MUST 3): a written deed whose answer cannot be taken for its scope (another
+            // account, an older restore, another server, an ending): not known, never "not done".
+            None if endpoint.written_deed() => AppResult::Unsure,
             None => AppResult::Stopped,
             Some(_) if !scoped || account_off => AppResult::Stopped,
             // C61 (R5): the delete went out and its answer cannot be read: it may be done.

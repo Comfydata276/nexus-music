@@ -2844,9 +2844,8 @@ impl Controller {
         self.save_settings();
     }
 
-    pub(crate) fn clear_listening_history(self: &Rc<Self>) {
-        let Some(context) = crate::app_nexus_calls::current() else { return };
-        let owner = crate::app_nexus_calls::JournalAccount { backend_id: context.backend, account: context.account };
+    /// A delete done for `owner`, whose things are what this controller has in hand.
+    fn clear_history_in_hand(self: &Rc<Self>, owner: crate::app_nexus_calls::JournalAccount) {
         let carried = self.legacy_folder();
         let cleared = chrono::Utc::now().timestamp();
         self.history_cleared_at.set(cleared);
@@ -2879,13 +2878,23 @@ impl Controller {
         self.shared_session_changed();
     }
 
-    /// C61 (K7): a delete done for `owner`. Still the account signed in: as
-    /// [`Self::clear_listening_history`]. Signed out of since (or another account in): that
-    /// account's own plays on disk go, and nothing in hand is touched (it is not that account's).
+    /// C61 (K7, L2): a delete done for `owner`. What this controller has in hand is that
+    /// account's (read from the controller's own folder, never the published session, which lags
+    /// a life move): all of it is cleared, as [`Self::clear_history_in_hand`]. Signed out of since
+    /// (or another account in): everything this PC keeps for that account on disk goes, its older
+    /// play log included, as on the ordinary path; nothing in hand is touched (not that account's).
     pub(crate) fn clear_listening_history_of(self: &Rc<Self>, owner: crate::app_nexus_calls::JournalAccount, carried: bool) {
-        let now = crate::app_nexus_calls::current();
-        if now.is_some_and(|now| now.backend == owner.backend_id && now.account == owner.account) {
-            return self.clear_listening_history();
+        let folder = config::person_folder(&owner.backend_id.to_hex(), owner.account.get());
+        if *self.folder.borrow() == folder {
+            return self.clear_history_in_hand(owner);
+        }
+        // No log is open for an account not in hand (`leave` released it).
+        for path in crate::plays::files(&legacy_play_log_path(&self.paths, &folder, carried)) {
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                self.saver.remove(path);
+            }
         }
         remove_account_plays(&self.saver, &self.paths, owner, carried, Some(chrono::Utc::now().timestamp()));
     }

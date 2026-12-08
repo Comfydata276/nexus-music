@@ -370,11 +370,15 @@ fn start_delete(window: &ui::MainWindow, password: Password, carried: bool) {
     }
     let owned = DELETE_OWNER.with_borrow(|owner| *owner);
     let Some(context) = online().filter(|now| owned == Some(*now)) else {
-        // C61 (K7): never closed without a word: Offline on, or the check under way, says so.
-        if owned.is_some_and(|owner| calls::current().is_some_and(|now| now.same_session(owner))) {
-            pane.set_result(Error::Transport(TransportError::Stopped).words().into());
-        } else {
-            dismiss(window);
+        // C61 (K7, L2): never closed without a word while core still has the session signed
+        // in (read from core: right after a life moves the published session lags). Its life
+        // moved past the sheet's: the history was deleted meanwhile. Else Offline on, or the
+        // check under way, says so.
+        let signed_in = owned.and_then(|owner| calls::core_session().filter(|now| now.same_session(owner)).map(|now| (owner, now)));
+        match signed_in {
+            Some((owner, now)) if now.life > owner.life => pane.set_result(Error::AlreadyDeleted.words().into()),
+            Some(_) => pane.set_result(Error::Transport(TransportError::Stopped).words().into()),
+            None => dismiss(window),
         }
         return;
     };

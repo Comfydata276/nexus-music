@@ -39,7 +39,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::client::words;
@@ -389,40 +389,38 @@ enum Job {
     Batch(Batch),
 }
 
-static WORKER: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+static WORKER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
 
 fn send_job(job: Job) {
-    if let Some(sender) = WORKER.get() {
-        let _ = sender.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).send(job);
+    if let Some(sender) = WORKER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
+        let _ = sender.send(job);
     }
 }
 
 /// Tells the machine, from any thread, and has what it says done in order.
 pub fn tell(event: Happened) {
-    tell_for(event, None);
+    told(event);
 }
 
-fn tell_for(event: Happened, app_request: Option<u64>) -> bool {
+/// Tells the machine, and says whether a started machine took it (L1: an app call no machine
+/// took was never core's, and its own caller ends it).
+fn tell_taken(event: Happened) -> bool {
+    told(event).is_some()
+}
+
+/// The machine's step for `event`; `None` if no started machine took it, else whether the
+/// machine still waited for the ask it answers. **Nothing here completes an app call** (L1):
+/// an answer to an ask core has retired is dropped here, its call already settled by core.
+fn told(event: Happened) -> Option<bool> {
     if QUITTING.load(Ordering::SeqCst) {
-        return false;
+        return None;
     }
-    let mut current = false;
+    let mut current = None;
     if let Happened::Offline(on) = event {
         OFFLINE.store(on, Ordering::SeqCst);
     }
     step_with_line(|machine| {
         if !machine.started {
-            if let Some(request) = app_request {
-                app_calls::finish(request, core::AppResult::Stopped);
-            }
-            return None;
-        }
-        if let Some(request) = app_request
-            && let Happened::Answered { ask, .. } | Happened::Failed { ask, .. } = &event
-            && !machine.client.knows_ask(*ask)
-        {
-            machine.asks.remove(ask);
-            app_calls::finish(request, core::AppResult::Stopped);
             return None;
         }
         // Where an answer's ask was sent, taken under the same lock as the step it causes.
@@ -437,10 +435,10 @@ fn tell_for(event: Happened, app_request: Option<u64>) -> bool {
         let given = given();
         let now = live::now_ms();
         sample_boundaries(machine, now);
-        current = match &event {
+        current = Some(match &event {
             Happened::Answered { ask, .. } | Happened::Failed { ask, .. } => machine.client.waits_for(*ask),
             _ => true,
-        };
+        });
         let update = machine.client.happened_with_line(event, now, &given);
         let update = machine.drive_line(update, now, &given);
         Some((update, cause))
@@ -695,8 +693,12 @@ fn paths() -> Option<config::Paths> {
 pub fn install(ui: &ui::MainWindow) {
     let Some(paths) = paths() else { return };
     let (sender, jobs) = mpsc::channel();
-    if WORKER.set(Mutex::new(sender)).is_err() {
-        return;
+    {
+        let mut worker = WORKER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if worker.is_some() {
+            return;
+        }
+        *worker = Some(sender);
     }
     let started = std::thread::Builder::new().name("nexus-effects".into()).spawn(move || worker(paths, jobs));
     if started.is_err() {
@@ -891,10 +893,22 @@ pub fn stop() {
     QUITTING.store(true, Ordering::SeqCst);
     boundaries::unregister();
     LINE_WAKE.notify_one();
-    let mut machine = machine();
-    stop_machine(&mut machine);
-    machine.started = false;
-    machine.epoch += 1;
+    let results = {
+        let mut machine = machine();
+        stop_machine(&mut machine);
+        machine.started = false;
+        machine.epoch += 1;
+        machine.client.app_results()
+    };
+    deliver_stopped(results);
+}
+
+/// L1: the machine stopped for good: every call core settled at its stop is handed on, outside
+/// the machine's lock (nothing else will hand it on).
+fn deliver_stopped(results: Vec<(u64, core::AppResult)>) {
+    for (request, result) in results {
+        app_calls::finish(request, result);
+    }
 }
 
 fn same_confirmation_session(before: Option<crate::app_nexus_calls::Context>) -> bool {
@@ -1006,8 +1020,10 @@ fn run(paths: &config::Paths, batch: Batch) {
             }
         }
     }
+    // L1, L2: core's results are handed on as core gave them, whatever became of the rest of
+    // the list: a result is about the server, for the account it was decided for.
     for (request, result) in results {
-        app_calls::finish(request, if done == Done::All { result } else { core::AppResult::Stopped });
+        app_calls::finish(request, result);
     }
 }
 
@@ -1094,12 +1110,14 @@ fn perform_line(epoch: u64, effect: LineEffect) {
 /// starts it again by itself. Nothing authenticated is sent from now on.
 fn not_kept() {
     NOT_KEPT.store(true, Ordering::SeqCst);
-    {
+    let results = {
         let mut machine = machine();
         stop_machine(&mut machine);
         machine.started = false;
         machine.epoch += 1;
-    }
+        machine.client.app_results()
+    };
+    deliver_stopped(results);
     app_calls::publish();
     note(format_args!("a keep or forget did not hold: not signed in for the rest of this run"));
     window_now(not_kept_shown);
@@ -1789,48 +1807,9 @@ fn dispatch(ask: Ask) {
         if !delay.is_zero() && wait_or_quit(delay) {
             return;
         }
-        let registered = || {
-            let machine = machine();
-            !QUITTING.load(Ordering::SeqCst)
-                && app_request.is_none_or(|request| !OFFLINE.load(Ordering::SeqCst)
-                    && app_calls::waiting(request, |scope| {
-                        machine.client.app_session().is_some_and(|session| session.scope == scope)
-                            && machine.client.line_supported()
-                    }))
-                && machine.client.knows_ask(id)
-        };
-        let grant = |write: &mut dyn FnMut()| {
-            if url.ends_with(nexus_core::nexus::account::LIST_DEVICES) {
-                wait_for_devices_grant_for_tests();
-            }
-            let mut machine = machine();
-            let now = live::now_ms();
-            sample_boundaries(&mut machine, now);
-            let allowed = !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst)
-                && app_request.is_none_or(|request| app_calls::waiting(request, |scope| {
-                    machine.client.app_session().is_some_and(|session| session.scope == scope)
-                        && machine.client.line_supported()
-                }))
-                && machine.client.grant_ask(id, now);
-            if allowed {
-                write();
-            }
-            allowed
-        };
-        let stopped = || {
-            // C61: a call core has dropped is answered by core itself, in the step that dropped
-            // it (done, not known, not reached); ending it here as well raced that answer and
-            // could win with a wrong one. The driver ends only a wait core still holds (Offline,
-            // the sharing permit, the app quitting).
-            let core_holds = machine().client.knows_ask(id) || QUITTING.load(Ordering::SeqCst);
-            tell(Happened::AskCancelled { ask: id });
-            if let Some(request) = app_request && core_holds {
-                app_calls::finish(request, core::AppResult::Stopped);
-            }
-        };
-        if !registered() {
+        if !registered(id, app_request) {
             note(format_args!("ask {id} dropped unsent"));
-            stopped();
+            tell(Happened::AskCancelled { ask: id });
             return;
         }
         if url.ends_with(proto::HELLO) {
@@ -1845,62 +1824,104 @@ fn dispatch(ask: Ask) {
         };
         note(format_args!("dispatch ask{id}"));
         let sent = super::clock::Point::now();
-        let active = || !QUITTING.load(Ordering::SeqCst) && machine().client.knows_ask(id);
+        let grant = |write: &mut dyn FnMut()| grant_then(id, app_request, &url, write);
+        let active = || ask_active(id);
         let identified = |backend| tell(Happened::ResponseHead { ask: id, backend });
         let answer = call::send(&request, deadline, &grant, &active, &identified);
         let received = super::clock::Point::now();
         drop(ask);
-        match answer {
-            Ok(call::Reply { status, body, server_ms, backend }) => {
-                if !active() {
-                    note(format_args!("ask {id} answer dropped"));
-                    stopped();
-                    return;
-                }
-                if let Some(request) = app_request {
-                    let clock = server_ms.and_then(|ms| super::clock::Observation::measure(ms, sent, received));
-                    app_calls::stage(request, status, &body, clock);
-                }
-                let hello = request_hello(&url, status, &body);
-                let current = tell_for(Happened::Answered { ask: id, status, body: AnswerBody::new(body.to_vec()).with_backend(backend) }, app_request);
-                if current && url.ends_with(proto::HELLO) {
-                    super::hold_result_for_tests(hello.is_some());
-                    window_now(move || {
-                        super::observed_check(&url, Some(hello.is_some()));
-                        if let Some(hello) = hello
-                            && let Some(origin) = url.strip_suffix(proto::HELLO)
-                        {
-                            crate::diagnostics::publish_hello(origin, &hello);
-                        }
-                    });
-                }
-            }
-            Err(call::Unsent::Refused) => {
-                REFUSED_AT_SEND.fetch_add(1, Ordering::SeqCst);
-                note(format_args!("ask {id} refused at the send"));
-                // C61: refused only because the epoch moved, the machine holds the call again
-                // for its check and answers it itself; it is not ended here.
-                tell(Happened::AskCancelled { ask: id });
-                if let Some(request) = app_request
-                    && !machine().client.app_call_waiting(request)
-                {
-                    app_calls::finish(request, core::AppResult::Stopped);
-                }
-            }
-            Err(call::Unsent::Failed(how)) => {
-                if registered() {
-                    let current = tell_for(Happened::Failed { ask: id, failure: Failure { how, inside: None, permission: None } }, app_request);
-                    if current && url.ends_with(proto::HELLO) {
-                        window_now(move || super::observed_check(&url, None));
-                    }
-                } else {
-                    stopped();
-                }
-            }
-        }
+        ask_ended(id, app_request, url, answer, sent, received);
     });
     if started.is_err() {
-        tell_for(Happened::Failed { ask: id, failure: Failure { how: core::How::Connect, inside: None, permission: None } }, app_request);
+        tell(Happened::Failed { ask: id, failure: Failure { how: core::How::Connect, inside: None, permission: None } });
+    }
+}
+
+/// The ask may still go: the app not ending; for an app call, Offline off and its caller still
+/// waiting in the session it was made for; and core still holding the ask.
+fn registered(id: u64, app_request: Option<u64>) -> bool {
+    let machine = machine();
+    !QUITTING.load(Ordering::SeqCst)
+        && app_request.is_none_or(|request| !OFFLINE.load(Ordering::SeqCst)
+            && app_calls::waiting(request, |scope| {
+                machine.client.app_session().is_some_and(|session| session.scope == scope)
+                    && machine.client.line_supported()
+            }))
+        && machine.client.knows_ask(id)
+}
+
+fn ask_active(id: u64) -> bool {
+    !QUITTING.load(Ordering::SeqCst) && machine().client.knows_ask(id)
+}
+
+/// The write permit, sampled immediately before the request's first byte: granted by core, and
+/// the write begun, **under the machine's lock** (so nothing core does can come between them).
+fn grant_then(id: u64, app_request: Option<u64>, url: &str, write: &mut dyn FnMut()) -> bool {
+    if url.ends_with(nexus_core::nexus::account::LIST_DEVICES) {
+        wait_for_devices_grant_for_tests();
+    }
+    let mut machine = machine();
+    let now = live::now_ms();
+    sample_boundaries(&mut machine, now);
+    let allowed = !OFFLINE.load(Ordering::SeqCst) && !QUITTING.load(Ordering::SeqCst)
+        && app_request.is_none_or(|request| app_calls::waiting(request, |scope| {
+            machine.client.app_session().is_some_and(|session| session.scope == scope)
+                && machine.client.line_supported()
+        }))
+        && machine.client.grant_ask(id, now);
+    if allowed {
+        write();
+    }
+    allowed
+}
+
+/// What the ask thread does with how its ask ended: tells core, and nothing more (L1). **It
+/// never completes, demotes or replaces an app call's result**: an ask not sent, refused at the
+/// write, or whose answer is not wanted any more is settled by core in the step it is told of
+/// (or already was, in the step that retired it); the effect worker hands on what core gave.
+fn ask_ended(id: u64, app_request: Option<u64>, url: String, answer: call::Answer, sent: super::clock::Point, received: super::clock::Point) {
+    match answer {
+        Ok(call::Reply { status, body, server_ms, backend }) => {
+            if !ask_active(id) {
+                note(format_args!("ask {id} answer dropped"));
+                tell(Happened::AskCancelled { ask: id });
+                return;
+            }
+            if let Some(request) = app_request {
+                let clock = server_ms.and_then(|ms| super::clock::Observation::measure(ms, sent, received));
+                app_calls::stage(request, status, &body, clock);
+            }
+            let hello = request_hello(&url, status, &body);
+            let current = told(Happened::Answered { ask: id, status, body: AnswerBody::new(body.to_vec()).with_backend(backend) }).unwrap_or(false);
+            if current && url.ends_with(proto::HELLO) {
+                super::hold_result_for_tests(hello.is_some());
+                window_now(move || {
+                    super::observed_check(&url, Some(hello.is_some()));
+                    if let Some(hello) = hello
+                        && let Some(origin) = url.strip_suffix(proto::HELLO)
+                    {
+                        crate::diagnostics::publish_hello(origin, &hello);
+                    }
+                });
+            }
+        }
+        Err(call::Unsent::Refused) => {
+            REFUSED_AT_SEND.fetch_add(1, Ordering::SeqCst);
+            note(format_args!("ask {id} refused at the send"));
+            // C61, L1: core held the call again for its check, or settles it in this step
+            // (its re-holds spent, or refused for good): never ended here.
+            tell(Happened::AskCancelled { ask: id });
+        }
+        Err(call::Unsent::Failed(how)) => {
+            if registered(id, app_request) {
+                let current = told(Happened::Failed { ask: id, failure: Failure { how, inside: None, permission: None } }).unwrap_or(false);
+                if current && url.ends_with(proto::HELLO) {
+                    window_now(move || super::observed_check(&url, None));
+                }
+            } else {
+                tell(Happened::AskCancelled { ask: id });
+            }
+        }
     }
 }
 
@@ -2584,7 +2605,7 @@ mod tests {
     fn the_lists_reach_the_worker_in_the_order_of_their_steps() {
         let (_one, dir, _paths) = profile("order");
         let (sender, jobs) = mpsc::channel();
-        assert!(WORKER.set(Mutex::new(sender)).is_ok(), "no other test installs the worker");
+        *WORKER.lock().unwrap() = Some(sender);
         let threads: Vec<_> = (0..8)
             .map(|thread| {
                 std::thread::spawn(move || {
@@ -2611,6 +2632,7 @@ mod tests {
             panic!("expected a queued hello answer");
         };
         assert!(hello.dos.is_empty() && hello.line.is_empty() && hello.made > *made.last().unwrap());
+        *WORKER.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2708,6 +2730,193 @@ mod tests {
         assert!(!ends_session(&[Do::Keep(Keep::Saved(seen))], &record), "the same session kept again");
         assert!(!ends_session(&[Do::Hand(Hand::NoLogin { generation: 1 })], &record), "the player's alone");
         assert!(!ends_session(&[Do::Forget(Forget::Saved)], &SignedIn::default()), "nothing published");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// C61 (L1, L2): the window's own interleavings, run with the real machine, the real
+    /// ask-thread steps (`grant_then`, `ask_ended`, `told`), the real caller (`app_calls::post`)
+    /// and the effect worker's hand-on (`app_calls::finish`, as `run` does it), held back where a
+    /// slow window or journal step would hold it. Nothing goes to the network.
+    use nexus_core::nexus::requests::TransportError;
+    use crate::app_nexus_calls;
+
+    struct CallsRig {
+        jobs: Receiver<Job>,
+    }
+
+    const ORIGIN: &str = "https://nexus.example.org";
+
+    impl CallsRig {
+        fn start() -> CallsRig {
+            let (sender, jobs) = mpsc::channel();
+            *WORKER.lock().unwrap() = Some(sender);
+            let app = App { version: Version::parse("0.41.0").unwrap(), kind: DeviceKind::Pc, device_name: crate::config::device_name("") };
+            let mut saved = saved();
+            saved.notice = None;
+            let kept = Kept {
+                device_secret: Some(DeviceKey { secret: DeviceSecret::from_bytes([42; 32]), backend_id: Some("5c".repeat(16)) }),
+                saved: Some(saved),
+                ..Kept::default()
+            };
+            let out = {
+                let mut machine = machine();
+                // A machine of its own: nothing an earlier test confirmed or kept carries over.
+                machine.client = Client::default();
+                machine.epoch += 1;
+                machine.started = true;
+                machine.started_at = None;
+                machine.asks.clear();
+                machine.app = Some(app.clone());
+                machine.client.start_with_line_at(app, kept, live::now_ms(), &given()).things
+            };
+            let rig = CallsRig { jobs };
+            let hello = out.iter().find_map(|thing| match thing {
+                Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+                _ => None,
+            }).unwrap_or_else(|| panic!("the start's check: {out:?}"));
+            rig.answer_hello(hello);
+            assert!(machine().client.app_session().is_some_and(|session| session.verified), "signed in and checked");
+            rig.take();
+            rig
+        }
+
+        /// What the steps since gave the worker: the asks, and the results core gave.
+        fn take(&self) -> (Vec<Ask>, Vec<(u64, core::AppResult)>) {
+            let (mut asks, mut results) = (Vec::new(), Vec::new());
+            while let Ok(job) = self.jobs.recv_timeout(Duration::from_millis(200)) {
+                if let Job::Batch(batch) = job {
+                    for thing in batch.dos {
+                        match thing {
+                            Do::Ask(ask) => asks.push(ask),
+                            Do::AppResult { request, result } => results.push((request, result)),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            (asks, results)
+        }
+
+        fn answer_hello(&self, ask: u64) {
+            let hello = proto::Hello::new(Version::parse("0.2.0").unwrap(), proto::BackendId::from_hex(&"5c".repeat(16)).unwrap(), proto::SPEAKS, &["accounts"]).unwrap();
+            let reply = call::Reply { status: 200, body: Zeroizing::new(hello.to_json().into_bytes()), server_ms: None, backend: None };
+            let now = super::super::clock::Point::now();
+            ask_ended(ask, None, format!("{ORIGIN}{}", proto::HELLO), Ok(reply), now, now);
+        }
+
+        /// The caller's own thread, as a screen's call: its result, when it comes.
+        fn call(&self) -> (Receiver<Result<u16, TransportError>>, Ask) {
+            let context = app_nexus_calls::Context::from(machine().client.app_session().unwrap());
+            let body = account::encode(&nexus_core::nexus::events::StatsRequest::summary(context.head())).unwrap();
+            let (done, result) = mpsc::channel();
+            std::thread::spawn(move || {
+                let answer = app_calls::post(context, nexus_core::nexus::events::STATS_PATH, body.bytes(), None);
+                let _ = done.send(answer.map(|timed| timed.reply.status));
+            });
+            let ask = self.take().0.into_iter().find(|ask| ask.app_request.is_some()).expect("the call's ask");
+            (result, ask)
+        }
+
+        /// The worker hands on what core gave, as `run` does.
+        fn deliver(results: &[(u64, core::AppResult)]) {
+            for &(request, result) in results {
+                app_calls::finish(request, result);
+            }
+        }
+    }
+
+    /// What `told` does, on a thread of its own: it must come back (L1: nothing under the
+    /// machine's lock waits on it).
+    fn told_within(event: Happened) {
+        let (done, back) = mpsc::channel();
+        std::thread::spawn(move || {
+            told(event);
+            let _ = done.send(());
+        });
+        assert!(back.recv_timeout(Duration::from_secs(5)).is_ok(), "told never came back: the machine's lock is held by a wait on itself");
+    }
+
+    /// Red before this round: MUST 6, a late answer reaching `told` after a sign-out retired its
+    /// ask, with the worker yet to hand on core's result, ended the call under the machine's lock
+    /// and that took the lock again (a deadlock). MUST 9: a result core had decided (the server's
+    /// answer, checked) was turned into "stopped" when the account was signed out of before the
+    /// worker handed it on. Now: no deadlock, and each caller gets exactly what core gave.
+    #[test]
+    fn a_late_answer_never_deadlocks_and_a_decided_result_reaches_its_caller_as_decided() {
+        let (_one, dir, _paths) = profile("calls-late");
+        // MUST 6.
+        let rig = CallsRig::start();
+        let (result, ask) = rig.call();
+        let request = ask.app_request.unwrap();
+        assert!(grant_then(ask.id, Some(request), &ask.url, &mut || {}), "written");
+        tell(Happened::Pressed(Press::SignOut));
+        let (_, given) = rig.take();
+        let decided = given.iter().find(|(asked, _)| *asked == request).map(|(_, result)| *result).expect("core settles the call it retired");
+        // The transport passed its last check before the sign-out; its answer reaches `told` now.
+        app_calls::stage(request, 200, b"{}", None);
+        told_within(Happened::Answered { ask: ask.id, status: 200, body: AnswerBody::new(b"{}".to_vec()) });
+        CallsRig::deliver(&given);
+        let answer = result.recv_timeout(Duration::from_secs(5)).expect("the caller is answered");
+        assert_eq!(answer.unwrap_err(), if decided == core::AppResult::Stopped { TransportError::Stopped } else { TransportError::Unreachable });
+        assert_eq!(machine().client.app_call_result(request), None, "taken: core forgot it");
+
+        // MUST 9: decided, then signed out of before the worker hands it on.
+        let rig = CallsRig::start();
+        let (result, ask) = rig.call();
+        let request = ask.app_request.unwrap();
+        assert!(grant_then(ask.id, Some(request), &ask.url, &mut || {}));
+        let refused = account::Reply::<serde_json::Value>::Refused(account::Refusal::NotAllowed(account::NotAllowed::Denied));
+        let (status, body) = (refused.status(), serde_json::to_vec(&refused).unwrap());
+        let now = super::super::clock::Point::now();
+        ask_ended(ask.id, Some(request), ask.url.clone(), Ok(call::Reply { status, body: Zeroizing::new(body), server_ms: None, backend: None }), now, now);
+        let (_, mut given) = rig.take();
+        assert_eq!(given, vec![(request, core::AppResult::Checked)], "core took the server's answer");
+        tell(Happened::Pressed(Press::SignOut));
+        given.extend(rig.take().1);
+        CallsRig::deliver(&given);
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(status), "delivered as decided, for the account it was decided for");
+        *WORKER.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Red before this round: MUST 5, a write refused after its re-holds were spent: core said
+    /// "not reached" (`cancel_ask`), and the ask thread then ended the call "stopped" itself,
+    /// winning the caller's slot before the worker handed on core's word. Now the ask thread
+    /// only tells core: the caller gets core's own result.
+    #[test]
+    fn a_write_refused_with_no_re_holds_left_ends_with_cores_own_result() {
+        let (_one, dir, _paths) = profile("calls-refused");
+        let rig = CallsRig::start();
+        let (result, mut ask) = rig.call();
+        let request = ask.app_request.unwrap();
+        for round in 0..=core::REHOLD_MAX {
+            tell(Happened::TransportChanged);
+            assert!(!grant_then(ask.id, Some(request), &ask.url, &mut || {}), "round {round}: refused: the epoch moved");
+            let now = super::super::clock::Point::now();
+            ask_ended(ask.id, Some(request), ask.url.clone(), Err(call::Unsent::Refused), now, now);
+            if round == core::REHOLD_MAX {
+                break;
+            }
+            // Held again for its check: the check, answered as ours, sends it again.
+            let started = Instant::now();
+            let (mut asks, mut given) = rig.take();
+            while !asks.iter().any(|ask| ask.url.ends_with(proto::HELLO)) {
+                assert!(started.elapsed() < Duration::from_secs(10), "round {round}: the check is asked");
+                tell(Happened::Wake);
+                let (more, results) = rig.take();
+                asks.extend(more);
+                given.extend(results);
+            }
+            assert!(given.is_empty(), "round {round}: nothing said while held: {given:?}");
+            let hello = asks.iter().find(|ask| ask.url.ends_with(proto::HELLO)).unwrap().id;
+            rig.answer_hello(hello);
+            ask = rig.take().0.into_iter().find(|asked| asked.app_request == Some(request)).expect("sent again under a new number");
+        }
+        let (_, given) = rig.take();
+        assert_eq!(given, vec![(request, core::AppResult::Unreachable)], "core's own word for a call never written");
+        CallsRig::deliver(&given);
+        assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), Err(TransportError::Unreachable));
+        *WORKER.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
