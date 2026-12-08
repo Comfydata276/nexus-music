@@ -52,6 +52,8 @@ def main(argv=None):
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end (for looking)")
     parser.add_argument("--only", default="", help="only these checks of the set, in the set's order (L13,L14,L16)")
     parser.add_argument("--repeat", type=int, default=1, help="run the chosen checks this many times (rows #2, #3...)")
+    parser.add_argument("--seed", type=Path, help="start the Windows copy from a copy of this kept profile from "
+                        "before the backend (its config/ and data/; its music server renamed as the rig's)")
     args = parser.parse_args(argv)
     only = {c.strip() for c in args.only.split(",") if c.strip()}
 
@@ -196,6 +198,8 @@ def preflight(args, run, use_phone):
     missing = []
     if not args.windows.is_file():
         missing.append(f"the Windows exe: no such file {args.windows}")
+    if args.seed and not (args.seed / "config" / "settings.json").is_file():
+        missing.append(f"the kept profile: {args.seed} has no config/settings.json")
     if use_phone and args.apk and not args.apk.is_file():
         missing.append(f"the phone APK: no such file {args.apk}")
     phone_walks = args.phone_repo / "walks" if str(args.phone_repo) not in ("", ".") else None
@@ -248,7 +252,7 @@ def bring_up(w, run, args, use_phone, out):
         w.gate("car-library", lambda: setattr(w, "car_library", rig.car_library(run)))
     put_in(w, args, "start")                    # after rig.up, which makes the controls afresh
 
-    w.pc = Windows(run, args.windows)
+    w.pc = Windows(run, args.windows, seed=args.seed)
     started = time.monotonic()
     if w.gate("pc-start", lambda: w.pc.start(say=say)):
         w.gates["pc-start-seen"] = f"the window drew {time.monotonic() - started:.1f} s after the container started"

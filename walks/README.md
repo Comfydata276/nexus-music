@@ -66,6 +66,7 @@ and starts nothing.
 | `--keep` | leave everything running for a look; `walks/run --down` clears it |
 | `--only <ids>` | only these checks of the set, in its order (`--only L13,L14,L15,L16`) |
 | `--repeat <n>` | the chosen checks n times over (rows `L16#2`, `L16#3`, ...) |
+| `--seed <dir>` | start the Windows copy from a copy of a kept profile from before the backend (its `config/` and `data/`, its music server renamed as the rig's, its theme left out), e.g. `~/.cache/nexus-music-android/walk-kept/home-A` (0.40.4); signing in carries it over. Used by the deeds set's F1 |
 
 Environment: `NEXUS_SLICE` (names: containers `nexus-<slice>-*`, units `nexus-<slice>-*`,
 emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, default

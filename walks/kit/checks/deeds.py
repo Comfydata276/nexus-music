@@ -34,6 +34,10 @@ round's question on the old build, where D3 found none after D2).
   signed out (H2: a made-up phone signed in through the API), sign out and in again (H3), and the
   password changed (H4: last, since the password then differs). Run them by themselves
   (`--only H0,H1,H2,H3,H4`).
+- F1 (last fixes): a delete with the server healthy clears Recently played, its file and the play
+  log at once; one more song; quit and start again: only that song is there. Run it alone
+  (`--only F1`), once with `--seed <kept 0.40.x profile>` (carried over by signing in) and once
+  without (a fresh profile).
 
 All but H0 to H4 go through the deeds stand-in (`standins/deeds.py`), put before the backend for
 this set only. Verdicts come from what the app cannot fake by drawing: the backend's own record of the
@@ -205,7 +209,9 @@ def deeds_checks(w):
         button = on_account(("Delete history…", "Delete history...", "Delete history"), "Delete history")
         pc.click(button, "Delete history…")
         # First "Delete your listening history?" with its own Delete history, then the password.
-        title = until(lambda: pc.words("Delete your listening"), 6, 0.5)   # ("history?": the "?" stays on the word)
+        # ("history?": the "?" stays on the word.) Read whole, or in the middle at twice the size
+        # when the whole screen's reading misses the dialog's words (seen over a playing page).
+        title = until(lambda: pc.words("Delete your listening") or "Delete your listening" in screen_text(), 15, 0.5)
         if not title:
             raise NotRun("no \"Delete your listening history?\" after Delete history…")
         time.sleep(0.5)
@@ -213,7 +219,7 @@ def deeds_checks(w):
         # with the keyboard (a danger prompt: Tab selects Delete history, Return presses it).
         pc.key("Tab", "the confirmation: select Delete history")
         pc.key("Return", "the confirmation: Delete history")
-        if not until(lambda: password_open(), 6, 0.5):
+        if not until(lambda: password_open(), 15, 0.5):
             raise NotRun("the password dialog did not open")
         field = pc.words("Nexus password")
         if field:
@@ -460,11 +466,144 @@ def deeds_checks(w):
                 seen += f"rows on the server {arrived_at - back:.1f} s after it was reachable again"
                 if arrived_at - back > 35:
                     raise Fail(seen + " (more than about half a minute)")
+                # F2: while they wait the rows ask the check themselves, at most every 15 s; a
+                # stretch with none (left to other work's checks) is a fault, whatever the arrival.
+                waited = arrived_at - paged_at
+                points = [0.0] + [c for c in checks if c <= waited] + [waited]
+                slow = [round(b - a, 1) for a, b in zip(points, points[1:]) if b - a > 20]
+                if slow:
+                    raise Fail(seen + f"; {slow} s with no check while the rows waited (they ask at most every 15 s)")
                 return seen + (f"; gaps between checks {gaps} s" if gaps else "")
             finally:
                 clear_controls()
                 route(False)
         return check
+
+    # -- F1: a delete clears everything of the history in hand ---------------------------
+    PANEL = (830, 60, 1280, 700)   # the queue panel, right of the page
+
+    def delete_clears_in_hand():
+        """F1: the profile as it is (one carried over from before the backend with `--seed`, or a
+        fresh one): three songs, a delete with the right password on a healthy server, then
+        "deleted" said, Recently played empty at once and its file too; one more song; quit and
+        start again: only that song, on screen and in the files."""
+        import json
+        folder = w.out / "evidence" / "F1"
+        folder.mkdir(parents=True, exist_ok=True)
+        config = pc.home / "profile" / "config"
+        decision = config / "nexus-legacy.json"
+        carried = decision.exists() and bool(json.loads(decision.read_text()).get("carried_to"))
+        kept = config / "history.json" if carried else next(iter(sorted(config.glob("history-nexus-*.json"))), None)
+
+        def history_file():
+            path = kept if kept is not None else next(iter(sorted(config.glob("history-nexus-*.json"))), None)
+            if path is None or not path.exists():
+                return path, []
+            try:
+                return path, json.loads(path.read_text())
+            except ValueError:
+                return path, None
+
+        def logs():
+            return {p.name: p.read_text(errors="replace") for p in sorted(config.glob("plays*")) if p.is_file()}
+
+        def recently_played():
+            tab = pc.words("Recently played", box=PANEL)
+            if tab:
+                pc.click(tab, "Recently played")
+                time.sleep(1)
+            return tab
+
+        # A notice that came after the sign-in's (a carried-over profile's start is longer) is
+        # answered first: while it is open the window takes no shortcuts.
+        settle = time.monotonic() + 15
+        while time.monotonic() < settle:
+            if not pc.accept_notice():
+                time.sleep(1)
+        # Over a carried-over profile's page the notice's words are not read at all (grey on the
+        # dimmed page): its OK, where `accept_notice` would press it, is pressed once regardless.
+        # With no notice open it lands on a Home card, which the search below leaves.
+        pc.click((775, 573), "the first notice's OK, if it is open (its words not read)")
+        time.sleep(2)
+        # Then the recap notice, accepted as the kit's sign-in accepts it (its Accept at the right
+        # of the 680 px box, its place on this window).
+        if not pc.accept_notice():
+            pc.click((848, 536), "the recap notice's Accept, if it is open (its words not read)")
+        time.sleep(2)
+        pc.key("Escape")
+        pc.open_album("Long Hours")
+        pc.play_row("Hour One")
+        if not until(lambda: pc.sounding(1), 15):
+            raise NotRun("no sound 15 s after a double-click on Hour One")
+        for _ in range(2):
+            time.sleep(4)
+            pc.key("ctrl+Right", "next song")
+        played = until(lambda: (h := history_file()[1]) and sum(e["song"]["title"].startswith("Hour") for e in h) >= 3 and h, 20, 1)
+        if not played:
+            raise NotRun(f"three songs were not in Recently played's file 20 s on: {history_file()}")
+        if not until(lambda: rows() > 0, 60, 2):
+            raise NotRun("no listening rows on the server 60 s after the songs")
+        path, before = history_file()
+        old = {e["song"]["id"]: e["song"]["title"] for e in before}
+        for log_text in logs().values():
+            for line in log_text.splitlines():
+                try:
+                    old.setdefault(json.loads(line)[0], "")
+                except (ValueError, IndexError, TypeError):
+                    pass
+        recently_played()
+        pc.shot(folder / "1-before.png")
+        shown_before = [title for title in set(old.values()) if title and pc.words(title, box=PANEL)]
+        seen = (f"{'carried over (' + path.name + ')' if carried else 'fresh (' + (path.name if path else '?') + ')'}; "
+                f"{len(before)} in Recently played's file before, {len(old)} song ids in hand in all, "
+                f"panel showing {len(shown_before)} of their titles; ")
+
+        life_before = life()
+        open_delete()
+        pc.key("Return", "Delete history")
+        what, words, took = said(45)
+        pc.shot(folder / "2-said.png")
+        close_dialog()
+        _, right_after = history_file()
+        recently_played()
+        pc.shot(folder / "3-recently-played.png")
+        still = [title for title in set(old.values()) if title and pc.words(title, box=PANEL)]
+        seen += (f"life {life_before} → {life()}; the app: {what} {took:.1f} s after the press; "
+                 f"at once: file {len(right_after or [])}, panel shows {still or 'none of them'}; ")
+        if what != "done":
+            raise Fail("the delete was not said done: " + seen + repr(words[:100]))
+        if right_after or still:
+            raise Fail("the history in hand was not cleared at once: " + seen)
+
+        pc.key("ctrl+Right", "one more song")
+        new = until(lambda: (h := history_file()[1]) and h[0]["song"]["id"] not in old and h, 20, 1)
+        if not new:
+            raise Fail(seen + f"no new song in Recently played's file 20 s after one more: {history_file()[1]}")
+        new_id, new_title = new[0]["song"]["id"], new[0]["song"]["title"]
+        time.sleep(3)
+        pc.shot(folder / "4-one-more.png")
+        pc.close()
+        pc.start(keep_home=True)
+        if not until(lambda: pc.words("Albums"), 60, 1):
+            raise NotRun(seen + "after starting again the app did not reach the library (sign-in not kept?)")
+        time.sleep(3)
+        recently_played()
+        pc.shot(folder / "5-started-again.png")
+        _, after = history_file()
+        ids = [e["song"]["id"] for e in (after or [])]
+        in_logs = {name: [i for i in old if i in text] for name, text in logs().items()}
+        old_logged = {name: found for name, found in in_logs.items() if found}
+        new_logged = [name for name, text in logs().items() if new_id in text]
+        shown_old = [title for title in set(old.values()) if title and title != new_title and pc.words(title, box=PANEL)]
+        bar = pc.words(new_title)
+        # (The play log takes a song once it counts as played, not as it starts: a few seconds of
+        # it may not be there. The song now in the player bar is not listed under Recently played.)
+        seen += (f"one more: {new_title}; started again: file {ids}, play log has it in {new_logged or 'none'} "
+                 f"(not yet counted as played), old ids in logs {old_logged or 'none'}; panel shows old "
+                 f"{shown_old or 'none'}; {new_title} on screen at {bar}")
+        if ids != [new_id] or old_logged or shown_old or not bar:
+            raise Fail(seen)
+        return seen
 
     # -- the deeds with the server healthy (H0 to H4) -------------------------------------
     def query(sql, *params):
@@ -637,6 +776,8 @@ def deeds_checks(w):
              rows_after_a_proxy_page("D8", 0)),
             ("D9", "Windows: rows answered with a proxy's JSON 404, the server away 20 s, nothing touched, arrive",
              ["pc"], rows_after_a_proxy_page("D9", 20, "rows-away-json")),
+            ("F1", "Windows: a delete clears the history in hand at once; one more song, start again: only it", ["pc"],
+             delete_clears_in_hand),
             ("H0", "Windows: the recap notice's Accept at sign-in, server healthy", ["pc"], accepted_at_sign_in),
             ("H1", "Windows: a delete that works, server healthy", ["pc"], delete_that_works),
             ("H2", "Windows: another device signed out, server healthy", ["pc"], other_device_signed_out),
