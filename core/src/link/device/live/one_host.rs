@@ -946,9 +946,15 @@ impl LiveDevice {
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::ViewUnavailable, true);
             return vec![LiveEffect::Say(words::LOOKING_FOR_IT.into())];
         };
-        let say = matches!(command, Command::Adopt(_) | Command::AdoptPaused(_)).then(|| LiveEffect::Say(words::moving(&name)));
+        let giving = matches!(command, Command::Adopt(_) | Command::AdoptPaused(_));
+        let say = giving.then(|| LiveEffect::Say(words::moving(&name)));
         match self.stage(target, LiveAsk::Do { command, against }, nonce, Purpose::Command(name.clone()), turn) {
             Ok((_, send)) => {
+                // This device's own music, given away: the stop the words then bring is its own
+                // move, not a race lost (C62).
+                if giving && let Some(rule) = self.host_rule_mut() {
+                    rule.gave();
+                }
                 // The row shows a move under way until the word names it, the move is refused
                 // or lost, or its time runs out (3.1).
                 if let Some(side) = self.host.as_ref() {

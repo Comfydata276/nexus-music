@@ -290,6 +290,8 @@ struct Dev {
     rule_owed: Option<u64>,
     /// Set only by this device's own local Pause, cleared by its next transport press.
     local_pause_at: Option<u64>,
+    /// C62: the activation whose music this device gave to another itself (a give sent).
+    gave: Option<Act>,
     /// C52: what this device's surface shows of the host's player, as last painted.
     painted: Option<RemoteView>,
     /// C52: this device's run of presses to each peer, in the person's order (core keeps it per peer).
@@ -507,6 +509,7 @@ impl World {
                 beaten_by: None,
                 rule_owed: None,
                 local_pause_at: None,
+                gave: None,
                 painted: None,
                 runs: Vec::new(),
                 other_act_at: 0,
@@ -1597,7 +1600,22 @@ impl World {
                 self.sync(i);
                 if let Some(act) = self.devs[i].player.stop_act.take() {
                     let latest = self.latest_claims(i);
-                    self.call(i, |device, _| device.host_stopped(act, true, &latest).map(|(_, effects)| effects).unwrap_or_default());
+                    let mut told = None;
+                    self.call(i, |device, _| {
+                        let stopped = device.host_stopped(act, true, &latest);
+                        told = stopped.as_ref().map(|(stop, effects)| (stop.act, stop.lost,
+                            effects.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if said == crate::link::words::MOVED_ELSEWHERE))));
+                        stopped.map(|(_, effects)| effects).unwrap_or_default()
+                    });
+                    // C62: "Playback has moved to another device." is said exactly for a stop
+                    // core judged lost, and never for music this device gave away itself.
+                    if let Some((stopped, lost, said)) = told {
+                        if lost != said {
+                            self.press_fault.get_or_insert_with(|| format!("C62: device {i}'s stop of {stopped:?}: lost {lost}, said {said}"));
+                        } else if said && self.devs[i].gave == Some(stopped) {
+                            self.press_fault.get_or_insert_with(|| format!("C62: device {i} said its music moved after giving {stopped:?} away itself"));
+                        }
+                    }
                 }
                 self.stopped_by_word(i, winner, was_stalled);
             }
@@ -1729,7 +1747,16 @@ impl World {
                 } else {
                     self.cancel();
                 }
-                self.call(i, |device, turn| device.choose(target, false, nonce, turn));
+                let playing = self.rule(i).and_then(|rule| rule.act());
+                let mut sent = false;
+                self.call(i, |device, turn| {
+                    let effects = device.choose(target, false, nonce, turn);
+                    sent = effects.iter().any(|effect| matches!(effect, LiveEffect::Send { .. }));
+                    effects
+                });
+                if giving && sent {
+                    self.devs[i].gave = playing;
+                }
                 self.unsent_move(i, nonce);
             }
             CarOn(i) | CarOff(i) => {
