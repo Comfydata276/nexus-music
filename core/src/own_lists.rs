@@ -26,7 +26,7 @@
 //! Where a like goes in Liked songs and where the scroll place goes when a list changes under
 //! it are here too ([`like_edit`], [`kept_place`]), so every app does them the same way.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// A list read less than this long ago is not asked for again at once on opening it, or when
@@ -70,6 +70,11 @@ pub enum Moment {
     /// The list the queue plays from, not on screen, has changed on the server (the side bar's
     /// reading says so): read for the queue to follow, in a shown window only.
     Playing,
+    /// A heart is drawn that only Liked songs can tell (a song followed from another device
+    /// carries no like): Liked songs is read in a shown window if it has not been read, and
+    /// then at most every 30 s while such a heart is drawn (B1). Kept, not drawn unless on
+    /// screen.
+    Hearts,
 }
 
 /// How things stand around the list at that moment.
@@ -251,6 +256,7 @@ impl Lists {
                 _ => false,
             },
             Moment::Playing => seen.window_shown,
+            Moment::Hearts => seen.window_shown && age.is_none_or(|age| age >= LOOK_EVERY_MS),
             _ if !seen.on_screen || !seen.window_shown => false,
             Moment::Opened | Moment::Front => {
                 let fresh = age.is_some_and(|age| age < FRESH_MS);
@@ -655,27 +661,73 @@ pub fn kept_place<S: AsRef<str>>(old: &[S], new: &[S], first: usize) -> Option<u
 /// The places in `ids` of the songs in `chosen`, for a selection to follow its songs when the
 /// list changes under it. A song in the list twice keeps the copies chosen, counted from the
 /// top.
+/// (One pass over the list: a large selection in a long list stays quick, B6.)
 pub fn places_of<S: AsRef<str>>(ids: &[S], chosen: &[(String, usize)]) -> Vec<usize> {
-    let mut places = Vec::new();
-    for (id, nth) in chosen {
-        if let Some((at, _)) = ids.iter().enumerate().filter(|(_, other)| other.as_ref() == id).nth(*nth) {
-            places.push(at);
+    if chosen.is_empty() {
+        return Vec::new();
+    }
+    let wanted: HashSet<&str> = chosen.iter().map(|(id, _)| id.as_str()).collect();
+    let mut copies: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (at, id) in ids.iter().enumerate() {
+        if let Some(&id) = wanted.get(id.as_ref()) {
+            copies.entry(id).or_default().push(at);
         }
     }
+    let mut places: Vec<usize> =
+        chosen.iter().filter_map(|(id, nth)| copies.get(id.as_str()).and_then(|at| at.get(*nth)).copied()).collect();
     places.sort_unstable();
     places.dedup();
     places
 }
 
 /// The songs at `rows` of `ids`, as [`places_of`] takes them: each id with which copy it is.
+/// (One pass over the list, B6.)
 pub fn chosen_at<S: AsRef<str>>(ids: &[S], rows: impl IntoIterator<Item = usize>) -> Vec<(String, usize)> {
-    rows.into_iter()
-        .filter_map(|row| {
-            let id = ids.get(row)?.as_ref();
-            let nth = ids[..row].iter().filter(|other| other.as_ref() == id).count();
-            Some((id.to_string(), nth))
+    let rows: Vec<usize> = rows.into_iter().filter(|&row| row < ids.len()).collect();
+    let Some(&last) = rows.iter().max() else { return Vec::new() };
+    // Which copy of its song each row is, counted from the top.
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let nth: Vec<usize> = ids[..=last]
+        .iter()
+        .map(|id| {
+            let count = seen.entry(id.as_ref()).or_default();
+            *count += 1;
+            *count - 1
         })
-        .collect()
+        .collect();
+    rows.into_iter().map(|row| (ids[row].as_ref().to_string(), nth[row])).collect()
+}
+
+/// The height of a song's row on a list page (ui/pages.slint, `TrackListPage.row-height`).
+pub const ROW_HEIGHT: f32 = 56.0;
+/// The play and filter controls, stuck to the top of a list page once its cover has scrolled
+/// away (ui/pages.slint: the bar is 72 px).
+pub const BAR_HEIGHT: f32 = 72.0;
+/// What lies between the cover and the first row (ui/pages.slint: `header-height` is the
+/// cover's height + 72 + 36 + 8): the controls' room, the column heads and a gap.
+pub const HEADER_TAIL: f32 = 72.0 + 36.0 + 8.0;
+
+/// The first row the person can see on a list page scrolled down by `scrolled`, whose rows
+/// start at `rows_top`: the first not wholly under the controls, which stick to the top once
+/// the cover has scrolled away (B5). None while the view is above the rows.
+pub fn first_visible_row(scrolled: f32, rows_top: f32) -> Option<usize> {
+    let stuck = scrolled > rows_top - HEADER_TAIL;
+    let top = scrolled + if stuck { BAR_HEIGHT } else { 0.0 };
+    let below = top - rows_top;
+    (below > 0.0).then(|| (below / ROW_HEIGHT).floor() as usize)
+}
+
+/// The playlists the side bar listed before and lists no longer (deleted elsewhere, or no
+/// longer shared with this account): their pages and copies are retired (B4).
+pub fn retired_playlists<S: AsRef<str>>(before: &[S], now: &[S]) -> Vec<String> {
+    let now: HashSet<&str> = now.iter().map(AsRef::as_ref).collect();
+    before.iter().map(AsRef::as_ref).filter(|id| !now.contains(id)).map(str::to_string).collect()
+}
+
+/// A playlist read whole says another name or count of songs than the side bar lists: the side
+/// bar is to follow it (B4).
+pub fn listing_differs(listed: Option<(&str, usize)>, read: (&str, usize)) -> bool {
+    listed.is_some_and(|listed| listed != read)
 }
 
 #[cfg(test)]

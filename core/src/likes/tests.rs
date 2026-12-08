@@ -208,3 +208,111 @@ fn songs_are_kept_apart() {
     likes.result("birch", birch, Outcome::Done);
     assert!(likes.pending("alder") && !likes.pending("birch"));
 }
+
+#[test]
+fn the_heart_is_the_own_press_then_what_the_server_said_then_its_liked_songs_then_the_songs_word() {
+    let mut likes = Likes::new();
+    // Before Liked songs is known: the song's own word (a followed song has none: not known).
+    assert!(likes.liked("alder", true));
+    assert!(!likes.liked("alder", false));
+    assert_eq!(likes.liked_known("alder"), None);
+    // Liked songs taken: it decides, whatever an older page of the song said.
+    assert!(likes.took_list(["birch"]));
+    assert!(!likes.liked("alder", true), "a song page kept from before the reading does not decide");
+    assert!(likes.liked("birch", false), "nor does a followed song that carries no like");
+    // An own press not yet on the server goes over it.
+    let (write, _) = send(&likes.press("alder", true, false));
+    assert!(likes.liked("alder", false));
+    // Taken by the server: the heart stays, with nothing pending.
+    assert_eq!(likes.result("alder", write, Outcome::Done), vec![Act::Settled { id: "alder".into(), liked: true }]);
+    assert!(!likes.pending("alder") && likes.liked("alder", false));
+    // Unliked elsewhere: the next reading says so, and the heart follows (nothing of this PC's
+    // holds it on).
+    assert!(likes.took_list(["birch"]), "the reading differs from what was heard");
+    assert!(!likes.liked("alder", true));
+    // The same reading again changes no heart.
+    assert!(!likes.took_list(["birch"]));
+}
+
+#[test]
+fn a_refused_or_read_back_write_leaves_the_heart_as_the_server_has_it() {
+    let mut likes = Likes::new();
+    likes.took_list(["alder"]);
+    let (write, _) = send(&likes.press("alder", false, false));
+    likes.result("alder", write, Outcome::Refused);
+    assert!(likes.liked("alder", false), "a refused unlike: still liked on the server");
+    // A write whose result was not known, read back: the server's word is taken.
+    let (write, _) = send(&likes.press("cedar", true, false));
+    let check = match likes.result("cedar", write, Outcome::Unknown).as_slice() {
+        [.., Act::Check { check, .. }] => *check,
+        other => panic!("expected a read-back, got {other:?}"),
+    };
+    likes.checked("cedar", check, Some(true));
+    assert!(!likes.pending("cedar") && likes.liked("cedar", false));
+    // With no reading of Liked songs known, what was heard still decides.
+    let mut fresh = Likes::new();
+    let (write, _) = send(&fresh.press("alder", true, false));
+    fresh.result("alder", write, Outcome::Done);
+    assert_eq!(fresh.liked_known("alder"), Some(true));
+}
+
+#[test]
+fn a_kept_copy_stands_for_liked_songs_only_until_a_reading_is_taken() {
+    let mut likes = Likes::new();
+    assert!(likes.took_kept(["alder"]));
+    assert_eq!(likes.liked_known("alder"), Some(true));
+    likes.took_list(["birch"]);
+    assert!(!likes.took_kept(["alder"]), "an older kept copy never goes over a reading");
+    assert_eq!(likes.liked_known("alder"), Some(false));
+}
+
+#[test]
+fn another_accounts_turn_knows_no_liked_songs() {
+    let mut likes = Likes::new();
+    likes.took_list(["alder"]);
+    likes.forget();
+    assert!(!likes.list_known());
+    assert_eq!(likes.liked_known("alder"), None);
+}
+
+#[test]
+fn a_reading_is_taken_by_what_it_changes_and_says_whether_any_heart_did() {
+    let mut likes = Likes::new();
+    let long: Vec<String> = (0..500).map(|n| format!("song{n}")).collect();
+    assert!(likes.took_list(&long), "the first reading");
+    assert!(!likes.took_list(&long), "the same again");
+    // One liked elsewhere: at the top.
+    let mut one_more = long.clone();
+    one_more.insert(0, "wren".into());
+    assert!(likes.took_list(&one_more));
+    assert_eq!(likes.liked_known("wren"), Some(true));
+    // One unliked from the middle.
+    let mut fewer = one_more.clone();
+    fewer.remove(250);
+    assert!(likes.took_list(&fewer));
+    assert_eq!(likes.liked_known("song249"), Some(false));
+    assert_eq!(likes.liked_known("song248"), Some(true));
+    // Two swapped: the same songs, no heart changed.
+    let mut swapped = fewer.clone();
+    swapped.swap(10, 11);
+    assert!(!likes.took_list(&swapped));
+    // A song in the list twice, one copy taken out: still liked.
+    let mut twice = swapped.clone();
+    twice.push("song5".into());
+    assert!(!likes.took_list(&twice), "a second copy changes no heart");
+    let mut once = twice.clone();
+    once.remove(once.iter().position(|id| id == "song5").unwrap());
+    assert!(!likes.took_list(&once));
+    assert_eq!(likes.liked_known("song5"), Some(true));
+    // Much changed at once: made again, and right.
+    let other: Vec<String> = (0..300).map(|n| format!("other{n}")).collect();
+    assert!(likes.took_list(&other));
+    assert_eq!(likes.liked_known("song5"), Some(false));
+    assert_eq!(likes.liked_known("other7"), Some(true));
+    // Back to the first, after a kept copy on another account's turn.
+    likes.forget();
+    assert!(likes.took_kept(&long));
+    assert!(!likes.took_list(&long), "the kept copy was the list");
+    assert!(likes.took_list(&one_more));
+    assert_eq!(likes.liked_known("wren"), Some(true));
+}

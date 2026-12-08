@@ -1464,7 +1464,8 @@ export component TrackRow inherits Rectangle {
 
                 if !touch.has-hover && !root.current: Text {
                     width: parent.width;
-                    text: root.track.number;
+                    // The song's number on its album, else its place in the list.
+                    text: root.track.number != "" ? root.track.number : "\{root.index + 1}";
                     color: Theme.muted;
                     font-size: 14px;
                     horizontal-alignment: right;

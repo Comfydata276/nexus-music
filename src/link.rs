@@ -704,6 +704,12 @@ impl Controller {
         self.link.steering.get()
     }
 
+    /// Following another device, for the tests of what the player bar shows then.
+    #[cfg(test)]
+    pub(crate) fn set_link_steering(&self, on: bool) {
+        self.link.steering.set(on);
+    }
+
     pub(crate) fn link_controls_remote(&self) -> bool {
         self.link.device.as_ref()
             .and_then(|device| device.borrow().selected_peer())
@@ -1811,6 +1817,10 @@ impl Controller {
             self.sync_playing();
         }
         self.sync_tray();
+        // A followed song's heart: Liked songs is read for it if need be (B1).
+        if track_changed {
+            self.hearts_look();
+        }
         #[cfg(windows)]
         self.media_playing(confirmed_playing, position);
     }

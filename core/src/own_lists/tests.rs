@@ -470,3 +470,55 @@ fn a_ctrl_r_owed_behind_a_failed_reading_is_asked_at_once_and_an_automatic_one_w
     assert!(lists.ask(SIDEBAR, Moment::Changed, wake, IN_VIEW).is_some(), "asked by itself once the back-off allows");
     assert_eq!(lists.owed_wake_ms(SIDEBAR, wake), None);
 }
+
+#[test]
+fn hearts_read_liked_songs_in_a_shown_window_once_then_every_thirty_seconds_at_most() {
+    let mut lists = Lists::new();
+    let off = Seen { on_screen: false, ..IN_VIEW };
+    assert!(lists.ask(L, Moment::Hearts, 0, Seen { window_shown: false, ..off }).is_none());
+    assert!(lists.ask(L, Moment::Hearts, 0, Seen { offline: true, ..off }).is_none());
+    let ticket = lists.ask(L, Moment::Hearts, 0, off).expect("asked, never read");
+    assert!(lists.ask(L, Moment::Hearts, 10, off).is_none(), "one at a time");
+    lists.started(L, ticket, 10);
+    assert!(lists.answered(L, ticket));
+    assert!(lists.ask(L, Moment::Hearts, 20_000, off).is_none(), "read 20 s ago");
+    assert!(lists.ask(L, Moment::Hearts, 31_000, off).is_some(), "30 s on, while such a heart is drawn");
+}
+
+#[test]
+fn the_first_row_in_view_is_the_first_below_the_controls_once_they_stick() {
+    // At 820x560 the cover is about 188 px with its margin: the rows start below it.
+    let rows_top = 188.0 + HEADER_TAIL;
+    assert_eq!(first_visible_row(0.0, rows_top), None);
+    assert_eq!(first_visible_row(150.0, rows_top), None, "not stuck yet, still above the rows");
+    // Stuck: the controls' 72 px hide what lies under them.
+    assert_eq!(first_visible_row(rows_top - BAR_HEIGHT + 1.0, rows_top), Some(0));
+    assert_eq!(first_visible_row(rows_top - BAR_HEIGHT + ROW_HEIGHT * 3.0 + 1.0, rows_top), Some(3));
+    // The view's top alone would say row 4 here: the row behind the controls is not the one seen.
+    assert_eq!(first_visible_row(rows_top + ROW_HEIGHT * 4.0 + 1.0, rows_top), Some(5));
+}
+
+#[test]
+fn places_and_copies_follow_their_songs_in_one_pass() {
+    let ids: Vec<String> = (0..1000).map(|n| format!("s{}", n % 600)).collect();
+    let rows: Vec<usize> = (0..1000).step_by(2).collect();
+    let chosen = chosen_at(&ids, rows.iter().copied());
+    assert_eq!(chosen.len(), 500);
+    assert_eq!(chosen[0], ("s0".to_string(), 0));
+    assert_eq!(chosen[300], ("s0".to_string(), 1), "row 600 is the second copy of s0");
+    assert_eq!(places_of(&ids, &chosen), rows);
+    // A copy no longer there is left out.
+    let fewer: Vec<String> = ids[..700].to_vec();
+    assert_eq!(places_of(&fewer, &chosen).len(), 350);
+    assert!(chosen_at(&ids, [5000]).is_empty(), "a row past the end is no song");
+}
+
+#[test]
+fn a_playlist_no_longer_listed_is_retired_and_a_changed_one_is_followed() {
+    assert_eq!(retired_playlists(&["a", "b", "c"], &["c", "a"]), vec!["b".to_string()]);
+    assert!(retired_playlists::<&str>(&[], &["a"]).is_empty());
+    assert!(listing_differs(Some(("Porch", 3)), ("Porch", 1)));
+    assert!(listing_differs(Some(("Porch", 3)), ("Veranda", 3)));
+    assert!(!listing_differs(Some(("Porch", 3)), ("Porch", 3)));
+    assert!(!listing_differs(None, ("Porch", 3)), "not listed: nothing to follow");
+}

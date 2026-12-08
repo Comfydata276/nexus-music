@@ -26,8 +26,16 @@
 //!
 //! Until the server has the newest press the song is [`Likes::pending`], and the app shows a
 //! quiet sign of it.
+//!
+//! A song's heart is one fact wherever it is drawn (the player bar, the mini player, the
+//! taskbar, every row), with one source ([`Likes::liked`]): the person's own press while the
+//! server does not have it yet; else what the server is known to have said of the song since
+//! Liked songs was last taken (a write's answer, a read-back); else whether the server's Liked
+//! songs, as last taken, has it ([`Likes::took_list`]); else, before any of that, what the song
+//! itself says. A song followed from another device says nothing of its like: until Liked
+//! songs is known its heart is not known ([`Likes::liked_known`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// How a write came out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,10 +92,35 @@ struct Song {
 }
 
 /// The songs with presses not yet known to be on the server, for one account.
+/// Which hearts a reading of Liked songs changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hearts {
+    /// None.
+    Same,
+    /// Those of these songs.
+    These(Vec<String>),
+    /// Any of them may have.
+    Any,
+}
+
+impl Hearts {
+    pub fn changed(&self) -> bool {
+        *self != Hearts::Same
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Likes {
     serial: u64,
     songs: HashMap<String, Song>,
+    /// The server's Liked songs as last taken (None: not yet, for this account).
+    list: Option<HashSet<String>>,
+    /// Liked songs in the order last taken, to tell what a new reading changed without
+    /// making the list again (it is thousands of songs: C59 B6).
+    order: Vec<String>,
+    /// What the server is known to have said of a song since then (a write's answer, a
+    /// read-back): newer than the list.
+    heard: HashMap<String, bool>,
 }
 
 impl Likes {
@@ -164,10 +197,14 @@ impl Likes {
         let Some((_, liked, press)) = song.out.filter(|(number, ..)| *number == write) else { return Vec::new() };
         song.out = None;
         match outcome {
-            Outcome::Done => song.server = Some(liked),
+            Outcome::Done => {
+                song.server = Some(liked);
+                self.heard.insert(id.to_string(), liked);
+            }
             Outcome::Refused => {
                 // The server has what it had: not what this write asked.
                 song.server = Some(!liked);
+                self.heard.insert(id.to_string(), !liked);
                 if song.pressed == press {
                     // The write was for the newest press, and refused: the heart goes back.
                     let written = song.written;
@@ -213,6 +250,7 @@ impl Likes {
         song.unknown = false;
         song.check_failures = 0;
         song.server = Some(server);
+        self.heard.insert(id.to_string(), server);
         self.next(id)
     }
 
@@ -301,6 +339,106 @@ impl Likes {
     /// Another account's turn: nothing of the last one's (it was written down under it).
     pub fn forget(&mut self) {
         self.songs.clear();
+        self.list = None;
+        self.order.clear();
+        self.heard.clear();
+    }
+
+    /// A reading of Liked songs was taken, as the server sent it (before the presses not yet on
+    /// the server are put over it): every heart follows it. (A reading asked before a write
+    /// reached the server is never taken, so it is newer than every answer heard.) Returns
+    /// whether any heart may have changed.
+    pub fn took_list<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, ids: I) -> bool {
+        self.take_list(ids).changed()
+    }
+
+    /// As `took_list`, saying which hearts may have changed (B6: only those are drawn again).
+    pub fn take_list<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, ids: I) -> Hearts {
+        let ids: Vec<S> = ids.into_iter().collect();
+        let heard = std::mem::take(&mut self.heard);
+        let hearts = self.take_order(&ids);
+        let list = self.list.as_ref().expect("taken");
+        let mut differ: Vec<String> = heard.into_iter().filter(|(id, liked)| list.contains(id) != *liked).map(|(id, _)| id).collect();
+        match hearts {
+            Hearts::Any => Hearts::Any,
+            Hearts::These(mut these) => {
+                these.append(&mut differ);
+                Hearts::These(these)
+            }
+            Hearts::Same if differ.is_empty() => Hearts::Same,
+            Hearts::Same => Hearts::These(differ),
+        }
+    }
+
+    /// Makes `ids` the list, changing only what differs from the order last taken where that
+    /// is a short run together (a song or two liked or unliked). Returns which songs are in it
+    /// now and were not, or the other way round.
+    fn take_order<S: AsRef<str>>(&mut self, ids: &[S]) -> Hearts {
+        const MOST: usize = 64;
+        let Some(list) = self.list.as_mut() else {
+            self.order = ids.iter().map(|id| id.as_ref().to_string()).collect();
+            self.list = Some(self.order.iter().cloned().collect());
+            return Hearts::Any;
+        };
+        let old = &self.order;
+        let both = old.len().min(ids.len());
+        let first = (0..both).find(|&at| old[at] != ids[at].as_ref()).unwrap_or(both);
+        let last = (0..both - first).find(|&back| old[old.len() - 1 - back] != ids[ids.len() - 1 - back].as_ref()).unwrap_or(both - first);
+        let (gone, came) = (first..old.len() - last, first..ids.len() - last);
+        if gone.is_empty() && came.is_empty() {
+            return Hearts::Same;
+        }
+        if gone.len() + came.len() > MOST {
+            let before = std::mem::take(list);
+            self.order = ids.iter().map(|id| id.as_ref().to_string()).collect();
+            let list = self.list.insert(self.order.iter().cloned().collect());
+            return if *list == before { Hearts::Same } else { Hearts::Any };
+        }
+        let mut changed = Vec::new();
+        for id in &old[gone.clone()] {
+            // (A song in the list twice stays while a copy of it does.)
+            if !ids.iter().any(|other| other.as_ref() == id.as_str()) && list.remove(id.as_str()) {
+                changed.push(id.clone());
+            }
+        }
+        for id in &ids[came.clone()] {
+            if list.insert(id.as_ref().to_string()) {
+                changed.push(id.as_ref().to_string());
+            }
+        }
+        self.order.splice(gone, ids[came].iter().map(|id| id.as_ref().to_string()));
+        if changed.is_empty() { Hearts::Same } else { Hearts::These(changed) }
+    }
+
+    /// A copy of Liked songs kept on this PC (memory or disk), with the presses made here put
+    /// into it: taken as the list only while no reading of the server's is known. Returns
+    /// whether it was.
+    pub fn took_kept<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, ids: I) -> bool {
+        if self.list.is_some() {
+            return false;
+        }
+        self.order = ids.into_iter().map(|id| id.as_ref().to_string()).collect();
+        self.list = Some(self.order.iter().cloned().collect());
+        true
+    }
+
+    /// Whether Liked songs is known (a reading, or a kept copy), for this account.
+    pub fn list_known(&self) -> bool {
+        self.list.is_some()
+    }
+
+    /// The heart of `id` where it is known without the song: the person's own press while it is
+    /// pending, else what the server said of it since Liked songs was taken, else whether Liked
+    /// songs has it. None while Liked songs is not known and nothing was heard.
+    pub fn liked_known(&self, id: &str) -> Option<bool> {
+        self.shown(id)
+            .or_else(|| self.heard.get(id).copied())
+            .or_else(|| self.list.as_ref().map(|list| list.contains(id)))
+    }
+
+    /// The heart of `id`: [`Likes::liked_known`], else what the song itself says (`field`).
+    pub fn liked(&self, id: &str, field: bool) -> bool {
+        self.liked_known(id).unwrap_or(field)
     }
 }
 

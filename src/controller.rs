@@ -374,6 +374,47 @@ impl TrackView {
     }
 }
 
+/// The rows as drawn before a change to the list (`Controller::patch_tracks`).
+#[derive(Clone, Copy)]
+enum Before<'a> {
+    /// The page as it was.
+    Page(&'a PageData),
+    /// The same page changed where it is: where each of its songs went (None: taken out), and
+    /// how many it had.
+    Moved(&'a dyn Fn(usize) -> Option<usize>, usize),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Song rows made (`track_row_at`): B6's tests count them.
+    pub(crate) static ROWS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Lets go of a page no longer wanted: a long list's away from the window's thread, where
+/// freeing thousands of songs costs a frame (B6).
+pub(crate) fn let_go(page: PageData) {
+    if page.songs.len() > 2_000 {
+        std::thread::spawn(move || drop(page));
+    }
+}
+
+/// Whether two songs draw the same song row: all of them that `Controller::track_row` and
+/// `track_row_at` show (the rest of a song is not drawn in its row).
+fn same_row(a: &Song, b: &Song) -> bool {
+    a.id == b.id
+        && a.title == b.title
+        && a.artist_label() == b.artist_label()
+        && a.artist_id == b.artist_id
+        && a.album == b.album
+        && a.album_id == b.album_id
+        && a.cover_art == b.cover_art
+        && a.duration == b.duration
+        && a.track == b.track
+        && a.starred.is_some() == b.starred.is_some()
+        && a.suffix == b.suffix
+        && a.bit_rate == b.bit_rate
+}
+
 /// Something offered under the search box.
 #[derive(Clone)]
 enum Suggestion {
@@ -1092,6 +1133,10 @@ impl Controller {
 
     /// Takes back a clear while its toast is visible, or a playlist edit from the last minute.
     pub fn undo_last(self: &Rc<Self>) {
+        // A playlist's edit is not taken back offline (nor made): refused in words (B2).
+        if self.undo.borrow().as_ref().is_some_and(|(_, undo)| undo.playlist().is_some()) && self.refuse_playlist_edit_offline() {
+            return;
+        }
         let Some((at, undo)) = self.undo.borrow_mut().take() else { return };
         if at.elapsed() > Duration::from_secs(60) {
             return;
@@ -1128,18 +1173,10 @@ impl Controller {
         let showing = self.page.borrow().playlist.as_ref().is_some_and(|p| p.id == playlist);
         let expected: Vec<String> = if showing { self.page.borrow().songs.iter().map(|s| s.id.clone()).collect() } else { Vec::new() };
         if showing {
-            {
-                let mut page = self.page.borrow_mut();
-                page.songs = restored;
-                page.can_play = !page.songs.is_empty();
-            }
-            let songs = self.page.borrow().songs.clone();
-            self.source_list_now(&format!("playlist:{playlist}"), &songs);
-            self.rebuild_tracks();
-            if let Some(route) = self.current_route() {
-                let data = self.page.borrow().clone();
-                self.remember(&route.cache_key(), Instant::now(), data);
-            }
+            // Back at once wherever the playlist is shown, its copies included (B2).
+            let mut page = self.page.borrow().clone();
+            page.songs = restored;
+            self.playlist_page_now(&playlist, page);
         }
         self.toast("Put back");
         self.edit_playlist_with_dates(playlist, expected, edit, dates);
@@ -2830,7 +2867,7 @@ impl Controller {
                     title: song.title.as_str().into(),
                     subtitle: format!("Song • {}", song.artist_label()).into(),
                     cover: song.cover_art.as_str().into(),
-                    liked: self.stars.borrow().get(&song.id).copied().unwrap_or_else(|| crate::search::is_liked(song)),
+                    liked: self.heart_known(&song.id).unwrap_or_else(|| crate::search::is_liked(song)),
                 },
             })
             .collect();
@@ -3188,9 +3225,12 @@ impl Controller {
             let mut ages: Vec<Instant> = cache.values().map(|(at, _)| *at).collect();
             ages.sort_unstable();
             let cutoff = ages[ages.len() / 2];
-            cache.retain(|_, (at, _)| *at > cutoff);
+            // The own lists stay: they open at once from memory, never from a blank panel (B5).
+            cache.retain(|key, (at, _)| *at > cutoff || key == own_lists::LIKED || key.starts_with("playlist:"));
         }
-        cache.insert(key.to_string(), (at, data));
+        if let Some((_, old)) = cache.insert(key.to_string(), (at, data)) {
+            let_go(old);
+        }
     }
 
     /// Fetches a page ahead of the click that would open it. Called when the pointer rests
@@ -3692,11 +3732,18 @@ impl Controller {
             self.grid_model.set_vec(grid_rows(&data.grid, self.grid_columns.get()));
         }
         self.grid_loading.set(false);
-        *self.page.borrow_mut() = data;
+        let old_map = std::mem::take(&mut self.track_view.borrow_mut().map);
+        let old = std::mem::replace(&mut *self.page.borrow_mut(), data);
         if !same_tracks {
-            self.rebuild_tracks();
+            // A change to the list on screen draws only the rows it changes, where they are
+            // few (B6).
+            if !(same_view && self.patch_tracks(Before::Page(&old), &old_map)) {
+                self.rebuild_tracks();
+            }
             self.top_up_page();
+            let_go(old);
         } else {
+            self.track_view.borrow_mut().map = old_map;
             self.sync_track_view();
         }
 
@@ -3724,6 +3771,128 @@ impl Controller {
         self.selection_anchor.set(None);
         self.ui.global::<ui::View>().set_selection_count(0);
         self.sync_track_view();
+    }
+
+    /// The song rows drawn again after a change to the list they show (`old`, arranged as
+    /// `old_map`), replacing only the rows that differ when they are a short run together (a
+    /// like, an unlike, a reading that adds or takes out a song or two): the rest of a long list
+    /// is left as it is, so the change costs the same at 20,000 songs as at 300 (B6). Returns
+    /// false, having changed nothing on screen, where the rows must all be drawn again.
+    fn patch_tracks(&self, before: Before, old_map: &[usize]) -> bool {
+        const MOST_ROWS: usize = 32;
+        let page = self.page.borrow();
+        let old_flags = match before {
+            Before::Page(old) => (old.disc_sections, old.album_numbers),
+            Before::Moved(..) => (page.disc_sections, page.album_numbers),
+        };
+        if page.disc_sections || old_flags != (false, page.album_numbers) || self.tracks_model.row_count() != old_map.len() {
+            return false;
+        }
+        let old_added = self.page_added.borrow().clone();
+        let added = self.added_dates_after(&page, before, &old_added);
+        self.track_view.borrow_mut().arrange(&page.songs, &added);
+        let map = self.track_view.borrow().map.clone();
+        let same = |o: usize, n: usize| {
+            let (i, j) = (old_map[o], map[n]);
+            match before {
+                Before::Page(old) => {
+                    old.songs.get(i).zip(page.songs.get(j)).is_some_and(|(a, b)| same_row(a, b))
+                        && old_added.get(i) == added.get(j)
+                        && old.song_notes.get(i) == page.song_notes.get(j)
+                }
+                // (The songs are the same ones, moved: so are when each was added and its note.)
+                Before::Moved(moved, _) => moved(i) == Some(j),
+            }
+        };
+        let (old_len, new_len) = (old_map.len(), map.len());
+        let both = old_len.min(new_len);
+        let first = (0..both).find(|&row| !same(row, row)).unwrap_or(both);
+        let last = (0..both - first).find(|&back| !same(old_len - 1 - back, new_len - 1 - back)).unwrap_or(both - first);
+        let (gone, came) = (old_len - last - first, new_len - last - first);
+        if gone.max(came) > MOST_ROWS {
+            return false;
+        }
+        *self.page_added.borrow_mut() = added;
+        // Nothing is selected in the rows kept either (`take_list_in` chooses them again).
+        for &row in self.selection.borrow().iter() {
+            if let Some(mut track) = self.tracks_model.row_data(row).filter(|track| track.selected) {
+                track.selected = false;
+                self.tracks_model.set_row_data(row, track);
+            }
+        }
+        let rows: Vec<ui::Track> = (first..first + came).map(|row| self.track_row_at(&page, map[row])).collect();
+        // Where each song is among the rows, where noted (`each_row_of`), follows: the rows
+        // after the change move by as many as came less those gone.
+        {
+            let mut places = self.track_places.borrow_mut();
+            if !places.is_empty() {
+                places.retain(|_, rows| {
+                    rows.retain_mut(|row| {
+                        if *row >= first + gone {
+                            *row = *row + came - gone;
+                            true
+                        } else {
+                            *row < first
+                        }
+                    });
+                    !rows.is_empty()
+                });
+                for (at, row) in rows.iter().enumerate() {
+                    let place = places.entry(row.id.to_string()).or_default();
+                    place.push(first + at);
+                    place.sort_unstable();
+                }
+            }
+        }
+        for (at, row) in rows.iter().enumerate().take(gone) {
+            self.tracks_model.set_row_data(first + at, row.clone());
+        }
+        for (at, row) in rows.into_iter().enumerate().skip(gone) {
+            self.tracks_model.insert(first + at, row);
+        }
+        for _ in came..gone {
+            self.tracks_model.remove(first + came);
+        }
+        drop(page);
+        self.ui.global::<ui::View>().set_track_sections(0);
+        self.set_cursor_row(None, false);
+        self.selection.borrow_mut().clear();
+        self.selection_anchor.set(None);
+        self.ui.global::<ui::View>().set_selection_count(0);
+        self.sync_track_view();
+        true
+    }
+
+    /// The page on screen was changed where it is (`moved` gives each song's new place, or
+    /// None for one taken out): its count and rows are drawn again, only those that changed
+    /// where they are few (B6). The caller keeps the view and the selection.
+    pub(crate) fn redraw_page_edited(self: &Rc<Self>, moved: &dyn Fn(usize) -> Option<usize>, had: usize) {
+        let view = self.ui.global::<ui::View>();
+        {
+            let page = self.page.borrow();
+            view.set_meta(page.meta.as_str().into());
+            view.set_can_play(page.can_play);
+        }
+        let old_map = std::mem::take(&mut self.track_view.borrow_mut().map);
+        if !self.patch_tracks(Before::Moved(moved, had), &old_map) {
+            self.rebuild_tracks();
+        }
+        self.top_up_page();
+    }
+
+    /// Each row on screen dimmed or not as it can be played now, drawn again only where that
+    /// changes: the rows, the selection and the view stay.
+    pub fn redraw_unavailable(&self) {
+        let offline = self.is_offline();
+        let page = self.page.borrow();
+        let map = self.track_view.borrow().map.clone();
+        for (row, &index) in map.iter().enumerate() {
+            let (Some(song), Some(mut track)) = (page.songs.get(index), self.tracks_model.row_data(row)) else { continue };
+            let unavailable = offline && !self.plays_offline(song);
+            if std::mem::replace(&mut track.unavailable, unavailable) != unavailable {
+                self.tracks_model.set_row_data(row, track);
+            }
+        }
     }
 
     // ---- selecting songs -----------------------------------------------------------------------
@@ -3913,6 +4082,41 @@ impl Controller {
         }
     }
 
+    /// As `added_dates`, after a change to Liked songs (`before`, whose songs were added at
+    /// `old_added`): the songs that stayed keep theirs, and only the rest are worked out (B6).
+    fn added_dates_after(&self, page: &PageData, before: Before, old_added: &[i64]) -> Vec<i64> {
+        let liked = |song: &Song| song.starred.as_deref().map(crate::added::parse_time).unwrap_or(0);
+        if !page.liked_songs || page.playlist.is_some() || matches!(self.current_route(), Some(Route::Downloads | Route::Songs)) {
+            return self.added_dates(page);
+        }
+        match before {
+            Before::Page(old) if old.liked_songs && old_added.len() == old.songs.len() => {
+                let (new, old_songs) = (&page.songs, &old.songs);
+                let both = new.len().min(old_songs.len());
+                let same = |a: &Song, b: &Song| a.starred == b.starred;
+                let first = (0..both).find(|&at| !same(&new[at], &old_songs[at])).unwrap_or(both);
+                let last = (0..both - first)
+                    .find(|&back| !same(&new[new.len() - 1 - back], &old_songs[old_songs.len() - 1 - back]))
+                    .unwrap_or(both - first);
+                let mut added = Vec::with_capacity(new.len());
+                added.extend_from_slice(&old_added[..first]);
+                added.extend(new[first..new.len() - last].iter().map(liked));
+                added.extend_from_slice(&old_added[old_added.len() - last..]);
+                added
+            }
+            Before::Moved(moved, had) if old_added.len() == had => {
+                let mut added = vec![None; page.songs.len()];
+                for (at, &when) in old_added.iter().enumerate() {
+                    if let Some(place) = moved(at).filter(|&place| place < added.len()) {
+                        added[place] = Some(when);
+                    }
+                }
+                added.into_iter().zip(&page.songs).map(|(when, song)| when.unwrap_or_else(|| liked(song))).collect()
+            }
+            _ => self.added_dates(page),
+        }
+    }
+
     /// When each song of a playlist was added to it: the app's own note where it has one,
     /// otherwise the day the song joined the library, the nearest thing the server knows.
     fn playlist_dates(&self, id: &str, songs: &[Song]) -> Vec<i64> {
@@ -4089,7 +4293,7 @@ impl Controller {
 
     /// Moves a playlist's song from one row to another and saves the new order.
     fn move_playlist_track(self: &Rc<Self>, from: usize, to: usize) {
-        if !self.track_view.borrow().is_default() {
+        if !self.track_view.borrow().is_default() || self.refuse_playlist_edit_offline() {
             return;
         }
         let (id, before) = {
@@ -4111,8 +4315,9 @@ impl Controller {
         self.source_list_now(&format!("playlist:{id}"), &songs);
         self.rebuild_tracks();
         if let Some(route) = self.current_route() {
+            // Kept as it now is, in memory and on disk (B2).
             let data = self.page.borrow().clone();
-            self.remember(&route.cache_key(), Instant::now(), data);
+            self.keep_list(&route.cache_key(), &data);
         }
         self.toast_with_undo("Moved");
         self.edit_playlist(id, ids, edit);
@@ -4125,23 +4330,12 @@ impl Controller {
         let multi_disc = data.disc_sections && state.sort == 0 && data.songs.iter().any(|s| s.disc_number > 1);
         let mut last_disc = 0;
         let mut sections = 0;
-        let added = self.page_added.borrow();
         state
             .map
             .iter()
             .filter_map(|&i| data.songs.get(i).map(|song| (i, song)))
-            .enumerate()
-            .map(|(index, (i, song))| {
-                let mut row = self.track_row(song);
-                row.added = match data.song_notes.get(i) {
-                    Some(note) => note.as_str().into(),
-                    None => crate::added::date_label(added.get(i).copied().unwrap_or(0)).into(),
-                };
-                row.number = if data.album_numbers && song.track > 0 {
-                    song.track.to_string().into()
-                } else {
-                    (index + 1).to_string().into()
-                };
+            .map(|(i, song)| {
+                let mut row = self.track_row_at(data, i);
                 if multi_disc && song.disc_number != last_disc {
                     last_disc = song.disc_number;
                     row.section = format!("Disc {}", song.disc_number.max(1)).into();
@@ -4151,6 +4345,24 @@ impl Controller {
                 row
             })
             .collect()
+    }
+
+    /// The row of the page's song at `i`. Its number is the song's on its album where the page
+    /// shows those; else the row shows its own place in the list (so a song added or taken
+    /// out changes no other row).
+    fn track_row_at(&self, data: &PageData, i: usize) -> ui::Track {
+        #[cfg(test)]
+        ROWS_MADE.with(|made| made.set(made.get() + 1));
+        let song = &data.songs[i];
+        let mut row = self.track_row(song);
+        row.added = match data.song_notes.get(i) {
+            Some(note) => note.as_str().into(),
+            None => crate::added::date_label(self.page_added.borrow().get(i).copied().unwrap_or(0)).into(),
+        };
+        if data.album_numbers && song.track > 0 {
+            row.number = song.track.to_string().into();
+        }
+        row
     }
 
     pub fn track_row(&self, song: &Song) -> ui::Track {
@@ -4178,8 +4390,9 @@ impl Controller {
         }
     }
 
+    /// The song's heart, from the one source (B1, `heart_known`), else its own word.
     pub fn is_starred(&self, song: &Song) -> bool {
-        self.stars.borrow().get(&song.id).copied().unwrap_or(song.starred.is_some())
+        self.heart_known(&song.id).unwrap_or(song.starred.is_some())
     }
 
     // ---- library grid --------------------------------------------------------------------------
@@ -4247,6 +4460,7 @@ impl Controller {
         playlists.retain(|p| !nexus_core::playlists::unlisted(&p.name, false));
         *self.playlists.borrow_mut() = playlists;
         self.show_playlists();
+        self.preload_playlists();
         self.reload_changed_playlist();
         self.follow_playing_playlist();
     }

@@ -254,8 +254,10 @@ impl Controller {
         // Connect says why linking can't work while offline or out of reach (W28). Posted: this
         // is also reached from inside the Nexus component's own work.
         crate::controller::post(|ctl| ctl.link_account());
-        // Songs that can't be played right now are shown dimmed.
-        self.rebuild_tracks();
+        // Songs that can't be played right now are shown dimmed: the rows drawn again where
+        // they change, keeping the selection and the view (B5: the server going out of reach
+        // is an update that comes by itself).
+        self.redraw_unavailable();
         self.sync_queue();
         self.sync_history();
     }

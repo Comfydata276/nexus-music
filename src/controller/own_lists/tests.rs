@@ -94,7 +94,8 @@ impl Library {
             "/rest/getPlaylist" if self.deleted => Reply::Fail(70),
             "/rest/getPlaylist" => Reply::Ok(format!(
                 r#""playlist":{{"id":"p","name":"{}","songCount":{},"entry":[{}]}}"#,
-                self.name, self.playlist.len(), entries(&self.playlist, false)
+                self.name, self.playlist.len(),
+                self.playlist.iter().map(|id| entries(&[id.clone()], self.liked.contains(id))).collect::<Vec<_>>().join(",")
             )),
             "/rest/getPlaylists" if self.deleted => Reply::Ok(r#""playlists":{"playlist":[]}"#.into()),
             "/rest/getPlaylists" => Reply::Ok(format!(
@@ -1412,27 +1413,8 @@ fn c59_a2_quick_likes_on_a_long_list_write_its_copy_once_per_burst() {
 #[test]
 #[ignore]
 fn c59_a2_measure_long_lists_on_disk() {
-    let realistic = |n: usize| Song {
-        id: format!("a1b2c3d4e5f6a7b8c9d0e1f2{n:08}"),
-        title: format!("A Fairly Ordinary Song Title {n}"),
-        album: format!("An Album Called Something Long {}", n / 12),
-        artist: "Wren and the Lanterns".into(),
-        display_artist: "Wren and the Lanterns".into(),
-        album_id: format!("b2c3d4e5f6a7b8c9d0e1f2a3{:08}", n / 12),
-        artist_id: "c3d4e5f6a7b8c9d0e1f2a3b4".into(),
-        cover_art: format!("al-b2c3d4e5f6a7b8c9d0e1f2a3{:08}_0", n / 12),
-        track: (n % 12) as u32 + 1,
-        year: 2019,
-        duration: 215,
-        suffix: "flac".into(),
-        size: 31_457_280,
-        bit_rate: 1011,
-        genre: "Indie Folk".into(),
-        starred: Some("2026-12-01T09:00:00Z".into()),
-        created: "2026-11-02T10:11:12Z".into(),
-        ..Default::default()
-    };
     let folder = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-c59-measure")));
+    let realistic = realistic_song;
     for count in [5_000, 20_000] {
         let page = PageData { songs: (0..count).map(realistic).collect(), liked_songs: true, ..Default::default() };
         let file = folder.join(format!("liked-{count}.json"));
@@ -1601,4 +1583,553 @@ fn ctrl_r_during_a_cold_read(offline: bool) {
             assert_eq!(rig.asked("/rest/getPlaylist"), asked + 1, "the forced reading went out");
         }
     }
+}
+
+/// B1 (MUST 8): a song followed from another device carries no like; its heart on the player
+/// bar (and the taskbar's) is what Liked songs says, read for it in a shown window, and it
+/// follows an unlike made on that device within one further reading. On 6d5ee33 it was empty
+/// for a song liked on the server.
+#[test]
+fn c59_b1_a_followed_songs_heart_is_liked_songs_word_and_follows_an_unlike_there() {
+    let rig = Rig::new(&["birch"], &[]);
+    let ctl = &rig.ctl;
+    rig.open(Route::Settings);
+    rig.settle();
+    ctl.set_link_steering(true);
+    let player = ctl.ui.global::<ui::Player>();
+    let followed = Song { id: "birch".into(), title: "Birch".into(), artist: "Wren".into(), ..Default::default() };
+    player.set_track_id("birch".into());
+    player.set_track(ctl.track_row(&followed));
+    ctl.sync_tray();
+    let reads = rig.asked("/rest/getStarred2");
+    ctl.hearts_look();
+    rig.until("Liked songs read for the heart", |_| player.get_track().starred);
+    assert_eq!(rig.asked("/rest/getStarred2"), reads + 1);
+    assert!(ctl.tray_state.borrow().as_ref().is_some_and(|state| state.starred), "the taskbar's like");
+    // Not read again inside 30 s.
+    ctl.hearts_look();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getStarred2"), reads + 1);
+    // Unliked on the other device: the next reading has it.
+    rig.lib().liked.clear();
+    rig.later(31_000);
+    ctl.hearts_look();
+    rig.until("the heart follows the unlike made there", |_| !player.get_track().starred);
+    assert!(ctl.tray_state.borrow().as_ref().is_some_and(|state| !state.starred), "the taskbar's like");
+    ctl.set_link_steering(false);
+}
+
+/// B1: a song unliked on another device: once Liked songs is read, the player bar and every row
+/// show it empty, a kept page's own word for the song notwithstanding; and liked there, full.
+/// On 6d5ee33 the album's or playlist's rows kept the song's old word.
+#[test]
+fn c59_b1_every_heart_follows_liked_songs_as_last_read_over_a_kept_pages_word() {
+    let rig = Rig::new(&["alder"], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let route = Route::Playlist("p".into());
+    rig.open_read(route.clone(), &["alder", "birch"]);
+    let row = |id: &str| ctl.tracks_model.row_data(rig.row_of(id)).unwrap().starred;
+    assert!(row("alder") && !row("birch"));
+    let player = ctl.ui.global::<ui::Player>();
+    player.set_track_id("alder".into());
+    player.set_track(ctl.track_row(&ctl.page.borrow().songs[0].clone()));
+    assert!(player.get_track().starred);
+    // On the phone: alder unliked, birch liked.
+    rig.lib().liked = ids(&["birch"]);
+    rig.open_read(Route::Liked, &["birch"]);
+    assert!(!player.get_track().starred, "the bar");
+    // The playlist from its kept copy (whose songs still say alder is liked).
+    rig.open(route);
+    rig.until("the playlist drawn", |_| rig.shown() == ids(&["alder", "birch"]));
+    assert!(!row("alder"), "a row from the kept page's word");
+    assert!(row("birch"));
+}
+
+/// B2 (MUST 6): online, a song taken out of a playlist leaves its rows, its count, the side
+/// bar's count, its copy in memory and its copy on disk together, at once, before the server
+/// has answered. On 6d5ee33 the count stayed old until a reading, and the side bar with it.
+#[test]
+fn c59_b2_a_removal_shows_at_once_in_the_rows_the_counts_and_both_copies() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "birch", "cedar"])));
+    let listed = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| p.song_count);
+    ctl.reload_playlists();
+    rig.until("the side bar read", |_| listed() == Some(3));
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let write = rig.held("/rest/updatePlaylist");
+    assert_eq!(rig.shown(), ids(&["alder", "cedar"]), "the rows");
+    assert!(ctl.page.borrow().meta.starts_with("2 songs"), "the count: {}", ctl.page.borrow().meta);
+    assert_eq!(listed(), Some(2), "the side bar's count");
+    assert_eq!(rig.kept(key), Some(ids(&["alder", "cedar"])), "the copy in memory");
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "cedar"])));
+    rig.release(write, Release::Answer);
+    rig.until("done on the server", |_| rig.lib().playlist == ids(&["alder", "cedar"]));
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder", "cedar"]));
+}
+
+/// B2: online, songs added to a playlist go into its rows (if on screen), its count, the side
+/// bar's count and both copies at once, before the server has answered; and the same for a
+/// playlist kept but not on screen. On 6d5ee33 the kept copy stayed old until a reading.
+#[test]
+fn c59_b2_an_add_shows_at_once_wherever_the_playlist_is_shown() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    let listed = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| p.song_count);
+    ctl.reload_playlists();
+    rig.until("the side bar read", |_| listed() == Some(1));
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("birch")]);
+    let write = rig.held("/rest/updatePlaylist");
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]), "the rows");
+    assert!(ctl.page.borrow().meta.starts_with("2 songs"), "the count: {}", ctl.page.borrow().meta);
+    assert_eq!(listed(), Some(2), "the side bar's count");
+    assert_eq!(rig.kept(key), Some(ids(&["alder", "birch"])), "the copy in memory");
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "birch"])));
+    rig.release(write, Release::Answer);
+    rig.until("done on the server", |_| rig.lib().playlist == ids(&["alder", "birch"]));
+    rig.settle();
+    // Not on screen: its kept copy and the side bar.
+    rig.open(Route::Settings);
+    rig.settle();
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("cedar")]);
+    let write = rig.held("/rest/updatePlaylist");
+    assert_eq!(rig.kept(key), Some(ids(&["alder", "birch", "cedar"])), "the copy in memory");
+    assert_eq!(listed(), Some(3), "the side bar's count");
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "birch", "cedar"])));
+    rig.release(write, Release::Answer);
+    rig.until("done on the server", |_| rig.lib().playlist.len() == 3);
+    rig.settle();
+}
+
+/// B2: in Offline mode a playlist edit is not held: adding, taking out and moving are refused in
+/// words at once, and nothing changes on screen or on disk. On 6d5ee33 a removal vanished at
+/// first, then came back with "That didn't save" and the kept copy dropped.
+#[test]
+fn c59_b2_offline_a_playlist_edit_is_refused_in_words_and_changes_nothing() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    let route = Route::Playlist("p".into());
+    rig.open_read(route.clone(), &["alder", "birch"]);
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "birch"])));
+    ctl.set_offline_mode(true);
+    rig.open(route);
+    rig.until("the playlist drawn", |_| rig.shown() == ids(&["alder", "birch"]));
+    rig.settle();
+    let asked = rig.lib().asked.values().sum::<usize>();
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    assert!(rig.toast().contains("can't be changed in Offline mode"), "{}", rig.toast());
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]));
+    ctl.ui.global::<ui::Toast>().set_text("".into());
+    ctl.add_to_playlist("p".into(), vec![song("cedar")]);
+    assert!(rig.toast().contains("can't be changed in Offline mode"), "{}", rig.toast());
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]), "the rows");
+    assert_eq!(rig.kept(key), Some(ids(&["alder", "birch"])), "the copy in memory");
+    assert_eq!(rig.on_disk(key), Some(ids(&["alder", "birch"])), "the copy on disk");
+    assert_eq!(rig.lib().asked.values().sum::<usize>(), asked, "nothing sent");
+}
+
+/// B3 (MUST 5): on a PC that never kept Liked songs, a like made offline shows in Liked songs
+/// opened offline, with a word that the rest is not on this PC (not an error); and when the
+/// server refuses that like once it is back, the heart, the rows and Liked songs go back and
+/// the person is told. On 6d5ee33 Liked songs showed "This list isn't kept on this PC".
+#[test]
+fn c59_b3_an_offline_like_shows_in_liked_songs_never_kept_and_a_refusal_takes_it_back_everywhere() {
+    let rig = Rig::new(&["alder"], &["birch"]);
+    let ctl = &rig.ctl;
+    let route = Route::Playlist("p".into());
+    rig.open_read(route.clone(), &["birch"]);
+    ctl.set_offline_mode(true);
+    rig.open(route.clone());
+    rig.until("the playlist drawn", |_| rig.shown() == ids(&["birch"]));
+    let birch = ctl.page.borrow().songs[0].clone();
+    ctl.toggle_song_star(&birch);
+    rig.settle();
+    let view = ctl.ui.global::<ui::View>();
+    rig.open(Route::Liked);
+    rig.until("Liked songs drawn from what is known", |_| rig.shown() == ids(&["birch"]) && !view.get_loading());
+    rig.settle();
+    assert_eq!(view.get_error(), "", "an error over what is known");
+    assert!(ctl.page.borrow().notice.contains("isn't kept on this PC"), "the word: {}", ctl.page.borrow().notice);
+    assert!(ctl.like_pending("birch") && ctl.is_starred(&birch));
+    // Back online, and the server refuses the held like.
+    rig.lib().refuse.insert("/rest/star".into(), 50);
+    ctl.set_offline_mode(false);
+    rig.until("the heart back", |ctl| !ctl.is_starred(&birch) && !ctl.like_pending("birch"));
+    assert!(rig.toast().contains("couldn't be changed"), "the person told: {}", rig.toast());
+    // (The list's check, due at once with nothing read, as its timer would.)
+    ctl.own_list_tick();
+    rig.until("Liked songs as the server has it", |_| rig.shown() == ids(&["alder"]));
+    assert!(ctl.page.borrow().notice.is_empty(), "the word gone with the server's reading");
+    rig.until("its copy on disk", |_| rig.on_disk(LIKED) == Some(ids(&["alder"])));
+    rig.open(route);
+    rig.until("the playlist drawn", |_| rig.shown() == ids(&["birch"]));
+    assert!(!ctl.tracks_model.row_data(rig.row_of("birch")).unwrap().starred, "the row's heart");
+}
+
+/// B4 (MUST 9): a playlist deleted on another device while its page is open: the page is
+/// retired (nothing playable left on it) and the person told, its kept copies go, and the side
+/// bar drops it. On 6d5ee33 the side bar kept it and nobody was told.
+#[test]
+fn c59_b4_a_playlist_deleted_elsewhere_while_open_is_retired_and_the_person_told() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    rig.until("the copy on disk", |_| rig.on_disk(key).is_some());
+    ctl.reload_playlists();
+    let listed = || ctl.playlists.borrow().iter().any(|p| p.id == "p");
+    rig.until("the side bar read", |_| listed());
+    rig.lib().deleted = true;
+    rig.later(31_000);
+    ctl.own_list_tick();
+    let view = ctl.ui.global::<ui::View>();
+    rig.until("the page retired", |_| view.get_error() == "This playlist has been deleted.");
+    assert!(rig.shown().is_empty(), "rows left on a deleted playlist");
+    assert!(rig.toast().contains("has been deleted"), "the person told: {}", rig.toast());
+    assert!(!listed(), "the side bar still lists it");
+    assert_eq!(rig.kept(key), None);
+    rig.until("its copy on disk gone", |_| rig.on_disk(key).is_none());
+}
+
+/// B4: a playlist deleted on another device while not on screen: the side bar's reading no
+/// longer lists it, so its kept copies go, and opening it again shows nothing playable. On
+/// 6d5ee33 the kept copy opened as if it were there.
+#[test]
+fn c59_b4_a_playlist_the_side_bar_no_longer_lists_is_retired_with_its_copies() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    rig.until("the copy on disk", |_| rig.on_disk(key).is_some());
+    ctl.reload_playlists();
+    rig.until("the side bar read", |_| ctl.playlists.borrow().iter().any(|p| p.id == "p"));
+    rig.open(Route::Settings);
+    rig.settle();
+    rig.lib().deleted = true;
+    rig.later(31_000);
+    ctl.came_to_front();
+    rig.until("dropped from the side bar", |_| ctl.playlists.borrow().is_empty());
+    assert_eq!(rig.kept(key), None, "the copy in memory");
+    rig.until("its copy on disk gone", |_| rig.on_disk(key).is_none());
+    rig.open(Route::Playlist("p".into()));
+    let view = ctl.ui.global::<ui::View>();
+    rig.until("opened: deleted", |_| !view.get_error().is_empty());
+    assert!(rig.shown().is_empty(), "a deleted playlist opened with its songs");
+}
+
+/// B4: a rename or a changed count of songs that a reading of the playlist brings reaches the
+/// side bar too. On 6d5ee33 the side bar kept the old name and count until its own reading.
+#[test]
+fn c59_b4_a_rename_or_count_from_a_reading_reaches_the_side_bar() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    ctl.reload_playlists();
+    let listed = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| (p.name.clone(), p.song_count));
+    rig.until("the side bar read", |_| listed() == Some(("Porch".into(), 1)));
+    let sidebar_reads = rig.asked("/rest/getPlaylists");
+    {
+        let mut library = rig.lib();
+        library.name = "Veranda".into();
+        library.playlist.push("birch".into());
+    }
+    rig.later(31_000);
+    ctl.own_list_tick();
+    rig.until("the reading taken", |_| rig.shown() == ids(&["alder", "birch"]));
+    assert_eq!(listed(), Some(("Veranda".into(), 2)), "the side bar");
+    assert_eq!(rig.asked("/rest/getPlaylists"), sidebar_reads, "not by a reading of the side bar");
+}
+
+/// B5 (MUST 10): scrolled far enough for the controls to stick, with rows selected, a song put
+/// in on the phone between the row behind the controls and the first row seen: taken in by
+/// itself, the first row seen stays where it was and the selection stays on its songs, at
+/// 820x560 and 1143x746. On 6d5ee33 the anchor was the row behind the controls, and the row
+/// seen moved down by a row.
+#[test]
+fn c59_b5_an_update_by_itself_keeps_the_first_row_seen_below_the_controls_and_the_selection() {
+    let all = many(60, "s");
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    let rig = Rig::new(&[], &refs);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &refs);
+    ctl.sort_tracks(0, false);
+    let display = || ctl.tracks_model.iter().map(|track| track.id.to_string()).collect::<Vec<_>>();
+    assert_eq!(display(), all, "in the playlist's own order");
+    let view = ctl.ui.global::<ui::View>();
+    for (at, (width, height)) in [(820.0, 560.0), (1143.0, 746.0)].into_iter().enumerate() {
+        ctl.ui.window().set_size(slint::LogicalSize::new(width, height));
+        let top = view.get_rows_top();
+        let k = 20 + at * 5;
+        // Row k is the first row seen below the stuck controls; row k - 1 is behind them.
+        let scrolled = top - rule::BAR_HEIGHT + k as f32 * rule::ROW_HEIGHT + 20.0;
+        view.set_scroll_y(-scrolled);
+        assert_eq!(rule::first_visible_row(scrolled, top), Some(k));
+        let shown = display();
+        let seen = shown[k].clone();
+        ctl.set_selection([k + 1, k + 2].into());
+        let chosen = vec![shown[k + 1].clone(), shown[k + 2].clone()];
+        rig.lib().playlist.insert(k, format!("new{at}"));
+        rig.later(31_000);
+        ctl.own_list_tick();
+        rig.until("taken in", |_| display().len() == shown.len() + 1);
+        let first = rule::first_visible_row(-view.get_scroll_y(), view.get_rows_top()).expect("among the rows");
+        assert_eq!(display()[first], seen, "{width}x{height}: the first row seen moved");
+        let selected: Vec<String> = ctl.selection.borrow().iter().map(|&row| display()[row].clone()).collect();
+        assert_eq!(selected, chosen, "{width}x{height}: the selection");
+    }
+}
+
+/// B5: the server going out of reach (an update that comes by itself) dims the rows that can't
+/// be played without clearing the selection or moving the view. On 6d5ee33 the rows were built
+/// again and the selection cleared.
+#[test]
+fn c59_b5_the_server_going_out_of_reach_keeps_the_selection() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+    ctl.set_selection([1].into());
+    ctl.set_unreachable(true);
+    assert_eq!(*ctl.selection.borrow(), [1].into(), "the selection");
+    assert!(ctl.tracks_model.row_data(1).unwrap().unavailable, "dimmed");
+    ctl.set_unreachable(false);
+    rig.settle();
+}
+
+/// B5 (MUST 11): a playlist with a kept copy opens drawn, never on a blank or loading panel,
+/// after a restart (its copy is read into memory as the side bar lists it), and after the
+/// memory's pages are thinned. On 6d5ee33 it opened on a loading panel until its copy was read.
+#[test]
+fn c59_b5_a_kept_playlist_opens_drawn_after_a_restart_and_after_memory_is_thinned() {
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    let route = Route::Playlist("p".into());
+    let key = "playlist:p";
+    rig.open_read(route.clone(), &["alder", "birch"]);
+    rig.until("the copy on disk", |_| rig.on_disk(key).is_some());
+    rig.restart();
+    rig.ctl.reload_playlists();
+    rig.until("read into memory as the side bar lists it", |_| rig.kept(key).is_some());
+    let view = rig.ctl.ui.global::<ui::View>();
+    rig.open(route.clone());
+    assert!(!view.get_loading(), "a loading panel");
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]), "drawn at once");
+    rig.settle();
+    rig.open(Route::Settings);
+    for n in 0..320 {
+        rig.ctl.remember(&format!("album:{n}"), Instant::now(), PageData::default());
+    }
+    assert!(rig.kept(key).is_some(), "an own list's copy thinned out of memory");
+    rig.open(route);
+    assert!(!view.get_loading(), "a loading panel after thinning");
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]));
+}
+
+/// The song rows on screen as the person sees them, against all of them drawn afresh from the
+/// page: a row's place gives its number unless it shows its album's.
+fn rows_drawn_and_fresh(ctl: &Controller) -> (Vec<(String, String, bool, String, String)>, Vec<(String, String, bool, String, String)>) {
+    let look = |track: ui::Track| (track.id.to_string(), track.title.to_string(), track.starred, track.number.to_string(), track.added.to_string());
+    let drawn = ctl.tracks_model.iter().map(look).collect();
+    let made = crate::controller::ROWS_MADE.with(|made| made.get());
+    let fresh = ctl.track_rows(&ctl.page.borrow()).into_iter().map(look).collect();
+    crate::controller::ROWS_MADE.with(|counted| counted.set(made));
+    (drawn, fresh)
+}
+
+fn rows_made() -> usize {
+    crate::controller::ROWS_MADE.with(|made| made.replace(0))
+}
+
+/// B6: a like, an unlike, or a reading that changes a row draws only the rows it changes (the
+/// rest of a long list stays as drawn, and each row's number is its place, so no other row
+/// changes); a reading that changes nothing draws nothing and writes nothing to disk; a reading
+/// that changes much draws the list again. Every time the rows are what drawing the list
+/// afresh gives, and a song's row is still found where it now is.
+#[test]
+fn c59_b6_a_change_draws_only_the_rows_it_changes_and_an_unchanged_reading_nothing() {
+    let all = many(600, "song");
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    let rig = Rig::new(&refs, &[]);
+    let ctl = &rig.ctl;
+    rig.open(Route::Liked);
+    rig.until("the long list read", |_| rig.shown().len() == all.len());
+    rig.until("its copy on disk", |_| rig.on_disk(LIKED).is_some_and(|kept| kept.len() == all.len()));
+    rig.settle();
+    let check = |what: &str| {
+        let (drawn, fresh) = rows_drawn_and_fresh(ctl);
+        assert_eq!(drawn, fresh, "{what}: the rows as drawn afresh");
+        assert!(drawn.iter().all(|row| row.3.is_empty()), "{what}: each row shows its place for a number");
+    };
+    check("read");
+    // Where a song's row is gets noted (the hearts and download marks find rows by it).
+    ctl.song_like_sign("song00300");
+    rows_made();
+
+    ctl.toggle_song_star(&song("wren"));
+    assert_eq!(rows_made(), 1, "a like draws its own row only");
+    check("a like");
+    assert_eq!(rig.shown()[0], "wren");
+    ctl.each_row_of("song00300", |track| !std::mem::replace(&mut track.star_pending, true));
+    let marked: Vec<String> = ctl.tracks_model.iter().filter(|track| track.star_pending && track.id != "wren").map(|track| track.id.to_string()).collect();
+    assert_eq!(marked, ["song00300"], "a song's row is found where it is after the like");
+    ctl.each_row_of("song00300", |track| std::mem::replace(&mut track.star_pending, false));
+    rig.until("the like on the server", |_| rig.liked_on_server().contains(&"wren".to_string()) && !ctl.like_pending("wren"));
+    rig.settle();
+    rows_made();
+
+    ctl.toggle_song_star(&song("song00010"));
+    assert_eq!(rows_made(), 0, "an unlike draws no row");
+    check("an unlike");
+    rig.until("the unlike on the server", |_| !ctl.like_pending("song00010"));
+    rig.settle();
+    rows_made();
+
+    // A reading the same as the copy kept: nothing drawn, nothing written.
+    let kept = ctl.cache.borrow().get(LIKED).map(|(_, page)| page.clone()).expect("kept in memory");
+    let writes = ctl.own_lists.disk_writes.load(std::sync::atomic::Ordering::SeqCst);
+    ctl.take_reading(LIKED, kept.clone(), None);
+    assert!(ctl.own_lists.writes.borrow().is_empty(), "an unchanged reading queues no write");
+    // (A write is made half a second after the change that queued it.)
+    std::thread::sleep(Duration::from_millis(700));
+    rig.settle();
+    assert_eq!(rows_made(), 0, "an unchanged reading draws nothing");
+    assert_eq!(ctl.own_lists.disk_writes.load(std::sync::atomic::Ordering::SeqCst), writes, "an unchanged reading writes nothing");
+    check("an unchanged reading");
+
+    // One song renamed on the server: its row only.
+    let mut renamed = kept.clone();
+    renamed.songs[200].title = "Alder (live)".into();
+    ctl.take_reading(LIKED, renamed.clone(), None);
+    assert_eq!(rows_made(), 1, "a reading that changes one row draws that row");
+    check("one renamed");
+    assert!(ctl.tracks_model.iter().any(|track| track.title == "Alder (live)"));
+    rig.until("the renamed copy on disk", |_| ctl.own_lists.disk_writes.load(std::sync::atomic::Ordering::SeqCst) > writes);
+
+    // Much changed at once: the list drawn again.
+    let mut much = renamed.clone();
+    for song in much.songs.iter_mut().skip(100).take(100) {
+        song.title.push_str(" (remastered)");
+    }
+    ctl.take_reading(LIKED, much, None);
+    assert_eq!(rows_made(), rig.shown().len(), "a reading that changes much draws every row");
+    check("much changed");
+}
+
+/// A song as the server describes one, for measuring.
+fn realistic_song(n: usize) -> Song {
+    Song {
+        id: format!("a1b2c3d4e5f6a7b8c9d0e1f2{n:08}"),
+        title: format!("A Fairly Ordinary Song Title {n}"),
+        album: format!("An Album Called Something Long {}", n / 12),
+        artist: "Wren and the Lanterns".into(),
+        display_artist: "Wren and the Lanterns".into(),
+        album_id: format!("b2c3d4e5f6a7b8c9d0e1f2a3{:08}", n / 12),
+        artist_id: "c3d4e5f6a7b8c9d0e1f2a3b4".into(),
+        cover_art: format!("al-b2c3d4e5f6a7b8c9d0e1f2a3{:08}_0", n / 12),
+        track: (n % 12) as u32 + 1,
+        year: 2019,
+        duration: 215,
+        suffix: "flac".into(),
+        size: 31_457_280,
+        bit_rate: 1011,
+        genre: "Indie Folk".into(),
+        starred: Some(format!("2026-11-{:02}T09:{:02}:{:02}Z", 1 + n % 28, (n / 60) % 60, n % 60)),
+        created: "2026-11-02T10:11:12Z".into(),
+        ..Default::default()
+    }
+}
+
+/// B6: what the window's thread spends on a like, an unlike, and a reading of Liked songs that
+/// changes one row or nothing, at 300, 5,000 and 20,000 songs (on screen and not), and on a
+/// changed reading of a playlist of 1,000 songs with 500 selected. A reading comes with the
+/// copy of it to keep, as the app makes them both away from the window's thread (`read_list`);
+/// they are made before the clock starts. Release build:
+/// `cargo test --release -p nexus-music --bin nexus-music -- c59_b6_measure --ignored --nocapture`
+#[test]
+#[ignore]
+fn c59_b6_measure_the_window_threads_cost() {
+    let rig = Rig::new(&["alder"], &["alder"]);
+    let ctl = &rig.ctl;
+    // The best of three runs of `run` after one to warm up; `run` makes `changes` changes,
+    // and the time given is for one. (A pause before each, as readings and presses come
+    // seconds apart: a long list let go of by the one before is gone by then.)
+    let time = |what: &str, changes: u32, run: &dyn Fn()| {
+        run();
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(300));
+            let started = Instant::now();
+            run();
+            best = best.min(started.elapsed() / changes);
+        }
+        eprintln!("  {what}: {best:.1?} ({:.1} frames at 60 Hz)", best.as_secs_f64() * 60.0);
+    };
+    // A reading of `page` as it comes to the window's thread: with its copy, made beforehand.
+    let readings = |pages: &[&PageData]| -> RefCell<Vec<(PageData, PageData)>> {
+        RefCell::new((0..4).flat_map(|_| pages.iter().map(|page| ((*page).clone(), (*page).clone()))).rev().collect())
+    };
+    let take = |key: &str, copies: &RefCell<Vec<(PageData, PageData)>>| {
+        let (page, spare) = copies.borrow_mut().pop().expect("a copy made");
+        ctl.take_reading(key, page, Some(spare));
+    };
+    for count in [300, 5_000, 20_000] {
+        eprintln!("Liked songs of {count}:");
+        let page = crate::pages::liked_page((0..count).map(realistic_song).collect());
+        rig.open(Route::Liked);
+        rig.settle();
+        ctl.take_reading(LIKED, page.clone(), None);
+        assert_eq!(rig.shown().len(), count);
+        rig.settle();
+        let extra = realistic_song(9_000_000);
+        let like_and_unlike = || {
+            ctl.press_likes(std::slice::from_ref(&extra), true);
+            ctl.press_likes(std::slice::from_ref(&extra), false);
+        };
+        time("a like or an unlike (on screen)", 2, &like_and_unlike);
+        let mut fewer = page.clone();
+        fewer.songs.remove(count / 2);
+        let same = readings(&[&page]);
+        time("a reading that changes nothing (on screen)", 1, &|| take(LIKED, &same));
+        let changed = readings(&[&fewer, &page]);
+        time("a reading that changes one row (on screen)", 2, &|| {
+            take(LIKED, &changed);
+            take(LIKED, &changed);
+        });
+        assert_eq!(rig.shown().len(), count, "the list as read");
+        rig.open(Route::Settings);
+        rig.settle();
+        time("a like or an unlike (not on screen)", 2, &like_and_unlike);
+        let same = readings(&[&page]);
+        time("a reading that changes nothing (not on screen)", 1, &|| take(LIKED, &same));
+        let changed = readings(&[&fewer, &page]);
+        time("a reading that changes one row (not on screen)", 2, &|| {
+            take(LIKED, &changed);
+            take(LIKED, &changed);
+        });
+        rig.settle();
+    }
+    eprintln!("A playlist of 1,000 with 500 selected:");
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    let mut page = ctl.page.borrow().clone();
+    page.songs = (0..1_000).map(realistic_song).collect();
+    ctl.take_reading("playlist:p", page.clone(), None);
+    ctl.set_selection((0..1_000).step_by(2).collect::<std::collections::BTreeSet<usize>>());
+    let mut more = page.clone();
+    more.songs.insert(500, realistic_song(7_000_000));
+    let changed = readings(&[&more, &page]);
+    time("a reading that changes one row", 2, &|| {
+        take("playlist:p", &changed);
+        take("playlist:p", &changed);
+    });
+    assert_eq!(ctl.selection.borrow().len(), 500, "the selection kept");
 }

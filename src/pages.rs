@@ -1116,18 +1116,23 @@ fn album_extras(client: &Client, id: &str, page: &PageData) -> Option<PageData> 
     Some(page)
 }
 
-fn playlist(client: &Client, id: &str) -> ApiResult<PageData> {
-    let mut playlist = client.playlist(id)?;
-    let songs = std::mem::take(&mut playlist.songs);
+/// A playlist page's count of songs and running time.
+pub fn playlist_meta(songs: &[Song]) -> String {
     let mut parts = vec![count(songs.len() as u32, "song")];
     if !songs.is_empty() {
         parts.push(length(songs.iter().map(|s| s.duration).sum()));
     }
+    parts.join(", ")
+}
+
+fn playlist(client: &Client, id: &str) -> ApiResult<PageData> {
+    let mut playlist = client.playlist(id)?;
+    let songs = std::mem::take(&mut playlist.songs);
     Ok(PageData {
         label: "Playlist".into(),
         title: playlist.name.clone(),
         subtitle: playlist.owner.clone(),
-        meta: parts.join(", "),
+        meta: playlist_meta(&songs),
         cover: playlist.cover_art.clone(),
         can_play: !songs.is_empty(),
         has_menu: true,
@@ -1250,9 +1255,12 @@ fn all_songs() -> PageData {
 }
 
 fn liked(client: &Client) -> ApiResult<PageData> {
-    let starred = client.starred()?;
-    let songs = starred.songs;
-    Ok(PageData {
+    Ok(liked_page(client.starred()?.songs))
+}
+
+/// The Liked songs page listing `songs`.
+pub fn liked_page(songs: Vec<Song>) -> PageData {
+    PageData {
         label: "Playlist".into(),
         title: "Liked songs".into(),
         meta: count(songs.len() as u32, "song"),
@@ -1265,7 +1273,7 @@ fn liked(client: &Client) -> ApiResult<PageData> {
         context: "Liked songs".into(),
         songs,
         ..Default::default()
-    })
+    }
 }
 
 fn radio(client: &Client) -> ApiResult<PageData> {

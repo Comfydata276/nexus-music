@@ -31,14 +31,12 @@ use std::time::{Duration, Instant};
 use nexus_core::own_lists::{self as rule, Copies, Edit, Lists, Moment, Seen, Ticket, SIDEBAR};
 use slint::{ComponentHandle as _, Model as _};
 
-use super::{Controller, Route, file_name, post, read_page, store_page_within, with};
+use super::{Controller, Route, file_name, let_go, post, read_page, store_page_within, with};
 use crate::pool::Pool;
 use crate::pages::PageData;
 use crate::subsonic::{ApiError, Song};
 use crate::ui;
 
-/// The height of a song's row on a list page (ui/pages.slint, `TrackListPage.row-height`).
-const ROW_HEIGHT: f32 = 56.0;
 /// Liked songs' key in the page cache.
 pub(crate) const LIKED: &str = "liked";
 /// The quickest the check comes round again, so a reading due "now" that is not asked (one is
@@ -58,13 +56,17 @@ pub struct OwnLists {
     shown: RefCell<Option<Shown>>,
     timer: slint::Timer,
     epoch: Instant,
-    /// The copies waiting to be written, by account and list: each the newest handed over.
-    writes: RefCell<HashMap<(String, String), (PathBuf, PageData, u64)>>,
+    /// The copies waiting to be written, by account and list: each the newest handed over,
+    /// which is the one kept in memory (copied out of it only when written: B6).
+    writes: RefCell<HashMap<(String, String), (PathBuf, u64)>>,
     write_timer: slint::Timer,
     /// When `write_timer` is due (the tests' loop runs no Slint timers: it writes then).
     write_due: std::cell::Cell<Option<Instant>>,
     /// The thread that reads and writes the copies on disk, one at a time and in order.
     disk: Pool,
+    /// Looks, while a song followed from another device is on the player bar, whether Liked
+    /// songs is to be read for its heart (B1).
+    hearts_timer: slint::Timer,
     /// Wakes for the side bar's owed reading once the back-off allows (R2), and when.
     sidebar_wake: slint::Timer,
     sidebar_wake_ms: std::cell::Cell<Option<u64>>,
@@ -94,8 +96,57 @@ struct Cold {
     owner: String,
     /// `Copies::reading` as it began.
     seen: u64,
-    /// Likes and unlikes made here meanwhile, put into it when it is in.
-    edits: Vec<(String, bool, Option<Song>)>,
+    /// Changes made here meanwhile, put into it when it is in.
+    edits: Vec<ListEdit>,
+}
+
+/// A change made here to an own list, put into every copy of it at once (and into a copy being
+/// read from the disk when it is in).
+#[derive(Debug, Clone)]
+pub(crate) enum ListEdit {
+    /// A like or unlike (Liked songs), with the song to put in.
+    Like(String, bool, Option<Song>),
+    /// Songs added at the end of a playlist (B2).
+    Append(Vec<Song>),
+    /// These songs, each with which copy of it, taken out of a playlist (B2).
+    Remove(Vec<(String, usize)>),
+}
+
+/// `edit` made to a kept list. Returns whether it changed anything.
+fn apply_edit(page: &mut PageData, edit: &ListEdit) -> bool {
+    match edit {
+        ListEdit::Like(id, liked, song) => edit_liked(page, id, *liked, song.as_ref()),
+        ListEdit::Append(songs) => {
+            if songs.is_empty() {
+                return false;
+            }
+            page.songs.extend(songs.iter().cloned());
+            summed(page);
+            true
+        }
+        ListEdit::Remove(chosen) => {
+            let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
+            let places = rule::places_of(&ids, chosen);
+            if places.is_empty() {
+                return false;
+            }
+            for at in places.into_iter().rev() {
+                page.songs.remove(at);
+            }
+            summed(page);
+            true
+        }
+    }
+}
+
+/// A playlist's count of songs and running time, as its songs now are (B2).
+fn summed(page: &mut PageData) {
+    page.can_play = !page.songs.is_empty();
+    page.meta = crate::pages::playlist_meta(&page.songs);
+    if let Some(playlist) = page.playlist.as_mut() {
+        playlist.song_count = page.songs.len() as u32;
+        playlist.duration = page.songs.iter().map(|song| song.duration).sum();
+    }
 }
 
 impl Default for OwnLists {
@@ -110,6 +161,7 @@ impl Default for OwnLists {
             write_timer: slint::Timer::default(),
             write_due: Default::default(),
             disk: Pool::new("lists-disk", 1, false),
+            hearts_timer: slint::Timer::default(),
             sidebar_wake: slint::Timer::default(),
             sidebar_wake_ms: Default::default(),
             cold: RefCell::default(),
@@ -136,22 +188,39 @@ fn own_route(key: &str) -> Option<Route> {
 
 /// A like or unlike made to Liked songs as kept. Returns whether it changed anything.
 fn edit_liked(page: &mut PageData, id: &str, liked: bool, song: Option<&Song>) -> bool {
-    let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
-    match rule::like_edit(&ids, id, liked) {
-        Edit::Nothing => return false,
+    edit_liked_at(page, id, liked, song).is_some()
+}
+
+/// As `edit_liked`, returning what was done: a song put in at a place, or taken out of these
+/// places (highest first).
+fn edit_liked_at(page: &mut PageData, id: &str, liked: bool, song: Option<&Song>) -> Option<Edit> {
+    let edit = {
+        let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
+        rule::like_edit(&ids, id, liked)
+    };
+    match &edit {
+        Edit::Nothing => return None,
         Edit::Insert(at) => {
-            let Some(song) = song else { return false };
-            page.songs.insert(at, song.clone());
+            page.songs.insert(*at, song?.clone());
         }
         Edit::Remove(places) => {
-            for at in places {
+            for &at in places {
                 page.songs.remove(at);
             }
         }
     }
     page.can_play = !page.songs.is_empty();
     page.meta = super::count(page.songs.len() as u32, "song");
-    true
+    Some(edit)
+}
+
+/// Where the song at `at` went in a list after `edit` (None: taken out).
+fn moved_by(edit: &Edit, at: usize) -> Option<usize> {
+    match edit {
+        Edit::Nothing => Some(at),
+        Edit::Insert(place) => Some(if at >= *place { at + 1 } else { at }),
+        Edit::Remove(places) => (!places.contains(&at)).then(|| at - places.iter().filter(|&&place| place < at).count()),
+    }
 }
 
 /// A song liked here, as Liked songs lists it.
@@ -227,6 +296,9 @@ impl Controller {
 
     /// A new account's turn: nothing asked, read or drawn for the last one counts.
     pub(super) fn new_list_turn(&self) {
+        // The last account's copies waiting are written first, from its memory.
+        self.own_lists.write_timer.stop();
+        self.write_lists();
         self.own_lists.lists.borrow_mut().new_turn(self.turn.get());
         *self.own_lists.shown.borrow_mut() = None;
         self.own_lists.timer.stop();
@@ -401,7 +473,15 @@ impl Controller {
                 match answer {
                     Ok(playlists) => {
                         if ctl.own_lists.lists.borrow_mut().answered(SIDEBAR, ticket) {
+                            let before: Vec<String> = ctl.playlists.borrow().iter().map(|p| p.id.clone()).collect();
                             ctl.playlists_arrived(playlists);
+                            // A playlist the side bar no longer lists was deleted elsewhere (or is
+                            // no longer shared): its page and copies are retired (B4). (Only a
+                            // reading taken by the one decision: none from before an own change.)
+                            let now: Vec<String> = ctl.playlists.borrow().iter().map(|p| p.id.clone()).collect();
+                            for id in rule::retired_playlists(&before, &now) {
+                                ctl.playlist_gone(&format!("playlist:{id}"));
+                            }
                         }
                     }
                     Err(_) => {
@@ -439,6 +519,26 @@ impl Controller {
         let Some(key) = own_key(&route) else { return };
         if let Some(ticket) = self.list_ask(&key, Moment::Hover) {
             self.read_list(route, key, ticket, Stage::Whole);
+        }
+    }
+
+    /// A song followed from another device is on the player bar, and such a song says nothing
+    /// of its like: Liked songs is read for its heart, in a shown window, if it has not been read
+    /// and then at most every 30 s while one is there (B1, `Moment::Hearts`). Kept, and every
+    /// heart follows it.
+    pub(crate) fn hearts_look(self: &Rc<Self>) {
+        let followed = self.link_steering() && !self.ui.global::<ui::Player>().get_track_id().is_empty();
+        if !followed {
+            self.own_lists.hearts_timer.stop();
+            return;
+        }
+        if !self.own_lists.hearts_timer.running() {
+            self.own_lists.hearts_timer.start(slint::TimerMode::Repeated, Duration::from_secs(5), || {
+                with(|ctl| ctl.hearts_look());
+            });
+        }
+        if let Some(ticket) = self.list_ask(LIKED, Moment::Hearts) {
+            self.read_list(Route::Liked, LIKED.to_string(), ticket, Stage::of(ticket, Stage::List));
         }
     }
 
@@ -513,7 +613,7 @@ impl Controller {
     /// Starts reading the copy of `key` on disk into memory, on the copies' own thread, unless
     /// one is under way; `edit`, a like or unlike made here, goes into it when it is in.
     /// Returns whether a read is under way.
-    pub(crate) fn read_kept(&self, key: &str, edit: Option<(String, bool, Option<Song>)>) -> bool {
+    pub(crate) fn read_kept(&self, key: &str, edit: Option<ListEdit>) -> bool {
         if self.own_lists.lists.borrow().is_gone(key) {
             return false;
         }
@@ -541,6 +641,18 @@ impl Controller {
         }
     }
 
+    /// The playlists' copies on disk, read into memory as the side bar lists them: opening one
+    /// shows it at once, whatever its length, after a restart too (B5).
+    pub(crate) fn preload_playlists(&self) {
+        let ids: Vec<String> = self.playlists.borrow().iter().map(|playlist| playlist.id.clone()).collect();
+        for id in ids {
+            let key = format!("playlist:{id}");
+            if self.kept_list(&key).is_none() && !self.own_lists.cold.borrow().contains_key(&key) {
+                self.read_kept(&key, None);
+            }
+        }
+    }
+
     /// A read of the copy of `key` on disk is in: taken (with the likes made meanwhile put
     /// into it) only if no copy was handed over or dropped since it began and every one handed
     /// over is on the disk (`Copies::read_fits`): else the disk may hold an older one. The page
@@ -553,9 +665,13 @@ impl Controller {
         let fits = self.own_lists.copies.read_fits(&cold.owner, key, cold.seen) && !self.cache.borrow().contains_key(key);
         let kept = match read.filter(|_| fits) {
             Some((age, mut data)) => {
+                if key == LIKED {
+                    // (With the presses made here in it: they are pending, or on the server.)
+                    self.took_liked(&data.songs, true);
+                }
                 let mut edited = false;
-                for (id, liked, song) in &cold.edits {
-                    edited |= edit_liked(&mut data, id, *liked, song.as_ref());
+                for edit in &cold.edits {
+                    edited |= apply_edit(&mut data, edit);
                 }
                 if edited {
                     self.keep_list(key, &data);
@@ -568,12 +684,20 @@ impl Controller {
             // (A copy handed over since is in memory: the newest known.)
             None => self.kept_list(key),
         };
+
         let shown = self.own_lists.shown.borrow().clone().filter(|shown| shown.key == key && shown.waiting);
         let Some(shown) = shown else { return };
         let Some(route) = own_route(key).filter(|route| self.current_route().as_ref() == Some(route)) else { return };
         let mut drawn = shown.drawn;
         if !drawn && let Some(kept) = kept {
             self.draw_kept(key, kept, shown.scroll);
+            drawn = true;
+        } else if !drawn && key == LIKED && self.is_offline() {
+            // Liked songs never kept on this PC, opened offline: what is known of it, and that
+            // the rest is not on this PC (B3). Neither kept nor taken as a reading: it is not
+            // the whole list.
+            self.apply_page(self.liked_known_here(), 0.0);
+            self.ui.global::<ui::View>().set_loading(false);
             drawn = true;
         }
         if let Some(shown) = self.own_lists.shown.borrow_mut().as_mut() {
@@ -656,6 +780,9 @@ impl Controller {
                 self.read_list(route, key, ticket, stage);
             }
             None if !drawn && gone => {
+                // Nothing playable from a hint of it (B4).
+                let title = self.page.borrow().title.clone();
+                self.apply_page(PageData { label: "Playlist".into(), title, ..Default::default() }, 0.0);
                 view.set_loading(false);
                 view.set_error("This playlist has been deleted.".into());
             }
@@ -686,7 +813,10 @@ impl Controller {
             let page = first.as_ref().ok().cloned();
             {
                 let (route, key) = (route.clone(), key.clone());
-                post(move |ctl| ctl.list_answer(&route, &key, ticket, turn, first, stage == Stage::Whole));
+                // The copy to keep is made here: on the window's thread a long list's copy
+                // costs a frame (B6).
+                let spare = first.as_ref().ok().cloned();
+                post(move |ctl| ctl.list_answer(&route, &key, ticket, turn, first.map(|page| (page, spare)), stage == Stage::Whole));
             }
             let Some(page) = page.filter(|_| stage == Stage::Whole) else { return };
             let mut publish = {
@@ -697,7 +827,8 @@ impl Controller {
                 }
             };
             let whole = crate::pages::enrich(&client, &route, &page, &mut publish, &crate::requests::always_wanted()).unwrap_or(page);
-            post(move |ctl| ctl.list_part(&key, ticket, turn, whole, true));
+            let spare = whole.clone();
+            post(move |ctl| ctl.list_part_last(&key, ticket, turn, whole, spare));
         });
     }
 
@@ -710,28 +841,34 @@ impl Controller {
     }
 
     fn list_answer(
-        self: &Rc<Self>, route: &Route, key: &str, ticket: Ticket, turn: u64, answer: crate::subsonic::ApiResult<PageData>,
-        whole: bool,
+        self: &Rc<Self>, route: &Route, key: &str, ticket: Ticket, turn: u64,
+        answer: crate::subsonic::ApiResult<(PageData, Option<PageData>)>, whole: bool,
     ) {
         // Another account's: nothing of it is touched.
         if self.turn.get() != turn {
             return;
         }
         match answer {
-            Ok(mut page) => {
+            Ok((mut page, mut spare)) => {
                 if self.own_lists.lists.borrow_mut().answered(key, ticket) {
                     let on_screen = self.on_screen_key().as_deref() == Some(key);
                     let drawn = on_screen && self.own_lists.shown.borrow().as_ref().is_some_and(|shown| shown.drawn);
                     // A look at a list already drawn leaves its suggestions as they were; a
                     // whole reading brings its own in its later parts.
                     if !whole {
-                        if drawn {
-                            keep_extras(&mut page, &self.page.borrow());
-                        } else if let Some((_, kept)) = self.cache.borrow().get(key) {
-                            keep_extras(&mut page, kept);
+                        let extras = |page: &mut PageData| {
+                            if drawn {
+                                keep_extras(page, &self.page.borrow());
+                            } else if let Some((_, kept)) = self.cache.borrow().get(key) {
+                                keep_extras(page, kept);
+                            }
+                        };
+                        extras(&mut page);
+                        if let Some(spare) = spare.as_mut() {
+                            extras(spare);
                         }
                     }
-                    self.take_reading(key, page);
+                    self.take_reading(key, page, spare);
                 }
             }
             Err(error) => {
@@ -759,15 +896,26 @@ impl Controller {
 
     /// A later part of a whole reading: drawn (and, the last, kept) only if its first part was
     /// taken and nothing since would have passed it over.
-    fn list_part(self: &Rc<Self>, key: &str, ticket: Ticket, turn: u64, mut page: PageData, last: bool) {
+    fn list_part(self: &Rc<Self>, key: &str, ticket: Ticket, turn: u64, page: PageData, last: bool) {
+        self.list_part_spared(key, ticket, turn, page, last.then_some(None));
+    }
+
+    /// The last part of a whole reading, with a copy of it to keep (made off this thread).
+    fn list_part_last(self: &Rc<Self>, key: &str, ticket: Ticket, turn: u64, page: PageData, spare: PageData) {
+        self.list_part_spared(key, ticket, turn, page, Some(Some(spare)));
+    }
+
+    /// `last`: the part is the last, with a copy of it to keep if one was made.
+    fn list_part_spared(self: &Rc<Self>, key: &str, ticket: Ticket, turn: u64, mut page: PageData, last: Option<Option<PageData>>) {
         if self.turn.get() != turn || !self.own_lists.lists.borrow_mut().took(key, ticket) {
             return;
         }
         if key == LIKED {
+            self.took_liked(&page.songs, false);
             self.put_likes_over(&mut page);
         }
-        if last {
-            self.keep_list(key, &page);
+        if let Some(spare) = last {
+            self.keep_list_spared(key, &page, spare);
             self.observe_playlist(&page);
             self.source_list_now(key, &page.songs);
         }
@@ -777,15 +925,30 @@ impl Controller {
     }
 
     /// A reading taken: kept, handed to the queue playing from it, and drawn if on screen.
-    fn take_reading(self: &Rc<Self>, key: &str, mut page: PageData) {
+    fn take_reading(self: &Rc<Self>, key: &str, mut page: PageData, spare: Option<PageData>) {
         if key == LIKED {
+            self.took_liked(&page.songs, false);
             self.put_likes_over(&mut page);
         }
-        self.keep_list(key, &page);
-        self.observe_playlist(&page);
+        // A reading that changes nothing only makes the copy kept as new as it: nothing is
+        // written to disk or drawn again (B6).
+        let unchanged = self.cache.borrow_mut().get_mut(key).is_some_and(|(at, kept)| {
+            let same = *kept == page;
+            if same {
+                *at = Instant::now();
+            }
+            same
+        });
+        if unchanged {
+            spare.map(let_go);
+        } else {
+            self.keep_list_spared(key, &page, spare);
+            self.observe_playlist(&page);
+        }
         self.source_list_now(key, &page.songs);
+        self.listing_follows(&page);
         if self.on_screen_key().as_deref() != Some(key) {
-            return;
+            return let_go(page);
         }
         let shown = self.own_lists.shown.borrow().clone();
         match shown {
@@ -803,14 +966,63 @@ impl Controller {
         }
     }
 
-    /// The server says the playlist `key` is not there (deleted elsewhere): its copies go.
+    /// The playlist `key` is not on the server (deleted elsewhere, or no longer shared): its
+    /// copies go and none is made again, the side bar drops it, and if its page is on screen
+    /// nothing playable is left there and the person is told (B4).
     fn playlist_gone(self: &Rc<Self>, key: &str) {
         self.list_deleted(key);
-        if self.on_screen_key().as_deref() == Some(key) {
+        let Some(id) = key.strip_prefix("playlist:") else { return };
+        let listed = {
+            let mut playlists = self.playlists.borrow_mut();
+            let before = playlists.len();
+            playlists.retain(|playlist| playlist.id != id);
+            playlists.len() != before
+        };
+        if listed {
+            self.show_playlists();
+        }
+        let gone = "This playlist has been deleted.";
+        if self.on_screen_key().as_deref() == Some(key) && self.ui.global::<ui::View>().get_error() != gone {
+            let title = self.page.borrow().title.clone();
+            self.apply_page(PageData { label: "Playlist".into(), title: title.clone(), ..Default::default() }, 0.0);
             let view = self.ui.global::<ui::View>();
             view.set_loading(false);
-            view.set_error("This playlist has been deleted.".into());
+            view.set_error(gone.into());
+            self.toast(if title.is_empty() { gone.to_string() } else { format!("“{title}” has been deleted.") });
         }
+    }
+
+    /// A playlist read whole says another name or count of songs than the side bar lists: the
+    /// side bar follows it (B4).
+    fn listing_follows(&self, page: &PageData) {
+        let Some(playlist) = &page.playlist else { return };
+        let read = (page.title.as_str(), page.songs.len());
+        let changed = {
+            let mut playlists = self.playlists.borrow_mut();
+            let Some(listed) = playlists.iter_mut().find(|listed| listed.id == playlist.id) else { return };
+            let differs = rule::listing_differs(Some((listed.name.as_str(), listed.song_count as usize)), read);
+            if differs {
+                listed.name = read.0.to_string();
+                listed.song_count = read.1 as u32;
+            }
+            differs
+        };
+        if changed {
+            self.show_playlists();
+        }
+    }
+
+    /// Liked songs as far as this PC knows it with no copy kept: the songs liked here and not
+    /// yet on the server, with a word that the rest is not on this PC (B3).
+    fn liked_known_here(&self) -> PageData {
+        let songs: Vec<Song> = self
+            .pending_likes()
+            .into_iter()
+            .filter_map(|(_, liked, song)| song.filter(|_| liked).map(|song| liked_song(&song)))
+            .collect();
+        let mut page = crate::pages::liked_page(songs);
+        page.notice = "The rest of Liked songs isn't kept on this PC. It shows here once the server can be reached.".into();
+        page
     }
 
     /// Liked songs with the presses not yet on the server put over it.
@@ -829,7 +1041,34 @@ impl Controller {
         let Some((owner, dir)) = self.list_owner() else { return };
         let Some(number) = self.own_lists.copies.hand(&owner, key) else { return };
         self.remember(key, Instant::now(), page.clone());
-        self.own_lists.writes.borrow_mut().insert((owner, key.to_string()), (dir.join(file_name(key)), page.clone(), number));
+        self.write_kept(owner, dir, key, number);
+    }
+
+    /// As `keep_list`, with `spare`, a copy of the list as the server sent it made away from
+    /// this thread (B6), kept in place of a copy made here; the presses not yet on the server
+    /// are put over it as they were over `page`.
+    fn keep_list_spared(&self, key: &str, page: &PageData, spare: Option<PageData>) {
+        let Some(mut spare) = spare else { return self.keep_list(key, page) };
+        if key == LIKED {
+            self.put_likes_over(&mut spare);
+        }
+        debug_assert!(spare == *page, "the copy kept is the list taken");
+        let Some((owner, dir)) = self.list_owner() else { return };
+        let Some(number) = self.own_lists.copies.hand(&owner, key) else { return };
+        self.remember(key, Instant::now(), spare);
+        self.write_kept(owner, dir, key, number);
+    }
+
+    /// As `keep_list`, for a copy already put in memory (edited there: B6).
+    fn kept_in_memory(&self, key: &str) {
+        let Some((owner, dir)) = self.list_owner() else { return };
+        let Some(number) = self.own_lists.copies.hand(&owner, key) else { return };
+        self.write_kept(owner, dir, key, number);
+    }
+
+    /// The copy of `key` in memory, handed over as `number`, is written to disk in its turn.
+    fn write_kept(&self, owner: String, dir: PathBuf, key: &str, number: u64) {
+        self.own_lists.writes.borrow_mut().insert((owner, key.to_string()), (dir.join(file_name(key)), number));
         if !self.own_lists.write_timer.running() {
             self.own_lists.write_due.set(Some(Instant::now() + Duration::from_millis(WRITE_AFTER_MS)));
             self.own_lists.write_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(WRITE_AFTER_MS), || {
@@ -843,7 +1082,14 @@ impl Controller {
     fn write_lists(&self) {
         self.own_lists.write_due.set(None);
         let writes: Vec<_> = self.own_lists.writes.borrow_mut().drain().collect();
-        for ((owner, key), (file, page, number)) in writes {
+        let now_owner = self.list_owner().map(|(owner, _)| owner);
+        for ((owner, key), (file, number)) in writes {
+            // The copy in memory is the newest handed over (a newer one replaces this write;
+            // one dropped is not written, and nor is it when the account has changed).
+            if now_owner.as_deref() != Some(owner.as_str()) {
+                continue;
+            }
+            let Some(page) = self.cache.borrow().get(&key).map(|(_, page)| page.clone()) else { continue };
             let copies = self.own_lists.copies.clone();
             #[cfg(test)]
             let counted = self.own_lists.disk_writes.clone();
@@ -883,24 +1129,33 @@ impl Controller {
     /// stay on their songs.
     pub(crate) fn take_list_in(self: &Rc<Self>, data: PageData) {
         if *self.page.borrow() == data {
-            return;
+            return let_go(data);
         }
+        self.keep_view_over(|ctl| {
+            let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
+            ctl.apply_page(data, scroll);
+        });
+    }
+
+    /// Draws the list on screen again by `draw`, keeping what the person is looking at: the
+    /// song at the top of the view stays where it is, and the selection and the keyboard's row
+    /// stay on their songs.
+    fn keep_view_over(self: &Rc<Self>, draw: impl FnOnce(&Rc<Self>)) {
         let view = self.ui.global::<ui::View>();
         let scroll = view.get_scroll_y();
-        let ids = |ctl: &Controller| ctl.tracks_model.iter().map(|track| track.id.to_string()).collect::<Vec<_>>();
+        let ids = |ctl: &Controller| ctl.tracks_model.iter().map(|track| track.id).collect::<Vec<_>>();
         let old = ids(self);
         let chosen = rule::chosen_at(&old, self.selection.borrow().iter().copied());
         let cursor = rule::chosen_at(&old, self.selection_cursor.get());
         let anchor = rule::chosen_at(&old, self.selection_anchor.get());
-        // The row at the top of the view, once the view is down among the rows.
-        let below = -scroll - view.get_rows_top();
-        let first = (below > 0.0).then(|| (below / ROW_HEIGHT).floor() as usize);
-        self.apply_page(data, scroll);
+        // The first row the person can see, below the controls once they stick (B5).
+        let first = rule::first_visible_row(-scroll, view.get_rows_top());
+        draw(self);
         let new = ids(self);
         if let Some(first) = first
             && let Some(place) = rule::kept_place(&old, &new, first)
         {
-            view.set_scroll_y(scroll - (place as f32 - first as f32) * ROW_HEIGHT);
+            view.set_scroll_y(scroll - (place as f32 - first as f32) * rule::ROW_HEIGHT);
         }
         if !chosen.is_empty() {
             self.set_selection(rule::places_of(&new, &chosen).into_iter().collect());
@@ -918,24 +1173,107 @@ impl Controller {
         let song = song.filter(|song| song.id == id).map(liked_song);
         let on_screen = self.current_route() == Some(Route::Liked) && self.page.borrow().liked_songs;
         if on_screen {
-            let mut page = self.page.borrow().clone();
-            if edit_liked(&mut page, id, liked, song.as_ref()) {
+            // (Changed where it is, not copied: a copy of a long list costs a frame: B6.)
+            let had = self.page.borrow().songs.len();
+            let edit = edit_liked_at(&mut self.page.borrow_mut(), id, liked, song.as_ref());
+            if let Some(edit) = edit {
+                // (Nothing the queue does on a change draws a page.)
+                let page = self.page.borrow();
                 self.source_list_now(LIKED, &page.songs);
-                self.take_list_in(page);
+                drop(page);
+                self.keep_view_over(|ctl| ctl.redraw_page_edited(&|at| moved_by(&edit, at), had));
             }
         }
         // The kept copy; one on disk only is read away from this thread and the edit put into
         // it then (an opening meanwhile waits for it). Nothing kept: the next reading has it,
         // with the presses put over it.
-        let Some((_, mut page)) = self.kept_list(LIKED) else {
-            self.read_kept(LIKED, Some((id.to_string(), liked, song)));
+        // (Edited where it is kept, not copied: a copy of a long list costs a frame: B6.)
+        let kept = self.cache.borrow_mut().remove(LIKED);
+        let Some((at, mut page)) = kept else {
+            self.read_kept(LIKED, Some(ListEdit::Like(id.to_string(), liked, song)));
             return;
         };
-        if edit_liked(&mut page, id, liked, song.as_ref()) {
-            if !on_screen {
-                self.source_list_now(LIKED, &page.songs);
+        let edited = edit_liked(&mut page, id, liked, song.as_ref());
+        if edited && !on_screen {
+            self.source_list_now(LIKED, &page.songs);
+        }
+        self.cache.borrow_mut().insert(LIKED.to_string(), (if edited { Instant::now() } else { at }, page));
+        if edited {
+            self.kept_in_memory(LIKED);
+        }
+    }
+
+    /// A change made here to the playlist `id` (songs added or taken out), drawn at once
+    /// wherever the playlist is shown: its rows, its count and running time, the side bar's
+    /// count, the queue playing from it, and its copies in memory and on disk (B2). The server
+    /// is told by the caller; a refusal drops the copies and reads it again.
+    pub(crate) fn playlist_edited_here(self: &Rc<Self>, id: &str, edit: ListEdit) {
+        let key = format!("playlist:{id}");
+        let on_screen = self.on_screen_key().as_deref() == Some(key.as_str())
+            && self.page.borrow().playlist.as_ref().is_some_and(|playlist| playlist.id == id);
+        let count = if on_screen {
+            let mut page = self.page.borrow().clone();
+            if apply_edit(&mut page, &edit) {
+                return self.playlist_page_now(id, page);
             }
-            self.keep_list(LIKED, &page);
+            None
+        } else {
+            // (Edited where it is kept, not copied: B6.)
+            let kept = self.cache.borrow_mut().remove(&key);
+            match kept {
+                Some((at, mut page)) => {
+                    let edited = apply_edit(&mut page, &edit);
+                    if edited {
+                        self.source_list_now(&key, &page.songs);
+                    }
+                    let count = edited.then_some(page.songs.len());
+                    self.cache.borrow_mut().insert(key.clone(), (if edited { Instant::now() } else { at }, page));
+                    if edited {
+                        self.kept_in_memory(&key);
+                    }
+                    count
+                }
+                None => {
+                    // A copy on disk only: the edit goes into it when it is in.
+                    self.read_kept(&key, Some(edit.clone()));
+                    None
+                }
+            }
+        };
+        self.listed_count(id, count, &edit);
+    }
+
+    /// The playlist `id` on screen, as changed here (`page`): drawn without a jump, its count
+    /// and running time with it, kept, and followed by the side bar and the queue (B2).
+    pub(crate) fn playlist_page_now(self: &Rc<Self>, id: &str, mut page: PageData) {
+        let key = format!("playlist:{id}");
+        summed(&mut page);
+        self.keep_list(&key, &page);
+        self.source_list_now(&key, &page.songs);
+        self.listed_count(id, Some(page.songs.len()), &ListEdit::Append(Vec::new()));
+        self.take_list_in(page);
+    }
+
+    /// The side bar's count for the playlist `id`: `count` if known, else moved by `edit`.
+    fn listed_count(&self, id: &str, count: Option<usize>, edit: &ListEdit) {
+        let changed = {
+            let mut playlists = self.playlists.borrow_mut();
+            match playlists.iter_mut().find(|playlist| playlist.id == id) {
+                Some(listed) => {
+                    let was = listed.song_count;
+                    listed.song_count = match (count, &edit) {
+                        (Some(count), _) => count as u32,
+                        (None, ListEdit::Append(songs)) => was.saturating_add(songs.len() as u32),
+                        (None, ListEdit::Remove(chosen)) => was.saturating_sub(chosen.len() as u32),
+                        (None, ListEdit::Like(..)) => was,
+                    };
+                    listed.song_count != was
+                }
+                None => false,
+            }
+        };
+        if changed {
+            self.show_playlists();
         }
     }
 

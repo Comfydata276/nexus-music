@@ -1457,8 +1457,25 @@ impl Controller {
 
     // ---- playlists -----------------------------------------------------------------------------
 
+    /// A playlist can't be changed offline (B2: no held playlist edits): the press is refused
+    /// in words at once, and nothing changes. Returns whether it was.
+    pub(crate) fn refuse_playlist_edit_offline(&self) -> bool {
+        if !self.is_offline() {
+            return false;
+        }
+        self.toast(if self.settings.borrow().offline {
+            "Playlists can't be changed in Offline mode."
+        } else {
+            "Playlists can't be changed while the server can't be reached."
+        });
+        true
+    }
+
     /// Adds songs to a playlist, first asking what to do about any that are already in it.
     pub fn add_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>) {
+        if self.refuse_playlist_edit_offline() {
+            return;
+        }
         let id = playlist_id.clone();
         self.request(
             move |client| client.playlist(&id),
@@ -1493,7 +1510,11 @@ impl Controller {
         );
     }
 
+    /// The songs go in at once, wherever the playlist is shown, and the server is told (B2).
     fn add_songs_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>) {
+        if self.refuse_playlist_edit_offline() {
+            return;
+        }
         let known_name = self.listening_playlist_name(&playlist_id);
         let name = known_name.clone().unwrap_or_else(|| "playlist".into());
         let observed = crate::journal::ActionTime::now();
@@ -1503,6 +1524,7 @@ impl Controller {
         // have these songs (C59).
         self.list_changing(&key);
         self.sidebar_changing();
+        self.playlist_edited_here(&playlist_id, crate::controller::own_lists::ListEdit::Append(songs));
         self.request(
             move |client| {
                 client.add_to_playlist(&playlist_id, &ids)?;
@@ -1520,15 +1542,20 @@ impl Controller {
                     });
                     ctl.list_changed(&key);
                     ctl.toast(format!("Added to “{name}”"));
-                    // The playlist as kept stays, and is asked for again: on screen, the new
-                    // songs are taken in without a jump (C59).
+                    // The playlist as kept (with the songs in) stays, and is asked for again:
+                    // on screen, what else changed is taken in without a jump (C59).
                     ctl.list_outdated(&key);
                     ctl.sidebar_changed();
                 }
                 Err(e) => {
+                    // Not added: the copies that show it go, and it is read again as it is.
                     ctl.list_changed(&key);
+                    ctl.invalidate(&key);
                     ctl.sidebar_changed();
                     ctl.toast(e.to_string());
+                    if ctl.current_route().is_some_and(|route| route.cache_key() == key) {
+                        ctl.refresh();
+                    }
                 }
             },
         );
@@ -1537,23 +1564,19 @@ impl Controller {
     /// Takes songs out of the playlist on screen. They disappear at once; the server is told
     /// in the background, and the page is reloaded from it if that fails.
     fn remove_rows_from_playlist(self: &Rc<Self>, playlist_id: String, rows: &[usize]) {
+        if self.refuse_playlist_edit_offline() {
+            return;
+        }
         let mut rows: Vec<usize> = rows.to_vec();
         rows.sort_unstable();
         rows.dedup();
         let before = {
-            let mut page = self.page.borrow_mut();
+            let page = self.page.borrow();
             if page.playlist.as_ref().is_none_or(|p| p.id != playlist_id) {
                 return;
             }
             rows.retain(|&row| row < page.songs.len());
-            let before = page.songs.clone();
-            let mut index = 0;
-            page.songs.retain(|_| {
-                index += 1;
-                rows.binary_search(&(index - 1)).is_err()
-            });
-            page.can_play = !page.songs.is_empty();
-            before
+            page.songs.clone()
         };
         if rows.is_empty() {
             return;
@@ -1567,14 +1590,10 @@ impl Controller {
             std::time::Instant::now(),
             crate::controller::Undo::Removed { playlist: playlist_id.clone(), before, places: rows.clone(), dates },
         ));
-        let key = format!("playlist:{playlist_id}");
-        // If the queue is playing from this playlist, the songs leave it too.
-        let songs = self.page.borrow().songs.clone();
-        self.source_list_now(&key, &songs);
-        self.rebuild_tracks();
-        // Kept as it now is, in memory and on disk, by the lists' rules (C59).
-        let data = self.page.borrow().clone();
-        self.keep_list(&key, &data);
+        // Gone at once wherever the playlist is shown: the rows, its count and running time, the
+        // side bar, the queue playing from it, and its copies (B2).
+        let chosen = nexus_core::own_lists::chosen_at(&ids, rows.iter().copied());
+        self.playlist_edited_here(&playlist_id, crate::controller::own_lists::ListEdit::Remove(chosen));
         self.toast_with_undo(if rows.len() == 1 {
             "Removed from the playlist".to_string()
         } else {

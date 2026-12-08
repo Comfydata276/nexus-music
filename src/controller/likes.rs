@@ -28,6 +28,8 @@ use super::own_lists::LIKED;
 use crate::config::Durable;
 use crate::offline::Pending;
 use crate::subsonic::{ApiError, Song};
+use crate::ui;
+use slint::ComponentHandle as _;
 
 #[derive(Default)]
 pub struct LikeLedger {
@@ -149,6 +151,75 @@ impl Controller {
         self.likes.likes.borrow_mut().forget();
         self.likes.presses.borrow_mut().clear();
         self.likes.retries.borrow_mut().clear();
+    }
+
+    /// The heart of the song `id` where it is known without the song (B1): the person's own
+    /// press while the server does not have it, else what the server said of it since Liked
+    /// songs was taken, else Liked songs as last taken; else (Liked songs not known yet) a press
+    /// made here this session. None: only the song's own word is left.
+    pub(crate) fn heart_known(&self, id: &str) -> Option<bool> {
+        self.likes.likes.borrow().liked_known(id).or_else(|| self.stars.borrow().get(id).copied())
+    }
+
+    /// A reading of Liked songs was taken (as the server sent it): every heart follows it
+    /// (B1). Kept copies stand for it only until a reading is known (`kept`).
+    pub(crate) fn took_liked(self: &Rc<Self>, songs: &[Song], kept: bool) {
+        use nexus_core::likes::Hearts;
+        let ids = songs.iter().map(|song| song.id.as_str());
+        let hearts = if kept {
+            if self.likes.likes.borrow_mut().took_kept(ids) { Hearts::Any } else { Hearts::Same }
+        } else {
+            self.likes.likes.borrow_mut().take_list(ids)
+        };
+        match hearts {
+            Hearts::Same => {}
+            // (Only the hearts that changed are drawn again: a long list's rows are thousands.)
+            Hearts::These(ids) => self.hearts_changed_of(&ids),
+            Hearts::Any => self.hearts_changed(),
+        }
+    }
+
+    /// The hearts of the songs `ids` drawn again from the one source, wherever they are.
+    fn hearts_changed_of(self: &Rc<Self>, ids: &[String]) {
+        let player = self.ui.global::<ui::Player>();
+        for id in ids {
+            let Some(liked) = self.heart_known(id) else { continue };
+            if player.get_track_id() == id.as_str() {
+                let mut track = player.get_track();
+                if std::mem::replace(&mut track.starred, liked) != liked {
+                    player.set_track(track);
+                }
+            }
+            self.each_row_of(id, |track| std::mem::replace(&mut track.starred, liked) != liked);
+        }
+        self.sync_mini();
+        self.sync_tray();
+    }
+
+    /// Every heart drawn (the player bar, the mini player, the taskbar, every row) is drawn
+    /// again from the one source, where it is known.
+    pub(crate) fn hearts_changed(self: &Rc<Self>) {
+        use slint::Model as _;
+        let player = self.ui.global::<ui::Player>();
+        let id = player.get_track_id();
+        if let Some(liked) = Some(id).filter(|id| !id.is_empty()).and_then(|id| self.heart_known(&id)) {
+            let mut track = player.get_track();
+            if std::mem::replace(&mut track.starred, liked) != liked {
+                player.set_track(track);
+            }
+        }
+        for model in [&self.queue_model, &self.up_next_model, &self.history_model, &self.tracks_model] {
+            for row in 0..model.row_count() {
+                let Some(mut track) = model.row_data(row) else { continue };
+                if let Some(liked) = self.heart_known(&track.id)
+                    && std::mem::replace(&mut track.starred, liked) != liked
+                {
+                    model.set_row_data(row, track);
+                }
+            }
+        }
+        self.sync_mini();
+        self.sync_tray();
     }
 
     /// The server is there again: what was held is sent, what was not known is checked.

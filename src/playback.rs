@@ -3010,14 +3010,17 @@ impl Controller {
     /// started from and it has changed (songs added, removed or moved, here or on another
     /// device), the queue follows: see `follow_list`.
     pub fn source_list_now(self: &Rc<Self>, key: &str, songs: &[Song]) {
-        let ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
         {
             let pb = self.playback.borrow();
             // (A queue from before lists were kept has nothing to compare with.)
-            if key.is_empty() || pb.source != key || pb.queue.is_empty() || pb.source_list.is_empty() || pb.source_list == ids {
+            if key.is_empty() || pb.source != key || pb.queue.is_empty() || pb.source_list.is_empty() {
+                return;
+            }
+            if pb.source_list.len() == songs.len() && pb.source_list.iter().zip(songs).all(|(id, song)| *id == song.id) {
                 return;
             }
         }
+        let ids: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
         let view = self.order_for(key, songs);
         self.came_in(Who::Nobody, What::Playing);
         {
