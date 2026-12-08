@@ -2109,10 +2109,13 @@ impl Controller {
             .map(|&index| (self.queue_number.get(), index));
         let entry_changed = std::mem::replace(&mut pb.seek_entry, entry) != entry;
         drop(pb);
-        if returning_from_link || entry_changed
-            || player.get_track_id().as_str() != current.map_or("", |song| song.id.as_str())
-        {
+        let song_changed = player.get_track_id().as_str() != current.map_or("", |song| song.id.as_str());
+        if returning_from_link || entry_changed || song_changed {
             self.invalidate_seek_gesture();
+        }
+        if song_changed {
+            // The bar's heart: the new song is read from the server for it (C65).
+            self.bar_heart_soon();
         }
         match current {
             Some(song) => {

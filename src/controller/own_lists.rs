@@ -350,6 +350,7 @@ impl Controller {
     pub(crate) fn lists_offline(&self, on: bool) {
         self.own_lists.lists.borrow_mut().offline(on);
         self.arm_list_check();
+        if on { self.bar_heart_offline() } else { self.bar_heart_soon() }
     }
 
     /// An own change to `key` is on its way to the server.
@@ -630,6 +631,7 @@ impl Controller {
     /// The window has come to the front (activated, restored, or back from the tray): the
     /// side bar's playlists and the list on screen are asked for, unless just read.
     pub(crate) fn came_to_front(self: &Rc<Self>) {
+        self.bar_heart_soon();
         if let Some(ticket) = self.list_ask(SIDEBAR, Moment::Front) {
             self.read_sidebar(ticket);
         }
@@ -644,6 +646,7 @@ impl Controller {
     /// The server can be reached again: the list on screen and the side bar are asked for (in
     /// a shown window).
     pub(crate) fn lists_back_online(self: &Rc<Self>) {
+        self.bar_heart_soon();
         if let Some(ticket) = self.list_ask(SIDEBAR, Moment::Changed) {
             self.read_sidebar(ticket);
         }

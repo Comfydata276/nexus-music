@@ -1817,9 +1817,11 @@ impl Controller {
             self.sync_playing();
         }
         self.sync_tray();
-        // A followed song's heart: Liked songs is read for it if need be (B1).
+        // A followed song's heart: Liked songs is read for it if need be (B1), and the song
+        // itself at once (C65).
         if track_changed {
             self.hearts_look();
+            self.bar_heart_soon();
         }
         #[cfg(windows)]
         self.media_playing(confirmed_playing, position);

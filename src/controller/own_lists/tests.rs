@@ -2492,3 +2492,119 @@ fn c59_b6_measure_the_window_threads_cost() {
     });
     assert_eq!(ctl.selection.borrow().len(), 500, "the selection kept");
 }
+
+/// C65 (D6): the song on the player bar, playing here, is read by itself for its heart: a like
+/// made on another device reaches the bar within the pace, with one small reading of the song
+/// and no reading of Liked songs; Liked songs on screen takes the song in as a like made here
+/// does. Hidden, nothing is asked; shown again inside the pace, nothing twice. On 09b51ee the
+/// bar's heart waited for the track to change or Liked songs to be read: 60 to 80 s and more.
+#[test]
+fn c65_the_bars_heart_follows_a_like_made_elsewhere_by_a_reading_of_the_song() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Liked, &[]);
+    let player = ctl.ui.global::<ui::Player>();
+    let birch = Song { id: "birch".into(), title: "Birch".into(), artist: "Wren".into(), ..Default::default() };
+    player.set_track_id("birch".into());
+    player.set_track(ctl.track_row(&birch));
+    let (songs, lists) = (rig.asked("/rest/getSong"), rig.asked("/rest/getStarred2"));
+    // The song came to the bar: read at once.
+    ctl.bar_heart_look();
+    rig.until("the bar's song read", |_| rig.asked("/rest/getSong") == songs + 1);
+    rig.settle();
+    assert!(!player.get_track().starred);
+    // Liked on another device; inside the pace nothing is asked.
+    rig.lib().liked = ids(&["birch"]);
+    rig.later(10_000);
+    ctl.bar_heart_look();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSong"), songs + 1, "inside the pace");
+    rig.later(21_000);
+    ctl.bar_heart_look();
+    rig.until("the bar's heart follows the like made there", |_| player.get_track().starred);
+    assert_eq!(rig.asked("/rest/getSong"), songs + 2);
+    assert_eq!(rig.asked("/rest/getStarred2"), lists, "no reading of the whole of Liked songs");
+    assert_eq!(rig.shown(), ids(&["birch"]), "Liked songs on screen takes the song in");
+    assert_eq!(rig.kept(LIKED), Some(ids(&["birch"])), "and its kept copy");
+    assert!(ctl.tray_state.borrow().as_ref().is_some_and(|state| state.starred), "the taskbar's like");
+    // Hidden: nothing is asked, however long.
+    ctl.ui.hide().unwrap();
+    rig.lib().liked.clear();
+    rig.later(120_000);
+    ctl.bar_heart_look();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSong"), songs + 2, "nothing asked while hidden");
+    // Shown again: read once (the pace is long past), and not twice.
+    ctl.ui.show().unwrap();
+    ctl.bar_heart_look();
+    ctl.bar_heart_look();
+    rig.until("the unlike made there", |_| !player.get_track().starred);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSong"), songs + 3);
+    assert_eq!(rig.shown(), Vec::<String>::new(), "Liked songs on screen lets the song go");
+}
+
+/// C65: a press made while a reading of the bar's song is out stands: the reading, asked
+/// before it, says the server does not have the like, and the heart stays as pressed, on the bar
+/// and in Liked songs. A reading asked after the press is taken as the server's word.
+#[test]
+fn c65_a_press_made_while_the_bars_reading_is_out_stands_over_it() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.open(Route::Settings);
+    rig.settle();
+    let player = ctl.ui.global::<ui::Player>();
+    let birch = Song { id: "birch".into(), title: "Birch".into(), artist: "Wren".into(), ..Default::default() };
+    player.set_track_id("birch".into());
+    player.set_track(ctl.track_row(&birch));
+    rig.hold("/rest/getSong", 1);
+    ctl.bar_heart_look();
+    let reading = rig.held("/rest/getSong");
+    // The person likes the song; the like reaches the server.
+    ctl.toggle_song_star(&birch);
+    rig.until("the like on the server", |ctl| rig.liked_on_server() == ids(&["birch"]) && !ctl.like_pending("birch"));
+    assert!(player.get_track().starred);
+    // The reading, asked before the press, says not liked: the press stands.
+    rig.release(reading, Release::Answer);
+    rig.settle();
+    assert!(player.get_track().starred, "an older reading never turns the heart back");
+    assert_eq!(ctl.heart_known("birch"), Some(true));
+    // The next reading (after the pace) is the server's word, and agrees.
+    rig.later(31_000);
+    let songs = rig.asked("/rest/getSong");
+    ctl.bar_heart_look();
+    rig.until("read again", |_| rig.asked("/rest/getSong") == songs + 1);
+    rig.settle();
+    assert!(player.get_track().starred);
+}
+
+/// C65: the song on the bar changes while its reading is out (another device skipped on): the
+/// answer is for the old song and changes nothing on the new one, and the new one is read once
+/// the old answer is in, never two at once.
+#[test]
+fn c65_the_song_changing_while_its_reading_is_out_changes_nothing_on_the_new_one() {
+    let rig = Rig::new(&["birch"], &[]);
+    let ctl = &rig.ctl;
+    rig.open(Route::Settings);
+    rig.settle();
+    let player = ctl.ui.global::<ui::Player>();
+    let bar = |id: &str| {
+        let song = Song { id: id.into(), title: title(id), artist: "Wren".into(), ..Default::default() };
+        player.set_track_id(id.into());
+        player.set_track(ctl.track_row(&song));
+    };
+    bar("alder");
+    rig.hold("/rest/getSong", 1);
+    ctl.bar_heart_look();
+    let old = rig.held("/rest/getSong");
+    bar("birch");
+    ctl.bar_heart_look();
+    rig.settle();
+    assert_eq!(rig.waiting("/rest/getSong"), 1, "no second reading while one is out");
+    let songs = rig.asked("/rest/getSong");
+    // The old song's answer (not liked) is in: nothing on Birch.
+    rig.release(old, Release::Answer);
+    rig.until("Birch read once Alder's answer is in", |_| rig.asked("/rest/getSong") == songs + 1);
+    rig.until("Birch's heart from its own reading", |_| player.get_track().starred);
+    assert_eq!(ctl.heart_known("alder"), None, "the old song's answer was not taken");
+}

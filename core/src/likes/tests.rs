@@ -316,3 +316,217 @@ fn a_reading_is_taken_by_what_it_changes_and_says_whether_any_heart_did() {
     assert!(likes.took_list(&one_more));
     assert_eq!(likes.liked_known("wren"), Some(true));
 }
+
+// ---- C65: the bar's heart kept up with the server, one song read at the lists' pace ----------
+
+const PACE: u64 = BAR_HEART_EVERY_MS;
+
+fn ask(bar: &mut BarHeart, now: u64, song: &str) -> SongAsk {
+    bar.look(now, Some(song), true, false).unwrap_or_else(|| panic!("expected a reading of {song} at {now}"))
+}
+
+#[test]
+fn c65_a_song_coming_to_the_bar_is_read_at_once_then_at_the_pace_whatever_else() {
+    let mut bar = BarHeart::new();
+    assert_eq!(bar.next_ms(0, true, false), None, "nothing on the bar: nothing to ask");
+    let first = ask(&mut bar, 1_000, "alder");
+    assert_eq!(bar.answered(1_200, first.number, Some(true)), Some(("alder".into(), true)));
+    assert_eq!(bar.next_ms(1_200, true, false), Some(1_000 + PACE));
+    for now in (1_200..1_000 + PACE).step_by(500) {
+        assert_eq!(bar.look(now, Some("alder"), true, false), None, "inside the pace at {now}");
+    }
+    let second = ask(&mut bar, 1_000 + PACE, "alder");
+    assert!(second.number > first.number);
+}
+
+#[test]
+fn c65_the_same_song_on_the_bar_for_an_hour_is_read_every_pace_never_closer() {
+    let mut bar = BarHeart::new();
+    let mut asked = Vec::new();
+    // The app looks every second (more often than it needs); each reading answers in 300 ms.
+    let mut out: Option<(u64, u64)> = None;
+    for now in (0..3_600_000u64).step_by(100) {
+        if let Some((number, at)) = out
+            && now >= at + 300
+        {
+            bar.answered(now, number, Some(false));
+            out = None;
+        }
+        if now % 1_000 == 0
+            && let Some(reading) = bar.look(now, Some("alder"), true, false)
+        {
+            asked.push(now);
+            out = Some((reading.number, now));
+        }
+    }
+    assert_eq!(asked.len(), (3_600_000 / PACE) as usize, "one reading per pace: {} in the hour", asked.len());
+    assert!(asked.windows(2).all(|pair| pair[1] - pair[0] >= PACE), "never closer than the pace");
+}
+
+#[test]
+fn c65_nothing_is_asked_hidden_or_offline_and_none_for_the_hour_when_never_shown() {
+    let mut bar = BarHeart::new();
+    for now in (0..3_600_000u64).step_by(1_000) {
+        assert_eq!(bar.look(now, Some("alder"), false, false), None);
+        assert_eq!(bar.next_ms(now, false, false), None);
+    }
+    for now in (0..60_000u64).step_by(1_000) {
+        assert_eq!(bar.look(now, Some("alder"), true, true), None);
+        assert_eq!(bar.next_ms(now, true, true), None);
+    }
+}
+
+#[test]
+fn c65_the_window_hidden_mid_reading_and_shown_inside_the_pace_asks_once_not_twice() {
+    let mut bar = BarHeart::new();
+    let reading = ask(&mut bar, 0, "alder");
+    assert_eq!(bar.look(500, Some("alder"), false, false), None, "hidden");
+    // The answer comes while hidden: still the song's word.
+    assert_eq!(bar.answered(800, reading.number, Some(true)), Some(("alder".into(), true)));
+    assert_eq!(bar.look(5_000, Some("alder"), true, false), None, "shown again inside the pace");
+    assert_eq!(bar.next_ms(5_000, true, false), Some(PACE));
+    assert!(bar.look(PACE, Some("alder"), true, false).is_some());
+}
+
+#[test]
+fn c65_the_song_changing_while_its_reading_is_out_changes_nothing_on_the_new_song() {
+    let mut bar = BarHeart::new();
+    let mut likes = Likes::new();
+    likes.took_list(["birch"]);
+    let old = ask(&mut bar, 0, "alder");
+    let mark = likes.mark();
+    // The song changes: no second reading while one is out.
+    assert_eq!(bar.look(400, Some("birch"), true, false), None);
+    // The answer is for the old song: taken for nothing.
+    assert_eq!(bar.answered(600, old.number, Some(false)), None);
+    assert_eq!(likes.liked_known("birch"), Some(true), "the new song's heart is untouched");
+    // The new song is read at once.
+    let new = ask(&mut bar, 600, "birch");
+    assert_eq!(new.id, "birch");
+    assert_eq!(bar.answered(700, new.number, Some(false)), Some(("birch".into(), false)));
+    assert!(likes.read_song("birch", false, mark));
+    assert_eq!(likes.liked_known("birch"), Some(false));
+}
+
+#[test]
+fn c65_a_press_made_while_a_reading_is_out_stands_and_an_older_reading_never_turns_it_back() {
+    let mut likes = Likes::new();
+    likes.took_list(Vec::<String>::new());
+    let mark = likes.mark();
+    // The reading is out; the person likes the song.
+    let (write, _) = send(&likes.press("alder", true, false));
+    // The reading (asked before the press) says not liked: the press stands.
+    assert!(!likes.read_song("alder", false, mark));
+    assert_eq!(likes.liked_known("alder"), Some(true));
+    // The like is done; the old reading's word still never turns the heart back.
+    likes.result("alder", write, Outcome::Done);
+    assert!(!likes.read_song("alder", false, mark));
+    assert_eq!(likes.liked_known("alder"), Some(true));
+    // A reading asked after it is the server's newer word, and is taken.
+    let later = likes.mark();
+    assert!(likes.read_song("alder", false, later));
+    assert_eq!(likes.liked_known("alder"), Some(false));
+}
+
+#[test]
+fn c65_a_reading_asked_before_liked_songs_was_taken_is_not_taken_and_one_after_is() {
+    let mut likes = Likes::new();
+    likes.took_list(["alder"]);
+    let before = likes.mark();
+    likes.took_list(["alder", "birch"]);
+    assert!(!likes.read_song("alder", false, before), "older than the list taken");
+    assert_eq!(likes.liked_known("alder"), Some(true));
+    let after = likes.mark();
+    assert!(likes.read_song("alder", false, after));
+    // The same word again changes nothing.
+    assert!(!likes.read_song("alder", false, likes.mark()));
+    // The next list taken stands over it (it is newer), and says which heart differs.
+    assert_eq!(likes.take_list(["birch"]), Hearts::These(vec!["alder".into()]));
+    assert_eq!(likes.liked_known("alder"), Some(false));
+}
+
+#[test]
+fn c65_offline_switched_on_mid_reading_takes_no_answer_and_back_online_reads_at_once() {
+    let mut bar = BarHeart::new();
+    let reading = ask(&mut bar, 0, "alder");
+    assert_eq!(bar.look(300, Some("alder"), true, true), None);
+    assert_eq!(bar.answered(500, reading.number, Some(true)), None, "asked before Offline mode was switched on");
+    assert_eq!(bar.look(5_000, Some("alder"), true, true), None);
+    // Back online inside the pace: read at once (the heart may be behind).
+    assert!(bar.look(6_000, Some("alder"), true, false).is_some());
+}
+
+#[test]
+fn c65_a_failed_reading_backs_off_then_the_next_success_is_taken_and_the_pace_resumes() {
+    let mut bar = BarHeart::new();
+    let first = ask(&mut bar, 0, "alder");
+    assert_eq!(bar.answered(100, first.number, None), None);
+    assert_eq!(bar.next_ms(100, true, false), Some(100 + crate::own_lists::backoff_ms(1)));
+    assert_eq!(bar.look(PACE, Some("alder"), true, false), None, "backing off");
+    let second = ask(&mut bar, 100 + crate::own_lists::backoff_ms(1), "alder");
+    let at = 200 + crate::own_lists::backoff_ms(1);
+    assert_eq!(bar.answered(at, second.number, None), None);
+    // Doubled.
+    assert_eq!(bar.next_ms(at, true, false), Some(at + crate::own_lists::backoff_ms(2)));
+    let third = ask(&mut bar, at + crate::own_lists::backoff_ms(2), "alder");
+    let done = at + crate::own_lists::backoff_ms(2) + 50;
+    assert_eq!(bar.answered(done, third.number, Some(true)), Some(("alder".into(), true)));
+    assert_eq!(bar.next_ms(done, true, false), Some(done - 50 + PACE), "the pace again, no back-off");
+}
+
+#[test]
+fn c65_a_reading_with_no_answer_is_taken_as_lost_after_a_minute_and_asked_again() {
+    let mut bar = BarHeart::new();
+    let first = ask(&mut bar, 0, "alder");
+    assert_eq!(bar.look(crate::own_lists::ASK_LOST_MS - 1, Some("alder"), true, false), None);
+    let second = ask(&mut bar, crate::own_lists::ASK_LOST_MS, "alder");
+    assert_eq!(bar.answered(crate::own_lists::ASK_LOST_MS + 10, first.number, Some(true)), None, "the lost one");
+    assert!(bar.answered(crate::own_lists::ASK_LOST_MS + 20, second.number, Some(true)).is_some());
+}
+
+#[test]
+fn c65_sign_out_mid_reading_changes_nothing_for_the_next_account() {
+    let mut bar = BarHeart::new();
+    let mut likes = Likes::new();
+    let reading = ask(&mut bar, 0, "alder");
+    bar.forget();
+    likes.forget();
+    assert_eq!(bar.answered(200, reading.number, Some(true)), None);
+    assert_eq!(likes.liked_known("alder"), None);
+    // The next account's song is read afresh, under a new number.
+    let next = ask(&mut bar, 300, "alder");
+    assert_ne!(next.number, reading.number);
+}
+
+#[test]
+fn c65_the_phone_changing_song_every_few_seconds_piles_up_no_readings() {
+    let mut bar = BarHeart::new();
+    let songs = ["alder", "birch", "cedar", "damson", "elder"];
+    let mut asked = 0;
+    let mut out: Option<(u64, u64)> = None;
+    let mut most_out = 0;
+    // A new song every 3 s for ten minutes; a reading takes 4 s to answer (slower than the
+    // changes); the app looks every 500 ms.
+    for now in (0..600_000u64).step_by(500) {
+        let song = songs[(now / 3_000) as usize % songs.len()];
+        if let Some((number, at)) = out
+            && now >= at + 4_000
+        {
+            let taken = bar.answered(now, number, Some(true));
+            if let Some((id, _)) = taken {
+                assert_eq!(id, song, "only the song on the bar is taken");
+            }
+            out = None;
+        }
+        if let Some(reading) = bar.look(now, Some(song), true, false) {
+            assert!(out.is_none(), "a second reading while one is out");
+            asked += 1;
+            out = Some((reading.number, now));
+        }
+        most_out = most_out.max(out.iter().count());
+    }
+    assert_eq!(most_out, 1);
+    // At most one reading per answer's time: never more than the changes, never piling up.
+    assert!(asked <= 600_000 / 4_000 + 1, "{asked} readings");
+    assert!(asked >= 600_000 / 4_500, "{asked} readings: the bar still followed");
+}

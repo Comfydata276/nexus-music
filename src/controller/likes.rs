@@ -16,12 +16,17 @@
 //!   (`Act::Save`): the newest press whenever it replaces one written down, whenever its result
 //!   is not known, offline, and for every song not yet known to be on the server when the app
 //!   ends ([`Controller::likes_exit`]); a press settled leaves nothing there to send again.
+//!
+//! The song on the player bar is read from the server by itself for its heart (C65): when it
+//! comes to the bar and then at the lists' pace while the window is shown and online, as
+//! `nexus_core::likes::BarHeart` says; what it says goes through the one heart source, and
+//! Liked songs (kept and on screen) takes the song in or out as a like made here does.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use nexus_core::likes::{Act, Likes, Outcome};
+use nexus_core::likes::{Act, BarHeart, Likes, Outcome, SongAsk};
 
 use super::Controller;
 use super::own_lists::LIKED;
@@ -40,6 +45,9 @@ pub struct LikeLedger {
     refusal: RefCell<Option<String>>,
     /// A failed read-back's retry, by song, after its back-off.
     pub(crate) retries: RefCell<HashMap<String, slint::Timer>>,
+    /// When to read the song on the player bar for its heart (C65), and the timer for it.
+    bar: RefCell<BarHeart>,
+    bar_timer: slint::Timer,
 }
 
 #[derive(Clone)]
@@ -151,6 +159,89 @@ impl Controller {
         self.likes.likes.borrow_mut().forget();
         self.likes.presses.borrow_mut().clear();
         self.likes.retries.borrow_mut().clear();
+        // (A reading of the bar's song still out is not taken for the next account.)
+        self.likes.bar.borrow_mut().forget();
+        self.likes.bar_timer.stop();
+    }
+
+    /// The song on the player bar, the window or the connection may have changed: the bar's
+    /// song is looked at shortly (C65), its heart read if that is due.
+    pub(crate) fn bar_heart_soon(&self) {
+        self.likes.bar_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_millis(50), || {
+            super::with(|ctl| ctl.bar_heart_look());
+        });
+    }
+
+    /// Offline mode was switched on: no reading of the bar's song already out is taken.
+    pub(crate) fn bar_heart_offline(&self) {
+        let (now, song) = (self.list_now_ms(), self.bar_song());
+        self.likes.bar.borrow_mut().look(now, song.as_deref(), false, true);
+        self.bar_heart_soon();
+    }
+
+    fn bar_song(&self) -> Option<String> {
+        Some(self.ui.global::<ui::Player>().get_track_id().to_string()).filter(|id| !id.is_empty())
+    }
+
+    /// The song on the player bar is read from the server for its heart if that is due, and the
+    /// next look armed (C65).
+    pub(crate) fn bar_heart_look(self: &Rc<Self>) {
+        if self.client().is_none() {
+            return self.likes.bar_timer.stop();
+        }
+        let (now, song, shown, offline) = (self.list_now_ms(), self.bar_song(), self.window_shown(), self.is_offline());
+        let reading = self.likes.bar.borrow_mut().look(now, song.as_deref(), shown, offline);
+        if let Some(reading) = reading {
+            self.read_bar_song(reading);
+        }
+        let next = self.likes.bar.borrow().next_ms(now, shown, offline);
+        match next {
+            None => self.likes.bar_timer.stop(),
+            Some(at) => {
+                let wait = std::time::Duration::from_millis(at.saturating_sub(now).max(250));
+                self.likes.bar_timer.start(slint::TimerMode::SingleShot, wait, || {
+                    super::with(|ctl| ctl.bar_heart_look());
+                });
+            }
+        }
+    }
+
+    /// Reads one song for the bar's heart. Its answer is taken only as `BarHeart` and the ledger
+    /// allow (the reading out, its song still on the bar, nothing of the song newer taken since);
+    /// a failure says nothing to the person.
+    fn read_bar_song(self: &Rc<Self>, reading: SongAsk) {
+        let mark = self.likes.likes.borrow().mark();
+        let asked = reading.id.clone();
+        self.request(
+            move |client| client.song(&asked),
+            move |ctl, result| {
+                let (liked, song) = match result {
+                    Ok(song) => (Some(song.starred.is_some()), Some(song)),
+                    // Not on the server: not liked there.
+                    Err(ApiError::Server { code: 70, .. }) => (Some(false), None),
+                    Err(_) => (None, None),
+                };
+                let taken = ctl.likes.bar.borrow_mut().answered(ctl.list_now_ms(), reading.number, liked);
+                if let Some((id, liked)) = taken {
+                    let turned = ctl.likes.likes.borrow_mut().read_song(&id, liked, mark);
+                    if turned {
+                        ctl.bar_heart_heard(&id, liked, song.as_ref());
+                    }
+                }
+                ctl.bar_heart_look();
+            },
+        );
+    }
+
+    /// The server's word of the bar's song turned its heart: every heart of it follows, and
+    /// Liked songs takes it in or out as a like made here does (a reading of the list asked
+    /// before now is not taken: it may not have it).
+    fn bar_heart_heard(self: &Rc<Self>, id: &str, liked: bool, song: Option<&Song>) {
+        crate::search::note_liked(id, liked);
+        self.hearts_changed_of(&[id.to_string()]);
+        self.list_changing(LIKED);
+        self.liked_here(id, liked, song);
+        self.list_changed(LIKED);
     }
 
     /// The heart of the song `id` where it is known without the song (B1): the person's own

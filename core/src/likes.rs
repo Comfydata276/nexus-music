@@ -34,6 +34,13 @@
 //! songs, as last taken, has it ([`Likes::took_list`]); else, before any of that, what the song
 //! itself says. A song followed from another device says nothing of its like: until Liked
 //! songs is known its heart is not known ([`Likes::liked_known`]).
+//!
+//! The song on the player bar is asked about by itself while the window is shown ([`BarHeart`],
+//! C65): a like or unlike made on another device reaches its heart within about
+//! [`BAR_HEART_EVERY_MS`], whatever page is open, and within a reading's time of the song coming
+//! to the bar. What such a reading says is taken as the server's word heard of the song
+//! ([`Likes::read_song`]), never over a press, a write's answer or a read-back of the song, nor
+//! over a reading of Liked songs, taken since it was asked.
 
 use std::collections::{HashMap, HashSet};
 
@@ -119,8 +126,13 @@ pub struct Likes {
     /// making the list again (it is thousands of songs: C59 B6).
     order: Vec<String>,
     /// What the server is known to have said of a song since then (a write's answer, a
-    /// read-back): newer than the list.
+    /// read-back, a reading of the song): newer than the list.
     heard: HashMap<String, bool>,
+    /// When each song was last pressed, or had a write answered or a read-back or reading taken
+    /// (by the serial): a reading of the song asked before then is not taken.
+    touched: HashMap<String, u64>,
+    /// When Liked songs was last taken (by the serial).
+    list_mark: u64,
 }
 
 impl Likes {
@@ -144,6 +156,7 @@ impl Likes {
         });
         song.wanted = liked;
         song.pressed = pressed;
+        self.touched.insert(id.to_string(), pressed);
         let mut acts = Vec::new();
         if offline {
             song.held = true;
@@ -193,6 +206,10 @@ impl Likes {
 
     /// The write numbered `write` for `id` came out as `outcome`.
     pub fn result(&mut self, id: &str, write: u64, outcome: Outcome) -> Vec<Act> {
+        if self.songs.get(id).and_then(|song| song.out).is_some_and(|(number, ..)| number == write) {
+            let mark = self.number();
+            self.touched.insert(id.to_string(), mark);
+        }
         let Some(song) = self.songs.get_mut(id) else { return Vec::new() };
         let Some((_, liked, press)) = song.out.filter(|(number, ..)| *number == write) else { return Vec::new() };
         song.out = None;
@@ -237,6 +254,10 @@ impl Likes {
     /// read). Only the newest read-back for the song settles it; one that failed is asked again
     /// after a back-off.
     pub fn checked(&mut self, id: &str, check: u64, server: Option<bool>) -> Vec<Act> {
+        if self.songs.get(id).is_some_and(|song| song.check == Some(check)) {
+            let mark = self.number();
+            self.touched.insert(id.to_string(), mark);
+        }
         let Some(song) = self.songs.get_mut(id) else { return Vec::new() };
         if song.check != Some(check) {
             return Vec::new();
@@ -286,6 +307,7 @@ impl Likes {
     /// start-up): held until the server is there, and settled against the server then.
     pub fn restore(&mut self, id: &str, liked: bool) {
         let pressed = self.number();
+        self.touched.insert(id.to_string(), pressed);
         self.songs.insert(id.to_string(), Song {
             wanted: liked, pressed, server: None, out: None, unknown: true, check: None, check_failures: 0,
             check_waiting: false, held: true, written: true,
@@ -342,6 +364,7 @@ impl Likes {
         self.list = None;
         self.order.clear();
         self.heard.clear();
+        self.touched.clear();
     }
 
     /// A reading of Liked songs was taken, as the server sent it (before the presses not yet on
@@ -355,6 +378,7 @@ impl Likes {
     /// As `took_list`, saying which hearts may have changed (B6: only those are drawn again).
     pub fn take_list<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, ids: I) -> Hearts {
         let ids: Vec<S> = ids.into_iter().collect();
+        self.list_mark = self.number();
         let heard = std::mem::take(&mut self.heard);
         let hearts = self.take_order(&ids);
         let list = self.list.as_ref().expect("taken");
@@ -439,6 +463,149 @@ impl Likes {
     /// The heart of `id`: [`Likes::liked_known`], else what the song itself says (`field`).
     pub fn liked(&self, id: &str, field: bool) -> bool {
         self.liked_known(id).unwrap_or(field)
+    }
+
+    /// Where things stand now, to hand back with a reading of one song asked now
+    /// ([`Likes::read_song`]).
+    pub fn mark(&self) -> u64 {
+        self.serial
+    }
+
+    /// A reading of the song `id`, asked at `asked` ([`Likes::mark`]), says the server has it
+    /// `liked`. Taken as the server's word heard of the song, unless a press for it is pending
+    /// or something newer of it was taken since the reading was asked: a press, a write's
+    /// answer, a read-back, another reading, or a reading of Liked songs. (A press wins over
+    /// any reading; an older reading never turns a heart back.) Returns whether the heart is
+    /// now other than it was.
+    pub fn read_song(&mut self, id: &str, liked: bool, asked: u64) -> bool {
+        if self.songs.contains_key(id) || self.list_mark > asked || self.touched.get(id).is_some_and(|&at| at > asked) {
+            return false;
+        }
+        let before = self.liked_known(id);
+        self.heard.insert(id.to_string(), liked);
+        let mark = self.number();
+        self.touched.insert(id.to_string(), mark);
+        before != Some(liked)
+    }
+}
+
+/// The song on the player bar is asked about at most this often, by itself (C65): its heart is
+/// no more than about this far behind the server.
+pub const BAR_HEART_EVERY_MS: u64 = crate::own_lists::LOOK_EVERY_MS;
+
+/// A reading of one song asked for the bar's heart: hand its number back with the answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SongAsk {
+    pub number: u64,
+    pub id: String,
+}
+
+/// When to read the song on the player bar for its heart (C65), under the lists' rules
+/// ([`crate::own_lists`]):
+///
+/// * a song coming to the bar (played here, or started by another device and followed) is read
+///   at once; while it stays, at most every [`BAR_HEART_EVERY_MS`], whatever page is open;
+/// * nothing is asked while the window is hidden, minimised or in the tray, or offline; shown
+///   again, the song is read once the pace allows (never twice inside it); back online, at once;
+/// * one reading out at a time; one with no answer after [`crate::own_lists::ASK_LOST_MS`] is
+///   taken to be lost; a failed one backs off as the lists' do ([`crate::own_lists::backoff_ms`]);
+/// * an answer is taken only for the reading out, while its song is still on the bar: one for a
+///   song gone from the bar, asked before Offline mode was switched on, or under another account
+///   ([`BarHeart::forget`]) changes nothing. (Whether it may turn the heart is
+///   [`Likes::read_song`]'s to say.)
+#[derive(Debug, Clone, Default)]
+pub struct BarHeart {
+    serial: u64,
+    /// The song on the bar.
+    song: Option<String>,
+    /// When it was last asked about since it came to the bar.
+    asked_ms: Option<u64>,
+    /// The reading out: its number, its song, and when it was asked.
+    out: Option<(u64, String, u64)>,
+    failures: u32,
+    backoff_until_ms: Option<u64>,
+    offline: bool,
+}
+
+impl BarHeart {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// How things stand at `now_ms`: the song on the bar, whether the window is shown, and
+    /// whether the app is offline. Returns the reading to ask now, if one is due.
+    pub fn look(&mut self, now_ms: u64, song: Option<&str>, shown: bool, offline: bool) -> Option<SongAsk> {
+        if self.song.as_deref() != song {
+            self.song = song.map(str::to_string);
+            self.asked_ms = None;
+        }
+        if offline && !self.offline {
+            // No answer to a reading asked before now is taken.
+            self.out = None;
+        } else if !offline && self.offline {
+            self.asked_ms = None;
+        }
+        self.offline = offline;
+        let id = self.song.clone()?;
+        if offline || !shown {
+            return None;
+        }
+        if let Some((_, _, at)) = self.out {
+            if now_ms.saturating_sub(at) < crate::own_lists::ASK_LOST_MS {
+                return None;
+            }
+            self.out = None;
+        }
+        if self.backoff_until_ms.is_some_and(|until| now_ms < until)
+            || self.asked_ms.is_some_and(|at| now_ms.saturating_sub(at) < BAR_HEART_EVERY_MS)
+        {
+            return None;
+        }
+        self.serial += 1;
+        self.asked_ms = Some(now_ms);
+        self.out = Some((self.serial, id.clone(), now_ms));
+        Some(SongAsk { number: self.serial, id })
+    }
+
+    /// The reading numbered `number` came back at `now_ms`: the song's like (None: it could not
+    /// be read). Returns the song and its like to take, if the reading is the one out and its
+    /// song is still on the bar.
+    pub fn answered(&mut self, now_ms: u64, number: u64, liked: Option<bool>) -> Option<(String, bool)> {
+        if self.out.as_ref().is_none_or(|(out, ..)| *out != number) {
+            return None;
+        }
+        let (_, id, _) = self.out.take()?;
+        let Some(liked) = liked else {
+            self.failures += 1;
+            self.backoff_until_ms = Some(now_ms.saturating_add(crate::own_lists::backoff_ms(self.failures)));
+            return None;
+        };
+        self.failures = 0;
+        self.backoff_until_ms = None;
+        (self.song.as_deref() == Some(id.as_str())).then_some((id, liked))
+    }
+
+    /// When the app is next to [`BarHeart::look`], if at all: never with no song on the bar, the
+    /// window not shown, or offline.
+    pub fn next_ms(&self, now_ms: u64, shown: bool, offline: bool) -> Option<u64> {
+        if self.song.is_none() || !shown || offline {
+            return None;
+        }
+        let mut at = match (&self.out, self.asked_ms) {
+            (Some((_, _, asked)), _) => asked.saturating_add(crate::own_lists::ASK_LOST_MS),
+            (None, Some(asked)) => asked.saturating_add(BAR_HEART_EVERY_MS),
+            (None, None) => now_ms,
+        };
+        if let Some(until) = self.backoff_until_ms {
+            at = at.max(until);
+        }
+        Some(at.max(now_ms))
+    }
+
+    /// Another account's turn (a sign-out): nothing asked under the last one is taken.
+    pub fn forget(&mut self) {
+        let serial = self.serial;
+        *self = Self { serial, ..Self::default() };
     }
 }
 
