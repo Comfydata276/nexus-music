@@ -4256,7 +4256,7 @@ impl Controller {
                 state.sort = sort;
                 state.descending = descending;
             }
-            self.rebuild_tracks();
+            self.redraw_keeping_view();
         }
     }
 

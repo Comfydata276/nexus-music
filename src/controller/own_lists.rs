@@ -1131,16 +1131,24 @@ impl Controller {
         if *self.page.borrow() == data {
             return let_go(data);
         }
-        self.keep_view_over(|ctl| {
-            let scroll = ctl.ui.global::<ui::View>().get_scroll_y();
-            ctl.apply_page(data, scroll);
+        self.keep_view_over(|| {
+            let scroll = self.ui.global::<ui::View>().get_scroll_y();
+            self.apply_page(data, scroll);
         });
+    }
+
+    /// The rows of the list on screen drawn again after a change that came by itself (another
+    /// device's dates added or order, the downloads' folder moved), keeping what the person is
+    /// looking at as `take_list_in` does: no automatic update moves the first row seen or
+    /// clears the selection (B5).
+    pub(crate) fn redraw_keeping_view(&self) {
+        self.keep_view_over(|| self.rebuild_tracks());
     }
 
     /// Draws the list on screen again by `draw`, keeping what the person is looking at: the
     /// song at the top of the view stays where it is, and the selection and the keyboard's row
     /// stay on their songs.
-    fn keep_view_over(self: &Rc<Self>, draw: impl FnOnce(&Rc<Self>)) {
+    fn keep_view_over(&self, draw: impl FnOnce()) {
         let view = self.ui.global::<ui::View>();
         let scroll = view.get_scroll_y();
         let ids = |ctl: &Controller| ctl.tracks_model.iter().map(|track| track.id).collect::<Vec<_>>();
@@ -1150,7 +1158,7 @@ impl Controller {
         let anchor = rule::chosen_at(&old, self.selection_anchor.get());
         // The first row the person can see, below the controls once they stick (B5).
         let first = rule::first_visible_row(-scroll, view.get_rows_top());
-        draw(self);
+        draw();
         let new = ids(self);
         if let Some(first) = first
             && let Some(place) = rule::kept_place(&old, &new, first)
@@ -1181,7 +1189,7 @@ impl Controller {
                 let page = self.page.borrow();
                 self.source_list_now(LIKED, &page.songs);
                 drop(page);
-                self.keep_view_over(|ctl| ctl.redraw_page_edited(&|at| moved_by(&edit, at), had));
+                self.keep_view_over(|| self.redraw_page_edited(&|at| moved_by(&edit, at), had));
             }
         }
         // The kept copy; one on disk only is read away from this thread and the edit put into

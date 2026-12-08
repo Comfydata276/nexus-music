@@ -1364,7 +1364,7 @@ impl Controller {
                     }
                 }
                 ctl.sync_downloads();
-                ctl.rebuild_tracks();
+                ctl.redraw_keeping_view();
             });
         });
     }
@@ -1488,7 +1488,7 @@ impl Controller {
                     Some(because) => because.said(&record.chosen, &record.previous_shown),
                 });
                 ctl.sync_downloads();
-                ctl.rebuild_tracks();
+                ctl.redraw_keeping_view();
             });
         });
         Some(elsewhere)
@@ -1674,7 +1674,7 @@ impl Controller {
         }
         *self.downloads.borrow_mut() = downloads;
         self.sync_downloads();
-        self.rebuild_tracks();
+        self.redraw_keeping_view();
         self.toast(format!("The unfinished move was given up. Your downloads are kept in {kept_shown}."));
     }
 

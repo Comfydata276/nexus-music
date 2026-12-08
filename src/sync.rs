@@ -817,8 +817,9 @@ impl Controller {
         let told = take_in(&mut self.settings.borrow_mut(), &plan);
         self.tell(&told);
         if self.added.borrow_mut().merge(&plan.take.notes) && matches!(self.current_route(), Some(Route::Playlist(_))) {
-            // The dates on screen may have changed.
-            self.rebuild_tracks();
+            // The dates on screen may have changed: the rows are drawn again by them, the
+            // view and the selection kept (B5).
+            self.redraw_keeping_view();
         }
         // Recently played: songs played elsewhere that this PC hasn't met are asked for
         // (one the server says it doesn't have, once in a run), and the list is put

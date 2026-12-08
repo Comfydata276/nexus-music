@@ -1009,7 +1009,8 @@ impl Controller {
             save: false,
         });
         if dates && matches!(self.current_route(), Some(crate::controller::Route::Playlist(_))) {
-            self.rebuild_tracks();
+            // (The view and the selection kept: B5.)
+            self.redraw_keeping_view();
         }
         self.update_sharing_waiting();
     }

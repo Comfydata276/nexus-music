@@ -1891,6 +1891,61 @@ fn c59_b5_an_update_by_itself_keeps_the_first_row_seen_below_the_controls_and_th
     }
 }
 
+/// B5 (MUST 10): a song put in on the phone also sends when it was added, and the PC takes
+/// those dates in apart from the reading (`sync.rs`, `sync/shared.rs`); another device's
+/// order arrives the same way. Either draws the rows again by itself: the first row seen
+/// below the stuck controls keeps its song and the selection stays on its songs. On af08997
+/// these redraws built the rows anew, and the selection was cleared (walk at 820x560, the
+/// phone adding "Hour Four").
+#[test]
+fn c59_b5_dates_added_or_an_order_from_another_device_keep_the_view_and_the_selection() {
+    let all = many(60, "s");
+    let refs: Vec<&str> = all.iter().map(String::as_str).collect();
+    let rig = Rig::new(&[], &refs);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &refs);
+    let display = || ctl.tracks_model.iter().map(|track| track.id.to_string()).collect::<Vec<_>>();
+    let view = ctl.ui.global::<ui::View>();
+    let changes: [&dyn Fn(usize); 2] = [
+        // Another device says a song further down was added just now: it goes to the top.
+        &|at| {
+            let late = display()[50 - at].clone();
+            let now = chrono::Utc::now().timestamp() + 60 + at as i64;
+            let note = nexus_core::notes::Note { times: vec![now], at: now };
+            let theirs: nexus_core::notes::Notes = [("p".to_string(), [(late, note)].into())].into();
+            assert!(ctl.added.borrow_mut().merge(&theirs), "taken in");
+            ctl.redraw_keeping_view();
+        },
+        // Another device's order (the list reversed by title) arrives.
+        &|at| {
+            let prefs = nexus_core::sync::ListPrefs { sort: 1, descending: at == 0, sort_chosen: true, ..ctl.list_prefs("playlist:p") };
+            ctl.settings.borrow_mut().lists.insert("playlist:p".into(), prefs);
+            ctl.resort_page();
+        },
+    ];
+    for (which, change) in changes.iter().enumerate() {
+        for (at, (width, height)) in [(820.0, 560.0), (1143.0, 746.0)].into_iter().enumerate() {
+            ctl.ui.window().set_size(slint::LogicalSize::new(width, height));
+            let top = view.get_rows_top();
+            let k = 20 + at * 5;
+            let scrolled = top - rule::BAR_HEIGHT + k as f32 * rule::ROW_HEIGHT + 20.0;
+            view.set_scroll_y(-scrolled);
+            assert_eq!(rule::first_visible_row(scrolled, top), Some(k));
+            let shown = display();
+            let seen = shown[k].clone();
+            ctl.set_selection([k + 1, k + 2].into());
+            let chosen: std::collections::BTreeSet<String> = [shown[k + 1].clone(), shown[k + 2].clone()].into();
+            change(at);
+            assert_ne!(display(), shown, "{which}, {width}x{height}: the rows were drawn in a new order");
+            let first = rule::first_visible_row(-view.get_scroll_y(), view.get_rows_top()).expect("among the rows");
+            assert_eq!(display()[first], seen, "{which}, {width}x{height}: the first row seen moved");
+            let selected: std::collections::BTreeSet<String> = ctl.selection.borrow().iter().map(|&row| display()[row].clone()).collect();
+            assert_eq!(selected, chosen, "{which}, {width}x{height}: the selection");
+            assert!(ctl.selection.borrow().iter().all(|&row| ctl.tracks_model.row_data(row).unwrap().selected), "{which}: drawn selected");
+        }
+    }
+}
+
 /// B5: the server going out of reach (an update that comes by itself) dims the rows that can't
 /// be played without clearing the selection or moving the view. On 6d5ee33 the rows were built
 /// again and the selection cleared.
