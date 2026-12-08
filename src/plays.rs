@@ -460,13 +460,13 @@ impl PlayLog {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The log's plays are held once for the whole app, so the cases take turns.
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn turn() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn turn() -> std::sync::MutexGuard<'static, ()> {
         ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 

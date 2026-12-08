@@ -228,9 +228,10 @@ mod guard_callers {
             // C61 (K7, L2): the delete's result clears the history of the account it was made
             // for, through `clear_listening_history_of` (the whole clear of what is in hand when
             // it is that account's, or that account's files alone once it is not): done, or done
-            // and signed out since.
+            // and signed out since. The controller's two are its test (F1: the account in hand,
+            // carried over or fresh, and another account's).
             (".clear_history_in_hand(", &[("src/controller.rs", 1)]),
-            (".clear_listening_history_of(", &[("src/listening.rs", 2)]),
+            (".clear_listening_history_of(", &[("src/controller.rs", 2), ("src/listening.rs", 2)]),
             (".clear_upcoming_here(", &[("src/link.rs", 1), ("src/playback.rs", 1)]),
             ("LinkPress::Clear(", &[("src/playback.rs", 2)]),
         ];

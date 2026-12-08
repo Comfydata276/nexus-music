@@ -33,6 +33,7 @@ pub(crate) mod clock;
 mod live;
 mod signin;
 pub(crate) use signin::stats_overview_supported;
+pub(crate) use signin::carried_over_to;
 pub mod vault;
 
 /// How the program is told it is a look, and at what.
@@ -829,7 +830,9 @@ mod tests {
         // The controller's seams to it, each of which returns at once and waits for nothing
         // (W7b): the legacy passwords' removal (on a thread of its own), a trace line, the
         // machine stopped at quitting, a refusal told, Offline noted, the person waiting for the
-        // server told (C32: one step of the machine, as a refusal is; nothing waits on it).
+        // server told (C32: one step of the machine, as a refusal is; nothing waits on it), and
+        // whether the folder had before the backend went to an account (C61 F1: a read of the
+        // decision, kept or this run's).
         let seams = [
             "crate::nexus::vault::forget_legacy_passwords",
             "crate::nexus::trace",
@@ -837,6 +840,7 @@ mod tests {
             "crate::nexus::music_refused",
             "crate::nexus::offline_is",
             "crate::nexus::person_waiting",
+            "crate::nexus::carried_over_to",
         ];
         for (name, text) in paths {
             let mut text = text.to_string();

@@ -1701,6 +1701,16 @@ fn legacy_now() -> MutexGuard<'static, Option<config::Legacy>> {
     LEGACY.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// C61 (F1): whether the folder this PC had before the backend went to this account, as
+/// `folder_for` gives it at sign-in. What is kept is read first (once kept, the decision never
+/// changes); this run's own while its write is being retried.
+pub(crate) fn carried_over_to(paths: &config::Paths, backend: &str, account: u64) -> bool {
+    let who = config::Legacy::who(backend, account);
+    let kept = config::load_legacy(paths).ok().filter(|legacy| legacy.decided);
+    let legacy = kept.or_else(|| legacy_now().clone());
+    legacy.is_some_and(|legacy| legacy.carried_to.as_ref() == Some(&who))
+}
+
 /// The player follows the decision for this run while its write is being retried.
 fn uses_released_folder(folder: &str) -> bool {
     legacy_now().as_ref().is_some_and(|legacy| legacy.carried_to.is_some() && legacy.stem() == folder)

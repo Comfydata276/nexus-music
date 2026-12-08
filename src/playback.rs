@@ -2282,7 +2282,7 @@ impl Controller {
     // ---- recently played -----------------------------------------------------------------------
 
     /// Notes that the current track has started playing.
-    fn record_played(self: &Rc<Self>) {
+    pub(crate) fn record_played(self: &Rc<Self>) {
         let Some(song) = self.playback.borrow().current().cloned() else { return };
         let at = chrono::Utc::now().timestamp();
         self.note_shared_recent(&song, at);
