@@ -402,6 +402,8 @@ export component Reorder inherits Rectangle {
     out property <int> delta: !self.dragging ? 0 : clamp(self.slot, 0, self.count - 1) - self.origin;
     callback moved(origin: int, delta: int);
     callback dropped(origin: int, target: string);
+    // The drag has begun, on the row `origin` (D3: the app notes which song that is).
+    callback started(origin: int);
     callback nudge(by: length);
 
     property <bool> armed;
@@ -423,6 +425,7 @@ export component Reorder inherits Rectangle {
     public function drag(x: length, y: length) {
         if self.armed && !self.dragging && (y - self.press-y > 6px || self.press-y - y > 6px) {
             self.dragging = true;
+            root.started(self.origin);
             if self.droppable {
                 Drag.label = self.label;
                 Drag.target = "";
@@ -1397,6 +1400,7 @@ export component TrackRow inherits Rectangle {
     callback menu(x: length, y: length);
     // Dragged to a new place: the row it started as, and how far it moved.
     callback reordered(from: int, delta: int);
+    callback drag-started(from: int);
     callback nudge(by: length);
     // Clicked, with these modifier keys held: builds up a selection.
     callback picked(ctrl: bool, shift: bool);
@@ -1416,6 +1420,7 @@ export component TrackRow inherits Rectangle {
         droppable: true;
         label: root.track.selected && View.selection-count > 1 ? View.selection-count + " songs" : root.track.title;
         dropped(from, target) => { root.dropped(from, target); }
+        started(from) => { root.drag-started(from); }
         index: root.index;
         count: root.count;
         list-top: root.list-top;

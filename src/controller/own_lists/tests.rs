@@ -1619,6 +1619,43 @@ fn c59_b1_a_followed_songs_heart_is_liked_songs_word_and_follows_an_unlike_there
     ctl.set_link_steering(false);
 }
 
+/// D5 (MUST 1): the hearts in an open search popup follow the one source: a song unliked on
+/// the other device shows empty in the popup once Liked songs is read, as in the player bar,
+/// and a press anywhere shows there at once. On 3aee909 the popup kept the heart it was
+/// built with until the search was made again.
+#[test]
+fn c59_d5_the_open_search_popups_hearts_follow_the_one_source() {
+    use slint::Model as _;
+    let rig = Rig::new(&["birch"], &[]);
+    let ctl = &rig.ctl;
+    rig.open(Route::Settings);
+    rig.settle();
+    ctl.set_link_steering(true);
+    let player = ctl.ui.global::<ui::Player>();
+    let birch = Song { id: "birch".into(), title: "Birch".into(), artist: "Wren".into(), ..Default::default() };
+    player.set_track_id("birch".into());
+    player.set_track(ctl.track_row(&birch));
+    ctl.hearts_look();
+    rig.until("liked", |_| player.get_track().starred);
+    // The popup open on Birch, as `search_preview` builds it.
+    *ctl.suggestions.borrow_mut() = vec![crate::controller::Suggestion::Song(birch.clone())];
+    let search = ctl.ui.global::<ui::Search>();
+    let item = ui::Suggestion { kind: 2, title: "Birch".into(), liked: true, ..Default::default() };
+    search.set_items(slint::ModelRc::new(slint::VecModel::from(vec![item])));
+    search.set_open(true);
+    let popup = || search.get_items().row_data(0).unwrap().liked;
+    rig.lib().liked.clear();
+    rig.later(31_000);
+    ctl.hearts_look();
+    rig.until("the bar's heart empty", |_| !player.get_track().starred);
+    assert!(!popup(), "the popup's heart follows the reading");
+    // A press (a row's heart, on the song): the popup at once.
+    ctl.toggle_song_star(&birch);
+    assert!(popup(), "the popup's heart follows a press");
+    rig.settle();
+    ctl.set_link_steering(false);
+}
+
 /// B1: a song unliked on another device: once Liked songs is read, the player bar and every row
 /// show it empty, a kept page's own word for the song notwithstanding; and liked there, full.
 /// On 6d5ee33 the album's or playlist's rows kept the song's old word.
@@ -1708,6 +1745,121 @@ fn c59_b2_an_add_shows_at_once_wherever_the_playlist_is_shown() {
     rig.release(write, Release::Answer);
     rig.until("done on the server", |_| rig.lib().playlist.len() == 3);
     rig.settle();
+}
+
+/// D1 (MUST 3, a regression of af08997): an add the server does not take leaves everything as
+/// it was before the press: the rows, the count and summary, the side bar, the queue playing
+/// from the playlist, the copy in memory and the one on disk, and the person is told it was not
+/// added. The connection goes after the duplicate check and the reading after the failure fails
+/// too: nothing changes, and the playlist opened later in Offline mode is as it was. On 3aee909
+/// the new row stayed on screen and the kept copy was deleted.
+#[test]
+fn c59_d1_an_add_not_taken_leaves_everything_as_before_even_when_the_reading_fails_too() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    let route = Route::Playlist("p".into());
+    rig.open_read(route.clone(), &["alder"]);
+    let listed = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| p.song_count);
+    ctl.reload_playlists();
+    rig.until("the side bar read", |_| listed() == Some(1));
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder"])));
+    let meta = ctl.page.borrow().meta.clone();
+    {
+        let mut playback = ctl.playback.borrow_mut();
+        playback.queue = vec![song("alder")];
+        playback.origins = vec![Some(0)];
+        playback.order = vec![0];
+        playback.cursor = 0;
+        playback.source = key.into();
+        playback.source_list = ids(&["alder"]);
+    }
+    let queue = || ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("birch")]);
+    let write = rig.held("/rest/updatePlaylist");
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]), "shown at once");
+    assert!(queue().contains(&"birch".to_string()), "the queue followed: {:?}", queue());
+    // The connection goes: the add's answer never comes, and the reading after it fails too.
+    rig.lib().refuse.insert("/rest/getPlaylist".into(), 0);
+    rig.release(write, Release::Garbage);
+    rig.until("told", |_| rig.toast().contains("Not added to"));
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder"]), "the rows");
+    assert_eq!(ctl.page.borrow().meta, meta, "the count and summary");
+    assert_eq!(listed(), Some(1), "the side bar's count");
+    assert_eq!(queue(), ids(&["alder"]), "the queue");
+    assert_eq!(rig.kept(key), Some(ids(&["alder"])), "the copy in memory");
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder"])));
+    assert_eq!(rig.lib().playlist, ids(&["alder"]), "not on the server");
+    // Later, in Offline mode: the playlist as it was.
+    ctl.set_offline_mode(true);
+    rig.open(Route::Settings);
+    rig.open(route);
+    rig.until("drawn offline as it was", |_| rig.shown() == ids(&["alder"]));
+    assert_eq!(ctl.page.borrow().meta, meta, "offline: the count and summary");
+}
+
+/// D1: an add not taken while another add to the same playlist, made here meanwhile, was:
+/// the other stands, only the failed one is taken out. And an add whose answer is lost but
+/// which was done: taken out at once, then shown by the next reading, never added twice.
+#[test]
+fn c59_d1_only_the_add_not_taken_is_undone_and_one_done_after_all_comes_back_once() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("birch")]);
+    let write = rig.held("/rest/updatePlaylist");
+    ctl.add_to_playlist("p".into(), vec![song("cedar")]);
+    rig.until("the other add done", |_| rig.lib().playlist == ids(&["alder", "cedar"]));
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]));
+    rig.release(write, Release::Refuse(0));
+    rig.until("told", |_| rig.toast().contains("Not added to"));
+    rig.until("the failed add taken out", |_| rig.shown() == ids(&["alder", "cedar"]));
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder", "cedar"]), "the other add stands");
+    assert_eq!(rig.kept(key), Some(ids(&["alder", "cedar"])), "the copy in memory");
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "cedar"])));
+
+    // Done, but its answer lost: out at once, back by the reading, once.
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("dogwood")]);
+    let write = rig.held("/rest/updatePlaylist");
+    rig.release(write, Release::DoneThenGarbage);
+    rig.until("told", |_| rig.toast().contains("Not added to"));
+    rig.until("shown by the next reading", |_| rig.shown() == ids(&["alder", "cedar", "dogwood"]));
+    rig.settle();
+    assert_eq!(rig.lib().playlist, ids(&["alder", "cedar", "dogwood"]), "added once");
+    assert_eq!(rig.kept(key), Some(ids(&["alder", "cedar", "dogwood"])));
+}
+
+/// D1: a removal the server does not take puts the song back where it was, in the rows, the
+/// count and both copies, and the person is told; its Undo goes (nothing to put back twice).
+/// On 3aee909 the kept copy was deleted and the page read again.
+#[test]
+fn c59_d1_a_removal_not_taken_puts_the_song_back_and_keeps_the_copy() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "birch", "cedar"])));
+    let meta = ctl.page.borrow().meta.clone();
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    let write = rig.held("/rest/updatePlaylist");
+    assert_eq!(rig.shown(), ids(&["alder", "cedar"]), "gone at once");
+    rig.lib().refuse.insert("/rest/getPlaylist".into(), 0);
+    rig.release(write, Release::Refuse(0));
+    rig.until("told", |_| rig.toast().contains("Not removed"));
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]), "back where it was");
+    assert_eq!(ctl.page.borrow().meta, meta, "the count and summary");
+    assert_eq!(rig.kept(key), Some(ids(&["alder", "birch", "cedar"])), "the copy in memory");
+    rig.until("the copy on disk", |_| rig.on_disk(key) == Some(ids(&["alder", "birch", "cedar"])));
+    assert!(ctl.undo.borrow().is_none(), "no Undo left");
 }
 
 /// B2: in Offline mode a playlist edit is not held: adding, taking out and moving are refused in
@@ -1803,6 +1955,69 @@ fn c59_b4_a_playlist_deleted_elsewhere_while_open_is_retired_and_the_person_told
     rig.until("its copy on disk gone", |_| rig.on_disk(key).is_none());
 }
 
+/// D2 (MUST 6): the page of a playlist deleted elsewhere goes on saying so through Ctrl+R and
+/// any later reading, never an empty panel with no words, and asks nothing of the server; a
+/// rename prompt or a song's menu left open on it ends with no request and no failure notice
+/// of its own. On 3aee909 Ctrl+R cleared the words and left an empty panel, and the rename
+/// prompt sent a rename that failed.
+#[test]
+fn c59_d2_a_deleted_playlist_page_says_so_through_ctrl_r_and_a_rename_prompt_ends_quietly() {
+    deleted_page_says_so("rename");
+}
+
+/// D2: as above, with a song's menu left open on the page.
+#[test]
+fn c59_d2_a_deleted_playlist_page_says_so_through_ctrl_r_and_a_song_menu_ends_quietly() {
+    deleted_page_says_so("song menu");
+}
+
+fn deleted_page_says_so(open: &str) {
+    let words = "This playlist has been deleted.";
+    {
+        let rig = Rig::new(&[], &["alder", "birch"]);
+        let ctl = &rig.ctl;
+        let route = Route::Playlist("p".into());
+        rig.open_read(route.clone(), &["alder", "birch"]);
+        let view = ctl.ui.global::<ui::View>();
+        if open == "rename" {
+            ctl.open_menu(Target::Playlist { id: "p".into(), name: "Porch".into() }, "Porch", Vec::new(), 0., 0.);
+            ctl.menu_activated("rename");
+            assert!(ctl.ui.global::<ui::Prompt>().get_open(), "the rename prompt open");
+        } else {
+            ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+            assert!(ctl.ui.global::<ui::Menu>().get_open(), "the song's menu open");
+        }
+        rig.lib().deleted = true;
+        rig.later(31_000);
+        ctl.own_list_tick();
+        rig.until("the page retired", |_| view.get_error() == words);
+        let asked = rig.lib().asked.clone();
+        let count = |path: &str| asked.get(path).copied().unwrap_or(0);
+        // The prompt or menu has ended; pressing Save on it anyway does nothing.
+        assert!(!ctl.ui.global::<ui::Prompt>().get_open(), "{open}: the prompt ended");
+        assert!(!ctl.ui.global::<ui::Menu>().get_open(), "{open}: the menu ended");
+        ctl.ui.global::<ui::Prompt>().invoke_confirmed("Veranda".into());
+        ctl.menu_activated("remove-playlist");
+        let told = rig.toast();
+        // Ctrl+R, twice, and a later automatic reading: the words stay, nothing is asked.
+        ctl.refresh();
+        rig.settle();
+        ctl.refresh();
+        rig.later(31_000);
+        ctl.own_list_tick();
+        rig.settle();
+        assert_eq!(view.get_error(), words, "{open}: the words stay");
+        assert!(!view.get_loading(), "{open}: no loading panel");
+        assert!(rig.shown().is_empty(), "{open}: no rows");
+        assert_eq!(rig.toast(), told, "{open}: no notice of its own");
+        assert!(!told.contains("couldn't") && !told.contains("didn't"), "{open}: {told}");
+        let now = rig.lib().asked.clone();
+        for path in ["/rest/getPlaylist", "/rest/updatePlaylist", "/rest/deletePlaylist"] {
+            assert_eq!(now.get(path).copied().unwrap_or(0), count(path), "{open}: {path} asked");
+        }
+    }
+}
+
 /// B4: a playlist deleted on another device while not on screen: the side bar's reading no
 /// longer lists it, so its kept copies go, and opening it again shows nothing playable. On
 /// 6d5ee33 the kept copy opened as if it were there.
@@ -1850,6 +2065,44 @@ fn c59_b4_a_rename_or_count_from_a_reading_reaches_the_side_bar() {
     rig.until("the reading taken", |_| rig.shown() == ids(&["alder", "birch"]));
     assert_eq!(listed(), Some(("Veranda".into(), 2)), "the side bar");
     assert_eq!(rig.asked("/rest/getPlaylists"), sidebar_reads, "not by a reading of the side bar");
+}
+
+/// D4 (MUST 5): a side bar listing asked before this PC learnt better is void for that
+/// playlist: answered after the page's own reading found the playlist deleted, it does not
+/// bring it back; answered after a reading with a newer name, the older name does not come
+/// back over it. On 3aee909 the deleted playlist reappeared in the side bar.
+#[test]
+fn c59_d4_an_older_side_bar_listing_brings_back_neither_a_deleted_playlist_nor_an_older_name() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    ctl.reload_playlists();
+    let listed = || ctl.playlists.borrow().iter().find(|p| p.id == "p").map(|p| p.name.clone());
+    rig.until("the side bar read", |_| listed() == Some("Porch".into()));
+    // Renamed elsewhere: a listing asked before the page's reading has the old name.
+    rig.hold("/rest/getPlaylists", 1);
+    ctl.reload_playlists();
+    let old = rig.held("/rest/getPlaylists");
+    rig.lib().name = "Veranda".into();
+    rig.later(31_000);
+    ctl.own_list_tick();
+    rig.until("the new name read", |_| listed() == Some("Veranda".into()));
+    rig.release(old, Release::Answer);
+    rig.settle();
+    assert_eq!(listed(), Some("Veranda".into()), "the older name came back");
+    // Deleted elsewhere: a listing asked before the page's reading still lists it.
+    rig.hold("/rest/getPlaylists", 1);
+    ctl.reload_playlists();
+    let old = rig.held("/rest/getPlaylists");
+    rig.lib().deleted = true;
+    rig.later(31_000);
+    ctl.own_list_tick();
+    let view = ctl.ui.global::<ui::View>();
+    rig.until("the page retired", |_| view.get_error() == "This playlist has been deleted.");
+    assert_eq!(listed(), None);
+    rig.release(old, Release::Answer);
+    rig.settle();
+    assert_eq!(listed(), None, "the deleted playlist came back");
 }
 
 /// B5 (MUST 10): scrolled far enough for the controls to stick, with rows selected, a song put
@@ -1960,6 +2213,57 @@ fn c59_b5_the_server_going_out_of_reach_keeps_the_selection() {
     assert!(ctl.tracks_model.row_data(1).unwrap().unavailable, "dimmed");
     ctl.set_unreachable(false);
     rig.settle();
+}
+
+/// D3 (MUST 8): a drag acts on the song picked up, by what it is and which copy, never on a
+/// neighbour: a drag begun on a row, the phone putting a song in above it before the release.
+/// Dropped on the queue or a playlist, the song picked up goes; dragged to a new place, nothing
+/// moves (the rows moved under it) and the person is told. On 3aee909 the drop took the row
+/// now at the place the drag began, the song above it.
+#[test]
+fn c59_d3_a_drag_acts_on_the_song_picked_up_or_on_nothing_when_the_rows_move_under_it() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
+    ctl.sort_tracks(0, false);
+    let display = || ctl.tracks_model.iter().map(|track| track.id.to_string()).collect::<Vec<_>>();
+    assert_eq!(display(), ids(&["alder", "birch", "cedar"]));
+    let queue = || ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    let put_in_above_birch = |id: &str| {
+        let at = rig.lib().playlist.iter().position(|song| song == "birch").unwrap();
+        rig.lib().playlist.insert(at, id.into());
+        rig.later(31_000);
+        ctl.own_list_tick();
+        rig.until("taken in", |_| display().contains(&id.to_string()));
+    };
+    // Dropped on the queue: birch goes, not the song now where birch was.
+    let birch = 1;
+    ctl.track_drag_started(birch);
+    put_in_above_birch("dogwood");
+    assert_eq!(display()[birch], "dogwood", "the rows moved under the drag");
+    ctl.rows_dropped(birch, "queue");
+    assert_eq!(queue(), ids(&["birch"]), "the song picked up was queued");
+    // Dragged to the end: nothing moves.
+    let birch = display().iter().position(|id| id == "birch").unwrap();
+    rig.settle();
+    let before = rig.lib().playlist.clone();
+    let shown = display();
+    ctl.track_drag_started(birch);
+    put_in_above_birch("elm");
+    let now = display();
+    ctl.track_dragged_to(birch, now.len() - 1);
+    rig.settle();
+    assert!(rig.toast().contains("Nothing was moved"), "{}", rig.toast());
+    assert_eq!(display(), now, "nothing moved on screen");
+    let mut expected = before.clone();
+    expected.insert(expected.iter().position(|song| song == "birch").unwrap(), "elm".into());
+    assert_eq!(rig.lib().playlist, expected, "nothing moved on the server");
+    assert_ne!(shown, now);
+    // Undisturbed, a drag moves the song as before.
+    let birch = display().iter().position(|id| id == "birch").unwrap();
+    ctl.track_drag_started(birch);
+    ctl.track_dragged_to(birch, display().len() - 1);
+    rig.until("moved on the server", |_| rig.lib().playlist.last().map(String::as_str) == Some("birch"));
 }
 
 /// B5 (MUST 11): a playlist with a kept copy opens drawn, never on a blank or loading panel,

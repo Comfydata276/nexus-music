@@ -502,6 +502,9 @@ pub struct Controller {
     selection_anchor: Cell<Option<usize>>,
     /// The row the keyboard is on.
     selection_cursor: Cell<Option<usize>>,
+    /// The song a drag of the page's rows began on, and which copy of it (D3): the drag acts
+    /// on that song wherever the list has moved it, or (a reorder) on nothing.
+    drag_from: RefCell<Option<(String, usize)>>,
     pub queue_model: Rc<VecModel<ui::Track>>,
     /// The first few rows of the queue, for Now Playing's glance at what's next.
     pub up_next_model: Rc<VecModel<ui::Track>>,
@@ -756,6 +759,7 @@ impl Controller {
             selection: RefCell::default(),
             selection_anchor: Cell::new(None),
             selection_cursor: Cell::new(None),
+            drag_from: RefCell::default(),
             queue_model: Rc::new(VecModel::default()),
             up_next_model: Rc::new(VecModel::default()),
             track_places: RefCell::default(),
@@ -1053,12 +1057,20 @@ impl Controller {
     /// since the page loaded are neither lost nor mistaken for the ones meant. `expected` is
     /// what the page took the playlist to hold before the change.
     pub fn edit_playlist(self: &Rc<Self>, id: String, expected: Vec<String>, edit: crate::playlists::Edit) {
-        self.edit_playlist_with_dates(id, expected, edit, None);
+        self.edit_playlist_with_dates(id, expected, edit, None, None);
+    }
+
+    /// As `edit_playlist`, for an edit already shown wherever the playlist is: if the server
+    /// does not take it, `undo` puts back what it changed, and only that (D1).
+    pub(crate) fn edit_playlist_undoing(
+        self: &Rc<Self>, id: String, expected: Vec<String>, edit: crate::playlists::Edit, undo: own_lists::ListEdit,
+    ) {
+        self.edit_playlist_with_dates(id, expected, edit, None, Some(undo));
     }
 
     fn edit_playlist_with_dates(
         self: &Rc<Self>, id: String, expected: Vec<String>, edit: crate::playlists::Edit,
-        dates: Option<Vec<crate::added::UndoDate>>,
+        dates: Option<Vec<crate::added::UndoDate>>, undo: Option<own_lists::ListEdit>,
     ) {
         use crate::playlists::{Outcome, carry_out};
         let Some(client) = self.client() else { return };
@@ -1118,6 +1130,21 @@ impl Controller {
                         if showing {
                             ctl.refresh();
                         }
+                    }
+                    // Not taken (D1): what the edit changed is put back wherever it shows, and
+                    // only that; the copy stays, and is read again when it can be.
+                    Err(e) if undo.is_some() => {
+                        let undo = undo.expect("matched");
+                        let removal = matches!(undo, own_lists::ListEdit::PutBack(_));
+                        // (Nothing to take back any more: it is back.)
+                        let mut kept = ctl.undo.borrow_mut();
+                        if kept.as_ref().is_some_and(|(_, undo)| undo.playlist() == Some(id.as_str())) {
+                            *kept = None;
+                        }
+                        drop(kept);
+                        ctl.playlist_edited_here(&id, undo);
+                        ctl.list_outdated(&key);
+                        ctl.toast(if removal { format!("Not removed from the playlist. {e}") } else { format!("That didn't save. {e}") });
                     }
                     Err(e) => {
                         ctl.invalidate(&key);
@@ -1179,7 +1206,7 @@ impl Controller {
             self.playlist_page_now(&playlist, page);
         }
         self.toast("Put back");
-        self.edit_playlist_with_dates(playlist, expected, edit, dates);
+        self.edit_playlist_with_dates(playlist, expected, edit, dates, None);
     }
 
     /// Saves the settings after a change the person made: flushed to the disk.
@@ -4037,6 +4064,10 @@ impl Controller {
 
     /// Rows were dragged onto a playlist in the sidebar or onto the queue panel.
     fn rows_dropped(self: &Rc<Self>, row: usize, target: &str) {
+        // The song picked up, wherever an update has moved it (D3).
+        let Some(row) = self.drag_row_now(row) else {
+            return self.toast("That song has gone from the list meanwhile. Nothing was added.");
+        };
         let songs: Vec<Song> = self.songs_on(&self.rows_for(row)).into_iter().map(|(_, song)| song).collect();
         let songs: Vec<Song> = songs.into_iter().filter(|s| s.radio_url.is_empty() && !s.id.is_empty()).collect();
         if songs.is_empty() {
@@ -4316,6 +4347,30 @@ impl Controller {
     }
 
     /// Moves a playlist's song from one row to another and saves the new order.
+    /// A row's drag has begun on `row`: which song that is, and which copy of it, is noted (D3).
+    pub(crate) fn track_drag_started(&self, row: usize) {
+        let ids: Vec<String> = self.tracks_model.iter().map(|track| track.id.to_string()).collect();
+        *self.drag_from.borrow_mut() = nexus_core::own_lists::chosen_at(&ids, [row]).into_iter().next();
+    }
+
+    /// Where the song a drag began on is now among the rows (D3): `row` if no drag was noted,
+    /// None if it has gone.
+    fn drag_row_now(&self, row: usize) -> Option<usize> {
+        let Some(picked) = self.drag_from.borrow_mut().take() else { return Some(row) };
+        let ids: Vec<String> = self.tracks_model.iter().map(|track| track.id.to_string()).collect();
+        nexus_core::own_lists::places_of(&ids, std::slice::from_ref(&picked)).first().copied()
+    }
+
+    /// A row dragged to a new place in its playlist: moved only if the song picked up is still
+    /// on the row the drag began on; if an update moved the rows under the drag, nothing is
+    /// moved and the person is told (D3).
+    fn track_dragged_to(self: &Rc<Self>, from: usize, to: usize) {
+        if self.drag_row_now(from) != Some(from) {
+            return self.toast("The list changed while you were dragging. Nothing was moved.");
+        }
+        self.move_playlist_track(from, to);
+    }
+
     fn move_playlist_track(self: &Rc<Self>, from: usize, to: usize) {
         if !self.track_view.borrow().is_default() || self.refuse_playlist_edit_offline() {
             return;
@@ -4492,6 +4547,7 @@ impl Controller {
     /// A playlist renamed here, taken by the server: the side bar shows the new name at once
     /// (its next reading brings the rest).
     pub(crate) fn playlist_renamed_here(&self, id: &str, name: &str) {
+        self.name_known_now(id);
         let changed = {
             let mut playlists = self.playlists.borrow_mut();
             match playlists.iter_mut().find(|p| p.id == id) {
@@ -4890,7 +4946,10 @@ impl Controller {
             with(|ctl| ctl.remove_selection());
         });
         view.on_track_moved(|index, delta| {
-            with(|ctl| ctl.move_playlist_track(index.max(0) as usize, (index + delta).max(0) as usize));
+            with(|ctl| ctl.track_dragged_to(index.max(0) as usize, (index + delta).max(0) as usize));
+        });
+        view.on_track_drag_started(|index| {
+            with(|ctl| ctl.track_drag_started(index.max(0) as usize));
         });
         view.on_track_clicked(|index, ctrl, shift| {
             with(|ctl| ctl.track_clicked(index.max(0) as usize, ctrl, shift));

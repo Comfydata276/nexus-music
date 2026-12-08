@@ -50,6 +50,9 @@ const WRITE_WAIT_AT_EXIT: Duration = Duration::from_secs(10);
 
 pub struct OwnLists {
     lists: RefCell<Lists>,
+    /// When this PC last read or set each playlist's name (by id): a side bar listing asked
+    /// before then does not put an older name over it (D4).
+    named: RefCell<HashMap<String, Instant>>,
     copies: Copies,
     /// The own list on screen, and whether it is drawn from a kept copy or a taken answer
     /// (not a hint or a blank panel): an answer is then taken in without a jump.
@@ -110,7 +113,16 @@ pub(crate) enum ListEdit {
     Append(Vec<Song>),
     /// These songs, each with which copy of it, taken out of a playlist (B2).
     Remove(Vec<(String, usize)>),
+    /// An add the server did not take, taken back (D1): the last copy of each of these songs
+    /// comes out, the latest first; whatever else changed meanwhile stands.
+    Unappend(Vec<String>),
+    /// A removal the server did not take, taken back (D1): these songs go back where they
+    /// were, the places in order.
+    PutBack(Vec<(usize, Song)>),
 }
+
+/// What the page of a playlist deleted elsewhere says (B4, D2).
+const DELETED: &str = "This playlist has been deleted.";
 
 /// `edit` made to a kept list. Returns whether it changed anything.
 fn apply_edit(page: &mut PageData, edit: &ListEdit) -> bool {
@@ -136,6 +148,30 @@ fn apply_edit(page: &mut PageData, edit: &ListEdit) -> bool {
             summed(page);
             true
         }
+        ListEdit::Unappend(ids) => {
+            let mut changed = false;
+            for id in ids.iter().rev() {
+                if let Some(at) = page.songs.iter().rposition(|song| &song.id == id) {
+                    page.songs.remove(at);
+                    changed = true;
+                }
+            }
+            if changed {
+                summed(page);
+            }
+            changed
+        }
+        ListEdit::PutBack(songs) => {
+            if songs.is_empty() {
+                return false;
+            }
+            for (at, song) in songs {
+                let at = (*at).min(page.songs.len());
+                page.songs.insert(at, song.clone());
+            }
+            summed(page);
+            true
+        }
     }
 }
 
@@ -153,6 +189,7 @@ impl Default for OwnLists {
     fn default() -> Self {
         Self {
             lists: RefCell::new(Lists::new()),
+            named: RefCell::default(),
             copies: Copies::default(),
             shown: RefCell::default(),
             timer: slint::Timer::default(),
@@ -463,6 +500,7 @@ impl Controller {
     fn read_sidebar(self: &Rc<Self>, ticket: Ticket) {
         let Some(client) = self.client() else { return };
         let turn = self.turn.get();
+        let asked = Instant::now();
         self.api_pool.spawn(move || {
             post(move |ctl| ctl.list_started(SIDEBAR, ticket, turn));
             let answer = client.playlists();
@@ -471,8 +509,22 @@ impl Controller {
                     return;
                 }
                 match answer {
-                    Ok(playlists) => {
+                    Ok(mut playlists) => {
                         if ctl.own_lists.lists.borrow_mut().answered(SIDEBAR, ticket) {
+                            // A listing asked before this PC knew better is void for those
+                            // playlists: one known deleted never comes back, and a name read
+                            // or set since stays (D4).
+                            playlists.retain(|playlist| !ctl.list_is_gone(&format!("playlist:{}", playlist.id)));
+                            {
+                                let (named, listed) = (ctl.own_lists.named.borrow(), ctl.playlists.borrow());
+                                for playlist in playlists.iter_mut() {
+                                    if named.get(&playlist.id).is_some_and(|&at| at > asked)
+                                        && let Some(known) = listed.iter().find(|known| known.id == playlist.id)
+                                    {
+                                        playlist.name = known.name.clone();
+                                    }
+                                }
+                            }
                             let before: Vec<String> = ctl.playlists.borrow().iter().map(|p| p.id.clone()).collect();
                             ctl.playlists_arrived(playlists);
                             // A playlist the side bar no longer lists was deleted elsewhere (or is
@@ -768,23 +820,20 @@ impl Controller {
     /// of it is drawn (`drawn`) or known not to be there.
     fn ask_shown(self: &Rc<Self>, route: Route, key: String, force: bool, drawn: bool) {
         let view = self.ui.global::<ui::View>();
+        if self.own_lists.lists.borrow().is_gone(&key) {
+            // Deleted elsewhere: the page goes on saying so, through Ctrl+R and any reading,
+            // until the person leaves it (D2); nothing is asked of the server.
+            return self.show_deleted(&key, false);
+        }
         if drawn {
             view.set_error("".into());
         }
         // Opening with nothing kept is the person asking for it, as Ctrl+R is.
         let moment = if force || !drawn { Moment::Forced } else { Moment::Opened };
-        let gone = self.own_lists.lists.borrow().is_gone(&key);
         match self.list_ask(&key, moment) {
             Some(ticket) => {
                 let stage = if force || !drawn { Stage::Whole } else { Stage::of(ticket, Stage::List) };
                 self.read_list(route, key, ticket, stage);
-            }
-            None if !drawn && gone => {
-                // Nothing playable from a hint of it (B4).
-                let title = self.page.borrow().title.clone();
-                self.apply_page(PageData { label: "Playlist".into(), title, ..Default::default() }, 0.0);
-                view.set_loading(false);
-                view.set_error("This playlist has been deleted.".into());
             }
             None if !drawn && self.is_offline() && !self.disk_copy_coming(&key) => {
                 view.set_loading(false);
@@ -981,15 +1030,44 @@ impl Controller {
         if listed {
             self.show_playlists();
         }
-        let gone = "This playlist has been deleted.";
-        if self.on_screen_key().as_deref() == Some(key) && self.ui.global::<ui::View>().get_error() != gone {
-            let title = self.page.borrow().title.clone();
-            self.apply_page(PageData { label: "Playlist".into(), title: title.clone(), ..Default::default() }, 0.0);
-            let view = self.ui.global::<ui::View>();
-            view.set_loading(false);
-            view.set_error(gone.into());
-            self.toast(if title.is_empty() { gone.to_string() } else { format!("“{title}” has been deleted.") });
+        // A rename prompt or a menu left open on it ends here, asking nothing (D2).
+        self.playlist_retired_ui(id);
+        if self.on_screen_key().as_deref() == Some(key) && self.ui.global::<ui::View>().get_error() != DELETED {
+            self.show_deleted(key, true);
         }
+    }
+
+    /// The page on screen, `key`'s, drawn as a playlist deleted elsewhere: nothing playable
+    /// is left, and it says so (with a toast the first time: `tell`) (B4, D2).
+    fn show_deleted(self: &Rc<Self>, key: &str, tell: bool) {
+        let title = self.page.borrow().title.clone();
+        let retired = {
+            let page = self.page.borrow();
+            page.songs.is_empty() && page.playlist.is_none() && page.label == "Playlist"
+        };
+        if !retired {
+            self.apply_page(PageData { label: "Playlist".into(), title: title.clone(), ..Default::default() }, 0.0);
+        }
+        if let Some(shown) = self.own_lists.shown.borrow_mut().as_mut().filter(|shown| shown.key == key) {
+            shown.drawn = false;
+            shown.waiting = false;
+        }
+        let view = self.ui.global::<ui::View>();
+        view.set_loading(false);
+        view.set_error(DELETED.into());
+        if tell {
+            self.toast(if title.is_empty() { DELETED.to_string() } else { format!("“{title}” has been deleted.") });
+        }
+    }
+
+    /// The name of the playlist `id` was read or set just now (D4).
+    pub(crate) fn name_known_now(&self, id: &str) {
+        self.own_lists.named.borrow_mut().insert(id.to_string(), Instant::now());
+    }
+
+    /// Whether the own list `key` is known to be gone from the server (deleted elsewhere).
+    pub(crate) fn list_is_gone(&self, key: &str) -> bool {
+        self.own_lists.lists.borrow().is_gone(key)
     }
 
     /// A playlist read whole says another name or count of songs than the side bar lists: the
@@ -1001,6 +1079,7 @@ impl Controller {
             let mut playlists = self.playlists.borrow_mut();
             let Some(listed) = playlists.iter_mut().find(|listed| listed.id == playlist.id) else { return };
             let differs = rule::listing_differs(Some((listed.name.as_str(), listed.song_count as usize)), read);
+            self.name_known_now(&playlist.id);
             if differs {
                 listed.name = read.0.to_string();
                 listed.song_count = read.1 as u32;
@@ -1052,7 +1131,11 @@ impl Controller {
         if key == LIKED {
             self.put_likes_over(&mut spare);
         }
-        debug_assert!(spare == *page, "the copy kept is the list taken");
+        // (Each overlay dates what it puts in when it is made: across a millisecond the two
+        // copies differ, and the list taken is then kept as it is.)
+        if spare != *page {
+            return self.keep_list(key, page);
+        }
         let Some((owner, dir)) = self.list_owner() else { return };
         let Some(number) = self.own_lists.copies.hand(&owner, key) else { return };
         self.remember(key, Instant::now(), spare);
@@ -1273,6 +1356,8 @@ impl Controller {
                         (Some(count), _) => count as u32,
                         (None, ListEdit::Append(songs)) => was.saturating_add(songs.len() as u32),
                         (None, ListEdit::Remove(chosen)) => was.saturating_sub(chosen.len() as u32),
+                        (None, ListEdit::Unappend(ids)) => was.saturating_sub(ids.len() as u32),
+                        (None, ListEdit::PutBack(songs)) => was.saturating_add(songs.len() as u32),
                         (None, ListEdit::Like(..)) => was,
                     };
                     listed.song_count != was

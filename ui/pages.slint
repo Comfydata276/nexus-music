@@ -1099,6 +1099,7 @@ export component StackPage inherits Rectangle {
                     menu(x, y) => { View.track-menu(index, x, y); }
                     picked(ctrl, shift) => { View.track-clicked(index, ctrl, shift); }
                     dropped(from, target) => { View.rows-dropped(from, target); }
+                    drag-started(from) => { View.track-drag-started(from); }
                 }
             }
 
@@ -1276,6 +1277,7 @@ export component TrackListPage inherits Rectangle {
                 menu(x, y) => { View.track-menu(row.index, x, y); }
                 picked(ctrl, shift) => { View.track-clicked(row.index, ctrl, shift); }
                 dropped(from, target) => { View.rows-dropped(from, target); }
+                drag-started(from) => { View.track-drag-started(from); }
                 reordered(from, delta) => { View.track-moved(from, delta); }
                 nudge(by) => {
                     scroll.content-y = clamp(scroll.content-y + by, min(0px, scroll.visible-height - scroll.content-height), 0px);

@@ -421,6 +421,8 @@ export global View {
     // The row at `index` (with the rest of the selection, if it's part of one) was dragged
     // onto `target`: "queue" or "playlist:<id>".
     callback rows-dropped(index: int, target: string);
+    // A row's drag has begun (D3).
+    callback track-drag-started(index: int);
     callback select-all();
     callback clear-selection();
     // Keyboard: move the selection by this many rows (extending it with Shift held), play

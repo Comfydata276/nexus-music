@@ -2277,6 +2277,7 @@ impl Controller {
             self.sync_tray();
         }
         self.each_row_of(id, |track| std::mem::replace(&mut track.starred, starred) != starred);
+        self.suggestion_hearts(Some(id));
     }
 
     /// Shows, beside every heart of the song `id`, whether its like is still on its way to the

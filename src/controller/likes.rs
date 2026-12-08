@@ -191,9 +191,29 @@ impl Controller {
                 }
             }
             self.each_row_of(id, |track| std::mem::replace(&mut track.starred, liked) != liked);
+            self.suggestion_hearts(Some(id));
         }
         self.sync_mini();
         self.sync_tray();
+    }
+
+    /// The hearts in the open search suggestions (of the song `only`, or all) follow the one
+    /// source, as every other heart does (D5).
+    pub(crate) fn suggestion_hearts(&self, only: Option<&str>) {
+        use slint::Model as _;
+        let items = self.ui.global::<ui::Search>().get_items();
+        for (row, suggestion) in self.suggestions.borrow().iter().enumerate() {
+            let super::Suggestion::Song(song) = suggestion else { continue };
+            if only.is_some_and(|id| id != song.id) {
+                continue;
+            }
+            let Some(liked) = self.heart_known(&song.id) else { continue };
+            if let Some(mut item) = items.row_data(row)
+                && std::mem::replace(&mut item.liked, liked) != liked
+            {
+                items.set_row_data(row, item);
+            }
+        }
     }
 
     /// Every heart drawn (the player bar, the mini player, the taskbar, every row) is drawn
@@ -218,6 +238,7 @@ impl Controller {
                 }
             }
         }
+        self.suggestion_hearts(None);
         self.sync_mini();
         self.sync_tray();
     }

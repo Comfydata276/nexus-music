@@ -176,6 +176,26 @@ impl Controller {
         self.ui.global::<ui::Menu>().set_open(false);
     }
 
+    /// The playlist `id` is gone from the server: a prompt or menu open on it ends, asking
+    /// nothing of the server and saying nothing of its own (D2).
+    pub(crate) fn playlist_retired_ui(&self, id: &str) {
+        let prompt_on_it = matches!(&*self.prompt.borrow(),
+            Some(PromptAction::RenamePlaylist(on)) | Some(PromptAction::AddDuplicates { playlist_id: on, .. }) if on == id);
+        if prompt_on_it {
+            self.dismiss_prompt();
+        }
+        let menu_on_it = match &self.menu.borrow().target {
+            Target::Playlist { id: on, .. } => on == id,
+            Target::Song { playlist: Some((on, _)), .. } => on == id,
+            Target::Songs { playlist: Some((on, _)), .. } => on == id,
+            _ => false,
+        };
+        if menu_on_it && self.ui.global::<ui::Menu>().get_open() {
+            self.close_menu();
+            self.menu.borrow_mut().target = Target::None;
+        }
+    }
+
     /// The offline chip's menu, if it is open and no longer fits what the chip says (the chip
     /// gone, or saying something else now): closed.
     pub(crate) fn close_stale_offline_menu(&self) {
@@ -1371,7 +1391,8 @@ impl Controller {
                 );
             }
             PromptAction::RenamePlaylist(id) => {
-                if name.is_empty() {
+                // (Deleted elsewhere meanwhile: nothing to rename, and nothing said: D2.)
+                if name.is_empty() || self.list_is_gone(&format!("playlist:{id}")) {
                     return;
                 }
                 if let Some(kept) = nexus_core::playlists::kept_name(&name, false) {
@@ -1416,6 +1437,10 @@ impl Controller {
 
     fn delete_playlist(self: &Rc<Self>, id: String) {
         let key = format!("playlist:{id}");
+        // (Deleted elsewhere meanwhile: already gone, and nothing said: D2.)
+        if self.list_is_gone(&key) {
+            return;
+        }
         let page = Route::Playlist(id.clone());
         let name = self.listening_playlist_name(&id);
         let observed = crate::journal::ActionTime::now();
@@ -1525,6 +1550,7 @@ impl Controller {
         self.list_changing(&key);
         self.sidebar_changing();
         self.playlist_edited_here(&playlist_id, crate::controller::own_lists::ListEdit::Append(songs));
+        let undo = (playlist_id.clone(), ids.clone());
         self.request(
             move |client| {
                 client.add_to_playlist(&playlist_id, &ids)?;
@@ -1548,14 +1574,16 @@ impl Controller {
                     ctl.sidebar_changed();
                 }
                 Err(e) => {
-                    // Not added: the copies that show it go, and it is read again as it is.
+                    // Not added (D1): the songs come out again wherever they went in (the rows,
+                    // the count, the queue, both copies), and nothing else that changed
+                    // meanwhile; the copy as it was stays, and is read again when it can be
+                    // (if the add was done after all, that reading shows it).
+                    let (playlist_id, ids) = undo;
+                    ctl.playlist_edited_here(&playlist_id, crate::controller::own_lists::ListEdit::Unappend(ids));
                     ctl.list_changed(&key);
-                    ctl.invalidate(&key);
+                    ctl.list_outdated(&key);
                     ctl.sidebar_changed();
-                    ctl.toast(e.to_string());
-                    if ctl.current_route().is_some_and(|route| route.cache_key() == key) {
-                        ctl.refresh();
-                    }
+                    ctl.toast(format!("Not added to “{name}”. {e}"));
                 }
             },
         );
@@ -1586,6 +1614,8 @@ impl Controller {
         let ids: Vec<String> = before.iter().map(|song| song.id.clone()).collect();
         let edit = crate::playlists::Edit::Remove(rows.iter().filter_map(|&row| crate::playlists::spot(&ids, row)).collect());
         let dates = self.added.borrow().undo_dates(&playlist_id, &before, &rows);
+        // What puts it back if the server does not take it (D1).
+        let put_back = crate::controller::own_lists::ListEdit::PutBack(rows.iter().map(|&row| (row, before[row].clone())).collect());
         *self.undo.borrow_mut() = Some((
             std::time::Instant::now(),
             crate::controller::Undo::Removed { playlist: playlist_id.clone(), before, places: rows.clone(), dates },
@@ -1599,7 +1629,7 @@ impl Controller {
         } else {
             format!("{} songs removed from the playlist", rows.len())
         });
-        self.edit_playlist(playlist_id, ids, edit);
+        self.edit_playlist_undoing(playlist_id, ids, edit, put_back);
     }
 
     /// Writes a playlist out as a spreadsheet file: where the system's save window says, or
