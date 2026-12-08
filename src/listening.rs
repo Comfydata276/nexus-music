@@ -20,6 +20,12 @@ enum Error {
     MissingRevision,
     AlreadyDeleted,
     Invalid,
+    /// C61 (R5, K6): the delete went out, its answer was lost, and core's reads of the server
+    /// up to its limit still show the history: said as what was seen.
+    NotYet,
+    /// C61 (R5, K6): the delete went out, its answer was lost, and nothing core could read
+    /// established whether it was done.
+    Unconfirmed,
 }
 
 impl From<TransportError> for Error {
@@ -49,7 +55,9 @@ impl Error {
             Self::Refused(account::Refusal::NotSignedIn(_)) | Self::Transport(TransportError::Stopped) => {
                 "Sign in again or turn off Offline mode to continue.".into()
             }
-            Self::Transport(TransportError::Unreachable) => "Couldn't reach your Nexus server.".into(),
+            Self::Transport(TransportError::Unreachable) => stats::NOT_DELETED_UNREACHABLE.into(),
+            Self::NotYet | Self::Transport(TransportError::NotYet) => stats::NOT_DELETED_YET.into(),
+            Self::Transport(TransportError::Unconfirmed | TransportError::Done { .. }) | Self::Unconfirmed => stats::DELETE_UNCONFIRMED.into(),
             Self::MissingRevision => "This Nexus server didn't provide the account revision needed to delete history.".into(),
             Self::AlreadyDeleted => "Your listening history was already deleted.".into(),
             Self::Invalid | Self::Refused(_) => "Your Nexus server couldn't complete this action. Try again.".into(),
@@ -130,7 +138,7 @@ pub(crate) fn install(window: &ui::MainWindow) {
     pane.on_dismiss(|| with(|ctl| dismiss(&ctl.ui)).unwrap_or(()));
     pane.on_delete(move |password| with(|ctl| {
         if let Some(password) = Password::presented(&password) {
-            start_delete(&ctl.ui, password);
+            start_delete(&ctl.ui, password, ctl.legacy_folder());
         } else {
             ctl.ui.global::<ui::Listening>().set_result("Enter your current Nexus password.".into());
         }
@@ -177,13 +185,18 @@ pub(crate) fn session_changed() {
                 *read = None;
             }
         });
-        let close = DELETE_OWNER.with_borrow(|owner| {
-            owner.is_some_and(|owner| !current.is_some_and(|now| now.same_session(owner) && !now.offline))
-        });
-        if close {
-            dismiss(&ctl.ui);
-        }
+        // C61 (K7): a delete out is never closed under the person: its result speaks, for the
+        // account it was made for. With nothing out, the sheet goes with its account, and says
+        // why it cannot go on while Offline.
         let pane = ctl.ui.global::<ui::Listening>();
+        let owner = DELETE_OWNER.with_borrow(|owner| *owner);
+        if let Some(owner) = owner.filter(|_| !pane.get_busy()) {
+            match current.filter(|now| now.same_session(owner)) {
+                None => dismiss(&ctl.ui),
+                Some(now) if now.offline => pane.set_result(Error::Transport(TransportError::Stopped).words().into()),
+                Some(_) => {}
+            }
+        }
         pane.set_can_delete(online().is_some());
         if let Some(Route::Stats(period)) = ctl.current_route() {
             show(ctl, period, ctl.ui.global::<ui::View>().get_scroll_y(), false);
@@ -350,13 +363,23 @@ fn read_stats(context: Context) -> Result<(Stamp, StatsPage), Error> {
     }
 }
 
-fn start_delete(window: &ui::MainWindow, password: Password) {
+fn start_delete(window: &ui::MainWindow, password: Password, carried: bool) {
     let pane = window.global::<ui::Listening>();
     if pane.get_busy() || pane.get_page() != "delete" {
         return;
     }
-    let Some(context) = online().filter(|now| DELETE_OWNER.with_borrow(|owner| *owner == Some(*now))) else {
-        dismiss(window);
+    let owned = DELETE_OWNER.with_borrow(|owner| *owner);
+    let Some(context) = online().filter(|now| owned == Some(*now)) else {
+        // C61 (K7, L2): never closed without a word while core still has the session signed
+        // in (read from core: right after a life moves the published session lags). Its life
+        // moved past the sheet's: the history was deleted meanwhile. Else Offline on, or the
+        // check under way, says so.
+        let signed_in = owned.and_then(|owner| calls::core_session().filter(|now| now.same_session(owner)).map(|now| (owner, now)));
+        match signed_in {
+            Some((owner, now)) if now.life > owner.life => pane.set_result(Error::AlreadyDeleted.words().into()),
+            Some(_) => pane.set_result(Error::Transport(TransportError::Stopped).words().into()),
+            None => dismiss(window),
+        }
         return;
     };
     pane.set_result("".into());
@@ -364,29 +387,70 @@ fn start_delete(window: &ui::MainWindow, password: Password) {
     std::thread::spawn(move || {
         let result = delete(context, password);
         post(move |ctl| {
-            let now = calls::current().filter(|now| now.same_session(context));
-            let confirmed = matches!((&result, now), (Ok(life), Some(now)) if now.life == *life);
-            if confirmed {
-                ctl.clear_listening_history();
-                if let Some(Route::Stats(period)) = ctl.current_route() {
-                    show(ctl, period, 0.0, false);
+            // Signed in to the account it was made for (core's own session, so a life just
+            // moved is never read as a sign-out).
+            let now = calls::owns(context).then_some(context);
+            let owner = calls::JournalAccount { backend_id: context.backend, account: context.account };
+            let sheet = DELETE_OWNER.with_borrow(|owner| *owner == Some(context));
+            match shown(&result, now) {
+                Shown::Deleted => {
+                    // Done for the session still signed in (Offline or not): its local history
+                    // goes, and it is said, as on the good path.
+                    ctl.clear_listening_history_of(owner, carried);
+                    if let Some(Route::Stats(period)) = ctl.current_route() {
+                        show(ctl, period, 0.0, false);
+                    }
+                    ctl.toast(stats::DELETED);
+                    if sheet {
+                        dismiss(&ctl.ui);
+                    }
                 }
-                ctl.toast(stats::DELETED);
-                dismiss(&ctl.ui);
-                return;
-            }
-            if !DELETE_OWNER.with_borrow(|owner| *owner == Some(context)) {
-                return;
-            }
-            let pane = ctl.ui.global::<ui::Listening>();
-            pane.set_busy(false);
-            if let Err(error) = result {
-                pane.set_result(error.words().into());
-            } else {
-                dismiss(&ctl.ui);
+                Shown::SignedOut { words, clear } => {
+                    // Signed out since: said for that account, never as the next one's work;
+                    // that account's own plays on disk go only if it was done.
+                    if clear {
+                        ctl.clear_listening_history_of(owner, carried);
+                    }
+                    ctl.toast(words);
+                    if sheet {
+                        dismiss(&ctl.ui);
+                    }
+                }
+                Shown::Words(words) if sheet => {
+                    let pane = ctl.ui.global::<ui::Listening>();
+                    pane.set_busy(false);
+                    pane.set_result(words.into());
+                }
+                // The sheet was closed meanwhile: never without a word.
+                Shown::Words(words) => ctl.toast(&words),
             }
         });
     });
+}
+
+/// C61 (K7): what the window shows of a delete's result.
+#[derive(Debug, PartialEq, Eq)]
+enum Shown {
+    /// Done, for the session still signed in (Offline switched on since or not).
+    Deleted,
+    /// The account it was made for was signed out of since (or another is in): said as a toast
+    /// for that account; `clear`: it was done, and that account's own plays on disk go.
+    SignedOut { words: &'static str, clear: bool },
+    /// Not done, or not known: said on the sheet (as a toast if the sheet was closed).
+    Words(String),
+}
+
+/// `now`: the session signed in now, if it is the one the delete was made under.
+fn shown(result: &Result<u64, Error>, now: Option<Context>) -> Shown {
+    match (result, now) {
+        (Ok(_), Some(_)) => Shown::Deleted,
+        (Ok(_), None) => Shown::SignedOut { words: stats::DELETED_SIGNED_OUT, clear: true },
+        (Err(Error::Unconfirmed | Error::NotYet | Error::Transport(TransportError::Unconfirmed | TransportError::NotYet)), None) => {
+            Shown::SignedOut { words: stats::DELETE_SIGNED_OUT_UNCONFIRMED, clear: false }
+        }
+        (Err(_), None) => Shown::SignedOut { words: stats::NOT_DELETED_SIGNED_OUT, clear: false },
+        (Err(error), Some(_)) => Shown::Words(error.words()),
+    }
 }
 
 fn check_delete_life(started: u64, current: u64) -> Result<(), Error> {
@@ -407,7 +471,14 @@ fn delete(context: Context, password: Password) -> Result<u64, Error> {
     let body = zeroize::Zeroizing::new(grant.body);
     let command = deletion.spend(grant.status, &body)?;
     drop(body);
-    let answer = calls::post(context, account::DELETE_LISTENING_DATA, command.bytes())?;
+    let answer = match calls::post(context, account::DELETE_LISTENING_DATA, command.bytes()) {
+        // C61 (R5, K6): written, and its answer lost: core reconciled it by reading the server,
+        // and this is what it found. The app only says it.
+        Err(TransportError::Done { life }) => return Ok(life),
+        Err(TransportError::NotYet) => return Err(Error::NotYet),
+        Err(TransportError::Unconfirmed) => return Err(Error::Unconfirmed),
+        answer => answer?,
+    };
     Ok(deletion.confirmed_life(answer.status, &answer.body)?)
 }
 
@@ -439,6 +510,26 @@ mod tests {
             "Too many password attempts. Try again in 12 seconds.");
         assert_eq!(Error::Refused(Refusal::Busy { retry_after_seconds: Wait::new(12) }).words(),
             "Try again in 12 seconds.");
+    }
+
+    /// C61 (K7): a delete's result is said for the account it was made for. Done with the session
+    /// still in (Offline switched on since or not): deleted, and its local history cleared.
+    /// Signed out since: a toast for that account, never the next one's sheet; its plays on
+    /// disk go only if it was done. Not known is never said as done or not done.
+    #[test]
+    fn a_delete_result_is_said_for_the_account_it_was_made_for() {
+        let made = context();
+        let offline = Context { offline: true, verified: false, ..made };
+        assert_eq!(shown(&Ok(6), Some(made)), Shown::Deleted);
+        assert_eq!(shown(&Ok(6), Some(offline)), Shown::Deleted, "Offline since: still done, and cleared");
+        assert_eq!(shown(&Ok(6), None), Shown::SignedOut { words: stats::DELETED_SIGNED_OUT, clear: true });
+        for unknown in [Error::Unconfirmed, Error::NotYet, Error::Transport(TransportError::Unconfirmed)] {
+            assert_eq!(shown(&Err(unknown), None), Shown::SignedOut { words: stats::DELETE_SIGNED_OUT_UNCONFIRMED, clear: false });
+        }
+        assert_eq!(shown(&Err(Error::Transport(TransportError::Stopped)), None), Shown::SignedOut { words: stats::NOT_DELETED_SIGNED_OUT, clear: false });
+        assert_eq!(shown(&Err(Error::NotYet), Some(offline)), Shown::Words(stats::NOT_DELETED_YET.into()));
+        assert_eq!(shown(&Err(Error::Unconfirmed), Some(made)), Shown::Words(stats::DELETE_UNCONFIRMED.into()));
+        assert!(!stats::DELETE_SIGNED_OUT_UNCONFIRMED.contains("Your listening history"), "never said as the next account's");
     }
 
     #[test]

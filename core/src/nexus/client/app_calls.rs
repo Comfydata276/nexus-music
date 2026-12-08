@@ -58,6 +58,18 @@ pub enum AppResult {
     NotAvailable,
     /// This run has yet to verify the hello for the session's backend.
     HelloPending,
+    /// C61: a deed that changes data for good was written to the server, its answer could not
+    /// be read or never came, and nothing since could establish whether it was done (for a
+    /// delete, core's reconciliation found no read it could trust within its limit, K6). Said
+    /// as not known, never done or not done on a guess.
+    Unsure,
+    /// C61 (K6): a written delete whose answer was lost, and the life core holds for the
+    /// session has since moved past the one it was made under: it was done. The life now.
+    Done { life: u64 },
+    /// C61 (K6): a written delete whose answer was lost, and every read core trusted up to its
+    /// limit still showed the life it was made under: the server shows nothing deleted yet.
+    /// Said as what was seen, never as "nothing was deleted".
+    NotYet,
 }
 
 #[derive(Clone, Copy)]
@@ -167,12 +179,23 @@ impl Endpoint {
         }
     }
 
+    /// Whether a call to `path` is sharing's (its result follows sharing's permit).
+    pub(super) fn sharing_path(path: &str) -> bool {
+        Self::at(path).is_some_and(Self::sharing)
+    }
+
     pub(super) fn sharing(self) -> bool {
         matches!(self, Self::Sharing(_))
     }
 
     pub(super) fn life_bound(self) -> bool {
         matches!(self, Self::Grant | Self::Delete | Self::Sharing(_))
+    }
+
+    /// C61: once written, it may have changed data for good whatever came back: an answer
+    /// that cannot be read, or none, is [`AppResult::Unsure`], not "not reached".
+    pub(super) fn written_deed(self) -> bool {
+        matches!(self, Self::Delete)
     }
 }
 
@@ -295,9 +318,21 @@ impl Client {
             return AppResult::Stopped;
         }
         let account_off = endpoint.sharing() && matches!(answer, Outcome::Refused(Why::AccountOff, _));
+        // L3: a written deed's own "too old" is the server's definite refusal: the app reads it.
+        let too_old = from.current && matches!(answer, Outcome::Refused(Why::Incompatible { .. }, _));
         match self.common(answer, from, given, out) {
+            None if endpoint.written_deed() && too_old => AppResult::Checked,
+            // L3 (MUST 3): a written deed whose answer cannot be taken for its scope (another
+            // account, an older restore, another server, an ending): not known, never "not done".
+            None if endpoint.written_deed() => AppResult::Unsure,
             None => AppResult::Stopped,
             Some(_) if !scoped || account_off => AppResult::Stopped,
+            // C61 (R5): the delete went out and its answer cannot be read: it may be done.
+            Some(Outcome::Nothing) if endpoint.written_deed() => AppResult::Unsure,
+            // C61 (K8): "not dealt with" is the one refusal the server can give after it has
+            // saved the deed (its receipt is built after the save): for a deed written, not
+            // known. Every other refusal is given before anything is saved, and stands.
+            Some(Outcome::Refused(Why::NotDealtWith, _)) if endpoint.written_deed() => AppResult::Unsure,
             Some(Outcome::Nothing) => AppResult::Invalid,
             Some(_) => AppResult::Checked,
         }

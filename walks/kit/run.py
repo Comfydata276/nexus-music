@@ -1,6 +1,6 @@
 """The one command: from nothing to one page of results, unattended. See walks/README.md.
 
-    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car] [--break <fault>]...
+    walks/run --windows <exe> [--apk <apk>] [--set local|linking|presses|all|recap|car|deeds] [--break <fault>]...
 
 Brings up the stand-in servers, the Windows copy and (for any set but a Windows-only local
 one) the phone; waits until each is truly ready (signed in, its own copy of the library whole,
@@ -24,6 +24,7 @@ from checks.linking_more import linking_more_checks
 from checks.presses import presses_checks
 from checks.local import phone_checks, windows_checks
 from checks.recap import recap_checks
+from checks.deeds import deeds_checks
 from checks.car import car_checks
 from image import HELD, Held, ImageLock, emulator_cache
 import home
@@ -39,7 +40,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/run", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", required=True, type=Path, help="the Windows portable exe to walk")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
-    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap", "car"], dest="which")
+    parser.add_argument("--set", default="all", choices=["local", "linking", "presses", "all", "recap", "car", "deeds"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
                         help="break the rig on purpose, to show the checks can fail")
     parser.add_argument("--server-image", default="", help="the Nexus backend image (default: built from this commit)")
@@ -51,6 +52,8 @@ def main(argv=None):
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end (for looking)")
     parser.add_argument("--only", default="", help="only these checks of the set, in the set's order (L13,L14,L16)")
     parser.add_argument("--repeat", type=int, default=1, help="run the chosen checks this many times (rows #2, #3...)")
+    parser.add_argument("--seed", type=Path, help="start the Windows copy from a copy of this kept profile from "
+                        "before the backend (its config/ and data/; its music server renamed as the rig's)")
     args = parser.parse_args(argv)
     only = {c.strip() for c in args.only.split(",") if c.strip()}
 
@@ -127,6 +130,9 @@ def main(argv=None):
             sets.append(presses_checks(w))
         if args.which == "recap":
             sets.append(recap_checks(w))
+        if args.which == "deeds":
+            # (Not in "all": it puts a stand-in before the backend while it runs.)
+            sets.append(deeds_checks(w))
         if args.which == "car":
             sets.append(car_checks(w))
         for checks in sets:
@@ -192,6 +198,8 @@ def preflight(args, run, use_phone):
     missing = []
     if not args.windows.is_file():
         missing.append(f"the Windows exe: no such file {args.windows}")
+    if args.seed and not (args.seed / "config" / "settings.json").is_file():
+        missing.append(f"the kept profile: {args.seed} has no config/settings.json")
     if use_phone and args.apk and not args.apk.is_file():
         missing.append(f"the phone APK: no such file {args.apk}")
     phone_walks = args.phone_repo / "walks" if str(args.phone_repo) not in ("", ".") else None
@@ -244,7 +252,7 @@ def bring_up(w, run, args, use_phone, out):
         w.gate("car-library", lambda: setattr(w, "car_library", rig.car_library(run)))
     put_in(w, args, "start")                    # after rig.up, which makes the controls afresh
 
-    w.pc = Windows(run, args.windows)
+    w.pc = Windows(run, args.windows, seed=args.seed)
     started = time.monotonic()
     if w.gate("pc-start", lambda: w.pc.start(say=say)):
         w.gates["pc-start-seen"] = f"the window drew {time.monotonic() - started:.1f} s after the container started"

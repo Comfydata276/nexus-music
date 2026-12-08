@@ -1649,6 +1649,14 @@ impl From<PendingView> for Pending {
 pub enum TransportError {
     Stopped,
     Unreachable,
+    /// C61: written, and no answer could be read: whether it was done is not known.
+    Unconfirmed,
+    /// C61 (K6): a written delete whose answer was lost, and core's reads of the server up to
+    /// its limit still showed the life it was made under.
+    NotYet,
+    /// C61 (K6): a written delete whose answer was lost, and core's life for the session has
+    /// since moved past it: done. The life now.
+    Done { life: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1813,6 +1821,9 @@ impl fmt::Display for RequestError {
             Self::Wire(error) => error.fmt(f),
             Self::Transport(TransportError::Stopped) => f.write_str(crate::http::STOPPED),
             Self::Transport(TransportError::Unreachable) => f.write_str("Couldn't reach the Nexus server."),
+            Self::Transport(TransportError::Unconfirmed) => f.write_str("The Nexus server's answer couldn't be read, so it isn't known whether it was done."),
+            Self::Transport(TransportError::NotYet) => f.write_str("The Nexus server doesn't show it done yet."),
+            Self::Transport(TransportError::Done { .. }) => f.write_str("The Nexus server shows it done."),
             Self::Refused(reason) => f.write_str(&reason.app_sentence()),
             Self::StillWorking(_) => f.write_str("The Nexus server is still working on the request."),
             Self::UnexpectedAnswer => f.write_str("The Nexus server answered a different request."),

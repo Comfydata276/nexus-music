@@ -2354,6 +2354,9 @@ export component SettingsPage inherits Rectangle {
     // title makes way, so the settings keep most of the height.
     property <bool> short: self.height < 480px;
     property <bool> show-report;
+    // C64: the About section (the recap row) on screen; leaving it says "out of view".
+    property <bool> recap-row-showing: Settings.tab == 5 && !self.show-report;
+    changed recap-row-showing => { if !self.recap-row-showing { Settings.recap-row-unwanted(); } }
     property <length> sections-end: sections.y + sections.height + 18px;
     property <length> head: self.sections-end + (self.show-report ? 54px : 0px);
 

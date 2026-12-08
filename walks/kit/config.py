@@ -48,6 +48,8 @@ class Run:
     def gate(self): return self.base + 19           # every music request passes here
     @property
     def github(self): return self.base + 24         # a refusal where GitHub's API would be
+    @property
+    def deeds(self): return self.base + 25          # the deeds set's stand-in before the backend (C61)
 
     # -- names and folders ---------------------------------------------------------------
     def name(self, part): return f"nexus-{self.slice}-{part}"

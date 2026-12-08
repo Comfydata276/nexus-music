@@ -56,7 +56,13 @@ impl Rig {
 /// The notice's status answered (`version`), the server confirmed, 20 s on. From here the rig
 /// answers nothing by itself.
 fn offered(version: u64) -> Rig {
+    offered_skewed(version, 0)
+}
+
+/// `offered`, the wall clock `wall_skew` ms from the line's throughout.
+fn offered_skewed(version: u64, wall_skew: i64) -> Rig {
     let mut rig = Rig::new(DeviceKind::Pc);
+    rig.wall_skew = wall_skew;
     // The line's clock and the rig's together from the start, as the apps drive core.
     rig.client.advance_line_clock(rig.now);
     let start = rig.start(Kept { saved: Some(saved(4)), device_secret: Some(our_key()), ..Kept::default() });
@@ -798,7 +804,8 @@ fn the_row_wanted_asks_at_most_once_per_15_s_and_never_beside_an_ask_out() {
     rig.now = asked + RECAP_WANTED_MS;
     let second = check(&rig.happen_lined(wanted()));
     rig.after(200, answered(second, recap_notice(0, 1)));
-    // No timer of its own: with nothing wanted, nothing is asked over minutes.
+    // No timer of its own: with the row out of view (C64), nothing is asked over minutes.
+    rig.after(0, Happened::Recap(RecapInput::Unwanted));
     for _ in 0..12 {
         assert!(notice_asks(&rig.after(20_000, Happened::Tick)).is_empty(), "core runs no poll of its own");
     }
@@ -925,4 +932,606 @@ fn the_row_goes_to_the_phone_with_the_status() {
     let sent = serde_json::to_value(rig.view()).unwrap();
     assert_eq!(sent["row"], "offered");
     assert_eq!(sent["row_words"], words::RECAP_ROW_OFFERED);
+}
+
+/// C61: another call out at the same time (the stats), answered with a 404 page: the origin's
+/// epoch moves and the server is no longer confirmed.
+fn another_answer_unreadable(rig: &mut Rig) {
+    let scope = rig.client.app_session().unwrap().scope;
+    let stats = account::encode(&ev::StatsRequest::summary(scope.head())).unwrap();
+    let other = ask_to(&feature_post(rig, 9, scope, ev::STATS_PATH, &stats), ev::STATS_PATH).id;
+    rig.after(100, answered(other, (404, b"<html><body>Not Found</body></html>".to_vec())));
+    assert!(!rig.client.active_confirmed());
+}
+
+/// The Accept press, sent: its ask.
+fn accept_sent(rig: &mut Rig) -> u64 {
+    let out = rig.after(1_000, accept());
+    notice_asks(&out).into_iter().find(|(_, accept)| *accept).expect("the Accept, sent").0
+}
+
+/// C61 (C4), under the owner's rule: nothing is recorded without a known yes from that person,
+/// for that account, that life and that notice. An Accept written before another call's answer
+/// could not be read, its yes coming late: taken only when stamped by our server and naming
+/// this account, this life and exactly this notice version; any one not so, the dialog does not
+/// say accepted, and says it was not sent (one more press).
+#[test]
+fn a_late_yes_is_taken_only_naming_this_account_this_life_and_this_notice() {
+    let version = ev::recap::NOTICE_VERSION;
+    for (case, reply, stamp, taken) in [
+        ("ours", notice_for(version, account(), 1), Some(backend()), true),
+        ("no stamp", notice_for(version, account(), 1), None, false),
+        ("another account", notice_for(version, AccountId::new(999).unwrap(), 1), Some(backend()), false),
+        ("an older life", notice_for(version, account(), 0), Some(backend()), false),
+        ("an older notice", notice_for(version - 1, account(), 1), Some(backend()), false),
+    ] {
+        assert!(account::read_reply::<ev::recap::NoticeStatus>(reply.0, &reply.1).is_ok(), "{case}: a readable answer");
+        let mut rig = offered(0);
+        let sent = accept_sent(&mut rig);
+        assert!(rig.client.grant_ask(sent, rig.now), "{case}: written");
+        another_answer_unreadable(&mut rig);
+        rig.after(100, Happened::Answered { ask: sent, status: reply.0, body: AnswerBody::new(reply.1).with_backend(stamp) });
+        let view = rig.view();
+        assert_eq!(view.confirmed, taken, "{case}");
+        if taken {
+            assert!(view.notice.is_none() && !view.unreachable, "{case}");
+        } else {
+            assert!(view.notice.is_some() && view.unreachable && !view.accepting, "{case}: not accepted, and said so");
+        }
+    }
+}
+
+/// C61 (R2): an Accept not yet written when another call's answer could not be read is not
+/// failed at once: it is held as C53 holds a press made while the server is not confirmed. The
+/// server checked, the status checked in the new epoch, then the Accept goes, once.
+#[test]
+fn an_accept_not_yet_written_is_held_and_goes_once_the_server_is_checked() {
+    let mut rig = offered(0);
+    let sent = accept_sent(&mut rig);
+    another_answer_unreadable(&mut rig);
+    assert!(!rig.client.grant_ask(sent, rig.now), "refused at the write: the epoch moved");
+    assert!(rig.view().accepting, "still accepting, not failed");
+    let out = rig.after(1_500, Happened::AskCancelled { ask: sent });
+    assert!(rig.view().accepting && !rig.view().unreachable);
+    assert_eq!(accepts(&out), 0, "nothing sent before the server is checked");
+    let hello = ask_to(&out, proto::HELLO).id;
+    let out = rig.after(200, answered(hello, recap_hello()));
+    let status = check(&out);
+    let out = rig.after(200, answered(status, recap_notice(0, 1)));
+    let found = notice_asks(&out);
+    assert!(matches!(found.as_slice(), [(_, true)]), "the held Accept, sent once: {found:?}");
+    assert!(!rig.view().confirmed, "not before the server's yes");
+    rig.after(200, answered(found[0].0, recap_notice(ev::recap::NOTICE_VERSION, 1)));
+    assert!(rig.view().confirmed);
+}
+
+/// The replacement Accept a held press sends once the server and the status are checked again.
+fn replacement_after_check(rig: &mut Rig, out: &[Do], check_after: u64, status_after: u64) -> u64 {
+    let hello = ask_to(out, proto::HELLO).id;
+    let out = rig.after(check_after, answered(hello, recap_hello()));
+    let status = check(&out);
+    let out = rig.after(status_after, answered(status, recap_notice(0, 1)));
+    notice_asks(&out).into_iter().find(|(_, accept)| *accept).expect("the replacement Accept").0
+}
+
+/// C61 (K4), the owner's rule: an Accept is written only while the press that asked for it is
+/// live. Accept, then Later (or the dialog gone) while it works: the replacement the press had
+/// asked for is refused at its write, nothing is accepted, and nothing goes later.
+#[test]
+fn an_accept_replacement_requested_after_later_is_refused_and_nothing_is_written() {
+    for end in ["Later", "Hidden"] {
+        let mut rig = offered(0);
+        let sent = accept_sent(&mut rig);
+        another_answer_unreadable(&mut rig);
+        assert!(!rig.client.grant_ask(sent, rig.now));
+        let out = rig.after(1_500, Happened::AskCancelled { ask: sent });
+        let replacement = replacement_after_check(&mut rig, &out, 200, 200);
+        rig.after(100, Happened::Recap(if end == "Later" { RecapInput::Later } else { RecapInput::Hidden }));
+        assert!(!rig.client.grant_ask(replacement, rig.now), "{end}: the replacement is never written");
+        let out = rig.after(100, Happened::AskCancelled { ask: replacement });
+        assert_eq!(accepts(&out), 0, "{end}");
+        assert!(!rig.view().confirmed && !rig.view().accepting, "{end}");
+        if end == "Hidden" {
+            rig.after(100, Happened::Recap(RecapInput::Shown));
+            assert!(rig.view().unreachable, "shown again, it says the Accept was not sent");
+            assert_eq!(rig.view().words, Some(words::RECAP_NOT_SENT));
+        }
+        let out = rig.after(RECAP_HOLD_MS + 10_000, Happened::Wake);
+        assert_eq!(accepts(&out), 0, "{end}: nothing goes later");
+        assert!(!rig.view().confirmed);
+    }
+}
+
+/// C61 (K3): the two-re-hold limit holds for the recap Accept as for the other deeds: the press's
+/// count survives the status round trip, and when it is spent the press ends in words.
+#[test]
+fn an_accept_goes_back_to_wait_at_most_twice_then_ends_in_words() {
+    let mut rig = offered(0);
+    let mut ask = accept_sent(&mut rig);
+    for round in 0..=super::super::confirmation::REHOLD_MAX {
+        another_answer_unreadable(&mut rig);
+        assert!(!rig.client.grant_ask(ask, rig.now), "round {round}");
+        let out = rig.after(1_500, Happened::AskCancelled { ask });
+        if round == super::super::confirmation::REHOLD_MAX {
+            assert_eq!(accepts(&out), 0);
+            assert!(!rig.view().accepting && rig.view().unreachable, "the press's budget is spent: said");
+            return;
+        }
+        assert!(rig.view().accepting, "round {round}: held again");
+        ask = replacement_after_check(&mut rig, &out, 200, 200);
+    }
+    unreachable!();
+}
+
+/// C61 (K3): the press's own deadline (a minute from the press) survives the round trip: a hold
+/// again after the Accept was asked does not start a new minute from the ask. Red before: the
+/// replacement was granted 61 s after the press.
+#[test]
+fn an_accept_held_again_keeps_the_deadline_of_its_press() {
+    let mut rig = cut();
+    let pressed = rig.now + 1_000;
+    let out = rig.after(1_000, accept());
+    let first = replacement_after_check(&mut rig, &out, 1_000, 18_000);
+    another_answer_unreadable(&mut rig);
+    assert!(!rig.client.grant_ask(first, rig.now));
+    let out = rig.after(1_500, Happened::AskCancelled { ask: first });
+    assert!(rig.view().accepting);
+    let replacement = replacement_after_check(&mut rig, &out, 9_000, 20_000);
+    assert!(rig.now < pressed + RECAP_HOLD_MS, "asked within the press's minute");
+    rig.now = pressed + RECAP_HOLD_MS + 1;
+    assert!(!rig.client.grant_ask(replacement, rig.now), "past the press's own minute");
+    rig.after(100, Happened::AskCancelled { ask: replacement });
+    assert!(!rig.view().accepting && rig.view().unreachable && !rig.view().confirmed, "ended, and said");
+}
+
+/// C61 (L4, MUST 2): an Accept the status check released, handed to the app and not yet granted
+/// its write (held in dispatch, or connecting), ends at its press's own minute: core wakes for
+/// it, retires it, and the notice says so then, with nothing from the transport. Its grant
+/// afterwards is refused. Red before: "Accepting…" for the transport's longer wait.
+#[test]
+fn a_released_accept_not_yet_granted_ends_at_its_press_deadline() {
+    let mut rig = cut();
+    let pressed = rig.now + 1_000;
+    let out = rig.after(1_000, accept());
+    // Released late in the minute (after one hold again), so the transport's own limit falls
+    // well past the press's.
+    let first = replacement_after_check(&mut rig, &out, 1_000, 18_000);
+    another_answer_unreadable(&mut rig);
+    assert!(!rig.client.grant_ask(first, rig.now));
+    let out = rig.after(1_500, Happened::AskCancelled { ask: first });
+    let replacement = replacement_after_check(&mut rig, &out, 9_000, 20_000);
+    assert!(flight_until_of(&rig, replacement) > pressed + RECAP_HOLD_MS, "the transport would wait past the minute");
+    assert!(rig.view().accepting, "released, connecting");
+    let wake = rig.client.next_line_ms().expect("a wake is set");
+    assert!(wake <= pressed + RECAP_HOLD_MS, "woken for the press's minute, not the transport's: {wake} vs {}", pressed + RECAP_HOLD_MS);
+    rig.now = pressed + RECAP_HOLD_MS;
+    let out = rig.happen_lined(Happened::Wake);
+    assert_eq!(accepts(&out), 0);
+    assert!(!rig.view().accepting && rig.view().unreachable && !rig.view().confirmed, "ended at the press's minute, and said");
+    assert!(!rig.client.grant_ask(replacement, rig.now), "never written after it");
+    assert_eq!(rig.client.orphan_deed(), None);
+}
+
+fn flight_until_of(rig: &Rig, ask: u64) -> u64 {
+    rig.client.live.as_ref().unwrap().flight.iter().find(|flight| flight.id == ask).and_then(|flight| flight.until).unwrap()
+}
+
+/// C63: what a test server at the session's address answers while the server behind its proxy
+/// is away.
+fn proxy_page() -> (u16, Vec<u8>) {
+    (502, b"<html><body>Bad Gateway</body></html>".to_vec())
+}
+
+/// C61 (F2): a proxy's complete JSON error: readable, and still no answer of the server's.
+fn json_404() -> (u16, Vec<u8>) {
+    (404, br#"{"error":"Not Found","status":404}"#.to_vec())
+}
+
+/// C63: answers everything `out` asks, as the server does at this time: the proxy's page until
+/// `back`, then the server. Rows are read from either journal as asked. Gives the time a batch
+/// of rows was sent, if one was.
+fn serve(rig: &mut Rig, page: fn() -> (u16, Vec<u8>), out: Vec<Do>, back: u64, checks: &mut Vec<u64>) -> Option<u64> {
+    let mut todo = out;
+    for _ in 0..64 {
+        let mut next = Vec::new();
+        for thing in &todo {
+            match thing {
+                Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => {
+                    checks.push(rig.now);
+                    let reply = if rig.now >= back { recap_hello() } else { page() };
+                    next.extend(rig.after(50, answered(ask.id, reply)));
+                }
+                Do::Ask(ask) if ask.url.ends_with(ev::recap::NOTICE_PATH) => {
+                    let reply = if rig.now >= back { recap_notice(4, 1) } else { page() };
+                    next.extend(rig.after(50, answered(ask.id, reply)));
+                }
+                Do::Ask(ask) if ask.url.ends_with(ev::recap::PATH) || ask.url.ends_with(ev::SEND_PATH) => return Some(rig.now),
+                Do::Journal(JournalDo::ReadEvents { read, life, .. }) => {
+                    let (read, life) = (*read, *life);
+                    next.extend(rig.after(0, Happened::EventsRead { read, account: ours(), life, events: vec![placed(1)] }));
+                }
+                _ => {}
+            }
+        }
+        for effect in rig.client.take_recap_journal() {
+            if let RecapJournalDo::Read { read, .. } = effect {
+                next.extend(rig.after(0, Happened::Recap(RecapInput::Read { read, account: ours(), life: 1, rows: vec![recap_row()] })));
+            }
+        }
+        if next.is_empty() {
+            return None;
+        }
+        todo = next;
+    }
+    None
+}
+
+/// C63: after an unreadable answer (a proxy's page for the rows' own batch), listening rows
+/// waiting ask core's check themselves, never two within 15 s, so the rows are on the server
+/// within about half a minute of it being reachable again, with nothing pressed and only the
+/// line's own wake driving core. Either journal's rows (the play log, and the recap form's),
+/// the server back at once, within the 30 s retry, after it, and after a long time away. Red
+/// before: nothing asked the server by itself, and the rows waited for a press.
+#[test]
+fn waiting_rows_reach_the_server_within_half_a_minute_of_its_return_with_nothing_pressed() {
+    rows_reach_the_server_after(proxy_page, 0);
+}
+
+/// C61 (F2): the same after a complete JSON error from a proxy for the rows' own batch (HTTP 404
+/// with a JSON error object): core rejects it and takes the confirmation away, and the rows ask
+/// the check themselves within the pace. Red before: only an unreadable page or a cut call made
+/// them ask, and they waited for unrelated work.
+#[test]
+fn waiting_rows_ask_the_check_themselves_after_a_json_error_for_their_batch() {
+    rows_reach_the_server_after(json_404, 0);
+}
+
+/// C61 (F3): the recap rows' retry is kept on the wall clock (as it is taken) and wakes core on
+/// the line's. Their batch answered "busy" with the server still confirmed (nothing else wakes
+/// core), and the two clocks the same or an hour apart either way: the rows go again at their
+/// retry, 30 s on. Red before: the wall time was handed out as a line time, an hour late (wall
+/// ahead) or never (wall behind). The rows' return after a proxy's page holds with them apart.
+#[test]
+fn the_recap_rows_retry_wakes_core_on_the_lines_clock_when_the_wall_clock_differs() {
+    for skew in [-3_600_000, 0, 3_600_000] {
+        let case = format!("wall {skew:+} ms");
+        let mut rig = offered_skewed(4, skew);
+        rig.after(1_000, Happened::EventsWaiting { account: ours(), life: 1, pending: 0, from_sequence: 1 });
+        rig.after(0, recap_waiting());
+        let first = send_recap_row(&mut rig);
+        let out = rig.after(100, answered(first, refused(Refusal::Busy { retry_after_seconds: None })));
+        assert!(rig.client.active_confirmed(), "{case}: busy is the server answering");
+        let busy = rig.now;
+        let mut checks = Vec::new();
+        let mut sent = serve(&mut rig, proxy_page, out, 0, &mut checks);
+        while sent.is_none() && rig.now < busy + 2 * 3_600_000 {
+            let Some(wake) = rig.client.next_line_ms().filter(|wake| *wake > rig.now) else { break };
+            let out = rig.after(wake - rig.now, Happened::Wake);
+            sent = serve(&mut rig, proxy_page, out, 0, &mut checks);
+        }
+        let sent = sent.unwrap_or_else(|| panic!("{case}: the rows never went again (now +{} ms)", rig.now - busy));
+        assert!((busy + 30_000..=busy + 31_000).contains(&sent), "{case}: sent again {} ms after busy", sent - busy);
+        assert!(checks.is_empty(), "{case}: no check was owed: {checks:?}");
+    }
+    for skew in [3_600_000, -3_600_000] {
+        rows_reach_the_server_after(proxy_page, skew);
+    }
+}
+
+fn rows_reach_the_server_after(page: fn() -> (u16, Vec<u8>), wall_skew: i64) {
+    for legacy in [false, true] {
+        for away_ms in [0, 12_000, 47_000, 200_000, 20 * 60_000] {
+            let case = format!("legacy {legacy}, away {away_ms} ms, wall {wall_skew:+} ms");
+            let mut rig = offered_skewed(4, wall_skew);
+            let first = if legacy {
+                let out = rig.after(1_000, Happened::EventsWaiting { account: ours(), life: 1, pending: 1, from_sequence: 1 });
+                let (read, _, life) = read_asked(&out).expect("a read");
+                let out = rig.after(0, Happened::EventsRead { read, account: ours(), life, events: vec![placed(1)] });
+                ask_to(&out, ev::SEND_PATH).id
+            } else {
+                rig.after(1_000, Happened::EventsWaiting { account: ours(), life: 1, pending: 0, from_sequence: 1 });
+                rig.after(0, recap_waiting());
+                send_recap_row(&mut rig)
+            };
+            let mut checks = Vec::new();
+            let out = rig.after(100, answered(first, page()));
+            assert!(!rig.client.active_confirmed(), "{case}: the page cleared the server's confirmation");
+            let paged = rig.now;
+            let back = paged + away_ms;
+            let mut sent = serve(&mut rig, page, out, back, &mut checks);
+            while sent.is_none() && rig.now < back + 120_000 {
+                let Some(wake) = rig.client.next_line_ms().filter(|wake| *wake > rig.now) else { break };
+                let out = rig.after(wake - rig.now, Happened::Wake);
+                sent = serve(&mut rig, page, out, back, &mut checks);
+            }
+            let sent = sent.unwrap_or_else(|| panic!("{case}: the rows never went (checks at {checks:?}, now {})", rig.now));
+            assert!(sent <= back + 31_000, "{case}: sent {} ms after the server was back", sent - back);
+            assert!(checks.windows(2).all(|pair| pair[1] - pair[0] >= RECHECK_QUICK_MS), "{case}: at most one check per 15 s: {checks:?}");
+            if away_ms > 30_000 {
+                assert!(checks.len() >= 2, "{case}: asked again while away: {checks:?}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// C64: while the row is in view, what it shows is no older than about 15 s behind the server
+// ---------------------------------------------------------------------------------------
+
+fn unwanted() -> Happened {
+    Happened::Recap(RecapInput::Unwanted)
+}
+
+/// Runs the line's own wakes (and nothing else) for `for_ms`, answering each ask with
+/// `answer` 200 ms later. Returns when each ask went (the line's clock) and its url.
+fn wakes_for(rig: &mut Rig, for_ms: u64, answer: &mut dyn FnMut(&str) -> Option<Happened>) -> Vec<(u64, String)> {
+    let until = rig.now + for_ms;
+    let mut went = Vec::new();
+    let mut note = |rig: &mut Rig, out: Vec<Do>, went: &mut Vec<(u64, String)>| {
+        let mut pending: Vec<(u64, String)> = asks(&out).iter().map(|ask| (ask.id, ask.url.clone())).collect();
+        while let Some((id, url)) = pending.pop() {
+            went.push((rig.now, url.clone()));
+            if let Some(event) = answer(&url) {
+                let event = match event {
+                    Happened::Answered { status, body, .. } => Happened::Answered { ask: id, status, body },
+                    Happened::Failed { failure, .. } => Happened::Failed { ask: id, failure },
+                    other => other,
+                };
+                let out = rig.after(200, event);
+                pending.extend(asks(&out).iter().map(|ask| (ask.id, ask.url.clone())));
+            }
+        }
+    };
+    loop {
+        let Some(wake) = rig.client.next_line_ms().filter(|wake| *wake > rig.now && *wake <= until) else {
+            rig.now = until;
+            return went;
+        };
+        let out = rig.after(wake - rig.now, Happened::Wake);
+        note(rig, out, &mut went);
+    }
+}
+
+fn answer_status(version: u64) -> impl FnMut(&str) -> Option<Happened> {
+    move |url: &str| {
+        let body = if url.ends_with(proto::HELLO) { recap_hello() } else { recap_notice(version, 1) };
+        Some(answered(0, body))
+    }
+}
+
+fn notice_times(went: &[(u64, String)]) -> Vec<u64> {
+    went.iter().filter(|(_, url)| url.ends_with(ev::recap::NOTICE_PATH)).map(|(at, _)| *at).collect()
+}
+
+/// In view, the notice's state is asked again 15 s after each ask, on the line's own wake,
+/// with nothing pressed and no timer in the app; out of view, nothing at all. Red without the
+/// change: nothing was asked after the first "wanted" however long the row stayed in view.
+#[test]
+fn the_row_in_view_is_asked_again_every_15_s_and_never_out_of_view() {
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    let asked = rig.now;
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let went = wakes_for(&mut rig, 61_000, &mut answer_status(0));
+    let step = RECAP_WANTED_MS;
+    assert_eq!(notice_times(&went), vec![asked + step, asked + 2 * step, asked + 3 * step, asked + 4 * step], "{went:?}");
+    assert_eq!(went.len(), 4, "reads of the notice's state only: {went:?}");
+    assert_eq!(row(&rig), RecapRow::Offered);
+    // Out of view: no wake for it and nothing asked over minutes.
+    rig.after(1_000, unwanted());
+    assert!(wakes_for(&mut rig, 180_000, &mut answer_status(0)).is_empty());
+    for _ in 0..6 {
+        assert!(notice_asks(&rig.after(20_000, Happened::Tick)).is_empty(), "out of view: nothing");
+    }
+    // In view again, long after the last ask: asked at once (the server's own check first if
+    // its yes lapsed meanwhile), then each 15 s again.
+    let out = rig.after(1_000, wanted());
+    let out = match asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+        Some(hello) => rig.after(200, answered(hello, recap_hello())),
+        None => out,
+    };
+    let again = check(&out);
+    let asked = rig.now;
+    rig.after(200, answered(again, recap_notice(0, 1)));
+    let went = wakes_for(&mut rig, 16_000, &mut answer_status(0));
+    assert_eq!(notice_times(&went), vec![asked + step]);
+}
+
+/// Hostile order: in view, out, in again inside 15 s: one ask, and the next 15 s after it,
+/// not 15 s after coming back. Red if coming back into view started its own ask or its own
+/// 15 s.
+#[test]
+fn in_view_out_and_in_again_inside_15_s_asks_once() {
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    let asked = rig.now;
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    assert!(notice_asks(&rig.after(2_800, unwanted())).is_empty());
+    assert!(notice_asks(&rig.after(3_000, wanted())).is_empty(), "in again inside 15 s: nothing");
+    assert!(notice_asks(&rig.after(1_000, unwanted())).is_empty());
+    assert!(notice_asks(&rig.after(1_000, wanted())).is_empty());
+    assert!(rig.client.next_line_ms().is_some_and(|wake| wake == asked + RECAP_WANTED_MS), "due 15 s after the one ask");
+    let left = asked + RECAP_WANTED_MS + 1_000 - rig.now;
+    let went = wakes_for(&mut rig, left, &mut answer_status(0));
+    assert_eq!(notice_times(&went), vec![asked + RECAP_WANTED_MS], "{went:?}");
+}
+
+/// In view but Offline, or signed out: nothing asked and no wake for it; Offline off again
+/// with the row still in view, asked at once.
+#[test]
+fn the_row_in_view_asks_nothing_offline_or_signed_out() {
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    rig.after(1_000, Happened::Offline(true));
+    assert!(rig.client.recap_view_due().is_none());
+    assert!(wakes_for(&mut rig, 120_000, &mut answer_status(0)).is_empty(), "never while Offline");
+    for _ in 0..3 {
+        assert!(asks(&rig.after(20_000, Happened::Tick)).is_empty(), "never while Offline");
+    }
+
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    rig.after(1_000, Happened::Pressed(Press::SignOut));
+    assert!(rig.client.recap_view_due().is_none());
+    let went = wakes_for(&mut rig, 120_000, &mut |_| None);
+    assert!(notice_times(&went).is_empty(), "never while signed out: {went:?}");
+}
+
+/// Hostile order: a re-ask's answer arriving after sign-out, or after another account signed
+/// in, changes nothing: no state, no yes, nothing recorded or asked for it. Red if the late
+/// yes was taken for the session in hand.
+#[test]
+fn a_reask_answered_after_sign_out_or_for_another_account_changes_nothing() {
+    // After sign-out.
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let went = rig.after(RECAP_WANTED_MS - 200, Happened::Wake);
+    let reask = check(&went);
+    rig.after(500, Happened::Pressed(Press::SignOut));
+    rig.client.take_recap_journal();
+    let out = rig.after(500, answered(reask, notice_for(ev::recap::NOTICE_VERSION, account(), 1)));
+    assert!(rig.client.recap_status().is_none());
+    assert!(notice_asks(&out).is_empty() && rig.client.take_recap_journal().is_empty(), "nothing for it");
+
+    // Another account signed in meanwhile: its row is its own.
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let reask = check(&rig.after(RECAP_WANTED_MS - 200, Happened::Wake));
+    let out = rig.after(500, Happened::Pressed(Press::SignOut));
+    let mut pending: Vec<(u64, String)> = asks(&out).iter().map(|ask| (ask.id, ask.url.clone())).collect();
+    let out = rig.after(500, Happened::Pressed(sign_in("nexus.example.org", "bo@example.org")));
+    pending.extend(asks(&out).iter().map(|ask| (ask.id, ask.url.clone())));
+    for _ in 0..40 {
+        let Some(at) = pending.iter().position(|(id, url)| *id != reask
+            && [proto::HELLO, account::SIGN_IN, ev::recap::NOTICE_PATH].iter().any(|path| url.ends_with(path)))
+        else {
+            let out = rig.after(1_000, Happened::Wake);
+            if asks(&out).is_empty() { break }
+            pending.extend(asks(&out).iter().map(|ask| (ask.id, ask.url.clone())));
+            continue;
+        };
+        let (id, url) = pending.remove(at);
+        let out = if url.ends_with(proto::HELLO) {
+            rig.after(100, answered(id, recap_hello()))
+        } else if url.ends_with(account::SIGN_IN) {
+            rig.after(100, answered(id, signed_in_other()))
+        } else {
+            rig.after(100, answered(id, notice_for(0, other_account(), 1)))
+        };
+        pending.extend(asks(&out).iter().map(|ask| (ask.id, ask.url.clone())));
+    }
+    let before = rig.view();
+    assert_eq!((before.account.account, before.row), (other_account(), RecapRow::Offered));
+    rig.client.take_recap_journal();
+    rig.after(500, answered(reask, notice_for(ev::recap::NOTICE_VERSION, account(), 1)));
+    let after = rig.view();
+    assert_eq!((after.account.account, after.row, after.confirmed), (other_account(), RecapRow::Offered, false));
+    assert!(rig.client.take_recap_journal().is_empty(), "nothing recorded for either account");
+}
+
+/// Hostile order: a re-ask out while Accept is pressed. The press wins: it waits for that read
+/// and is then sent; no re-ask is due while it is held or out; and the older reading, even
+/// arriving after the yes, never undoes it. Red if the re-ask's reading moved the row back to
+/// offered, or a re-ask went beside the press.
+#[test]
+fn a_reask_out_while_accept_is_pressed_never_undoes_the_press() {
+    // The read answered first: the press then goes, and its yes stands.
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let reask = check(&rig.after(RECAP_WANTED_MS - 200, Happened::Wake));
+    let out = rig.after(300, accept());
+    assert_eq!(accepts(&out), 0, "one call to the notice at a time: the press waits for the read");
+    assert!(rig.view().accepting && rig.client.recap_view_due().is_none(), "no re-ask due beside the press");
+    let out = rig.after(300, answered(reask, recap_notice(0, 1)));
+    let press = notice_asks(&out).into_iter().find(|(_, accept)| *accept).expect("the press, sent").0;
+    assert!(rig.client.recap_view_due().is_none());
+    rig.after(300, answered(press, recap_notice(ev::recap::NOTICE_VERSION, 1)));
+    assert_eq!(row(&rig), RecapRow::Accepted);
+    // The next re-ask, 15 s on: still accepted, read only.
+    let went = wakes_for(&mut rig, RECAP_WANTED_MS + 1_000, &mut answer_status(ev::recap::NOTICE_VERSION));
+    assert_eq!(notice_times(&went).len(), 1);
+    assert_eq!(row(&rig), RecapRow::Accepted);
+
+    // The read failed while the press waited on it (the press ends saying the server was not
+    // reached, C53); pressed again, sent and granted; then the failed read's answer, the older
+    // reading, comes after the yes.
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let reask = check(&rig.after(RECAP_WANTED_MS - 200, Happened::Wake));
+    let reask_at = rig.now;
+    rig.after(300, accept());
+    let out = rig.after(10_000, failed(reask));
+    assert_eq!(accepts(&out), 0);
+    let view = rig.view();
+    assert!(view.unreachable && !view.accepting, "{view:?}");
+    assert!(rig.client.recap_view_due().is_some_and(|due| due >= reask_at + RECAP_WANTED_MS), "paced from the last ask");
+    let mut out = rig.after(1_000, accept());
+    let mut press = None;
+    for _ in 0..10 {
+        if let Some((id, _)) = notice_asks(&out).into_iter().find(|(_, accept)| *accept) { press = Some(id); break }
+        out = match asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+            Some(hello) => rig.after(200, answered(hello, recap_hello())),
+            None => match notice_asks(&out).first() {
+                Some((status, _)) => rig.after(200, answered(*status, recap_notice(0, 1))),
+                None => {
+                    let wake = rig.client.next_line_ms().filter(|wake| *wake > rig.now).expect("woken for the press");
+                    rig.after(wake - rig.now, Happened::Wake)
+                }
+            },
+        };
+    }
+    let press = press.expect("the press, sent once the server is checked");
+    rig.after(300, answered(press, recap_notice(ev::recap::NOTICE_VERSION, 1)));
+    assert_eq!(row(&rig), RecapRow::Accepted);
+    rig.after(300, answered(reask, recap_notice(0, 1)));
+    let view = rig.view();
+    assert_eq!((view.row, view.confirmed), (RecapRow::Accepted, true), "the older reading never undoes the press");
+}
+
+/// Hostile order: the server unreachable while the row stays in view. Asked no faster than
+/// once per 15 s (the notice's state, or the server's own check when its yes went), the row
+/// keeps what it knew, and no words come of a background reading. Red if a failed re-ask
+/// was asked again sooner, or said "couldn't reach".
+#[test]
+fn the_server_unreachable_with_the_row_in_view_asks_no_faster_than_15_s_and_says_nothing() {
+    for known in [0, ev::recap::NOTICE_VERSION] {
+        let mut rig = offered(known);
+        let first = check(&rig.after(0, wanted()));
+        rig.after(200, answered(first, recap_notice(known, 1)));
+        let before = rig.view();
+        let went = wakes_for(&mut rig, 180_000, &mut |_| Some(failed(0)));
+        let times: Vec<u64> = went.iter().map(|(at, _)| *at).collect();
+        assert!(times.len() >= 6, "kept asking, known {known}: {went:?}");
+        assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= RECAP_WANTED_MS), "no faster than 15 s, known {known}: {went:?}");
+        assert!(times.windows(2).all(|pair| pair[1] - pair[0] <= RECAP_WANTED_MS + 1_000), "and no slower, known {known}: {went:?}");
+        let view = rig.view();
+        assert_eq!((view.row, view.confirmed, view.notice), (before.row, before.confirmed, before.notice), "known {known}");
+        assert!(view.words.is_none() && !view.unreachable && !view.accepting, "no words for a background reading, known {known}: {view:?}");
+        // The server back: the row reads it within one more ask.
+        let went = wakes_for(&mut rig, RECAP_WANTED_MS + 2_000, &mut answer_status(ev::recap::NOTICE_VERSION));
+        assert!(!notice_times(&went).is_empty(), "known {known}: {went:?}");
+        assert_eq!(row(&rig), RecapRow::Accepted, "known {known}");
+    }
+}
+
+/// X18 fault 5: accepted on another device while the row stays in view here: it says
+/// accepted within 15 s, with nothing pressed and the row never leaving the screen.
+#[test]
+fn accepted_on_another_device_shows_within_15_s_while_the_row_stays_in_view() {
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    rig.now += 3_000;
+    let accepted_elsewhere = rig.now;
+    let went = wakes_for(&mut rig, RECAP_WANTED_MS, &mut answer_status(ev::recap::NOTICE_VERSION));
+    assert_eq!(notice_times(&went).len(), 1, "{went:?}");
+    assert!(notice_times(&went)[0] <= accepted_elsewhere + RECAP_WANTED_MS);
+    let view = rig.view();
+    assert_eq!((view.row, view.row.words()), (RecapRow::Accepted, words::RECAP_ROW_ACCEPTED));
 }

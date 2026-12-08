@@ -152,8 +152,10 @@ def until_true(test, seconds, step=0.3):
 class Windows:
     """One copy of the Windows app."""
 
-    def __init__(self, run: Run, exe: Path, label="pc", device_name=PC_NAME):
+    def __init__(self, run: Run, exe: Path, label="pc", device_name=PC_NAME, seed=None):
         self.run, self.exe, self.label, self.device_name = run, Path(exe).resolve(), label, device_name
+        # A kept profile from before the backend (C61 F1: `--seed`), copied in at the start.
+        self.seed = Path(seed) if seed else None
         self.name = run.name(label)
         self.home = run.homes / label
         self.display = f":{run.base // 10}"
@@ -161,20 +163,14 @@ class Windows:
         self.steps = []   # (time, what) of every press, for the evidence
 
     # -- start and stop -----------------------------------------------------------------
-    def start(self, say=print):
+    def start(self, say=print, keep_home=False):
+        """Starts the copy in a new home (`keep_home`: again in the home it had, as a person
+        starts the app again after quitting it)."""
         if not self.exe.is_file():
             raise WindowsError(f"no Windows exe at {self.exe}")
-        template = template_home(self.run, say)
         sh("docker", "rm", "-f", self.name, check=False)
-        shutil.rmtree(self.home, ignore_errors=True)
-        self.home.mkdir(parents=True)
-        shutil.copytree(template / "wine", self.home / "wine", symlinks=True)
-        config = self.home / "profile" / "config"
-        config.mkdir(parents=True)
-        (config / "settings.json").write_text(json.dumps(dict(
-            check_updates=False, close_to_tray=False, autoplay=False, sync=True,
-            device_name=self.device_name, scrobble=False)))
-        (self.home / ".asoundrc").write_text(ALSA)
+        if not keep_home:
+            self.make_home(say)
         ca = self.home / "ca-certificates.crt"
         ca.write_text(Path("/etc/ssl/certs/ca-certificates.crt").read_text() + (self.run.tls / "front.pem").read_text())
         w, h = SIZE
@@ -200,6 +196,34 @@ class Windows:
                 return
             time.sleep(1)
         raise WindowsError("the Windows copy's window did not draw in 90 s")
+
+    def make_home(self, say=print):
+        template = template_home(self.run, say)
+        shutil.rmtree(self.home, ignore_errors=True)
+        self.home.mkdir(parents=True)
+        shutil.copytree(template / "wine", self.home / "wine", symlinks=True)
+        profile = self.home / "profile"
+        settings = {}
+        if self.seed:
+            # A copy of the kept profile (never the kept one itself), its music server named as
+            # this rig's: the music login the rig's backend hands is then the one it had. Its
+            # caches (the old server's library copy and pages, covers, songs) are left out: they
+            # are that server's, not the person's things.
+            for part in ("config", "data"):
+                if (self.seed / part).is_dir():
+                    shutil.copytree(self.seed / part, profile / part, symlinks=True)
+            settings = json.loads((profile / "config" / "settings.json").read_text())
+            settings["server"] = self.run.music_origin
+            # Its own theme is left out: under another the kit's reading misses the words
+            # inside dialogs, and how the app looks is not what a seeded walk is about.
+            settings.pop("theme", None)
+            settings.pop("theme_at", None)
+        config = profile / "config"
+        config.mkdir(parents=True, exist_ok=True)
+        settings.update(check_updates=False, close_to_tray=False, autoplay=False, sync=True,
+                        device_name=self.device_name, scrobble=False)
+        (config / "settings.json").write_text(json.dumps(settings))
+        (self.home / ".asoundrc").write_text(ALSA)
 
     def running(self):
         out = sh("docker", "inspect", "--format", "{{.State.Running}}", self.name, check=False).stdout.decode().strip()

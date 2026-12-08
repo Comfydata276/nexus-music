@@ -152,6 +152,15 @@ impl Client {
             && BackendId::from_hex(&saved.backend_id).is_some_and(|expected| self.seen(&saved.nexus) == Some(expected))
     }
 
+    /// C63: rows of the play log waiting to be sent for the signed-in account, in its life
+    /// (none once the recap form has taken over and this log is drained).
+    pub(super) fn legacy_rows_waiting(&self) -> bool {
+        let Some(live) = self.live.as_ref() else { return false };
+        let Some((account, life)) = live.journal() else { return false };
+        !(live.recap.enabled && live.sending.drained)
+            && live.sending.waiting.is_some_and(|waiting| waiting.account == account && waiting.life == life && waiting.pending > 0)
+    }
+
     pub(super) fn next_read(&mut self) -> u64 {
         self.next_read = self.next_read.wrapping_add(1).max(1);
         self.next_read
@@ -406,6 +415,10 @@ impl Client {
         live.retain_flights(out, |flight| match &flight.what {
             Purpose::Events { batch, .. } => batch.life() >= life,
             Purpose::RecapNotice { scope, .. } | Purpose::RecapEvents { scope, .. } => scope.life >= life,
+            // C61: a delete already written is not retired by the life it moved (often told by
+            // another call's answer first, the server having done it): its own answer, or the
+            // reconciliation if that is lost, ends it, and says it was done.
+            Purpose::App { endpoint, .. } if flight.granted && endpoint.written_deed() => true,
             Purpose::App { endpoint, scope, .. } if endpoint.life_bound() => scope.life >= life,
             _ => true,
         });

@@ -160,6 +160,8 @@ enum Call<'a> {
     Line { event: LineIn, at_ms: u64, given: GivenIn },
     LineLatestClaim { line: LineId, act: u64 },
     WaitsFor(WaitIn),
+    /// C61: whether the machine still holds this app call, and whether its ask was written.
+    AppCall { request: u64 },
 }
 
 #[derive(Deserialize)]
@@ -386,6 +388,7 @@ enum EventIn {
     Pressed(PressIn),
     AppPost { request: u64, scope: AppScopeIn, path: String, body: Typed },
     AppCancelled { request: u64 },
+    AppTaken { request: u64 },
     AskCancelled { ask: u64 },
     TransportChanged {},
     ResponseHead { ask: u64, backend: String },
@@ -442,6 +445,8 @@ enum EventIn {
     RecapEnable {},
     RecapRefresh {},
     RecapWanted {},
+    /// C64: the row that showed the notice's state left the screen.
+    RecapUnwanted {},
     RecapAccept {},
     RecapLater {},
     RecapHidden {},
@@ -658,6 +663,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
             request, scope: scope.checked().ok_or(())?, path, body,
         },
         EventIn::AppCancelled { request } => Happened::AppCancelled { request },
+        EventIn::AppTaken { request } => Happened::AppTaken { request },
         EventIn::AskCancelled { ask } => Happened::AskCancelled { ask },
         EventIn::TransportChanged {} => Happened::TransportChanged,
         EventIn::ResponseHead { ask, backend } => Happened::ResponseHead { ask, backend: BackendId::from_hex(&backend).ok_or(())? },
@@ -690,6 +696,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
         EventIn::RecapEnable {} => Happened::Recap(RecapInput::Enable),
         EventIn::RecapRefresh {} => Happened::Recap(RecapInput::Refresh),
         EventIn::RecapWanted {} => Happened::Recap(RecapInput::Wanted),
+        EventIn::RecapUnwanted {} => Happened::Recap(RecapInput::Unwanted),
         EventIn::RecapAccept {} => Happened::Recap(RecapInput::Accept),
         EventIn::RecapLater {} => Happened::Recap(RecapInput::Later),
         EventIn::RecapHidden {} => Happened::Recap(RecapInput::Hidden),
@@ -781,6 +788,12 @@ impl Client {
                 let (Some(event), Ok(given)) = (event.checked(), given(given_in)) else { return error() };
                 self.line_happened(event, at_ms, &given)
             }
+            Call::AppCall { request } => {
+                return serde_json::to_vec(&serde_json::json!({
+                    "waiting": self.app_call_waiting(request),
+                    "written": self.app_call_written(request),
+                })).unwrap_or_else(|_| error());
+            }
             Call::LineLatestClaim { line, act } => {
                 let Some(act) = crate::nexus::line::Act::new(act) else { return error() };
                 return serde_json::to_vec(&serde_json::json!({ "seq": self.line_latest_claim(line, act) }))
@@ -839,6 +852,8 @@ mod tests {
         assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Shown))));
         let input = serde_json::from_str::<EventIn>(r#"{"recap_wanted":{}}"#).unwrap();
         assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Wanted))));
+        let input = serde_json::from_str::<EventIn>(r#"{"recap_unwanted":{}}"#).unwrap();
+        assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Unwanted))));
     }
 
     #[test]

@@ -4,6 +4,12 @@ does), keeps the pictures of what the dialog says, starts the backend again, and
 found the fault did); then plays a song and looks for it in the backend's own data, in the new
 form.
 
+R3 (C61, K4) is Accept, then Later while it works: the backend stopped (one press ends in
+"couldn't reach", so the address must be checked again), then the front frozen (the check
+hangs, so the Accept is held behind it), Accept, and Later at once. With everything back, the
+server's record must still say no notice accepted. Later closes the notice, which R1 and R2
+need open: run R3 by itself (`--only R3`).
+
 Verdicts come from what the app cannot fake by drawing: the backend's record of the account's
 accepted notice version and its listening rows (copied out of the stand-in's data volume). The
 screen is read for the dialog's words and to find Accept."""
@@ -177,7 +183,67 @@ def recap_checks(w):
         seen.append(f"ended {took:.1f} s after the press; backend back 20 s, nothing accepted (version 0)")
         return "; ".join(seen)
 
+    def later_while_it_works():
+        """R3 (K4): an Accept made for a press that Later has ended is never written."""
+        folder = w.out / "evidence" / "R3"
+        button = pc.recap_button()
+        if not pc.recap_open() or not button:
+            raise NotRun("the recap notice is not open with Accept placed")
+        if accepted_version() != 0:
+            raise NotRun("the account had accepted a notice before the check (run R3 by itself: --only R3)")
+        w.arm()
+        seen = []
+        stop, start = stopped("backend")
+        freeze, thaw = paused("front")
+        stopped_now = frozen = False
+        try:
+            # 1. One press with the backend stopped: the front's 502 ends it in words, and the
+            # address must be checked again before anything more is sent.
+            stop(w, w.args)
+            stopped_now = True
+            pc.click(button, "the recap notice's Accept (backend stopped)")
+            cant = until(lambda: "reach" in pc.recap_words(button) and pc.recap_words(button), 75, 0.5)
+            if not cant:
+                raise NotRun("the first press, the backend stopped, did not end in words within 75 s")
+            seen.append(f"first press, backend stopped: {cant!r}")
+            # A person's wait asks at most one check per 15 s (C32): the next press asks afresh.
+            time.sleep(16)
+            # 2. The front frozen: the check the next press asks hangs; the Accept is held.
+            freeze(w, w.args)
+            frozen = True
+            pc.click(button, "the recap notice's Accept (front frozen)")
+            time.sleep(1.5)
+            working = pc.recap_words(button)
+            pc.shot(folder / "1-working.png")
+            seen.append(f"pressed, the check hanging: {working!r}")
+            if "reach" in working:
+                raise NotRun("the press ended before Later could be pressed: " + "; ".join(seen))
+            lines = pc.ocr()
+            later = pc.words("Later", box=(575 - 340, button[1] - 20, button[0] - 20, button[1] + 20), lines=lines)
+            pc.click(later or (button[0] - 120, button[1]), "the recap notice's Later (while it works)")
+            closed = until(lambda: not pc.recap_open(), 5, 0.5)
+            pc.shot(folder / "2-later.png")
+            seen.append("Later " + ("closed the notice" if closed else "left the notice open"))
+        finally:
+            if frozen:
+                thaw(w, w.args)
+            if stopped_now:
+                start(w, w.args)
+        back = time.monotonic()
+        time.sleep(30)
+        version = accepted_version()
+        seen.append(f"everything back {time.monotonic() - back:.0f} s: server's accepted version {version}")
+        (folder / "seen.txt").write_text("\n".join(seen) + "\n")
+        if version != 0:
+            raise Fail("Later was pressed while the Accept was held, and the server's record says accepted: "
+                       + "; ".join(seen))
+        if not closed:
+            raise Fail("Later did not close the notice: " + "; ".join(seen))
+        return "; ".join(seen)
+
     return [("R2", "Windows: one Accept with the backend hanging ends in words, within the 60 s hold", ["pc"],
              held_while_hanging),
             ("R1", "Windows: recap Accept with the backend stopped (the front answers 502), then back", ["pc"],
-             accept_while_away)]
+             accept_while_away),
+            ("R3", "Windows: recap Accept, then Later while it works: nothing is accepted (run alone)", ["pc"],
+             later_while_it_works)]

@@ -2980,9 +2980,8 @@ impl Controller {
         self.save_settings();
     }
 
-    pub(crate) fn clear_listening_history(self: &Rc<Self>) {
-        let Some(context) = crate::app_nexus_calls::current() else { return };
-        let owner = crate::app_nexus_calls::JournalAccount { backend_id: context.backend, account: context.account };
+    /// A delete done for `owner`, whose things are what this controller has in hand.
+    fn clear_history_in_hand(self: &Rc<Self>, owner: crate::app_nexus_calls::JournalAccount) {
         let carried = self.legacy_folder();
         let cleared = chrono::Utc::now().timestamp();
         self.history_cleared_at.set(cleared);
@@ -3013,6 +3012,31 @@ impl Controller {
         remove_account_plays(&self.saver, &self.paths, owner, carried, Some(cleared));
         self.sync_history();
         self.shared_session_changed();
+    }
+
+    /// C61 (K7, L2): a delete done for `owner`. What this controller has in hand is that
+    /// account's (read from the controller's own folder, never the published session, which lags
+    /// a life move): all of it is cleared, as [`Self::clear_history_in_hand`]. Signed out of since
+    /// (or another account in): everything this PC keeps for that account on disk goes, its older
+    /// play log included, as on the ordinary path; nothing in hand is touched (not that account's).
+    pub(crate) fn clear_listening_history_of(self: &Rc<Self>, owner: crate::app_nexus_calls::JournalAccount, carried: bool) {
+        let backend = owner.backend_id.to_hex();
+        let folder = config::person_folder(&backend, owner.account.get());
+        // F1: the folder this PC had before the backend, carried over to that account, is its
+        // own in hand exactly as a fresh one.
+        let carried_here = self.legacy_folder() && crate::nexus::carried_over_to(&self.paths, &backend, owner.account.get());
+        if *self.folder.borrow() == folder || carried_here {
+            return self.clear_history_in_hand(owner);
+        }
+        // No log is open for an account not in hand (`leave` released it).
+        for path in crate::plays::files(&legacy_play_log_path(&self.paths, &folder, carried)) {
+            if let Err(error) = std::fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                self.saver.remove(path);
+            }
+        }
+        remove_account_plays(&self.saver, &self.paths, owner, carried, Some(chrono::Utc::now().timestamp()));
     }
 
     /// The player lets go of the music login and the person's things in hand, **touching
@@ -5800,6 +5824,105 @@ mod account_play_tests {
             assert!(own_log.iter().all(|path| !path.exists()));
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod delete_in_hand_tests {
+    use super::*;
+    use crate::app_nexus_calls::{AccountId, BackendId, JournalAccount};
+
+    struct Software;
+
+    impl slint::platform::Platform for Software {
+        fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError> {
+            use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+
+    fn song(id: &str) -> Song {
+        Song { id: id.into(), title: "Made-up Song".into(), artist: "Fictional Artist".into(), ..Default::default() }
+    }
+
+    /// The song played now, as the player notes it: Recently played and the play log.
+    fn play(ctl: &Rc<Controller>, id: &str) {
+        {
+            let mut playback = ctl.playback.borrow_mut();
+            playback.queue = vec![song(id)];
+            playback.order = vec![0];
+            playback.cursor = 0;
+        }
+        ctl.record_played();
+        if let Some(log) = ctl.play_log.borrow_mut().as_mut() {
+            log.add(id, chrono::Utc::now().timestamp(), "");
+        }
+    }
+
+    /// C61 (F1): a delete done for the account signed in here clears everything of its history
+    /// in hand, whatever its folder is named: a profile carried over from before the backend
+    /// (its folder named by the music server and user) exactly as a fresh one. Recently played
+    /// is empty at once, and the next song writes nothing of the deleted history back.
+    #[test]
+    fn a_delete_for_the_account_in_hand_clears_its_history_whether_its_folder_was_carried_over_or_not() {
+        let _plays = crate::plays::tests::turn();
+        std::thread::spawn(|| {
+            slint::platform::set_platform(Box::new(Software)).unwrap();
+            for carried in [true, false] {
+                let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-f1-delete")));
+                let paths = Paths::in_dir(&dir);
+                let owner = JournalAccount { backend_id: BackendId::from_bytes([6; 16]), account: AccountId::new(7).unwrap() };
+                let backend = owner.backend_id.to_hex();
+                let folder = if carried {
+                    let legacy = config::Legacy {
+                        server: "https://music.example.org".into(),
+                        username: "walker".into(),
+                        decided: true,
+                        carried_to: Some(config::Legacy::who(&backend, 7)),
+                    };
+                    config::save_legacy(&paths, &legacy).unwrap();
+                    legacy.stem()
+                } else {
+                    config::person_folder(&backend, 7)
+                };
+                let ctl = Controller::test_window(paths.clone());
+                ctl.folder.replace(folder.clone());
+                ctl.legacy_folder.set(carried);
+                let log = ctl.legacy_play_log().unwrap();
+                ctl.play_log.replace(Some(crate::plays::PlayLog::load(&log, &[])));
+                for id in ["old-one", "old-two", "old-three"] {
+                    play(&ctl, id);
+                }
+                let (_, _, history) = ctl.queue_files().unwrap();
+                assert_eq!(config::load_history(&history).len(), 3, "carried {carried}: three plays kept");
+                // Another account's delete stays on its own path (L2): nothing in hand is touched.
+                let other = JournalAccount { account: AccountId::new(8).unwrap(), ..owner };
+                ctl.clear_listening_history_of(other, false);
+                assert!(ctl.saver.flush());
+                assert_eq!(ctl.history.borrow().len(), 3, "carried {carried}: another account's delete leaves this one's");
+                assert_eq!(config::load_history(&history).len(), 3, "carried {carried}: and its file");
+
+                ctl.clear_listening_history_of(owner, carried);
+                assert!(ctl.history.borrow().is_empty(), "carried {carried}: Recently played is empty at once");
+                // The delete's removals are the saver's: done in a moment, well before a next song.
+                assert!(ctl.saver.flush());
+
+                play(&ctl, "new-one");
+                assert!(ctl.saver.flush());
+                let kept: Vec<String> = config::load_history(&history).into_iter().map(|played| played.song.id).collect();
+                assert_eq!(kept, ["new-one"], "carried {carried}: only the song after the delete is on disk");
+                let in_hand: Vec<String> = ctl.history.borrow().iter().map(|played| played.song.id.clone()).collect();
+                assert_eq!(in_hand, ["new-one"], "carried {carried}: only the song after the delete is in hand");
+                for path in crate::plays::files(&log) {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    assert!(!text.contains("old-"), "carried {carried}: nothing deleted is in {}", path.display());
+                }
+                ctl.release_test_window();
+                drop(ctl);
+                crate::plays::release();
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }).join().unwrap();
     }
 }
 

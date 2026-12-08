@@ -741,6 +741,9 @@ export global Settings {
     // The About section came into view: core asks for the notice's state on its own pacing
     // (C54). Says only "wanted"; no timer here.
     callback recap-row-wanted();
+    // C64: the About section left the screen (another section or page, or the report open
+    // over it): core asks nothing more for it. Says only "out of view".
+    callback recap-row-unwanted();
     in property <string> nexus-who;
     // The same account as Connect names it: the email, or the name when there is none.
     in property <string> nexus-signed-in-as;

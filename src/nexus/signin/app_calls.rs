@@ -16,6 +16,16 @@ use crate::app_nexus_calls::{self, Context, Driver, TimedReply};
 static PUBLISHED: Mutex<(Option<AppSession>, bool)> = Mutex::new((None, false));
 static PENDING: LazyLock<Mutex<HashMap<u64, Pending>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
+/// C61 (K2): how much longer a call whose deed was written is waited for, past the 57 s: core's
+/// own limits end it well inside this (a parked answer's check, 18 s; a reconciliation, 10 s
+/// from its first read, which may wait 17 s for a check).
+const WRITTEN_GRACE_S: u64 = 60;
+
+// C61 (L1): **core's reducer is the only owner of a call's completion.** The window's threads
+// never complete, demote or replace a call's result: the effect worker hands on what core gave
+// (`finish`, which takes no lock but this file's own), and a caller at its own time limit reads
+// what core decided (`post`). Lock order: the machine's, then `PENDING`; nothing holding
+// `PENDING` takes the machine's, so nothing called under the machine's lock can wait on it.
 
 struct Pending {
     context: Context,
@@ -31,7 +41,18 @@ struct CheckedAnswer {
 }
 
 pub(super) fn attach() {
-    app_nexus_calls::attach(Driver { context, post });
+    app_nexus_calls::attach(Driver { context, post, session });
+}
+
+/// C61 (K7, L2): the session core has signed in now (its life may have moved, and Offline or
+/// the session's check may be under way). Read from core, not from what is published: right
+/// after a life moves the published session lags until the move is kept, and a screen must
+/// not read that moment as "signed out". Never called with the machine's lock held.
+fn session() -> Option<Context> {
+    if QUITTING.load(Ordering::SeqCst) || NOT_KEPT.load(Ordering::SeqCst) {
+        return None;
+    }
+    machine().client.app_session().map(Context::from)
 }
 
 fn context() -> Option<Context> {
@@ -175,22 +196,29 @@ pub(super) fn stage(request: u64, status: u16, body: &[u8], clock: Option<Observ
     }
 }
 
+/// Hands core's result for `request` to its caller, as core gave it (L1, L2): for the account it
+/// was decided for, however late, whoever is signed in by then. Takes no lock but `PENDING`, so
+/// it may be called from anywhere but must not be called holding the machine's lock (L1).
+/// Sharing's caller checks its own permit on what it is handed (`sync::network`).
 pub(super) fn finish(request: u64, result: AppResult) {
-    let Some(Pending { done, answer, context: owner, sharing }) = pending().remove(&request) else { return };
-    let result = if result == AppResult::Checked && (!app_nexus_calls::active(owner) || !permitted(sharing.as_ref())) {
-        AppResult::Stopped
-    } else {
-        result
-    };
-    let result = match (result, answer) {
-        (AppResult::Checked, Some(answer)) => Ok(answer),
-        (AppResult::Stopped, _) => Err(TransportError::Stopped),
-        _ => Err(TransportError::Unreachable),
-    };
-    let _ = done.send(result);
+    let Some(Pending { done, answer, .. }) = pending().remove(&request) else { return };
+    let _ = done.send(delivered(result, answer));
 }
 
-fn post(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBool>>) -> Result<TimedReply, TransportError> {
+fn delivered(result: AppResult, answer: Option<CheckedAnswer>) -> Result<CheckedAnswer, TransportError> {
+    match (result, answer) {
+        (AppResult::Checked, Some(answer)) => Ok(answer),
+        (AppResult::Stopped, _) => Err(TransportError::Stopped),
+        // C61: written, and nothing core could read established whether it was done.
+        (AppResult::Unsure, _) => Err(TransportError::Unconfirmed),
+        // C61 (K6): core's reconciliation of a written delete whose answer was lost.
+        (AppResult::NotYet, _) => Err(TransportError::NotYet),
+        (AppResult::Done { life }, _) => Err(TransportError::Done { life }),
+        _ => Err(TransportError::Unreachable),
+    }
+}
+
+pub(super) fn post(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBool>>) -> Result<TimedReply, TransportError> {
     if !permitted(sharing.as_ref()) {
         return Err(TransportError::Stopped);
     }
@@ -198,24 +226,51 @@ fn post(context: Context, path: &str, body: &[u8], sharing: Option<Arc<AtomicBoo
     let text = std::str::from_utf8(body).map_err(|_| TransportError::Unreachable)?;
     let (done, result) = mpsc::channel();
     pending().insert(request, Pending { context, done, answer: None, sharing });
-    tell(Happened::AppPost { request, scope: context.scope(), path: path.into(), body: Typed::new(text) });
+    if !super::tell_taken(Happened::AppPost { request, scope: context.scope(), path: path.into(), body: Typed::new(text) }) {
+        // No machine took the call (stopped, or the app ending): core never had it.
+        pending().remove(&request);
+        return Err(TransportError::Stopped);
+    }
     // Includes the effect queue, W7's initial delay, the child process deadline and the
     // writer's confirmation of a life move. This worker never retries an expired ask.
     // Since C37 a call made after a failure first waits for core's check of the server: at
     // most `HELLO_WITHIN_MS` (10 s) for that hello, then the call's own limit (Requests' 35 s),
     // 45 s of the 57; the margin left for the rest is 12 s, less than before. A held call that
     // is dropped (another server found, the session ended) is answered at once by core.
-    match result.recv_timeout(Duration::from_secs(57)) {
-        Ok(answer) => answer.map(|CheckedAnswer { status, mut body, clock }| TimedReply {
-            reply: TransportReply { status, body: std::mem::take(&mut *body) },
-            clock,
-        }),
-        Err(_) => {
-            pending().remove(&request);
-            tell(Happened::AppCancelled { request });
-            Err(if app_nexus_calls::active(context) { TransportError::Unreachable } else { TransportError::Stopped })
+    let mut answer = result.recv_timeout(Duration::from_secs(57));
+    // C61 (K2, L2): a deed written, or a result core has decided and the worker has yet to hand
+    // on, is core's to end: a result decided is read now; a deed written waits for core's own
+    // limits (a late answer's check, a delete's reconciliation), never "not reached".
+    if answer.is_err() {
+        let (written, decided) = {
+            let machine = machine();
+            (machine.client.app_call_written(request), machine.client.app_call_result(request))
+        };
+        if decided.is_none() && written {
+            answer = result.recv_timeout(Duration::from_secs(WRITTEN_GRACE_S));
         }
     }
+    let answer = answer.unwrap_or_else(|_| given_up(request, &result));
+    // L2: delivered; core may forget the call.
+    tell(Happened::AppTaken { request });
+    answer.map(|CheckedAnswer { status, mut body, clock }| TimedReply {
+        reply: TransportReply { status, body: std::mem::take(&mut *body) },
+        clock,
+    })
+}
+
+/// The caller's own time limit (L2): it decides nothing. If the worker is handing the result on
+/// at this moment, that is waited for. Otherwise the call is core's to settle now
+/// (`AppCancelled`: a deed written, not known; a result already decided, that one), and what
+/// core decided is what the caller gets; with no machine left, stopped.
+fn given_up(request: u64, result: &mpsc::Receiver<Result<CheckedAnswer, TransportError>>) -> Result<CheckedAnswer, TransportError> {
+    let Some(Pending { answer, .. }) = pending().remove(&request) else {
+        // `finish` took it and is sending: the send follows its removal with nothing between.
+        return result.recv().unwrap_or(Err(TransportError::Stopped));
+    };
+    tell(Happened::AppCancelled { request });
+    let decided = machine().client.app_call_result(request);
+    delivered(decided.unwrap_or(AppResult::Stopped), answer)
 }
 
 #[cfg(test)]
