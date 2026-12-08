@@ -561,6 +561,41 @@ fn c66_a_like_made_after_the_songs_first_reading_is_read_as_it_leaves_the_bar() 
     assert_eq!(bar.next_ms(26_300, true, false), Some(26_000 + PACE));
 }
 
+/// C66 (walk, trial 12 of 16): the reading of a song that left the bar fails (no answer by the
+/// client's limit): it is asked again once the back-off allows, not lost; and not when the song
+/// is back on the bar or another has left since.
+#[test]
+fn c66_a_failed_reading_of_a_song_that_left_is_asked_again_after_the_back_off() {
+    let mut bar = BarHeart::new();
+    let first = ask(&mut bar, 0, "alder");
+    bar.answered(100, first.number, Some(false));
+    let new = ask(&mut bar, 15_000, "birch");
+    bar.answered(15_100, new.number, Some(false));
+    let left = ask(&mut bar, 15_100, "birch");
+    assert_eq!(left.id, "alder");
+    // No answer: the client gives up 45 s on.
+    assert_eq!(bar.answered(60_100, left.number, None), None);
+    let again = 60_100 + crate::own_lists::backoff_ms(1);
+    assert_eq!(bar.look(again - 1, Some("birch"), true, false), None, "inside the back-off");
+    assert_eq!(bar.look(again, Some("birch"), true, false).map(|r| r.id), Some("birch".into()), "the bar's own first");
+    let birch = bar.out.as_ref().map(|out| out.0).unwrap();
+    bar.answered(again + 50, birch, Some(false));
+    let alder = bar.look(again + 60, Some("birch"), true, false).expect("alder owed still");
+    assert_eq!(alder.id, "alder");
+    assert_eq!(bar.answered(again + 100, alder.number, Some(true)), Some(("alder".into(), true)));
+    // Failing with alder back on the bar meanwhile: read as the bar's song, not owed as one that
+    // left (birch, which left since, is).
+    let mut bar = BarHeart::new();
+    let a = ask(&mut bar, 0, "alder");
+    bar.answered(100, a.number, Some(false));
+    let b = ask(&mut bar, 15_000, "birch");
+    bar.answered(15_100, b.number, Some(false));
+    let left = ask(&mut bar, 15_100, "birch");
+    assert_eq!(bar.look(20_000, Some("alder"), true, false), None, "one out at a time");
+    bar.answered(60_100, left.number, None);
+    assert_eq!(bar.left.as_deref(), Some("birch"), "alder is on the bar again, and birch left since: birch is owed, not alder");
+}
+
 /// C66: songs skipped through (on the bar under 2 s after their reading) are not read again as
 /// they leave; a song that comes back to the bar before its leaving reading is read as the bar's.
 #[test]

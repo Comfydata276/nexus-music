@@ -520,7 +520,8 @@ pub struct SongAsk {
 ///   ([`BarHeart::forget`]) changes nothing. (Whether it may turn the heart is
 ///   [`Likes::read_song`]'s to say.)
 /// * the song that last left the bar [`LEFT_AFTER_MS`] or more after its last reading is read
-///   once more, after the bar's own (C66); its answer is taken for it, wherever it is drawn.
+///   once more, after the bar's own (C66); its answer is taken for it, wherever it is drawn. A
+///   reading of it that fails is asked again after the back-off.
 #[derive(Debug, Clone, Default)]
 pub struct BarHeart {
     serial: u64,
@@ -597,6 +598,11 @@ impl BarHeart {
         }
         let (_, id, _, leaving) = self.out.take()?;
         let Some(liked) = liked else {
+            // (A song that left the bar is still owed its reading, after the back-off, unless
+            // another has left since or it is back on the bar.)
+            if leaving && self.left.is_none() && self.song.as_deref() != Some(id.as_str()) {
+                self.left = Some(id);
+            }
             self.failures += 1;
             self.backoff_until_ms = Some(now_ms.saturating_add(crate::own_lists::backoff_ms(self.failures)));
             return None;
