@@ -445,6 +445,8 @@ enum EventIn {
     RecapEnable {},
     RecapRefresh {},
     RecapWanted {},
+    /// C64: the row that showed the notice's state left the screen.
+    RecapUnwanted {},
     RecapAccept {},
     RecapLater {},
     RecapHidden {},
@@ -694,6 +696,7 @@ fn event(event: EventIn) -> Result<Happened, ()> {
         EventIn::RecapEnable {} => Happened::Recap(RecapInput::Enable),
         EventIn::RecapRefresh {} => Happened::Recap(RecapInput::Refresh),
         EventIn::RecapWanted {} => Happened::Recap(RecapInput::Wanted),
+        EventIn::RecapUnwanted {} => Happened::Recap(RecapInput::Unwanted),
         EventIn::RecapAccept {} => Happened::Recap(RecapInput::Accept),
         EventIn::RecapLater {} => Happened::Recap(RecapInput::Later),
         EventIn::RecapHidden {} => Happened::Recap(RecapInput::Hidden),
@@ -849,6 +852,8 @@ mod tests {
         assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Shown))));
         let input = serde_json::from_str::<EventIn>(r#"{"recap_wanted":{}}"#).unwrap();
         assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Wanted))));
+        let input = serde_json::from_str::<EventIn>(r#"{"recap_unwanted":{}}"#).unwrap();
+        assert!(matches!(event(input), Ok(Happened::Recap(RecapInput::Unwanted))));
     }
 
     #[test]

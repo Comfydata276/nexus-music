@@ -369,6 +369,9 @@ export component MainWindow inherits Window {
     // this reads nothing else and never changes.)
     property <string> account: App.nexus-on && App.signed-in ? App.server + "\n" + App.username : "";
     changed account => { App.account-changed(); }
+    // C64: Settings closed: the recap row, if it was showing, is out of view.
+    property <bool> settings-page: App.page == Page.settings;
+    changed settings-page => { if !self.settings-page { Settings.recap-row-unwanted(); } }
     // One-host mode: Slint gives the keyboard to nothing when the element that had it is
     // removed, so take it back when Connect closes or its rows change, or the strip or its
     // offer goes, while the keyboard was there.

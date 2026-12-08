@@ -776,17 +776,25 @@ pub fn install(ui: &ui::MainWindow) {
         tell(Happened::Recap(RecapInput::Refresh));
     });
     // C54: the row came into view, or the window came back to the front with it showing.
-    // Only says "wanted"; core paces the asks.
+    // Only says "wanted"; core paces the asks. C64: and "out of view" when it leaves the
+    // screen or the window goes to the background (minimised, to the tray, behind another);
+    // while it is in view core asks again on its own pacing. No timer here.
     ui.global::<ui::Settings>().on_recap_row_wanted(|| tell(Happened::Recap(RecapInput::Wanted)));
+    ui.global::<ui::Settings>().on_recap_row_unwanted(|| tell(Happened::Recap(RecapInput::Unwanted)));
     {
         use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
         let weak = ui.as_weak();
         ui.window().on_winit_window_event(move |_, event| {
-            if matches!(event, WindowEvent::Focused(true))
-                && let Some(ui) = weak.upgrade()
-                && recap_row_in_view(&ui.global::<ui::App>().get_route(), ui.global::<ui::Settings>().get_tab())
-            {
-                tell(Happened::Recap(RecapInput::Wanted));
+            match event {
+                WindowEvent::Focused(true)
+                    if weak.upgrade().is_some_and(|ui| {
+                        recap_row_in_view(&ui.global::<ui::App>().get_route(), ui.global::<ui::Settings>().get_tab())
+                    }) =>
+                {
+                    tell(Happened::Recap(RecapInput::Wanted));
+                }
+                WindowEvent::Focused(false) => tell(Happened::Recap(RecapInput::Unwanted)),
+                _ => {}
             }
             EventResult::Propagate
         });
@@ -2196,6 +2204,14 @@ mod tests {
         let glue = include_str!("signin.rs");
         let wanted = glue.matches("RecapInput::Wanted").count();
         assert_eq!(wanted, 2 + 1, "forwarded from the section and the window's focus, and named in this test");
+        // C64: "out of view" from the section leaving (another section, the report over it,
+        // Settings closed) and from the window going to the background; nothing else.
+        let unwanted = glue.matches("RecapInput::Unwanted").count();
+        assert_eq!(unwanted, 2 + 1, "forwarded from the section and the window's focus, and named in this test");
+        assert!(pages.contains("property <bool> recap-row-showing: Settings.tab == 5 && !self.show-report;"));
+        assert!(pages.contains("changed recap-row-showing => { if !self.recap-row-showing { Settings.recap-row-unwanted(); } }"));
+        let app = include_str!("../../ui/app.slint");
+        assert!(app.contains("changed settings-page => { if !self.settings-page { Settings.recap-row-unwanted(); } }"));
     }
 
     fn setting_row<'a>(page: &'a str, title: &str) -> &'a str {

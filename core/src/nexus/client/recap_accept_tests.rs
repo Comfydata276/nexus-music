@@ -804,7 +804,8 @@ fn the_row_wanted_asks_at_most_once_per_15_s_and_never_beside_an_ask_out() {
     rig.now = asked + RECAP_WANTED_MS;
     let second = check(&rig.happen_lined(wanted()));
     rig.after(200, answered(second, recap_notice(0, 1)));
-    // No timer of its own: with nothing wanted, nothing is asked over minutes.
+    // No timer of its own: with the row out of view (C64), nothing is asked over minutes.
+    rig.after(0, Happened::Recap(RecapInput::Unwanted));
     for _ in 0..12 {
         assert!(notice_asks(&rig.after(20_000, Happened::Tick)).is_empty(), "core runs no poll of its own");
     }
@@ -1251,4 +1252,286 @@ fn rows_reach_the_server_after(page: fn() -> (u16, Vec<u8>), wall_skew: i64) {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// C64: while the row is in view, what it shows is no older than about 15 s behind the server
+// ---------------------------------------------------------------------------------------
+
+fn unwanted() -> Happened {
+    Happened::Recap(RecapInput::Unwanted)
+}
+
+/// Runs the line's own wakes (and nothing else) for `for_ms`, answering each ask with
+/// `answer` 200 ms later. Returns when each ask went (the line's clock) and its url.
+fn wakes_for(rig: &mut Rig, for_ms: u64, answer: &mut dyn FnMut(&str) -> Option<Happened>) -> Vec<(u64, String)> {
+    let until = rig.now + for_ms;
+    let mut went = Vec::new();
+    let mut note = |rig: &mut Rig, out: Vec<Do>, went: &mut Vec<(u64, String)>| {
+        let mut pending: Vec<(u64, String)> = asks(&out).iter().map(|ask| (ask.id, ask.url.clone())).collect();
+        while let Some((id, url)) = pending.pop() {
+            went.push((rig.now, url.clone()));
+            if let Some(event) = answer(&url) {
+                let event = match event {
+                    Happened::Answered { status, body, .. } => Happened::Answered { ask: id, status, body },
+                    Happened::Failed { failure, .. } => Happened::Failed { ask: id, failure },
+                    other => other,
+                };
+                let out = rig.after(200, event);
+                pending.extend(asks(&out).iter().map(|ask| (ask.id, ask.url.clone())));
+            }
+        }
+    };
+    loop {
+        let Some(wake) = rig.client.next_line_ms().filter(|wake| *wake > rig.now && *wake <= until) else {
+            rig.now = until;
+            return went;
+        };
+        let out = rig.after(wake - rig.now, Happened::Wake);
+        note(rig, out, &mut went);
+    }
+}
+
+fn answer_status(version: u64) -> impl FnMut(&str) -> Option<Happened> {
+    move |url: &str| {
+        let body = if url.ends_with(proto::HELLO) { recap_hello() } else { recap_notice(version, 1) };
+        Some(answered(0, body))
+    }
+}
+
+fn notice_times(went: &[(u64, String)]) -> Vec<u64> {
+    went.iter().filter(|(_, url)| url.ends_with(ev::recap::NOTICE_PATH)).map(|(at, _)| *at).collect()
+}
+
+/// In view, the notice's state is asked again 15 s after each ask, on the line's own wake,
+/// with nothing pressed and no timer in the app; out of view, nothing at all. Red without the
+/// change: nothing was asked after the first "wanted" however long the row stayed in view.
+#[test]
+fn the_row_in_view_is_asked_again_every_15_s_and_never_out_of_view() {
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    let asked = rig.now;
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let went = wakes_for(&mut rig, 61_000, &mut answer_status(0));
+    let step = RECAP_WANTED_MS;
+    assert_eq!(notice_times(&went), vec![asked + step, asked + 2 * step, asked + 3 * step, asked + 4 * step], "{went:?}");
+    assert_eq!(went.len(), 4, "reads of the notice's state only: {went:?}");
+    assert_eq!(row(&rig), RecapRow::Offered);
+    // Out of view: no wake for it and nothing asked over minutes.
+    rig.after(1_000, unwanted());
+    assert!(wakes_for(&mut rig, 180_000, &mut answer_status(0)).is_empty());
+    for _ in 0..6 {
+        assert!(notice_asks(&rig.after(20_000, Happened::Tick)).is_empty(), "out of view: nothing");
+    }
+    // In view again, long after the last ask: asked at once (the server's own check first if
+    // its yes lapsed meanwhile), then each 15 s again.
+    let out = rig.after(1_000, wanted());
+    let out = match asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+        Some(hello) => rig.after(200, answered(hello, recap_hello())),
+        None => out,
+    };
+    let again = check(&out);
+    let asked = rig.now;
+    rig.after(200, answered(again, recap_notice(0, 1)));
+    let went = wakes_for(&mut rig, 16_000, &mut answer_status(0));
+    assert_eq!(notice_times(&went), vec![asked + step]);
+}
+
+/// Hostile order: in view, out, in again inside 15 s: one ask, and the next 15 s after it,
+/// not 15 s after coming back. Red if coming back into view started its own ask or its own
+/// 15 s.
+#[test]
+fn in_view_out_and_in_again_inside_15_s_asks_once() {
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    let asked = rig.now;
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    assert!(notice_asks(&rig.after(2_800, unwanted())).is_empty());
+    assert!(notice_asks(&rig.after(3_000, wanted())).is_empty(), "in again inside 15 s: nothing");
+    assert!(notice_asks(&rig.after(1_000, unwanted())).is_empty());
+    assert!(notice_asks(&rig.after(1_000, wanted())).is_empty());
+    assert!(rig.client.next_line_ms().is_some_and(|wake| wake == asked + RECAP_WANTED_MS), "due 15 s after the one ask");
+    let left = asked + RECAP_WANTED_MS + 1_000 - rig.now;
+    let went = wakes_for(&mut rig, left, &mut answer_status(0));
+    assert_eq!(notice_times(&went), vec![asked + RECAP_WANTED_MS], "{went:?}");
+}
+
+/// In view but Offline, or signed out: nothing asked and no wake for it; Offline off again
+/// with the row still in view, asked at once.
+#[test]
+fn the_row_in_view_asks_nothing_offline_or_signed_out() {
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    rig.after(1_000, Happened::Offline(true));
+    assert!(rig.client.recap_view_due().is_none());
+    assert!(wakes_for(&mut rig, 120_000, &mut answer_status(0)).is_empty(), "never while Offline");
+    for _ in 0..3 {
+        assert!(asks(&rig.after(20_000, Happened::Tick)).is_empty(), "never while Offline");
+    }
+
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    rig.after(1_000, Happened::Pressed(Press::SignOut));
+    assert!(rig.client.recap_view_due().is_none());
+    let went = wakes_for(&mut rig, 120_000, &mut |_| None);
+    assert!(notice_times(&went).is_empty(), "never while signed out: {went:?}");
+}
+
+/// Hostile order: a re-ask's answer arriving after sign-out, or after another account signed
+/// in, changes nothing: no state, no yes, nothing recorded or asked for it. Red if the late
+/// yes was taken for the session in hand.
+#[test]
+fn a_reask_answered_after_sign_out_or_for_another_account_changes_nothing() {
+    // After sign-out.
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let went = rig.after(RECAP_WANTED_MS - 200, Happened::Wake);
+    let reask = check(&went);
+    rig.after(500, Happened::Pressed(Press::SignOut));
+    rig.client.take_recap_journal();
+    let out = rig.after(500, answered(reask, notice_for(ev::recap::NOTICE_VERSION, account(), 1)));
+    assert!(rig.client.recap_status().is_none());
+    assert!(notice_asks(&out).is_empty() && rig.client.take_recap_journal().is_empty(), "nothing for it");
+
+    // Another account signed in meanwhile: its row is its own.
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let reask = check(&rig.after(RECAP_WANTED_MS - 200, Happened::Wake));
+    let out = rig.after(500, Happened::Pressed(Press::SignOut));
+    let mut pending: Vec<(u64, String)> = asks(&out).iter().map(|ask| (ask.id, ask.url.clone())).collect();
+    let out = rig.after(500, Happened::Pressed(sign_in("nexus.example.org", "bo@example.org")));
+    pending.extend(asks(&out).iter().map(|ask| (ask.id, ask.url.clone())));
+    for _ in 0..40 {
+        let Some(at) = pending.iter().position(|(id, url)| *id != reask
+            && [proto::HELLO, account::SIGN_IN, ev::recap::NOTICE_PATH].iter().any(|path| url.ends_with(path)))
+        else {
+            let out = rig.after(1_000, Happened::Wake);
+            if asks(&out).is_empty() { break }
+            pending.extend(asks(&out).iter().map(|ask| (ask.id, ask.url.clone())));
+            continue;
+        };
+        let (id, url) = pending.remove(at);
+        let out = if url.ends_with(proto::HELLO) {
+            rig.after(100, answered(id, recap_hello()))
+        } else if url.ends_with(account::SIGN_IN) {
+            rig.after(100, answered(id, signed_in_other()))
+        } else {
+            rig.after(100, answered(id, notice_for(0, other_account(), 1)))
+        };
+        pending.extend(asks(&out).iter().map(|ask| (ask.id, ask.url.clone())));
+    }
+    let before = rig.view();
+    assert_eq!((before.account.account, before.row), (other_account(), RecapRow::Offered));
+    rig.client.take_recap_journal();
+    rig.after(500, answered(reask, notice_for(ev::recap::NOTICE_VERSION, account(), 1)));
+    let after = rig.view();
+    assert_eq!((after.account.account, after.row, after.confirmed), (other_account(), RecapRow::Offered, false));
+    assert!(rig.client.take_recap_journal().is_empty(), "nothing recorded for either account");
+}
+
+/// Hostile order: a re-ask out while Accept is pressed. The press wins: it waits for that read
+/// and is then sent; no re-ask is due while it is held or out; and the older reading, even
+/// arriving after the yes, never undoes it. Red if the re-ask's reading moved the row back to
+/// offered, or a re-ask went beside the press.
+#[test]
+fn a_reask_out_while_accept_is_pressed_never_undoes_the_press() {
+    // The read answered first: the press then goes, and its yes stands.
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let reask = check(&rig.after(RECAP_WANTED_MS - 200, Happened::Wake));
+    let out = rig.after(300, accept());
+    assert_eq!(accepts(&out), 0, "one call to the notice at a time: the press waits for the read");
+    assert!(rig.view().accepting && rig.client.recap_view_due().is_none(), "no re-ask due beside the press");
+    let out = rig.after(300, answered(reask, recap_notice(0, 1)));
+    let press = notice_asks(&out).into_iter().find(|(_, accept)| *accept).expect("the press, sent").0;
+    assert!(rig.client.recap_view_due().is_none());
+    rig.after(300, answered(press, recap_notice(ev::recap::NOTICE_VERSION, 1)));
+    assert_eq!(row(&rig), RecapRow::Accepted);
+    // The next re-ask, 15 s on: still accepted, read only.
+    let went = wakes_for(&mut rig, RECAP_WANTED_MS + 1_000, &mut answer_status(ev::recap::NOTICE_VERSION));
+    assert_eq!(notice_times(&went).len(), 1);
+    assert_eq!(row(&rig), RecapRow::Accepted);
+
+    // The read failed while the press waited on it (the press ends saying the server was not
+    // reached, C53); pressed again, sent and granted; then the failed read's answer, the older
+    // reading, comes after the yes.
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    let reask = check(&rig.after(RECAP_WANTED_MS - 200, Happened::Wake));
+    let reask_at = rig.now;
+    rig.after(300, accept());
+    let out = rig.after(10_000, failed(reask));
+    assert_eq!(accepts(&out), 0);
+    let view = rig.view();
+    assert!(view.unreachable && !view.accepting, "{view:?}");
+    assert!(rig.client.recap_view_due().is_some_and(|due| due >= reask_at + RECAP_WANTED_MS), "paced from the last ask");
+    let mut out = rig.after(1_000, accept());
+    let mut press = None;
+    for _ in 0..10 {
+        if let Some((id, _)) = notice_asks(&out).into_iter().find(|(_, accept)| *accept) { press = Some(id); break }
+        out = match asks(&out).iter().find(|ask| ask.url.ends_with(proto::HELLO)).map(|ask| ask.id) {
+            Some(hello) => rig.after(200, answered(hello, recap_hello())),
+            None => match notice_asks(&out).first() {
+                Some((status, _)) => rig.after(200, answered(*status, recap_notice(0, 1))),
+                None => {
+                    let wake = rig.client.next_line_ms().filter(|wake| *wake > rig.now).expect("woken for the press");
+                    rig.after(wake - rig.now, Happened::Wake)
+                }
+            },
+        };
+    }
+    let press = press.expect("the press, sent once the server is checked");
+    rig.after(300, answered(press, recap_notice(ev::recap::NOTICE_VERSION, 1)));
+    assert_eq!(row(&rig), RecapRow::Accepted);
+    rig.after(300, answered(reask, recap_notice(0, 1)));
+    let view = rig.view();
+    assert_eq!((view.row, view.confirmed), (RecapRow::Accepted, true), "the older reading never undoes the press");
+}
+
+/// Hostile order: the server unreachable while the row stays in view. Asked no faster than
+/// once per 15 s (the notice's state, or the server's own check when its yes went), the row
+/// keeps what it knew, and no words come of a background reading. Red if a failed re-ask
+/// was asked again sooner, or said "couldn't reach".
+#[test]
+fn the_server_unreachable_with_the_row_in_view_asks_no_faster_than_15_s_and_says_nothing() {
+    for known in [0, ev::recap::NOTICE_VERSION] {
+        let mut rig = offered(known);
+        let first = check(&rig.after(0, wanted()));
+        rig.after(200, answered(first, recap_notice(known, 1)));
+        let before = rig.view();
+        let went = wakes_for(&mut rig, 180_000, &mut |_| Some(failed(0)));
+        let times: Vec<u64> = went.iter().map(|(at, _)| *at).collect();
+        assert!(times.len() >= 6, "kept asking, known {known}: {went:?}");
+        assert!(times.windows(2).all(|pair| pair[1] - pair[0] >= RECAP_WANTED_MS), "no faster than 15 s, known {known}: {went:?}");
+        assert!(times.windows(2).all(|pair| pair[1] - pair[0] <= RECAP_WANTED_MS + 1_000), "and no slower, known {known}: {went:?}");
+        let view = rig.view();
+        assert_eq!((view.row, view.confirmed, view.notice), (before.row, before.confirmed, before.notice), "known {known}");
+        assert!(view.words.is_none() && !view.unreachable && !view.accepting, "no words for a background reading, known {known}: {view:?}");
+        // The server back: the row reads it within one more ask.
+        let went = wakes_for(&mut rig, RECAP_WANTED_MS + 2_000, &mut answer_status(ev::recap::NOTICE_VERSION));
+        assert!(!notice_times(&went).is_empty(), "known {known}: {went:?}");
+        assert_eq!(row(&rig), RecapRow::Accepted, "known {known}");
+    }
+}
+
+/// X18 fault 5: accepted on another device while the row stays in view here: it says
+/// accepted within 15 s, with nothing pressed and the row never leaving the screen.
+#[test]
+fn accepted_on_another_device_shows_within_15_s_while_the_row_stays_in_view() {
+    let mut rig = offered(0);
+    let first = check(&rig.after(0, wanted()));
+    rig.after(200, answered(first, recap_notice(0, 1)));
+    rig.now += 3_000;
+    let accepted_elsewhere = rig.now;
+    let went = wakes_for(&mut rig, RECAP_WANTED_MS, &mut answer_status(ev::recap::NOTICE_VERSION));
+    assert_eq!(notice_times(&went).len(), 1, "{went:?}");
+    assert!(notice_times(&went)[0] <= accepted_elsewhere + RECAP_WANTED_MS);
+    let view = rig.view();
+    assert_eq!((view.row, view.row.words()), (RecapRow::Accepted, words::RECAP_ROW_ACCEPTED));
 }

@@ -24,12 +24,19 @@ pub enum RecapInput {
     Hidden,
     /// The dialog is on screen again: a press counts from here (C53).
     Shown,
-    /// The notice's state is wanted now: the row that leads to it came into view (Settings
-    /// or its section shown, or the window back in front with it showing). Core asks the
-    /// server again on its own pacing: at most once per [`RECAP_WANTED_MS`], never beside an
-    /// ask already out, never while signed out, Offline or with nothing to ask (C54). The
-    /// adapter runs no timer or poll of its own for it.
+    /// "In view": the row that shows the notice's state (or the recording state) came into
+    /// view (Settings or its section shown, or the window back in front with it showing).
+    /// Core asks the server again on its own pacing: at most once per [`RECAP_WANTED_MS`],
+    /// never beside an ask already out, never while signed out, Offline or with nothing to ask
+    /// (C54). C64: it stays in view until [`RecapInput::Unwanted`], and while it is, core asks
+    /// again [`RECAP_WANTED_MS`] after the last ask, woken on the line's clock, so what the row
+    /// shows is never more than about 15 s behind the server. The adapter runs no timer or
+    /// poll of its own for it.
     Wanted,
+    /// C64: "out of view": the row left the screen (another section or page, the window in
+    /// the background, minimised or in the tray, the app behind another). Nothing more is
+    /// asked for it until [`RecapInput::Wanted`].
+    Unwanted,
     Waiting { account: JournalAccount, life: u64, pending: u64, from_sequence: u64 },
     Read { read: u64, account: JournalAccount, life: u64, rows: Vec<Row> },
 }
@@ -211,6 +218,14 @@ pub(super) struct RecapSending {
     /// When the notice's state was last asked (an ask that went), on the line's clock: a
     /// [`RecapInput::Wanted`] starts no ask within [`RECAP_WANTED_MS`] of it (C54).
     asked_at: Option<u64>,
+    /// C64: the row showing the notice's state is in view, as the adapter last told
+    /// ([`RecapInput::Wanted`] / [`RecapInput::Unwanted`]). Kept over sign-ins: it is the
+    /// window's state, not the session's.
+    in_view: bool,
+    /// C64: when the row in view last asked again (the notice's state, or the server's check
+    /// first while its yes is not held), on the line's clock: the next is due
+    /// [`RECAP_WANTED_MS`] after this or the last ask, whichever is later.
+    view_asked_at: Option<u64>,
     waiting: Option<Waiting>,
     reading: Option<(u64, u64)>,
     next: Option<u64>,
@@ -244,7 +259,8 @@ impl RecapSending {
         let enabled = self.enabled;
         let effects = std::mem::take(&mut self.effects);
         let off_screen = self.off_screen;
-        *self = Self { offer, enabled, effects, off_screen, ..Self::default() };
+        let in_view = self.in_view;
+        *self = Self { offer, enabled, effects, off_screen, in_view, ..Self::default() };
     }
 
     /// Offline turned on: as [`Self::pause`], and an Accept held or out ends saying Offline
@@ -380,6 +396,10 @@ impl Client {
 
     pub(super) fn recap_input(&mut self, input: RecapInput, out: &mut Vec<Do>) {
         let now = self.line_clock();
+        // C64: in view or out of view, whatever else holds.
+        if let (Some(live), RecapInput::Wanted | RecapInput::Unwanted) = (self.live.as_mut(), &input) {
+            live.recap.in_view = matches!(input, RecapInput::Wanted);
+        }
         let signed_in = self.app_session().is_some();
         let askable = signed_in && self.recap_authority().is_some();
         if matches!(input, RecapInput::Wanted) && signed_in && !askable && !self.line_network_down
@@ -406,6 +426,7 @@ impl Client {
                 }
             }
             RecapInput::Shown => live.recap.off_screen = false,
+            RecapInput::Unwanted => {}
             _ if !live.recap.enabled => {}
             RecapInput::Refresh => live.recap.checked = None,
             RecapInput::Wanted => {
@@ -450,6 +471,7 @@ impl Client {
         self.expire_ungranted_accept();
         self.settle_accept_out();
         self.keep_held_accept(out);
+        self.reask_in_view(out);
         let Some((scope, epoch)) = self.recap_authority() else { return; };
         let Some(live) = self.live.as_mut() else { return; };
         if live.recap.retry_at.is_some_and(|at| given.now_ms >= at) {
@@ -660,6 +682,44 @@ impl Client {
             .and_then(|at| self.line_wall.map(|(wall, line)| line.saturating_add(at.saturating_sub(wall))))
             .filter(|at| *at > self.line_clock());
         accept.into_iter().chain(retry).min()
+    }
+
+    /// C64: **while the row is in view, what it shows is no older than about 15 s behind the
+    /// server.** The notice's state is asked again [`RECAP_WANTED_MS`] after the last ask (or
+    /// the last time the row in view asked), woken on the line's clock ([`Self::recap_view_due`]).
+    /// With the server's yes not held now (its confirmation lapsed or taken away), the server's
+    /// check is asked first, paced as a person's wait (C32), and the notice's state follows its
+    /// answer. It only reads: never an Accept, never beside an ask out, never while an Accept
+    /// is held or out (the press goes first, and nothing read before it undoes it), never while
+    /// out of view, signed out, Offline, with no network, at a stranger or too old. An ask
+    /// with no usable answer says nothing: the row keeps what it knew.
+    fn reask_in_view(&mut self, out: &mut Vec<Do>) {
+        let now = self.line_clock();
+        if self.recap_view_due().is_none_or(|due| now < due) { return; }
+        let askable = self.recap_authority().is_some();
+        let Some(live) = self.live.as_mut() else { return; };
+        live.recap.view_asked_at = Some(now);
+        // Asked in this same step by `recap_due`, or when the server's check answers.
+        live.recap.checked = None;
+        if !askable {
+            self.person_waiting(out);
+        }
+    }
+
+    /// C64: when the row in view next asks again, for the line's `next_ms`; `None` while
+    /// nothing would be asked.
+    pub(super) fn recap_view_due(&self) -> Option<u64> {
+        let live = self.live.as_ref()?;
+        let recap = &live.recap;
+        if !recap.in_view || !recap.enabled || recap.offer.is_none() || self.app_session().is_none()
+            || live.offline || self.line_network_down || live.stranger || live.too_old.is_some()
+            || recap.accept_held.is_some() || recap.accept_out.is_some()
+            || live.waiting(|purpose| matches!(purpose, Purpose::RecapNotice { .. }))
+        {
+            return None;
+        }
+        let last = recap.asked_at.into_iter().chain(recap.view_asked_at).max();
+        Some(last.map_or(self.line_clock(), |at| at.saturating_add(RECAP_WANTED_MS)))
     }
 
     /// C63: rows of the recap journal waiting to be sent for the signed-in account, in its life.
