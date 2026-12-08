@@ -254,10 +254,12 @@ pub struct Stop {
     pub act: Act,
     /// It was only holding: drop the hold.
     pub holding: bool,
-    /// It was a deliberate start pressed on this device (a take, the offer) that no word ever
-    /// named the host: it lost to a start elsewhere, and the device says so (4.7). Not one the
-    /// word named the host before (it had the music; a later move is what someone asked for),
-    /// nor one carried out for another device (nobody pressed here) (C56).
+    /// It was a deliberate start pressed on this device (a take, the offer) that never had the
+    /// music: it lost to a start elsewhere, and the device says so (4.7). Had the music: a word
+    /// named this device the host and that naming stood [`OWED_HOLD_MS`] on a live line (a
+    /// later move is what someone asked for, C56); one overturned sooner was a race lost
+    /// (C62). Not one carried out for another device (nobody pressed here, C56), nor one this
+    /// device gave away itself (its own move, C62).
     pub lost: bool,
 }
 
@@ -268,9 +270,15 @@ struct Playing {
     deliberate: bool,
     /// Started by a press on this device, not by a command carried out for another (C56).
     pressed_here: bool,
-    /// A word named this device the host under this activation, on any line since it began:
-    /// not cleared when the line changes, since it had the music then (C56).
-    named: bool,
+    /// Since when the words have named this device the host under this activation, while they
+    /// still do on a live line (C62).
+    named_since: Option<u64>,
+    /// A naming of this device under this activation stood [`OWED_HOLD_MS`]: it had the music,
+    /// on any line since it began (C56, C62).
+    had: bool,
+    /// This device gave this activation's music to another itself ("Play on <device>", a give
+    /// sent): a stop that follows is its own doing (C62).
+    gave: bool,
     sounding: bool,
     holding: bool,
     /// Started to sound and not paused since (C26): a start under way counts as its own.
@@ -278,9 +286,19 @@ struct Playing {
 }
 
 impl Playing {
-    /// Stopped now, it was a start pressed here that lost (4.7, C56): see [`Stop::lost`].
+    /// Stopped now, it was a start pressed here that lost (4.7, C56, C62): see [`Stop::lost`].
     fn lost(&self) -> bool {
-        self.deliberate && self.pressed_here && !self.named
+        self.deliberate && self.pressed_here && !self.gave && !self.had
+    }
+
+    /// The words stopped naming this device at `now_ms` (another named, nobody, or the line
+    /// gone): the naming counts as having had the music if it stood long enough (C62).
+    fn naming_ended(&mut self, now_ms: u64) {
+        if let Some(since) = self.named_since.take()
+            && now_ms.saturating_sub(since) >= OWED_HOLD_MS
+        {
+            self.had = true;
+        }
     }
 }
 
@@ -451,10 +469,12 @@ impl Rule {
                 }
                 // The first word, even after the five seconds, turns judging on.
                 current.judging = Judging::Yes;
-                if let Some(play) = self.play.as_mut()
-                    && word.device.is_some() && word.device == self.me && word.act == Some(play.act)
-                {
-                    play.named = true;
+                if let Some(play) = self.play.as_mut() {
+                    if word.device.is_some() && word.device == self.me && word.act == Some(play.act) {
+                        play.named_since.get_or_insert(now_ms);
+                    } else {
+                        play.naming_ended(now_ms);
+                    }
                 }
                 current.newest = Some(word);
                 self.dropped = None;
@@ -470,6 +490,10 @@ impl Rule {
     }
 
     fn drop_line(&mut self, old: Current, now_ms: u64) {
+        // A naming lasts only while its line does (C62).
+        if let Some(play) = self.play.as_mut() {
+            play.naming_ended(now_ms);
+        }
         // A replacement that closed before the judge spoke cannot change the held view.
         if let Some(word) = old.newest {
             let host = word.device.filter(|host| Some(*host) != self.me);
@@ -490,7 +514,10 @@ impl Rule {
         if let Some(stop) = self.stopping.get() {
             self.commit_stop(stop);
         }
-        self.play = Some(Playing { act, started_ms, deliberate, pressed_here: true, named: false, sounding: false, holding: paused, under_way: !paused });
+        self.play = Some(Playing {
+            act, started_ms, deliberate, pressed_here: true, named_since: None, had: false, gave: false,
+            sounding: false, holding: paused, under_way: !paused,
+        });
         if paused || self.reported {
             self.owe();
         }
@@ -503,6 +530,15 @@ impl Rule {
         self.activate(act, started_ms, deliberate, paused);
         if let Some(play) = self.play.as_mut() {
             play.pressed_here = false;
+        }
+    }
+
+    /// This device sent the music it is playing to another itself ("Play on <device>", a give
+    /// sent): if the words then stop it, that is its own move, and nothing is said (C62). (A
+    /// song sent to play there is not a give: in one-host mode it goes only to another host.)
+    pub fn gave(&mut self) {
+        if let Some(play) = self.play.as_mut() {
+            play.gave = true;
         }
     }
 

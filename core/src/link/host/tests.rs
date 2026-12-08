@@ -782,3 +782,73 @@ fn a_carried_start_that_loses_was_not_lost_here() {
     hear(&mut rule, line(1), word(3, Some((TABLET, 4)), 2), 1_200);
     assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: false }));
 }
+
+/// C62, x18's record (A3-c4-nohold): word n 86 names the phone, n 88 names this PC under its
+/// take (190 ms), n 90 names the phone again. The take had the music for 190 ms only: lost,
+/// and said.
+#[test]
+fn c62_the_race_as_recorded_is_a_race_lost() {
+    let mut rule = judged();
+    send(&mut rule, 1, 0);
+    rule.activate(act(9), 994, true, false);
+    rule.sounding(true);
+    send(&mut rule, 2, 994);
+    hear(&mut rule, line(1), word(86, Some((TABLET, 4)), 1), 991);
+    hear(&mut rule, line(1), word(88, Some((ME, 9)), 2), 994);
+    assert_eq!(rule.shown(), Shown::Here);
+    hear(&mut rule, line(1), word(90, Some((TABLET, 5)), 2), 1_185);
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: true }));
+}
+
+/// C62: named twice, briefly each time (100 ms, then 1.9 s), neither standing 2 s: lost. Named
+/// 1.5 s, then 0.6 s: neither stood (each naming counts on its own), lost.
+#[test]
+fn c62_namings_count_one_at_a_time() {
+    for spans in [[100u64, 1_900], [1_500, 600]] {
+        let mut rule = judged();
+        send(&mut rule, 1, 0);
+        rule.activate(act(9), 1_000, true, false);
+        rule.sounding(true);
+        send(&mut rule, 2, 1_000);
+        let mut at = 1_000;
+        let mut n = 3;
+        for span in spans {
+            hear(&mut rule, line(1), word(n, Some((ME, 9)), 2), at);
+            at += span;
+            hear(&mut rule, line(1), word(n + 1, None, 1), at);
+            n += 2;
+        }
+        hear(&mut rule, line(1), word(n, Some((TABLET, 5)), 2), at + 10);
+        assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: true }), "{spans:?}");
+    }
+}
+
+/// C62: this device's own give marks the activation; its stop is silent whatever the timing.
+#[test]
+fn c62_a_stop_after_this_devices_own_give_is_not_lost() {
+    let mut rule = judged();
+    send(&mut rule, 1, 0);
+    rule.activate(act(9), 1_000, true, false);
+    rule.sounding(true);
+    send(&mut rule, 2, 1_000);
+    hear(&mut rule, line(1), word(3, Some((ME, 9)), 2), 1_100);
+    rule.gave();
+    hear(&mut rule, line(1), word(4, Some((TABLET, 5)), 2), 1_300);
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: false }));
+}
+
+/// C62: a naming repeated by later words (the server's next word still names this PC) counts
+/// from its first word: named at 1.0 s and again at 2.5 s, then the phone at 3.1 s, it stood
+/// 2.1 s and had the music.
+#[test]
+fn c62_a_naming_repeated_counts_from_its_first_word() {
+    let mut rule = judged();
+    send(&mut rule, 1, 0);
+    rule.activate(act(9), 1_000, true, false);
+    rule.sounding(true);
+    send(&mut rule, 2, 1_000);
+    hear(&mut rule, line(1), word(3, Some((ME, 9)), 2), 1_000);
+    hear(&mut rule, line(1), word(4, Some((ME, 9)), 2), 2_500);
+    hear(&mut rule, line(1), word(5, Some((TABLET, 5)), 2), 3_100);
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: false }));
+}

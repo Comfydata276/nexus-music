@@ -764,21 +764,24 @@ fn a_stale_take_says_the_music_moved_elsewhere() {
 
 /// C56: the music stopped here by a later start elsewhere, on a device that had started it
 /// itself, as `took` does for "This computer" (a, b) or as a deliberate press does (c).
-/// `named`: a word named this device the host under that start before it was stopped.
-fn stopped_by_a_start_elsewhere(start: impl FnOnce(&mut LiveDevice) -> Act, named: bool) -> (crate::link::host::Stop, Vec<LiveEffect>) {
+/// `named`: a word named this device the host under that start before it was stopped, and that
+/// naming stood this long before the word naming the phone (C62).
+fn stopped_by_a_start_elsewhere(start: impl FnOnce(&mut LiveDevice) -> Act, named: Option<u64>) -> (crate::link::host::Stop, Vec<LiveEffect>) {
     let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
     pc_node.word(Some((phone().device, Act::new(7).unwrap())), 0);
     let act = start(&mut pc_node.device);
     pc_node.player.sound();
     pc_node.device.host_sounding(true);
     let seq = pc_node.report().unwrap();
-    if named {
+    let mut at = NOW;
+    if let Some(stood) = named {
         pc_node.word(Some((pc().device, act)), seq);
         assert_eq!(pc_node.device.host_rule().unwrap().shown(), Shown::Here);
+        at = NOW + stood;
     }
     // The phone starts (its own "This phone", or this PC's Connect gave it the music): the
     // judge, having seen this device's claim, names the phone.
-    pc_node.word(Some((phone().device, Act::new(99).unwrap())), seq);
+    pc_node.word_at(Some((phone().device, Act::new(99).unwrap())), seq, false, at);
     let claims = pc_node.claims.clone();
     let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
     let (stop, said) = pc_node.turn(NOW, |device, turn| device.host_turn(turn, &latest)).expect("stopped by the word");
@@ -794,10 +797,10 @@ fn c56_a_take_that_became_the_host_and_was_moved_on_says_nothing() {
     let (stop, said) = stopped_by_a_start_elsewhere(|device| {
         device.took(false, NOW, phone().device, NOW);
         device.host_rule().unwrap().act().unwrap()
-    }, true);
+    }, Some(60_000));
     assert!(!stop.lost && said.is_empty(), "{stop:?} {said:?}");
     // The same for the offer's start ("Play on this computer") or any deliberate press here.
-    let (stop, said) = stopped_by_a_start_elsewhere(|device| device.activated(true, false, NOW).unwrap(), true);
+    let (stop, said) = stopped_by_a_start_elsewhere(|device| device.activated(true, false, NOW).unwrap(), Some(60_000));
     assert!(!stop.lost && said.is_empty(), "{stop:?} {said:?}");
 }
 
@@ -809,7 +812,7 @@ fn c56_a_start_carried_here_that_sounded_and_lost_says_nothing() {
     let (stop, said) = stopped_by_a_start_elsewhere(|device| {
         device.carried_activation(&Command::Start, false, true, NOW, phone().device, NOW);
         device.host_rule().unwrap().act().unwrap()
-    }, false);
+    }, None);
     assert!(!stop.lost && said.is_empty(), "{stop:?} {said:?}");
 }
 
@@ -849,7 +852,7 @@ fn c56_a_start_pressed_here_that_lost_says_playback_has_moved() {
     let (stop, said) = stopped_by_a_start_elsewhere(|device| {
         device.took(false, NOW, phone().device, NOW);
         device.host_rule().unwrap().act().unwrap()
-    }, false);
+    }, None);
     assert!(stop.lost, "{stop:?}");
     assert!(matches!(&said[..], [LiveEffect::Say(words)] if words == "Playback has moved to another device."), "{said:?}");
 }
@@ -3827,4 +3830,135 @@ fn f16_a_take_end_after_its_host_moved_the_music_here_is_not_said() {
     assert!(outcomes.iter().any(|effect| matches!(effect, LiveEffect::PressRefused { nonce: key, reason: PressRefusalReason::Superseded, .. }
         if *key == nonce(170))), "{outcomes:?}");
     let _ = (peer, &mut host);
+}
+
+/// C62 (x18's plain race, A3-c4): a deliberate start pressed here that the server named the
+/// host for a moment, then the phone, lost the race. Until a naming has stood `OWED_HOLD_MS`
+/// (2 s) it is not "had the music": the PC says the music moved, instead of nothing (the
+/// "Moving what's playing to this PC…" line used just to time out). For each start pressed
+/// here: "This computer" and Play here (a take, through `took`), and "Play on this computer"
+/// (the offer, `activated(true, …)`). (A start of the PC's own music, a double-click, is not a
+/// deliberate start in core, `activated(false, …)`: outside this rule, as before.)
+#[test]
+fn c62_a_start_named_the_host_for_under_two_seconds_then_beaten_says_so() {
+    let starts: [(&str, fn(&mut LiveDevice) -> Act); 2] = [
+        ("a take", |device| {
+            device.took(false, NOW, phone().device, NOW);
+            device.host_rule().unwrap().act().unwrap()
+        }),
+        ("the offer", |device| device.activated(true, false, NOW).unwrap()),
+    ];
+    for (what, start) in starts {
+        for stood in [0, 100, 500, 1_900] {
+            let (stop, said) = stopped_by_a_start_elsewhere(start, Some(stood));
+            assert!(stop.lost, "{what}, named for {stood} ms: {stop:?}");
+            assert!(matches!(&said[..], [LiveEffect::Say(words)] if words == "Playback has moved to another device."), "{what}, {stood} ms: {said:?}");
+        }
+        // Named for 2 s or more, it had the music: a later start elsewhere is what someone
+        // asked for, and nothing is said (C56).
+        for stood in [crate::link::host::OWED_HOLD_MS, 2_100, 60_000] {
+            let (stop, said) = stopped_by_a_start_elsewhere(start, Some(stood));
+            assert!(!stop.lost && said.is_empty(), "{what}, named for {stood} ms: {stop:?} {said:?}");
+        }
+    }
+}
+
+/// C62: this PC gives its own music to the phone (Connect, "Play on Pocket") within 2 s of
+/// being named the host: the stop the words bring is its own move, and nothing is said.
+#[test]
+fn c62_the_pcs_own_give_soon_after_being_named_says_nothing() {
+    let mut pc_node = host_node();
+    let mut phone_node = Node::new(&phone(), vec![pc(), tablet()], Mode::OneHost);
+    pc_node.word(Some((phone().device, Act::new(7).unwrap())), 0);
+    let pc_act = pc_node.device.activated(true, false, NOW).unwrap();
+    pc_node.player.sound();
+    pc_node.device.host_sounding(true);
+    let seq = pc_node.report().unwrap();
+    pc_node.word(Some((pc().device, pc_act)), seq);
+    phone_node.word(Some((pc().device, pc_act)), 0);
+    let phone_peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    let look = pc_node.turn(NOW, |device, turn| device.ask(phone_peer, LiveAsk::Look(Want::Brief), nonce(60), turn)).unwrap();
+    let mut reply = phone_node.receive(&pc(), look);
+    pc_node.receive(&phone(), reply.remove(0));
+    // 300 ms after being named, the person gives the music to the phone.
+    let gave = pc_node.turn(NOW + 300, |device, turn| device.choose(phone_peer, false, nonce(61), turn));
+    assert!(gave.iter().any(|effect| matches!(effect, LiveEffect::Send { .. })), "{gave:?}");
+    // The phone sounds and the judge names it, 500 ms after the PC was named.
+    pc_node.word_at(Some((phone().device, Act::new(99).unwrap())), seq, false, NOW + 500);
+    let claims = pc_node.claims.clone();
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let (stop, said) = pc_node.turn(NOW + 500, |device, turn| device.host_turn(turn, &latest)).expect("stopped by the word");
+    assert_eq!(stop.act, pc_act);
+    assert!(!stop.lost && said.is_empty(), "{stop:?} {said:?}");
+}
+
+/// C62: the line drops while the naming is younger than 2 s: the naming did not stand, and a
+/// later word naming the phone (on the new line) is a race lost, said. One that stood 2 s before
+/// the line dropped had the music, and stays silent.
+#[test]
+fn c62_a_naming_cut_short_by_the_line_dropping_did_not_stand() {
+    for (stood_before_drop, lost) in [(500, true), (1_900, true), (2_500, false)] {
+        let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
+        pc_node.word(Some((phone().device, Act::new(7).unwrap())), 0);
+        pc_node.device.took(false, NOW, phone().device, NOW);
+        let act = pc_node.act().unwrap();
+        pc_node.player.sound();
+        pc_node.device.host_sounding(true);
+        let seq = pc_node.report().unwrap();
+        pc_node.word(Some((pc().device, act)), seq);
+        // The line closes, and a new one comes up.
+        let at = NOW + stood_before_drop;
+        pc_node.turn(at, |device, _| device.host_heard(Heard::Closed(LINE), at));
+        pc_node.turn(at + 3_000, |device, _| device.host_heard(Heard::Ready(LINE), at + 3_000));
+        pc_node.word_at(Some((phone().device, Act::new(99).unwrap())), seq, false, at + 3_000);
+        let claims = pc_node.claims.clone();
+        let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+        let stopped = pc_node.turn(at + 3_000, |device, turn| device.host_turn(turn, &latest));
+        let (stop, said) = stopped.unwrap_or_else(|| panic!("stopped by the word after a drop at {stood_before_drop} ms"));
+        assert_eq!(stop.lost, lost, "naming stood {stood_before_drop} ms before the line dropped: {stop:?}");
+        assert_eq!(said.is_empty(), !lost, "{said:?}");
+    }
+}
+
+/// C62: "This computer" pressed twice in quick succession is one take (the second press is that
+/// take, F16 rule 5). The take loads, sounds, is named the host for 300 ms and loses to a start
+/// on the phone: "Playback has moved to another device." is said once, and nothing else.
+#[test]
+fn c62_two_quick_presses_of_this_computer_then_beaten_say_it_once() {
+    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let mut pc_node = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let phone_act = host.host_here();
+    pc_node.word(Some((host.me(), phone_act)), 0);
+    assert!(pc_node.turn(NOW, |device, turn| device.play_here_with_bounded_wait(nonce(170), turn)).is_empty());
+    assert!(pc_node.turn(NOW + 150, |device, turn| device.play_here_with_bounded_wait(nonce(172), turn)).is_empty());
+    let at = NOW + 300;
+    let peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+    let LiveEffect::Send { peer: look, .. } = pc_node.turn(at, |device, turn|
+        device.ask(peer, LiveAsk::Look(Want::Full), nonce(171), turn)).unwrap() else { unreachable!() };
+    let mut full = host.turn(at, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, look.forward(&pc())), turn));
+    let LiveEffect::Send { peer: full, .. } = take_send(&mut full) else { unreachable!() };
+    let mut effects = pc_node.turn(at, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, full.forward(&phone())), turn));
+    let LiveEffect::Send { peer: ask, .. } = take_send(&mut effects) else { unreachable!() };
+    let mut answer = host.turn(at, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, ask.forward(&pc())), turn));
+    let LiveEffect::Send { peer: answer, .. } = take_send(&mut answer) else { unreachable!() };
+    let loading = pc_node.turn(at, |device, turn| device.receive(MarkedPeer::at_ingress(LINE, answer.forward(&phone())), turn));
+    let id = loading.iter().find_map(|effect| match effect {
+        LiveEffect::LoadPull { id, .. } => Some(*id),
+        _ => None,
+    }).expect("one take, loading");
+    let took = pc_node.turn(at + 50, |device, turn| device.finish_pull(id, &LibraryHere, turn));
+    assert!(!took.iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "{took:?}");
+    let act = pc_node.act().expect("the take is this PC's activation");
+    pc_node.player.sound();
+    pc_node.device.host_sounding(true);
+    let seq = pc_node.report().unwrap();
+    pc_node.word_at(Some((pc().device, act)), seq, false, at + 100);
+    pc_node.word_at(Some((phone().device, Act::new(99).unwrap())), seq, false, at + 400);
+    let claims = pc_node.claims.clone();
+    let latest = move |_: LineId, a: Act, _| claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+    let (stop, said) = pc_node.turn(at + 400, |device, turn| device.host_turn(turn, &latest)).expect("stopped by the word");
+    assert!(stop.lost, "{stop:?}");
+    assert!(matches!(&said[..], [LiveEffect::Say(words)] if words == "Playback has moved to another device."), "{said:?}");
+    let after = pc_node.turn(at + 6_000, |device, turn| device.poll(None, turn));
+    assert!(!after.iter().any(|effect| matches!(effect, LiveEffect::Say(_))), "{after:?}");
 }
